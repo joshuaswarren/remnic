@@ -467,26 +467,53 @@ export class BufferDrainClaims {
   constructor(
     private readonly stateDir: string,
     private readonly io: BufferFileIo,
-  ) {}
+    deps: {
+      /** Scan seam for tests; production keeps `readDrainClaimTotals`. */
+      readTotals?: (dir: string, opts: { maxClaims?: number }) => Promise<DrainClaimTotals>;
+    } = {},
+  ) {
+    this.readTotals = deps.readTotals ?? readDrainClaimTotals;
+  }
 
   private readonly handIns = new HandInMemo();
 
   /** Last `claimTotals` scan; the /health path polls per request (#3442). */
   private totalsCache: { atMs: number; totals: DrainClaimTotals } | null = null;
 
+  /** The one in-flight `claimTotals` rescan; concurrent callers share it. */
+  private totalsScan: Promise<DrainClaimTotals> | null = null;
+
+  private readonly readTotals: (dir: string, opts: { maxClaims?: number }) => Promise<DrainClaimTotals>;
+
   /**
    * Claimed-backlog totals for liveness surfaces (#3442): sidecars only, no
    * claim-body parse, bounded scan, cached for `ttlMs` (default 30s) so a
-   * health poll per request cannot turn into a directory storm. `ttlMs: 0`
-   * forces a rescan; `nowMs`/`maxClaims` are test/bounds seams.
+   * health poll per request cannot turn into a directory storm. Single-flight:
+   * while one rescan runs, further stale polls serve the last completed totals
+   * (or attach to the scan when nothing completed yet) instead of stacking
+   * scans. The cache timestamp is taken after the scan, so a rescan slower
+   * than the TTL still returns a fresh window. `ttlMs: 0` waits for the
+   * in-flight rescan instead of serving stale; `nowMs`/`maxClaims` are
+   * test/bounds seams.
    */
   async claimTotals(opts: { ttlMs?: number; maxClaims?: number; nowMs?: number } = {}): Promise<DrainClaimTotals> {
     const nowMs = opts.nowMs ?? Date.now();
+    const ttlMs = opts.ttlMs ?? CLAIM_TOTALS_TTL_MS;
     const cached = this.totalsCache;
-    if (cached !== null && nowMs - cached.atMs < (opts.ttlMs ?? CLAIM_TOTALS_TTL_MS)) return cached.totals;
-    const totals = await readDrainClaimTotals(this.dir, { maxClaims: opts.maxClaims });
-    this.totalsCache = { atMs: nowMs, totals };
-    return totals;
+    if (cached !== null && nowMs - cached.atMs < ttlMs) return cached.totals;
+    if (this.totalsScan !== null) {
+      if (cached !== null && ttlMs > 0) return cached.totals;
+      return this.totalsScan;
+    }
+    const scan = this.readTotals(this.dir, { maxClaims: opts.maxClaims });
+    this.totalsScan = scan;
+    try {
+      const totals = await scan;
+      this.totalsCache = { atMs: opts.nowMs ?? Date.now(), totals };
+      return totals;
+    } finally {
+      this.totalsScan = null;
+    }
   }
 
   private get dir(): string {
