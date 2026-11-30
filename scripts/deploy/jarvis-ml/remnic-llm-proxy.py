@@ -17,6 +17,10 @@ Remnic's `localLlmUrl` and `localLlmFastUrl` point here. One proxy, three rules:
    matching recall-side ops (see `should_use_recall_pool`), the same request
    goes to the recall pool instead (e.g. jarvis-ml qwen 4-slot on :8091).
    `X-Remnic-Priority` may be present for operator visibility; routing ignores it.
+   On the extraction pool, `X-Remnic-Operation` matching the extraction
+   family (PRIORITY_OPERATIONS to override) gets first claim on freed slots:
+   ordinary callers hold back while a priority caller is queued, so queued
+   extraction drains ahead of summary work.
    Trained-model-only policy (Joshua, 2026-11-06): memory-writing paths stay
    on the trained pool; recall-side local LLM ops may use the recall pool.
    If RECALL_POOL_FILE is unset/disabled, recall ops get 503 immediately (no
@@ -83,6 +87,8 @@ DEFAULT_MAX_TOKENS = 4096
 _lock = threading.Lock()
 # Per (pool file, target base): slot semaphore and cooldown end for a failing target.
 _target_semaphores = {}
+# Per pool file: queued priority calls; ordinary calls hold back while > 0.
+_priority_waiters = {}
 _target_in_flight = {}
 _target_down_until = {}
 _health = {
@@ -121,6 +127,21 @@ def should_use_recall_pool(headers) -> bool:
     if op == "recall" or op.startswith(("recall_", "recall-")):
         return True
     return op in DEFAULT_RECALL_OPERATIONS
+
+
+def is_priority_operation(headers) -> bool:
+    """Backlog-draining ops (extraction family) get first claim on freed slots.
+
+    Extraction drains a growing queue; lcm/hourly summaries are periodic
+    background work that can wait behind it.
+    """
+    op = (headers.get("X-Remnic-Operation") or "").strip()
+    if not op:
+        return False
+    override = os.environ.get("PRIORITY_OPERATIONS", "").strip()
+    if override:
+        return op in {part.strip() for part in override.split(",") if part.strip()}
+    return op.startswith("extraction")
 
 
 class CallerDisconnected(Exception):
@@ -416,56 +437,72 @@ def _target_semaphore(pool_file, target):
         return sem
 
 
-def _acquire_target(pool_file, targets, downstream, deadline, queue_label):
+def _acquire_target(pool_file, targets, downstream, deadline, queue_label, priority=False):
     """First target with a free slot; None once the deadline passes.
 
     A target inside its failure cooldown is skipped. When every target is
     busy or down the caller waits (cancel-aware) — for a down-only pool it
-    wakes no later than the earliest cooldown end.
+    wakes no later than the earliest cooldown end. A priority caller gets
+    first claim on the next freed slot: ordinary callers hold back while
+    any priority caller is queued, so queued extraction drains ahead of
+    summary work.
     """
-    while True:
-        now = time.monotonic()
-        if now >= deadline:
-            return None
-        # Available targets tried in weighted-random order (weight: more free
-        # capacity on a stronger box pulls proportionally more calls).
+    if priority:
         with _lock:
-            order = [t for t in targets
-                     if _target_down_until.get((pool_file, t["base"]), 0.0) <= now]
-        ordered = []
-        while order:
-            total = sum(max(1, t["weight"]) for t in order)
-            pick, acc, chosen = random.uniform(0, total), 0.0, order[-1]
-            for t in order:
-                acc += max(1, t["weight"])
-                if pick <= acc:
-                    chosen = t
-                    break
-            order.remove(chosen)
-            ordered.append(chosen)
-        for target in ordered:
-            sem = _target_semaphore(pool_file, target)
-            if sem.acquire(blocking=False):
-                # Recheck under the lock: the failing request publishes the
-                # cooldown there before releasing its slot, so a target that
-                # went down while we waited is never claimed.
-                with _lock:
-                    still_up = _target_down_until.get((pool_file, target["base"]), 0.0) <= time.monotonic()
-                if still_up:
-                    return target, sem
-                sem.release()
-        if _caller_eof(downstream, CANCEL_POLL):
-            raise CallerDisconnected(f"downstream caller disconnected while queued for {queue_label}")
-        # Bound the retry wait by the cancel cadence and the earliest wake
-        # (cooldown end or deadline); a readable-but-not-EOF caller socket
-        # makes the poll return instantly and would otherwise spin the CPU.
-        wake = deadline
-        with _lock:
-            for t in targets:
-                until = _target_down_until.get((pool_file, t["base"]), 0.0)
-                if until > now:
-                    wake = min(wake, until)
-        time.sleep(min(CANCEL_POLL, max(0.0, wake - now)))
+            _priority_waiters[pool_file] = _priority_waiters.get(pool_file, 0) + 1
+    try:
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                return None
+            with _lock:
+                hold_back = not priority and _priority_waiters.get(pool_file, 0) > 0
+                # Available targets tried in weighted-random order (weight: more
+                # free capacity on a stronger box pulls proportionally more calls).
+                order = [] if hold_back else [t for t in targets
+                                              if _target_down_until.get((pool_file, t["base"]), 0.0) <= now]
+            ordered = []
+            while order:
+                total = sum(max(1, t["weight"]) for t in order)
+                pick, acc, chosen = random.uniform(0, total), 0.0, order[-1]
+                for t in order:
+                    acc += max(1, t["weight"])
+                    if pick <= acc:
+                        chosen = t
+                        break
+                order.remove(chosen)
+                ordered.append(chosen)
+            for target in ordered:
+                sem = _target_semaphore(pool_file, target)
+                if sem.acquire(blocking=False):
+                    # Recheck under the lock: the failing request publishes the
+                    # cooldown there before releasing its slot, so a target that
+                    # went down while we waited is never claimed.
+                    with _lock:
+                        still_up = _target_down_until.get((pool_file, target["base"]), 0.0) <= time.monotonic()
+                    if still_up:
+                        return target, sem
+                    sem.release()
+            if _caller_eof(downstream, CANCEL_POLL):
+                raise CallerDisconnected(f"downstream caller disconnected while queued for {queue_label}")
+            # Bound the retry wait by the cancel cadence and the earliest wake
+            # (cooldown end or deadline); a readable-but-not-EOF caller socket
+            # makes the poll return instantly and would otherwise spin the CPU.
+            wake = deadline
+            with _lock:
+                for t in targets:
+                    until = _target_down_until.get((pool_file, t["base"]), 0.0)
+                    if until > now:
+                        wake = min(wake, until)
+            time.sleep(min(CANCEL_POLL, max(0.0, wake - now)))
+    finally:
+        if priority:
+            with _lock:
+                remaining = _priority_waiters.get(pool_file, 0) - 1
+                if remaining > 0:
+                    _priority_waiters[pool_file] = remaining
+                else:
+                    _priority_waiters.pop(pool_file, None)
 
 
 def load_recall_pool():
@@ -575,6 +612,7 @@ class Handler(BaseHTTPRequestHandler):
         missing_error,
         busy_error,
         disconnect_label,
+        priority=False,
     ):
         targets, refuse_reason = pool_targets(pool, default_slots)
         if targets is None:
@@ -586,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
             _health[in_flight_field] += 1
         try:
             while True:
-                picked = _acquire_target(pool_file, targets, self.connection, deadline, queue_label)
+                picked = _acquire_target(pool_file, targets, self.connection, deadline, queue_label, priority=priority)
                 if picked is None:
                     with _lock:
                         _health[last_503_field] = time.time()
@@ -753,6 +791,7 @@ class Handler(BaseHTTPRequestHandler):
             missing_error="trained pool missing or disabled; trained-model-only policy forbids fallback",
             busy_error="trained model busy beyond deadline; no fallback",
             disconnect_label="downstream caller disconnected while waiting for trained model",
+            priority=is_priority_operation(self.headers),
         )
 
     def _forward(self, method):
@@ -799,6 +838,7 @@ class Handler(BaseHTTPRequestHandler):
             with _lock:
                 snapshot = {
                     **_health,
+                    "priority_queued": _priority_waiters.get(POOL_FILE, 0),
                     "pool": pool_health_public(load_pool(), POOL_FILE),
                     "recall_pool": pool_health_public(load_recall_pool(), RECALL_POOL_FILE),
                     "embed_pool": pool_health_public(load_embed_pool(), EMBED_POOL_FILE),
