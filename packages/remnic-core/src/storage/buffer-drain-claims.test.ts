@@ -9,6 +9,7 @@ import test from "node:test";
 
 import { BufferDrainClaims, type AckOutcome, type DrainLease } from "./buffer-drain-claims.js";
 import { BufferSessionFiles, bufferSessionFileName } from "./buffer-session-files.js";
+import type { DrainClaimTotals } from "./drain-claim-totals.js";
 import { ClaimBufferStorage } from "../orchestration/buffer-drain-runner.js";
 import type { BufferEntryState, BufferTurn } from "../types.js";
 import { withHeldFileLock } from "../utils/serialize-mutations.js";
@@ -1491,6 +1492,82 @@ test("claimTotals reads sidecars only (never a claim body), TTL-cached, bounded"
     const bounded = await claims.claimTotals({ ttlMs: 0, nowMs: 3_000, maxClaims: 1 });
     assert.equal(bounded.claimedSessions, 2);
     assert.equal(bounded.truncated, true);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("claimTotals is single-flight: an expired cache serves stale during an in-flight rescan", async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-drain-totals-flight-"));
+  try {
+    const io = {
+      read: async () => { throw new Error("injected readTotals replaces all reads"); },
+      write: async () => { throw new Error("claimTotals must not write"); },
+      append: async () => { throw new Error("claimTotals must not append"); },
+    };
+    const totalsOne: DrainClaimTotals = {
+      claimedSessions: 1, claimedPendingTurns: 5, oldestClaimedTurnAt: "2026-11-01T00:00:00.000Z",
+      oldestClaimedAgeBasis: "turn", verifiedSidecars: 1, unverifiedClaims: 0, claimsPendingInbox: 0,
+      truncated: false,
+    };
+    const totalsTwo: DrainClaimTotals = {
+      claimedSessions: 2, claimedPendingTurns: 12, oldestClaimedTurnAt: "2026-11-01T00:00:00.000Z",
+      oldestClaimedAgeBasis: "turn", verifiedSidecars: 2, unverifiedClaims: 0, claimsPendingInbox: 0,
+      truncated: false,
+    };
+    let scans = 0;
+    const gates: Array<() => void> = [];
+    const claims = new BufferDrainClaims(stateDir, io, {
+      readTotals: async () => {
+        scans += 1;
+        if (scans === 1) return totalsOne;
+        return new Promise((resolve) => gates.push(() => resolve(totalsTwo)));
+      },
+    });
+    const first = await claims.claimTotals({ ttlMs: 1_000, nowMs: 0 });
+    assert.equal(scans, 1);
+    const slow = claims.claimTotals({ ttlMs: 1_000, nowMs: 2_000 });
+    const second = await claims.claimTotals({ ttlMs: 1_000, nowMs: 2_100 });
+    assert.equal(scans, 2, "a poll during an in-flight rescan must not launch a second scan");
+    assert.deepEqual(second, first, "the last completed totals are served while the rescan runs");
+    gates[0]();
+    const refreshed = await slow;
+    assert.deepEqual(refreshed, totalsTwo);
+    const cached = await claims.claimTotals({ ttlMs: 1_000, nowMs: 2_200 });
+    assert.deepEqual(cached, totalsTwo, "the completed rescan refreshes the cache");
+    assert.equal(scans, 2);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("claimTotals attaches a first-ever concurrent poll to the in-flight scan", async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-drain-totals-cold-"));
+  try {
+    const io = {
+      read: async () => { throw new Error("injected readTotals replaces all reads"); },
+      write: async () => { throw new Error("claimTotals must not write"); },
+      append: async () => { throw new Error("claimTotals must not append"); },
+    };
+    const totals: DrainClaimTotals = {
+      claimedSessions: 3, claimedPendingTurns: 9, oldestClaimedTurnAt: null,
+      oldestClaimedAgeBasis: null, verifiedSidecars: 3, unverifiedClaims: 0, claimsPendingInbox: 0,
+      truncated: false,
+    };
+    let scans = 0;
+    const gates: Array<() => void> = [];
+    const claims = new BufferDrainClaims(stateDir, io, {
+      readTotals: async () => {
+        scans += 1;
+        return new Promise((resolve) => gates.push(() => resolve(totals)));
+      },
+    });
+    const a = claims.claimTotals({ ttlMs: 1_000, nowMs: 0 });
+    const b = claims.claimTotals({ ttlMs: 1_000, nowMs: 100 });
+    assert.equal(scans, 1, "cold callers attach to the one scan instead of stacking");
+    gates[0]();
+    assert.deepEqual(await a, totals);
+    assert.deepEqual(await b, totals);
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
   }
