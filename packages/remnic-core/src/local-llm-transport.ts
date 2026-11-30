@@ -3,18 +3,19 @@ import {
   ProxyAgent,
   fetch as undiciFetch,
   getGlobalDispatcher,
-  type RequestInit as UndiciRequestInit,
+  type Dispatcher,
+  type Response as UndiciResponse,
 } from "undici";
 
 import { log } from "./logger.js";
 
 /**
- * Transport floor for the extraction route (PAR-96 follow-up, wB1 root
- * cause 2026-11-30): extraction completions routinely run past undici's
- * default 300s header budget, and the generic `localLlmTimeoutMs` ceiling
- * is sized for chat. The extraction operation's dispatcher budgets and its
- * abort budget are floored at this value; the caller's own cancellation
- * signal still ends the request early.
+ * Transport floor for the extraction route (wB1 root cause 2026-11-30):
+ * extraction completions routinely run past undici's default 300s header
+ * budget, and the generic `localLlmTimeoutMs` ceiling is sized for chat. The
+ * extraction operation's dispatcher budgets and its abort budget are floored
+ * at this value; the caller's own cancellation signal still ends the request
+ * early.
  */
 export const EXTRACTION_MIN_TRANSPORT_BUDGET_MS = 900_000;
 
@@ -30,24 +31,21 @@ function proxyUriFromEnv(): string | undefined {
 }
 
 /**
- * The default wire: the runtime's global fetch, which the #2148 fix and its
- * canary pin. Newer runtimes (node 26) reject a cross-undici `dispatcher`
- * in the init with UND_ERR_INVALID_ARG, so a dispatcher-carrying request
- * that trips that falls back to the bundled undici's fetch, which accepts
- * the dispatcher on every supported Node.
+ * The per-request init shape the transport hands fetch: undici's RequestInit
+ * (minus the body union this client never uses — chat bodies are strings)
+ * plus the dispatcher the #2148 fix passes per request.
  */
-const defaultChatFetch: typeof undiciFetch = async (url, init) => {
-  if (!init || init.dispatcher === undefined) {
-    return await fetch(url, init);
-  }
-  try {
-    return await fetch(url, init);
-  } catch (err) {
-    // SAFETY: undici's InvalidArgumentError extends Error and carries a NodeJS.ErrnoException-style code.
-    if (!(err instanceof Error) || (err as NodeJS.ErrnoException).code !== "UND_ERR_INVALID_ARG") throw err;
-    return await undiciFetch(url, init);
-  }
+export type TransportRequestInit = Omit<RequestInit, "body" | "dispatcher"> & {
+  body?: string;
+  dispatcher?: Dispatcher;
 };
+
+/**
+ * Either wire response: the runtime's (global fetch) or undici's (the
+ * dispatcher-carrying fallback for runtimes that reject per-request
+ * dispatchers). Every consumer only reads ok/status/headers/text/json.
+ */
+export type ChatWireResponse = Response | UndiciResponse;
 
 /**
  * Wire transport for local LLM chat completions.
@@ -120,31 +118,24 @@ export class ChatTransport {
   /** Chained proxy pool: the proxyline stays in the path with widened budgets. */
   private proxyAgent: ProxyAgent | null = null;
   private proxyKey: string | null = null;
-  /** Fetch implementation; injectable so tests can observe the dispatcher. */
-  private readonly fetchImpl: typeof undiciFetch;
-
-  constructor(options: { fetchImpl?: typeof undiciFetch } = {}) {
-    this.fetchImpl = options.fetchImpl ?? defaultChatFetch;
-  }
 
   /**
    * The widened pool, or `undefined` when the process installed its own
-   * transport whose configuration we cannot safely mirror.
+   * transport that we must not displace.
    *
    * A deployment can route the local endpoint through a process-wide
    * dispatcher — an agent runtime's managed proxy ("proxyline") or a custom
-   * connect/TLS/DNS dispatcher. Swapping in our own pool would bypass the
-   * proxy entirely and break the request, so:
+   * connect/TLS/DNS transport.
    *
-   * - When the standard egress-proxy environment variables name a proxy,
-   *   we chain through it with the widened budgets (`ProxyAgent` over the
-   *   same URI): the proxy stays in the path and the extraction route's
-   *   budgets take effect. This is the wB1 root cause: the managed
-   *   proxyline dispatcher kept undici's 300s `headersTimeout`, so
-   *   extraction completions slower than five minutes died.
-   * - With no proxy environment to mirror, the dispatcher is left alone and
-   *   the 300s cap stands — only its owner knows how to rebuild it. The
-   *   trade-off is logged once.
+   * - When the standard egress-proxy environment variables name the proxy,
+   *   the transport chains its own `ProxyAgent` over that URI with the
+   *   widened budgets: the proxyline stays in the path and the budgets take
+   *   effect. This is the wB1 root cause fix — the managed proxyline
+   *   dispatcher kept undici's 300s `headersTimeout`, so extraction
+   *   completions slower than five minutes died.
+   * - With no proxy environment to mirror, the installed dispatcher is left
+   *   alone and the 300s cap stands — only its owner knows how to rebuild
+   *   it. The trade-off is logged once.
    * - `REMNIC_LOCAL_LLM_DIRECT=1` declares the local endpoint is reached
    *   directly even though a global dispatcher exists; the widened direct
    *   pool is used, bypassing the proxy.
@@ -154,8 +145,7 @@ export class ChatTransport {
    */
   dispatcherFor(budgetMs: number): Agent | ProxyAgent | undefined {
     const normalized = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : 0;
-    const custom = !isPlainPoolingAgent(getGlobalDispatcher());
-    if (custom && process.env.REMNIC_LOCAL_LLM_DIRECT !== "1") {
+    if (!isPlainPoolingAgent(getGlobalDispatcher()) && process.env.REMNIC_LOCAL_LLM_DIRECT !== "1") {
       const proxyUri = proxyUriFromEnv();
       if (proxyUri) {
         const key = `${proxyUri}|${normalized}`;
@@ -192,8 +182,8 @@ export class ChatTransport {
     return this.agent;
   }
 
-  async post(request: ChatCompletionRequest): Promise<Response> {
-    const init: UndiciRequestInit = {
+  async post(request: ChatCompletionRequest): Promise<Response | UndiciResponse> {
+    const init: TransportRequestInit = {
       method: "POST",
       headers: request.headers,
       body: request.body,
@@ -201,6 +191,15 @@ export class ChatTransport {
     };
     const dispatcher = this.dispatcherFor(request.budgetMs);
     if (dispatcher) init.dispatcher = dispatcher;
-    return await this.fetchImpl(request.url, init);
+    try {
+      return await fetch(request.url, init);
+    } catch (err) {
+      // node >= 26 rejects a cross-undici `dispatcher` in the init with
+      // UND_ERR_INVALID_ARG; the bundled undici's fetch accepts the same
+      // init on every supported Node, so the widened budget still rides.
+      // SAFETY: undici's InvalidArgumentError extends Error and carries a NodeJS.ErrnoException-style code.
+      if (!(err instanceof Error) || (err as NodeJS.ErrnoException).code !== "UND_ERR_INVALID_ARG") throw err;
+      return await undiciFetch(request.url, init);
+    }
   }
 }

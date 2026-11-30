@@ -1,8 +1,7 @@
 import type { ResponseFormatJSONSchema } from "openai/resources/shared";
-import type { Agent, Response as UndiciResponse } from "undici";
-import { fetch as undiciFetch } from "undici";
+import { fetch as undiciFetch, type Response as UndiciResponse } from "undici";
 import { log } from "./logger.js";
-import { directProbeDispatcher } from "./local-llm-transport.js";
+import { directProbeDispatcher, type TransportRequestInit } from "./local-llm-transport.js";
 import type { LocalLlmRequestPriority } from "./local-llm.js";
 
 export interface LocalLlmChatCompletionOptions {
@@ -182,18 +181,16 @@ export async function probeFetch(
     : controller.signal;
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs);
   try {
-    const init: RequestInit & { dispatcher?: Agent } = { signal: requestSignal, headers: options.headers };
+    const init: TransportRequestInit = { signal: requestSignal, headers: options.headers };
     const dispatcher = directProbeDispatcher();
     if (dispatcher) init.dispatcher = dispatcher;
-    let response: UndiciResponse;
+    let response: Response | UndiciResponse;
     try {
-      // SAFETY: the runtime Response exposes the ok/status/headers/json/text
-      // surface this function reads; only the constructor identity differs.
-      response = await fetch(url, init) as UndiciResponse;
+      response = await fetch(url, init);
     } catch (err) {
-      // node >= 26 can reject a cross-undici `dispatcher` with
-      // UND_ERR_INVALID_ARG; the bundled undici's fetch accepts it on every
-      // supported Node, so the direct-mode probe still runs there.
+      // node >= 26 rejects a cross-undici `dispatcher` in the init with
+      // UND_ERR_INVALID_ARG; the bundled undici's fetch accepts the same
+      // init on every supported Node, so direct-mode probes still run there.
       // SAFETY: undici's InvalidArgumentError extends Error and carries a NodeJS.ErrnoException-style code.
       if (!(err instanceof Error) || (err as NodeJS.ErrnoException).code !== "UND_ERR_INVALID_ARG") throw err;
       response = await undiciFetch(url, init);

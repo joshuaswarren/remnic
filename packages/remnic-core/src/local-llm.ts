@@ -8,7 +8,7 @@ import type { ModelRegistry } from "./model-registry.js";
 import { launchProcessSync } from "./runtime/child-process.js";
 import { mergeEnv, readEnvVar } from "./runtime/env.js";
 import { resolveLocalLlmCapabilities, resolvePipelineProcessingCapabilities } from "./capabilities.js";
-import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS } from "./local-llm-transport.js";
+import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS, type ChatWireResponse } from "./local-llm-transport.js";
 import { LocalLlmRateLimitSession, resolveRateLimitSettings, isTerminalLocalLlmProxyPoolError } from "./local-llm-rate-limit.js";
 import {
   extractNonRecoverableBackendReason,
@@ -200,21 +200,15 @@ export class LocalLlmClient {
   private queueDrainScheduled: boolean = false;
   private static readonly HEALTH_CHECK_INTERVAL_MS = 60000; // 1 minute
   private static readonly LMS_CACHE_INTERVAL_MS = 30000; // 30 seconds
-  private readonly chatTransport: ChatTransport;
+  private readonly chatTransport = new ChatTransport();
   /** Orchestrator-owned stop signal: aborts every in-flight and queued
    *  request (and their retry backoffs) the moment teardown begins. */
   private readonly shutdownSignal: AbortSignal | undefined;
 
-  constructor(
-    config: PluginConfig,
-    modelRegistry?: ModelRegistry,
-    shutdownSignal?: AbortSignal,
-    chatTransport?: ChatTransport,
-  ) {
+  constructor(config: PluginConfig, modelRegistry?: ModelRegistry, shutdownSignal?: AbortSignal) {
     this.config = config;
     this.modelRegistry = modelRegistry;
     this.shutdownSignal = shutdownSignal;
-    this.chatTransport = chatTransport ?? new ChatTransport();
   }
 
   /**
@@ -992,7 +986,7 @@ export class LocalLlmClient {
         effectiveTimeoutMs,
       );
       let lastRateLimitDelayMs: number | null = null;
-      let response: Response | null = null, responseBody = "";
+      let response: ChatWireResponse | null = null, responseBody = "";
       let lastAbortError: Error | null = null;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         response = null;
@@ -1021,7 +1015,7 @@ export class LocalLlmClient {
         }
         const attemptTimeout = setTimeout(() => attemptAbort.abort(), effectiveTimeoutMs);
         const routingHeaders = buildLocalLlmRoutingHeaders(operation, options.priority);
-        const postAttempt = (bodyJson: string): Promise<Response> => this.chatTransport.post({
+        const postAttempt = (bodyJson: string): Promise<ChatWireResponse> => this.chatTransport.post({
           url: chatUrl,
           headers: this.buildRequestHeaders(routingHeaders),
           body: bodyJson,
