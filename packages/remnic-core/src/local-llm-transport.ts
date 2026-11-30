@@ -1,4 +1,10 @@
-import { Agent, ProxyAgent, fetch as undiciFetch, getGlobalDispatcher } from "undici";
+import {
+  Agent,
+  ProxyAgent,
+  fetch as undiciFetch,
+  getGlobalDispatcher,
+  type RequestInit as UndiciRequestInit,
+} from "undici";
 
 import { log } from "./logger.js";
 
@@ -23,11 +29,6 @@ function proxyUriFromEnv(): string | undefined {
   );
 }
 
-export function isInvalidDispatcherArg(err: unknown): boolean {
-  if (typeof err !== "object" || err === null || !("code" in err)) return false;
-  return err.code === "UND_ERR_INVALID_ARG";
-}
-
 /**
  * The default wire: the runtime's global fetch, which the #2148 fix and its
  * canary pin. Newer runtimes (node 26) reject a cross-undici `dispatcher`
@@ -36,18 +37,14 @@ export function isInvalidDispatcherArg(err: unknown): boolean {
  * the dispatcher on every supported Node.
  */
 const defaultChatFetch: typeof undiciFetch = async (url, init) => {
-  if (
-    !init ||
-    typeof init !== "object" ||
-    !("dispatcher" in init) ||
-    init.dispatcher === undefined
-  ) {
+  if (!init || init.dispatcher === undefined) {
     return await fetch(url, init);
   }
   try {
     return await fetch(url, init);
   } catch (err) {
-    if (!isInvalidDispatcherArg(err)) throw err;
+    // SAFETY: undici's InvalidArgumentError extends Error and carries a NodeJS.ErrnoException-style code.
+    if (!(err instanceof Error) || (err as NodeJS.ErrnoException).code !== "UND_ERR_INVALID_ARG") throw err;
     return await undiciFetch(url, init);
   }
 };
@@ -196,7 +193,7 @@ export class ChatTransport {
   }
 
   async post(request: ChatCompletionRequest): Promise<Response> {
-    const init: RequestInit & { dispatcher?: Agent | ProxyAgent } = {
+    const init: UndiciRequestInit = {
       method: "POST",
       headers: request.headers,
       body: request.body,
@@ -204,6 +201,6 @@ export class ChatTransport {
     };
     const dispatcher = this.dispatcherFor(request.budgetMs);
     if (dispatcher) init.dispatcher = dispatcher;
-    return await this.fetchImpl(request.url, init as Parameters<typeof undiciFetch>[1]);
+    return await this.fetchImpl(request.url, init);
   }
 }

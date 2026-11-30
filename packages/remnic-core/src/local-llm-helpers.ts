@@ -1,8 +1,8 @@
 import type { ResponseFormatJSONSchema } from "openai/resources/shared";
-import type { Agent } from "undici";
+import type { Agent, Response as UndiciResponse } from "undici";
 import { fetch as undiciFetch } from "undici";
 import { log } from "./logger.js";
-import { directProbeDispatcher, isInvalidDispatcherArg } from "./local-llm-transport.js";
+import { directProbeDispatcher } from "./local-llm-transport.js";
 import type { LocalLlmRequestPriority } from "./local-llm.js";
 
 export interface LocalLlmChatCompletionOptions {
@@ -185,15 +185,18 @@ export async function probeFetch(
     const init: RequestInit & { dispatcher?: Agent } = { signal: requestSignal, headers: options.headers };
     const dispatcher = directProbeDispatcher();
     if (dispatcher) init.dispatcher = dispatcher;
-    let response: globalThis.Response;
+    let response: UndiciResponse;
     try {
-      response = await fetch(url, init);
+      // SAFETY: the runtime Response exposes the ok/status/headers/json/text
+      // surface this function reads; only the constructor identity differs.
+      response = await fetch(url, init) as UndiciResponse;
     } catch (err) {
       // node >= 26 can reject a cross-undici `dispatcher` with
       // UND_ERR_INVALID_ARG; the bundled undici's fetch accepts it on every
       // supported Node, so the direct-mode probe still runs there.
-      if (!isInvalidDispatcherArg(err)) throw err;
-      response = await undiciFetch(url, init) as unknown as globalThis.Response;
+      // SAFETY: undici's InvalidArgumentError extends Error and carries a NodeJS.ErrnoException-style code.
+      if (!(err instanceof Error) || (err as NodeJS.ErrnoException).code !== "UND_ERR_INVALID_ARG") throw err;
+      response = await undiciFetch(url, init);
     }
     clearTimeout(timeout);
     if (!response.ok) {

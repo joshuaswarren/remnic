@@ -9,6 +9,7 @@ import {
   fetch as undiciFetch,
   getGlobalDispatcher,
   setGlobalDispatcher,
+  type RequestInit as UndiciRequestInit,
 } from "undici";
 
 import { LocalLlmClient } from "./local-llm.js";
@@ -95,13 +96,12 @@ function dispatcherOf(client: LocalLlmClient): Agent {
  */
 function clientWithSpyFetch(
   config: PluginConfig,
-  handler: (url: string, init: RequestInit & { dispatcher?: Agent }) => Promise<Response>,
+  handler: (url: string, init: UndiciRequestInit) => Promise<Response>,
 ): LocalLlmClient {
-  const fetchImpl = (async (url: string | URL | globalThis.Request, init?: unknown) =>
-    handler(
-      String(url),
-      (init ?? {}) as RequestInit & { dispatcher?: Agent },
-    )) as typeof undiciFetch;
+  // SAFETY: the handler matches undiciFetch's parameter shape; the alias only
+  // restores the function type TS widened across the closure boundary.
+  const fetchImpl = (async (url: string | URL | globalThis.Request, init?: UndiciRequestInit) =>
+    handler(String(url), init ?? {})) as typeof undiciFetch;
   const transport = new ChatTransport({ fetchImpl });
   return new LocalLlmClient(config, undefined, undefined, transport);
 }

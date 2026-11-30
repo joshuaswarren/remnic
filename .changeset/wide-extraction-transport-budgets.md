@@ -1,6 +1,7 @@
 ---
 "@remnic/core": patch
 ---
+Stability: stable
 
 local LLM: extraction calls no longer die at undici's 300s header budget on
 proxied hosts. When the standard egress-proxy environment variables name the
