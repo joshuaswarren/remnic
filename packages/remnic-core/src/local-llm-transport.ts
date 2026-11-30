@@ -1,5 +1,6 @@
 import {
   Agent,
+  MockAgent,
   ProxyAgent,
   fetch as undiciFetch,
   getGlobalDispatcher,
@@ -39,6 +40,22 @@ export type TransportRequestInit = Omit<RequestInit, "body" | "dispatcher"> & {
   body?: string;
   dispatcher?: Dispatcher;
 };
+
+/**
+ * True when `err` or its cause chain (node 26 wraps dispatch failures in
+ * TypeError("fetch failed")) carries undici's UND_ERR_INVALID_ARG — the
+ * runtime's rejection of a per-request dispatcher.
+ */
+export function isInvalidDispatcherArg(err: Error): boolean {
+  let current: unknown = err;
+  for (let depth = 0; current instanceof Error && depth < 5; depth += 1) {
+    // SAFETY: undici codes ride NodeJS.ErrnoException-style `code` and `cause` members.
+    const errno = current as NodeJS.ErrnoException;
+    if (errno.code === "UND_ERR_INVALID_ARG") return true;
+    current = errno.cause;
+  }
+  return false;
+}
 
 /**
  * Either wire response: the runtime's (global fetch) or undici's (the
@@ -145,7 +162,12 @@ export class ChatTransport {
    */
   dispatcherFor(budgetMs: number): Agent | ProxyAgent | undefined {
     const normalized = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : 0;
-    if (!isPlainPoolingAgent(getGlobalDispatcher()) && process.env.REMNIC_LOCAL_LLM_DIRECT !== "1") {
+    const installed = getGlobalDispatcher();
+    const custom = !isPlainPoolingAgent(installed);
+    // A MockAgent is a test transport: chaining a real ProxyAgent over it
+    // would bypass mock interception, so it is left alone with the rest.
+    const installedIsMock = custom && installed instanceof MockAgent;
+    if (custom && !installedIsMock && process.env.REMNIC_LOCAL_LLM_DIRECT !== "1") {
       const proxyUri = proxyUriFromEnv();
       if (proxyUri) {
         const key = `${proxyUri}|${normalized}`;
@@ -194,11 +216,11 @@ export class ChatTransport {
     try {
       return await fetch(request.url, init);
     } catch (err) {
-      // node >= 26 rejects a cross-undici `dispatcher` in the init with
-      // UND_ERR_INVALID_ARG; the bundled undici's fetch accepts the same
-      // init on every supported Node, so the widened budget still rides.
-      // SAFETY: undici's InvalidArgumentError extends Error and carries a NodeJS.ErrnoException-style code.
-      if (!(err instanceof Error) || (err as NodeJS.ErrnoException).code !== "UND_ERR_INVALID_ARG") throw err;
+      // node >= 26 wraps dispatch failures in TypeError("fetch failed"),
+      // so UND_ERR_INVALID_ARG can ride `err` or its cause chain; the
+      // bundled undici's fetch accepts the same init on every supported
+      // Node, so the widened budget still rides.
+      if (!(err instanceof Error) || !isInvalidDispatcherArg(err)) throw err;
       return await undiciFetch(request.url, init);
     }
   }

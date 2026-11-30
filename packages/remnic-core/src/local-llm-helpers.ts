@@ -1,7 +1,7 @@
 import type { ResponseFormatJSONSchema } from "openai/resources/shared";
 import { fetch as undiciFetch, type Response as UndiciResponse } from "undici";
 import { log } from "./logger.js";
-import { directProbeDispatcher, type TransportRequestInit } from "./local-llm-transport.js";
+import { directProbeDispatcher, isInvalidDispatcherArg, type TransportRequestInit } from "./local-llm-transport.js";
 import type { LocalLlmRequestPriority } from "./local-llm.js";
 
 export interface LocalLlmChatCompletionOptions {
@@ -188,11 +188,11 @@ export async function probeFetch(
     try {
       response = await fetch(url, init);
     } catch (err) {
-      // node >= 26 rejects a cross-undici `dispatcher` in the init with
-      // UND_ERR_INVALID_ARG; the bundled undici's fetch accepts the same
-      // init on every supported Node, so direct-mode probes still run there.
-      // SAFETY: undici's InvalidArgumentError extends Error and carries a NodeJS.ErrnoException-style code.
-      if (!(err instanceof Error) || (err as NodeJS.ErrnoException).code !== "UND_ERR_INVALID_ARG") throw err;
+      // node >= 26 wraps dispatch failures in TypeError("fetch failed"),
+      // so UND_ERR_INVALID_ARG can ride `err` or its cause chain; the
+      // bundled undici's fetch accepts the same init on every supported
+      // Node, so direct-mode probes still run there.
+      if (!(err instanceof Error) || !isInvalidDispatcherArg(err)) throw err;
       response = await undiciFetch(url, init);
     }
     clearTimeout(timeout);
