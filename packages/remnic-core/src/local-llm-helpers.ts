@@ -1,7 +1,8 @@
 import type { ResponseFormatJSONSchema } from "openai/resources/shared";
 import type { Agent } from "undici";
+import { fetch as undiciFetch } from "undici";
 import { log } from "./logger.js";
-import { directProbeDispatcher } from "./local-llm-transport.js";
+import { directProbeDispatcher, isInvalidDispatcherArg } from "./local-llm-transport.js";
 import type { LocalLlmRequestPriority } from "./local-llm.js";
 
 export interface LocalLlmChatCompletionOptions {
@@ -184,7 +185,16 @@ export async function probeFetch(
     const init: RequestInit & { dispatcher?: Agent } = { signal: requestSignal, headers: options.headers };
     const dispatcher = directProbeDispatcher();
     if (dispatcher) init.dispatcher = dispatcher;
-    const response = await fetch(url, init);
+    let response: globalThis.Response;
+    try {
+      response = await fetch(url, init);
+    } catch (err) {
+      // node >= 26 can reject a cross-undici `dispatcher` with
+      // UND_ERR_INVALID_ARG; the bundled undici's fetch accepts it on every
+      // supported Node, so the direct-mode probe still runs there.
+      if (!isInvalidDispatcherArg(err)) throw err;
+      response = await undiciFetch(url, init) as unknown as globalThis.Response;
+    }
     clearTimeout(timeout);
     if (!response.ok) {
       log.debug(`local LLM probe: ${url} returned HTTP ${response.status}`);

@@ -1,6 +1,56 @@
-import { Agent, getGlobalDispatcher } from "undici";
+import { Agent, ProxyAgent, fetch as undiciFetch, getGlobalDispatcher } from "undici";
 
 import { log } from "./logger.js";
+
+/**
+ * Transport floor for the extraction route (PAR-96 follow-up, wB1 root
+ * cause 2026-11-30): extraction completions routinely run past undici's
+ * default 300s header budget, and the generic `localLlmTimeoutMs` ceiling
+ * is sized for chat. The extraction operation's dispatcher budgets and its
+ * abort budget are floored at this value; the caller's own cancellation
+ * signal still ends the request early.
+ */
+export const EXTRACTION_MIN_TRANSPORT_BUDGET_MS = 900_000;
+
+/** The standard egress-proxy environment variables, in preference order. */
+function proxyUriFromEnv(): string | undefined {
+  return (
+    process.env.HTTPS_PROXY ??
+    process.env.https_proxy ??
+    process.env.HTTP_PROXY ??
+    process.env.http_proxy ??
+    undefined
+  );
+}
+
+export function isInvalidDispatcherArg(err: unknown): boolean {
+  if (typeof err !== "object" || err === null || !("code" in err)) return false;
+  return err.code === "UND_ERR_INVALID_ARG";
+}
+
+/**
+ * The default wire: the runtime's global fetch, which the #2148 fix and its
+ * canary pin. Newer runtimes (node 26) reject a cross-undici `dispatcher`
+ * in the init with UND_ERR_INVALID_ARG, so a dispatcher-carrying request
+ * that trips that falls back to the bundled undici's fetch, which accepts
+ * the dispatcher on every supported Node.
+ */
+const defaultChatFetch: typeof undiciFetch = async (url, init) => {
+  if (
+    !init ||
+    typeof init !== "object" ||
+    !("dispatcher" in init) ||
+    init.dispatcher === undefined
+  ) {
+    return await fetch(url, init);
+  }
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    if (!isInvalidDispatcherArg(err)) throw err;
+    return await undiciFetch(url, init);
+  }
+};
 
 /**
  * Wire transport for local LLM chat completions.
@@ -70,32 +120,69 @@ export class ChatTransport {
   private agent: Agent | null = null;
   private agentBudgetMs: number | null = null;
   private warnedAboutCustomDispatcher = false;
+  /** Chained proxy pool: the proxyline stays in the path with widened budgets. */
+  private proxyAgent: ProxyAgent | null = null;
+  private proxyKey: string | null = null;
+  /** Fetch implementation; injectable so tests can observe the dispatcher. */
+  private readonly fetchImpl: typeof undiciFetch;
+
+  constructor(options: { fetchImpl?: typeof undiciFetch } = {}) {
+    this.fetchImpl = options.fetchImpl ?? defaultChatFetch;
+  }
 
   /**
    * The widened pool, or `undefined` when the process installed its own
-   * transport that we must not displace.
+   * transport whose configuration we cannot safely mirror.
    *
    * A deployment can route the local endpoint through a process-wide
-   * dispatcher — a `ProxyAgent` for an HTTP proxy, or a custom
+   * dispatcher — an agent runtime's managed proxy ("proxyline") or a custom
    * connect/TLS/DNS dispatcher. Swapping in our own pool would bypass the
-   * proxy entirely and break the request, so those are left alone. A
-   * `MockAgent` is excluded by the same check, so test transports keep
-   * working. The trade-off is explicit: on those setups the 300s cap stands,
-   * because only the dispatcher's owner knows how to rebuild it.
+   * proxy entirely and break the request, so:
+   *
+   * - When the standard egress-proxy environment variables name a proxy,
+   *   we chain through it with the widened budgets (`ProxyAgent` over the
+   *   same URI): the proxy stays in the path and the extraction route's
+   *   budgets take effect. This is the wB1 root cause: the managed
+   *   proxyline dispatcher kept undici's 300s `headersTimeout`, so
+   *   extraction completions slower than five minutes died.
+   * - With no proxy environment to mirror, the dispatcher is left alone and
+   *   the 300s cap stands — only its owner knows how to rebuild it. The
+   *   trade-off is logged once.
+   * - `REMNIC_LOCAL_LLM_DIRECT=1` declares the local endpoint is reached
+   *   directly even though a global dispatcher exists; the widened direct
+   *   pool is used, bypassing the proxy.
+   *
+   * A `MockAgent` is excluded by the same check, so test transports keep
+   * working.
    */
-  dispatcherFor(budgetMs: number): Agent | undefined {
-    // REMNIC_LOCAL_LLM_DIRECT=1: the operator declares the local endpoint is reached directly even though the process installed a global dispatcher for other traffic (an agent runtime's managed proxy). Without it the 300s header cap stands silently on such hosts and every completion slower than five minutes dies with `fetch failed`. Off by default so deployments that must use a proxy keep it.
-    if (!isPlainPoolingAgent(getGlobalDispatcher()) && process.env.REMNIC_LOCAL_LLM_DIRECT !== "1") {
+  dispatcherFor(budgetMs: number): Agent | ProxyAgent | undefined {
+    const normalized = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : 0;
+    const custom = !isPlainPoolingAgent(getGlobalDispatcher());
+    if (custom && process.env.REMNIC_LOCAL_LLM_DIRECT !== "1") {
+      const proxyUri = proxyUriFromEnv();
+      if (proxyUri) {
+        const key = `${proxyUri}|${normalized}`;
+        if (this.proxyAgent && this.proxyKey === key) return this.proxyAgent;
+        void this.proxyAgent?.close().catch(() => {
+          /* pool teardown is best-effort */
+        });
+        this.proxyAgent = new ProxyAgent({
+          uri: proxyUri,
+          headersTimeout: normalized,
+          bodyTimeout: normalized,
+        });
+        this.proxyKey = key;
+        return this.proxyAgent;
+      }
       if (!this.warnedAboutCustomDispatcher) {
         this.warnedAboutCustomDispatcher = true;
         log.debug(
-          "local LLM: a custom global dispatcher is installed; leaving it in place. " +
+          "local LLM: a custom global dispatcher is installed and no proxy environment names it; leaving it in place. " +
             "localLlmTimeoutMs above that dispatcher's headersTimeout will not take effect.",
         );
       }
       return undefined;
     }
-    const normalized = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : 0;
     if (this.agent && this.agentBudgetMs === normalized) return this.agent;
     void this.agent?.close().catch(() => {
       /* pool teardown is best-effort */
@@ -109,7 +196,7 @@ export class ChatTransport {
   }
 
   async post(request: ChatCompletionRequest): Promise<Response> {
-    const init: RequestInit & { dispatcher?: Agent } = {
+    const init: RequestInit & { dispatcher?: Agent | ProxyAgent } = {
       method: "POST",
       headers: request.headers,
       body: request.body,
@@ -117,6 +204,6 @@ export class ChatTransport {
     };
     const dispatcher = this.dispatcherFor(request.budgetMs);
     if (dispatcher) init.dispatcher = dispatcher;
-    return await fetch(request.url, init);
+    return await this.fetchImpl(request.url, init as Parameters<typeof undiciFetch>[1]);
   }
 }

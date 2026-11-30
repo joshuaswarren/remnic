@@ -14,7 +14,7 @@ import {
 import { LocalLlmClient } from "./local-llm.js";
 import { probeFetch, type LocalLlmChatCompletionOptions } from "./local-llm-helpers.js";
 import { classifyAnalysisProviderError } from "./activity/timeline/analysis-provider.js";
-import { ChatTransport } from "./local-llm-transport.js";
+import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS } from "./local-llm-transport.js";
 import { initLogger, resetLogger } from "./logger.js";
 import type { PluginConfig } from "./types.js";
 
@@ -85,6 +85,25 @@ function dispatcherOf(client: LocalLlmClient): Agent {
   const agent = seam.chatTransport.dispatcherFor(seam.config.localLlmTimeoutMs);
   assert.ok(agent, "expected a widened pool under the default global dispatcher");
   return agent;
+}
+
+/**
+ * Test seam replacing the old globalThis.fetch stubs: the transport's fetch
+ * is now undici's own (so `init.dispatcher` is honored on every Node), and
+ * the client accepts the transport, so each stub becomes an injected handler
+ * over the same wire shape.
+ */
+function clientWithSpyFetch(
+  config: PluginConfig,
+  handler: (url: string, init: RequestInit & { dispatcher?: Agent }) => Promise<Response>,
+): LocalLlmClient {
+  const fetchImpl = (async (url: string | URL | globalThis.Request, init?: unknown) =>
+    handler(
+      String(url),
+      (init ?? {}) as RequestInit & { dispatcher?: Agent },
+    )) as typeof undiciFetch;
+  const transport = new ChatTransport({ fetchImpl });
+  return new LocalLlmClient(config, undefined, undefined, transport);
 }
 
 function undiciErrorCode(err: unknown): string | undefined {
@@ -187,19 +206,17 @@ async function startTricklingBodyServer(chunkIntervalMs: number, status = 200): 
   };
 }
 
-test("chat completion passes an undici dispatcher to fetch", async () => {
-  const original = globalThis.fetch;
+test("chat completion passes an undici dispatcher to its fetch", async () => {
   let seenDispatcher: unknown;
-  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
-    seenDispatcher = dispatcherOfInit(init);
+  const client = clientWithSpyFetch(createConfig(), async (_url, init) => {
+    seenDispatcher = init.dispatcher;
     return new Response(
       JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
       { status: 200, headers: { "content-type": "application/json" } },
     );
-  }) as typeof fetch;
+  });
 
   try {
-    const client = new LocalLlmClient(createConfig());
     primeClient(client);
     const result = await client.chatCompletion([
       { role: "user", content: "hello" },
@@ -210,20 +227,17 @@ test("chat completion passes an undici dispatcher to fetch", async () => {
       "chat fetch must carry an undici Agent so headersTimeout tracks localLlmTimeoutMs",
     );
   } finally {
-    globalThis.fetch = original;
+    await dispatcherOf(client).close();
   }
 });
 
 /** finish_reason must land on the failureDiag object the caller handed in, not only on the return value — the extraction diagnostic reads it there after a null or unusable reply. */
 test("failureDiag carries the completion's finish_reason (issue #3387)", { concurrency: false }, async () => {
-  const original = globalThis.fetch;
-  // SAFETY: the stub satisfies the only fetch call this client makes.
-  globalThis.fetch = (async () =>
+  const client = clientWithSpyFetch(createConfig(), async () =>
     new Response(JSON.stringify({ choices: [{ message: { content: "partial" }, finish_reason: "length" }] }), {
       status: 200,
       headers: { "content-type": "application/json" },
-    })) as typeof fetch;
-  const client = new LocalLlmClient(createConfig());
+    }));
 
   try {
     primeClient(client);
@@ -232,7 +246,6 @@ test("failureDiag carries the completion's finish_reason (issue #3387)", { concu
     assert.equal(result?.content, "partial");
     assert.equal(options.failureDiag?.finishReason, "length");
   } finally {
-    globalThis.fetch = original;
     await dispatcherOf(client).close();
   }
 });
@@ -361,12 +374,11 @@ test("the request budget covers a trickling response body", async () => {
 });
 
 test("caller abort during body consumption remains cancellation for an arbitrary reason", async () => {
-  const original = globalThis.fetch;
   const caller = new AbortController();
   let calls = 0;
-  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+  const client = clientWithSpyFetch(createConfig({ localLlmRetry5xxCount: 2 }), async (_url, init) => {
     calls += 1;
-    const signal = init?.signal;
+    const signal = init.signal;
     assert.ok(signal);
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -378,9 +390,8 @@ test("caller abort during body consumption remains cancellation for an arbitrary
       status: 200,
       headers: { "content-type": "application/json" },
     });
-  }) as typeof fetch;
+  });
 
-  const client = new LocalLlmClient(createConfig({ localLlmRetry5xxCount: 2 }));
   try {
     primeClient(client);
     const result = await client.chatCompletion(
@@ -391,7 +402,6 @@ test("caller abort during body consumption remains cancellation for an arbitrary
     assert.equal(calls, 1);
     assert.equal(clientIsAvailable(client), true);
   } finally {
-    globalThis.fetch = original;
     await dispatcherOf(client).close();
   }
 });
@@ -425,31 +435,29 @@ test("a timed-out 400 body is accounted once and enters cooldown", async () => {
 });
 
 test("a truncated 503 body retains the configured retry", async () => {
-  const original = globalThis.fetch;
   const encoder = new TextEncoder();
   let calls = 0;
-  globalThis.fetch = (async () => {
-    calls += 1;
-    if (calls === 1) {
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(encoder.encode('{"error":'));
-          controller.error(new TypeError("terminated"));
-        },
-      });
-      return new Response(body, {
-        status: 503,
-        headers: { "content-type": "application/json" },
-      });
-    }
-    return new Response(
-      JSON.stringify({ choices: [{ message: { content: "retry succeeded" } }] }),
-      { status: 200, headers: { "content-type": "application/json" } },
-    );
-  }) as typeof fetch;
-
-  const client = new LocalLlmClient(
+  const client = clientWithSpyFetch(
     createConfig({ localLlmRetry5xxCount: 1, localLlmRetryBackoffMs: 1 }),
+    async () => {
+      calls += 1;
+      if (calls === 1) {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('{"error":'));
+            controller.error(new TypeError("terminated"));
+          },
+        });
+        return new Response(body, {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "retry succeeded" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
   );
   try {
     primeClient(client);
@@ -459,27 +467,39 @@ test("a truncated 503 body retains the configured retry", async () => {
     assert.equal(result?.content, "retry succeeded");
     assert.equal(calls, 2);
   } finally {
-    globalThis.fetch = original;
     await dispatcherOf(client).close();
   }
 });
 
-test("a process-wide custom dispatcher is left in place", async () => {
+test("a process-wide custom dispatcher with no proxy environment is left in place", async () => {
   // A deployment may reach the local endpoint only through a ProxyAgent (or
   // another custom connect/TLS/DNS transport) installed with
-  // setGlobalDispatcher. Swapping in our own pool would bypass it and break
-  // the request outright, so the widened pool must stand down.
+  // setGlobalDispatcher, where no standard proxy environment variable names
+  // the route. Swapping in our own pool would bypass it and break the
+  // request outright, so the widened pool must stand down (and log once).
   const original = getGlobalDispatcher();
   const proxy = new ProxyAgent("http://127.0.0.1:9");
+  const priorHttps = process.env.HTTPS_PROXY;
+  const priorNoProxyHttps = process.env.https_proxy;
+  const priorHttp = process.env.HTTP_PROXY;
+  const priorNoProxyHttp = process.env.http_proxy;
+  delete process.env.HTTPS_PROXY;
+  delete process.env.https_proxy;
+  delete process.env.HTTP_PROXY;
+  delete process.env.http_proxy;
   try {
     setGlobalDispatcher(proxy);
     const transport = new ChatTransport();
     assert.equal(
       transport.dispatcherFor(900_000),
       undefined,
-      "must not displace a non-Agent global dispatcher",
+      "must not displace a non-Agent global dispatcher it cannot mirror",
     );
   } finally {
+    if (priorHttps !== undefined) process.env.HTTPS_PROXY = priorHttps;
+    if (priorNoProxyHttps !== undefined) process.env.https_proxy = priorNoProxyHttps;
+    if (priorHttp !== undefined) process.env.HTTP_PROXY = priorHttp;
+    if (priorNoProxyHttp !== undefined) process.env.http_proxy = priorNoProxyHttp;
     setGlobalDispatcher(original);
     await proxy.close();
   }
@@ -488,6 +508,36 @@ test("a process-wide custom dispatcher is left in place", async () => {
   const restored = new ChatTransport().dispatcherFor(900_000);
   assert.ok(restored);
   await restored.close();
+});
+
+test("the proxyline dispatcher is chained with the widened budgets when the proxy environment names it", async () => {
+  // wB1 root cause (2026-11-30): an agent runtime's managed proxy dispatcher
+  // ("proxyline") kept undici's 300s headersTimeout, so Spark extraction
+  // calls over five minutes died. When the standard egress-proxy variables
+  // name the route, the transport chains a ProxyAgent over the SAME proxy
+  // with the route's budgets - the proxy stays in the path and the budgets
+  // take effect.
+  const original = getGlobalDispatcher();
+  const proxy = new ProxyAgent("http://127.0.0.1:9");
+  const priorHttps = process.env.HTTPS_PROXY;
+  try {
+    setGlobalDispatcher(proxy);
+    process.env.HTTPS_PROXY = "http://127.0.0.1:9";
+    const transport = new ChatTransport();
+    const chained = transport.dispatcherFor(900_000);
+    assert.ok(
+      chained instanceof ProxyAgent,
+      "a named proxy environment must produce a chained ProxyAgent, not undefined",
+    );
+    const again = transport.dispatcherFor(900_000);
+    assert.equal(again, chained, "the chained proxy pool is cached per proxy+budget");
+    await chained.close();
+  } finally {
+    if (priorHttps !== undefined) process.env.HTTPS_PROXY = priorHttps;
+    else delete process.env.HTTPS_PROXY;
+    setGlobalDispatcher(original);
+    await proxy.close();
+  }
 });
 
 test("an explicit opt-in widens the pool even when a custom global dispatcher is installed", async () => {
@@ -554,19 +604,18 @@ test("REMNIC_LOCAL_LLM_DIRECT=1 also sends availability probes around a global p
 });
 
 test("aborting during a retry backoff stops the local request lane", async () => {
-  const original = globalThis.fetch;
   const abortController = new AbortController();
   let calls = 0;
-  globalThis.fetch = (async () => {
-    calls += 1;
-    setTimeout(() => abortController.abort(new Error("deadline")), 10);
-    return new Response("temporary failure", { status: 503 });
-  }) as typeof fetch;
+  const client = clientWithSpyFetch(
+    createConfig({ localLlmRetry5xxCount: 2, localLlmRetryBackoffMs: 5_000 }),
+    async () => {
+      calls += 1;
+      setTimeout(() => abortController.abort(new Error("deadline")), 10);
+      return new Response("temporary failure", { status: 503 });
+    },
+  );
 
   try {
-    const client = new LocalLlmClient(
-      createConfig({ localLlmRetry5xxCount: 2, localLlmRetryBackoffMs: 5_000 }),
-    );
     primeClient(client);
     const result = await client.chatCompletion(
       [{ role: "user", content: "extract facts" }],
@@ -575,7 +624,7 @@ test("aborting during a retry backoff stops the local request lane", async () =>
     assert.equal(result, null);
     assert.equal(calls, 1);
   } finally {
-    globalThis.fetch = original;
+    await dispatcherOf(client).close();
   }
 });
 
@@ -602,7 +651,6 @@ test("availability probes stop after the caller aborts", async () => {
 });
 
 test("sensitive local requests do not log provider error bodies", { concurrency: false }, async () => {
-  const original = globalThis.fetch;
   const privateMarker = "private-local-support-note-must-not-log";
   const privateStatusText = "private-provider-status-must-not-log";
   const lines: string[] = [];
@@ -616,13 +664,12 @@ test("sensitive local requests do not log provider error bodies", { concurrency:
     true,
     { timestamps: false },
   );
-  globalThis.fetch = (async () =>
+  const client = clientWithSpyFetch(createConfig(), async () =>
     new Response(JSON.stringify({ error: { message: privateMarker } }), {
       status: 400,
       statusText: privateStatusText,
       headers: { "content-type": "application/json" },
-    })) as typeof fetch;
-  const client = new LocalLlmClient(createConfig());
+    }));
 
   try {
     primeClient(client);
@@ -636,20 +683,17 @@ test("sensitive local requests do not log provider error bodies", { concurrency:
     assert.equal(lines.join("\n").includes(privateMarker), false);
     assert.equal(lines.join("\n").includes(privateStatusText), false);
   } finally {
-    globalThis.fetch = original;
     resetLogger();
     await dispatcherOf(client).close();
   }
 });
 
 test("failureDiag preserves a 429 rate-limit failure cause (issue #2891)", { concurrency: false }, async () => {
-  const original = globalThis.fetch;
-  globalThis.fetch = (async () =>
+  const client = clientWithSpyFetch(createConfig(), async () =>
     new Response(JSON.stringify({ error: { message: "rate limit exceeded" } }), {
       status: 429,
       headers: { "content-type": "application/json" },
-    })) as typeof fetch;
-  const client = new LocalLlmClient(createConfig());
+    }));
 
   try {
     primeClient(client);
@@ -666,7 +710,57 @@ test("failureDiag preserves a 429 rate-limit failure cause (issue #2891)", { con
     assert.equal("status" in lastError ? lastError.status : undefined, 429);
     assert.equal(classifyAnalysisProviderError(lastError), "rate_limited");
   } finally {
-    globalThis.fetch = original;
     await dispatcherOf(client).close();
   }
+});
+
+test("the extraction route floors its transport and abort budgets at nine minutes", async () => {
+  // Integration note (same as above): the behavior under test is undici's
+  // wall-clock headersTimeout and the route's abort timer, which fake timers
+  // cannot drive. The delay is scaled down from production's "301s+ dies":
+  // localLlmTimeoutMs is 300ms, the response head lands at 2.5s — past the
+  // generic budget, inside the extraction floor's nine minutes.
+  const server = await startSlowHeaderServer(2_500);
+  try {
+    const config = createConfig({ localLlmUrl: server.url, localLlmTimeoutMs: 300 });
+
+    const generic = new LocalLlmClient(config);
+    primeClient(generic);
+    const genericStartedAt = Date.now();
+    assert.equal(
+      await generic.chatCompletion([{ role: "user", content: "extract facts" }]),
+      null,
+      "without the extraction operation the 300ms route budget still applies",
+    );
+    const genericElapsed = Date.now() - genericStartedAt;
+    assert.ok(
+      genericElapsed < 2_000,
+      `the non-extraction route must abort near its 300ms budget; elapsed ${genericElapsed}ms`,
+    );
+    await dispatcherOf(generic).close();
+
+    const extraction = new LocalLlmClient(config);
+    primeClient(extraction);
+    const extractionStartedAt = Date.now();
+    const result = await extraction.chatCompletion(
+      [{ role: "user", content: "extract facts" }],
+      { operation: "extraction" },
+    );
+    assert.equal(result?.content, "slow but complete", "the extraction floor lets the slow completion finish");
+    const extractionElapsed = Date.now() - extractionStartedAt;
+    assert.ok(
+      extractionElapsed >= 2_500,
+      `the extraction call must survive past the generic budget; elapsed ${extractionElapsed}ms`,
+    );
+    await dispatcherOf(extraction).close();
+  } finally {
+    await server.close();
+  }
+});
+
+test("the extraction transport floor is nine minutes, well past undici's 300s default", () => {
+  // The wB1 root cause died at undici's 300s default and at the 300s-class
+  // generic budgets; the floor must clear 301s with room to spare.
+  assert.equal(EXTRACTION_MIN_TRANSPORT_BUDGET_MS, 900_000);
+  assert.ok(EXTRACTION_MIN_TRANSPORT_BUDGET_MS >= 301_000);
 });

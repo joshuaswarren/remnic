@@ -8,7 +8,7 @@ import type { ModelRegistry } from "./model-registry.js";
 import { launchProcessSync } from "./runtime/child-process.js";
 import { mergeEnv, readEnvVar } from "./runtime/env.js";
 import { resolveLocalLlmCapabilities, resolvePipelineProcessingCapabilities } from "./capabilities.js";
-import { ChatTransport } from "./local-llm-transport.js";
+import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS } from "./local-llm-transport.js";
 import { LocalLlmRateLimitSession, resolveRateLimitSettings, isTerminalLocalLlmProxyPoolError } from "./local-llm-rate-limit.js";
 import {
   extractNonRecoverableBackendReason,
@@ -200,15 +200,21 @@ export class LocalLlmClient {
   private queueDrainScheduled: boolean = false;
   private static readonly HEALTH_CHECK_INTERVAL_MS = 60000; // 1 minute
   private static readonly LMS_CACHE_INTERVAL_MS = 30000; // 30 seconds
-  private readonly chatTransport = new ChatTransport();
+  private readonly chatTransport: ChatTransport;
   /** Orchestrator-owned stop signal: aborts every in-flight and queued
    *  request (and their retry backoffs) the moment teardown begins. */
   private readonly shutdownSignal: AbortSignal | undefined;
 
-  constructor(config: PluginConfig, modelRegistry?: ModelRegistry, shutdownSignal?: AbortSignal) {
+  constructor(
+    config: PluginConfig,
+    modelRegistry?: ModelRegistry,
+    shutdownSignal?: AbortSignal,
+    chatTransport?: ChatTransport,
+  ) {
     this.config = config;
     this.modelRegistry = modelRegistry;
     this.shutdownSignal = shutdownSignal;
+    this.chatTransport = chatTransport ?? new ChatTransport();
   }
 
   /**
@@ -952,10 +958,27 @@ export class LocalLlmClient {
       // Avoid logging request bodies by default (can contain sensitive user content).
       log.debug(`local LLM: request body length=${requestBodyJson.length}`);
 
-      const effectiveTimeoutMs =
+      // The extraction route owns a transport floor: extraction completions
+      // routinely run past the generic `localLlmTimeoutMs` ceiling (wB1 root
+      // cause 2026-11-30 — undici's 300s headersTimeout killed every call
+      // over five minutes), so both the abort budget and the dispatcher
+      // budgets are floored at EXTRACTION_MIN_TRANSPORT_BUDGET_MS there.
+      // The caller's own cancellation signal still ends the request early.
+      const routeFloorMs =
+        operation === "extraction" ? EXTRACTION_MIN_TRANSPORT_BUDGET_MS : 0;
+      const operatorBudgetMs =
         typeof options.timeoutMs === "number"
-          ? Math.min(this.config.localLlmTimeoutMs, options.timeoutMs)
+          ? options.timeoutMs
           : this.config.localLlmTimeoutMs;
+      const effectiveTimeoutMs = routeFloorMs
+        ? Math.max(
+            Math.min(this.config.localLlmTimeoutMs, operatorBudgetMs),
+            routeFloorMs,
+          )
+        : Math.min(this.config.localLlmTimeoutMs, operatorBudgetMs);
+      const transportBudgetMs = routeFloorMs
+        ? Math.max(this.config.localLlmTimeoutMs, routeFloorMs)
+        : this.config.localLlmTimeoutMs;
       const maxAttempts = 1 + Math.max(0, this.config.localLlmRetry5xxCount);
       // COS-447: rate-limit responses (429/503/408, LiteLLM cooldown) get
       // their own retry budget with exponential full-jitter backoff, and a
@@ -1003,7 +1026,7 @@ export class LocalLlmClient {
           headers: this.buildRequestHeaders(routingHeaders),
           body: bodyJson,
           signal: attemptAbort.signal,
-          budgetMs: this.config.localLlmTimeoutMs,
+          budgetMs: transportBudgetMs,
         });
         try {
           response = await postAttempt(requestBodyJson);
