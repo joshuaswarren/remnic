@@ -1748,6 +1748,8 @@ test("chunked extraction splits an oversized claim across sequential calls, keep
         questions: [],
       };
     });
+    // SAFETY: the literal carries the fields BufferTurn requires (role,
+    // content, timestamp); makeTurns uses the same assertion shape.
     const turns = Array.from({ length: 4 }, (_, i) => ({
       role: "user",
       content: `${"x".repeat(2400)}:${i}`,
@@ -1781,6 +1783,8 @@ test("chunked extraction keeps the single-call failure surface when a chunk fail
         ? failureResult("provider_retryable")
         : successResult();
     });
+    // SAFETY: the literal carries the fields BufferTurn requires (role,
+    // content, timestamp); makeTurns uses the same assertion shape.
     const turns = Array.from({ length: 3 }, (_, i) => ({
       role: "user",
       content: "y".repeat(3000) + `${i}`,
