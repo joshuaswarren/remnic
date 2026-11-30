@@ -8,7 +8,7 @@ import type { ModelRegistry } from "./model-registry.js";
 import { launchProcessSync } from "./runtime/child-process.js";
 import { mergeEnv, readEnvVar } from "./runtime/env.js";
 import { resolveLocalLlmCapabilities, resolvePipelineProcessingCapabilities } from "./capabilities.js";
-import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS, type ChatWireResponse } from "./local-llm-transport.js";
+import { ChatTransport, routeBudgets, type ChatWireResponse } from "./local-llm-transport.js";
 import { LocalLlmRateLimitSession, resolveRateLimitSettings, isTerminalLocalLlmProxyPoolError } from "./local-llm-rate-limit.js";
 import {
   extractNonRecoverableBackendReason,
@@ -952,27 +952,9 @@ export class LocalLlmClient {
       // Avoid logging request bodies by default (can contain sensitive user content).
       log.debug(`local LLM: request body length=${requestBodyJson.length}`);
 
-      // The extraction route owns a transport floor: extraction completions
-      // routinely run past the generic `localLlmTimeoutMs` ceiling (wB1 root
-      // cause 2026-11-30 — undici's 300s headersTimeout killed every call
-      // over five minutes), so both the abort budget and the dispatcher
-      // budgets are floored at EXTRACTION_MIN_TRANSPORT_BUDGET_MS there.
-      // The caller's own cancellation signal still ends the request early.
-      const routeFloorMs =
-        operation === "extraction" ? EXTRACTION_MIN_TRANSPORT_BUDGET_MS : 0;
-      const operatorBudgetMs =
-        typeof options.timeoutMs === "number"
-          ? options.timeoutMs
-          : this.config.localLlmTimeoutMs;
-      const effectiveTimeoutMs = routeFloorMs
-        ? Math.max(
-            Math.min(this.config.localLlmTimeoutMs, operatorBudgetMs),
-            routeFloorMs,
-          )
-        : Math.min(this.config.localLlmTimeoutMs, operatorBudgetMs);
-      const transportBudgetMs = routeFloorMs
-        ? Math.max(this.config.localLlmTimeoutMs, routeFloorMs)
-        : this.config.localLlmTimeoutMs;
+      // Extraction floors its route budgets at nine minutes (wB1 root cause
+      // 2026-11-30); the sizing lives with the transport budgets.
+      const { effectiveTimeoutMs, transportBudgetMs } = routeBudgets(operation, this.config.localLlmTimeoutMs, options.timeoutMs);
       const maxAttempts = 1 + Math.max(0, this.config.localLlmRetry5xxCount);
       // COS-447: rate-limit responses (429/503/408, LiteLLM cooldown) get
       // their own retry budget with exponential full-jitter backoff, and a

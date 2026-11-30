@@ -20,6 +20,34 @@ import { log } from "./logger.js";
  */
 export const EXTRACTION_MIN_TRANSPORT_BUDGET_MS = 900_000;
 
+/**
+ * Route-sized budgets: the generic ceiling is `min(ceiling, operator)`,
+ * except the extraction route, whose abort and dispatcher budgets are
+ * floored at EXTRACTION_MIN_TRANSPORT_BUDGET_MS (extraction completions
+ * routinely outlast chat-sized budgets; wB1 root cause 2026-11-30).
+ */
+export interface RouteBudgets {
+  effectiveTimeoutMs: number;
+  transportBudgetMs: number;
+}
+
+export function routeBudgets(
+  operation: string,
+  ceilingMs: number,
+  operatorMs?: number,
+): RouteBudgets {
+  const routeFloorMs =
+    operation === "extraction" ? EXTRACTION_MIN_TRANSPORT_BUDGET_MS : 0;
+  const operatorBudgetMs = operatorMs ?? ceilingMs;
+  const effectiveTimeoutMs = routeFloorMs
+    ? Math.max(Math.min(ceilingMs, operatorBudgetMs), routeFloorMs)
+    : Math.min(ceilingMs, operatorBudgetMs);
+  const transportBudgetMs = routeFloorMs
+    ? Math.max(ceilingMs, routeFloorMs)
+    : ceilingMs;
+  return { effectiveTimeoutMs, transportBudgetMs };
+}
+
 /** The standard egress-proxy environment variables, in preference order. */
 function proxyUriFromEnv(): string | undefined {
   return (
