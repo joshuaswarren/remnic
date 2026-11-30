@@ -83,9 +83,12 @@ function dispatcherOf(client: LocalLlmClient): Agent {
     chatTransport: ChatTransport;
     config: PluginConfig;
   };
-  const agent = seam.chatTransport.dispatcherFor(seam.config.localLlmTimeoutMs);
-  assert.ok(agent, "expected a widened pool under the default global dispatcher");
-  return agent;
+  const dispatcher = seam.chatTransport.dispatcherFor(seam.config.localLlmTimeoutMs);
+  assert.ok(
+    dispatcher instanceof Agent,
+    "expected a widened pool under the default global dispatcher",
+  );
+  return dispatcher;
 }
 
 /**
