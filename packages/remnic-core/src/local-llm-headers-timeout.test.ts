@@ -5,6 +5,7 @@ import test from "node:test";
 
 import {
   Agent,
+  EnvHttpProxyAgent,
   ProxyAgent,
   fetch as undiciFetch,
   getGlobalDispatcher,
@@ -14,7 +15,7 @@ import {
 import { LocalLlmClient } from "./local-llm.js";
 import { probeFetch, type LocalLlmChatCompletionOptions } from "./local-llm-helpers.js";
 import { classifyAnalysisProviderError } from "./activity/timeline/analysis-provider.js";
-import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS } from "./local-llm-transport.js";
+import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS, routeBudgets } from "./local-llm-transport.js";
 import { initLogger, resetLogger } from "./logger.js";
 import type { PluginConfig } from "./types.js";
 
@@ -677,8 +678,8 @@ test("the proxyline dispatcher is chained with the widened budgets when the prox
     const transport = new ChatTransport();
     const chained = transport.dispatcherFor(900_000);
     assert.ok(
-      chained instanceof ProxyAgent,
-      "a named proxy environment must produce a chained ProxyAgent, not undefined",
+      chained instanceof EnvHttpProxyAgent,
+      "a named proxy environment must produce a chained EnvHttpProxyAgent, not undefined",
     );
     const again = transport.dispatcherFor(900_000);
     assert.equal(again, chained, "the chained proxy pool is cached per proxy+budget");
@@ -693,49 +694,23 @@ test("the proxyline dispatcher is chained with the widened budgets when the prox
   }
 });
 
-test("the extraction route floors its transport and abort budgets at nine minutes", async () => {
-  // Integration note (the file header): the behavior under test is undici's
-  // wall-clock headersTimeout and the route's abort timer, which fake timers
-  // cannot drive. The delay is scaled down from production's "301s+ dies":
-  // localLlmTimeoutMs is 300ms, the response head lands at 2.5s — past the
-  // generic budget, inside the extraction floor's nine minutes.
-  const server = await startSlowHeaderServer(2_500);
-  try {
-    const config = createConfig({ localLlmUrl: server.url, localLlmTimeoutMs: 300 });
-
-    const generic = new LocalLlmClient(config);
-    primeClient(generic);
-    const genericStartedAt = Date.now();
-    assert.equal(
-      await generic.chatCompletion([{ role: "user", content: "extract facts" }]),
-      null,
-      "without the extraction operation the 300ms route budget still applies",
-    );
-    const genericElapsed = Date.now() - genericStartedAt;
-    assert.ok(
-      genericElapsed < 2_000,
-      `the non-extraction route must abort near its 300ms budget; elapsed ${genericElapsed}ms`,
-    );
-
-    const extraction = new LocalLlmClient(config);
-    primeClient(extraction);
-    const extractionStartedAt = Date.now();
-    const result = await extraction.chatCompletion(
-      [{ role: "user", content: "extract facts" }],
-      { operation: "extraction" },
-    );
-    assert.equal(result?.content, "slow but complete", "the extraction floor lets the slow completion finish");
-    const extractionElapsed = Date.now() - extractionStartedAt;
-    assert.ok(
-      extractionElapsed >= 2_500,
-      `the extraction call must survive past the generic budget; elapsed ${extractionElapsed}ms`,
-    );
-  } finally {
-    await server.close();
-  }
+test("the extraction route floors the dispatcher budget at fifteen minutes and leaves the abort budget to the operator", () => {
+  // The wB1/B1 review: the floor widens ONLY the transport's inactivity
+  // budgets (a proxyline host's 300s dispatcher cap must not dead-letter a
+  // longer configured budget); the operator's localLlmTimeoutMs still bounds
+  // the call through the abort signal (the drain engine's contract).
+  const floored = routeBudgets("extraction", 300, undefined);
+  assert.equal(floored.effectiveTimeoutMs, 300, "the abort budget stays the operator's");
+  assert.equal(floored.transportBudgetMs, EXTRACTION_MIN_TRANSPORT_BUDGET_MS, "the dispatcher budget carries the floor");
+  const explicit = routeBudgets("extraction", 600_000, 30_000);
+  assert.equal(explicit.effectiveTimeoutMs, 30_000, "an explicit operator timeout stays clamped by the ceiling");
+  assert.equal(explicit.transportBudgetMs, EXTRACTION_MIN_TRANSPORT_BUDGET_MS);
+  const other = routeBudgets("chat", 300, undefined);
+  assert.equal(other.effectiveTimeoutMs, 300);
+  assert.equal(other.transportBudgetMs, 300, "other routes keep the generic ceiling");
 });
 
-test("the extraction transport floor is nine minutes, well past undici's 300s default", () => {
+test("the extraction transport floor is fifteen minutes, well past undici's 300s default", () => {
   // The wB1 root cause died at undici's 300s default and at the 300s-class
   // generic budgets; the floor must clear 301s with room to spare.
   assert.equal(EXTRACTION_MIN_TRANSPORT_BUDGET_MS, 900_000);

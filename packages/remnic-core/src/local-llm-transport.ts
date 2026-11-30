@@ -1,7 +1,7 @@
 import {
   Agent,
+  EnvHttpProxyAgent,
   MockAgent,
-  ProxyAgent,
   fetch as undiciFetch,
   getGlobalDispatcher,
   type Dispatcher,
@@ -39,9 +39,10 @@ export function routeBudgets(
   const routeFloorMs =
     operation === "extraction" ? EXTRACTION_MIN_TRANSPORT_BUDGET_MS : 0;
   const operatorBudgetMs = operatorMs ?? ceilingMs;
-  const effectiveTimeoutMs = routeFloorMs
-    ? Math.max(Math.min(ceilingMs, operatorBudgetMs), routeFloorMs)
-    : Math.min(ceilingMs, operatorBudgetMs);
+  // The operator's budget (the signal's ceiling) bounds the call; the floor
+  // widens only the transport's inactivity budgets, so a proxyline host's
+  // 300s dispatcher cap cannot dead-letter a longer configured budget.
+  const effectiveTimeoutMs = Math.min(ceilingMs, operatorBudgetMs);
   const transportBudgetMs = routeFloorMs
     ? Math.max(ceilingMs, routeFloorMs)
     : ceilingMs;
@@ -161,7 +162,7 @@ export class ChatTransport {
   private agentBudgetMs: number | null = null;
   private warnedAboutCustomDispatcher = false;
   /** Chained proxy pool: the proxyline stays in the path with widened budgets. */
-  private proxyAgent: ProxyAgent | null = null;
+  private proxyAgent: EnvHttpProxyAgent | null = null;
   private proxyKey: string | null = null;
 
   /**
@@ -188,23 +189,23 @@ export class ChatTransport {
    * A `MockAgent` is excluded by the same check, so test transports keep
    * working.
    */
-  dispatcherFor(budgetMs: number): Agent | ProxyAgent | undefined {
+  dispatcherFor(budgetMs: number): Agent | EnvHttpProxyAgent | undefined {
     const normalized = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : 0;
     const installed = getGlobalDispatcher();
     const custom = !isPlainPoolingAgent(installed);
-    // A MockAgent is a test transport: chaining a real ProxyAgent over it
-    // would bypass mock interception, so it is left alone with the rest.
+    // A MockAgent is a test transport: it is left in place like any other
+    // dispatcher the transport cannot mirror.
     const installedIsMock = custom && installed instanceof MockAgent;
-    if (custom && !installedIsMock && process.env.REMNIC_LOCAL_LLM_DIRECT !== "1") {
-      const proxyUri = proxyUriFromEnv();
+    if (custom && process.env.REMNIC_LOCAL_LLM_DIRECT !== "1") {
+      const proxyUri = installedIsMock ? undefined : proxyUriFromEnv();
       if (proxyUri) {
         const key = `${proxyUri}|${normalized}`;
         if (this.proxyAgent && this.proxyKey === key) return this.proxyAgent;
         void this.proxyAgent?.close().catch(() => {
           /* pool teardown is best-effort */
         });
-        this.proxyAgent = new ProxyAgent({
-          uri: proxyUri,
+        // EnvHttpProxyAgent keeps NO_PROXY and per-protocol proxy selection.
+        this.proxyAgent = new EnvHttpProxyAgent({
           headersTimeout: normalized,
           bodyTimeout: normalized,
         });
