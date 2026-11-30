@@ -1,6 +1,6 @@
 import type { BufferTurn, ExtractionFailureClass, ExtractionResult, MetaState, PluginConfig } from "../types.js";
 import type { StorageManager } from "../index.js";
-import { resolveRecallEnhancementCapabilities } from "../capabilities.js";
+import { resolveMemoryLifecycleCapabilities, resolveRecallEnhancementCapabilities } from "../capabilities.js";
 import { log } from "../logger.js";
 import type { ExtractionRunResult } from "./extraction-run.js";
 import type { ExtractionEngine } from "../extraction.js";
@@ -439,13 +439,19 @@ export async function extractChunkedExtraction(
     questions: [],
   };
   const entityNames = [...existingEntities];
+  let skippedReason: ExtractionResult["extractionSkippedReason"];
+  let providerCalls = 0;
   for (const chunk of chunks) {
     const part = await engine.extract(chunk, entityNames, signal);
     // A provider failure keeps the single-call surface so the run stays
     // retryable under the no-drop contract; a per-chunk prefilter skip is
     // not a failure — later chunks can still carry real facts.
     if (part.extractionFailure) return part;
-    if (part.extractionSkippedReason) continue;
+    if (part.extractionSkippedReason) {
+      skippedReason ??= part.extractionSkippedReason;
+      continue;
+    }
+    providerCalls += 1;
     merged.facts.push(...part.facts);
     merged.profileUpdates.push(...part.profileUpdates);
     merged.entities.push(...part.entities);
@@ -455,10 +461,19 @@ export async function extractChunkedExtraction(
     }
     merged.identityReflection ??= part.identityReflection;
     merged.episodeTitle ??= part.episodeTitle;
-    merged.sourceConnector ??= part.sourceConnector;
     // Entity names found in earlier chunks flow into later calls so the
     // LLM reuses them instead of inventing variants.
     entityNames.push(...part.entities.map((entity) => entity.name));
+  }
+  // The connector must derive from the whole claim, not the first chunk —
+  // a mixed claim resolves to no connector, same as one call over the set.
+  if (resolveMemoryLifecycleCapabilities(config).extractionScopeClassification) {
+    merged.sourceConnector = deriveSourceConnector(turns);
+  }
+  // Every chunk prefiltered: no provider call happened — keep the skip
+  // reason so the caller does not record provider success on a silent batch.
+  if (providerCalls === 0 && skippedReason) {
+    merged.extractionSkippedReason = skippedReason;
   }
   log.debug(
     `extraction chunked: ${turns.length} turns across ${chunks.length} calls (budget ${budget} chars)`,
