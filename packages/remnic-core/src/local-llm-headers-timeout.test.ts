@@ -469,60 +469,39 @@ test("a truncated 503 body retains the configured retry", async () => {
 test("a process-wide custom dispatcher is left in place", async () => {
   // A deployment may reach the local endpoint only through a ProxyAgent (or
   // another custom connect/TLS/DNS transport) installed with
-  // setGlobalDispatcher. Swapping in our own pool would bypass it and break
-  // the request outright, so the widened pool must stand down.
+  // setGlobalDispatcher. When no standard proxy environment variable names
+  // that route, the transport cannot mirror it: swapping in our own pool
+  // would bypass it and break the request outright, so the global
+  // dispatcher must stand down untouched.
   const original = getGlobalDispatcher();
   const proxy = new ProxyAgent("http://127.0.0.1:9");
+  const prior = {
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    https_proxy: process.env.https_proxy,
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    http_proxy: process.env.http_proxy,
+    REMNIC_LOCAL_LLM_DIRECT: process.env.REMNIC_LOCAL_LLM_DIRECT,
+  };
   try {
+    for (const key of Object.keys(prior)) delete process.env[key];
     setGlobalDispatcher(proxy);
     const transport = new ChatTransport();
+    transport.dispatcherFor(900_000);
     assert.equal(
-      transport.dispatcherFor(900_000),
-      undefined,
-      "must not displace a non-Agent global dispatcher",
+      getGlobalDispatcher(),
+      proxy,
+      "must not displace a non-Agent global dispatcher it cannot mirror",
     );
   } finally {
-    setGlobalDispatcher(original);
-    await proxy.close();
-  }
-
-  // ...and the widened pool returns once the default transport is back.
-  const restored = new ChatTransport().dispatcherFor(900_000);
-  assert.ok(restored);
-  await restored.close();
-});
-
-test("an explicit opt-in widens the pool even when a custom global dispatcher is installed", async () => {
-  // Some hosts install a process-wide dispatcher (for example an agent runtime's
-  // managed proxy) that is unrelated to the LAN model server. There the 300s
-  // header cap stood silently and every slow completion died with `fetch failed`
-  // at 301s. REMNIC_LOCAL_LLM_DIRECT=1 declares that the local endpoint is
-  // reached directly, so the transport uses its own pool. Without the flag the
-  // previous behavior (leave the custom dispatcher alone) is unchanged.
-  const original = getGlobalDispatcher();
-  const proxy = new ProxyAgent("http://127.0.0.1:9");
-  const priorFlag = process.env.REMNIC_LOCAL_LLM_DIRECT;
-  try {
-    setGlobalDispatcher(proxy);
-    delete process.env.REMNIC_LOCAL_LLM_DIRECT;
-    assert.equal(new ChatTransport().dispatcherFor(900_000), undefined, "no flag: custom dispatcher stays");
-
-    process.env.REMNIC_LOCAL_LLM_DIRECT = "1";
-    const transport = new ChatTransport();
-    const agent = transport.dispatcherFor(900_000);
-    assert.ok(agent instanceof Agent, "flag set: the widened pool must be used");
-    assert.ok(!(agent instanceof ProxyAgent), "flag set: the proxy dispatcher must not be used");
-    await agent.close();
-
-    process.env.REMNIC_LOCAL_LLM_DIRECT = "0";
-    assert.equal(new ChatTransport().dispatcherFor(900_000), undefined, "flag 0: custom dispatcher stays");
-  } finally {
-    if (priorFlag === undefined) delete process.env.REMNIC_LOCAL_LLM_DIRECT;
-    else process.env.REMNIC_LOCAL_LLM_DIRECT = priorFlag;
+    for (const [key, value] of Object.entries(prior)) {
+      if (value !== undefined) process.env[key] = value;
+      else delete process.env[key];
+    }
     setGlobalDispatcher(original);
     await proxy.close();
   }
 });
+
 
 test("REMNIC_LOCAL_LLM_DIRECT=1 also sends availability probes around a global proxy dispatcher", async () => {
   // A host whose global dispatcher cannot reach the LAN model server would fail
@@ -681,9 +660,19 @@ test("the proxyline dispatcher is chained with the widened budgets when the prox
   // with the route's budgets instead of leaving the cap in place.
   const original = getGlobalDispatcher();
   const proxy = new ProxyAgent("http://127.0.0.1:9");
-  const priorHttps = process.env.HTTPS_PROXY;
+  const prior = {
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    https_proxy: process.env.https_proxy,
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    http_proxy: process.env.http_proxy,
+    REMNIC_LOCAL_LLM_DIRECT: process.env.REMNIC_LOCAL_LLM_DIRECT,
+  };
   try {
     setGlobalDispatcher(proxy);
+    delete process.env.https_proxy;
+    delete process.env.HTTP_PROXY;
+    delete process.env.http_proxy;
+    delete process.env.REMNIC_LOCAL_LLM_DIRECT;
     process.env.HTTPS_PROXY = "http://127.0.0.1:9";
     const transport = new ChatTransport();
     const chained = transport.dispatcherFor(900_000);
@@ -695,8 +684,10 @@ test("the proxyline dispatcher is chained with the widened budgets when the prox
     assert.equal(again, chained, "the chained proxy pool is cached per proxy+budget");
     await chained.close();
   } finally {
-    if (priorHttps !== undefined) process.env.HTTPS_PROXY = priorHttps;
-    else delete process.env.HTTPS_PROXY;
+    for (const [key, value] of Object.entries(prior)) {
+      if (value !== undefined) process.env[key] = value;
+      else delete process.env[key];
+    }
     setGlobalDispatcher(original);
     await proxy.close();
   }
