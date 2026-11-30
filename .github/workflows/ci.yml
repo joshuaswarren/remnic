@@ -222,7 +222,11 @@ jobs:
     # Root and pull request jobs stay hosted. Trusted main runs may use the
     # self-hosted pool for package tests.
     runs-on: ${{ (matrix.shard != 'root' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') && 'remnic' || 'ubuntu-latest' }}
-    timeout-minutes: 20
+    # 30m: the packages-2 shard outgrew 20m on hosted runners (three
+    # consecutive PR runs canceled at 20m16s mid-suite with zero test
+    # failures — 46411305407, 46437200542, 46444950165; the shard has grown
+    # with the recent merge waves).
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
