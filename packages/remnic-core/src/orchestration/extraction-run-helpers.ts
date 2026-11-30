@@ -1,8 +1,9 @@
 import type { BufferTurn, ExtractionFailureClass, ExtractionResult, MetaState, PluginConfig } from "../types.js";
 import type { StorageManager } from "../index.js";
-import { resolveRecallEnhancementCapabilities } from "../capabilities.js";
+import { resolveMemoryLifecycleCapabilities, resolveRecallEnhancementCapabilities } from "../capabilities.js";
 import { log } from "../logger.js";
 import type { ExtractionRunResult } from "./extraction-run.js";
+import type { ExtractionEngine } from "../extraction.js";
 
 /**
  * Count of durable outputs an extraction result asks persistence to write
@@ -396,4 +397,86 @@ export async function commitEmptySuccessExtraction(args: {
     if (metadataFailureIsFatal) throw err;
     log.warn("runExtraction: failed to stamp empty-success liveness watermark (non-fatal)", err);
   }
+}
+
+/**
+ * Split a claim's turn list across sequential extract() calls capped at
+ * extractionPromptMaxChars of turn content per call. Every turn goes to
+ * exactly one call — chunking never drops or samples turns; it keeps each
+ * call's prompt small enough to finish inside the caller's LLM time budget
+ * (giant prompts abort at the caller's timeout and burn the whole attempt).
+ * Budget 0 disables chunking.
+ */
+export async function extractChunkedExtraction(
+  engine: Pick<ExtractionEngine, "extract">,
+  config: PluginConfig,
+  turns: BufferTurn[],
+  existingEntities: string[],
+  signal?: AbortSignal,
+): Promise<ExtractionResult> {
+  const budget = config.extractionPromptMaxChars;
+  if (!(budget > 0)) {
+    return engine.extract(turns, existingEntities, signal);
+  }
+  const chunks: BufferTurn[][] = [[]];
+  let chars = 0;
+  for (const turn of turns) {
+    const size = turn.content.length;
+    if (chars > 0 && chars + size > budget) {
+      chunks.push([]);
+      chars = 0;
+    }
+    chunks[chunks.length - 1]!.push(turn);
+    chars += size;
+  }
+  if (chunks.length === 1) {
+    return engine.extract(turns, existingEntities, signal);
+  }
+  const merged: ExtractionResult = {
+    facts: [],
+    profileUpdates: [],
+    entities: [],
+    questions: [],
+  };
+  const entityNames = [...existingEntities];
+  let skippedReason: ExtractionResult["extractionSkippedReason"];
+  let providerCalls = 0;
+  for (const chunk of chunks) {
+    const part = await engine.extract(chunk, entityNames, signal);
+    // A provider failure keeps the single-call surface so the run stays
+    // retryable under the no-drop contract; a per-chunk prefilter skip is
+    // not a failure — later chunks can still carry real facts.
+    if (part.extractionFailure) return part;
+    if (part.extractionSkippedReason) {
+      skippedReason ??= part.extractionSkippedReason;
+      continue;
+    }
+    providerCalls += 1;
+    merged.facts.push(...part.facts);
+    merged.profileUpdates.push(...part.profileUpdates);
+    merged.entities.push(...part.entities);
+    merged.questions.push(...part.questions);
+    if (part.relationships) {
+      merged.relationships = [...(merged.relationships ?? []), ...part.relationships];
+    }
+    merged.identityReflection ??= part.identityReflection;
+    merged.episodeTitle ??= part.episodeTitle;
+    // Entity names found in earlier chunks flow into later calls so the
+    // LLM reuses them instead of inventing variants.
+    entityNames.push(...part.entities.map((entity) => entity.name));
+  }
+  // The connector must derive from the whole claim, not the first chunk —
+  // a mixed claim resolves to no connector, same as one call over the set.
+  if (resolveMemoryLifecycleCapabilities(config).extractionScopeClassification) {
+    merged.sourceConnector = deriveSourceConnector(turns);
+  }
+  // Every chunk prefiltered: no provider call happened — keep the skip
+  // reason so the caller does not record provider success on a silent batch.
+  if (providerCalls === 0 && skippedReason) {
+    merged.extractionSkippedReason = skippedReason;
+  }
+  log.debug(
+    `extraction chunked: ${turns.length} turns across ${chunks.length} calls (budget ${budget} chars)`,
+  );
+  return merged;
 }

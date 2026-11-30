@@ -133,7 +133,7 @@ import {
   computeExtractionRetryNextEligibleMs,
   countRequestedDurableOutputs,
   deriveSourceConnector,
-  deriveTopicsFromExtraction, emptyExtractionResult,
+  deriveTopicsFromExtraction, emptyExtractionResult, extractChunkedExtraction,
   extractionFailureLongParks,
   runExtractionPostPersist,
   runExtractionPostPersistBestEffort,
@@ -860,9 +860,10 @@ export class ExtractionRunCoordinator {
       // a provider failure (re-opens the breaker) instead of holding every other
       // attempt until the provider answers or times out.
       const probe = startProbeDeadline(extractionProbeOwned, extractionAbortSignal, this.deps.halfOpenProbeTimeoutMs);
+      const engine = this.deps.getExtraction();
       try {
         result = await raceRecallAbort(
-          this.deps.getExtraction().extract(normalizedTurns, existingEntities, probe.signal),
+          extractChunkedExtraction(engine, this.config, normalizedTurns, existingEntities, probe.signal),
           probe.signal,
           "extraction aborted (during_extract)",
         );

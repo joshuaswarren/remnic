@@ -1726,3 +1726,80 @@ test("half-open probe timeout keeps the caller deadline enforced while the failu
     await h.cleanup();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Chunked extraction (extractionPromptMaxChars): a claim whose turns exceed the
+// per-call prompt budget splits across sequential extract() calls, every turn
+// kept, and the partial results merge into one ExtractionResult.
+
+test("chunked extraction splits an oversized claim across sequential calls, keeping every turn", async () => {
+  const h = await makeHarness({ extractionPromptMaxChars: 5000 });
+  try {
+    const coord = h.newCoordinator();
+    const calls: string[][] = [];
+    h.setRespond((turns) => {
+      calls.push(turns.map((turn) => turn.content.slice(-2)));
+      return {
+        facts: [
+          { content: `fact-${calls.length}`, category: "fact", confidence: 0.9, tags: [] },
+        ],
+        profileUpdates: [],
+        entities: [],
+        questions: [],
+      };
+    });
+    // SAFETY: the literal carries the fields BufferTurn requires (role,
+    // content, timestamp); makeTurns uses the same assertion shape.
+    const turns = Array.from({ length: 4 }, (_, i) => ({
+      role: "user",
+      content: `${"x".repeat(2400)}:${i}`,
+      timestamp: "2026-07-15T00:00:00Z",
+      persistProcessedFingerprint: true,
+    })) as BufferTurn[];
+    const result = await coord.runExtraction(turns, {
+      skipCharThreshold: true,
+      skipUserTurnThreshold: true,
+      clearBufferAfterExtraction: false,
+      bufferKey: "chunked-1",
+    });
+    assert.equal(result.status, "completed");
+    assert.equal(calls.length, 2, "9600 chars over a 5000-char budget => two calls");
+    const seen = calls.flat().sort();
+    assert.deepEqual(seen, [":0", ":1", ":2", ":3"], "every turn went to exactly one call");
+    assert.equal(h.persistCalls(), 1, "the merged result persists once");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("chunked extraction keeps the single-call failure surface when a chunk fails", async () => {
+  const h = await makeHarness({ extractionPromptMaxChars: 5000 });
+  try {
+    const coord = h.newCoordinator();
+    let n = 0;
+    h.setRespond(() => {
+      n += 1;
+      return n === 2
+        ? failureResult("provider_retryable")
+        : successResult();
+    });
+    // SAFETY: the literal carries the fields BufferTurn requires (role,
+    // content, timestamp); makeTurns uses the same assertion shape.
+    const turns = Array.from({ length: 3 }, (_, i) => ({
+      role: "user",
+      content: "y".repeat(3000) + `${i}`,
+      timestamp: "2026-07-15T00:00:00Z",
+      persistProcessedFingerprint: true,
+    })) as BufferTurn[];
+    const result = await coord.runExtraction(turns, {
+      skipCharThreshold: true,
+      skipUserTurnThreshold: true,
+      clearBufferAfterExtraction: false,
+      bufferKey: "chunked-2",
+    });
+    assert.equal(result.status, "skipped");
+    assert.equal(result.retainedBuffer, true, "a failed chunk retains the claim for retry");
+  } finally {
+    await h.cleanup();
+  }
+});

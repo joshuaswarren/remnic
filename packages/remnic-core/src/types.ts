@@ -1609,6 +1609,9 @@ export interface PluginConfig
    */
   lcmTelemetryPrefilterEnabled: boolean;
   extractionMaxTurnChars: number;
+  /** Per-call extraction prompt budget: a claim's turn list splits across
+   *  sequential extract() calls so each fits the caller's time budget. */
+  extractionPromptMaxChars: number;
   extractionMaxFactsPerRun: number;
   extractionMaxEntitiesPerRun: number;
   extractionMaxQuestionsPerRun: number;
