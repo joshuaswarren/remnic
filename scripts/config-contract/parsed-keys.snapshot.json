@@ -1435,6 +1435,7 @@
     "extractionJudgeTimeoutMs.trim",
     "extractionLiveness.enabled.trim",
     "extractionLiveness.staleWindowMs.trim",
+    "extractionMinChars.trim",
     "extractionPromptMaxChars.trim",
     "extractionQueueConcurrency.trim",
     "extractionRetryEnabled.trim",
