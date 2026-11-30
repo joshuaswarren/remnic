@@ -25,7 +25,7 @@ class _SlowTarget(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         if length:
             self.rfile.read(length)
-        time.sleep(getattr(self.server, "delay", 0.0))
+        self.server.release.wait(timeout=30)
         payload = json.dumps({"choices": [{"message": {"role": "assistant", "content": "ok"}}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -44,7 +44,7 @@ class PriorityTest(unittest.TestCase):
         cls._saved = os.environ.get("PRIORITY_OPERATIONS")
         os.environ.pop("PRIORITY_OPERATIONS", None)
         cls.upstream = ThreadingHTTPServer(("127.0.0.1", 0), _SlowTarget)
-        cls.upstream.delay = 0.5
+        cls.upstream.release = threading.Event()
         threading.Thread(target=cls.upstream.serve_forever, daemon=True).start()
         cls.tmp = tempfile.TemporaryDirectory()
         cls.pool_file = os.path.join(cls.tmp.name, "extraction-pool.json")
@@ -66,6 +66,7 @@ class PriorityTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls.upstream.release.set()
         cls.proxy.shutdown()
         cls.proxy.server_close()
         cls.upstream.shutdown()
@@ -90,16 +91,33 @@ class PriorityTest(unittest.TestCase):
         except Exception as err:  # noqa: BLE001 - record whatever the proxy returned
             results.append((name, repr(err), time.monotonic()))
 
+    def _wait_for_health(self, field, minimum, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        url = self.proxy_url.replace("/v1/chat/completions", "/health")
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(url, timeout=2) as resp:
+                    if json.loads(resp.read()).get(field, 0) >= minimum:
+                        return
+            except Exception:  # noqa: BLE001 - poll until the proxy answers
+                pass
+            time.sleep(0.025)
+        raise AssertionError(f"/health {field} never reached {minimum}")
+
     def test_extraction_op_jumps_ahead_of_queued_summary_work(self):
         results = []
         holder = threading.Thread(target=self._post, args=("lcm-summarize", results, "holder"), daemon=True)
         low = threading.Thread(target=self._post, args=("hourly_summary", results, "low"), daemon=True)
         high = threading.Thread(target=self._post, args=("extraction", results, "high"), daemon=True)
         holder.start()
-        time.sleep(0.15)  # holder owns the one slot
+        self._wait_for_health("pool_active", 1)  # holder owns the one slot
         low.start()
-        time.sleep(0.15)  # low is queued before high arrives
         high.start()
+        # The upstream only answers once we release it, and `high` must be a
+        # registered priority waiter first — then `low` structurally cannot
+        # take the freed slot, so the order below does not depend on timing.
+        self._wait_for_health("priority_queued", 1)
+        self.upstream.release.set()
         holder.join(30)
         high.join(30)
         low.join(30)
