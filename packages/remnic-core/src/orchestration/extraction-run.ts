@@ -862,7 +862,7 @@ export class ExtractionRunCoordinator {
       const probe = startProbeDeadline(extractionProbeOwned, extractionAbortSignal, this.deps.halfOpenProbeTimeoutMs);
       try {
         result = await raceRecallAbort(
-          this.deps.getExtraction().extract(normalizedTurns, existingEntities, probe.signal),
+          this.extractChunked(normalizedTurns, existingEntities, probe.signal),
           probe.signal,
           "extraction aborted (during_extract)",
         );
@@ -1194,5 +1194,70 @@ export class ExtractionRunCoordinator {
       // never reach the inner try above.
       if (extractionProbeOwned) this.providerBreaker.releaseProbe(extractionProbeToken);
     }
+  }
+
+  /**
+   * Split a claim's turn list across sequential extract() calls capped at
+   * extractionPromptMaxChars of turn content per call. Every turn goes to
+   * exactly one call — chunking never drops or samples turns; it keeps each
+   * call's prompt small enough to finish inside the caller's LLM time budget
+   * (giant prompts abort at the caller's timeout and burn the whole attempt).
+   * Budget 0 disables chunking.
+   */
+  private async extractChunked(
+    turns: BufferTurn[],
+    existingEntities: string[],
+    signal?: AbortSignal,
+  ): Promise<ExtractionResult> {
+    const budget = this.config.extractionPromptMaxChars;
+    if (!(budget > 0)) {
+      return this.deps.getExtraction().extract(turns, existingEntities, signal);
+    }
+    const chunks: BufferTurn[][] = [[]];
+    let chars = 0;
+    for (const turn of turns) {
+      const size = turn.content.length;
+      if (chars > 0 && chars + size > budget) {
+        chunks.push([]);
+        chars = 0;
+      }
+      chunks[chunks.length - 1]!.push(turn);
+      chars += size;
+    }
+    if (chunks.length === 1) {
+      return this.deps.getExtraction().extract(turns, existingEntities, signal);
+    }
+    const merged: ExtractionResult = {
+      facts: [],
+      profileUpdates: [],
+      entities: [],
+      questions: [],
+    };
+    const entityNames = [...existingEntities];
+    for (const chunk of chunks) {
+      const part = await this.deps.getExtraction().extract(chunk, entityNames, signal);
+      // A provider failure keeps the single-call surface so the run stays
+      // retryable under the no-drop contract; a per-chunk prefilter skip is
+      // not a failure — later chunks can still carry real facts.
+      if (part.extractionFailure) return part;
+      if (part.extractionSkippedReason) continue;
+      merged.facts.push(...part.facts);
+      merged.profileUpdates.push(...part.profileUpdates);
+      merged.entities.push(...part.entities);
+      merged.questions.push(...part.questions);
+      if (part.relationships) {
+        merged.relationships = [...(merged.relationships ?? []), ...part.relationships];
+      }
+      merged.identityReflection ??= part.identityReflection;
+      merged.episodeTitle ??= part.episodeTitle;
+      merged.sourceConnector ??= part.sourceConnector;
+      // Entity names found in earlier chunks flow into later calls so the
+      // LLM reuses them instead of inventing variants.
+      entityNames.push(...part.entities.map((entity) => entity.name));
+    }
+    log.debug(
+      `extraction chunked: ${turns.length} turns across ${chunks.length} calls (budget ${budget} chars)`,
+    );
+    return merged;
   }
 }

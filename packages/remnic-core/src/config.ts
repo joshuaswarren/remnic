@@ -2703,6 +2703,10 @@ export function parseConfig(
       coerceBool(cfg.extractionTelemetryPrefilterEnabled) !== false,
     extractionMaxTurnChars:
       typeof cfg.extractionMaxTurnChars === "number" ? cfg.extractionMaxTurnChars : 4000,
+    // ~5k chars keeps a call's prompt+output inside the caller's LLM time
+    // budget on slow decoders; 0 disables chunking (one call per run).
+    extractionPromptMaxChars:
+      typeof cfg.extractionPromptMaxChars === "number" ? cfg.extractionPromptMaxChars : 5000,
     extractionMaxFactsPerRun:
       typeof cfg.extractionMaxFactsPerRun === "number" ? cfg.extractionMaxFactsPerRun : 12,
     extractionMaxEntitiesPerRun:
