@@ -2557,6 +2557,11 @@
         "default": 4000,
         "description": "Maximum characters per turn fed to extraction (long turns are truncated)."
       },
+      "extractionPromptMaxChars": {
+        "type": "number",
+        "default": 5000,
+        "description": "Per-call extraction prompt budget in turn-content characters. A claim whose turns exceed this splits across sequential extraction calls; every turn is kept. 0 disables chunking."
+      },
       "extractionMinChars": {
         "type": "number",
         "default": 40,

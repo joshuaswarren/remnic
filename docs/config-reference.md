@@ -293,6 +293,7 @@ Access-layer safety notes:
 | `extractionMinChars` | `40` | Minimum buffer character count to trigger extraction |
 | `extractionMinUserTurns` | `1` | Minimum user turns in buffer before extraction |
 | `extractionMaxTurnChars` | `4000` | Truncate each turn to this many chars before sending to LLM |
+| `extractionPromptMaxChars` | `5000` | Per-call extraction prompt budget in turn-content characters; a claim whose turns exceed it splits across sequential calls, every turn kept; 0 disables chunking |
 | `extractionMaxFactsPerRun` | `12` | Cap on facts extracted per LLM call |
 | `extractionMaxEntitiesPerRun` | `6` | Cap on entities extracted per LLM call |
 | `extractionMaxQuestionsPerRun` | `3` | Cap on curiosity questions generated per LLM call |
@@ -2270,6 +2271,7 @@ value matches the shipped default.
 | `extractionMinChars` | `40` | `40` |
 | `extractionMinUserTurns` | `1` | `1` |
 | `extractionMaxTurnChars` | `4000` | `4000` |
+| `extractionPromptMaxChars` | `5000` | `5000` |
 | `extractionMaxFactsPerRun` | `12` | `12` |
 | `extractionMaxEntitiesPerRun` | `6` | `6` |
 | `extractionMaxQuestionsPerRun` | `3` | `3` |
