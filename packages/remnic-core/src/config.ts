@@ -531,7 +531,6 @@ function normalizeOpenaiBaseUrl(value: string | undefined, source: "config" | "e
   return url;
 }
 
-
 function normalizeMemoryRelativeDir(raw: unknown, fallback: string): string {
   if (typeof raw !== "string") return fallback;
   const trimmed = raw.trim();
@@ -2695,16 +2694,14 @@ export function parseConfig(
     extractionSourceGroundingEnabled: coerceBool(cfg.extractionSourceGroundingEnabled) !== false,
     extractionDedupeWindowMs:
       typeof cfg.extractionDedupeWindowMs === "number" ? cfg.extractionDedupeWindowMs : 5 * 60_000,
-    extractionMinChars:
-      typeof cfg.extractionMinChars === "number" ? cfg.extractionMinChars : 40,
+    extractionMinChars: coerceNumber(cfg.extractionMinChars) ?? 40,
     extractionMinUserTurns:
       typeof cfg.extractionMinUserTurns === "number" ? cfg.extractionMinUserTurns : 1,
     extractionTelemetryPrefilterEnabled:
       coerceBool(cfg.extractionTelemetryPrefilterEnabled) !== false,
     extractionMaxTurnChars:
       typeof cfg.extractionMaxTurnChars === "number" ? cfg.extractionMaxTurnChars : 4000,
-    // ~5k chars keeps a call's prompt+output inside the caller's LLM time
-    // budget on slow decoders; 0 disables chunking (one call per run).
+    // Per-call prompt budget; a bigger claim splits across sequential calls. 0 disables.
     extractionPromptMaxChars: coerceNumber(cfg.extractionPromptMaxChars) ?? 5000,
     extractionMaxFactsPerRun:
       typeof cfg.extractionMaxFactsPerRun === "number" ? cfg.extractionMaxFactsPerRun : 12,
