@@ -8,7 +8,7 @@ import type { ModelRegistry } from "./model-registry.js";
 import { launchProcessSync } from "./runtime/child-process.js";
 import { mergeEnv, readEnvVar } from "./runtime/env.js";
 import { resolveLocalLlmCapabilities, resolvePipelineProcessingCapabilities } from "./capabilities.js";
-import { ChatTransport } from "./local-llm-transport.js";
+import { ChatTransport, routeBudgets, type ChatWireResponse } from "./local-llm-transport.js";
 import { LocalLlmRateLimitSession, resolveRateLimitSettings, isTerminalLocalLlmProxyPoolError } from "./local-llm-rate-limit.js";
 import {
   extractNonRecoverableBackendReason,
@@ -952,10 +952,9 @@ export class LocalLlmClient {
       // Avoid logging request bodies by default (can contain sensitive user content).
       log.debug(`local LLM: request body length=${requestBodyJson.length}`);
 
-      const effectiveTimeoutMs =
-        typeof options.timeoutMs === "number"
-          ? Math.min(this.config.localLlmTimeoutMs, options.timeoutMs)
-          : this.config.localLlmTimeoutMs;
+      // Extraction floors its dispatcher inactivity budgets at fifteen minutes
+      // (issue #2148 root cause); the sizing lives with the transport budgets.
+      const { effectiveTimeoutMs, transportBudgetMs } = routeBudgets(operation, this.config.localLlmTimeoutMs, options.timeoutMs);
       const maxAttempts = 1 + Math.max(0, this.config.localLlmRetry5xxCount);
       // COS-447: rate-limit responses (429/503/408, LiteLLM cooldown) get
       // their own retry budget with exponential full-jitter backoff, and a
@@ -969,7 +968,7 @@ export class LocalLlmClient {
         effectiveTimeoutMs,
       );
       let lastRateLimitDelayMs: number | null = null;
-      let response: Response | null = null, responseBody = "";
+      let response: ChatWireResponse | null = null, responseBody = "";
       let lastAbortError: Error | null = null;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         response = null;
@@ -998,12 +997,12 @@ export class LocalLlmClient {
         }
         const attemptTimeout = setTimeout(() => attemptAbort.abort(), effectiveTimeoutMs);
         const routingHeaders = buildLocalLlmRoutingHeaders(operation, options.priority);
-        const postAttempt = (bodyJson: string): Promise<Response> => this.chatTransport.post({
+        const postAttempt = (bodyJson: string): Promise<ChatWireResponse> => this.chatTransport.post({
           url: chatUrl,
           headers: this.buildRequestHeaders(routingHeaders),
           body: bodyJson,
           signal: attemptAbort.signal,
-          budgetMs: this.config.localLlmTimeoutMs,
+          budgetMs: transportBudgetMs,
         });
         try {
           response = await postAttempt(requestBodyJson);

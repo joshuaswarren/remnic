@@ -1,7 +1,7 @@
 import type { ResponseFormatJSONSchema } from "openai/resources/shared";
-import type { Agent } from "undici";
+import { fetch as undiciFetch, type Response as UndiciResponse } from "undici";
 import { log } from "./logger.js";
-import { directProbeDispatcher } from "./local-llm-transport.js";
+import { directProbeDispatcher, isInvalidDispatcherArg, type TransportRequestInit } from "./local-llm-transport.js";
 import type { LocalLlmRequestPriority } from "./local-llm.js";
 
 export interface LocalLlmChatCompletionOptions {
@@ -181,10 +181,20 @@ export async function probeFetch(
     : controller.signal;
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs);
   try {
-    const init: RequestInit & { dispatcher?: Agent } = { signal: requestSignal, headers: options.headers };
+    const init: TransportRequestInit = { signal: requestSignal, headers: options.headers };
     const dispatcher = directProbeDispatcher();
     if (dispatcher) init.dispatcher = dispatcher;
-    const response = await fetch(url, init);
+    let response: Response | UndiciResponse;
+    try {
+      response = await fetch(url, init);
+    } catch (err) {
+      // node >= 26 wraps dispatch failures in TypeError("fetch failed"),
+      // so UND_ERR_INVALID_ARG can ride `err` or its cause chain; the
+      // bundled undici's fetch accepts the same init on every supported
+      // Node, so direct-mode probes still run there.
+      if (!(err instanceof Error) || !isInvalidDispatcherArg(err)) throw err;
+      response = await undiciFetch(url, init);
+    }
     clearTimeout(timeout);
     if (!response.ok) {
       log.debug(`local LLM probe: ${url} returned HTTP ${response.status}`);

@@ -5,6 +5,7 @@ import test from "node:test";
 
 import {
   Agent,
+  EnvHttpProxyAgent,
   ProxyAgent,
   fetch as undiciFetch,
   getGlobalDispatcher,
@@ -14,7 +15,7 @@ import {
 import { LocalLlmClient } from "./local-llm.js";
 import { probeFetch, type LocalLlmChatCompletionOptions } from "./local-llm-helpers.js";
 import { classifyAnalysisProviderError } from "./activity/timeline/analysis-provider.js";
-import { ChatTransport } from "./local-llm-transport.js";
+import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS, isInvalidDispatcherArg, resolveProxyEnv, routeBudgets } from "./local-llm-transport.js";
 import { initLogger, resetLogger } from "./logger.js";
 import type { PluginConfig } from "./types.js";
 
@@ -82,9 +83,11 @@ function dispatcherOf(client: LocalLlmClient): Agent {
     chatTransport: ChatTransport;
     config: PluginConfig;
   };
-  const agent = seam.chatTransport.dispatcherFor(seam.config.localLlmTimeoutMs);
-  assert.ok(agent, "expected a widened pool under the default global dispatcher");
-  return agent;
+  const dispatcher = seam.chatTransport.dispatcherFor(seam.config.localLlmTimeoutMs);
+  // The direct/plain path returns the widened Agent; the proxyline chain
+  // returns a ProxyAgent, which its own test covers.
+  assert.ok(dispatcher instanceof Agent, "expected a widened pool under the default global dispatcher");
+  return dispatcher;
 }
 
 function undiciErrorCode(err: unknown): string | undefined {
@@ -467,27 +470,41 @@ test("a truncated 503 body retains the configured retry", async () => {
 test("a process-wide custom dispatcher is left in place", async () => {
   // A deployment may reach the local endpoint only through a ProxyAgent (or
   // another custom connect/TLS/DNS transport) installed with
-  // setGlobalDispatcher. Swapping in our own pool would bypass it and break
-  // the request outright, so the widened pool must stand down.
+  // setGlobalDispatcher. When no standard proxy environment variable names
+  // that route, the transport cannot mirror it: swapping in our own pool
+  // would bypass it and break the request outright, so the global
+  // dispatcher must stand down untouched.
   const original = getGlobalDispatcher();
   const proxy = new ProxyAgent("http://127.0.0.1:9");
+  const prior = {
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    https_proxy: process.env.https_proxy,
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    http_proxy: process.env.http_proxy,
+    REMNIC_LOCAL_LLM_DIRECT: process.env.REMNIC_LOCAL_LLM_DIRECT,
+  };
   try {
+    for (const key of Object.keys(prior)) delete process.env[key];
     setGlobalDispatcher(proxy);
     const transport = new ChatTransport();
     assert.equal(
       transport.dispatcherFor(900_000),
       undefined,
-      "must not displace a non-Agent global dispatcher",
+      "no named proxy environment: the transport cannot mirror the custom dispatcher",
+    );
+    assert.equal(
+      getGlobalDispatcher(),
+      proxy,
+      "must not displace a non-Agent global dispatcher it cannot mirror",
     );
   } finally {
+    for (const [key, value] of Object.entries(prior)) {
+      if (value !== undefined) process.env[key] = value;
+      else delete process.env[key];
+    }
     setGlobalDispatcher(original);
     await proxy.close();
   }
-
-  // ...and the widened pool returns once the default transport is back.
-  const restored = new ChatTransport().dispatcherFor(900_000);
-  assert.ok(restored);
-  await restored.close();
 });
 
 test("an explicit opt-in widens the pool even when a custom global dispatcher is installed", async () => {
@@ -499,10 +516,16 @@ test("an explicit opt-in widens the pool even when a custom global dispatcher is
   // previous behavior (leave the custom dispatcher alone) is unchanged.
   const original = getGlobalDispatcher();
   const proxy = new ProxyAgent("http://127.0.0.1:9");
-  const priorFlag = process.env.REMNIC_LOCAL_LLM_DIRECT;
+  const prior = {
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    https_proxy: process.env.https_proxy,
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    http_proxy: process.env.http_proxy,
+    REMNIC_LOCAL_LLM_DIRECT: process.env.REMNIC_LOCAL_LLM_DIRECT,
+  };
   try {
+    for (const key of Object.keys(prior)) delete process.env[key];
     setGlobalDispatcher(proxy);
-    delete process.env.REMNIC_LOCAL_LLM_DIRECT;
     assert.equal(new ChatTransport().dispatcherFor(900_000), undefined, "no flag: custom dispatcher stays");
 
     process.env.REMNIC_LOCAL_LLM_DIRECT = "1";
@@ -515,11 +538,58 @@ test("an explicit opt-in widens the pool even when a custom global dispatcher is
     process.env.REMNIC_LOCAL_LLM_DIRECT = "0";
     assert.equal(new ChatTransport().dispatcherFor(900_000), undefined, "flag 0: custom dispatcher stays");
   } finally {
-    if (priorFlag === undefined) delete process.env.REMNIC_LOCAL_LLM_DIRECT;
-    else process.env.REMNIC_LOCAL_LLM_DIRECT = priorFlag;
+    for (const [key, value] of Object.entries(prior)) {
+      if (value !== undefined) process.env[key] = value;
+      else delete process.env[key];
+    }
     setGlobalDispatcher(original);
     await proxy.close();
   }
+});
+
+test("a request the runtime rejects with UND_ERR_INVALID_ARG falls back to the bundled undici fetch", async () => {
+  // Node 26 rejects a per-request dispatcher in global fetch's init with
+  // UND_ERR_INVALID_ARG, wrapped in TypeError("fetch failed"). The transport
+  // must retry through the bundled undici's fetch — which accepts the same
+  // init — rather than dying on the widened-budget path.
+  const server = http.createServer((_req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end('{"choices":[{"message":{"content":"the answer"}}]}');
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  // SAFETY: listen(0, "127.0.0.1") above binds a TCP port, so address() is an AddressInfo, never a pipe string or null.
+  const { port } = server.address() as AddressInfo;
+  const original = globalThis.fetch;
+  const globalCalls: string[] = [];
+  try {
+    const fakeFetch: typeof fetch = async (url) => {
+      globalCalls.push(String(url));
+      throw Object.assign(new TypeError("fetch failed"), { code: "UND_ERR_INVALID_ARG" });
+    };
+    globalThis.fetch = fakeFetch;
+    const transport = new ChatTransport();
+    const response = await transport.post({
+      url: `http://127.0.0.1:${port}/v1/chat/completions`,
+      budgetMs: 60_000,
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(30_000),
+    });
+    assert.equal(response.status, 200, "the undici fallback must serve the request");
+    assert.ok(globalCalls.length >= 1, "the global fetch was attempted first");
+  } finally {
+    globalThis.fetch = original;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("isInvalidDispatcherArg finds the code on the error and down its cause chain", () => {
+  const direct = Object.assign(new TypeError("fetch failed"), { code: "UND_ERR_INVALID_ARG" });
+  assert.equal(isInvalidDispatcherArg(direct), true);
+  const wrapped = new TypeError("fetch failed", { cause: direct });
+  assert.equal(isInvalidDispatcherArg(wrapped), true);
+  const plain = Object.assign(new TypeError("fetch failed"), { code: "ECONNREFUSED" });
+  assert.equal(isInvalidDispatcherArg(plain), false);
 });
 
 test("REMNIC_LOCAL_LLM_DIRECT=1 also sends availability probes around a global proxy dispatcher", async () => {
@@ -669,4 +739,164 @@ test("failureDiag preserves a 429 rate-limit failure cause (issue #2891)", { con
     globalThis.fetch = original;
     await dispatcherOf(client).close();
   }
+});
+
+test("the proxyline dispatcher is chained with the widened budgets when the proxy environment names it", async () => {
+  // Issue #2148 root cause: an agent runtime's managed proxy dispatcher
+  // ("proxyline") kept undici's 300s headersTimeout, so extraction
+  // calls over five minutes died. When the standard egress-proxy variables
+  // name the route, dispatcherFor chains a ProxyAgent over the SAME proxy
+  // with the route's budgets instead of leaving the cap in place.
+  const original = getGlobalDispatcher();
+  const proxy = new ProxyAgent("http://127.0.0.1:9");
+  const prior = {
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    https_proxy: process.env.https_proxy,
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    http_proxy: process.env.http_proxy,
+    REMNIC_LOCAL_LLM_DIRECT: process.env.REMNIC_LOCAL_LLM_DIRECT,
+  };
+  try {
+    setGlobalDispatcher(proxy);
+    delete process.env.https_proxy;
+    delete process.env.HTTP_PROXY;
+    delete process.env.http_proxy;
+    delete process.env.REMNIC_LOCAL_LLM_DIRECT;
+    process.env.HTTPS_PROXY = "http://127.0.0.1:9";
+    const transport = new ChatTransport();
+    const chained = transport.dispatcherFor(900_000);
+    assert.ok(
+      chained instanceof EnvHttpProxyAgent,
+      "a named proxy environment must produce a chained EnvHttpProxyAgent, not undefined",
+    );
+    const again = transport.dispatcherFor(900_000);
+    assert.equal(again, chained, "the chained proxy pool is cached per proxy+budget");
+    await chained.close();
+  } finally {
+    for (const [key, value] of Object.entries(prior)) {
+      if (value !== undefined) process.env[key] = value;
+      else delete process.env[key];
+    }
+    setGlobalDispatcher(original);
+    await proxy.close();
+  }
+});
+
+test("NO_PROXY on the request URL keeps the installed custom dispatcher instead of replacing it", async () => {
+  // A host may install a global dispatcher whose custom DNS or connect logic
+  // the local endpoint needs (for example model.internal resolves only
+  // through it). With NO_PROXY covering that host, the environment routes
+  // the request direct — but a fresh direct pool cannot reproduce the
+  // custom transport, so dispatcherFor must leave the installed dispatcher
+  // in place rather than swapping in the chained EnvHttpProxyAgent either.
+  const original = getGlobalDispatcher();
+  const proxy = new ProxyAgent("http://127.0.0.1:9");
+  const prior = {
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    https_proxy: process.env.https_proxy,
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    http_proxy: process.env.http_proxy,
+    NO_PROXY: process.env.NO_PROXY,
+    no_proxy: process.env.no_proxy,
+    REMNIC_LOCAL_LLM_DIRECT: process.env.REMNIC_LOCAL_LLM_DIRECT,
+  };
+  try {
+    setGlobalDispatcher(proxy);
+    delete process.env.https_proxy;
+    delete process.env.HTTP_PROXY;
+    delete process.env.http_proxy;
+    delete process.env.no_proxy;
+    delete process.env.REMNIC_LOCAL_LLM_DIRECT;
+    process.env.HTTPS_PROXY = "http://127.0.0.1:9";
+    process.env.NO_PROXY = "model.internal:80,.lan.example";
+
+    const transport = new ChatTransport();
+    const exempt = transport.dispatcherFor(900_000, "http://model.internal/v1/chat/completions");
+    assert.equal(exempt, undefined, "host:80 match: no substitute dispatcher");
+    assert.equal(getGlobalDispatcher(), proxy, "the installed custom dispatcher stands");
+
+    const suffix = transport.dispatcherFor(900_000, "https://chat.lan.example/v1/chat/completions");
+    assert.equal(suffix, undefined, "leading-dot suffix match exempts the URL too");
+
+    const portMiss = transport.dispatcherFor(900_000, "https://model.internal/v1/chat/completions");
+    assert.ok(portMiss instanceof EnvHttpProxyAgent, "a non-matching port is not exempt");
+    await portMiss.close();
+
+    process.env.NO_PROXY = "other.example";
+    const covered = transport.dispatcherFor(900_000, "http://model.internal/v1/chat/completions");
+    assert.ok(covered instanceof EnvHttpProxyAgent, "a URL outside NO_PROXY still chains the proxy agent");
+    await covered.close();
+  } finally {
+    for (const [key, value] of Object.entries(prior)) {
+      if (value !== undefined) process.env[key] = value;
+      else delete process.env[key];
+    }
+    setGlobalDispatcher(original);
+    await proxy.close();
+  }
+});
+
+test("an empty lowercase proxy variable cannot hide a set uppercase one", async () => {
+  // undici's raw env read is `process.env.https_proxy ?? process.env.HTTPS_PROXY`
+  // — an empty lowercase string is not undefined, so it would shadow the URI.
+  // The resolved environment skips empty values; the gate and the
+  // EnvHttpProxyAgent overrides must agree on the uppercase URI.
+  const prior = {
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    https_proxy: process.env.https_proxy,
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    http_proxy: process.env.http_proxy,
+    NO_PROXY: process.env.NO_PROXY,
+    no_proxy: process.env.no_proxy,
+  };
+  try {
+    for (const key of Object.keys(prior)) delete process.env[key];
+    process.env.HTTPS_PROXY = "http://upper.example:3128";
+    process.env.https_proxy = "";
+    assert.equal(resolveProxyEnv().httpsProxy, "http://upper.example:3128");
+
+    const original = getGlobalDispatcher();
+    const proxy = new ProxyAgent("http://127.0.0.1:9");
+    try {
+      setGlobalDispatcher(proxy);
+      const transport = new ChatTransport();
+      const chained = transport.dispatcherFor(900_000);
+      assert.ok(
+        chained instanceof EnvHttpProxyAgent,
+        "the empty lowercase value must not suppress the chained agent",
+      );
+      await chained.close();
+    } finally {
+      setGlobalDispatcher(original);
+      await proxy.close();
+    }
+  } finally {
+    for (const [key, value] of Object.entries(prior)) {
+      if (value !== undefined) process.env[key] = value;
+      else delete process.env[key];
+    }
+  }
+});
+
+test("the extraction route floors the dispatcher budget at fifteen minutes and leaves the abort budget to the operator", () => {
+  // The floor widens ONLY the transport's inactivity
+  // budgets (a proxyline host's 300s dispatcher cap must not dead-letter a
+  // longer configured budget); the operator's localLlmTimeoutMs still bounds
+  // the call through the abort signal (the drain engine's contract).
+  const floored = routeBudgets("extraction", 300, undefined);
+  assert.equal(floored.effectiveTimeoutMs, 300, "the abort budget stays the operator's");
+  assert.equal(floored.transportBudgetMs, EXTRACTION_MIN_TRANSPORT_BUDGET_MS, "the dispatcher budget carries the floor");
+  const explicit = routeBudgets("extraction", 600_000, 30_000);
+  assert.equal(explicit.effectiveTimeoutMs, 30_000, "an explicit operator timeout stays clamped by the ceiling");
+  assert.equal(explicit.transportBudgetMs, EXTRACTION_MIN_TRANSPORT_BUDGET_MS);
+  const other = routeBudgets("chat", 300, undefined);
+  assert.equal(other.effectiveTimeoutMs, 300);
+  assert.equal(other.transportBudgetMs, 300, "other routes keep the generic ceiling");
+});
+
+test("the extraction transport floor is fifteen minutes, well past undici's 300s default", () => {
+  // The issue-#2148 failure died at undici's 300s default and at the 300s-class
+  // generic budgets; the floor must clear 301s with room to spare.
+  assert.equal(EXTRACTION_MIN_TRANSPORT_BUDGET_MS, 900_000);
+  assert.ok(EXTRACTION_MIN_TRANSPORT_BUDGET_MS >= 301_000);
 });
