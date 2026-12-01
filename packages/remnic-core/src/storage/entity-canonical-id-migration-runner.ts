@@ -71,6 +71,16 @@ export class EntityCanonicalIdMigrationRunner {
   private async runOrReuse(): Promise<void> {
     let fingerprintAtStart = await this.readFingerprint();
     if (this.migrationComplete && fingerprintAtStart === this.completedFingerprint) return;
+    if (this.migrationComplete) {
+      // Issue #3713: under sustained writes the fingerprint keeps moving, and
+      // re-running the full migrate on every trigger re-contends the
+      // migration lock and starves drains. Defer while it is unstable: the
+      // reconcile marker survives, and a later trigger that reads a settled
+      // fingerprint serves the reconciliation.
+      const stabilityRead = await this.readFingerprint();
+      if (stabilityRead !== fingerprintAtStart) return;
+      fingerprintAtStart = stabilityRead;
+    }
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const completionFingerprint = await this.runMigration();
