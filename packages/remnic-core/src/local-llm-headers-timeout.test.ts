@@ -805,6 +805,7 @@ test("NO_PROXY on the request URL keeps the installed custom dispatcher instead 
     delete process.env.https_proxy;
     delete process.env.HTTP_PROXY;
     delete process.env.http_proxy;
+    delete process.env.no_proxy;
     delete process.env.REMNIC_LOCAL_LLM_DIRECT;
     process.env.HTTPS_PROXY = "http://127.0.0.1:9";
     process.env.NO_PROXY = "model.internal:80,.lan.example";
