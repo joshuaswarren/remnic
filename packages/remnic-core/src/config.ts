@@ -2743,14 +2743,12 @@ export function parseConfig(
     // Judge LLM timeout (issue #376 follow-up, Studio 2026-10-29; tightened in
     // PR 3264): the judge requests a compact verdict with a batch-scaled
     // completion budget (24 tokens per candidate, up to 2048). Measured
-    // 2.1-2.5 s per call on a small fast judge
-    // model; the big shared core model measured 13-22 s per compact call,
-    // 41 s verbose. The 90s default fits deployments where the judge model
-    // is the slow core model: under queue contention those calls measured
-    // 20s+ per attempt and the 20s default aborted 300 judge calls in one
-    // observed hour. Stays fail-open on timeout. Non-positive / unusable
-    // values fall back to the default rather than a 1ms timeout that would
-    // silently disable judging.
+    // 2.1-2.5 s per call on a small fast judge model; the big shared core
+    // model measured 13-22 s per compact call, 41 s verbose, and 20s+ per
+    // attempt under queue contention (the 20s default assumed the fast
+    // model and aborted 300 judge calls in one observed hour). Stays
+    // fail-open on timeout; non-positive / unusable values fall back to the
+    // default rather than a 1ms timeout that would silently disable judging.
     extractionJudgeTimeoutMs: ((): number => {
       const coerced = coerceNumber(cfg.extractionJudgeTimeoutMs);
       if (coerced === undefined || coerced < 1) return 90_000;
