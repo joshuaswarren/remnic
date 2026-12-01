@@ -323,13 +323,13 @@ test("judge forwards extractionJudgeModel to the fallback LLM options in gateway
   assert.equal(captured[0]?.model, "fast-judge");
 });
 
-test("judge defaults to a 20s timeout when none is configured", async () => {
+test("judge defaults to a 90s timeout when none is configured", async () => {
   const config = parseConfig({});
   const captured: FallbackLlmOptions[] = [];
 
   await judgeFactDurability([candidate], config, null, new RecordingFallbackLlm(captured), new Map(), new Map());
 
-  assert.equal(captured[0]?.timeoutMs, 20_000);
+  assert.equal(captured[0]?.timeoutMs, 90_000);
 });
 
 test("a configured batch size above what the token cap can answer is split", async () => {

@@ -2524,7 +2524,7 @@
       },
       "extractionJudgeTimeoutMs": {
         "type": "number",
-        "default": 20000,
+        "default": 90000,
         "minimum": 1
       },
       "extractionMaxEntitiesPerRun": {
