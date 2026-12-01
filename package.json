@@ -1,6 +1,6 @@
 {
   "name": "remnic-workspace",
-  "version": "10.0.185",
+  "version": "10.0.186",
   "private": true,
   "packageManager": "pnpm@10.32.1",
   "type": "module",
