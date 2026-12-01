@@ -9,6 +9,47 @@ const MAX_TOP_LEVEL_KEYS = 8;
 
 export type JsonValue = z.infer<ReturnType<typeof z.json>>;
 
+/**
+ * Trained models drift on the envelope key name and occasionally drop the array
+ * wrapper entirely. Known envelope aliases are renamed (`newFacts` -> `facts`),
+ * and a bare object carrying entity-like keys (`category` plus `content`) wraps
+ * into a one-fact payload, so a schema-drifted reply still parses instead of
+ * being rejected wholesale. Anything that is not an object, or that carries none
+ * of the recognized shapes, is returned unchanged and stays unrecognized.
+ */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function unwrapExtractionResultPayload(parsed: JsonValue): JsonValue {
+  // A top-level array of fact-like objects is the envelope with the object
+  // wrapper dropped; wrap it before the key checks below.
+  if (Array.isArray(parsed)) {
+    const items = parsed.filter(
+      (item): item is JsonValue =>
+        isPlainObject(item) && typeof item.category === "string" && typeof item.content === "string",
+    );
+    if (items.length > 0) return { facts: items };
+    return parsed;
+  }
+  const object = JsonObject.safeParse(parsed);
+  if (!object.success) return parsed;
+  const data = { ...object.data } as Record<string, JsonValue>;
+  for (const alias of ["newFacts", "extractedFacts"]) {
+    if (Array.isArray(data[alias]) && !Array.isArray(data.facts)) {
+      data.facts = data[alias];
+      delete data[alias];
+      break;
+    }
+  }
+  if (PAYLOAD_KEYS.some((key) => key in data)) return data;
+  const bare = data as Record<string, unknown>;
+  if (typeof bare.category === "string" && typeof bare.content === "string") {
+    return { facts: [parsed as unknown as JsonValue] };
+  }
+  return parsed;
+}
+
 /** True when a parsed JSON value is an object carrying at least one extraction-result key. */
 export function looksLikeExtractionResultPayload(parsed: JsonValue): boolean {
   const object = JsonObject.safeParse(parsed);
