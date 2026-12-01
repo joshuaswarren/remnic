@@ -70,16 +70,14 @@ type ExtractedRelationshipResult = NonNullable<ExtractionResult["relationships"]
  */
 export type ExistingEntitiesSource = string[] | (() => Promise<string[]>);
 
-/** Thunk resolving at most once; array sources resolve to themselves. */
 export function memoizeExistingEntities(
   source: ExistingEntitiesSource | undefined,
 ): () => Promise<string[]> {
-  if (typeof source !== "function") {
-    const list = source ?? [];
-    return () => Promise.resolve(list);
+  if (Array.isArray(source)) {
+    return () => Promise.resolve(source);
   }
   let resolved: Promise<string[]> | undefined;
-  return () => (resolved ??= source());
+  return () => (resolved ??= source?.() ?? Promise.resolve([]));
 }
 
 const PROACTIVE_MIN_CONFIDENCE = 0.8;
