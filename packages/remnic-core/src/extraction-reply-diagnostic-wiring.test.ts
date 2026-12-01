@@ -111,3 +111,13 @@ test("canonical facts empty array stays an empty success", async () => {
   assert.equal(result.facts?.length, 0);
   assert.equal(warns.some((w) => w.includes(MARKER)), false);
 });
+
+/** CodeRabbit thread on the unwrap: a reply truncated inside the facts array must recover every complete fact via partial extraction, not stop at the first bare fact the scanner yields. */
+test("truncated facts envelope recovers all complete facts", async () => {
+  const reply =
+    '{"facts":[{"category":"fact","content":"I keep my backups","confidence":0.9,"tags":[]},{"category":"fact","content":"backups on the NAS in the garage","confidence":0.9,"tags":[]},';
+  const { result, warns } = await extractCapturingWarns(async () => ({ content: reply }));
+  assert.equal(result.extractionFailure, undefined);
+  assert.equal(result.facts?.length, 2);
+  assert.equal(warns.some((w) => w.includes(MARKER)), false);
+});
