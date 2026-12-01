@@ -2745,13 +2745,15 @@ export function parseConfig(
     // completion budget (24 tokens per candidate, up to 2048). Measured
     // 2.1-2.5 s per call on a small fast judge
     // model; the big shared core model measured 13-22 s per compact call,
-    // 41 s verbose. The 20s default assumes the fast model, stays fail-open
-    // on timeout, and needs a raise if extractionJudgeModel points at the
-    // slow core model. Non-positive / unusable values fall back to the
-    // default rather than a 1ms timeout that would silently disable judging.
+    // 41 s verbose. The 90s default fits deployments where the judge model
+    // is the slow core model: under queue contention those calls measured
+    // 20s+ per attempt and the 20s default aborted 300 judge calls in one
+    // observed hour. Stays fail-open on timeout. Non-positive / unusable
+    // values fall back to the default rather than a 1ms timeout that would
+    // silently disable judging.
     extractionJudgeTimeoutMs: ((): number => {
       const coerced = coerceNumber(cfg.extractionJudgeTimeoutMs);
-      if (coerced === undefined || coerced < 1) return 20_000;
+      if (coerced === undefined || coerced < 1) return 90_000;
       return Math.min(3_600_000, Math.floor(coerced));
     })(),
     extractionJudgeShadow: cfg.extractionJudgeShadow === true,
