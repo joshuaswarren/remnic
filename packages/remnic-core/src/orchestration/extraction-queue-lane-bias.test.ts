@@ -144,19 +144,18 @@ test("a front flush starts before queued backlog work", async () => {
       await new Promise<void>((resolve) => resolvers.set(tag, resolve));
     }, options);
   const release = (tag: string) => resolvers.get(tag)?.();
-  // One foreground call occupies the single foreground-slot lane slot.
   enqueue("fg", { key: "fg" });
+  enqueue("hold", { key: "hold" });
+  await tick();
   enqueue("bl", { backlog: true, key: "bl" });
-  await tick();
-  // A fail-closed flush lands at the head AFTER the backlog is queued.
   enqueue("flush", { front: true, key: "flush" });
+  // Both slots are full until hold ends. Releasing it is what lets the
+  // front flush start; the queued backlog must not take that slot.
+  release("hold");
   await tick();
-  // The flush must start before the queued backlog does.
-  assert.ok(started.includes("flush"),
+  assert.deepEqual(started, ["fg", "hold", "flush"],
     "front flush must run before queued backlog: actual " + started.join(","));
-  release("fg");
-  release("bl");
-  release("flush");
+  for (const tag of [...resolvers.keys()]) release(tag);
 });
 
 test("a front flush starts before queued backlog work (CodeRabbit Major, pure-backlog)", async () => {
