@@ -68,6 +68,7 @@ interface QueueEntry {
 
 interface PreemptSlot {
   key?: string;
+  backlog?: boolean;
   armed?: { abort: () => void; seq: number };
 }
 
@@ -202,9 +203,13 @@ export class ExtractionQueueCoordinator {
     const armed = Array.from(this.preemptSlots.values()).filter((slot) => slot.armed !== undefined);
     if (armed.length === 0) return;
     const preferred = preferredKey !== undefined ? armed.find((slot) => slot.key === preferredKey) : undefined;
+    // Lane-aware victim choice: with no same-key slot to abort, a flush takes
+    // a foreground slot before a backlog one, so drain chunk calls survive
+    // routine force-flush preemption while the flush still always wins a slot.
+    const victims = armed.some((slot) => slot.backlog !== true) ? armed.filter((slot) => slot.backlog !== true) : armed;
     const chosen =
       preferred ??
-      armed.reduce((a, b) => ((b.armed?.seq ?? -1) > (a.armed?.seq ?? -1) ? b : a));
+      victims.reduce((a, b) => ((b.armed?.seq ?? -1) > (a.armed?.seq ?? -1) ? b : a));
     const abort = chosen.armed?.abort;
     chosen.armed = undefined;
     abort?.();
@@ -341,7 +346,7 @@ export class ExtractionQueueCoordinator {
   /** Run one entry with its own preempt slot; failures are classified + logged. */
   private async runEntry(entry: QueueEntry): Promise<void> {
     const slot: PreemptSlot = {};
-    this.preemptSlots.set(slot, { key: entry.key });
+    this.preemptSlots.set(slot, { key: entry.key, backlog: entry.backlog });
     try {
       await entry.run(this.createPreemptHandle(slot));
     } catch (err) {

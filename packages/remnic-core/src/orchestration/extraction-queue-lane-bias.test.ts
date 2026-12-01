@@ -72,6 +72,38 @@ test("backlog may occupy every slot when no foreground work is queued", async ()
   h.releaseAll();
 });
 
+test("force-flush preemption takes a foreground victim before a backlog one", async () => {
+  const queue = new ExtractionQueueCoordinator(2);
+  const aborted: string[] = [];
+  const enqueue = (lane: "fg" | "bg", tag: string) =>
+    queue.enqueue(async (preempt) => {
+      preempt?.arm(() => aborted.push(tag));
+      await new Promise<void>(() => {}); // never settles
+    }, { backlog: lane === "bg" });
+  enqueue("bg", "b1");
+  enqueue("fg", "f1");
+  await tick();
+  // Both slots armed: the flush has no same-key match and must pick a victim.
+  queue.preemptRunning("unrelated-key");
+  await tick();
+  assert.deepEqual(aborted, ["f1"],
+    "the foreground slot dies first — backlog chunk calls survive routine flushes");
+});
+
+test("a same-key armed backlog slot still loses to the flush", async () => {
+  const queue = new ExtractionQueueCoordinator(2);
+  const aborted: string[] = [];
+  queue.enqueue(async (preempt) => {
+    preempt?.arm(() => aborted.push("bg"));
+    await new Promise<void>(() => {});
+  }, { backlog: true, key: "k1" });
+  await tick();
+  queue.preemptRunning("k1");
+  await tick();
+  assert.deepEqual(aborted, ["bg"],
+    "same-key correctness beats the lane preference");
+});
+
 test("foreground keeps all slots when no backlog work is queued", async () => {
   const h = harness(4);
   h.enqueue("fg", "f1");
