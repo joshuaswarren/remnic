@@ -39,7 +39,7 @@ import { applyGroundingWithConnector, headerConnector, renderExtractionConversat
 import { isMemoryCategory } from "./write-envelope.js";
 export { classifyExtractionThrownError, classifyFallbackParseFailure, formatExtractionParseFailureLog } from "./extraction-error-classification.js";
 import { LocalLlmRejectedError, classifyExtractionThrownError, classifyFallbackParseFailure, classifyLocalLlmRejected, downgradePermanentOnTransientAttempt, formatExtractionParseFailureLog, directInputTooLargeResult, formatDirectInputTooLargeLog, isParameterConfigRejection, isRequestTooLargeError, localRejectionStatus, type LocalFailureDiag } from "./extraction-error-classification.js";
-import { buildUnusableReplyDiagnostic, formatUnusableReplyDiagnostic, looksLikeExtractionResultPayload, unwrapExtractionResultPayload } from "./extraction-reply-diagnostic.js";
+import { buildUnusableReplyDiagnostic, formatUnusableReplyDiagnostic, scanReplyCandidates } from "./extraction-reply-diagnostic.js";
 import { AMBIENT_CAPTURE_PROMPT_SECTION_COMPACT, clampAmbientCaptureConfidence } from "./ambient-provenance.js";
 import {
   CONSOLIDATION_RESPONSE_SCHEMA,
@@ -1524,70 +1524,23 @@ ${truncatedConversation}`;
     // Avoid logging model output content by default (may contain user data).
     log.debug(`extractWithLocalLlm: got response content, length=${content.length}`);
 
-    // A drifted reply normalises through unwrap; hold it as a fallback so a
-    // truncated envelope's later complete facts still reach partial recovery
-    // (CodeRabbit thread on #3711). Envelope-shaped candidates return directly.
-    let bareFallback: ExtractionResult | null = null;
-    for (const candidate of extractJsonCandidates(content)) {
-      try {
-        log.debug(`extractWithLocalLlm: attempting JSON parse, candidate length=${candidate.length}`);
-        const parsed = JSON.parse(candidate);
-        const rawRecognized = looksLikeExtractionResultPayload(parsed);
-        const unwrapped = unwrapExtractionResultPayload(parsed);
-        if (!looksLikeExtractionResultPayload(unwrapped)) {
-          continue;
-        }
-
-        const result: ExtractionResult = this.normalizeExtractionResultPayload(unwrapped);
-
-        // A drifted reply that normalises to nothing usable must not swallow
-        // the unusable-reply fallback: only unwrap-manufactured recognition is
-        // held to the non-empty standard. A canonically-shaped reply stays a
-        // legitimate empty answer.
-        if (
-          !rawRecognized &&
-          result.facts.length === 0 &&
-          result.entities.length === 0 &&
-          result.profileUpdates.length === 0 &&
-          result.questions.length === 0
-        ) {
-          continue;
-        }
-
-        if (rawRecognized) {
-          log.debug(
-            `extractWithLocalLlm: successfully parsed response, facts=${result.facts.length}, entities=${result.entities.length}, profileUpdates=${result.profileUpdates.length}, questions=${result.questions.length}`,
-          );
-          return result;
-        }
-        if (!bareFallback) {
-          bareFallback = result;
-          log.debug(
-            `extractWithLocalLlm: holding drifted-reply candidate as fallback, facts=${result.facts.length}, entities=${result.entities.length}`,
-          );
-        }
-        continue;
-      } catch {
-        // keep trying candidates
-      }
-    }
-
-    // Try to extract partial facts from truncated JSON after all complete JSON
-    // candidates fail to parse.
-    log.debug("extractWithLocalLlm: JSON parse failed, attempting partial extraction...");
-    const partial = this.extractPartialFacts(content);
-    if (partial.facts.length > 0 || partial.entities.length > 0) {
-      log.debug(`extractWithLocalLlm: extracted ${partial.facts.length} partial facts from truncated JSON`);
-      return partial;
-    }
-    if (bareFallback) {
-      log.debug(
-        `extractWithLocalLlm: returning drifted-reply fallback, facts=${bareFallback.facts.length}, entities=${bareFallback.entities.length}, profileUpdates=${bareFallback.profileUpdates.length}, questions=${bareFallback.questions.length}`,
+    // Reply-shape rules live in extraction-reply-diagnostic (engine line
+    // ceiling): canonical candidates win, drifted ones are a fallback behind
+    // partial recovery, and an unusable reply keeps the rejection path alive.
+    const outcome = scanReplyCandidates(content, {
+      normalize: (unwrapped) => this.normalizeExtractionResultPayload(unwrapped),
+      extractPartial: (candidateContent) => this.extractPartialFacts(candidateContent),
+      debug: (message) => log.debug(message),
+    });
+    if (outcome.kind === "unusable") {
+      log.warn(
+        formatUnusableReplyDiagnostic(
+          buildUnusableReplyDiagnostic(content, failureDiag.finishReason, outcome.partialFacts, contextSizes.maxOutputTokens),
+        ),
       );
-      return bareFallback;
+      throw new LocalLlmRejectedError(undefined, failureDiag.finishReason); // the endpoint answered and nothing in the answer is usable
     }
-    log.warn(formatUnusableReplyDiagnostic(buildUnusableReplyDiagnostic(content, failureDiag.finishReason, partial.facts.length, contextSizes.maxOutputTokens)));
-    throw new LocalLlmRejectedError(undefined, failureDiag.finishReason); // the endpoint answered and nothing in the answer is usable
+    return outcome.result;
   }
 
   /**

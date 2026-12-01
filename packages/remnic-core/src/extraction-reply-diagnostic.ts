@@ -55,6 +55,99 @@ export function unwrapExtractionResultPayload(parsed: JsonValue): JsonValue {
   return parsed;
 }
 
+/** What the reply scan decided: a usable result, or an unusable reply (nothing anywhere). */
+export type ReplyScanOutcome<T> =
+  | { kind: "result"; result: T }
+  | { kind: "unusable"; partialFacts: number };
+
+/**
+ * Scan a local-LLM reply for a usable extraction result (moved verbatim from
+ * ExtractionEngine.extractWithLocalLlm so the engine file keeps its line
+ * ceiling; this module owns the reply-shape rules).
+ *
+ * Order of preference: a canonically-shaped candidate wins immediately; a
+ * drifted candidate (recognised only through unwrap) is held as a fallback so
+ * a truncated envelope's later complete facts still reach partial recovery;
+ * partial recovery runs before the held fallback; nothing usable anywhere is
+ * `unusable`, which the caller surfaces as LocalLlmRejectedError.
+ */
+export function scanReplyCandidates<
+  T extends {
+    facts: unknown[];
+    entities: unknown[];
+    profileUpdates: unknown[];
+    questions: unknown[];
+  },
+>(
+  content: string,
+  io: {
+    normalize: (unwrapped: JsonValue) => T;
+    extractPartial: (content: string) => T;
+    debug: (message: string) => void;
+  },
+): ReplyScanOutcome<T> {
+  let bareFallback: T | null = null;
+  for (const candidate of extractJsonCandidates(content)) {
+    try {
+      io.debug(`extractWithLocalLlm: attempting JSON parse, candidate length=${candidate.length}`);
+      const parsed: JsonValue = JSON.parse(candidate);
+      const rawRecognized = looksLikeExtractionResultPayload(parsed);
+      const unwrapped = unwrapExtractionResultPayload(parsed);
+      if (!looksLikeExtractionResultPayload(unwrapped)) {
+        continue;
+      }
+
+      const result = io.normalize(unwrapped);
+
+      // A drifted reply that normalises to nothing usable must not swallow
+      // the unusable-reply fallback: only unwrap-manufactured recognition is
+      // held to the non-empty standard. A canonically-shaped reply stays a
+      // legitimate empty answer.
+      if (
+        !rawRecognized &&
+        result.facts.length === 0 &&
+        result.entities.length === 0 &&
+        result.profileUpdates.length === 0 &&
+        result.questions.length === 0
+      ) {
+        continue;
+      }
+
+      if (rawRecognized) {
+        io.debug(
+          `extractWithLocalLlm: successfully parsed response, facts=${result.facts.length}, entities=${result.entities.length}, profileUpdates=${result.profileUpdates.length}, questions=${result.questions.length}`,
+        );
+        return { kind: "result", result };
+      }
+      if (!bareFallback) {
+        bareFallback = result;
+        io.debug(
+          `extractWithLocalLlm: holding drifted-reply candidate as fallback, facts=${result.facts.length}, entities=${result.entities.length}`,
+        );
+      }
+      continue;
+    } catch {
+      // keep trying candidates
+    }
+  }
+
+  // Try to extract partial facts from truncated JSON after all complete JSON
+  // candidates fail to parse.
+  io.debug("extractWithLocalLlm: JSON parse failed, attempting partial extraction...");
+  const partial = io.extractPartial(content);
+  if (partial.facts.length > 0 || partial.entities.length > 0) {
+    io.debug(`extractWithLocalLlm: extracted ${partial.facts.length} partial facts from truncated JSON`);
+    return { kind: "result", result: partial };
+  }
+  if (bareFallback) {
+    io.debug(
+      `extractWithLocalLlm: returning drifted-reply fallback, facts=${bareFallback.facts.length}, entities=${bareFallback.entities.length}, profileUpdates=${bareFallback.profileUpdates.length}, questions=${bareFallback.questions.length}`,
+    );
+    return { kind: "result", result: bareFallback };
+  }
+  return { kind: "unusable", partialFacts: partial.facts.length };
+}
+
 /** True when a parsed JSON value is an object carrying at least one extraction-result key. */
 export function looksLikeExtractionResultPayload(parsed: JsonValue): boolean {
   const object = JsonObject.safeParse(parsed);
