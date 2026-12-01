@@ -50,15 +50,28 @@ export interface ExtractionQueueEnqueueOptions {
   front?: boolean;
   /** Buffer/session key. Tasks sharing a key never run concurrently. */
   key?: string;
+  /**
+   * Backlog/drain task: preferred up to `concurrency - FOREGROUND_FLOOR`
+   * concurrent slots whenever foreground work is also queued, so large
+   * claimed backlogs fill each call's prompt budget while live sessions
+   * keep a guaranteed floor share. The last slot is kept open for a
+   * fail-closed flush: a backlog task never fills it even with no
+   * foreground work queued.
+   */
+  backlog?: boolean;
 }
 
 interface QueueEntry {
   run: ExtractionQueueTask;
   key?: string;
+  backlog?: boolean;
+  /** Set by enqueue({ front: true }): jumps the queue ahead of lane bias. */
+  front?: boolean;
 }
 
 interface PreemptSlot {
   key?: string;
+  backlog?: boolean;
   armed?: { abort: () => void; seq: number };
 }
 
@@ -89,6 +102,15 @@ export class ExtractionQueueCoordinator {
   /** Preempt slots of the currently running tasks, keyed by slot identity. */
   private readonly preemptSlots = new Map<object, PreemptSlot>();
   private preemptSeq = 0;
+  /** Running tasks per lane — the backlog share and the foreground floor. */
+  private activeBacklog = 0;
+  private activeForeground = 0;
+  /**
+   * Slots kept available for foreground (non-backlog) tasks while backlog
+   * work also waits. A floor of one keeps live sessions extracting even at
+   * full backlog pressure; backlog tasks fill the rest.
+   */
+  private static readonly FOREGROUND_FLOOR = 1;
   /** Resolves the processor's park while a new task arrives mid-drain. */
   private wake?: () => void;
 
@@ -120,7 +142,7 @@ export class ExtractionQueueCoordinator {
   enqueue(task: ExtractionQueueTask, options?: ExtractionQueueEnqueueOptions): boolean {
     if (!this.accepting) return false;
     const key = options?.key;
-    const entry: QueueEntry = { run: task, key };
+    const entry: QueueEntry = { run: task, key, backlog: options?.backlog, front: options?.front };
     if (options?.front) {
       this.preemptRunning(options.key);
       this.queue.unshift(entry);
@@ -184,9 +206,13 @@ export class ExtractionQueueCoordinator {
     const armed = Array.from(this.preemptSlots.values()).filter((slot) => slot.armed !== undefined);
     if (armed.length === 0) return;
     const preferred = preferredKey !== undefined ? armed.find((slot) => slot.key === preferredKey) : undefined;
+    // Lane-aware victim choice: with no same-key slot to abort, a flush takes
+    // a foreground slot before a backlog one, so drain chunk calls survive
+    // routine force-flush preemption while the flush still always wins a slot.
+    const victims = armed.some((slot) => slot.backlog !== true) ? armed.filter((slot) => slot.backlog !== true) : armed;
     const chosen =
       preferred ??
-      armed.reduce((a, b) => ((b.armed?.seq ?? -1) > (a.armed?.seq ?? -1) ? b : a));
+      victims.reduce((a, b) => ((b.armed?.seq ?? -1) > (a.armed?.seq ?? -1) ? b : a));
     const abort = chosen.armed?.abort;
     chosen.armed = undefined;
     abort?.();
@@ -291,11 +317,44 @@ export class ExtractionQueueCoordinator {
 
   /** Take the next queue entry whose key is not already running or reserved (FIFO within a key). */
   private takeRunnable(): QueueEntry | undefined {
+    // Front tasks jump the queue ahead of lane bias: a fail-closed force
+    // flush must start before any queued backlog work, even when the
+    // foreground floor is open. Same-key and reserved-key checks stay in
+    // takeFirstMatching, so a front flush still waits for its own running
+    // call rather than preempting it from the selection pass.
+    if (this.queue[0]?.front === true) {
+      const front = this.takeFirstMatching((entry) => entry.front === true);
+      if (front) return front;
+    }
+    // Lane bias: foreground keeps a floor of FOREGROUND_FLOOR slots while
+    // backlog work also waits, so a claimed backlog can never crowd live
+    // sessions out entirely; backlog tasks then fill every remaining slot.
+    // Backlog never holds the last slot, so a fail-closed flush always
+    // finds either a free slot or a foreground victim and never preempts an
+    // armed drain call. (A pick-time-only cap leaks: backlog armed to the
+    // full count stays armed when the foreground task finishes.) Either
+    // lane may still use all slots when the other has work to fill them.
+    if (this.activeForeground < ExtractionQueueCoordinator.FOREGROUND_FLOOR) {
+      const foreground = this.takeFirstMatching((entry) => entry.backlog !== true);
+      if (foreground) return foreground;
+    }
+    if (this.activeBacklog < Math.max(this.concurrency - 1, 1)) {
+      const backlog = this.takeFirstMatching((entry) => entry.backlog === true);
+      if (backlog) return backlog;
+    }
+    return this.takeFirstMatching((entry) => entry.backlog !== true);
+  }
+
+  /** First queue entry satisfying `match` whose key is free to run. */
+  private takeFirstMatching(match: (entry: QueueEntry) => boolean): QueueEntry | undefined {
     for (let index = 0; index < this.queue.length; index += 1) {
       const entry = this.queue[index];
+      if (!match(entry)) continue;
       if (entry.key !== undefined && (this.activeKeys.has(entry.key) || this.reservedKeys.has(entry.key))) continue;
       this.queue.splice(index, 1);
       if (entry.key !== undefined) this.activeKeys.add(entry.key);
+      if (entry.backlog === true) this.activeBacklog += 1;
+      else this.activeForeground += 1;
       return entry;
     }
     return undefined;
@@ -304,13 +363,15 @@ export class ExtractionQueueCoordinator {
   /** Run one entry with its own preempt slot; failures are classified + logged. */
   private async runEntry(entry: QueueEntry): Promise<void> {
     const slot: PreemptSlot = {};
-    this.preemptSlots.set(slot, { key: entry.key });
+    this.preemptSlots.set(slot, { key: entry.key, backlog: entry.backlog });
     try {
       await entry.run(this.createPreemptHandle(slot));
     } catch (err) {
       this.logExtractionQueueFailure(err, "task");
     } finally {
       this.preemptSlots.delete(slot);
+      if (entry.backlog === true) this.activeBacklog -= 1;
+      else this.activeForeground -= 1;
       if (entry.key !== undefined) this.activeKeys.delete(entry.key);
     }
   }
