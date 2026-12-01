@@ -317,19 +317,16 @@ export class ExtractionQueueCoordinator {
     // Lane bias: foreground keeps a floor of FOREGROUND_FLOOR slots while
     // backlog work also waits, so a claimed backlog can never crowd live
     // sessions out entirely; backlog tasks then fill every remaining slot.
-    // With no foreground task running, backlog may fill all but the last
-    // slot, so a fail-closed flush finds a free slot instead of preempting
-    // an armed drain call. Either lane may still use all slots when the
-    // other has work to fill them.
+    // Backlog never holds the last slot, so a fail-closed flush always
+    // finds either a free slot or a foreground victim and never preempts an
+    // armed drain call. (A pick-time-only cap leaks: backlog armed to the
+    // full count stays armed when the foreground task finishes.) Either
+    // lane may still use all slots when the other has work to fill them.
     if (this.activeForeground < ExtractionQueueCoordinator.FOREGROUND_FLOOR) {
       const foreground = this.takeFirstMatching((entry) => entry.backlog !== true);
       if (foreground) return foreground;
     }
-    const backlogCap = Math.max(
-      this.activeForeground > 0 ? this.concurrency : this.concurrency - 1,
-      1,
-    );
-    if (this.activeBacklog < backlogCap) {
+    if (this.activeBacklog < Math.max(this.concurrency - 1, 1)) {
       const backlog = this.takeFirstMatching((entry) => entry.backlog === true);
       if (backlog) return backlog;
     }

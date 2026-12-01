@@ -15,16 +15,20 @@ const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 function harness(concurrency: number) {
   const queue = new ExtractionQueueCoordinator(concurrency);
   const started: string[] = [];
-  const resolvers: (() => void)[] = [];
+  const resolvers = new Map<string, () => void>();
   const enqueue = (lane: "fg" | "bg", tag: string) =>
     queue.enqueue(async () => {
       started.push(tag);
-      await new Promise<void>((resolve) => resolvers.push(resolve));
+      await new Promise<void>((resolve) => resolvers.set(tag, resolve));
     }, { backlog: lane === "bg" });
-  const releaseAll = () => {
-    for (const resolve of resolvers.splice(0)) resolve();
+  const release = (tag: string) => {
+    resolvers.get(tag)?.();
+    resolvers.delete(tag);
   };
-  return { queue, started, enqueue, releaseAll };
+  const releaseAll = () => {
+    for (const tag of [...resolvers.keys()]) release(tag);
+  };
+  return { queue, started, enqueue, release, releaseAll };
 }
 
 test("backlog fills every slot past the one-slot foreground floor", async () => {
@@ -78,6 +82,12 @@ test("backlog alone leaves the last slot free for a flush", async () => {
   await tick();
   assert.deepEqual(h.started, ["b1", "b2", "b3", "f1"],
     "no free slot while all four are armed");
+  // Releasing the foreground task must NOT let queued backlog take the
+  // freed last slot — the reserve survives foreground completion.
+  h.release("f1");
+  await tick();
+  assert.deepEqual(h.started, ["b1", "b2", "b3", "f1"],
+    "the fourth slot stays open after foreground settles");
   h.releaseAll();
 });
 
