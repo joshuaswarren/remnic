@@ -4,7 +4,7 @@ import { extractJsonCandidates } from "./json-extract.js";
 
 const PAYLOAD_KEYS = ["facts", "entities", "profileUpdates", "questions", "relationships", "identityReflection"];
 const SAFE_NAME = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,31}$/);
-const JsonObject = z.record(z.string(), z.unknown());
+const JsonObject = z.record(z.string(), z.json());
 const MAX_TOP_LEVEL_KEYS = 8;
 
 export type JsonValue = z.infer<ReturnType<typeof z.json>>;
@@ -40,7 +40,7 @@ export function unwrapExtractionResultPayload(parsed: JsonValue): JsonValue {
   }
   const object = JsonObject.safeParse(parsed);
   if (!object.success) return parsed;
-  const data = { ...object.data } as Record<string, JsonValue>;
+  const data = { ...object.data };
   for (const alias of ["newFacts", "extractedFacts"]) {
     if (Array.isArray(data[alias]) && !Array.isArray(data.facts)) {
       data.facts = data[alias];
