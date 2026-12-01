@@ -67,14 +67,14 @@ function mergeDrifted<T extends {
   profileUpdates: unknown[];
   questions: unknown[];
 }>(parts: T[]): T {
-  const first = parts[0];
-  const rest = parts.slice(1);
-  if (rest.length === 0) return first;
-  const merged = { ...first } as { [k: string]: unknown };
-  for (const key of ["facts", "entities", "profileUpdates", "questions"] as const) {
-    merged[key] = parts.flatMap((part) => part[key]);
-  }
-  return merged as T;
+  if (parts.length === 1) return parts[0];
+  return {
+    ...parts[0],
+    facts: parts.flatMap((part) => part.facts),
+    entities: parts.flatMap((part) => part.entities),
+    profileUpdates: parts.flatMap((part) => part.profileUpdates),
+    questions: parts.flatMap((part) => part.questions),
+  };
 }
 
 /**
