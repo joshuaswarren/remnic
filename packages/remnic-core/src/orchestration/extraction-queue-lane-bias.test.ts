@@ -60,15 +60,24 @@ test("the foreground floor applies per slot at any concurrency", async () => {
     "concurrency 2: one slot to each lane while both wait");
 });
 
-test("backlog may occupy every slot when no foreground work is queued", async () => {
+test("backlog alone leaves the last slot free for a flush", async () => {
   const h = harness(4);
   h.enqueue("bg", "b1");
   h.enqueue("bg", "b2");
   h.enqueue("bg", "b3");
   h.enqueue("bg", "b4");
   await tick();
-  assert.deepEqual(h.started, ["b1", "b2", "b3", "b4"],
-    "no idle slot while backlog alone waits");
+  assert.deepEqual(h.started, ["b1", "b2", "b3"],
+    "one slot stays open so a fail-closed flush need not preempt");
+  // A foreground (flush-path) arrival takes the free slot, not a victim.
+  h.enqueue("fg", "f1");
+  await tick();
+  assert.deepEqual(h.started, ["b1", "b2", "b3", "f1"]);
+  // While any foreground runs, backlog may again fill every other slot.
+  h.enqueue("bg", "b5");
+  await tick();
+  assert.deepEqual(h.started, ["b1", "b2", "b3", "f1"],
+    "no free slot while all four are armed");
   h.releaseAll();
 });
 
