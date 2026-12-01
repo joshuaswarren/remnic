@@ -8,7 +8,8 @@ import {
 } from "./extraction-prompt.js";
 import { memoizeExistingEntities } from "./extraction.js";
 import { extractChunkedExtraction } from "./orchestration/extraction-run-helpers.js";
-import type { BufferTurn, ExtractionResult, PluginConfig } from "./types.js";
+import { parseConfig } from "./config.js";
+import type { BufferTurn, ExtractionResult } from "./types.js";
 
 const emptyResult = (): ExtractionResult => ({
   facts: [],
@@ -17,10 +18,8 @@ const emptyResult = (): ExtractionResult => ({
   questions: [],
 });
 
-// SAFETY: the prompt builder reads only capability flags; every flag absent
-// resolves to its default, so an empty object exercises the default prompt.
-const defaultConfig = {} as unknown as PluginConfig;
-const chunkConfig = { extractionPromptMaxChars: 50 } as unknown as PluginConfig;
+const defaultConfig = parseConfig({});
+const chunkConfig = parseConfig({ extractionPromptMaxChars: 50 });
 
 const turn = (content: string): BufferTurn => ({
   content,
@@ -52,6 +51,15 @@ test("rendered KNOWN ENTITIES block stays bounded on huge stores", () => {
   const prompt = buildExtractionInstructions(defaultConfig, entities, false, "unrelated conversation");
   assert.ok(prompt.length < 20000);
   assert.match(prompt, /KNOWN ENTITIES/);
+});
+
+test("a single oversized name never empties the selection", () => {
+  const oversized = `x`.repeat(KNOWN_ENTITIES_PROMPT_BUDGET_CHARS * 2);
+  const entities = [oversized, "acme-corp", "person-jane-doe"];
+  const selected = selectKnownEntitiesForPrompt(entities, "we talk about acme corp a lot");
+  assert.ok(selected.includes("acme-corp"));
+  assert.ok(selected.includes("person-jane-doe"));
+  assert.ok(!selected.includes(oversized));
 });
 
 test("memoizeExistingEntities resolves array sources without wrapping", async () => {
@@ -98,7 +106,7 @@ test("chunked extraction never resolves the carry-forward on an all-local run", 
   assert.equal(sourceCalls, 0);
 });
 
-test("a fallback chunk resolves base names plus names found by earlier chunks", async () => {
+test("fallback chunks see names found before and after earlier fallbacks", async () => {
   let sourceCalls = 0;
   const source = async () => {
     sourceCalls += 1;
@@ -118,16 +126,22 @@ test("a fallback chunk resolves base names plus names found by earlier chunks", 
         return found;
       }
       fallbackResolutions.push([
-        // SAFETY: the chunked path hands every chunk the memoized thunk when
-        // the source is a thunk; this stub resolves it the way the engine's
-        // gateway/direct prompt paths do.
+        // SAFETY: the chunked path hands every chunk the carry-forward the
+        // same way the engine's gateway/direct prompt paths consume it.
         ...(await (entities as () => Promise<string[]>)()),
       ]);
-      return emptyResult();
+      const found = emptyResult();
+      if (chunkIndex === 2) {
+        found.entities = [{ name: "found-in-chunk-2", type: "project", facts: [] }];
+      }
+      return found;
     },
   };
-  const turns = [turn("a".repeat(60)), turn("b".repeat(60))];
+  const turns = [turn("a".repeat(60)), turn("b".repeat(60)), turn("c".repeat(60))];
   await extractChunkedExtraction(engine, chunkConfig, turns, source);
-  assert.deepEqual(fallbackResolutions, [["store-entity", "found-in-chunk-1"]]);
+  assert.deepEqual(fallbackResolutions, [
+    ["store-entity", "found-in-chunk-1"],
+    ["store-entity", "found-in-chunk-1", "found-in-chunk-2"],
+  ]);
   assert.equal(sourceCalls, 1);
 });

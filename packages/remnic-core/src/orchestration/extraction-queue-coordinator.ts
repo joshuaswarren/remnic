@@ -144,7 +144,13 @@ export class ExtractionQueueCoordinator {
     const key = options?.key;
     const entry: QueueEntry = { run: task, key, backlog: options?.backlog, front: options?.front };
     if (options?.front) {
-      this.preemptRunning(options.key);
+      const sameKeyArmed =
+        key !== undefined &&
+        Array.from(this.preemptSlots.values()).some((slot) => slot.key === key);
+      if (sameKeyArmed || this.preemptSlots.size >= this.concurrency) {
+        this.preemptRunning(options.key);
+      }
+      entry.front = true;
       this.queue.unshift(entry);
     } else {
       this.queue.push(entry);

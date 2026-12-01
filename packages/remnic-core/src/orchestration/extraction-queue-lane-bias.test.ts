@@ -183,3 +183,38 @@ test("a front flush starts before queued backlog work (CodeRabbit Major, pure-ba
   release("bl2");
   release("flush");
 });
+
+test("a front flush takes the free slot instead of killing armed backlog", async () => {
+  const queue = new ExtractionQueueCoordinator(4);
+  const aborted: string[] = [];
+  const started: string[] = [];
+  for (const tag of ["b1", "b2", "b3"]) {
+    queue.enqueue(async (preempt) => {
+      started.push(tag);
+      preempt?.arm(() => aborted.push(tag));
+      await new Promise<void>(() => {}); // never settles
+    }, { backlog: true });
+  }
+  await tick();
+  assert.deepEqual(started, ["b1", "b2", "b3"]);
+  // The invariant reserve leaves one slot free; the flush must use it
+  // rather than aborting an armed backlog task.
+  queue.enqueue(async () => { started.push("flush"); }, { front: true });
+  for (let i = 0; i < 10 && !started.includes("flush"); i += 1) await tick();
+  assert.deepEqual(aborted, [], "no victim while a free slot exists");
+  assert.deepEqual(started, ["b1", "b2", "b3", "flush"], "the flush ran in the reserved slot");
+});
+
+test("a front flush beats queued backlog when the foreground floor is met", async () => {
+  const h = harness(2);
+  h.enqueue("fg", "f1");
+  await tick();
+  assert.deepEqual(h.started, ["f1"]);
+  // Backlog queued first, then a force flush jumps the queue: front
+  // priority outranks the backlog preference for ordinary queued tasks.
+  h.enqueue("bg", "b1");
+  h.queue.enqueue(async () => { h.started.push("flush"); }, { front: true });
+  for (let i = 0; i < 10 && !h.started.includes("flush"); i += 1) await tick();
+  assert.deepEqual(h.started.slice(0, 2), ["f1", "flush"],
+    "the flush wins the second slot over the queued backlog task");
+});

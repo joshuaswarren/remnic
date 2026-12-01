@@ -118,6 +118,15 @@ Span mode (numbered-message offsets):
  */
 export const KNOWN_ENTITIES_PROMPT_BUDGET_CHARS = 2000;
 
+/** The rendered KNOWN ENTITIES block's fixed framing, kept in one place so
+ * the selector's budget reserve matches the render exactly. */
+const KNOWN_ENTITIES_HEADING =
+  "\nKNOWN ENTITIES (use these exact names when referencing existing things):\n";
+const KNOWN_ENTITIES_TRAILER =
+  "\n\nWhen you see something that matches a known entity, use THAT name exactly. Only create a NEW entity if nothing in this list represents it.\n";
+const KNOWN_ENTITIES_FRAMING_CHARS =
+  KNOWN_ENTITIES_HEADING.length + KNOWN_ENTITIES_TRAILER.length;
+
 /**
  * Select the entity names worth carrying into an extraction prompt: every
  * name the conversation mentions (hyphen/space/case-folded match), then the
@@ -131,8 +140,7 @@ export function selectKnownEntitiesForPrompt(
   budgetChars = KNOWN_ENTITIES_PROMPT_BUDGET_CHARS,
 ): string[] {
   if (entities.length === 0) return [];
-  const framingChars = 160;
-  if (entities.join(", ").length + framingChars <= budgetChars) return [...entities];
+  if (entities.join(", ").length + KNOWN_ENTITIES_FRAMING_CHARS <= budgetChars) return [...entities];
   const fold = (value: string): string => value.toLowerCase().replace(/[-_]+/g, " ");
   const foldedConversation = fold(conversation);
   const mentioned: string[] = [];
@@ -144,7 +152,10 @@ export function selectKnownEntitiesForPrompt(
   let used = 0;
   for (const name of [...mentioned, ...rest]) {
     const cost = (selected.length > 0 ? 2 : 0) + name.length;
-    if (used + cost > budgetChars - framingChars) break;
+    // Skip a single oversized name instead of aborting the fill — smaller
+    // names behind it still deserve the budget.
+    if (cost > budgetChars - KNOWN_ENTITIES_FRAMING_CHARS) continue;
+    if (used + cost > budgetChars - KNOWN_ENTITIES_FRAMING_CHARS) break;
     selected.push(name);
     used += cost;
   }
@@ -241,12 +252,7 @@ Entity creation rules (STRICT):
 
 ${
   knownEntities.length > 0
-    ? `
-KNOWN ENTITIES (use these exact names when referencing existing things):
-${knownEntities.join(", ")}
-
-When you see something that matches a known entity, use THAT name exactly. Only create a NEW entity if nothing in this list represents it.
-`
+    ? KNOWN_ENTITIES_HEADING + knownEntities.join(", ") + KNOWN_ENTITIES_TRAILER
     : ""
 }
 ${eventTimePromptInstruction(config)}${spanModePromptSection(config.extraction?.spanMode ?? "off")}

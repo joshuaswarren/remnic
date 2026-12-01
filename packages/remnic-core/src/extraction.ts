@@ -1268,7 +1268,7 @@ export class ExtractionEngine {
       this.profiler.startSpan("direct-client", extractionTraceId);
       primaryExtractorAttempted = true;
       try {
-        const directResult = await this.extractWithDirectClient(conversation, existingEntities, signal, ambientCapture);
+        const directResult = await this.extractWithDirectClient(conversation, resolveEntities, signal, ambientCapture);
         if (directResult) {
           const durationMs = Date.now() - startTime;
           this.profiler.endSpan("direct-client", extractionTraceId);
@@ -1577,12 +1577,11 @@ ${truncatedConversation}`;
    */
   private async extractWithDirectClient(
     conversation: string,
-    existingEntities?: ExistingEntitiesSource,
+    resolveEntities: () => Promise<string[]>,
     signal?: AbortSignal,
     ambientCapture = false,
   ): Promise<ExtractionResult | null> {
     if (!this.client) return null;
-    const resolveEntities = memoizeExistingEntities(existingEntities);
 
     const tokenParams = buildChatCompletionTokenLimit(this.config.model, this.config.extractionMaxOutputTokens, {
       assumeOpenAI: this.directClientUsesOpenAiTokenSemantics(),

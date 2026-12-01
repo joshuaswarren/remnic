@@ -439,14 +439,13 @@ export async function extractChunkedExtraction(
     entities: [],
     questions: [],
   };
-  // Carry-forward names found in earlier chunks flow into later fallback
-  // calls; the base listing resolves only if a fallback path ever asks, so
-  // an all-local run never pays the entity-store listing. Found names land
-  // in the resolved snapshot up to resolution time; later ones rely on
-  // downstream dedupe, as they do on single-call runs.
+  // Carry-forward names found in earlier chunks flow into every later
+  // fallback call: the base listing resolves once (memoized), while
+  // `foundNames` re-spreads on each call so names found after a first
+  // fallback still reach subsequent fallback chunks.
   const foundNames: string[] = [];
   const baseEntities = memoizeExistingEntities(existingEntities);
-  const carryForward = memoizeExistingEntities(async () => [...(await baseEntities()), ...foundNames]);
+  const carryForward = async () => [...(await baseEntities()), ...foundNames];
   let skippedReason: ExtractionResult["extractionSkippedReason"];
   let providerCalls = 0;
   for (const chunk of chunks) {
