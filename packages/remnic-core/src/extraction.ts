@@ -56,29 +56,12 @@ import {
 import { containsExtractionPlaceholder, extractionAttributes, extractionCueAnchors, extractionText, isPlainRecord } from "./extraction-normalization.js";
 import { applyExtractionSpanMaterialization, bindLocalExtractionPrompt, buildSpanMaterializeTurns, stripUntrustedFactSpans, truncateLocalExtractionConversation, type SpanMaterializeTurn } from "./extraction-span-materialize.js";
 import { extractionProviderJsonSchema, extractionProviderResponseFormat } from "./extraction-span-wire.js";
+import { memoizeExistingEntities, type ExistingEntitiesSource } from "./extraction-entities-source.js";
 import { resolveLocalLlmCapabilities, resolveMemoryLifecycleCapabilities, resolvePipelineProcessingCapabilities, resolveRecallAuxiliaryCapabilities } from "./capabilities.js";
 type ExtractionQuestion = ExtractionResult["questions"][number];
 type ExtractedFactResult = ExtractionResult["facts"][number];
 type ExtractedEntityResult = ExtractionResult["entities"][number];
 type ExtractedRelationshipResult = NonNullable<ExtractionResult["relationships"]>[number];
-
-/**
- * The entity carry-forward handed to `extract`: either a ready list or a
- * thunk that lists it on demand. Only the gateway/direct prompt paths read
- * it, so local-first callers pass a thunk and never pay the entity-store
- * listing on the hot path.
- */
-export type ExistingEntitiesSource = string[] | (() => Promise<string[]>);
-
-export function memoizeExistingEntities(
-  source: ExistingEntitiesSource | undefined,
-): () => Promise<string[]> {
-  if (Array.isArray(source)) {
-    return () => Promise.resolve(source);
-  }
-  let resolved: Promise<string[]> | undefined;
-  return () => (resolved ??= source?.() ?? Promise.resolve([]));
-}
 
 const PROACTIVE_MIN_CONFIDENCE = 0.8;
 

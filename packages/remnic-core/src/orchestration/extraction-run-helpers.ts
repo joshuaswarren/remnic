@@ -3,8 +3,8 @@ import type { StorageManager } from "../index.js";
 import { resolveMemoryLifecycleCapabilities, resolveRecallEnhancementCapabilities } from "../capabilities.js";
 import { log } from "../logger.js";
 import type { ExtractionRunResult } from "./extraction-run.js";
-import type { ExtractionEngine, ExistingEntitiesSource } from "../extraction.js";
-import { memoizeExistingEntities } from "../extraction.js";
+import type { ExtractionEngine } from "../extraction.js";
+import { memoizeExistingEntities, type ExistingEntitiesSource } from "../extraction-entities-source.js";
 
 /**
  * Count of durable outputs an extraction result asks persistence to write

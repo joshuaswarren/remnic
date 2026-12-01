@@ -848,9 +848,8 @@ export class ExtractionRunCoordinator {
       }
     }
     // Pass existing entity names so the LLM can reuse them instead of inventing variants.
-    // The list is fetched lazily: only the gateway/direct prompt paths read
-    // it, and on local-first deployments every call takes the local path, so
-    // the whole entity store is no longer listed on every extraction.
+    // Fetched lazily: only the gateway/direct prompt paths read the list, so
+    // local-first deployments no longer list the whole entity store per claim.
     // The probe owner must release on ANY pre-persistence exit too (codex P1):
     // the big try below only covers from the extract call onward.
     try {

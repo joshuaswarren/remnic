@@ -6,7 +6,7 @@ import {
   KNOWN_ENTITIES_PROMPT_BUDGET_CHARS,
   selectKnownEntitiesForPrompt,
 } from "./extraction-prompt.js";
-import { memoizeExistingEntities } from "./extraction.js";
+import { memoizeExistingEntities } from "./extraction-entities-source.js";
 import { extractChunkedExtraction } from "./orchestration/extraction-run-helpers.js";
 import { parseConfig } from "./config.js";
 import type { BufferTurn, ExtractionResult } from "./types.js";
