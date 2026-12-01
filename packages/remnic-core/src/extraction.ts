@@ -39,7 +39,7 @@ import { applyGroundingWithConnector, headerConnector, renderExtractionConversat
 import { isMemoryCategory } from "./write-envelope.js";
 export { classifyExtractionThrownError, classifyFallbackParseFailure, formatExtractionParseFailureLog } from "./extraction-error-classification.js";
 import { LocalLlmRejectedError, classifyExtractionThrownError, classifyFallbackParseFailure, classifyLocalLlmRejected, downgradePermanentOnTransientAttempt, formatExtractionParseFailureLog, directInputTooLargeResult, formatDirectInputTooLargeLog, isParameterConfigRejection, isRequestTooLargeError, localRejectionStatus, type LocalFailureDiag } from "./extraction-error-classification.js";
-import { buildUnusableReplyDiagnostic, formatUnusableReplyDiagnostic, looksLikeExtractionResultPayload } from "./extraction-reply-diagnostic.js";
+import { buildUnusableReplyDiagnostic, formatUnusableReplyDiagnostic, looksLikeExtractionResultPayload, unwrapExtractionResultPayload } from "./extraction-reply-diagnostic.js";
 import { AMBIENT_CAPTURE_PROMPT_SECTION_COMPACT, clampAmbientCaptureConfidence } from "./ambient-provenance.js";
 import {
   CONSOLIDATION_RESPONSE_SCHEMA,
@@ -1528,11 +1528,12 @@ ${truncatedConversation}`;
       try {
         log.debug(`extractWithLocalLlm: attempting JSON parse, candidate length=${candidate.length}`);
         const parsed = JSON.parse(candidate);
-        if (!looksLikeExtractionResultPayload(parsed)) {
+        const unwrapped = unwrapExtractionResultPayload(parsed);
+        if (!looksLikeExtractionResultPayload(unwrapped)) {
           continue;
         }
 
-        const result: ExtractionResult = this.normalizeExtractionResultPayload(parsed);
+        const result: ExtractionResult = this.normalizeExtractionResultPayload(unwrapped);
 
         log.debug(
           `extractWithLocalLlm: successfully parsed response, facts=${result.facts.length}, entities=${result.entities.length}, profileUpdates=${result.profileUpdates.length}, questions=${result.questions.length}`,
