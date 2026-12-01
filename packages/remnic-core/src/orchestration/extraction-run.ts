@@ -855,7 +855,11 @@ export class ExtractionRunCoordinator {
     try {
       let entityNamesPromise: Promise<string[]> | undefined;
       const existingEntities = (): Promise<string[]> =>
-        entityNamesPromise ??= runDeadlineAware(() => storage.listEntityNames(), "during_list_entity_names");
+        entityNamesPromise ??= runDeadlineAware(
+          () => storage.listEntityNames(),
+          "during_list_entity_names",
+          false,
+        );
       // A half-open probe must not count the entity listing. A slow store
       // would otherwise reopen the breaker though the provider never failed.
       if (extractionProbeOwned) await existingEntities();
