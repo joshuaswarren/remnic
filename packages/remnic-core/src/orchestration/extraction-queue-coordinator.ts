@@ -54,8 +54,9 @@ export interface ExtractionQueueEnqueueOptions {
    * Backlog/drain task: preferred up to `concurrency - FOREGROUND_FLOOR`
    * concurrent slots whenever foreground work is also queued, so large
    * claimed backlogs fill each call's prompt budget while live sessions
-   * keep a guaranteed floor share. With no foreground work queued a backlog
-   * task may occupy every slot.
+   * keep a guaranteed floor share. The last slot is kept open for a
+   * fail-closed flush: a backlog task never fills it even with no
+   * foreground work queued.
    */
   backlog?: boolean;
 }
