@@ -1528,12 +1528,27 @@ ${truncatedConversation}`;
       try {
         log.debug(`extractWithLocalLlm: attempting JSON parse, candidate length=${candidate.length}`);
         const parsed = JSON.parse(candidate);
+        const rawRecognized = looksLikeExtractionResultPayload(parsed);
         const unwrapped = unwrapExtractionResultPayload(parsed);
         if (!looksLikeExtractionResultPayload(unwrapped)) {
           continue;
         }
 
         const result: ExtractionResult = this.normalizeExtractionResultPayload(unwrapped);
+
+        // A drifted reply that normalises to nothing usable must not swallow
+        // the unusable-reply fallback: only unwrap-manufactured recognition is
+        // held to the non-empty standard. A canonically-shaped reply stays a
+        // legitimate empty answer.
+        if (
+          !rawRecognized &&
+          result.facts.length === 0 &&
+          result.entities.length === 0 &&
+          result.profileUpdates.length === 0 &&
+          result.questions.length === 0
+        ) {
+          continue;
+        }
 
         log.debug(
           `extractWithLocalLlm: successfully parsed response, facts=${result.facts.length}, entities=${result.entities.length}, profileUpdates=${result.profileUpdates.length}, questions=${result.questions.length}`,

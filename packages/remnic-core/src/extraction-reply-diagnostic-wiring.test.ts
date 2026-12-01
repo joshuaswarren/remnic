@@ -87,3 +87,29 @@ test("a rejected request (HTTP 400, no reply) logs the same diagnostic once and 
   assert.match(lines[0]!, /replyChars=0 /);
   assert.ok(warns.some((w) => w.includes("LocalLlmRejectedError: local LLM rejected the input (HTTP 400)")));
 });
+
+/** wAX CHANGES on the envelope-tolerance PR: a drifted reply that normalises to zero facts must not become an empty success — it keeps the LocalLlmRejectedError fallback alive. */
+test("drifted envelope with an empty array is rejected, not returned as an empty success", async () => {
+  const { result, warns } = await extractCapturingWarns(async () => ({ content: '{"extractedFacts": []}' }));
+  assert.equal(result.extractionFailure, "local_llm_error");
+  assert.ok(warns.some((w) => w.includes("LocalLlmRejectedError: local LLM answered with unusable content")));
+});
+
+/** The same drifted-empty shape in front of a good candidate: the good candidate wins. */
+test("drifted empty envelope does not shadow a later usable candidate", async () => {
+  const good = '{"facts": [{"category": "fact", "content": "backups on the NAS in the garage", "confidence": 0.9, "tags": []}]}';
+  const { result, warns } = await extractCapturingWarns(async () => ({
+    content: `{"extractedFacts": []} trailing note ${SECRET} ${good}`,
+  }));
+  assert.equal(result.extractionFailure, undefined);
+  assert.equal(result.facts?.length, 1);
+  for (const warn of warns) assert.equal(warn.includes(SECRET), false);
+});
+
+/** Canonical empty answers stay legitimate: an unchanged payload that normalises empty returns an empty success with no reject. */
+test("canonical facts empty array stays an empty success", async () => {
+  const { result, warns } = await extractCapturingWarns(async () => ({ content: '{"facts": []}' }));
+  assert.equal(result.extractionFailure, undefined);
+  assert.equal(result.facts?.length, 0);
+  assert.equal(warns.some((w) => w.includes(MARKER)), false);
+});
