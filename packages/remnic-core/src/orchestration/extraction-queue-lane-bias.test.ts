@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { ExtractionQueueCoordinator } from "./extraction-queue-coordinator.js";
+
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
+ * Lane bias (backlog priority + foreground floor): claimed-backlog drain
+ * tasks fill every slot past the foreground floor whenever both lanes wait,
+ * while live foreground work can never be fully crowded out.
+ */
+
+/** One blocked task per enqueue; `started` records which lane began. */
+function harness(concurrency: number) {
+  const queue = new ExtractionQueueCoordinator(concurrency);
+  const started: string[] = [];
+  const resolvers: (() => void)[] = [];
+  const enqueue = (lane: "fg" | "bg", tag: string) =>
+    queue.enqueue(async () => {
+      started.push(tag);
+      await new Promise<void>((resolve) => resolvers.push(resolve));
+    }, { backlog: lane === "bg" });
+  const releaseAll = () => {
+    for (const resolve of resolvers.splice(0)) resolve();
+  };
+  return { queue, started, enqueue, releaseAll };
+}
+
+test("backlog fills every slot past the one-slot foreground floor", async () => {
+  const h = harness(4);
+  // Interleave lanes on enqueue: selection order, not arrival order, decides.
+  h.enqueue("fg", "f1");
+  h.enqueue("bg", "b1");
+  h.enqueue("fg", "f2");
+  h.enqueue("bg", "b2");
+  h.enqueue("bg", "b3");
+  h.enqueue("bg", "b4");
+  h.enqueue("fg", "f3");
+  h.enqueue("bg", "b5");
+  await tick();
+  assert.deepEqual(h.started.sort(), ["b1", "b2", "b3", "f1"],
+    "3 backlog + 1 foreground: the floor holds under full backlog pressure");
+  // A settling backlog slot refills with backlog, not the waiting foreground.
+  h.releaseAll();
+  for (let i = 0; i < 20 && h.started.length < 8; i += 1) await tick();
+  assert.deepEqual(h.started.sort(), ["b1", "b2", "b3", "b4", "b5", "f1", "f2", "f3"],
+    "every queued task settles once released — the bias delays, never drops");
+});
+
+test("the foreground floor applies per slot at any concurrency", async () => {
+  const h = harness(2);
+  h.enqueue("bg", "b1");
+  h.enqueue("bg", "b2");
+  h.enqueue("bg", "b3");
+  h.enqueue("fg", "f1");
+  h.enqueue("fg", "f2");
+  await tick();
+  assert.deepEqual(h.started.sort(), ["b1", "f1"],
+    "concurrency 2: one slot to each lane while both wait");
+});
+
+test("backlog may occupy every slot when no foreground work is queued", async () => {
+  const h = harness(4);
+  h.enqueue("bg", "b1");
+  h.enqueue("bg", "b2");
+  h.enqueue("bg", "b3");
+  h.enqueue("bg", "b4");
+  await tick();
+  assert.deepEqual(h.started, ["b1", "b2", "b3", "b4"],
+    "no idle slot while backlog alone waits");
+  h.releaseAll();
+});
+
+test("foreground keeps all slots when no backlog work is queued", async () => {
+  const h = harness(4);
+  h.enqueue("fg", "f1");
+  h.enqueue("fg", "f2");
+  h.enqueue("fg", "f3");
+  await tick();
+  assert.deepEqual(h.started, ["f1", "f2", "f3"],
+    "foreground-only traffic is unaffected by the lane tag");
+  h.releaseAll();
+});

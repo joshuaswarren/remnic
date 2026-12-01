@@ -1013,7 +1013,13 @@ export class TurnIngestionCoordinator {
         if (sharingNode) this.snapshotSharing.release(sharingNode);
         exit.report();
       }
-    }, { front: options.preemptRunning === true, key: bufferKey });
+    }, {
+      front: options.preemptRunning === true,
+      key: bufferKey,
+      // Claim/drain tasks (options.execution carries the claim-backed buffer)
+      // take the backlog lane: biased to fill all-but-foreground-floor slots.
+      backlog: options.execution !== undefined,
+    });
     if (!accepted) {
       if (sharingNode) this.snapshotSharing.release(sharingNode);
       settleTask(new Error("extraction queue is stopped"));
