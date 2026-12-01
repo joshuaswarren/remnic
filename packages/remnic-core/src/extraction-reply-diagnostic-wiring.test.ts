@@ -112,6 +112,18 @@ test("canonical facts empty array stays an empty success", async () => {
   assert.equal(warns.some((w) => w.includes(MARKER)), false);
 });
 
+/** w9K CHANGES: a COMPLETE multi-fact drifted reply keeps every fact with its tags — partial recovery (which strips tags) must not preempt the collected drifted candidates. */
+test("complete multi-fact drifted reply keeps all facts and their tags", async () => {
+  const reply =
+    '{"category": "fact", "content": "I keep my backups", "confidence": 0.9, "tags": ["ops"]}\n' +
+    '{"category": "fact", "content": "backups on the NAS in the garage", "confidence": 0.9, "tags": ["nas"]}';
+  const { result, warns } = await extractCapturingWarns(async () => ({ content: reply }));
+  assert.equal(result.extractionFailure, undefined);
+  assert.equal(result.facts?.length, 2);
+  assert.deepEqual(result.facts?.map((f: { tags?: string[] }) => f.tags), [["ops"], ["nas"]]);
+  assert.equal(warns.some((w) => w.includes(MARKER)), false);
+});
+
 /** CodeRabbit thread on the unwrap: a reply truncated inside the facts array must recover every complete fact via partial extraction, not stop at the first bare fact the scanner yields. */
 test("truncated facts envelope recovers all complete facts", async () => {
   const reply =
