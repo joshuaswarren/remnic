@@ -99,7 +99,7 @@ test("extractWithDirectClient uses max_completion_tokens for gpt-5 chat completi
     },
   };
 
-  const result = await engine.extractWithDirectClient("hello world");
+  const result = await engine.extractWithDirectClient("hello world", async () => []);
   assert.ok(result);
   const capturedBody = capturedBodyBox.value;
   assert.equal(capturedBody?.model, "gpt-5.5");
@@ -144,7 +144,7 @@ test("extractWithDirectClient keeps max_tokens for custom chat-compatible base U
     },
   };
 
-  const result = await engine.extractWithDirectClient("hello world");
+  const result = await engine.extractWithDirectClient("hello world", async () => []);
   assert.ok(result);
   const capturedBody = capturedBodyBox.value;
   assert.equal(capturedBody?.model, "gpt-5.5");
