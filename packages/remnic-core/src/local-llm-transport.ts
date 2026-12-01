@@ -11,20 +11,21 @@ import {
 import { log } from "./logger.js";
 
 /**
- * Transport floor for the extraction route (wB1 root cause 2026-11-30):
+ * Transport floor for the extraction route (issue #2148 root cause):
  * extraction completions routinely run past undici's default 300s header
  * budget, and the generic `localLlmTimeoutMs` ceiling is sized for chat. The
- * extraction operation's dispatcher budgets and its abort budget are floored
- * at this value; the caller's own cancellation signal still ends the request
- * early.
+ * extraction operation's dispatcher inactivity budgets are floored at this
+ * value; the call's abort budget still follows the ceiling/operator bound and
+ * the caller's own cancellation signal still ends the request early.
  */
 export const EXTRACTION_MIN_TRANSPORT_BUDGET_MS = 900_000;
 
 /**
  * Route-sized budgets: the generic ceiling is `min(ceiling, operator)`,
- * except the extraction route, whose abort and dispatcher budgets are
+ * except the extraction route, whose dispatcher inactivity budgets are
  * floored at EXTRACTION_MIN_TRANSPORT_BUDGET_MS (extraction completions
- * routinely outlast chat-sized budgets; wB1 root cause 2026-11-30).
+ * routinely outlast chat-sized budgets; issue #2148 root cause). The abort
+ * budget (effectiveTimeoutMs) is not floored.
  */
 export interface RouteBudgets {
   effectiveTimeoutMs: number;
@@ -50,14 +51,17 @@ export function routeBudgets(
 }
 
 /** The standard egress-proxy environment variables, in preference order. */
+const PROXY_ENV_KEYS = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] as const;
+const NO_PROXY_ENV_KEYS = ["NO_PROXY", "no_proxy"] as const;
+
 function proxyUriFromEnv(): string | undefined {
-  return (
-    process.env.HTTPS_PROXY ??
-    process.env.https_proxy ??
-    process.env.HTTP_PROXY ??
-    process.env.http_proxy ??
-    undefined
-  );
+  // An empty variable must not hide a later one: HTTPS_PROXY="" means "unset",
+  // not "the proxy is the empty string".
+  for (const key of PROXY_ENV_KEYS) {
+    const value = process.env[key]?.trim();
+    if (value) return value;
+  }
+  return undefined;
 }
 
 /**
@@ -176,7 +180,7 @@ export class ChatTransport {
    * - When the standard egress-proxy environment variables name the proxy,
    *   the transport chains its own `ProxyAgent` over that URI with the
    *   widened budgets: the proxyline stays in the path and the budgets take
-   *   effect. This is the wB1 root cause fix — the managed proxyline
+   *   effect. This is the issue-#2148 root cause fix — the managed proxyline
    *   dispatcher kept undici's 300s `headersTimeout`, so extraction
    *   completions slower than five minutes died.
    * - With no proxy environment to mirror, the installed dispatcher is left
@@ -194,12 +198,26 @@ export class ChatTransport {
     const installed = getGlobalDispatcher();
     const custom = !isPlainPoolingAgent(installed);
     // A MockAgent is a test transport: it is left in place like any other
-    // dispatcher the transport cannot mirror.
-    const installedIsMock = custom && installed instanceof MockAgent;
+    // dispatcher the transport cannot mirror. The constructor-name check
+    // covers a MockAgent from a different undici copy than the one we import
+    // (same reason isPlainPoolingAgent checks ctor.name).
+    const installedCtor = (installed as { constructor?: unknown }).constructor;
+    const installedIsMock =
+      custom &&
+      (installed instanceof MockAgent ||
+        (typeof installedCtor === "function" && installedCtor.name === "MockAgent"));
     if (custom && process.env.REMNIC_LOCAL_LLM_DIRECT !== "1") {
       const proxyUri = installedIsMock ? undefined : proxyUriFromEnv();
       if (proxyUri) {
-        const key = `${proxyUri}|${normalized}`;
+        // The chained agent's behavior tracks the whole proxy environment, so
+        // the cache key must too: a changed HTTP_PROXY or NO_PROXY with a
+        // steady HTTPS_PROXY must not hand back the stale pool.
+        const key = [
+          proxyUri,
+          ...PROXY_ENV_KEYS.map((k) => process.env[k] ?? ""),
+          ...NO_PROXY_ENV_KEYS.map((k) => process.env[k] ?? ""),
+          normalized,
+        ].join("|");
         if (this.proxyAgent && this.proxyKey === key) return this.proxyAgent;
         void this.proxyAgent?.close().catch(() => {
           /* pool teardown is best-effort */

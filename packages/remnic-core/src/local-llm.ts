@@ -952,8 +952,8 @@ export class LocalLlmClient {
       // Avoid logging request bodies by default (can contain sensitive user content).
       log.debug(`local LLM: request body length=${requestBodyJson.length}`);
 
-      // Extraction floors its route budgets at fifteen minutes (wB1 root cause
-      // 2026-11-30); the sizing lives with the transport budgets.
+      // Extraction floors its dispatcher inactivity budgets at fifteen minutes
+      // (issue #2148 root cause); the sizing lives with the transport budgets.
       const { effectiveTimeoutMs, transportBudgetMs } = routeBudgets(operation, this.config.localLlmTimeoutMs, options.timeoutMs);
       const maxAttempts = 1 + Math.max(0, this.config.localLlmRetry5xxCount);
       // COS-447: rate-limit responses (429/503/408, LiteLLM cooldown) get

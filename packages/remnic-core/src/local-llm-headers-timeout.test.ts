@@ -15,7 +15,7 @@ import {
 import { LocalLlmClient } from "./local-llm.js";
 import { probeFetch, type LocalLlmChatCompletionOptions } from "./local-llm-helpers.js";
 import { classifyAnalysisProviderError } from "./activity/timeline/analysis-provider.js";
-import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS, routeBudgets } from "./local-llm-transport.js";
+import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS, isInvalidDispatcherArg, routeBudgets } from "./local-llm-transport.js";
 import { initLogger, resetLogger } from "./logger.js";
 import type { PluginConfig } from "./types.js";
 
@@ -487,7 +487,11 @@ test("a process-wide custom dispatcher is left in place", async () => {
     for (const key of Object.keys(prior)) delete process.env[key];
     setGlobalDispatcher(proxy);
     const transport = new ChatTransport();
-    transport.dispatcherFor(900_000);
+    assert.equal(
+      transport.dispatcherFor(900_000),
+      undefined,
+      "no named proxy environment: the transport cannot mirror the custom dispatcher",
+    );
     assert.equal(
       getGlobalDispatcher(),
       proxy,
@@ -503,6 +507,93 @@ test("a process-wide custom dispatcher is left in place", async () => {
   }
 });
 
+test("an explicit opt-in widens the pool even when a custom global dispatcher is installed", async () => {
+  // Some hosts install a process-wide dispatcher (for example an agent runtime's
+  // managed proxy) that is unrelated to the LAN model server. There the 300s
+  // header cap stood silently and every slow completion died with `fetch failed`
+  // at 301s. REMNIC_LOCAL_LLM_DIRECT=1 declares that the local endpoint is
+  // reached directly, so the transport uses its own pool. Without the flag the
+  // previous behavior (leave the custom dispatcher alone) is unchanged.
+  const original = getGlobalDispatcher();
+  const proxy = new ProxyAgent("http://127.0.0.1:9");
+  const prior = {
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    https_proxy: process.env.https_proxy,
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    http_proxy: process.env.http_proxy,
+    REMNIC_LOCAL_LLM_DIRECT: process.env.REMNIC_LOCAL_LLM_DIRECT,
+  };
+  try {
+    for (const key of Object.keys(prior)) delete process.env[key];
+    setGlobalDispatcher(proxy);
+    assert.equal(new ChatTransport().dispatcherFor(900_000), undefined, "no flag: custom dispatcher stays");
+
+    process.env.REMNIC_LOCAL_LLM_DIRECT = "1";
+    const transport = new ChatTransport();
+    const agent = transport.dispatcherFor(900_000);
+    assert.ok(agent instanceof Agent, "flag set: the widened pool must be used");
+    assert.ok(!(agent instanceof ProxyAgent), "flag set: the proxy dispatcher must not be used");
+    await agent.close();
+
+    process.env.REMNIC_LOCAL_LLM_DIRECT = "0";
+    assert.equal(new ChatTransport().dispatcherFor(900_000), undefined, "flag 0: custom dispatcher stays");
+  } finally {
+    for (const [key, value] of Object.entries(prior)) {
+      if (value !== undefined) process.env[key] = value;
+      else delete process.env[key];
+    }
+    setGlobalDispatcher(original);
+    await proxy.close();
+  }
+});
+
+test("a request the runtime rejects with UND_ERR_INVALID_ARG falls back to the bundled undici fetch", async () => {
+  // Node 26 rejects a per-request dispatcher in global fetch's init with
+  // UND_ERR_INVALID_ARG, wrapped in TypeError("fetch failed"). The transport
+  // must retry through the bundled undici's fetch — which accepts the same
+  // init — rather than dying on the widened-budget path.
+  const server = http.createServer((_req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end('{"choices":[{"message":{"content":"the answer"}}]}');
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  // SAFETY: listen(0, "127.0.0.1") above binds a TCP port, so address() is an AddressInfo, never a pipe string or null.
+  const { port } = server.address() as AddressInfo;
+  const original = globalThis.fetch;
+  const globalCalls: string[] = [];
+  try {
+    globalThis.fetch = (async (url: unknown) => {
+      globalCalls.push(String(url));
+      const err = new TypeError("fetch failed");
+      (err as unknown as { code: string }).code = "UND_ERR_INVALID_ARG";
+      throw err;
+    }) as typeof fetch;
+    const transport = new ChatTransport();
+    const response = await transport.post({
+      url: `http://127.0.0.1:${port}/v1/chat/completions`,
+      budgetMs: 60_000,
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(30_000),
+    });
+    assert.equal(response.status, 200, "the undici fallback must serve the request");
+    assert.ok(globalCalls.length >= 1, "the global fetch was attempted first");
+  } finally {
+    globalThis.fetch = original;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("isInvalidDispatcherArg finds the code on the error and down its cause chain", () => {
+  const direct = new TypeError("fetch failed");
+  (direct as unknown as { code: string }).code = "UND_ERR_INVALID_ARG";
+  assert.equal(isInvalidDispatcherArg(direct), true);
+  const wrapped = new TypeError("fetch failed", { cause: direct });
+  assert.equal(isInvalidDispatcherArg(wrapped), true);
+  const plain = new TypeError("fetch failed");
+  (plain as unknown as { code: string }).code = "ECONNREFUSED";
+  assert.equal(isInvalidDispatcherArg(plain), false);
+});
 
 test("REMNIC_LOCAL_LLM_DIRECT=1 also sends availability probes around a global proxy dispatcher", async () => {
   // A host whose global dispatcher cannot reach the LAN model server would fail
@@ -654,8 +745,8 @@ test("failureDiag preserves a 429 rate-limit failure cause (issue #2891)", { con
 });
 
 test("the proxyline dispatcher is chained with the widened budgets when the proxy environment names it", async () => {
-  // wB1 root cause (2026-11-30): an agent runtime's managed proxy dispatcher
-  // ("proxyline") kept undici's 300s headersTimeout, so Spark extraction
+  // Issue #2148 root cause: an agent runtime's managed proxy dispatcher
+  // ("proxyline") kept undici's 300s headersTimeout, so extraction
   // calls over five minutes died. When the standard egress-proxy variables
   // name the route, dispatcherFor chains a ProxyAgent over the SAME proxy
   // with the route's budgets instead of leaving the cap in place.
@@ -695,7 +786,7 @@ test("the proxyline dispatcher is chained with the widened budgets when the prox
 });
 
 test("the extraction route floors the dispatcher budget at fifteen minutes and leaves the abort budget to the operator", () => {
-  // The wB1/B1 review: the floor widens ONLY the transport's inactivity
+  // The floor widens ONLY the transport's inactivity
   // budgets (a proxyline host's 300s dispatcher cap must not dead-letter a
   // longer configured budget); the operator's localLlmTimeoutMs still bounds
   // the call through the abort signal (the drain engine's contract).
@@ -711,7 +802,7 @@ test("the extraction route floors the dispatcher budget at fifteen minutes and l
 });
 
 test("the extraction transport floor is fifteen minutes, well past undici's 300s default", () => {
-  // The wB1 root cause died at undici's 300s default and at the 300s-class
+  // The issue-#2148 failure died at undici's 300s default and at the 300s-class
   // generic budgets; the floor must clear 301s with room to spare.
   assert.equal(EXTRACTION_MIN_TRANSPORT_BUDGET_MS, 900_000);
   assert.ok(EXTRACTION_MIN_TRANSPORT_BUDGET_MS >= 301_000);
