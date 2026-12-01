@@ -201,11 +201,8 @@ export class ChatTransport {
     // dispatcher the transport cannot mirror. The constructor-name check
     // covers a MockAgent from a different undici copy than the one we import
     // (same reason isPlainPoolingAgent checks ctor.name).
-    const installedCtor = (installed as { constructor?: unknown }).constructor;
     const installedIsMock =
-      custom &&
-      (installed instanceof MockAgent ||
-        (typeof installedCtor === "function" && installedCtor.name === "MockAgent"));
+      custom && (installed instanceof MockAgent || installed.constructor.name === "MockAgent");
     if (custom && process.env.REMNIC_LOCAL_LLM_DIRECT !== "1") {
       const proxyUri = installedIsMock ? undefined : proxyUriFromEnv();
       if (proxyUri) {

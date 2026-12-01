@@ -562,12 +562,11 @@ test("a request the runtime rejects with UND_ERR_INVALID_ARG falls back to the b
   const original = globalThis.fetch;
   const globalCalls: string[] = [];
   try {
-    globalThis.fetch = (async (url: unknown) => {
+    const fakeFetch: typeof fetch = async (url) => {
       globalCalls.push(String(url));
-      const err = new TypeError("fetch failed");
-      (err as unknown as { code: string }).code = "UND_ERR_INVALID_ARG";
-      throw err;
-    }) as typeof fetch;
+      throw Object.assign(new TypeError("fetch failed"), { code: "UND_ERR_INVALID_ARG" });
+    };
+    globalThis.fetch = fakeFetch;
     const transport = new ChatTransport();
     const response = await transport.post({
       url: `http://127.0.0.1:${port}/v1/chat/completions`,
@@ -585,13 +584,11 @@ test("a request the runtime rejects with UND_ERR_INVALID_ARG falls back to the b
 });
 
 test("isInvalidDispatcherArg finds the code on the error and down its cause chain", () => {
-  const direct = new TypeError("fetch failed");
-  (direct as unknown as { code: string }).code = "UND_ERR_INVALID_ARG";
+  const direct = Object.assign(new TypeError("fetch failed"), { code: "UND_ERR_INVALID_ARG" });
   assert.equal(isInvalidDispatcherArg(direct), true);
   const wrapped = new TypeError("fetch failed", { cause: direct });
   assert.equal(isInvalidDispatcherArg(wrapped), true);
-  const plain = new TypeError("fetch failed");
-  (plain as unknown as { code: string }).code = "ECONNREFUSED";
+  const plain = Object.assign(new TypeError("fetch failed"), { code: "ECONNREFUSED" });
   assert.equal(isInvalidDispatcherArg(plain), false);
 });
 
