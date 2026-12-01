@@ -60,6 +60,23 @@ export type ReplyScanOutcome<T> =
   | { kind: "result"; result: T }
   | { kind: "unusable"; partialFacts: number };
 
+/** Merge several drifted candidates into one result, preserving every list field (tags included). */
+function mergeDrifted<T extends {
+  facts: unknown[];
+  entities: unknown[];
+  profileUpdates: unknown[];
+  questions: unknown[];
+}>(parts: T[]): T {
+  const first = parts[0];
+  const rest = parts.slice(1);
+  if (rest.length === 0) return first;
+  const merged = { ...first } as { [k: string]: unknown };
+  for (const key of ["facts", "entities", "profileUpdates", "questions"] as const) {
+    merged[key] = parts.flatMap((part) => part[key]);
+  }
+  return merged as T;
+}
+
 /**
  * Scan a local-LLM reply for a usable extraction result (moved verbatim from
  * ExtractionEngine.extractWithLocalLlm so the engine file keeps its line
@@ -86,7 +103,7 @@ export function scanReplyCandidates<
     debug: (message: string) => void;
   },
 ): ReplyScanOutcome<T> {
-  let bareFallback: T | null = null;
+  const drifted: T[] = [];
   for (const candidate of extractJsonCandidates(content)) {
     try {
       io.debug(`extractWithLocalLlm: attempting JSON parse, candidate length=${candidate.length}`);
@@ -119,18 +136,27 @@ export function scanReplyCandidates<
         );
         return { kind: "result", result };
       }
-      if (!bareFallback) {
-        bareFallback = result;
-        io.debug(
-          `extractWithLocalLlm: holding drifted-reply candidate as fallback, facts=${result.facts.length}, entities=${result.entities.length}`,
-        );
-      }
+      drifted.push(result);
+      io.debug(
+        `extractWithLocalLlm: holding drifted-reply candidate, facts=${result.facts.length}, entities=${result.entities.length}, drifted=${drifted.length}`,
+      );
       continue;
     } catch {
       // keep trying candidates
     }
   }
 
+  // Drifted candidates mean the reply parsed completely — they carry the full
+  // fidelity (tags included), so they outrank partial recovery, which only
+  // sees fragments. Partial runs when NO candidate parsed at all (truncated
+  // reply with no balanced fragment).
+  if (drifted.length > 0) {
+    const merged = mergeDrifted(drifted);
+    io.debug(
+      `extractWithLocalLlm: returning merged drifted-reply result, facts=${merged.facts.length}, entities=${merged.entities.length}, profileUpdates=${merged.profileUpdates.length}, questions=${merged.questions.length}`,
+    );
+    return { kind: "result", result: merged };
+  }
   // Try to extract partial facts from truncated JSON after all complete JSON
   // candidates fail to parse.
   io.debug("extractWithLocalLlm: JSON parse failed, attempting partial extraction...");
@@ -138,12 +164,6 @@ export function scanReplyCandidates<
   if (partial.facts.length > 0 || partial.entities.length > 0) {
     io.debug(`extractWithLocalLlm: extracted ${partial.facts.length} partial facts from truncated JSON`);
     return { kind: "result", result: partial };
-  }
-  if (bareFallback) {
-    io.debug(
-      `extractWithLocalLlm: returning drifted-reply fallback, facts=${bareFallback.facts.length}, entities=${bareFallback.entities.length}, profileUpdates=${bareFallback.profileUpdates.length}, questions=${bareFallback.questions.length}`,
-    );
-    return { kind: "result", result: bareFallback };
   }
   return { kind: "unusable", partialFacts: partial.facts.length };
 }
