@@ -3,7 +3,8 @@ import type { StorageManager } from "../index.js";
 import { resolveMemoryLifecycleCapabilities, resolveRecallEnhancementCapabilities } from "../capabilities.js";
 import { log } from "../logger.js";
 import type { ExtractionRunResult } from "./extraction-run.js";
-import type { ExtractionEngine } from "../extraction.js";
+import type { ExtractionEngine, ExistingEntitiesSource } from "../extraction.js";
+import { memoizeExistingEntities } from "../extraction.js";
 
 /**
  * Count of durable outputs an extraction result asks persistence to write
@@ -411,7 +412,7 @@ export async function extractChunkedExtraction(
   engine: Pick<ExtractionEngine, "extract">,
   config: PluginConfig,
   turns: BufferTurn[],
-  existingEntities: string[],
+  existingEntities: ExistingEntitiesSource,
   signal?: AbortSignal,
 ): Promise<ExtractionResult> {
   const budget = config.extractionPromptMaxChars;
@@ -438,11 +439,18 @@ export async function extractChunkedExtraction(
     entities: [],
     questions: [],
   };
-  const entityNames = [...existingEntities];
+  // Carry-forward names found in earlier chunks flow into later fallback
+  // calls; the base listing resolves only if a fallback path ever asks, so
+  // an all-local run never pays the entity-store listing. Found names land
+  // in the resolved snapshot up to resolution time; later ones rely on
+  // downstream dedupe, as they do on single-call runs.
+  const foundNames: string[] = [];
+  const baseEntities = memoizeExistingEntities(existingEntities);
+  const carryForward = memoizeExistingEntities(async () => [...(await baseEntities()), ...foundNames]);
   let skippedReason: ExtractionResult["extractionSkippedReason"];
   let providerCalls = 0;
   for (const chunk of chunks) {
-    const part = await engine.extract(chunk, entityNames, signal);
+    const part = await engine.extract(chunk, carryForward, signal);
     // A provider failure keeps the single-call surface so the run stays
     // retryable under the no-drop contract; a per-chunk prefilter skip is
     // not a failure — later chunks can still carry real facts.
@@ -463,7 +471,7 @@ export async function extractChunkedExtraction(
     merged.episodeTitle ??= part.episodeTitle;
     // Entity names found in earlier chunks flow into later calls so the
     // LLM reuses them instead of inventing variants.
-    entityNames.push(...part.entities.map((entity) => entity.name));
+    foundNames.push(...part.entities.map((entity) => entity.name));
   }
   // The connector must derive from the whole claim, not the first chunk —
   // a mixed claim resolves to no connector, same as one call over the set.

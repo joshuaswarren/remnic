@@ -848,13 +848,15 @@ export class ExtractionRunCoordinator {
       }
     }
     // Pass existing entity names so the LLM can reuse them instead of inventing variants.
+    // The list is fetched lazily: only the gateway/direct prompt paths read
+    // it, and on local-first deployments every call takes the local path, so
+    // the whole entity store is no longer listed on every extraction.
     // The probe owner must release on ANY pre-persistence exit too (codex P1):
     // the big try below only covers from the extract call onward.
     try {
-      const existingEntities = await runDeadlineAware(
-        () => storage.listEntityNames(),
-        "during_list_entity_names",
-      );
+      let entityNamesPromise: Promise<string[]> | undefined;
+      const existingEntities = (): Promise<string[]> =>
+        entityNamesPromise ??= runDeadlineAware(() => storage.listEntityNames(), "during_list_entity_names");
       let result: ExtractionResult;
       // The half-open probe is bounded: one that gets no answer in time counts as
       // a provider failure (re-opens the breaker) instead of holding every other

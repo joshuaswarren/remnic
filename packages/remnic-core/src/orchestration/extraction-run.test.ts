@@ -362,18 +362,6 @@ test("runExtraction bounds storage preparation by its deadline", async () => {
         };
       },
     },
-    {
-      name: "listEntityNames",
-      stage: "during_list_entity_names",
-      configure: async (harness: Harness) => {
-        const storage = await harness.storageForNs("default");
-        const listEntityNames = storage.listEntityNames.bind(storage);
-        storage.listEntityNames = async () => {
-          await new Promise((resolve) => setTimeout(resolve, 100));
-          return listEntityNames();
-        };
-      },
-    },
   ] as const;
 
   for (const scenario of scenarios) {
@@ -434,6 +422,29 @@ test("runExtraction force flush reports a late deadline after clearing committed
       (error: unknown) => error instanceof ExtractionDeadlineError && error.stage === "during_buffer_clear",
     );
     assert.equal(harness.persistCalls(), 1, "the late deadline must follow durable persistence");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("runExtraction does not list entity names on the local extraction path", async () => {
+  const harness = await makeHarness();
+  try {
+    const storage = await harness.storageForNs("default");
+    let listCalls = 0;
+    storage.listEntityNames = async () => {
+      listCalls += 1;
+      return new Promise<string[]>(() => {});
+    };
+    harness.setRespond(() => successResult());
+    const result = await harness.newCoordinator().runExtraction(makeTurns("lazy-entities"), {
+      skipCharThreshold: true,
+      skipUserTurnThreshold: true,
+      clearBufferAfterExtraction: false,
+      bufferKey: "lazy-entities",
+    });
+    assert.equal(listCalls, 0, "local-path extraction must not list the entity store");
+    assert.equal(result.status, "completed");
   } finally {
     await harness.cleanup();
   }

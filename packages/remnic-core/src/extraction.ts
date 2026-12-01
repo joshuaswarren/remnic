@@ -62,6 +62,26 @@ type ExtractedFactResult = ExtractionResult["facts"][number];
 type ExtractedEntityResult = ExtractionResult["entities"][number];
 type ExtractedRelationshipResult = NonNullable<ExtractionResult["relationships"]>[number];
 
+/**
+ * The entity carry-forward handed to `extract`: either a ready list or a
+ * thunk that lists it on demand. Only the gateway/direct prompt paths read
+ * it, so local-first callers pass a thunk and never pay the entity-store
+ * listing on the hot path.
+ */
+export type ExistingEntitiesSource = string[] | (() => Promise<string[]>);
+
+/** Thunk resolving at most once; array sources resolve to themselves. */
+export function memoizeExistingEntities(
+  source: ExistingEntitiesSource | undefined,
+): () => Promise<string[]> {
+  if (typeof source !== "function") {
+    const list = source ?? [];
+    return () => Promise.resolve(list);
+  }
+  let resolved: Promise<string[]> | undefined;
+  return () => (resolved ??= source());
+}
+
 const PROACTIVE_MIN_CONFIDENCE = 0.8;
 
 function extractionEntityType(value: unknown): ExtractedEntityResult["type"] | undefined {
@@ -1067,10 +1087,13 @@ export class ExtractionEngine {
 
   async extract(
     turns: BufferTurn[],
-    existingEntities?: string[],
+    existingEntities?: ExistingEntitiesSource,
     signal?: AbortSignal,
   ): Promise<ExtractionResult> {
     const lifecycleCaps = resolveMemoryLifecycleCapabilities(this.config);
+    // Resolved only when a gateway/direct prompt needs it; the local path
+    // (every call on local-first deployments) never reads the list.
+    const resolveEntities = memoizeExistingEntities(existingEntities);
 
     // Guard: skip if buffer is empty or all turns are whitespace-only
     const substantiveTurns = turns.filter((t) => t.content.trim().length > 0);
@@ -1188,7 +1211,7 @@ export class ExtractionEngine {
       this.profiler.startSpan("local-llm", extractionTraceId);
       primaryExtractorAttempted = true;
       try {
-        const localResult = await this.extractWithLocalLlm(conversation, existingEntities, signal, ambientCapture);
+        const localResult = await this.extractWithLocalLlm(conversation, signal, ambientCapture);
         throwIfExtractionAborted(signal);
         if (localResult) {
           const durationMs = Date.now() - startTime;
@@ -1317,7 +1340,7 @@ export class ExtractionEngine {
         {
           role: "system" as const,
           content:
-            buildExtractionInstructions(this.config, existingEntities, ambientCapture) +
+            buildExtractionInstructions(this.config, await resolveEntities(), ambientCapture, conversation) +
             `\n\nReturn only valid JSON matching this shape. Placeholder text describes field shape only and is never source evidence:\n${extractionResponseShape(this.config.extraction?.spanMode ?? "off")}`,
         },
         { role: "user" as const, content: conversation },
@@ -1429,7 +1452,6 @@ export class ExtractionEngine {
    */
   private async extractWithLocalLlm(
     conversation: string,
-    existingEntities?: string[],
     signal?: AbortSignal,
     ambientCapture = false,
   ): Promise<ExtractionResult | null> {
@@ -1557,11 +1579,12 @@ ${truncatedConversation}`;
    */
   private async extractWithDirectClient(
     conversation: string,
-    existingEntities?: string[],
+    existingEntities?: ExistingEntitiesSource,
     signal?: AbortSignal,
     ambientCapture = false,
   ): Promise<ExtractionResult | null> {
     if (!this.client) return null;
+    const resolveEntities = memoizeExistingEntities(existingEntities);
 
     const tokenParams = buildChatCompletionTokenLimit(this.config.model, this.config.extractionMaxOutputTokens, {
       assumeOpenAI: this.directClientUsesOpenAiTokenSemantics(),
@@ -1575,10 +1598,10 @@ ${truncatedConversation}`;
           {
             role: "system",
             content:
-              buildExtractionInstructions(this.config, existingEntities, ambientCapture) +
+              buildExtractionInstructions(this.config, await resolveEntities(), ambientCapture, conversation) +
               `\n\nReturn only valid JSON matching this shape. Placeholder text describes field shape only and is never source evidence:\n${extractionResponseShape(this.config.extraction?.spanMode ?? "off")}`,
           },
-          { role: "user", content: conversation },
+          { role: "user" as const, content: conversation },
         ],
         ...tokenParams,
       },
