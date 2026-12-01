@@ -65,6 +65,8 @@ interface QueueEntry {
   run: ExtractionQueueTask;
   key?: string;
   backlog?: boolean;
+  /** Set by enqueue({ front: true }): jumps the queue ahead of lane bias. */
+  front?: boolean;
 }
 
 interface PreemptSlot {
@@ -140,7 +142,7 @@ export class ExtractionQueueCoordinator {
   enqueue(task: ExtractionQueueTask, options?: ExtractionQueueEnqueueOptions): boolean {
     if (!this.accepting) return false;
     const key = options?.key;
-    const entry: QueueEntry = { run: task, key, backlog: options?.backlog };
+    const entry: QueueEntry = { run: task, key, backlog: options?.backlog, front: options?.front };
     if (options?.front) {
       this.preemptRunning(options.key);
       this.queue.unshift(entry);
@@ -315,6 +317,15 @@ export class ExtractionQueueCoordinator {
 
   /** Take the next queue entry whose key is not already running or reserved (FIFO within a key). */
   private takeRunnable(): QueueEntry | undefined {
+    // Front tasks jump the queue ahead of lane bias: a fail-closed force
+    // flush must start before any queued backlog work, even when the
+    // foreground floor is open. Same-key and reserved-key checks stay in
+    // takeFirstMatching, so a front flush still waits for its own running
+    // call rather than preempting it from the selection pass.
+    if (this.queue[0]?.front === true) {
+      const front = this.takeFirstMatching((entry) => entry.front === true);
+      if (front) return front;
+    }
     // Lane bias: foreground keeps a floor of FOREGROUND_FLOOR slots while
     // backlog work also waits, so a claimed backlog can never crowd live
     // sessions out entirely; backlog tasks then fill every remaining slot.

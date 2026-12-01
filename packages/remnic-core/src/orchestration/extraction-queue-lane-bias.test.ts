@@ -133,3 +133,54 @@ test("foreground keeps all slots when no backlog work is queued", async () => {
     "foreground-only traffic is unaffected by the lane tag");
   h.releaseAll();
 });
+
+test("a front flush starts before queued backlog work", async () => {
+  const queue = new ExtractionQueueCoordinator(2);
+  const started: string[] = [];
+  const resolvers = new Map<string, () => void>();
+  const enqueue = (tag: string, options?: { backlog?: boolean; front?: boolean; key?: string }) =>
+    queue.enqueue(async () => {
+      started.push(tag);
+      await new Promise<void>((resolve) => resolvers.set(tag, resolve));
+    }, options);
+  const release = (tag: string) => resolvers.get(tag)?.();
+  // One foreground call occupies the single foreground-slot lane slot.
+  enqueue("fg", { key: "fg" });
+  enqueue("bl", { backlog: true, key: "bl" });
+  await tick();
+  // A fail-closed flush lands at the head AFTER the backlog is queued.
+  enqueue("flush", { front: true, key: "flush" });
+  await tick();
+  // The flush must start before the queued backlog does.
+  assert.ok(started.includes("flush"),
+    "front flush must run before queued backlog: actual " + started.join(","));
+  release("fg");
+  release("bl");
+  release("flush");
+});
+
+test("a front flush starts before queued backlog work (CodeRabbit Major, pure-backlog)", async () => {
+  const queue = new ExtractionQueueCoordinator(2);
+  const started: string[] = [];
+  const resolvers = new Map<string, () => void>();
+  const enqueue = (tag: string, options?: { backlog?: boolean; front?: boolean; key?: string }) =>
+    queue.enqueue(async () => {
+      started.push(tag);
+      await new Promise<void>((resolve) => resolvers.set(tag, resolve));
+    }, options);
+  const release = (tag: string) => resolvers.get(tag)?.();
+  enqueue("bl", { backlog: true, key: "bl" });
+  enqueue("bl2", { backlog: true, key: "bl2" });
+  enqueue("bl3", { backlog: true, key: "bl3" });
+  await tick();
+  // The fail-closed flush lands at the head after the backlog is queued.
+  enqueue("flush", { front: true, key: "flush" });
+  await tick();
+  // The flush must start before queued backlog work even with the foreground
+  // floor open (the lane check previously denied the front flag).
+  assert.deepEqual(started, ["bl", "flush"],
+    "front flush starts ahead of queued backlog work");
+  release("bl");
+  release("bl2");
+  release("flush");
+});
