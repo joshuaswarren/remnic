@@ -1524,6 +1524,10 @@ ${truncatedConversation}`;
     // Avoid logging model output content by default (may contain user data).
     log.debug(`extractWithLocalLlm: got response content, length=${content.length}`);
 
+    // A drifted reply normalises through unwrap; hold it as a fallback so a
+    // truncated envelope's later complete facts still reach partial recovery
+    // (CodeRabbit thread on #3711). Envelope-shaped candidates return directly.
+    let bareFallback: ExtractionResult | null = null;
     for (const candidate of extractJsonCandidates(content)) {
       try {
         log.debug(`extractWithLocalLlm: attempting JSON parse, candidate length=${candidate.length}`);
@@ -1550,10 +1554,19 @@ ${truncatedConversation}`;
           continue;
         }
 
-        log.debug(
-          `extractWithLocalLlm: successfully parsed response, facts=${result.facts.length}, entities=${result.entities.length}, profileUpdates=${result.profileUpdates.length}, questions=${result.questions.length}`,
-        );
-        return result;
+        if (rawRecognized) {
+          log.debug(
+            `extractWithLocalLlm: successfully parsed response, facts=${result.facts.length}, entities=${result.entities.length}, profileUpdates=${result.profileUpdates.length}, questions=${result.questions.length}`,
+          );
+          return result;
+        }
+        if (!bareFallback) {
+          bareFallback = result;
+          log.debug(
+            `extractWithLocalLlm: holding drifted-reply candidate as fallback, facts=${result.facts.length}, entities=${result.entities.length}`,
+          );
+        }
+        continue;
       } catch {
         // keep trying candidates
       }
@@ -1566,6 +1579,12 @@ ${truncatedConversation}`;
     if (partial.facts.length > 0 || partial.entities.length > 0) {
       log.debug(`extractWithLocalLlm: extracted ${partial.facts.length} partial facts from truncated JSON`);
       return partial;
+    }
+    if (bareFallback) {
+      log.debug(
+        `extractWithLocalLlm: returning drifted-reply fallback, facts=${bareFallback.facts.length}, entities=${bareFallback.entities.length}, profileUpdates=${bareFallback.profileUpdates.length}, questions=${bareFallback.questions.length}`,
+      );
+      return bareFallback;
     }
     log.warn(formatUnusableReplyDiagnostic(buildUnusableReplyDiagnostic(content, failureDiag.finishReason, partial.facts.length, contextSizes.maxOutputTokens)));
     throw new LocalLlmRejectedError(undefined, failureDiag.finishReason); // the endpoint answered and nothing in the answer is usable

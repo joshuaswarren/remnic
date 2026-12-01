@@ -10,25 +10,31 @@ const MAX_TOP_LEVEL_KEYS = 8;
 export type JsonValue = z.infer<ReturnType<typeof z.json>>;
 
 /**
- * Trained models drift on the envelope key name and occasionally drop the array
- * wrapper entirely. Known envelope aliases are renamed (`newFacts` -> `facts`),
- * and a bare object carrying entity-like keys (`category` plus `content`) wraps
- * into a one-fact payload, so a schema-drifted reply still parses instead of
- * being rejected wholesale. Anything that is not an object, or that carries none
- * of the recognized shapes, is returned unchanged and stays unrecognized.
+ * A drifted reply's minimal fact shape: the two keys the parser needs to treat
+ * the object as a fact, parsed at the boundary (anti-slop no-unknown-parameters).
  */
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+const FactLikeObject = z
+  .object({ category: z.string(), content: z.string() })
+  .loose();
+
+function isFactLikeObject(value: JsonValue): value is JsonValue {
+  return FactLikeObject.safeParse(value).success;
 }
 
+/**
+ * Trained models drift on the envelope key name and occasionally drop the array
+ * wrapper entirely. Known envelope aliases are renamed (`newFacts`/`extractedFacts`
+ * -> `facts`), a top-level array of fact-like objects wraps as the facts array, and
+ * a bare category/content object wraps into a one-fact payload, so a schema-drifted
+ * reply still parses instead of being rejected wholesale. Anything that is not an
+ * object, or that carries none of the recognized shapes, is returned unchanged and
+ * stays unrecognized.
+ */
 export function unwrapExtractionResultPayload(parsed: JsonValue): JsonValue {
   // A top-level array of fact-like objects is the envelope with the object
   // wrapper dropped; wrap it before the key checks below.
   if (Array.isArray(parsed)) {
-    const items = parsed.filter(
-      (item): item is JsonValue =>
-        isPlainObject(item) && typeof item.category === "string" && typeof item.content === "string",
-    );
+    const items = parsed.filter(isFactLikeObject);
     if (items.length > 0) return { facts: items };
     return parsed;
   }
@@ -43,9 +49,8 @@ export function unwrapExtractionResultPayload(parsed: JsonValue): JsonValue {
     }
   }
   if (PAYLOAD_KEYS.some((key) => key in data)) return data;
-  const bare = data as Record<string, unknown>;
-  if (typeof bare.category === "string" && typeof bare.content === "string") {
-    return { facts: [parsed as unknown as JsonValue] };
+  if (isFactLikeObject(parsed)) {
+    return { facts: [parsed] };
   }
   return parsed;
 }
