@@ -111,17 +111,73 @@ Span mode (numbered-message offsets):
 }
 
 /**
+ * Char budget for the KNOWN ENTITIES block on gateway/direct extraction
+ * prompts. Mature stores hold thousands of entities; the unbounded list ran
+ * to ~200k chars on one production store — wider than the model's context —
+ * so the carry-forward is capped, keeping conversation-mentioned names first.
+ */
+export const KNOWN_ENTITIES_PROMPT_BUDGET_CHARS = 2000;
+
+/** The rendered KNOWN ENTITIES block's fixed framing, kept in one place so
+ * the selector's budget reserve matches the render exactly. */
+const KNOWN_ENTITIES_HEADING =
+  "\nKNOWN ENTITIES (use these exact names when referencing existing things):\n";
+const KNOWN_ENTITIES_TRAILER =
+  "\n\nWhen you see something that matches a known entity, use THAT name exactly. Only create a NEW entity if nothing in this list represents it.\n";
+const KNOWN_ENTITIES_FRAMING_CHARS =
+  KNOWN_ENTITIES_HEADING.length + KNOWN_ENTITIES_TRAILER.length;
+
+/**
+ * Select the entity names worth carrying into an extraction prompt: every
+ * name the conversation mentions (hyphen/space/case-folded match), then the
+ * remaining names in store order until the char budget is spent. Names the
+ * conversation does not touch cannot be referenced by this extraction, so
+ * dropping them past the budget never loses a canonical-name hint.
+ */
+export function selectKnownEntitiesForPrompt(
+  entities: readonly string[],
+  conversation: string,
+  budgetChars = KNOWN_ENTITIES_PROMPT_BUDGET_CHARS,
+): string[] {
+  if (entities.length === 0) return [];
+  if (entities.join(", ").length + KNOWN_ENTITIES_FRAMING_CHARS <= budgetChars) return [...entities];
+  const fold = (value: string): string => value.toLowerCase().replace(/[-_]+/g, " ");
+  const foldedConversation = fold(conversation);
+  const mentioned: string[] = [];
+  const rest: string[] = [];
+  for (const name of entities) {
+    (foldedConversation.includes(fold(name)) ? mentioned : rest).push(name);
+  }
+  const selected: string[] = [];
+  let used = 0;
+  for (const name of [...mentioned, ...rest]) {
+    const cost = (selected.length > 0 ? 2 : 0) + name.length;
+    // Skip a single oversized name instead of aborting the fill — smaller
+    // names behind it still deserve the budget.
+    if (cost > budgetChars - KNOWN_ENTITIES_FRAMING_CHARS) continue;
+    if (used + cost > budgetChars - KNOWN_ENTITIES_FRAMING_CHARS) break;
+    selected.push(name);
+    used += cost;
+  }
+  return selected;
+}
+
+/**
  * Build extraction instructions shared between local and cloud LLM.
  *
  * `ambientCapture` marks input from an always-on recorder, which may carry
- * speech the user never authored (issue #2294).
+ * speech the user never authored (issue #2294). `conversation` ranks the
+ * KNOWN ENTITIES carry-forward mention-first under the char budget; callers
+ * that omit it keep store order under the same budget.
  */
 export function buildExtractionInstructions(
   config: PluginConfig,
   existingEntities?: string[],
-  ambientCapture = false
+  ambientCapture = false,
+  conversation = ""
 ): string {
   const lifecycleCaps = resolveMemoryLifecycleCapabilities(config);
+  const knownEntities = selectKnownEntitiesForPrompt(existingEntities ?? [], conversation);
   return `You are a memory extraction system. Analyze the following conversation and extract durable, reusable memories.
 
 Memory categories:
@@ -195,13 +251,8 @@ Entity creation rules (STRICT):
 - The entity list should be SHORT — think "things that would have their own Wikipedia page" not "things mentioned in passing"
 
 ${
-  existingEntities && existingEntities.length > 0
-    ? `
-KNOWN ENTITIES (use these exact names when referencing existing things):
-${existingEntities.join(", ")}
-
-When you see something that matches a known entity, use THAT name exactly. Only create a NEW entity if nothing in this list represents it.
-`
+  knownEntities.length > 0
+    ? KNOWN_ENTITIES_HEADING + knownEntities.join(", ") + KNOWN_ENTITIES_TRAILER
     : ""
 }
 ${eventTimePromptInstruction(config)}${spanModePromptSection(config.extraction?.spanMode ?? "off")}

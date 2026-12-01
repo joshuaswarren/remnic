@@ -56,6 +56,7 @@ import {
 import { containsExtractionPlaceholder, extractionAttributes, extractionCueAnchors, extractionText, isPlainRecord } from "./extraction-normalization.js";
 import { applyExtractionSpanMaterialization, bindLocalExtractionPrompt, buildSpanMaterializeTurns, stripUntrustedFactSpans, truncateLocalExtractionConversation, type SpanMaterializeTurn } from "./extraction-span-materialize.js";
 import { extractionProviderJsonSchema, extractionProviderResponseFormat } from "./extraction-span-wire.js";
+import { memoizeExistingEntities, type ExistingEntitiesSource } from "./extraction-entities-source.js";
 import { resolveLocalLlmCapabilities, resolveMemoryLifecycleCapabilities, resolvePipelineProcessingCapabilities, resolveRecallAuxiliaryCapabilities } from "./capabilities.js";
 type ExtractionQuestion = ExtractionResult["questions"][number];
 type ExtractedFactResult = ExtractionResult["facts"][number];
@@ -1067,10 +1068,13 @@ export class ExtractionEngine {
 
   async extract(
     turns: BufferTurn[],
-    existingEntities?: string[],
+    existingEntities?: ExistingEntitiesSource,
     signal?: AbortSignal,
   ): Promise<ExtractionResult> {
     const lifecycleCaps = resolveMemoryLifecycleCapabilities(this.config);
+    // Resolved only when a gateway/direct prompt needs it; the local path
+    // (every call on local-first deployments) never reads the list.
+    const resolveEntities = memoizeExistingEntities(existingEntities);
 
     // Guard: skip if buffer is empty or all turns are whitespace-only
     const substantiveTurns = turns.filter((t) => t.content.trim().length > 0);
@@ -1188,7 +1192,7 @@ export class ExtractionEngine {
       this.profiler.startSpan("local-llm", extractionTraceId);
       primaryExtractorAttempted = true;
       try {
-        const localResult = await this.extractWithLocalLlm(conversation, existingEntities, signal, ambientCapture);
+        const localResult = await this.extractWithLocalLlm(conversation, signal, ambientCapture);
         throwIfExtractionAborted(signal);
         if (localResult) {
           const durationMs = Date.now() - startTime;
@@ -1247,7 +1251,7 @@ export class ExtractionEngine {
       this.profiler.startSpan("direct-client", extractionTraceId);
       primaryExtractorAttempted = true;
       try {
-        const directResult = await this.extractWithDirectClient(conversation, existingEntities, signal, ambientCapture);
+        const directResult = await this.extractWithDirectClient(conversation, resolveEntities, signal, ambientCapture);
         if (directResult) {
           const durationMs = Date.now() - startTime;
           this.profiler.endSpan("direct-client", extractionTraceId);
@@ -1317,7 +1321,7 @@ export class ExtractionEngine {
         {
           role: "system" as const,
           content:
-            buildExtractionInstructions(this.config, existingEntities, ambientCapture) +
+            buildExtractionInstructions(this.config, await resolveEntities(), ambientCapture, conversation) +
             `\n\nReturn only valid JSON matching this shape. Placeholder text describes field shape only and is never source evidence:\n${extractionResponseShape(this.config.extraction?.spanMode ?? "off")}`,
         },
         { role: "user" as const, content: conversation },
@@ -1429,7 +1433,6 @@ export class ExtractionEngine {
    */
   private async extractWithLocalLlm(
     conversation: string,
-    existingEntities?: string[],
     signal?: AbortSignal,
     ambientCapture = false,
   ): Promise<ExtractionResult | null> {
@@ -1557,7 +1560,7 @@ ${truncatedConversation}`;
    */
   private async extractWithDirectClient(
     conversation: string,
-    existingEntities?: string[],
+    resolveEntities: () => Promise<string[]>,
     signal?: AbortSignal,
     ambientCapture = false,
   ): Promise<ExtractionResult | null> {
@@ -1575,10 +1578,10 @@ ${truncatedConversation}`;
           {
             role: "system",
             content:
-              buildExtractionInstructions(this.config, existingEntities, ambientCapture) +
+              buildExtractionInstructions(this.config, await resolveEntities(), ambientCapture, conversation) +
               `\n\nReturn only valid JSON matching this shape. Placeholder text describes field shape only and is never source evidence:\n${extractionResponseShape(this.config.extraction?.spanMode ?? "off")}`,
           },
-          { role: "user", content: conversation },
+          { role: "user" as const, content: conversation },
         ],
         ...tokenParams,
       },

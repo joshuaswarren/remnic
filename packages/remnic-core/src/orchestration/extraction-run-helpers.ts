@@ -4,6 +4,7 @@ import { resolveMemoryLifecycleCapabilities, resolveRecallEnhancementCapabilitie
 import { log } from "../logger.js";
 import type { ExtractionRunResult } from "./extraction-run.js";
 import type { ExtractionEngine } from "../extraction.js";
+import { memoizeExistingEntities, type ExistingEntitiesSource } from "../extraction-entities-source.js";
 
 /**
  * Count of durable outputs an extraction result asks persistence to write
@@ -411,7 +412,7 @@ export async function extractChunkedExtraction(
   engine: Pick<ExtractionEngine, "extract">,
   config: PluginConfig,
   turns: BufferTurn[],
-  existingEntities: string[],
+  existingEntities: ExistingEntitiesSource,
   signal?: AbortSignal,
 ): Promise<ExtractionResult> {
   const budget = config.extractionPromptMaxChars;
@@ -438,11 +439,17 @@ export async function extractChunkedExtraction(
     entities: [],
     questions: [],
   };
-  const entityNames = [...existingEntities];
+  // Carry-forward names found in earlier chunks flow into every later
+  // fallback call: the base listing resolves once (memoized), while
+  // `foundNames` re-spreads on each call so names found after a first
+  // fallback still reach subsequent fallback chunks.
+  const foundNames: string[] = [];
+  const baseEntities = memoizeExistingEntities(existingEntities);
+  const carryForward = async () => [...(await baseEntities()), ...foundNames];
   let skippedReason: ExtractionResult["extractionSkippedReason"];
   let providerCalls = 0;
   for (const chunk of chunks) {
-    const part = await engine.extract(chunk, entityNames, signal);
+    const part = await engine.extract(chunk, carryForward, signal);
     // A provider failure keeps the single-call surface so the run stays
     // retryable under the no-drop contract; a per-chunk prefilter skip is
     // not a failure — later chunks can still carry real facts.
@@ -463,7 +470,7 @@ export async function extractChunkedExtraction(
     merged.episodeTitle ??= part.episodeTitle;
     // Entity names found in earlier chunks flow into later calls so the
     // LLM reuses them instead of inventing variants.
-    entityNames.push(...part.entities.map((entity) => entity.name));
+    foundNames.push(...part.entities.map((entity) => entity.name));
   }
   // The connector must derive from the whole claim, not the first chunk —
   // a mixed claim resolves to no connector, same as one call over the set.
