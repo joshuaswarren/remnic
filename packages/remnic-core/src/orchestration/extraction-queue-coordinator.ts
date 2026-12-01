@@ -146,7 +146,7 @@ export class ExtractionQueueCoordinator {
     if (options?.front) {
       const sameKeyArmed =
         key !== undefined &&
-        Array.from(this.preemptSlots.values()).some((slot) => slot.key === key);
+        Array.from(this.preemptSlots.values()).some((slot) => slot.key === key && slot.armed !== undefined);
       if (sameKeyArmed || this.preemptSlots.size >= this.concurrency) {
         this.preemptRunning(options.key);
       }
