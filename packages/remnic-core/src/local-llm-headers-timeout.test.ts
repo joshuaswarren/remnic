@@ -15,7 +15,7 @@ import {
 import { LocalLlmClient } from "./local-llm.js";
 import { probeFetch, type LocalLlmChatCompletionOptions } from "./local-llm-helpers.js";
 import { classifyAnalysisProviderError } from "./activity/timeline/analysis-provider.js";
-import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS, isInvalidDispatcherArg, routeBudgets } from "./local-llm-transport.js";
+import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS, isInvalidDispatcherArg, resolveProxyEnv, routeBudgets } from "./local-llm-transport.js";
 import { initLogger, resetLogger } from "./logger.js";
 import type { PluginConfig } from "./types.js";
 
@@ -779,6 +779,101 @@ test("the proxyline dispatcher is chained with the widened budgets when the prox
     }
     setGlobalDispatcher(original);
     await proxy.close();
+  }
+});
+
+test("NO_PROXY on the request URL keeps the installed custom dispatcher instead of replacing it", async () => {
+  // A host may install a global dispatcher whose custom DNS or connect logic
+  // the local endpoint needs (for example model.internal resolves only
+  // through it). With NO_PROXY covering that host, the environment routes
+  // the request direct — but a fresh direct pool cannot reproduce the
+  // custom transport, so dispatcherFor must leave the installed dispatcher
+  // in place rather than swapping in the chained EnvHttpProxyAgent either.
+  const original = getGlobalDispatcher();
+  const proxy = new ProxyAgent("http://127.0.0.1:9");
+  const prior = {
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    https_proxy: process.env.https_proxy,
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    http_proxy: process.env.http_proxy,
+    NO_PROXY: process.env.NO_PROXY,
+    no_proxy: process.env.no_proxy,
+    REMNIC_LOCAL_LLM_DIRECT: process.env.REMNIC_LOCAL_LLM_DIRECT,
+  };
+  try {
+    setGlobalDispatcher(proxy);
+    delete process.env.https_proxy;
+    delete process.env.HTTP_PROXY;
+    delete process.env.http_proxy;
+    delete process.env.REMNIC_LOCAL_LLM_DIRECT;
+    process.env.HTTPS_PROXY = "http://127.0.0.1:9";
+    process.env.NO_PROXY = "model.internal:80,.lan.example";
+
+    const transport = new ChatTransport();
+    const exempt = transport.dispatcherFor(900_000, "http://model.internal/v1/chat/completions");
+    assert.equal(exempt, undefined, "host:80 match: no substitute dispatcher");
+    assert.equal(getGlobalDispatcher(), proxy, "the installed custom dispatcher stands");
+
+    const suffix = transport.dispatcherFor(900_000, "https://chat.lan.example/v1/chat/completions");
+    assert.equal(suffix, undefined, "leading-dot suffix match exempts the URL too");
+
+    const portMiss = transport.dispatcherFor(900_000, "https://model.internal/v1/chat/completions");
+    assert.ok(portMiss instanceof EnvHttpProxyAgent, "a non-matching port is not exempt");
+    await portMiss.close();
+
+    process.env.NO_PROXY = "other.example";
+    const covered = transport.dispatcherFor(900_000, "http://model.internal/v1/chat/completions");
+    assert.ok(covered instanceof EnvHttpProxyAgent, "a URL outside NO_PROXY still chains the proxy agent");
+    await covered.close();
+  } finally {
+    for (const [key, value] of Object.entries(prior)) {
+      if (value !== undefined) process.env[key] = value;
+      else delete process.env[key];
+    }
+    setGlobalDispatcher(original);
+    await proxy.close();
+  }
+});
+
+test("an empty lowercase proxy variable cannot hide a set uppercase one", async () => {
+  // undici's raw env read is `process.env.https_proxy ?? process.env.HTTPS_PROXY`
+  // — an empty lowercase string is not undefined, so it would shadow the URI.
+  // The resolved environment skips empty values; the gate and the
+  // EnvHttpProxyAgent overrides must agree on the uppercase URI.
+  const prior = {
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    https_proxy: process.env.https_proxy,
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    http_proxy: process.env.http_proxy,
+    NO_PROXY: process.env.NO_PROXY,
+    no_proxy: process.env.no_proxy,
+  };
+  try {
+    for (const key of Object.keys(prior)) delete process.env[key];
+    process.env.HTTPS_PROXY = "http://upper.example:3128";
+    process.env.https_proxy = "";
+    assert.equal(resolveProxyEnv().httpsProxy, "http://upper.example:3128");
+
+    const original = getGlobalDispatcher();
+    const proxy = new ProxyAgent("http://127.0.0.1:9");
+    try {
+      setGlobalDispatcher(proxy);
+      const transport = new ChatTransport();
+      const chained = transport.dispatcherFor(900_000);
+      assert.ok(
+        chained instanceof EnvHttpProxyAgent,
+        "the empty lowercase value must not suppress the chained agent",
+      );
+      await chained.close();
+    } finally {
+      setGlobalDispatcher(original);
+      await proxy.close();
+    }
+  } finally {
+    for (const [key, value] of Object.entries(prior)) {
+      if (value !== undefined) process.env[key] = value;
+      else delete process.env[key];
+    }
   }
 });
 

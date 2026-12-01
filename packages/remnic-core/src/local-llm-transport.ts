@@ -50,18 +50,83 @@ export function routeBudgets(
   return { effectiveTimeoutMs, transportBudgetMs };
 }
 
-/** The standard egress-proxy environment variables, in preference order. */
-const PROXY_ENV_KEYS = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] as const;
-const NO_PROXY_ENV_KEYS = ["NO_PROXY", "no_proxy"] as const;
+/** The standard egress-proxy environment variables, undici's lowercase-first
+ * read order (the `lower ?? upper` read inside EnvHttpProxyAgent). */
+const HTTP_PROXY_KEYS = ["http_proxy", "HTTP_PROXY"] as const;
+const HTTPS_PROXY_KEYS = ["https_proxy", "HTTPS_PROXY"] as const;
+const NO_PROXY_KEYS = ["no_proxy", "NO_PROXY"] as const;
+const PROXY_ENV_KEYS = [...HTTP_PROXY_KEYS, ...HTTPS_PROXY_KEYS] as const;
 
-function proxyUriFromEnv(): string | undefined {
+function envValue(keys: readonly string[]): string | undefined {
   // An empty variable must not hide a later one: HTTPS_PROXY="" means "unset",
   // not "the proxy is the empty string".
-  for (const key of PROXY_ENV_KEYS) {
+  for (const key of keys) {
     const value = process.env[key]?.trim();
     if (value) return value;
   }
   return undefined;
+}
+
+/**
+ * The egress-proxy environment after resolution: lowercase-first read order
+ * with empty values treated as unset. The same resolved values are handed
+ * to EnvHttpProxyAgent's overrides, so the gate and the pool can never
+ * disagree about which proxy applies (undici's own read skips only unset
+ * variables — an empty lowercase value would hide a set uppercase one).
+ */
+export interface ResolvedProxyEnv {
+  httpProxy?: string;
+  httpsProxy?: string;
+  noProxy?: string;
+}
+
+export function resolveProxyEnv(): ResolvedProxyEnv {
+  return {
+    httpProxy: envValue(HTTP_PROXY_KEYS),
+    httpsProxy: envValue(HTTPS_PROXY_KEYS),
+    noProxy: envValue(NO_PROXY_KEYS),
+  };
+}
+
+function proxyUriFromEnv(): string | undefined {
+  const { httpsProxy, httpProxy } = resolveProxyEnv();
+  return httpsProxy ?? httpProxy;
+}
+
+/** undici's DEFAULT_PORTS for the schemes the local endpoint uses. */
+function defaultPortFor(protocol: string): number {
+  return protocol === "http:" ? 80 : protocol === "https:" ? 443 : 0;
+}
+
+/**
+ * EnvHttpProxyAgent's `#shouldProxy` semantics, mirrored: true when `url`'s
+ * host and port are exempt from the proxy environment via NO_PROXY/no_proxy.
+ */
+function noProxyBypasses(url: string, noProxy: string | undefined): boolean {
+  if (!noProxy) return false;
+  if (noProxy === "*") return true;
+  let hostname: string;
+  let port: number;
+  try {
+    const parsed = new URL(url);
+    hostname = parsed.host.replace(/:\d*$/, "").toLowerCase();
+    port = Number.parseInt(parsed.port, 10) || defaultPortFor(parsed.protocol);
+  } catch {
+    return false;
+  }
+  for (const entry of noProxy.split(/[,\s]/)) {
+    if (!entry) continue;
+    const hostPort = entry.match(/^(.+):(\d+)$/);
+    const entryHost = (hostPort ? hostPort[1] : entry).toLowerCase();
+    const entryPort = hostPort ? Number.parseInt(hostPort[2], 10) : 0;
+    if (entryPort && entryPort !== port) continue;
+    if (!/^[.*]/.test(entryHost)) {
+      if (hostname === entryHost) return true;
+    } else if (hostname.endsWith(entryHost.replace(/^\*/, ""))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -183,6 +248,9 @@ export class ChatTransport {
    *   effect. This is the issue-#2148 root cause fix — the managed proxyline
    *   dispatcher kept undici's 300s `headersTimeout`, so extraction
    *   completions slower than five minutes died.
+   * - A NO_PROXY/no_proxy exemption on the request host routes it direct,
+   *   but a plain direct pool cannot reproduce a custom dispatcher's
+   *   DNS/connect/TLS logic — the installed transport stays in place.
    * - With no proxy environment to mirror, the installed dispatcher is left
    *   alone and the 300s cap stands — only its owner knows how to rebuild
    *   it. The trade-off is logged once.
@@ -193,7 +261,7 @@ export class ChatTransport {
    * A `MockAgent` is excluded by the same check, so test transports keep
    * working.
    */
-  dispatcherFor(budgetMs: number): Agent | EnvHttpProxyAgent | undefined {
+  dispatcherFor(budgetMs: number, url?: string): Agent | EnvHttpProxyAgent | undefined {
     const normalized = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : 0;
     const installed = getGlobalDispatcher();
     const custom = !isPlainPoolingAgent(installed);
@@ -204,23 +272,43 @@ export class ChatTransport {
     const installedIsMock =
       custom && (installed instanceof MockAgent || installed.constructor.name === "MockAgent");
     if (custom && process.env.REMNIC_LOCAL_LLM_DIRECT !== "1") {
-      const proxyUri = installedIsMock ? undefined : proxyUriFromEnv();
+      const proxyEnv = installedIsMock ? undefined : resolveProxyEnv();
+      const proxyUri = proxyEnv ? proxyEnv.httpsProxy ?? proxyEnv.httpProxy : undefined;
       if (proxyUri) {
+        if (url && noProxyBypasses(url, proxyEnv?.noProxy)) {
+          // The environment routes this host direct — but a fresh direct pool
+          // cannot reproduce the installed transport's custom DNS/connect
+          // logic, so it stays. The 300s trade-off is logged once.
+          if (!this.warnedAboutCustomDispatcher) {
+            this.warnedAboutCustomDispatcher = true;
+            log.debug(
+              "local LLM: NO_PROXY exempts the local endpoint from the proxy environment; " +
+                "leaving the installed custom dispatcher in place. " +
+                "localLlmTimeoutMs above that dispatcher's headersTimeout will not take effect.",
+            );
+          }
+          return undefined;
+        }
         // The chained agent's behavior tracks the whole proxy environment, so
         // the cache key must too: a changed HTTP_PROXY or NO_PROXY with a
         // steady HTTPS_PROXY must not hand back the stale pool.
         const key = [
           proxyUri,
           ...PROXY_ENV_KEYS.map((k) => process.env[k] ?? ""),
-          ...NO_PROXY_ENV_KEYS.map((k) => process.env[k] ?? ""),
+          ...NO_PROXY_KEYS.map((k) => process.env[k] ?? ""),
           normalized,
         ].join("|");
         if (this.proxyAgent && this.proxyKey === key) return this.proxyAgent;
         void this.proxyAgent?.close().catch(() => {
           /* pool teardown is best-effort */
         });
-        // EnvHttpProxyAgent keeps NO_PROXY and per-protocol proxy selection.
+        // EnvHttpProxyAgent keeps NO_PROXY and per-protocol proxy selection;
+        // the resolved values are passed as overrides so its raw env read can
+        // never disagree with the gate's resolution (empty-lowercase skew).
         this.proxyAgent = new EnvHttpProxyAgent({
+          httpProxy: proxyEnv?.httpProxy,
+          httpsProxy: proxyEnv?.httpsProxy,
+          noProxy: proxyEnv?.noProxy,
           headersTimeout: normalized,
           bodyTimeout: normalized,
         });
@@ -255,7 +343,7 @@ export class ChatTransport {
       body: request.body,
       signal: request.signal,
     };
-    const dispatcher = this.dispatcherFor(request.budgetMs);
+    const dispatcher = this.dispatcherFor(request.budgetMs, request.url);
     if (dispatcher) init.dispatcher = dispatcher;
     try {
       return await fetch(request.url, init);
