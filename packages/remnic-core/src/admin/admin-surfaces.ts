@@ -203,21 +203,36 @@ function redactFallbackPairs(text: string): string {
       out.push(text.slice(i));
       break;
     }
-    let k = skipJsonWhitespace(text, keyEnd);
-    if (text[k] !== ":") {
+    if (text[keyEnd] !== '"') {
+      // A raw CR/LF cut the key: the fragment cannot pair safely, and the
+      // following line's leading quote would open a phantom string that
+      // detaches later credentials from their pairs. Drop through the end of
+      // that line instead of exposing them.
+      const nl = text.indexOf("\n", keyEnd);
       out.push(text.slice(i, keyEnd));
-      i = keyEnd;
+      i = nl === -1 ? n : nl + 1;
+      continue;
+    }
+    let k = skipJsonWhitespace(text, keyEnd + 1);
+    if (text[k] !== ":") {
+      // Orphan string (no colon follows): pairing in this broken text is not
+      // trustworthy, so suppress through the rest of the line instead of
+      // risking a later credential pairing past its key.
+      out.push(text.slice(i, keyEnd + 1));
+      const nl = text.indexOf("\n", keyEnd + 1);
+      i = nl === -1 ? n : nl + 1;
       continue;
     }
     k = skipJsonWhitespace(text, k + 1);
     out.push(text.slice(i, k));
     i = k;
-    const decodedKey = decodeJsonKeyName(text.slice(keyStart + 1, keyEnd - 1));
+    const decodedKey = decodeJsonKeyName(text.slice(keyStart + 1, keyEnd));
     if (text[i] !== '"') {
       // Non-string value: `{` / `[` are transparent — pairs nested inside are
       // processed by the main loop, so sensitive keys never hide under a
-      // non-sensitive parent. Scalars are copied verbatim to the value end;
-      // anything JSONC-tolerant already took the structured path above.
+      // non-sensitive parent. Scalars stop at the next quote so a missing
+      // comma never swallows a following property (old regex redacted those).
+      // Anything JSONC-tolerant already took the structured path above.
       if (text[i] === "{" || text[i] === "[") {
         out.push(text[i]);
         i += 1;
@@ -230,16 +245,11 @@ function redactFallbackPairs(text: string): string {
     }
     const valueEnd = scanJsonString(text, i);
     if (valueEnd === -1) {
-      // Unterminated value under a sensitive key: cut the rest of the line.
+      // Unterminated at EOF under a sensitive key: nothing after is
+      // trustworthy, redact to end of input.
       if (SENSITIVE_KEY_RE.test(decodedKey)) {
-        const lineEnd = text.indexOf("\n", i);
         out.push(REDACTED);
-        if (lineEnd === -1) {
-          i = n;
-        } else {
-          out.push(text.slice(lineEnd, lineEnd + 1));
-          i = lineEnd + 1;
-        }
+        i = n;
       } else {
         const stop = text.indexOf("\n", i);
         const stopAt = stop === -1 ? n : stop + 1;
@@ -250,15 +260,22 @@ function redactFallbackPairs(text: string): string {
     }
     if (SENSITIVE_KEY_RE.test(decodedKey)) {
       out.push(REDACTED);
+      // A raw CR/LF ended the string: the credential spans a broken line and
+      // its real end is unknowable, so redact everything after it too.
+      if (text[valueEnd] !== '"') {
+        i = n;
+      } else {
+        i = valueEnd + 1;
+      }
     } else {
-      out.push(text.slice(i, valueEnd));
+      out.push(text.slice(i, valueEnd + 1));
+      i = valueEnd + 1;
     }
-    i = valueEnd;
   }
   return out.join("");
 }
 
-/** Index just past the JSON string opening at `start`, or -1 if unterminated. */
+/** Index just past the JSON string opening at `start`, or -1 if unterminated. Raw CR/LF terminate the scan (invalid JSON recovery). */
 function scanJsonString(text: string, start: number): number {
   let i = start + 1;
   const n = text.length;
@@ -268,7 +285,7 @@ function scanJsonString(text: string, start: number): number {
       i += 2;
       continue;
     }
-    if (ch === '"') return i + 1;
+    if (ch === '"' || ch === "\n" || ch === "\r") return i;
     i += 1;
   }
   return -1;
@@ -282,7 +299,7 @@ function skipJsonWhitespace(text: string, start: number): number {
 
 function scanToValueEnd(text: string, start: number): number {
   let i = start;
-  while (i < text.length && text[i] !== "," && text[i] !== "}" && text[i] !== "]" && text[i] !== "\n") i += 1;
+  while (i < text.length && text[i] !== "," && text[i] !== "}" && text[i] !== "]" && text[i] !== "\n" && text[i] !== '"') i += 1;
   return i;
 }
 

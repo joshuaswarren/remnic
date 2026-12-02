@@ -238,6 +238,39 @@ test("redactConfigText decodes escaped key names in the fallback", () => {
   assert.match(out, /<redacted>/);
 });
 
+test("redactConfigText redacts the property after a missing comma between scalars", () => {
+  const out = redactConfigText('{"port": 4318 "authToken": "synthetic-server-token"}');
+  assert.equal(out.includes("synthetic-server-token"), false, "expected authToken redacted after bare scalar");
+  assert.match(out, /4318/);
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText redacts the property after a missing comma following true", () => {
+  const out = redactConfigText('{"qmdEnabled": true "openaiApiKey": "synthetic-openai-key"}');
+  assert.equal(out.includes("synthetic-openai-key"), false, "expected apiKey redacted after true scalar");
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText redacts the credential after a line-broken unfinished string", () => {
+  const out = redactConfigText('{"label": "unfinished\n"authToken": "synthetic-server-token"}');
+  assert.equal(out.includes("synthetic-server-token"), false, "expected credential redacted across line break");
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText redacts the credential after a line-broken property name", () => {
+  const out = redactConfigText('{"a\n": 1, "authToken": "synthetic-server-token"}');
+  // The broken key suppresses the unpairable rest of its line: the credential
+  // never appears and no <redacted> marker is needed.
+  assert.equal(out.includes("synthetic-server-token"), false, "expected credential redacted after broken key");
+  assert.equal(out.includes("authToken"), false, "expected the detached pair suppressed");
+});
+
+test("redactConfigText redacts everything after a line-break-split sensitive value", () => {
+  const out = redactConfigText('{"authToken": "synthetic-server-token\nmore-secret-value"}');
+  assert.equal(out.includes("synthetic-server-token"), false, "expected first secret segment redacted");
+  assert.equal(out.includes("more-secret-value"), false, "expected post-break secret text redacted");
+});
+
 // ---------------------------------------------------------------------------
 // inspectScope — single-user (namespaces disabled)
 // ---------------------------------------------------------------------------
