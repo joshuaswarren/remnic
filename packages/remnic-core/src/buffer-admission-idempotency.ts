@@ -64,7 +64,7 @@ function reconcileAdmissionIdempotencyIndex(
   state: BufferAdmissionIdempotencyState,
   order: string[],
   map: Record<string, number> | undefined,
-): { set: Set<string>; mapSize: number } {
+) {
   const set = new Set(order);
   let mapSize = 0;
   if (map) {
@@ -86,7 +86,7 @@ function admissionIdempotencyIndexFor(
   state: BufferAdmissionIdempotencyState,
   order: string[],
   map: Record<string, number> | undefined,
-): { set: Set<string>; mapSize: number } {
+) {
   const entry = admissionIdempotencyOrderIndex.get(state);
   if (entry && entry.mapSize === order.length) return entry;
   return reconcileAdmissionIdempotencyIndex(state, order, map);
