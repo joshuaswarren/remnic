@@ -48,9 +48,27 @@ export type ObserveOutboxEntryInput = {
 export type ObserveOutboxEntry = ObserveOutboxEntryInput & {
   id: string;
   queuedAt: string;
-  /** Failed delivery attempts retained from earlier outbox versions. */
-  failedAttempts?: number;
+  /**
+   * Failed delivery attempts, persisted so the backoff holds across drains
+   * and across the processes sharing this file (COS-825). Absent: never
+   * attempted, due now.
+   */
+  attempts?: number;
+  /** ISO timestamp of the earliest next send; absent or unparseable means due now. */
+  nextAttemptAt?: string;
 };
+
+/**
+ * The outbox file lock was held by another process for the whole wait. For a
+ * drain trigger this is a normal cross-process race (another pane is already
+ * draining the shared file), so callers skip silently instead of warning.
+ */
+export class ObserveOutboxLockBusyError extends Error {
+  constructor(lockPath: string) {
+    super(`observe outbox is locked by another process (${lockPath})`);
+    this.name = "ObserveOutboxLockBusyError";
+  }
+}
 
 export type OutboxNotify = (message: string, level: "info" | "warning" | "error") => void;
 
@@ -89,15 +107,21 @@ export type DrainOptions = {
   maxAttempts?: number;
   /** Successful entries per drain; omitted means no delivery-count bound. */
   maxSends?: number;
-  /** No-header backoff base, doubled per attempt (default 500ms). */
+  /**
+   * No-header backoff base for the PERSISTED per-entry delay, doubled per
+   * recorded attempt (default 500ms). The delay is stored on the entry as
+   * `nextAttemptAt`, so it holds across drains and across the processes
+   * sharing this file.
+   */
   backoffBaseMs?: number;
   /** Upper bound applied to Retry-After hints and computed backoff (default 30s). */
   maxRetryAfterMs?: number;
   /** Fraction of delay jittered ±(default 0.2). */
   jitterRatio?: number;
+  /** Sleep between post-delivery removal retries after a busy lock (default real timer). */
   sleep?: (ms: number) => Promise<void>;
   notify?: OutboxNotify;
-  /** Clock seam for the stale-replay warning (default Date.now). */
+  /** Clock seam for due-time checks and the stale-replay warning (default Date.now). */
   now?: () => number;
   /**
    * Only entries enqueued for this daemon URL are delivered; entries bound to
@@ -119,6 +143,18 @@ const SERVER_IDEMPOTENCY_WINDOW_MS = 120 * 60_000;
  */
 function entryEligibleForDestination(entry: ObserveOutboxEntry, destination: string | undefined): boolean {
   return destination === undefined || entry.destination === undefined || entry.destination === destination;
+}
+
+/**
+ * Whether an entry may be sent at `nowMs`. A persisted backoff that holds
+ * across drains and processes (COS-825): entries carry `attempts` and
+ * `nextAttemptAt`; absent or unparseable state means due now, never
+ * postponed forever by corrupt data.
+ */
+function entryIsDue(entry: ObserveOutboxEntry, nowMs: number): boolean {
+  if (entry.nextAttemptAt === undefined) return true;
+  const at = Date.parse(entry.nextAttemptAt);
+  return !Number.isFinite(at) || at <= nowMs;
 }
 
 export type OutboxStatus = {
@@ -146,6 +182,9 @@ const DEFAULT_MAX_ATTEMPTS = 4;
 const DEFAULT_BACKOFF_BASE_MS = 500;
 const DEFAULT_MAX_RETRY_AFTER_MS = 30_000;
 const DEFAULT_JITTER_RATIO = 0.2;
+/** Post-delivery removal attempts against a busy lock before the drain reports failure. */
+const DELIVERY_REMOVE_RETRIES = 3;
+const DELIVERY_REMOVE_RETRY_WAIT_MS = 150;
 
 function parseOutboxEntry(line: string): ObserveOutboxEntry | null {
   let parsed: unknown;
@@ -165,6 +204,11 @@ function parseOutboxEntry(line: string): ObserveOutboxEntry | null {
   // Entries from before the nonce existed replay under a nonce derived from their
   // persisted id: stable across restarts, never shared with another entry.
   entry.replayNonce = String(entry.replayNonce || entry.id);
+  // Attempts normalization at the I/O boundary: absent, non-numeric or
+  // negative counts mean "never attempted" so the drain branch sees a clean
+  // domain value instead of runtime representation checks.
+  const attempts = Number(entry.attempts);
+  entry.attempts = Number.isFinite(attempts) && attempts >= 0 ? attempts : undefined;
   return entry;
 }
 
@@ -418,6 +462,49 @@ export class ObserveOutbox {
     }
   }
 
+  /** Rewrites the one spill segment holding `id` with `update` applied to that entry. */
+  private async updateSpillEntry(id: string, update: (entry: ObserveOutboxEntry) => void): Promise<void> {
+    for (const file of await this.spillFiles()) {
+      const entries = await this.spillSegmentEntries(file);
+      if (!entries.some((entry) => entry.id === id)) continue;
+      const updated = entries.map((entry) => {
+        if (entry.id !== id) return entry;
+        update(entry);
+        return entry;
+      });
+      const data = updated.map((entry) => JSON.stringify(entry)).join("\n");
+      await writeFileAtomically(file, `${data}\n`, undefined, 0o600);
+      return;
+    }
+  }
+
+  /**
+   * Persist a failed attempt on the entry so its backoff holds across drains
+   * and across the processes sharing this file (COS-825). The attempts count
+   * never regresses, and neither does the deadline: a concurrent writer with
+   * a stale read must not shorten a longer persisted delay, so the later
+   * `nextAttemptAt` wins.
+   */
+  private async recordRetryState(id: string, attempts: number, nextAttemptAt: string): Promise<void> {
+    await this.withLockRetry(async () => {
+      await this.mutate(async () => {
+        const apply = (entry: ObserveOutboxEntry): void => {
+          entry.attempts = Math.max(entry.attempts ?? 0, attempts);
+          const existing = Date.parse(entry.nextAttemptAt ?? "");
+          if (!Number.isFinite(existing) || Date.parse(nextAttemptAt) >= existing) {
+            entry.nextAttemptAt = nextAttemptAt;
+          }
+        };
+        const hot = this.entries.find((entry) => entry.id === id);
+        if (hot) {
+          apply(hot);
+          return;
+        }
+        await this.updateSpillEntry(id, apply);
+      });
+    });
+  }
+
   private async firstSpillEntry(
     eligible: (entry: ObserveOutboxEntry) => boolean
   ): Promise<ObserveOutboxEntry | undefined> {
@@ -452,7 +539,7 @@ export class ObserveOutbox {
         this.lockPath,
         { staleMs: LOCK_STALE_MS, maxWaitMs: this.lockMaxWaitMs },
         async (acquired) => {
-          if (!acquired) throw new Error(`observe outbox is locked by another process (${this.lockPath})`);
+          if (!acquired) throw new ObserveOutboxLockBusyError(this.lockPath);
           await this.refresh(notify, true);
           if (this.entries.length > this.maxEntries) {
             const count = this.entries.length - this.maxEntries;
@@ -520,6 +607,49 @@ export class ObserveOutbox {
     return run;
   }
 
+  /**
+   * Whether the next drain on `destination` could deliver anything (COS-825):
+   * scans in queue order (spill segments first, then hot entries) and, per
+   * session, only its first eligible entry — a backed-off head holds back the
+   * session's later entries, so their freshness must not trigger drains that
+   * can send nothing. Read-only — no mutation, no lock — and the chain stays
+   * resolved when the scan fails. `now` is the clock seam for tests;
+   * production uses the wall clock, matching the coalescer.
+   */
+  async hasDueEntry(destination?: string, now: () => number = Date.now): Promise<boolean> {
+    const run = this.operationChain.then(async () => {
+      try {
+        await this.refresh();
+      } catch {
+        // Unreadable files keep the last known view; read-only caller.
+      }
+      const nowMs = now();
+      const seenSessions = new Set<string>();
+      const headDue = (entry: ObserveOutboxEntry): boolean => {
+        if (!entryEligibleForDestination(entry, destination)) return false;
+        if (seenSessions.has(entry.sessionKey)) return false;
+        seenSessions.add(entry.sessionKey);
+        return entryIsDue(entry, nowMs);
+      };
+      try {
+        for (const file of await this.spillFiles()) {
+          for await (const line of readLines(file)) {
+            const entry = parseOutboxEntry(line.trim());
+            if (entry && headDue(entry)) return true;
+          }
+        }
+      } catch {
+        // Keep the coalescer usable when the spill store is unreadable; hot entries still decide.
+      }
+      return this.entries.some(headDue);
+    });
+    this.operationChain = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
   /** Counters since process start plus the oldest queued entry age. */
   async status(now: () => number = Date.now): Promise<OutboxStatus> {
     await this.refreshOrKeepLastKnown();
@@ -572,9 +702,12 @@ export class ObserveOutbox {
   }
   /**
    * Deliver queued entries in FIFO order, scanning the disk-backed spill before
-   * the bounded hot file. Retryable failures keep the head queued; permanent
-   * rejections stay queued and set that session aside for the rest of this
-   * drain, so a refused capture cannot block later captures from other sessions.
+   * the bounded hot file. A session that cannot be delivered right now is set
+   * aside for the rest of this drain and its entries keep their queue order:
+   * a permanently refused capture (#3520), a capture that failed with a
+   * retryable error (its persisted backoff names when it is due again,
+   * COS-825), or a capture that is simply not yet due. Captures from other
+   * sessions still run this drain, so one slow capture never blocks the rest.
    */
   async drain(send: (entry: ObserveOutboxEntry) => Promise<void>, options: DrainOptions = {}): Promise<DrainResult> {
     const notify = options.notify;
@@ -592,7 +725,10 @@ export class ObserveOutbox {
       options.sleep ??
       ((ms: number) => {
         const { promise, resolve } = Promise.withResolvers<void>();
-        setTimeout(resolve, ms).unref();
+        // Ref'd on purpose: this paces only the short post-delivery removal
+        // retries (150ms each). An unref'd timer here lets the event loop
+        // empty mid-drain and exit while the delivery recording is pending.
+        setTimeout(resolve, ms);
         return promise;
       });
     const now = options.now ?? Date.now;
@@ -603,18 +739,26 @@ export class ObserveOutbox {
     const eligible = (entry: ObserveOutboxEntry): boolean =>
       entryEligibleForDestination(entry, options.destination);
     /**
-     * A session whose head capture was permanently rejected is set aside for
-     * the rest of this drain: its entries stay queued in order, but captures
-     * from other sessions are still attempted (#3520).
+     * Sessions set aside for the rest of this drain: their entries stay queued
+     * in order, but captures from other sessions are still attempted. A
+     * session steps aside when its head capture is permanently refused, just
+     * failed with a retryable error, or is not yet due (#3520, COS-825).
      */
-    const refusedSessions = new Set<string>();
-    const deliverable = (entry: ObserveOutboxEntry): boolean => eligible(entry) && !refusedSessions.has(entry.sessionKey);
+    const setAsideSessions = new Set<string>();
+    const deliverable = (entry: ObserveOutboxEntry): boolean =>
+      eligible(entry) && !setAsideSessions.has(entry.sessionKey);
     try {
       while (failures < maxAttempts && delivered < maxSends) {
         await this.refreshOrKeepLastKnown(notify);
         const spilled = await this.firstSpillEntry(deliverable);
         const entry = spilled ?? this.entries.find(deliverable);
         if (!entry) break;
+        if (!entryIsDue(entry, now())) {
+          // The persisted backoff holds across drains and processes: skip this
+          // session now, and let later sessions deliver in this drain.
+          setAsideSessions.add(entry.sessionKey);
+          continue;
+        }
         const queuedAtMs = Date.parse(entry.queuedAt);
         if (Number.isFinite(queuedAtMs) && now() - queuedAtMs > SERVER_IDEMPOTENCY_WINDOW_MS && !warnedStale.has(entry.id)) {
           warnedStale.add(entry.id);
@@ -634,7 +778,7 @@ export class ObserveOutbox {
               `Remnic observe outbox: the daemon permanently rejected the head capture (${status}${reason}; entry ${entry.id}, replay key ${entry.replayNonce ?? entry.id}); it remains queued for retry on the next successful daemon contact after the cause is fixed, and captures from other sessions still run this drain`,
               "warning"
             );
-            refusedSessions.add(entry.sessionKey);
+            setAsideSessions.add(entry.sessionKey);
             continue;
           }
           if (failureClass === "blocked") {
@@ -645,17 +789,33 @@ export class ObserveOutbox {
             );
             break;
           }
+          // Retryable: persist the attempt and its capped, jittered delay so no
+          // process resends before the entry is due (COS-825). The session
+          // steps aside; the next due drain retries it.
           failures += 1;
           this.counters.retried += 1;
-          if (failures >= maxAttempts) break;
+          // parseOutboxEntry normalizes attempts, so a read entry is always a
+          // clean count or never-attempted.
+          const attempts = (entry.attempts ?? 0) + 1;
           const hint = err instanceof RemnicHttpError ? err.retryAfterMs : undefined;
-          const hinted = hint !== undefined && Number.isFinite(hint) ? hint : undefined;
-          const base = Math.min(hinted ?? backoffBaseMs * 2 ** (failures - 1), maxRetryAfterMs);
+          // A zero or negative hint gives no pacing guidance; the computed
+          // backoff must still apply so a failing entry is not retried on
+          // every observe (COS-825).
+          const hinted = hint !== undefined && Number.isFinite(hint) && hint > 0 ? hint : undefined;
+          const exponent = Math.min(attempts - 1, 16);
+          const base = Math.min(hinted ?? backoffBaseMs * 2 ** exponent, maxRetryAfterMs);
           const jitter = 1 + (Math.random() * 2 - 1) * jitterRatio;
-          await sleep(Math.min(maxRetryAfterMs, Math.max(0, Math.round(base * jitter))));
+          const delayMs = Math.min(maxRetryAfterMs, Math.max(0, Math.round(base * jitter)));
+          await this.recordRetryState(entry.id, attempts, new Date(now() + delayMs).toISOString());
+          setAsideSessions.add(entry.sessionKey);
           continue;
         }
-        await this.remove(entry.id);
+        // Delivered: the daemon admitted the capture (fresh, or from its
+        // idempotency cache for a replay). Record the delivery durably; brief
+        // lock contention retries so a delivered capture is not stranded for
+        // re-replay (COS-825), and a still-busy lock keeps the entry queued
+        // (the daemon dedupes the later replay under the same key).
+        await this.removeDelivered(entry.id, sleep);
         delivered += 1;
         this.counters.delivered += 1;
       }
@@ -666,5 +826,34 @@ export class ObserveOutbox {
       (await this.spillForeignCount(eligible)) + this.entries.filter((entry) => !eligible(entry)).length;
     const summary = { delivered, dropped: 0, pending: this.spillCount + this.entries.length };
     return foreign > 0 ? { ...summary, foreign } : summary;
+  }
+
+  /** Remove a delivered entry, retrying briefly when another process holds the lock. */
+  private async removeDelivered(id: string, sleep: (ms: number) => Promise<void>): Promise<void> {
+    await this.withLockRetry(() => this.remove(id), sleep);
+  }
+
+  /**
+   * Retry a lock-taking write briefly so a peer's short lock hold cannot
+   * strand the write (a delivered entry left queued, or a failed attempt left
+   * without its persisted backoff). Exhaustion rethrows the last error.
+   */
+  private async withLockRetry(
+    task: () => Promise<void>,
+    sleep: (ms: number) => Promise<void> = (ms) => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, ms);
+      return promise;
+    },
+  ): Promise<void> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await task();
+        return;
+      } catch (err) {
+        if (!(err instanceof ObserveOutboxLockBusyError) || attempt >= DELIVERY_REMOVE_RETRIES) throw err;
+        await sleep(DELIVERY_REMOVE_RETRY_WAIT_MS);
+      }
+    }
   }
 }

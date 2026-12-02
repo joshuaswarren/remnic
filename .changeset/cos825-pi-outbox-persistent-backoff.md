@@ -1,0 +1,6 @@
+---
+"@remnic/plugin-pi": patch
+Stability: stable
+---
+
+Stop observe outbox replay storms (COS-825): every pi process on a host drains the same outbox file after every live observe, and backoff previously lived only inside one drain call, so a capture whose send timed out client-side was re-sent on every observe by every pane (prod daemon log: ~965 replays vs ~1328 fresh observes per 10 minutes; one sessionKey replayed 401 times in about 2 hours). Retry state is now persisted per entry (`attempts`, `nextAttemptAt`) with a capped, jittered delay that honors the daemon's Retry-After and holds across drains and processes; drains skip entries that are not yet due (the session steps aside so other sessions still deliver). A daemon answer showing the capture was already admitted (`idempotencyReplay`) is a delivery, and recording a delivery retries a briefly busy outbox lock so an admitted capture is never stranded for re-replay. Background drains coalesce to one per 30 seconds per process unless an entry is due (session-start and shutdown replays still always run), and losing the outbox file lock to another process is a silent skip instead of a user-facing warning. Durability is unchanged: undelivered entries stay queued and the entry cap and spill behavior are untouched.
