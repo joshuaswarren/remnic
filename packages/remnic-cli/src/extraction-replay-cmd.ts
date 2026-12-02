@@ -145,12 +145,15 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
         if (group.namespace !== undefined) ingestOptions.writeNamespaceOverride = group.namespace;
         if (group.principal !== undefined) ingestOptions.principalOverride = group.principal;
         await orchestrator.ingestReplayBatch(group.turns, ingestOptions);
+        deps.stdout(`reingested ${group.turns.length} turns into namespace=${label}`);
       } catch (err) {
         failures += 1;
         deps.stderr(`reingest failed for namespace=${label}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    return failures > 0 ? 1 : 0;
+    // Unresolved records count as failure in a real replay too: scripts use
+    // the exit status to decide whether recovery COMPLETED (codex round 2).
+    return failures > 0 || unresolved.length > 0 ? 1 : 0;
   } finally {
     await orchestrator.destroy().catch(() => {});
   }

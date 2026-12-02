@@ -1,5 +1,7 @@
 /** Buffered durable replay ingest (#3368 split from turn-ingestion.ts — 1200-line ratchet). */
 
+import path from "node:path";
+
 import { ReplayAdmissionRefusedError, StorageTargetRequiredError } from "../buffer-admission.js";
 import type { BoundedAdmissionRefusal } from "../buffer-add-turns-bounded.js";
 import { observeTranscriptFingerprint, observeTranscriptSessionKey } from "../access-observe-transcript.js";
@@ -78,6 +80,15 @@ export async function ingestReplayBatchBuffered(
   const onRefused = (reason: BoundedAdmissionRefusal): void => {
     refusal = reason;
   };
+  // COS-825 (codex round 2): append the skip log BEFORE admission — admission
+  // records its idempotency key, so a retry that short-circuits at
+  // "duplicate" must already find the records on disk. An append failure
+  // aborts the ingest before the key is recorded, so the client retry starts
+  // clean; the writer's TTL dedupe keeps same-process retries from
+  // double-logging.
+  if (transcriptDurablyArchived && oversizeSkipped.length > 0) {
+    await recordSkippedOversizeTurns(deps.config.memoryDir, deps.config, oversizeSkipped);
+  }
   const outcomes = admissionKey
     ? await deps.buffer.addTurnsBoundedForObserveReplay(batches, admissionKey, onRefused)
     : await deps.buffer.addTurnsBounded(batches, onRefused);
@@ -87,10 +98,9 @@ export async function ingestReplayBatchBuffered(
   await deps.buffer.flushPendingSave({ throwOnFailure: true });
 
   if (oversizeSkipped.length > 0) {
-    const { dir, count } = await recordSkippedOversizeTurns(deps.config.memoryDir, deps.config, oversizeSkipped);
     log.info(
-      `extraction oversize skip: ${count}/${oversizeTotal} observe turns skipped from LLM extraction ` +
-        `(>${deps.config.extractionOversizeMaxChars} chars, sampleRate=${deps.config.extractionOversizeSampleRate}); replay log ${dir}`,
+      `extraction oversize skip: ${oversizeSkipped.length}/${oversizeTotal} observe turns skipped from LLM extraction ` +
+        `(>${deps.config.extractionOversizeMaxChars} chars, sampleRate=${deps.config.extractionOversizeSampleRate}); replay log ${path.join(deps.config.memoryDir, "state", "extraction-skipped")}`,
     );
   }
 

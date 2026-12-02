@@ -25,12 +25,21 @@ export interface ExtractionDemandConfig {
   extractionOversizeSampleRate: number;
 }
 
+/**
+ * Cadences the cron hour-step representation can implement uniformly: the
+ * step must divide 24, or the schedule wraps — a step of 5 fires at hours
+ * 0, 5, 10, 15, 20 and then 0, a 4h gap that would overlap 5h summary
+ * windows. Multi-day cadences need an elapsed-time scheduler and are
+ * deliberately out of scope.
+ */
+const ALLOWED_CADENCE_HOURS = [1, 2, 3, 4, 6, 8, 12, 24];
+
 function parseIntervalHours(value: unknown): number {
   if (value === undefined || value === null) return 1;
   const coerced = coerceNumber(value);
-  if (coerced === undefined || !Number.isInteger(coerced) || coerced < 1 || coerced > 168) {
+  if (coerced === undefined || !ALLOWED_CADENCE_HOURS.includes(coerced)) {
     throw new Error(
-      `hourlySummaryIntervalHours must be an integer between 1 and 168; got ${JSON.stringify(value)}`,
+      `hourlySummaryIntervalHours must be one of 1, 2, 3, 4, 6, 8, 12 or 24 (the cron hour step must divide the day for a uniform window); got ${JSON.stringify(value)}`,
     );
   }
   return coerced;

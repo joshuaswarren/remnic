@@ -109,6 +109,34 @@ interface SkipLogEntry {
 }
 
 /**
+ * Retry-window dedupe, mirroring ObserveTranscriptPersister's bounded FIFO:
+ * the log is appended BEFORE admission records its idempotency key, so a
+ * client retry within this window must not write the same fingerprint twice.
+ * Across a restart the TTL set is empty and a duplicate line can appear;
+ * recovery dedupes by fingerprint.
+ */
+const LOGGED_FINGERPRINT_TTL_MS = 10 * 60 * 1000;
+const LOGGED_FINGERPRINT_MAX = 8192;
+const loggedFingerprints = new Map<string, number>();
+
+function fingerprintRecentlyLogged(fingerprint: string | undefined): boolean {
+  if (fingerprint === undefined) return false;
+  const seenAt = loggedFingerprints.get(fingerprint);
+  if (seenAt !== undefined && Date.now() - seenAt < LOGGED_FINGERPRINT_TTL_MS) return true;
+  if (seenAt !== undefined) loggedFingerprints.delete(fingerprint);
+  return false;
+}
+
+function rememberLoggedFingerprint(fingerprint: string | undefined): void {
+  if (fingerprint === undefined) return;
+  if (loggedFingerprints.size >= LOGGED_FINGERPRINT_MAX) {
+    const oldest = loggedFingerprints.keys().next().value;
+    if (oldest !== undefined) loggedFingerprints.delete(oldest);
+  }
+  loggedFingerprints.set(fingerprint, Date.now());
+}
+
+/**
  * Append the skip records to the durable replay log (one file per capture
  * day; one `appendFile` per file so concurrent ingests interleave whole
  * lines). The transcript and buffer paths let an operator (or
@@ -123,7 +151,10 @@ export async function recordSkippedOversizeTurns(
   if (skipped.length === 0) return { dir, count: 0 };
   const linesByDate = new Map<string, string[]>();
   const skippedAt = new Date().toISOString();
-  for (const { bufferKey, turn, index, writeNamespace, principalOverride, transcriptSessionKey, contentFingerprint } of skipped) {
+  const appended: SkippedOversizeTurn[] = [];
+  for (const record of skipped) {
+    if (fingerprintRecentlyLogged(record.contentFingerprint)) continue;
+    const { bufferKey, turn, index, writeNamespace, principalOverride, transcriptSessionKey, contentFingerprint } = record;
     const date = turn.timestamp.slice(0, 10);
     const entry: SkipLogEntry = {
       sessionKey: bufferKey,
@@ -144,10 +175,15 @@ export async function recordSkippedOversizeTurns(
     const lines = linesByDate.get(date) ?? [];
     lines.push(JSON.stringify(entry));
     linesByDate.set(date, lines);
+    appended.push(record);
   }
+  if (linesByDate.size === 0) return { dir, count: 0 };
   await mkdir(dir, { recursive: true });
   for (const [date, lines] of linesByDate) {
     await appendFile(oversizeSkipLogPath(memoryDir, date), `${lines.join("\n")}\n`, "utf-8");
   }
-  return { dir, count: skipped.length };
+  // Only after every line is durable: a failed append must leave the retry
+  // window free to write the record again.
+  for (const record of appended) rememberLoggedFingerprint(record.contentFingerprint);
+  return { dir, count: appended.length };
 }

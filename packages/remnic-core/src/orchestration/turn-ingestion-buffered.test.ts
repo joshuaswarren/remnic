@@ -319,12 +319,20 @@ test("buffered ingest oversize skip: oversized turn skips extraction admission, 
         observedLcmCounts.push(messages.length);
       },
     } as Deps["lcmEngine"];
+    let logExistedAtAdmission: boolean | undefined;
     const { deps } = depsFor({
       config: oversizeConfig(memoryDir),
       lcmEngine,
       buffer: {
         addTurnsBounded: async (batches) => {
           seenBatches.push(...batches.map((b) => ({ bufferKey: b.bufferKey, turns: b.turns })));
+          // codex round 2: the skip record must be durable BEFORE admission
+          // records its idempotency key, or a retry via "duplicate" can
+          // never discover the excluded turn.
+          logExistedAtAdmission = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8").then(
+            () => true,
+            () => false,
+          );
           return extractRows(batches);
         },
       },
@@ -353,6 +361,7 @@ test("buffered ingest oversize skip: oversized turn skips extraction admission, 
       [5],
       "extraction queue never receives the oversized turn",
     );
+    assert.equal(logExistedAtAdmission, true, "skip record durable before admission recorded the idempotency key");
 
     const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
     const entry = JSON.parse(raw.trim()) as Record<string, unknown>;
@@ -410,7 +419,11 @@ test("buffered ingest oversize skip: duplicate admission does not double-log ski
       { writeNamespaceOverride: "ns-work", bufferAdmissionIdempotencyKey: "key-1" },
     );
 
-    await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"), /ENOENT/);
+    // The retry appends BEFORE admission discovers the duplicate (the first
+    // attempt's line is deduped by the writer's retry window); either way the
+    // record exists exactly once for the replayer.
+    const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
+    assert.equal(raw.trim().split("\n").length, 1);
   });
 });
 

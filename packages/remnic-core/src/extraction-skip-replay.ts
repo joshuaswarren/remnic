@@ -87,6 +87,7 @@ export async function recoverSkippedTurns(
   records: readonly ExtractionSkipRecord[],
 ): Promise<{ recovered: RecoveredSkipTurn[]; unresolved: ExtractionSkipRecord[] }> {
   const transcriptCache = new Map<string, TranscriptLine[]>();
+  const seenFingerprints = new Set<string>();
   const recovered: RecoveredSkipTurn[] = [];
   const unresolved: ExtractionSkipRecord[] = [];
 
@@ -95,6 +96,11 @@ export async function recoverSkippedTurns(
       unresolved.push(record);
       continue;
     }
+    // The transcript dedupes identical (session, role, content) appends, so
+    // one line can stand for several logged records — replay it once. The
+    // fingerprint is consumed only on SUCCESS: a record that fails to resolve
+    // must not suppress a genuine twin.
+    if (seenFingerprints.has(record.contentFingerprint)) continue;
     let lines = transcriptCache.get(record.transcriptPath);
     if (lines === undefined) {
       try {
@@ -122,6 +128,7 @@ export async function recoverSkippedTurns(
       unresolved.push(record);
       continue;
     }
+    seenFingerprints.add(record.contentFingerprint);
     recovered.push({
       record,
       turn: {

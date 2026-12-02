@@ -44,20 +44,20 @@ test("extraction demand config: sample rate must be a number in [0, 1]", () => {
   );
 });
 
-test("extraction demand config: interval hours must be an integer in [1, 168]", () => {
-  assert.throws(
-    () => parseConfig({ ...BASE, hourlySummaryIntervalHours: 0 }),
-    /hourlySummaryIntervalHours/,
-  );
-  assert.throws(
-    () => parseConfig({ ...BASE, hourlySummaryIntervalHours: 1.5 }),
-    /hourlySummaryIntervalHours/,
-  );
-  assert.throws(
-    () => parseConfig({ ...BASE, hourlySummaryIntervalHours: 169 }),
-    /hourlySummaryIntervalHours/,
-  );
-  assert.equal(parseConfig({ ...BASE, hourlySummaryIntervalHours: 168 }).hourlySummaryIntervalHours, 168);
+test("extraction demand config: interval hours must divide the day for a uniform cron step", () => {
+  for (const allowed of [1, 2, 3, 4, 6, 8, 12, 24]) {
+    assert.equal(
+      parseConfig({ ...BASE, hourlySummaryIntervalHours: allowed }).hourlySummaryIntervalHours,
+      allowed,
+    );
+  }
+  for (const rejected of [0, 5, 1.5, 48, 168]) {
+    assert.throws(
+      () => parseConfig({ ...BASE, hourlySummaryIntervalHours: rejected }),
+      /hourlySummaryIntervalHours/,
+      `interval ${String(rejected)} must be rejected`,
+    );
+  }
 });
 
 test("extraction demand config: oversize max chars must be a positive integer", () => {

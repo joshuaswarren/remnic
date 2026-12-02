@@ -153,6 +153,26 @@ test("oversize skip: no records means no log write", async () => {
   }
 });
 
+test("oversize skip: same-process retry inside the window does not double-log", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-"));
+  try {
+    const config = skipOn();
+    const big = turn("x".repeat(1000));
+    const first = await recordSkippedOversizeTurns(memoryDir, config, [
+      { bufferKey: "pi:s1", turn: big, index: 0, contentFingerprint: "retry-fp" },
+    ]);
+    const second = await recordSkippedOversizeTurns(memoryDir, config, [
+      { bufferKey: "pi:s1", turn: big, index: 0, contentFingerprint: "retry-fp" },
+    ]);
+    assert.equal(first.count, 1);
+    assert.equal(second.count, 0, "codex round 2: the retry window suppresses the duplicate line");
+    const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
+    assert.equal(raw.trim().split("\n").length, 1);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
 test("oversize skip: log line omits unset namespace/principal pins", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-"));
   try {
