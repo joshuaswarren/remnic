@@ -451,10 +451,7 @@ export class SmartBuffer {
         // writes). resetToEmpty-only deletions also land here without a
         // pending-save flag.
         if (!this.pendingSave && !this.persistence.hasPending()) return;
-        const outcome = await this.saveUnlocked(undefined, {
-          allowDeferral: opts?.allowDeferral === true,
-          forceKeys: opts?.forceKeys,
-        });
+        const outcome = await this.saveUnlocked(undefined, { allowDeferral: opts?.allowDeferral === true, forceKeys: opts?.forceKeys });
         // Clear the pending flag INSIDE the same serialized mutation as the
         // write (issue #1909 review): an addTurn interleaving between the
         // write and the clear would lose its re-armed timer. Deferred

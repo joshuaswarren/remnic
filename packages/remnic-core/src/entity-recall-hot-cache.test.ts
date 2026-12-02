@@ -95,6 +95,7 @@ test("a long memory still yields the exact 180-unit snippet (COS-825 pre-slice p
     const entityRef = await storage.writeEntity("Bob", "person", []);
     const longBody = `${"deployment note. ".repeat(400)}final marker`;
     await storage.writeMemory("fact", longBody, { source: "test", entityRef });
+    const transcriptEntries: TranscriptEntry[] = [];
     const section = await buildEntityRecallSection({
       storage,
       config: parseConfig({ memoryDir, workspaceDir: path.join(memoryDir, "workspace") }),
@@ -104,7 +105,7 @@ test("a long memory still yields the exact 180-unit snippet (COS-825 pre-slice p
       maxSupportingFacts: 2,
       maxRelatedEntities: 2,
       maxChars: 10_000,
-      transcriptEntries: [] as TranscriptEntry[],
+      transcriptEntries,
     });
     assert.ok(section, "the section builds");
     const normalized = longBody.replace(/\s+/g, " ").trim();
