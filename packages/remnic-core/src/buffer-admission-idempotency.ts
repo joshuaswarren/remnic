@@ -3,7 +3,6 @@ export interface BufferAdmissionIdempotencyState {
   admissionIdempotency?: Record<string, number>;
   admissionIdempotencyOrder?: string[];
 }
-
 /**
  * FIFO bound on recorded observe-buffer admission keys per session buffer.
  * 4096 retains the most recent keys per session — roughly two
@@ -41,18 +40,64 @@ export function ensureAdmissionIdempotencyMap(state: BufferAdmissionIdempotencyS
   return map;
 }
 
+/**
+ * Derived membership index for {@link ensureAdmissionIdempotencyOrder}'s array,
+ * keyed on the state object (never persisted — the on-disk format stays
+ * {keys, order}). Mirrors the order array and the map's key count, so the
+ * healthy path is O(1): the old code ran an `order.includes` scan over every
+ * map key on EVERY observe — O(n²) once the ring widened to 4096 keys
+ * (COS-825 CPU profile: 6.1% self time in this reconcile alone).
+ *
+ * The map and order can legitimately diverge only on restore (an order array
+ * that predates some map keys), so reconciliation runs when the cached map
+ * size and the order length disagree — the prescribed heuristic. A
+ * same-length but different-membership order (hand corruption) is tolerated
+ * until the next membership change, matching the prescription; the map, not
+ * the order, stays authoritative for dedup questions.
+ */
+const admissionIdempotencyOrderIndex = new WeakMap<
+  BufferAdmissionIdempotencyState,
+  { set: Set<string>; mapSize: number }
+>();
+
+function reconcileAdmissionIdempotencyIndex(
+  state: BufferAdmissionIdempotencyState,
+  order: string[],
+  map: Record<string, number> | undefined,
+): { set: Set<string>; mapSize: number } {
+  const set = new Set(order);
+  let mapSize = 0;
+  if (map) {
+    for (const key of Object.keys(map)) {
+      if (!Object.hasOwn(map, key)) continue;
+      mapSize++;
+      if (!set.has(key)) {
+        order.push(key);
+        set.add(key);
+      }
+    }
+  }
+  const entry = { set, mapSize };
+  admissionIdempotencyOrderIndex.set(state, entry);
+  return entry;
+}
+
+function admissionIdempotencyIndexFor(
+  state: BufferAdmissionIdempotencyState,
+  order: string[],
+  map: Record<string, number> | undefined,
+): { set: Set<string>; mapSize: number } {
+  const entry = admissionIdempotencyOrderIndex.get(state);
+  if (entry && entry.mapSize === order.length) return entry;
+  return reconcileAdmissionIdempotencyIndex(state, order, map);
+}
+
 export function ensureAdmissionIdempotencyOrder(state: BufferAdmissionIdempotencyState): string[] {
   if (!state.admissionIdempotencyOrder) {
     state.admissionIdempotencyOrder = [];
   }
-  const order = state.admissionIdempotencyOrder;
-  const map = state.admissionIdempotency;
-  if (map) {
-    for (const key of Object.keys(map)) {
-      if (Object.hasOwn(map, key) && !order.includes(key)) order.push(key);
-    }
-  }
-  return order;
+  admissionIdempotencyIndexFor(state, state.admissionIdempotencyOrder, state.admissionIdempotency);
+  return state.admissionIdempotencyOrder;
 }
 
 export function hasBufferedAdmissionIdempotencyKey(state: BufferAdmissionIdempotencyState, key: string): boolean {
@@ -67,10 +112,21 @@ export function recordBufferedAdmissionIdempotencyKey(state: BufferAdmissionIdem
   if (!trimmed || turnCount <= 0) return;
   const map = ensureAdmissionIdempotencyMap(state);
   const order = ensureAdmissionIdempotencyOrder(state);
+  const { set, mapSize } = admissionIdempotencyIndexFor(state, order, map);
+  const wasMapKey = Object.hasOwn(map, trimmed);
   map[trimmed] = turnCount;
-  if (!order.includes(trimmed)) order.push(trimmed);
+  if (!set.has(trimmed)) {
+    order.push(trimmed);
+    set.add(trimmed);
+  }
+  const index = admissionIdempotencyOrderIndex.get(state)!;
+  index.mapSize = mapSize + (wasMapKey ? 0 : 1);
   while (order.length > BUFFER_ADMISSION_IDEMPOTENCY_CAP) {
     const evicted = order.shift();
-    if (evicted !== undefined) delete map[evicted];
+    if (evicted !== undefined) {
+      set.delete(evicted);
+      delete map[evicted];
+      index.mapSize--;
+    }
   }
 }
