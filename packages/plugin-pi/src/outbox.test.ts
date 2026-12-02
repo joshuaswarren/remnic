@@ -138,8 +138,10 @@ test("ambiguous failures remain durable across drains and survive restart", asyn
       .readFileSync(file, "utf8")
       .split("\n")
       .filter((line) => line.trim().length > 0)
-      // SAFETY: this file was written by ObserveOutbox in this test; only attempts is read.
-      .map((line) => JSON.parse(line) as ObserveOutboxEntry),
+      .map((line) => {
+        // SAFETY: this file was written by ObserveOutbox in this test; only attempts is read.
+        return JSON.parse(line) as ObserveOutboxEntry;
+      }),
   );
   assert.equal(spilled[0].attempts, 2, "attempts accumulate on the entry across drains");
 
@@ -621,7 +623,10 @@ function readStoredEntries(file: string): ObserveOutboxEntry[] {
     .readFileSync(file, "utf8")
     .split("\n")
     .filter((line) => line.trim().length > 0)
-    .map((line) => JSON.parse(line) as ObserveOutboxEntry);
+    .map((line) => {
+      // SAFETY: every line was written by ObserveOutbox in this test; reads are asserted per test.
+      return JSON.parse(line) as ObserveOutboxEntry;
+    });
 }
 
 function spillSegments(filePath: string): string[] {

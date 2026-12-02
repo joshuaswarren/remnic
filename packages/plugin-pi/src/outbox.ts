@@ -204,6 +204,11 @@ function parseOutboxEntry(line: string): ObserveOutboxEntry | null {
   // Entries from before the nonce existed replay under a nonce derived from their
   // persisted id: stable across restarts, never shared with another entry.
   entry.replayNonce = String(entry.replayNonce || entry.id);
+  // Attempts normalization at the I/O boundary: absent, non-numeric or
+  // negative counts mean "never attempted" so the drain branch sees a clean
+  // domain value instead of runtime representation checks.
+  const attempts = Number(entry.attempts);
+  entry.attempts = Number.isFinite(attempts) && attempts >= 0 ? attempts : undefined;
   return entry;
 }
 
@@ -774,9 +779,9 @@ export class ObserveOutbox {
           // steps aside; the next due drain retries it.
           failures += 1;
           this.counters.retried += 1;
-          const priorAttempts =
-            typeof entry.attempts === "number" && Number.isFinite(entry.attempts) ? entry.attempts : 0;
-          const attempts = priorAttempts + 1;
+          // parseOutboxEntry normalizes attempts, so a read entry is always a
+          // clean count or never-attempted.
+          const attempts = (entry.attempts ?? 0) + 1;
           const hint = err instanceof RemnicHttpError ? err.retryAfterMs : undefined;
           // A zero or negative hint gives no pacing guidance; the computed
           // backoff must still apply so a failing entry is not retried on
