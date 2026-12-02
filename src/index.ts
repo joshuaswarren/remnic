@@ -447,13 +447,14 @@ export function reconcileHourlySummaryCronRouting(
   // COS-825: keep the schedule in step with hourlySummaryIntervalHours, but
   // only inside the expression family this module generates (a minute-pinned
   // hourly or step cron expr). A foreign customized schedule is never rewritten.
+  // SAFETY: jobs.json is operator-editable, so isRecordLike re-verifies the
+  // schedule object before the view cast; only kind/expr are read.
   const existingSchedule = isRecordLike(existing.schedule)
     ? (existing.schedule as CronScheduleView)
     : undefined;
-  const existingExpr =
-    existingSchedule !== undefined && typeof existingSchedule.expr === "string"
-      ? existingSchedule.expr
-      : undefined;
+  // SAFETY: the loader's zod schema only stores string exprs; this guard keeps
+  // a hand-edited file from crashing the family regex below.
+  const existingExpr = typeof existingSchedule?.expr === "string" ? existingSchedule.expr : undefined;
   const ownedExpr =
     existingSchedule?.kind === "cron" && existingExpr !== undefined
       ? /^(\d{1,2}) (?:\*|\*\/\d{1,3}) \* \* \*$/.exec(existingExpr)

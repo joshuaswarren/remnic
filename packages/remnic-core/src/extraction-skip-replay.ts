@@ -14,30 +14,41 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
+import { z } from "zod";
+
 import type { ReplayTurn } from "./replay/types.js";
 
-/** One line of `state/extraction-skipped/YYYY-MM-DD.jsonl` (writer: extraction-oversize-skip.ts). */
-export interface ExtractionSkipRecord {
-  sessionKey: string;
-  turnIndex: number;
-  timestamp: string;
-  role: string;
-  charLength: number;
-  transcriptPath: string;
-  bufferPath: string;
-  skippedAt: string;
-  reason: string;
-  oversizeMaxChars: number;
-  writeNamespace?: string;
-  principalOverride?: string;
-}
+/**
+ * One line of `state/extraction-skipped/YYYY-MM-DD.jsonl` (writer:
+ * extraction-oversize-skip.ts). The five fields the recovery needs are
+ * required; the writer's forensic extras stay optional so older logs parse.
+ */
+const SkipRecordSchema = z.object({
+  sessionKey: z.string(),
+  turnIndex: z.number(),
+  timestamp: z.string(),
+  role: z.string(),
+  charLength: z.number(),
+  transcriptPath: z.string(),
+  bufferPath: z.string().optional(),
+  skippedAt: z.string().optional(),
+  reason: z.string().optional(),
+  oversizeMaxChars: z.number().optional(),
+  writeNamespace: z.string().optional(),
+  principalOverride: z.string().optional(),
+});
 
-interface TranscriptLine {
-  role?: unknown;
-  content?: unknown;
-  timestamp?: unknown;
-  sessionKey?: unknown;
-}
+export type ExtractionSkipRecord = z.infer<typeof SkipRecordSchema>;
+
+/** Transcript JSONL line: only the identity fields recovery matches on. */
+const TranscriptLineSchema = z.object({
+  role: z.string().optional(),
+  content: z.string().optional(),
+  timestamp: z.string().optional(),
+  sessionKey: z.string().optional(),
+});
+
+type TranscriptLine = z.infer<typeof TranscriptLineSchema>;
 
 /** Parse one skip-log JSONL line; returns null for blank/malformed lines (logged by the caller). */
 export function parseSkipLogLine(line: string): ExtractionSkipRecord | null {
@@ -48,18 +59,8 @@ export function parseSkipLogLine(line: string): ExtractionSkipRecord | null {
   } catch {
     return null;
   }
-  if (typeof parsed !== "object" || parsed === null) return null;
-  const record = parsed as Record<string, unknown>;
-  if (
-    typeof record.sessionKey !== "string" ||
-    typeof record.timestamp !== "string" ||
-    typeof record.role !== "string" ||
-    typeof record.charLength !== "number" ||
-    typeof record.transcriptPath !== "string"
-  ) {
-    return null;
-  }
-  return parsed as unknown as ExtractionSkipRecord;
+  const record = SkipRecordSchema.safeParse(parsed);
+  return record.success ? record.data : null;
 }
 
 /**
@@ -83,14 +84,10 @@ export async function recoverSkippedTurns(
         lines = raw
           .split("\n")
           .filter((line) => line.trim().length > 0)
-          .map((line) => {
-            try {
-              return JSON.parse(line) as TranscriptLine;
-            } catch {
-              return null;
-            }
-          })
-          .filter((line): line is TranscriptLine => line !== null);
+          .flatMap((line) => {
+            const parsed = TranscriptLineSchema.safeParse(JSON.parse(line));
+            return parsed.success ? [parsed.data] : [];
+          });
       } catch {
         lines = [];
       }
@@ -101,10 +98,10 @@ export async function recoverSkippedTurns(
         line.role === record.role &&
         line.timestamp === record.timestamp &&
         line.sessionKey === record.sessionKey &&
-        typeof line.content === "string" &&
+        line.content !== undefined &&
         line.content.length === record.charLength,
     );
-    if (!match || typeof match.content !== "string") {
+    if (match === undefined || match.content === undefined) {
       unresolved.push(record);
       continue;
     }

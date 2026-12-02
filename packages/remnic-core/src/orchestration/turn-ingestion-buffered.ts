@@ -52,13 +52,14 @@ export async function ingestReplayBatchBuffered(
     for (let index = 0; index < turns.length; index += 1) {
       const turn = turns[index];
       if (isOversizeTurnSkipped(deps.config, bufferKey, turn, index)) {
-        oversizeSkipped.push({
+        const skippedTurn: SkippedOversizeTurn = {
           bufferKey,
           turn,
           index,
           writeNamespace: resolvedWriteTarget,
-          ...(options.principalOverride !== undefined ? { principalOverride: options.principalOverride } : {}),
-        });
+        };
+        if (options.principalOverride !== undefined) skippedTurn.principalOverride = options.principalOverride;
+        oversizeSkipped.push(skippedTurn);
         continue;
       }
       kept.push(turn);

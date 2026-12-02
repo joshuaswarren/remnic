@@ -80,6 +80,7 @@ test("oversize skip: replay log records required fields for later replay", async
     ]);
     assert.equal(count, 1);
     const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
+    // SAFETY: the writer emits exactly one JSON object per line; the assertions below pin its fields.
     const entry = JSON.parse(raw.trim()) as Record<string, unknown>;
 
     assert.equal(entry.sessionKey, "pi:s1");
@@ -121,6 +122,7 @@ test("oversize skip: replay log appends across calls and groups by turn date", a
     const dayTwo = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-20"), "utf-8");
     assert.equal(dayOne.trim().split("\n").length, 1);
     assert.equal(dayTwo.trim().split("\n").length, 1);
+    // SAFETY: single-line JSONL written by the test one step above.
     assert.equal((JSON.parse(dayTwo) as Record<string, unknown>).timestamp, "2026-11-20T05:00:00.000Z");
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
@@ -149,6 +151,7 @@ test("oversize skip: log line omits unset namespace/principal pins", async () =>
     await recordSkippedOversizeTurns(memoryDir, config, [
       { bufferKey: "pi:s1", turn: turn("x".repeat(1000)), index: 0 },
     ]);
+    // SAFETY: single-line JSONL written by this test one step above.
     const entry = JSON.parse(
       await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"),
     ) as Record<string, unknown>;
