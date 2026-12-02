@@ -1196,6 +1196,7 @@ FAISS notes:
 | `untrustedOrigins` | `["tool_output", "import:*", "unknown"]` | Origin classes that receive the authority fence during recall rendering |
 | `memoryRedTeamBenchEnabled` | `false` | Enable typed `memory-red-team` benchmark packs and status accounting for poisoning-defense regression suites |
 | `harmonicRetrievalEnabled` | `false` | Enable harmonic retrieval and construct abstraction nodes after extraction |
+| `harmonicGraphCacheTtlMs` | `300000` | Time-to-live in ms for the shared harmonic graph cache; writes invalidate it immediately. Integer in [1000, 3600000] |
 | `abstractionAnchorsEnabled` | `false` | Enable cue-anchor storage, status, and retrieval |
 | `abstractionNodeStoreDir` | `{memoryDir}/state/abstraction-nodes` | Root directory for abstraction-node artifacts |
 | `verifiedRecallEnabled` | `false` | Inject prompt-relevant memory boxes only when their cited source memories verify as non-archived episodes |
@@ -2359,6 +2360,7 @@ value matches the shipped default.
 | `memoryPoisoningDefenseEnabled` | `false` | `false` |
 | `memoryRedTeamBenchEnabled` | `false` | `false` |
 | `harmonicRetrievalEnabled` | `false` | `false` |
+| `harmonicGraphCacheTtlMs` | `300000` | `300000` |
 | `episodicContextEnabled` | `false` | `false` |
 | `abstractionAnchorsEnabled` | `false` | `false` |
 | `abstractionNodeStoreDir` | `~/.openclaw/workspace/memory/local/state/abstraction-nodes` | `~/.openclaw/workspace/memory/local/state/abstraction-nodes` |

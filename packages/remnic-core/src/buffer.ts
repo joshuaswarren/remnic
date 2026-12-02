@@ -250,7 +250,7 @@ export class SmartBuffer {
 
   private async saveUnlocked(
     reconcile?: { key: string; drained: import("./buffer-turn-helpers.js").DrainedTurnSets },
-    opts?: { allowDeferral?: boolean },
+    opts?: { allowDeferral?: boolean; forceKeys?: ReadonlySet<string> },
   ): Promise<import("./buffer-persistence.js").BufferPersistOutcome> {
     const outcome = await this.persistence.persist(this.storage, this.state, (key) => this.peekEntry(key) ?? undefined, reconcile, { allowDeferral: opts?.allowDeferral === true });
     const { handedOver, drainedTurns } = outcome;
@@ -431,7 +431,12 @@ export class SmartBuffer {
    * proceeding to extract_now on a non-durable triggering turn. Default false
    * keeps the fail-open behavior for the timer/shutdown callers.
    */
-  async flushPendingSave(opts?: { throwOnFailure?: boolean; allowDeferral?: boolean }): Promise<void> {
+  async flushPendingSave(opts?: {
+    throwOnFailure?: boolean;
+    allowDeferral?: boolean;
+    /** COS-825 subset barrier: these sessions write now even on a deferral pass. */
+    forceKeys?: ReadonlySet<string>;
+  }): Promise<void> {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
@@ -446,7 +451,10 @@ export class SmartBuffer {
         // writes). resetToEmpty-only deletions also land here without a
         // pending-save flag.
         if (!this.pendingSave && !this.persistence.hasPending()) return;
-        const outcome = await this.saveUnlocked(undefined, { allowDeferral: opts?.allowDeferral === true });
+        const outcome = await this.saveUnlocked(undefined, {
+          allowDeferral: opts?.allowDeferral === true,
+          forceKeys: opts?.forceKeys,
+        });
         // Clear the pending flag INSIDE the same serialized mutation as the
         // write (issue #1909 review): an addTurn interleaving between the
         // write and the clear would lose its re-armed timer. Deferred

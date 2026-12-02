@@ -3080,6 +3080,11 @@
         "default": false,
         "description": "Harmonic retrieval blending over abstraction nodes and cue anchors, incl. recall-section assembly and harmonic diagnostics."
       },
+      "harmonicGraphCacheTtlMs": {
+        "type": "number",
+        "default": 300000,
+        "description": "Time-to-live in milliseconds for the shared harmonic graph cache. Memory, node, and anchor writes invalidate it immediately regardless of this value. Integer in [1000, 3600000]."
+      },
       "heartbeat": {
         "type": "object",
         "additionalProperties": false,
@@ -8573,6 +8578,10 @@
     },
     "harmonicRetrievalEnabled": {
       "label": "Harmonic Retrieval"
+    },
+    "harmonicGraphCacheTtlMs": {
+      "label": "Harmonic Graph Cache TTL",
+      "advanced": true
     },
     "abstractionAnchorsEnabled": {
       "label": "Abstraction Anchors",

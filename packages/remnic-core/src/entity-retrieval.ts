@@ -112,9 +112,19 @@ export interface BuildEntityRecallSectionOptions {
 function uniqueStrings(values: string[]): string[] {
   return [...new Set(values.map((value) => value.trim()).filter((value) => value.length > 0))];
 }
+/**
+ * COS-825: the output only depends on the first maxLength display units, so
+ * normalization runs over a bounded prefix. Inputs longer than the prefix
+ * always take the truncate path (no short-circuit), so ordinary content keeps
+ * its exact output; only content whose first 4 KiB collapses to under one
+ * line of text (pathological leading whitespace) can differ.
+ */
+const COMPACT_LINE_PRESLICE_UNITS = 4_096;
+
 function compactLine(value: string, maxLength: number = 220): string {
-  const normalized = value.replace(/\s+/g, " ").trim();
-  if (normalized.length <= maxLength) return normalized;
+  const sliced = value.length > COMPACT_LINE_PRESLICE_UNITS ? value.slice(0, COMPACT_LINE_PRESLICE_UNITS) : value;
+  const normalized = sliced.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxLength && sliced === value) return normalized;
   return `${truncateGraphemeSafe(normalized, maxLength - 1).trimEnd()}…`;
 }
 function dedupeHintSnippetsByText(snippets: EntityHintSnippet[]): EntityHintSnippet[] {
@@ -724,8 +734,9 @@ function resolveRecentTurnCandidates(
 }
 
 async function readMemorySnippet(memory: MemoryFile): Promise<string> {
-  const content = memory.content.replace(/\s+/g, " ").trim();
-  return compactLine(content, 180);
+  // compactLine normalizes (bounded pre-slice, COS-825); a pre-normalized
+  // full-content pass here is redundant work on every entity-linked memory.
+  return compactLine(memory.content, 180);
 }
 
 async function buildHintSnippets(

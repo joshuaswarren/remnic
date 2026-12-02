@@ -3161,3 +3161,12 @@ test("parseConfig: extractionQueueConcurrency defaults to bounded-parallel 2 and
     );
   }
 });
+
+test("parseConfig harmonicGraphCacheTtlMs defaults and validates (COS-825)", () => {
+  assert.equal(parseConfig({}).harmonicGraphCacheTtlMs, 300_000);
+  assert.equal(parseConfig({ harmonicGraphCacheTtlMs: 5_000 }).harmonicGraphCacheTtlMs, 5_000);
+  assert.equal(parseConfig({ harmonicGraphCacheTtlMs: 3_600_000 }).harmonicGraphCacheTtlMs, 3_600_000);
+  assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 999 }));
+  assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 3_600_001 }));
+  assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 2.5 }));
+});

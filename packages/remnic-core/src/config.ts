@@ -2480,6 +2480,13 @@ export function parseConfig(
     memoryPoisoningDefenseEnabled: cfg.memoryPoisoningDefenseEnabled === true,
     memoryRedTeamBenchEnabled: cfg.memoryRedTeamBenchEnabled === true,
     harmonicRetrievalEnabled: cfg.harmonicRetrievalEnabled === true,
+    harmonicGraphCacheTtlMs: parseIntegerInClosedRange(
+      cfg.harmonicGraphCacheTtlMs,
+      1_000,
+      3_600_000,
+      300_000,
+      "harmonicGraphCacheTtlMs",
+    ),
     episodicContextEnabled: cfg.episodicContextEnabled === true,
     abstractionAnchorsEnabled: cfg.abstractionAnchorsEnabled === true,
     verifiedRecallEnabled: cfg.verifiedRecallEnabled === true,

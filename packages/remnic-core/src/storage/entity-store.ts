@@ -10,7 +10,7 @@
  *   - fragmented-entity merge (consolidation)
  */
 
-import { lstat, readdir, unlink } from "node:fs/promises";
+import { lstat, readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { checkCorpusReadAbort, type CorpusReadOptions } from "../corpus-read-cancellation.js";
 import { normalizeEntityStructuredSection, sortStructuredSectionsBySchema } from "../entity-schema.js";
@@ -27,7 +27,7 @@ import {
   warnIgnoredMacOsReplicationJunk,
   withoutMacOsReplicationJunk,
 } from "../utils/macos-replication-junk.js";
-import { getCachedEntities, setCachedEntities } from "../memory-cache.js";
+import { entityCacheStats, getCachedEntities, setCachedEntities } from "../memory-cache.js";
 import type { VersionTrigger } from "../page-versioning.js";
 import { SecureStoreDecryptError, SecureStoreLockedError } from "../secure-store/secure-fs.js";
 import type {
@@ -673,33 +673,87 @@ export class EntityStore {
   }
 
   /**
+   * COS-825: one readdir + stat pass over the entities dir. `warn` is true on
+   * the rebuild path (junk entries log once per rebuild); validation passes
+   * quietly so cache reads never spam. Returns null when the root is untrusted
+   * (#3207: resolve empty) or the directory cannot be listed.
+   */
+  private async scanEntitiesDir(warn: boolean): Promise<{ names: string[]; listing: Map<string, string> } | null> {
+    if (!(await isTrustedEntitiesRoot(this.deps.baseDir, this.deps.entitiesDir))) return null;
+    let listed: string[];
+    try {
+      listed = await readdir(this.deps.entitiesDir);
+    } catch {
+      return null;
+    }
+    const { kept: names, ignored } = withoutMacOsReplicationJunk(listed, (name) => name);
+    if (warn) {
+      warnIgnoredMacOsReplicationJunk(this.deps.entitiesDir, ignored, (message) => {
+        log.warn(`entity load ${message}`);
+      });
+    }
+    const listing = new Map<string, string>();
+    const BATCH = 200;
+    for (let i = 0; i < names.length; i += BATCH) {
+      await Promise.all(names.slice(i, i + BATCH).map(async (name) => {
+        try {
+          const st = await stat(path.join(this.deps.entitiesDir, name));
+          listing.set(name, `${st.mtimeMs}:${st.size}`);
+        } catch {
+          // A racing rename/delete: mark unreadable so any mismatch against a
+          // stored snapshot forces a rebuild — never a false validation pass.
+          listing.set(name, "missing");
+        }
+      }));
+    }
+    return { names, listing };
+  }
+
+  /** COS-825: does a fresh listing scan match the cached snapshot exactly? */
+  private async entitiesListingUnchanged(listing: ReadonlyMap<string, string>): Promise<boolean> {
+    const scanned = await this.scanEntitiesDir(/* warn */ false);
+    if (!scanned || scanned.listing.size !== listing.size) return false;
+    for (const [name, token] of listing) {
+      if (scanned.listing.get(name) !== token) return false;
+    }
+    return true;
+  }
+
+  /**
    * Read all entity files and return lightweight EntityFile objects.
    * Parsing is fast (~50-100ms for ~1,800 files) since entity files are small.
+   *
+   * COS-825: the parsed cache is validated by an entities-dir listing snapshot
+   * (name, mtime, size) plus the entity-mutation version — NOT the memory-status
+   * version, which churns with unrelated memory lifecycle writes and used to
+   * force a full re-read on every recall under observe traffic.
    */
   async readAllEntityFiles(options?: CorpusReadOptions): Promise<EntityFile[]> {
     checkCorpusReadAbort(options);
-    const currentVersion = this.deps.getMemoryStatusVersion();
     const cacheKey = [
       this.deps.getEntityCacheSecureStoreKey(),
       buildEntitySchemaCacheKey(this.deps.entitySchemas),
       this.deps.getEntityMutationVersion(),
     ].join("\u0000");
-    const cached = getCachedEntities(this.deps.baseDir, currentVersion, cacheKey);
-    if (cached) return cached;
+    const cached = getCachedEntities(this.deps.baseDir, cacheKey);
+    if (cached && (await this.entitiesListingUnchanged(cached.listing))) {
+      entityCacheStats.hits++;
+      return cached.entities;
+    }
+    entityCacheStats.rebuilds++;
 
     try {
+      const scanned = await this.scanEntitiesDir(/* warn */ true);
       // A symlinked/replaced entities root has no readable entries (merged
       // #3207 semantics): resolve empty rather than following it. Within a
       // trusted root, readdir directly so planted entries reach the secure
       // read instead of being swallowed by the listing guards.
-      if (!(await isTrustedEntitiesRoot(this.deps.baseDir, this.deps.entitiesDir))) return [];
-      const listed = await readdir(this.deps.entitiesDir);
-      const { kept: entries, ignored } = withoutMacOsReplicationJunk(listed, (name) => name);
-      warnIgnoredMacOsReplicationJunk(this.deps.entitiesDir, ignored, (message) => {
-        log.warn(`entity load ${message}`);
-      });
-      const mdFiles = entries.filter((e) => e.endsWith(".md"));
-      if (mdFiles.length === 0) return [];
+      if (!scanned) return [];
+      const mdFiles = scanned.names.filter((e) => e.endsWith(".md"));
+      if (mdFiles.length === 0) {
+        setCachedEntities(this.deps.baseDir, [], cacheKey, scanned.listing);
+        return [];
+      }
 
       const historicalIds = this.deps.currentHistoricalIds();
       const seen = new Map<string, Set<string>>();
@@ -756,7 +810,7 @@ export class EntityStore {
       // A signal that fired during the last batch's await would otherwise publish
       // and return as if uncancelled (issue #2307 review).
       checkCorpusReadAbort(options);
-      setCachedEntities(this.deps.baseDir, entities, currentVersion, cacheKey);
+      setCachedEntities(this.deps.baseDir, entities, cacheKey, scanned.listing);
       return entities;
     } catch (err) {
       if (err instanceof SecureStoreLockedError || !isErrnoCode(err, "ENOENT")) throw err;

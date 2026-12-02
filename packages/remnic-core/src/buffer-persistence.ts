@@ -76,6 +76,13 @@ export interface BufferPersistOptions {
    * memory until the next pass or a forced flush.
    */
   allowDeferral?: boolean;
+  /**
+   * COS-825 subset barrier: sessions in this set always write now, even on an
+   * allowDeferral pass. The observe path forces exactly the sessions it
+   * admitted so their turns are durable before the ack, while other dirty
+   * sessions keep their rate-limited cadence.
+   */
+  forceKeys?: ReadonlySet<string>;
 }
 
 /** Approximate serialized size of one session file without stringifying it. */
@@ -205,7 +212,7 @@ export class BufferSessionPersistence {
         this.markDeleted(key);
         continue;
       }
-      if (opts?.allowDeferral === true && key !== reconcile?.key) {
+      if (opts?.allowDeferral === true && !opts.forceKeys?.has(key) && key !== reconcile?.key) {
         const last = this.lastPersistedAt.get(key);
         if (
           last !== undefined &&

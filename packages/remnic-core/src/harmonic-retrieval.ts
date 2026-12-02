@@ -579,7 +579,15 @@ async function buildExpiringHarmonicGraph(options: {
   return { nodes: projectedNodes, anchors, validUntilMs };
 }
 
-const GRAPH_CACHE_TTL_MS = 30_000;
+/**
+ * Default time-to-live for a cached graph whose stamp is unchanged. Writes
+ * still invalidate immediately through the stamp; the TTL only bounds the
+ * wall-clock re-check. COS-825 moved the default from 30 s to 300 s: on a
+ * large store under observe traffic the stamp churns anyway, and a short TTL
+ * on top of it forced a whole-corpus rebuild every 30 s. Configurable via
+ * `harmonicGraphCacheTtlMs`.
+ */
+export const DEFAULT_HARMONIC_GRAPH_CACHE_TTL_MS = 300_000;
 /**
  * Past the TTL a graph whose stamp is unchanged is still served while a refresh runs behind it, so no
  * recall waits for a rebuild just because the TTL lapsed. This is how long past the TTL; after it the graph is rebuilt first.
@@ -780,6 +788,10 @@ export async function readProjectedHarmonicGraph(options: {
   temporalExpiredInInjection?: boolean;
   nowMs?: number;
   useCache?: boolean;
+  /** Cache time-to-live in ms for this read; defaults to
+   * DEFAULT_HARMONIC_GRAPH_CACHE_TTL_MS. Writes invalidate through the stamp
+   * regardless of this value. */
+  ttlMs?: number;
   /** Per-caller bound on joining a shared build, in ms. On expiry the caller
    * leaves with a HarmonicGraphWaitDeadlineError while the build keeps running.
    * `0` or unset waits without a bound. Applies only on the cached path. */
@@ -798,18 +810,19 @@ export async function readProjectedHarmonicGraph(options: {
   // The stamp is read BEFORE the build, so a write that lands mid-build leaves the
   // entry stale and the next call rebuilds.
   const stamp = readHarmonicGraphStamp(options.memoryDir, nodeStoreDir);
+  const ttlMs = options.ttlMs ?? DEFAULT_HARMONIC_GRAPH_CACHE_TTL_MS;
   const nowMs = Date.now();
   const hit = graphCache.get(key);
   // A source's `invalid_at` passing changes the projection without bumping the stamp, so it ends the entry
   // at the exact instant, however fresh the entry is.
-  if (hit && hit.stamp === stamp && nowMs < hit.validUntilMs && nowMs - hit.builtAtMs < GRAPH_CACHE_TTL_MS + GRAPH_CACHE_MAX_STALE_MS) {
+  if (hit && hit.stamp === stamp && nowMs < hit.validUntilMs && nowMs - hit.builtAtMs < ttlMs + GRAPH_CACHE_MAX_STALE_MS) {
     harmonicGraphCacheStats.hits++;
     graphCache.delete(key);
     graphCache.set(key, hit);
-    if (nowMs - hit.builtAtMs >= GRAPH_CACHE_TTL_MS) {
+    if (nowMs - hit.builtAtMs >= ttlMs) {
       harmonicGraphCacheStats.stale++;
       const failedAtMs = refreshFailedAtMs.get(key);
-      const backingOff = failedAtMs !== undefined && nowMs - failedAtMs < GRAPH_CACHE_TTL_MS;
+      const backingOff = failedAtMs !== undefined && nowMs - failedAtMs < ttlMs;
       if (graphBuilds.get(key)?.stamp !== stamp && !backingOff) {
         startGraphBuild(key, stamp, options).promise.catch((err) => {
           rememberRefreshFailure(key);
@@ -838,6 +851,8 @@ export async function searchHarmonicRetrieval(options: {
   temporalExpiredInInjection?: boolean;
   /** Share one projected graph between recalls until a write bumps a version sentinel (see readProjectedHarmonicGraph). */
   useGraphCache?: boolean;
+  /** Cache time-to-live in ms for the shared graph (see readProjectedHarmonicGraph). */
+  graphCacheTtlMs?: number;
   /** Bound on waiting for a shared graph build, in ms. Past it the search
    * rejects with a HarmonicGraphWaitDeadlineError so a recall fails open
    * instead of blocking on a rebuild a write storm keeps invalidating.
@@ -853,6 +868,7 @@ export async function searchHarmonicRetrieval(options: {
   const graph = await readProjectedHarmonicGraph({
     ...options,
     useCache: options.useGraphCache === true,
+    ttlMs: options.graphCacheTtlMs,
     waitBudgetMs:
       options.waitBudgetMs === undefined ? HARMONIC_GRAPH_WAIT_BUDGET_MS : options.waitBudgetMs,
   });

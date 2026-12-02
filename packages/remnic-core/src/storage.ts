@@ -77,14 +77,18 @@ import {
   clearMemoryCache,
   getCachedEntities,
   getCachedMemories,
+  getHotCacheEntry,
+  hotCacheReadStats,
   invalidateAllForDir,
   invalidateDerivedAndGlobalForDir,
   invalidateForScope,
   invalidateForScopeExceptHot,
+  promoteHotCacheVersion,
   setCachedEntities,
   setCachedMemories,
   updateCacheOnDelete,
   updateCacheOnWrite,
+  type HotCacheStatsSnapshot,
 } from "./memory-cache.js";
 import {
   attachInFlightReader,
@@ -93,6 +97,7 @@ import {
   deleteInFlightReadsForDir,
   clearInFlightReads,
 } from "./in-flight-reads.js";
+
 import { entityMentionEpoch } from "./entity-mention-epoch.js";
 import { holdMentionNeutralFrontmatter } from "./storage/entity-mention-frontmatter-hold.js";
 import * as archive from "./archive-mutation-version.js";
@@ -309,6 +314,28 @@ function normalizeMemoryWriteTimestamp(field: string, value: string | undefined)
     throw new Error(`${field} must be a valid ISO timestamp, got ${JSON.stringify(value)}`);
   }
   return new Date(parsed).toISOString();
+}
+
+/**
+ * COS-825: per-file stat snapshot for the hot-memories cache, taken after a
+ * full corpus read. Batched so 100k+ stats never block the loop; a file that
+ * cannot be stated is omitted, which makes later validation miss (full
+ * re-read) instead of passing falsely.
+ */
+async function collectMemoryStatsSnapshot(memories: readonly MemoryFile[]): Promise<HotCacheStatsSnapshot> {
+  const stats = new Map<string, { mtimeMs: number; size: number }>();
+  const BATCH = 200;
+  for (let i = 0; i < memories.length; i += BATCH) {
+    await Promise.all(memories.slice(i, i + BATCH).map(async (memory) => {
+      try {
+        const st = await stat(memory.path);
+        stats.set(memory.path, { mtimeMs: st.mtimeMs, size: st.size });
+      } catch {
+        // Omit: validation fails closed for entries with incomplete snapshots.
+      }
+    }));
+  }
+  return stats;
 }
 
 function serializeFrontmatter(fm: MemoryFrontmatter): string {
@@ -4367,6 +4394,15 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         this.hotCacheTtlMs()
       );
       if (cached !== null) return this.rememberMemorySnapshots(cached);
+      // COS-825: a version mismatch usually means this process's own write
+      // patched the entry in place (updateCacheOnWrite) — the contents are
+      // already current even though the version sentinel moved. Validate the
+      // entry's per-file stat snapshot against disk and promote it instead of
+      // re-reading the corpus. Any real disk change the patch could not have
+      // made (out-of-band edit/delete/add) fails validation and falls through
+      // to the full scan below.
+      const validated = await this.validateHotCacheEntry(this.hotCacheKeyId());
+      if (validated !== null) return this.rememberMemorySnapshots(validated);
     }
     // Snapshot the secure-store key identity ONCE (issue #1902, Codex Medium):
     // hotCacheKeyId() can change mid-scan if setSecureStoreKey(null/other) runs
@@ -4403,7 +4439,18 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       // scan never arrives here — the checkpoints throw — so a partial corpus is
       // never published.
       if (this.hotMemoriesCacheEnabled && this.getMemoryCorpusVersion() === version && this.hotCacheKeyId() === keyId) {
-        setCachedMemories(this.baseDir, memories, version, keyId, this.hotCacheTtlMs());
+        // COS-825: capture per-file stats so later version churn can be
+        // validated (and promoted) by metadata instead of a re-read. A file
+        // that cannot be stated is simply absent from the snapshot, which
+        // fails validation for the entry — never a false pass.
+        setCachedMemories(
+          this.baseDir,
+          memories,
+          version,
+          keyId,
+          this.hotCacheTtlMs(),
+          await collectMemoryStatsSnapshot(memories),
+        );
       }
       return memories;
     })();
@@ -4854,7 +4901,40 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return readWindowedMemories(this.memoryReadStore, options, { enabled: this.hotMemoriesCacheEnabled, baseDir: this.baseDir, corpusVersion: this.getMemoryCorpusVersion(), cacheKeyId: this.hotCacheKeyId(), ttlMs: this.hotCacheTtlMs() }, (memories) => this.rememberMemorySnapshots(memories));
   }
 
+  /**
+   * COS-825: validate the current hot entry's per-file stat snapshot against
+   * disk. Returns the entry's memories when the entry holds exactly the active
+   * path set and every file is unchanged (same mtime + size); the entry is
+   * then promoted to the current corpus version instead of re-reading the
+   * corpus. Any provable change — or an inability to prove freshness —
+   * returns null and the caller falls back to the full scan.
+   */
+  private async validateHotCacheEntry(keyId: string): Promise<MemoryFile[] | null> {
+    const entry = getHotCacheEntry(this.baseDir, keyId);
+    if (!entry) return null;
+    let paths: string[];
+    try {
+      paths = await this.collectActiveMemoryPaths();
+    } catch {
+      return null;
+    }
+    if (paths.length !== entry.memories.size) return null;
+    const pathSet = new Set(paths);
+    for (const cachedPath of pathSet) {
+      const snap = entry.stats.get(cachedPath);
+      if (!snap) return null;
+      try {
+        const st = await stat(cachedPath);
+        if (st.mtimeMs !== snap.mtimeMs || st.size !== snap.size) return null;
+      } catch {
+        return null;
+      }
+    }
+    return promoteHotCacheVersion(this.baseDir, this.getMemoryCorpusVersion(), keyId);
+  }
+
   private async _readAllMemoriesFromDisk(options?: CorpusReadOptions): Promise<MemoryFile[]> {
+    hotCacheReadStats.fullScans++;
     const filePaths = await this.collectActiveMemoryPaths(options);
     return this.readParsedMemoriesFromPaths(filePaths, 50, options);
   }
