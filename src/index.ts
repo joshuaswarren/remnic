@@ -293,7 +293,7 @@ export async function loadHourlySummaryCronJobsData(
  */
 type HourlySummaryCronConfig = Pick<
   ReturnType<typeof parseConfig>,
-  "summaryModel" | "taskModelChain" | "gatewayConfig"
+  "summaryModel" | "taskModelChain" | "gatewayConfig" | "hourlySummaryIntervalHours"
 >;
 
 /**
@@ -367,7 +367,12 @@ export function buildHourlySummaryCronJob(
     updatedAtMs: opts.nowMs,
     schedule: {
       kind: "cron",
-      expr: `${opts.minute} * * * *`, // Every hour at the given minute
+      // COS-825: hourlySummaryIntervalHours (default 1) steps the cadence;
+      // 4 fires every 4 hours at the same minute.
+      expr:
+        cfg.hourlySummaryIntervalHours > 1
+          ? `${opts.minute} */${cfg.hourlySummaryIntervalHours} * * *`
+          : `${opts.minute} * * * *`,
       tz: "America/Chicago",
     },
     sessionTarget: "isolated",
@@ -432,8 +437,34 @@ export function reconcileHourlySummaryCronRouting(
     curFallbacks === undefined && desiredFallbacks === undefined
       ? true
       : JSON.stringify(curFallbacks) === JSON.stringify(desiredFallbacks);
+
+  // COS-825: keep the schedule in step with hourlySummaryIntervalHours, but
+  // only inside the expression family this module generates (a minute-pinned
+  // hourly or step cron expr). A foreign customized schedule is never rewritten.
+  const existingSchedule = isRecordLike(existing.schedule)
+    ? (existing.schedule as { kind?: unknown; expr?: unknown })
+    : undefined;
+  const existingExpr =
+    existingSchedule !== undefined && typeof existingSchedule.expr === "string"
+      ? existingSchedule.expr
+      : undefined;
+  const ownedExpr =
+    existingSchedule?.kind === "cron" && existingExpr !== undefined
+      ? /^(\d{1,2}) (?:\*|\*\/\d{1,3}) \* \* \*$/.exec(existingExpr)
+      : null;
+  const desiredExpr =
+    ownedExpr === null
+      ? undefined
+      : cfg.hourlySummaryIntervalHours > 1
+        ? `${ownedExpr[1]} */${cfg.hourlySummaryIntervalHours} * * *`
+        : `${ownedExpr[1]} * * * *`;
+  const scheduleNeedsUpdate = desiredExpr !== undefined && existingExpr !== desiredExpr;
+
   const changed =
-    curRoot !== desiredModel || curPayloadModel !== desiredModel || !fallbacksEqual;
+    curRoot !== desiredModel ||
+    curPayloadModel !== desiredModel ||
+    !fallbacksEqual ||
+    scheduleNeedsUpdate;
 
   if (!changed) return { changed: false, job: existing };
 
@@ -446,6 +477,9 @@ export function reconcileHourlySummaryCronRouting(
     ...existing,
     payload,
     updatedAtMs: opts.nowMs,
+    ...(scheduleNeedsUpdate
+      ? { schedule: { ...existingSchedule, expr: desiredExpr } }
+      : {}),
   };
   if (desiredModel === undefined) delete job.model;
   else job.model = desiredModel;

@@ -263,3 +263,65 @@ test("reconcile leaves a malformed payload untouched", () => {
   assert.equal(changed, false);
   assert.equal(job, existing);
 });
+
+// COS-825: the cron schedule must follow hourlySummaryIntervalHours so a 4h
+// cadence actually fires every 4 hours, and the reconciler must update an
+// existing auto-registered job whose expr is still in the family this module
+// generates (minute-pinned hourly/step expressions) while never touching a
+// foreign schedule an operator customized.
+
+test("hourly cron job schedules hourly by default", () => {
+  const cfg = parseConfig({ modelSource: "gateway" });
+
+  const job = buildHourlySummaryCronJob(cfg, CRON_OPTS);
+
+  assert.equal((job.schedule as Record<string, unknown>).expr, "17 * * * *");
+});
+
+test("hourly cron job steps the cron expression by the configured interval", () => {
+  const cfg = parseConfig({ modelSource: "gateway", hourlySummaryIntervalHours: 4 });
+
+  const job = buildHourlySummaryCronJob(cfg, CRON_OPTS);
+
+  assert.equal((job.schedule as Record<string, unknown>).expr, "17 */4 * * *");
+});
+
+test("reconcile steps an existing auto-registered schedule to the configured interval", () => {
+  const cfg = parseConfig({ modelSource: "gateway", hourlySummaryIntervalHours: 4 });
+  const existing = staleExistingJob({ model: undefined, payload: { kind: "agentTurn", timeoutSeconds: 120, thinking: "off", message: "keep me" } });
+
+  const { changed, job } = reconcileHourlySummaryCronRouting(existing, cfg, { nowMs: 222 });
+
+  assert.equal(changed, true);
+  const schedule = job.schedule as Record<string, unknown>;
+  assert.equal(schedule.expr, "42 */4 * * *");
+  assert.equal(schedule.tz, "America/Chicago", "operator timezone preserved");
+});
+
+test("reconcile leaves a foreign customized schedule untouched", () => {
+  const cfg = parseConfig({ modelSource: "gateway", hourlySummaryIntervalHours: 4 });
+  const existing = staleExistingJob({
+    model: undefined,
+    schedule: { kind: "cron", expr: "42 3 * * 1", tz: "America/Chicago" },
+    payload: { kind: "agentTurn", timeoutSeconds: 120, thinking: "off", message: "keep me" },
+  });
+
+  const { changed, job } = reconcileHourlySummaryCronRouting(existing, cfg, { nowMs: 222 });
+
+  assert.equal(changed, false);
+  assert.equal((job.schedule as Record<string, unknown>).expr, "42 3 * * 1");
+});
+
+test("reconcile is a no-op when the schedule already matches the interval", () => {
+  const cfg = parseConfig({ modelSource: "gateway", hourlySummaryIntervalHours: 4 });
+  const existing = staleExistingJob({
+    model: undefined,
+    schedule: { kind: "cron", expr: "42 */4 * * *", tz: "America/Chicago" },
+    payload: { kind: "agentTurn", timeoutSeconds: 120, thinking: "off", message: "keep me" },
+  });
+
+  const { changed, job } = reconcileHourlySummaryCronRouting(existing, cfg, { nowMs: 222 });
+
+  assert.equal(changed, false);
+  assert.equal(job, existing);
+});

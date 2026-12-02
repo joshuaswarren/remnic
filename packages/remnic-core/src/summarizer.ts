@@ -352,7 +352,7 @@ Respond with valid JSON matching this schema:
     const hourIso = hourStart.toISOString();
     const startTime = Date.now();
 
-    const hourEnd = new Date(hourStart.getTime() + 60 * 60 * 1000);
+    const hourEnd = new Date(hourStart.getTime() + this.config.hourlySummaryIntervalHours * 60 * 60 * 1000);
     let toolCounts: Record<string, number> = {};
     if (this.config.hourlySummariesIncludeToolStats && this.transcript) {
       const uses = await this.transcript.readToolUse(sessionKey, hourStart, hourEnd);
@@ -807,11 +807,13 @@ Respond with valid JSON matching this schema:
     let summariesWritten = 0;
 
     for (const sessionKey of sessions) {
-      // Calculate the hour we want to summarize (previous hour)
+      // Calculate the window we want to summarize (the whole cadence interval,
+      // not just the trailing hour — COS-825).
       const now = new Date();
-      const hourStart = new Date(now.getTime() - 60 * 60 * 1000);
+      const intervalMs = this.config.hourlySummaryIntervalHours * 60 * 60 * 1000;
+      const hourStart = new Date(now.getTime() - intervalMs);
       hourStart.setMinutes(0, 0, 0);
-      const hourEnd = new Date(hourStart.getTime() + 60 * 60 * 1000);
+      const hourEnd = new Date(hourStart.getTime() + intervalMs);
 
       // Get entries for this session in the target hour
       const entries = await this.getTranscriptEntries(sessionKey, hourStart, hourEnd);
