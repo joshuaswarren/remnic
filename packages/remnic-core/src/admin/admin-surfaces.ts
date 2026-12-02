@@ -102,23 +102,70 @@ function walkRedact(value: unknown, key: string | undefined): unknown {
 }
 
 /**
+ * Remove `/* *\/` and `//` comments outside JSON strings so JSONC-style
+ * configs can take the structured redaction path. Unterminated comments
+ * return the text unchanged, leaving the conservative regex fallback in
+ * charge. Linear scan: tracks string state with escape handling, so comments
+ * inside string values (e.g. URLs) are never touched.
+ */
+function stripJsonComments(text: string): string {
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < text.length) {
+        out += text[i + 1];
+        i += 1;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      if (end === -1) return text;
+      i = end + 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      const end = text.indexOf("\n", i + 2);
+      if (end === -1) return text;
+      i = end;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
  * Redact a raw config-file text dump for display (COS-825). Parses JSON and
  * walks it with `redactSensitive`, so nested credentials (e.g. replica peer
- * tokens) get the same key/value rules the admin surfaces use. Files that do
- * not parse as JSON keep their original text and fall back to a conservative
- * regex: every `"<sensitive-key>": "<value>"` pair at any depth has its value
- * replaced with the redaction marker.
+ * tokens) get the same key/value rules the admin surfaces use. JSONC-style
+ * comments are stripped first (outside strings), so files humans edit by hand
+ * still take the structured path. Files that still do not parse keep their
+ * comment-stripped text under a conservative regex: every
+ * `"<sensitive-key>": "<value>"` pair at any depth has its value replaced
+ * with the redaction marker.
  */
 export function redactConfigText(raw: string): string {
+  const withoutComments = stripJsonComments(raw);
   try {
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(withoutComments);
     return JSON.stringify(redactSensitive(parsed), null, 2);
   } catch {
     const fallback = new RegExp(
       `("[^"]*${SENSITIVE_KEY_SOURCE}[^"]*"\\s*:\\s*")((?:[^"\\\\]|\\\\.)*)(")`,
       "gi",
     );
-    return raw.replace(fallback, `$1${REDACTED}$3`);
+    return withoutComments.replace(fallback, `$1${REDACTED}$3`);
   }
 }
 

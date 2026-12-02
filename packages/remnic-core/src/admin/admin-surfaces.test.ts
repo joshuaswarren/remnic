@@ -165,6 +165,46 @@ test("redactConfigText falls back to conservative regex redaction for unparsable
   assert.match(out, /peer-one\.invalid:9100/);
 });
 
+test("redactConfigText redacts JSONC comments between a sensitive key and its value", () => {
+  const raw = '{ "server": { "authToken" /* lagging note */ : "synthetic-server-token" } }';
+  const out = redactConfigText(raw);
+  assert.equal(out.includes("synthetic-server-token"), false, "expected comment-gap authToken redacted");
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText takes the structured path for JSONC files and keeps non-secret fields", () => {
+  const raw = [
+    "{",
+    '  // operator note',
+    '  "server": { "authToken": "synthetic-server-token", "port": 4318 },',
+    '  "authorName": "kept-author", /* trailing note */',
+    '  "url": "http://peer-one.invalid:9100/x" // comment with a URL must not break strings',
+    "}",
+  ].join("\n");
+  const out = redactConfigText(raw);
+  const parsed: {
+    server: { authToken: string; port: number };
+    authorName: string;
+    url: string;
+  } = JSON.parse(out);
+  assert.equal(parsed.server.authToken, REDACTED);
+  assert.equal(parsed.server.port, 4318);
+  assert.equal(parsed.authorName, "kept-author");
+  assert.equal(parsed.url, "http://peer-one.invalid:9100/x");
+});
+
+test("redactConfigText survives an unterminated comment via the regex fallback", () => {
+  const raw = [
+    "{",
+    '  "server": { "authToken": "synthetic-server-token" },',
+    '  "authorName": "kept-author" /* never closed',
+    "}",
+  ].join("\n");
+  const out = redactConfigText(raw);
+  assert.equal(out.includes("synthetic-server-token"), false, "expected adjacent authToken redacted");
+  assert.match(out, /kept-author/);
+});
+
 // ---------------------------------------------------------------------------
 // inspectScope — single-user (namespaces disabled)
 // ---------------------------------------------------------------------------
