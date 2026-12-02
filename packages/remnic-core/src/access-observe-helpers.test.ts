@@ -25,7 +25,7 @@ function settle(): Promise<void> {
   return promise;
 }
 
-function rejectable(): { promise: Promise<void>; reject: (reason: unknown) => void } {
+function rejectable() {
   const { promise, reject } = Promise.withResolvers<void>();
   return { promise, reject };
 }

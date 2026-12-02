@@ -188,14 +188,14 @@ export class PendingObserveExtractionTracker {
       | { kind: "stopped" }
       | { kind: "settled" }
       | { kind: "rejected"; error: unknown };
-    const raceSettle = (work: Promise<void>): Promise<SettleOutcome> =>
-      Promise.race([
-        work.then(
-          (): SettleOutcome => ({ kind: "settled" }),
-          (error: unknown): SettleOutcome => ({ kind: "rejected", error }),
-        ),
-        stoppedPromise.then((): SettleOutcome => ({ kind: "stopped" })),
-      ]);
+    const raceSettle = async (work: Promise<void>): Promise<SettleOutcome> => {
+      try {
+        await Promise.race([work, stoppedPromise]);
+      } catch (error) {
+        return { kind: "rejected", error };
+      }
+      return stopped ? { kind: "stopped" } : { kind: "settled" };
+    };
     try {
       await Promise.race([
         this.waitForPreparations(sessionKey, principal, namespace, scopeHint),

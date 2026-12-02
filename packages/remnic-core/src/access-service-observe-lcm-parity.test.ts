@@ -1275,9 +1275,13 @@ test("#2128: late extraction deadline is surfaced as an access input error", asy
 });
 
 test("COS-825: a session already preempted once is waited for, not re-preempted, by the next flush", async () => {
+  // SAFETY: { namespacesEnabled: false } is a valid PluginConfig override —
+  // the same single-store shape every other test in this file passes.
   const probe = makeParityProbe({ namespacesEnabled: false } as Partial<PluginConfig>);
   const coordinator = new ExtractionQueueCoordinator(2);
-  ((probe.orch as unknown) as Record<string, unknown>).extractionQueueCoordinator = coordinator;
+  // The flush's preempt callback reads the coordinator off the orchestrator
+  // stub at runtime; Object.assign avoids narrowing the Orchestrator type.
+  Object.assign(probe.orch, { extractionQueueCoordinator: coordinator });
   const abortedKeys: string[] = [];
   const slot = coordinator.registerPreemptSlot("repreempt-guarded");
   slot.arm(() => void abortedKeys.push("repreempt-guarded"));
@@ -1304,9 +1308,13 @@ test("COS-825: a session already preempted once is waited for, not re-preempted,
 });
 
 test("COS-825: the first flush still preempts the running extraction for its own session", async () => {
+  // SAFETY: { namespacesEnabled: false } is a valid PluginConfig override —
+  // the same single-store shape every other test in this file passes.
   const probe = makeParityProbe({ namespacesEnabled: false } as Partial<PluginConfig>);
   const coordinator = new ExtractionQueueCoordinator(2);
-  ((probe.orch as unknown) as Record<string, unknown>).extractionQueueCoordinator = coordinator;
+  // The flush's preempt callback reads the coordinator off the orchestrator
+  // stub at runtime; Object.assign avoids narrowing the Orchestrator type.
+  Object.assign(probe.orch, { extractionQueueCoordinator: coordinator });
   const abortedKeys: string[] = [];
   const slot = coordinator.registerPreemptSlot("first-preempt");
   slot.arm(() => void abortedKeys.push("first-preempt"));
