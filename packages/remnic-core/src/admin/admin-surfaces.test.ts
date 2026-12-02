@@ -205,6 +205,39 @@ test("redactConfigText survives an unterminated comment via the regex fallback",
   assert.match(out, /kept-author/);
 });
 
+test("redactSensitive redacts the whole value of a sensitive key regardless of type", () => {
+  const record = redactSensitive({
+    apiKeys: ["synthetic-short-key", "synthetic-second-key"],
+    credentials: { user: "kept-inside-credential-block", note: 42 },
+    memoryDir: "/tmp/synthetic-memory",
+    port: 4318,
+  });
+  assert.equal(record.apiKeys, REDACTED);
+  assert.equal(record.credentials, REDACTED);
+  assert.equal(record.memoryDir, "/tmp/synthetic-memory");
+  assert.equal(record.port, 4318);
+});
+
+test("redactConfigText redacts trailing-comma JSONC via the structured path", () => {
+  const out = redactConfigText('{"apiKeys": ["synthetic-short-key",], "memoryDir": "/tmp/keep"}');
+  const parsed: { apiKeys: unknown; memoryDir: string } = JSON.parse(out);
+  assert.equal(parsed.apiKeys, REDACTED);
+  assert.equal(parsed.memoryDir, "/tmp/keep");
+});
+
+test("redactConfigText redacts an EOF line comment config through the structured path", () => {
+  const out = redactConfigText('{"authToken": "synthetic-server-token", "authorName": "kept-author"} // trailing note');
+  const parsed: { authToken: string; authorName: string } = JSON.parse(out);
+  assert.equal(parsed.authToken, REDACTED);
+  assert.equal(parsed.authorName, "kept-author");
+});
+
+test("redactConfigText decodes escaped key names in the fallback", () => {
+  const out = redactConfigText('{"auth\\u0054oken": "synthetic-server-token" oops');
+  assert.equal(out.includes("synthetic-server-token"), false, "expected escaped-key value redacted");
+  assert.match(out, /<redacted>/);
+});
+
 // ---------------------------------------------------------------------------
 // inspectScope — single-user (namespaces disabled)
 // ---------------------------------------------------------------------------

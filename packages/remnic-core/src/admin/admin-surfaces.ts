@@ -94,7 +94,10 @@ function walkRedact(value: unknown, key: string | undefined): unknown {
     const record = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(record)) {
-      out[k] = walkRedact(v, k);
+      // A sensitive name redacts the COMPLETE value regardless of type: arrays
+      // and objects under e.g. `apiKeys` / `credentials` carry credentials just
+      // as strings do (recursing dropped the key and leaked short members).
+      out[k] = SENSITIVE_KEY_RE.test(k) && !SAFE_DIAGNOSTIC_KEYS.has(k) ? REDACTED : walkRedact(v, k);
     }
     return out;
   }
@@ -102,11 +105,13 @@ function walkRedact(value: unknown, key: string | undefined): unknown {
 }
 
 /**
- * Remove `/* *\/` and `//` comments outside JSON strings so JSONC-style
- * configs can take the structured redaction path. Unterminated comments
- * return the text unchanged, leaving the conservative regex fallback in
- * charge. Linear scan: tracks string state with escape handling, so comments
- * inside string values (e.g. URLs) are never touched.
+ * Remove `/* *\/` and `//` comments outside JSON strings and drop trailing
+ * commas, so JSONC-style configs can take the structured redaction path
+ * (JSON.parse rejects both). A trailing comma is a comma whose next
+ * non-whitespace character is a closing `}` or `]`. Unterminated constructs
+ * truncate the remainder, keeping the conservative regex fallback in charge.
+ * Linear scan: tracks string state with escape handling, so comments and
+ * commas inside string values (e.g. URLs) are never touched.
  */
 function stripJsonComments(text: string): string {
   let out = "";
@@ -130,14 +135,21 @@ function stripJsonComments(text: string): string {
     }
     if (ch === "/" && text[i + 1] === "*") {
       const end = text.indexOf("*/", i + 2);
-      if (end === -1) return text;
+      if (end === -1) break;
       i = end + 1;
       continue;
     }
     if (ch === "/" && text[i + 1] === "/") {
       const end = text.indexOf("\n", i + 2);
-      if (end === -1) return text;
+      if (end === -1) break;
       i = end;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < text.length && (text[j] === " " || text[j] === "\t" || text[j] === "\n" || text[j] === "\r")) j += 1;
+      if (text[j] === "}" || text[j] === "]") continue;
+      out += ch;
       continue;
     }
     out += ch;
@@ -161,11 +173,126 @@ export function redactConfigText(raw: string): string {
     const parsed: unknown = JSON.parse(withoutComments);
     return JSON.stringify(redactSensitive(parsed), null, 2);
   } catch {
-    const fallback = new RegExp(
-      `("[^"]*${SENSITIVE_KEY_SOURCE}[^"]*"\\s*:\\s*")((?:[^"\\\\]|\\\\.)*)(")`,
-      "gi",
-    );
-    return withoutComments.replace(fallback, `$1${REDACTED}$3`);
+    return redactFallbackPairs(withoutComments);
+  }
+}
+
+/**
+ * Last-resort redaction for text JSON.parse still refuses (real syntax
+ * errors): walk the text linearly, decode each property name
+ * (`"auth\u0054oken"` names `authToken`), and replace the whole string value
+ * of a sensitive property with the redaction marker. Unterminated string
+ * values under a sensitive property are cut at end of line. Non-string
+ * values stay visible: anything JSONC-tolerant already took the structured
+ * path above, so this only sees genuinely broken files. Scanner, not regex —
+ * the pair shape is unbounded and check:regex-safety rejects such patterns.
+ */
+function redactFallbackPairs(text: string): string {
+  const out: string[] = [];
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    if (text[i] !== '"') {
+      out.push(text[i]);
+      i += 1;
+      continue;
+    }
+    const keyStart = i;
+    const keyEnd = scanJsonString(text, i);
+    if (keyEnd === -1) {
+      out.push(text.slice(i));
+      break;
+    }
+    let k = skipJsonWhitespace(text, keyEnd);
+    if (text[k] !== ":") {
+      out.push(text.slice(i, keyEnd));
+      i = keyEnd;
+      continue;
+    }
+    k = skipJsonWhitespace(text, k + 1);
+    out.push(text.slice(i, k));
+    i = k;
+    const decodedKey = decodeJsonKeyName(text.slice(keyStart + 1, keyEnd - 1));
+    if (text[i] !== '"') {
+      // Non-string value: `{` / `[` are transparent — pairs nested inside are
+      // processed by the main loop, so sensitive keys never hide under a
+      // non-sensitive parent. Scalars are copied verbatim to the value end;
+      // anything JSONC-tolerant already took the structured path above.
+      if (text[i] === "{" || text[i] === "[") {
+        out.push(text[i]);
+        i += 1;
+        continue;
+      }
+      const valueEnd = scanToValueEnd(text, i);
+      out.push(text.slice(i, valueEnd));
+      i = valueEnd;
+      continue;
+    }
+    const valueEnd = scanJsonString(text, i);
+    if (valueEnd === -1) {
+      // Unterminated value under a sensitive key: cut the rest of the line.
+      if (SENSITIVE_KEY_RE.test(decodedKey)) {
+        const lineEnd = text.indexOf("\n", i);
+        out.push(REDACTED);
+        if (lineEnd === -1) {
+          i = n;
+        } else {
+          out.push(text.slice(lineEnd, lineEnd + 1));
+          i = lineEnd + 1;
+        }
+      } else {
+        const stop = text.indexOf("\n", i);
+        const stopAt = stop === -1 ? n : stop + 1;
+        out.push(text.slice(i, stopAt));
+        i = stopAt;
+      }
+      continue;
+    }
+    if (SENSITIVE_KEY_RE.test(decodedKey)) {
+      out.push(REDACTED);
+    } else {
+      out.push(text.slice(i, valueEnd));
+    }
+    i = valueEnd;
+  }
+  return out.join("");
+}
+
+/** Index just past the JSON string opening at `start`, or -1 if unterminated. */
+function scanJsonString(text: string, start: number): number {
+  let i = start + 1;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') return i + 1;
+    i += 1;
+  }
+  return -1;
+}
+
+function skipJsonWhitespace(text: string, start: number): number {
+  let i = start;
+  while (i < text.length && (text[i] === " " || text[i] === "\t" || text[i] === "\n" || text[i] === "\r")) i += 1;
+  return i;
+}
+
+function scanToValueEnd(text: string, start: number): number {
+  let i = start;
+  while (i < text.length && text[i] !== "," && text[i] !== "}" && text[i] !== "]" && text[i] !== "\n") i += 1;
+  return i;
+}
+
+function decodeJsonKeyName(rawKey: string): string {
+  try {
+    // SAFETY: JSON.parse of a double-quoted string literal always yields a
+    // string; malformed escapes throw and the raw key is used instead.
+    return JSON.parse(`"${rawKey}"`) as string;
+  } catch {
+    return rawKey;
   }
 }
 
