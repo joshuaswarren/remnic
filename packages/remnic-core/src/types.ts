@@ -6,6 +6,7 @@ import type { OkfConfig } from "./okf/config.js";
 import type { ActivityConfig } from "./activity/types.js";
 import type { WearablesConfig } from "./wearables/types.js";
 import type { ExtractionSpanConfig, ExtractedFactSpanRef } from "./extraction-span-config.js";
+import type { ExtractionDemandConfig } from "./config-extraction-demand.js";
 import type { ExtractionLivenessConfig } from "./extraction-liveness.js";
 import type { ExtractionFailureClass } from "./types-extraction-failure.js";
 import type { ReplicaPeersConfig } from "./replica-peers-config.js";
@@ -712,7 +713,8 @@ export interface PluginConfig
     RecallNavigationSettings,
     RecognitionTierSettings,
     SeedGraduationSettings,
-    LocalLlmConfig, OutcomeBoostConfig {
+    LocalLlmConfig, OutcomeBoostConfig,
+    ExtractionDemandConfig {
   openaiApiKey: string | undefined;
   openaiBaseUrl: string | undefined;
   backgroundGeneration?: BackgroundGenerationConfig;

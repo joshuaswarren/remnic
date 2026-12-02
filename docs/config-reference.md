@@ -1038,6 +1038,9 @@ Set `modelSource` to `plugin` (or remove it) to restore the original behavior wh
 | `extractionBreakerAuthCooldownMs` | `1800000` | Breaker open cooldown (30m) for auth/config failures (401/403 or "no models configured"), which open the breaker immediately instead of hot-looping. |
 | `extractionChunkDropAfterFailures` | `5` | Consecutive failed trigger-drain extraction attempts after which the failing buffer chunk is dropped (a JSON copy is saved under `state/dropped/` first) so a session whose window never extracts cannot stall its buffer forever. Only failures that are the chunk's own count: an empty or unparseable answer, and (local model) an answer that is unusable or an HTTP 400, 413 or 422. An outage never counts: provider errors, timeouts, 429, 5xx, an unreachable local endpoint, and auth or configuration failures (including 401, 403, 404, 405 and 410 from a local endpoint). The counts live in memory, so a restart starts them again from zero. |
 | `extractionCallMaxChars` | `12000` | Maximum rendered characters sent per extraction call, applied at the min(cap, model budget) seam so a call fits the model's output limit. A turn longer than the render clamp splits into ordered verbatim part copies marked `extractionPartOf` (sentence/paragraph boundaries only, at most 8 parts; a clamped parent leaves the buffer through the dropped-chunk recovery copy with its full content). The parent clears only when its last part drains — nothing is dropped. Exemption: forced attempts (`forceExtractionAttempt`) and fail-closed flushes (`failOnExtractionFailure`) send the window as one atomic call and do not split or chunk, so they can exceed this cap; those callers choose call atomicity explicitly. |
+| `extractionOversizeSkipEnabled` | `false` | COS-825 demand cut: exclude oversized observe-capture turns from LLM extraction admission (the buffered `observe` path only — host-triggered, bulk-import and immediate-replay turns are unaffected). Skipped turns stay fully stored in the transcript store; every skip is appended to `state/extraction-skipped/YYYY-MM-DD.jsonl` with session, turn index, timestamp, role, char length, transcript path and buffer path, and counted in a daemon log line, so they can be replayed later with `remnic extraction replay-skipped --date YYYY-MM-DD`. |
+| `extractionOversizeMaxChars` | `6000` | Turn length above which an observe turn counts as oversized for `extractionOversizeSkipEnabled`. The default is data-derived: >6000 chars was 6.4% of sampled observe turns carrying 47.6% of their characters, and `extractionCallMaxChars` truncates beyond that anyway. |
+| `extractionOversizeSampleRate` | `0` | Share (0..1) of oversized turns deterministically kept in extraction despite the skip, hashed from the turn identity (fingerprint, or session+timestamp+role+index) so a turn decides the same way on every restart. `0` skips all oversized turns; `1` keeps all (skip off in practice). |
 | `localLlmMaxContext` | `(unset)` | Override context window size |
 | `localLlmFastEnabled` | `false` | Enable a separate fast local tier for short planner/rerank/helper calls |
 | `localLlmFastModel` | `""` | Optional model id for the fast local tier |
@@ -1144,6 +1147,7 @@ See [advanced-retrieval.md](advanced-retrieval.md) for guidance.
 | `hourlySummaryCronAutoRegister` | `false` | Auto-register hourly summary cron job on gateway start |
 | `hourlySummariesExtendedEnabled` | `false` | Structured topics/decisions in hourly summaries |
 | `hourlySummariesIncludeToolStats` | `false` | Include tool usage stats in summaries |
+| `hourlySummaryIntervalHours` | `1` | COS-825: hours between hourly-summary runs (the auto-registered cron steps accordingly, e.g. `M */4 * * *`; the reconciler updates an existing auto-registered schedule but never a foreign customized one). The summarizer window spans the WHOLE interval — `[floor(now − interval), floor(now − interval) + interval)` — so a 4h cadence still summarizes every turn once; raise `hourlySummariesMaxTurnsPerRun` if long windows hit the per-run cap. |
 | `conversationIndexEnabled` | `false` | Index transcript chunks for semantic recall |
 | `conversationIndexBackend` | `qmd` | Conversation index backend (`qmd` for QMD collections, `faiss` for the bundled local sidecar) |
 | `conversationIndexQmdCollection` | `openclaw-engram-conversations` | QMD collection for conversation index |
@@ -2321,6 +2325,10 @@ value matches the shipped default.
 | `hourlySummariesIncludeToolStats` | `false` | `false` |
 | `hourlySummariesIncludeSystemMessages` | `false` | `false` |
 | `hourlySummariesMaxTurnsPerRun` | `200` | `200` |
+| `extractionOversizeSkipEnabled` | `false` | `false` |
+| `extractionOversizeMaxChars` | `6000` | `6000` |
+| `extractionOversizeSampleRate` | `0` | `0` |
+| `hourlySummaryIntervalHours` | `1` | `1` |
 | `conversationIndexEnabled` | `false` | `false` unless you want transcript semantic recall |
 | `conversationIndexBackend` | `qmd` | `qmd` |
 | `conversationIndexQmdCollection` | `openclaw-engram-conversations` | `openclaw-engram-conversations` |
