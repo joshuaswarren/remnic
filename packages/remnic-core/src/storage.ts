@@ -84,8 +84,11 @@ import {
   setCachedMemories,
   updateCacheOnDelete,
   updateCacheOnWrite,
+  type HotCacheStatsSnapshot,
 } from "./memory-cache.js";
-import { publishHotMemoriesWithStats, serveHotMemoriesValidated } from "./storage/hot-cache-validation.js";
+import {
+  publishCorpusAfterScan, readWithStableStat, serveHotMemoriesValidated,
+} from "./storage/hot-cache-validation.js";
 import {
   attachInFlightReader,
   beginCoalescedScan,
@@ -4361,8 +4364,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // for every later caller.
     if (options?.retainRaw === false) return this._readAllMemoriesFromDisk(options);
     if (this.hotMemoriesCacheEnabled) {
-      // COS-825: version-keyed fast hit, then stat-snapshot validation so peer
-      // sentinel bumps promote the unchanged entry instead of a full re-read.
+      // COS-825: fast hit, then stat-snapshot validation (hot-cache-validation.ts).
       const served = await serveHotMemoriesValidated(this);
       if (served !== null) return this.rememberMemorySnapshots(served);
     }
@@ -4393,16 +4395,11 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const scan = beginCoalescedScan(this.baseDir, keyId, options?.abortSignal);
     const readPromise = (async (): Promise<MemoryFile[]> => {
       const version = this.getMemoryCorpusVersion();
-      const memories = await this._readAllMemoriesFromDisk({ abortSignal: scan.scanSignal });
-      // Publish only if neither the corpus version NOR the key identity changed
-      // during the scan. The version guard prevents clobbering a newer patched +
-      // re-keyed entry; the keyId guard prevents publishing this key's decrypted
-      // corpus under a since-changed identity (Codex Medium, #1902). A cancelled
-      // scan never arrives here — the checkpoints throw — so a partial corpus is
-      // never published.
-      if (this.hotMemoriesCacheEnabled && this.getMemoryCorpusVersion() === version && this.hotCacheKeyId() === keyId) {
-        await publishHotMemoriesWithStats(this, memories, version, keyId);
-      }
+      // COS-825: the stat snapshot is captured during the scan itself, so it
+      // only vouches bytes actually read (publishCorpusAfterScan guards it).
+      const snapshot: HotCacheStatsSnapshot = new Map();
+      const memories = await this._readAllMemoriesFromDisk({ abortSignal: scan.scanSignal }, snapshot);
+      await publishCorpusAfterScan(this, memories, version, keyId, snapshot);
       return memories;
     })();
     scan.arm(readPromise);
@@ -4711,6 +4708,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     filePaths: string[],
     batchSize?: number,
     options?: CorpusReadOptions,
+    snapshot?: HotCacheStatsSnapshot,
   ): Promise<MemoryFile[]> {
     if (filePaths.length === 0) return [];
 
@@ -4724,7 +4722,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       const results = await Promise.all(
         batch.map(async (fullPath) => {
           try {
-            const raw = await readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir);
+            const raw = await readWithStableStat(fullPath, snapshot, () =>
+              readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir));
+            if (raw === null) return null;
             const parsed = parseFrontmatter(raw);
             if (!parsed) return null;
             const memory = {
@@ -4858,9 +4858,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return readWindowedMemories(this.memoryReadStore, options, { enabled: this.hotMemoriesCacheEnabled, baseDir: this.baseDir, corpusVersion: this.getMemoryCorpusVersion(), cacheKeyId: this.hotCacheKeyId(), ttlMs: this.hotCacheTtlMs() }, (memories) => this.rememberMemorySnapshots(memories));
   }
 
-  private async _readAllMemoriesFromDisk(options?: CorpusReadOptions): Promise<MemoryFile[]> {
+  private async _readAllMemoriesFromDisk(options?: CorpusReadOptions, snapshot?: HotCacheStatsSnapshot): Promise<MemoryFile[]> {
     const filePaths = await this.collectActiveMemoryPaths(options);
-    return this.readParsedMemoriesFromPaths(filePaths, 50, options);
+    return this.readParsedMemoriesFromPaths(filePaths, 50, options, snapshot);
   }
 
   async readAllColdMemories(options?: CorpusReadOptions): Promise<MemoryFile[]> {

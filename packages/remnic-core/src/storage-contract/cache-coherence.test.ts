@@ -108,9 +108,12 @@ function installScanSpy(sm: StorageManager): { scans: () => number } {
   const spy = sm as unknown as ScanSpy;
   const orig = spy._readAllMemoriesFromDisk.bind(sm);
   let count = 0;
-  spy._readAllMemoriesFromDisk = async () => {
+  // Argument-transparent: the COS-825 snapshot parameter must reach the real
+  // scan or the spy itself would disable snapshot publication.
+  spy._readAllMemoriesFromDisk = async (...args: Parameters<StorageManager["_readAllMemoriesFromDisk"]>) => {
     count += 1;
-    return orig();
+    // @ts-expect-error -- the private method is exposed for observation only.
+    return orig(...args);
   };
   return { scans: () => count };
 }
@@ -153,7 +156,7 @@ test("hot cache (#1902): a single-file write patches the cache in place — next
   }
 });
 
-test("hot cache (#1902): a peer corpus-version bump forces exactly one rescan (cross-process coherence)", async () => {
+test("hot cache (#1902+COS-825): a peer corpus-version bump with unchanged disk promotes instead of rescanning", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-hot-peer-"));
   try {
     resetStaticCaches();
@@ -163,11 +166,45 @@ test("hot cache (#1902): a peer corpus-version bump forces exactly one rescan (c
     await sm.readAllMemories(); // warm
     const spy = installScanSpy(sm);
     // Simulate a peer process advancing the on-disk corpus sentinel (its byte
-    // size IS the version). This instance's warm entry is now stale-versioned.
+    // size IS the version) without touching any file. The disk is provably
+    // unchanged, so the warm entry is validated and promoted — no re-read.
     await appendFile(path.join(dir, "state", ".memory-corpus-version.log"), "x");
     const afterPeer = await sm.readAllMemories();
-    assert.equal(spy.scans(), 1, "a peer sentinel bump must force exactly one rescan");
+    assert.equal(spy.scans(), 0, "an unchanged disk must promote, not rescan");
     assert.ok(afterPeer.some((m) => m.content === "A"));
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("hot cache (#1902+COS-825): a peer write forces exactly one rescan and is served", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-hot-peer-write-"));
+  try {
+    resetStaticCaches();
+    const sm = new StorageManager(dir);
+    await sm.ensureDirectories();
+    await sm.writeMemory("fact", "A");
+    await sm.readAllMemories(); // warm
+    const spy = installScanSpy(sm);
+    // A peer process writes a NEW memory file out-of-band (plain fs write, no
+    // shared cache to patch) and advances the sentinel, its own write order.
+    const dateToken = new Date().toISOString().slice(0, 10);
+    const peerDir = path.join(dir, "facts", dateToken);
+    await mkdir(peerDir, { recursive: true });
+    await writeFile(
+      path.join(peerDir, "peerfact1.md"),
+      "---\nid: peerfact1\ncategory: fact\ncreated: 2026-12-02T00:00:00.000Z\n---\n\nPEER BODY\n",
+    );
+    await appendFile(path.join(dir, "state", ".memory-corpus-version.log"), "x");
+    const afterPeer = await sm.readAllMemories();
+    assert.equal(spy.scans(), 1, "a real peer write must force exactly one rescan");
+    assert.ok(afterPeer.some((m) => m.content === "PEER BODY"), "the peer's memory is served after the rescan");
+    assert.ok(afterPeer.some((m) => m.content === "A"));
+    // The rescan re-arms a valid snapshot: a further unchanged-disk bump promotes.
+    await appendFile(path.join(dir, "state", ".memory-corpus-version.log"), "x");
+    await sm.readAllMemories();
+    assert.equal(spy.scans(), 1, "the re-armed snapshot validates a second peer bump");
   } finally {
     resetStaticCaches();
     await rm(dir, { recursive: true, force: true });

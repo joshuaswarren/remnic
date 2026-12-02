@@ -16,6 +16,7 @@ import type { MemoryFile } from "../types.js";
 export interface HotCacheHost {
   /** Public alias of the storage root. */
   dir: string;
+  isHotCacheEnabled(): boolean;
   hotCacheKeyId(): string;
   hotCacheTtlMs(): number;
   getMemoryCorpusVersion(): number;
@@ -23,25 +24,71 @@ export interface HotCacheHost {
 }
 
 /**
- * COS-825: per-file stat snapshot for the hot-memories cache, taken after a
- * full corpus read. Batched so 100k+ stats never block the loop; a file that
- * cannot be stated is omitted, which makes later validation miss (full
- * re-read) instead of passing falsely.
+ * COS-825: per-file stat snapshot for the hot-memories cache. The snapshot is
+ * captured by the scan itself (stat before and after each file's read), so a
+ * peer write that straddled a read omits that file and validation later
+ * misses — a snapshot can only vouch bytes actually read. Fail closed.
  */
-export async function collectMemoryStatsSnapshot(memories: readonly MemoryFile[]): Promise<HotCacheStatsSnapshot> {
-  const stats: HotCacheStatsSnapshot = new Map();
-  const BATCH = 200;
-  for (let i = 0; i < memories.length; i += BATCH) {
-    await Promise.all(memories.slice(i, i + BATCH).map(async (memory) => {
-      try {
-        const st = await stat(memory.path);
-        stats.set(memory.path, { mtimeMs: st.mtimeMs, size: st.size });
-      } catch {
-        // Omit: validation fails closed for entries with incomplete snapshots.
-      }
-    }));
+
+/**
+ * COS-825: publish a freshly scanned corpus with its scan-collected stat
+ * snapshot. Counts one disk scan. The #1902 publish guards (version and key
+ * identity unchanged through the scan) live here: the version guard prevents
+ * clobbering a newer patched + re-keyed entry, the keyId guard prevents
+ * publishing this key's decrypted corpus under a since-changed identity
+ * (#1902 Codex Medium), and a cancelled scan never reaches this at all — the
+ * checkpoints throw — so a partial corpus is never published.
+ */
+export async function publishCorpusAfterScan(
+  host: HotCacheHost,
+  memories: MemoryFile[],
+  version: number,
+  keyId: string,
+  snapshot: HotCacheStatsSnapshot,
+): Promise<void> {
+  hotCacheReadStats.fullScans++;
+  if (
+    !host.isHotCacheEnabled() ||
+    host.getMemoryCorpusVersion() !== version ||
+    host.hotCacheKeyId() !== keyId
+  ) {
+    return;
   }
-  return stats;
+  setCachedMemories(host.dir, memories, version, keyId, host.hotCacheTtlMs(), snapshot);
+}
+
+/**
+ * COS-825: read one memory file for a snapshot-bearing scan. Stats before and
+ * after the read: only a read that no write straddled records a snapshot
+ * entry — a straddled write or a vanished file returns null and the caller
+ * skips the memory, so a snapshot can only vouch bytes actually read.
+ */
+export async function readWithStableStat(
+  fullPath: string,
+  snapshot: HotCacheStatsSnapshot | undefined,
+  read: () => Promise<string>,
+): Promise<string | null> {
+  let before: { mtimeMs: number; size: number } | undefined;
+  if (snapshot) {
+    try {
+      const st = await stat(fullPath);
+      before = { mtimeMs: st.mtimeMs, size: st.size };
+    } catch {
+      return null;
+    }
+  }
+  const raw = await read();
+  if (!snapshot || !before) return raw;
+  try {
+    const st = await stat(fullPath);
+    if (st.mtimeMs === before.mtimeMs && st.size === before.size) {
+      snapshot.set(fullPath, before);
+    }
+  } catch {
+    // The file vanished after a successful read: omit it from the snapshot so
+    // validation misses instead of promoting.
+  }
+  return raw;
 }
 
 /**
@@ -81,24 +128,3 @@ export async function serveHotMemoriesValidated(host: HotCacheHost): Promise<Mem
   return promoteHotCacheVersion(host.dir, host.getMemoryCorpusVersion(), keyId);
 }
 
-/**
- * Publish a freshly scanned corpus with its stat snapshot. Called only after
- * a real disk scan, so it counts one. The #1902 publish guards (version and
- * key identity unchanged through the scan) are the caller's.
- */
-export async function publishHotMemoriesWithStats(
-  host: Pick<HotCacheHost, "dir" | "hotCacheTtlMs">,
-  memories: MemoryFile[],
-  version: number,
-  keyId: string,
-): Promise<void> {
-  hotCacheReadStats.fullScans++;
-  setCachedMemories(
-    host.dir,
-    memories,
-    version,
-    keyId,
-    host.hotCacheTtlMs(),
-    await collectMemoryStatsSnapshot(memories),
-  );
-}
