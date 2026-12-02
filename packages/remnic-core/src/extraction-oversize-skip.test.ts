@@ -76,7 +76,14 @@ test("oversize skip: replay log records required fields for later replay", async
     const config = skipOn();
     const big = turn("x".repeat(1000));
     const { dir, count } = await recordSkippedOversizeTurns(memoryDir, config, [
-      { bufferKey: "pi:s1", turn: big, index: 1, writeNamespace: "ns-work" },
+      {
+        bufferKey: "pi:s1",
+        turn: big,
+        index: 1,
+        writeNamespace: "ns-work",
+        transcriptSessionKey: "ns-work:pi:s1",
+        contentFingerprint: "abc123",
+      },
     ]);
     assert.equal(count, 1);
     const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
@@ -91,6 +98,8 @@ test("oversize skip: replay log records required fields for later replay", async
     assert.equal(entry.reason, "oversize");
     assert.equal(entry.oversizeMaxChars, 100);
     assert.equal(entry.writeNamespace, "ns-work");
+    assert.equal(entry.transcriptSessionKey, "ns-work:pi:s1");
+    assert.equal(entry.contentFingerprint, "abc123");
     assert.ok(typeof entry.skippedAt === "string" && entry.skippedAt.length > 0);
     assert.ok(typeof entry.transcriptPath === "string" && entry.transcriptPath.startsWith(memoryDir));
     assert.ok(String(entry.transcriptPath).includes("transcripts"));

@@ -2,9 +2,10 @@
 
 import { ReplayAdmissionRefusedError, StorageTargetRequiredError } from "../buffer-admission.js";
 import type { BoundedAdmissionRefusal } from "../buffer-add-turns-bounded.js";
+import { observeTranscriptFingerprint, observeTranscriptSessionKey } from "../access-observe-transcript.js";
 import { isOversizeTurnSkipped, recordSkippedOversizeTurns, type SkippedOversizeTurn } from "../extraction-oversize-skip.js";
 import { log } from "../logger.js";
-import { resolveNamespaceCapabilities } from "../capabilities.js";
+import { resolveNamespaceCapabilities, resolvePresentationCapabilities } from "../capabilities.js";
 import type { BufferTurn, CodingContext } from "../types.js";
 import type { ResolvedScopeProfilePlan } from "../namespaces/scope-profiles.js";
 import { queueBufferedCaptureScopeGroups } from "./extraction-task-queueing.js";
@@ -42,7 +43,11 @@ export async function ingestReplayBatchBuffered(
   const admissionKey = options.bufferAdmissionIdempotencyKey?.trim();
   const pinnedBatches = [...bySession].map(([bufferKey, sessionTurns]) => ({ bufferKey, turns: sessionTurns.map(pin) }));
   // COS-825: oversized observe turns stay in the transcript store but skip
-  // LLM extraction admission (deterministic sampling may keep a share).
+  // LLM extraction admission (deterministic sampling may keep a share). The
+  // observe path archives ONLY to the transcript store (archiveLcm:false),
+  // so with transcript persistence off an oversized turn would exist
+  // nowhere — skip stays off and the turn is admitted as before.
+  const transcriptDurablyArchived = resolvePresentationCapabilities(deps.config).transcript;
   const batches: { bufferKey: string; turns: BufferTurn[] }[] = [];
   const oversizeSkipped: SkippedOversizeTurn[] = [];
   let oversizeTotal = 0;
@@ -51,12 +56,15 @@ export async function ingestReplayBatchBuffered(
     const kept: BufferTurn[] = [];
     for (let index = 0; index < turns.length; index += 1) {
       const turn = turns[index];
-      if (isOversizeTurnSkipped(deps.config, bufferKey, turn, index)) {
+      if (transcriptDurablyArchived && isOversizeTurnSkipped(deps.config, bufferKey, turn, index)) {
+        const transcriptSessionKey = observeTranscriptSessionKey(bufferKey, resolvedWriteTarget, deps.config);
         const skippedTurn: SkippedOversizeTurn = {
           bufferKey,
           turn,
           index,
           writeNamespace: resolvedWriteTarget,
+          transcriptSessionKey,
+          contentFingerprint: observeTranscriptFingerprint(transcriptSessionKey, turn.role, turn.content),
         };
         if (options.principalOverride !== undefined) skippedTurn.principalOverride = options.principalOverride;
         oversizeSkipped.push(skippedTurn);

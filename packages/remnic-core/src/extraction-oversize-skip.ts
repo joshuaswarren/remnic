@@ -32,6 +32,13 @@ export interface SkippedOversizeTurn {
   index: number;
   writeNamespace?: string;
   principalOverride?: string;
+  /**
+   * Namespace-scoped transcript session key the durable copy lives under
+   * (may differ from bufferKey); also the fingerprint's session component.
+   */
+  transcriptSessionKey?: string;
+  /** sha256 of transcriptSessionKey\0role\0content — the transcript line's dedupe identity. */
+  contentFingerprint?: string;
 }
 
 export interface OversizeSkipLogOutcome {
@@ -83,6 +90,24 @@ function transcriptPathFor(memoryDir: string, sessionKey: string, date: string):
   return path.join(memoryDir, "transcripts", dir, `${date}.jsonl`);
 }
 
+/** The JSONL contract of one skip-log line (parsed by extraction-skip-replay.ts). */
+interface SkipLogEntry {
+  sessionKey: string;
+  turnIndex: number;
+  timestamp: string;
+  role: string;
+  charLength: number;
+  reason: string;
+  oversizeMaxChars: number;
+  transcriptPath: string;
+  bufferPath: string;
+  skippedAt: string;
+  writeNamespace?: string;
+  principalOverride?: string;
+  transcriptSessionKey?: string;
+  contentFingerprint?: string;
+}
+
 /**
  * Append the skip records to the durable replay log (one file per capture
  * day; one `appendFile` per file so concurrent ingests interleave whole
@@ -98,9 +123,9 @@ export async function recordSkippedOversizeTurns(
   if (skipped.length === 0) return { dir, count: 0 };
   const linesByDate = new Map<string, string[]>();
   const skippedAt = new Date().toISOString();
-  for (const { bufferKey, turn, index, writeNamespace, principalOverride } of skipped) {
+  for (const { bufferKey, turn, index, writeNamespace, principalOverride, transcriptSessionKey, contentFingerprint } of skipped) {
     const date = turn.timestamp.slice(0, 10);
-    const entry: Record<string, unknown> = {
+    const entry: SkipLogEntry = {
       sessionKey: bufferKey,
       turnIndex: index,
       timestamp: turn.timestamp,
@@ -108,12 +133,14 @@ export async function recordSkippedOversizeTurns(
       charLength: turn.content.length,
       reason: "oversize",
       oversizeMaxChars: oversize.extractionOversizeMaxChars,
-      transcriptPath: transcriptPathFor(memoryDir, bufferKey, date),
+      transcriptPath: transcriptPathFor(memoryDir, transcriptSessionKey ?? bufferKey, date),
       bufferPath: path.join(memoryDir, "state", "buffer", bufferSessionFileName(bufferKey)),
       skippedAt,
     };
     if (writeNamespace !== undefined) entry.writeNamespace = writeNamespace;
     if (principalOverride !== undefined) entry.principalOverride = principalOverride;
+    if (transcriptSessionKey !== undefined) entry.transcriptSessionKey = transcriptSessionKey;
+    if (contentFingerprint !== undefined) entry.contentFingerprint = contentFingerprint;
     const lines = linesByDate.get(date) ?? [];
     lines.push(JSON.stringify(entry));
     linesByDate.set(date, lines);

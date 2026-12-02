@@ -16,6 +16,7 @@ import path from "node:path";
 
 import { z } from "zod";
 
+import { observeTranscriptFingerprint } from "./access-observe-transcript.js";
 import type { ReplayTurn } from "./replay/types.js";
 
 /**
@@ -36,6 +37,8 @@ const SkipRecordSchema = z.object({
   oversizeMaxChars: z.number().optional(),
   writeNamespace: z.string().optional(),
   principalOverride: z.string().optional(),
+  transcriptSessionKey: z.string().optional(),
+  contentFingerprint: z.string().optional(),
 });
 
 export type ExtractionSkipRecord = z.infer<typeof SkipRecordSchema>;
@@ -63,20 +66,35 @@ export function parseSkipLogLine(line: string): ExtractionSkipRecord | null {
   return record.success ? record.data : null;
 }
 
+/** One successfully recovered turn, paired with the skip record it satisfies. */
+export interface RecoveredSkipTurn {
+  record: ExtractionSkipRecord;
+  turn: ReplayTurn;
+}
+
 /**
- * Recover skipped turns by re-reading their transcript files. Returns the
- * re-ingestable turns plus the records whose transcript line could not be
- * found (deleted/rotated transcript) — the caller reports those rather than
- * silently dropping them.
+ * Recover skipped turns by re-reading their transcript files. Matching uses
+ * the transcript line's OWN dedupe identity — sha256(sessionKey\0role\0content,
+ * the same digest ObserveTranscriptPersister writes) recorded in the skip log
+ * as `contentFingerprint` — because transcript entries are stamped with the
+ * persister's append time under the namespace-scoped session key, never the
+ * capture timestamp. Records without a fingerprint (or whose transcript line
+ * is gone) come back `unresolved` — the caller reports those rather than
+ * silently dropping them, and each recovered turn keeps its record so
+ * namespace/principal pins survive filtering.
  */
 export async function recoverSkippedTurns(
   records: readonly ExtractionSkipRecord[],
-): Promise<{ turns: ReplayTurn[]; unresolved: ExtractionSkipRecord[] }> {
+): Promise<{ recovered: RecoveredSkipTurn[]; unresolved: ExtractionSkipRecord[] }> {
   const transcriptCache = new Map<string, TranscriptLine[]>();
-  const turns: ReplayTurn[] = [];
+  const recovered: RecoveredSkipTurn[] = [];
   const unresolved: ExtractionSkipRecord[] = [];
 
   for (const record of records) {
+    if (record.contentFingerprint === undefined) {
+      unresolved.push(record);
+      continue;
+    }
     let lines = transcriptCache.get(record.transcriptPath);
     if (lines === undefined) {
       try {
@@ -95,27 +113,29 @@ export async function recoverSkippedTurns(
     }
     const match = lines.find(
       (line) =>
-        line.role === record.role &&
-        line.timestamp === record.timestamp &&
-        line.sessionKey === record.sessionKey &&
+        line.sessionKey !== undefined &&
+        line.role !== undefined &&
         line.content !== undefined &&
-        line.content.length === record.charLength,
+        observeTranscriptFingerprint(line.sessionKey, line.role, line.content) === record.contentFingerprint,
     );
-    if (match === undefined || match.content === undefined) {
+    if (match === undefined || match.sessionKey === undefined || match.role === undefined || match.content === undefined) {
       unresolved.push(record);
       continue;
     }
-    turns.push({
-      source: "openclaw",
-      role: record.role === "user" ? "user" : "assistant",
-      content: match.content,
-      timestamp: record.timestamp,
-      sessionKey: record.sessionKey,
-      sourceValidAt: record.timestamp,
+    recovered.push({
+      record,
+      turn: {
+        source: "openclaw",
+        role: record.role === "user" ? "user" : "assistant",
+        content: match.content,
+        timestamp: record.timestamp,
+        sessionKey: record.sessionKey,
+        sourceValidAt: record.timestamp,
+      },
     });
   }
 
-  return { turns, unresolved };
+  return { recovered, unresolved };
 }
 
 /** Default skip-log location for a memory dir + date (UTC day the turn was captured). */

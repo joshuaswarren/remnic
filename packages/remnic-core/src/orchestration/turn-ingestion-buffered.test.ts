@@ -300,6 +300,7 @@ async function withTempMemoryDir(run: (memoryDir: string) => Promise<void>): Pro
 function oversizeConfig(memoryDir: string, overrides: Record<string, unknown> = {}): PluginConfig {
   return parseConfig({
     memoryDir,
+    transcriptEnabled: true,
     extractionOversizeSkipEnabled: true,
     extractionOversizeMaxChars: 100,
     ...overrides,
@@ -361,6 +362,8 @@ test("buffered ingest oversize skip: oversized turn skips extraction admission, 
     assert.equal(entry.charLength, 1000);
     assert.equal(entry.oversizeMaxChars, 100);
     assert.equal(entry.writeNamespace, "ns-work");
+    assert.ok(typeof entry.transcriptSessionKey === "string" && entry.transcriptSessionKey.length > 0);
+    assert.ok(typeof entry.contentFingerprint === "string" && entry.contentFingerprint.length === 64);
     assert.ok(String(entry.transcriptPath).includes("transcripts"));
     assert.ok(String(entry.bufferPath).includes(path.join("state", "buffer")));
   });
@@ -407,6 +410,34 @@ test("buffered ingest oversize skip: duplicate admission does not double-log ski
       { writeNamespaceOverride: "ns-work", bufferAdmissionIdempotencyKey: "key-1" },
     );
 
+    await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"), /ENOENT/);
+  });
+});
+
+test("buffered ingest oversize skip: without transcript persistence oversized turns are admitted (no durable copy, no skip)", async () => {
+  await withTempMemoryDir(async (memoryDir) => {
+    const seenBatches: TurnBatch = [];
+    const { deps } = depsFor({
+      config: oversizeConfig(memoryDir, { transcriptEnabled: false }),
+      buffer: {
+        addTurnsBounded: async (batches) => {
+          seenBatches.push(...batches.map((b) => ({ bufferKey: b.bufferKey, turns: b.turns })));
+          return extractRows(batches);
+        },
+      },
+    });
+
+    await ingestReplayBatchBuffered(
+      deps,
+      new Map([["pi:s1", [turn("small"), turn("x".repeat(1000))]]]),
+      { writeNamespaceOverride: "ns-work" },
+    );
+
+    assert.deepEqual(
+      seenBatches[0]?.turns.map((t) => t.content.length),
+      [5, 1000],
+      "codex P1: skipping without a durable copy would lose the turn entirely",
+    );
     await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"), /ENOENT/);
   });
 });

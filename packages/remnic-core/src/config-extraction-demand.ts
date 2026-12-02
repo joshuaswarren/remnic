@@ -62,8 +62,7 @@ export function parseExtractionDemandConfig(cfg: Record<string, unknown>): Extra
     hourlySummariesMaxTurnsPerRun:
       typeof cfg.hourlySummariesMaxTurnsPerRun === "number" ? cfg.hourlySummariesMaxTurnsPerRun : 200,
     hourlySummaryIntervalHours: parseIntervalHours(cfg.hourlySummaryIntervalHours),
-    extractionOversizeSkipEnabled:
-      coerceBool(cfg.extractionOversizeSkipEnabled, "extractionOversizeSkipEnabled") === true,
+    extractionOversizeSkipEnabled: coerceBool(cfg.extractionOversizeSkipEnabled, "extractionOversizeSkipEnabled") === true,
     extractionOversizeMaxChars:
       parsePositiveIntegerField(cfg.extractionOversizeMaxChars, "extractionOversizeMaxChars") ?? 6000,
     extractionOversizeSampleRate:

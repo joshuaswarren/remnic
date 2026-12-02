@@ -23,6 +23,7 @@ import {
   recoverSkippedTurns,
   skipLogDirFor,
   type ExtractionSkipRecord,
+  type RecoveredSkipTurn,
 } from "@remnic/core/extraction-skip-replay.js";
 
 export const EXTRACTION_REPLAY_USAGE =
@@ -99,16 +100,16 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
   }
   const selected = args.limit === undefined ? records : records.slice(0, args.limit);
 
-  const { turns, unresolved } = await recoverSkippedTurns(selected);
+  const { recovered, unresolved } = await recoverSkippedTurns(selected);
   deps.stdout(
-    `replay ${args.date}: ${records.length} skipped-turn records, ${turns.length} recovered from transcripts, ${unresolved.length} unresolved, ${malformed} malformed log lines`,
+    `replay ${args.date}: ${records.length} skipped-turn records, ${recovered.length} recovered from transcripts, ${unresolved.length} unresolved, ${malformed} malformed log lines`,
   );
   for (const miss of unresolved) {
     deps.stderr(
       `unresolved: session=${miss.sessionKey} timestamp=${miss.timestamp} charLength=${miss.charLength} transcript=${miss.transcriptPath}`,
     );
   }
-  if (args.dryRun || turns.length === 0) {
+  if (args.dryRun || recovered.length === 0) {
     return unresolved.length > 0 ? 1 : 0;
   }
 
@@ -120,31 +121,33 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
   await orchestrator.deferredReady;
 
   try {
-    // The skip log can cover several observe scopes in one day; each pinned
-    // namespace must re-ingest as its own batch (one writeNamespaceOverride
-    // per ingest call).
-    const byNamespace = new Map<string, typeof turns>();
-    for (let index = 0; index < turns.length; index += 1) {
-      const namespace = selected[index]?.writeNamespace ?? "";
-      const bucket = byNamespace.get(namespace) ?? [];
-      bucket.push(turns[index]);
-      byNamespace.set(namespace, bucket);
+    // The skip log can cover several observe scopes in one day; each distinct
+    // (namespace, principal) pin must re-ingest as its own batch — one
+    // writeNamespaceOverride/principalOverride pair per ingest call, taken
+    // from the record each recovered turn was paired with.
+    const groups = new Map<string, { namespace?: string; principal?: string; turns: RecoveredSkipTurn["turn"][] }>();
+    for (const { record, turn } of recovered) {
+      const key = `${record.writeNamespace ?? ""}\u0000${record.principalOverride ?? ""}`;
+      const group = groups.get(key) ?? { turns: [] };
+      if (record.writeNamespace !== undefined) group.namespace = record.writeNamespace;
+      if (record.principalOverride !== undefined) group.principal = record.principalOverride;
+      group.turns.push(turn);
+      groups.set(key, group);
     }
     let failures = 0;
-    for (const [namespace, namespaceTurns] of byNamespace) {
+    for (const group of groups.values()) {
+      const label = group.namespace ?? "(default)";
       try {
-        await orchestrator.ingestReplayBatch(namespaceTurns, {
+        const ingestOptions: Parameters<Orchestrator["ingestReplayBatch"]>[1] = {
           extractionMode: "immediate",
           archiveLcm: false,
-          ...(namespace.length > 0 ? { writeNamespaceOverride: namespace } : {}),
-          ...(selected.find((r) => r.writeNamespace === namespace)?.principalOverride
-            ? { principalOverride: selected.find((r) => r.writeNamespace === namespace)?.principalOverride }
-            : {}),
-        });
-        deps.stdout(`reingested ${namespaceTurns.length} turns into namespace=${namespace.length > 0 ? namespace : "(default)"}`);
+        };
+        if (group.namespace !== undefined) ingestOptions.writeNamespaceOverride = group.namespace;
+        if (group.principal !== undefined) ingestOptions.principalOverride = group.principal;
+        await orchestrator.ingestReplayBatch(group.turns, ingestOptions);
       } catch (err) {
         failures += 1;
-        deps.stderr(`reingest failed for namespace=${namespace.length > 0 ? namespace : "(default)"}: ${err instanceof Error ? err.message : String(err)}`);
+        deps.stderr(`reingest failed for namespace=${label}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     return failures > 0 ? 1 : 0;
