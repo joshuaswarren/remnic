@@ -288,16 +288,16 @@ test("invalidateCachedEntities does not clear a sibling dir sharing a string pre
 // fails loudly otherwise.
 
 const layerSeeders = {
-  "hot-memories": (dir) => setCachedMemories(dir, [makeMemory("h1", `${dir}/facts/h1.md`)], 1),
-  "archive-memories": (dir) => setCachedArchivedMemories(dir, [makeMemory("a1", `${dir}/archive/a1.md`)], 1),
+  "hot-memories": (dir: string) => setCachedMemories(dir, [makeMemory("h1", `${dir}/facts/h1.md`)], 1),
+  "archive-memories": (dir: string) => setCachedArchivedMemories(dir, [makeMemory("a1", `${dir}/archive/a1.md`)], 1),
   entities: (dir: string) => {
     setCachedEntities(dir, [makeEntity("Alice")], "key", NO_LISTING);
     setCachedEntities(dir, [makeEntity("Bob")], "key-schema-v2", NO_LISTING);
   },
-  "derived-episode-map": (dir) => void setCachedEpisodeMap(dir, [makeMemory("e1", `${dir}/facts/e1.md`)], 1),
-  "derived-rule-memories": (dir) => void setCachedRuleMemories(dir, [makeMemory("r1", `${dir}/facts/r1.md`)], 1),
-  "qmd-search": (dir) => setCachedQmdSearch(`qmd-search:${dir}`, [{ path: `${dir}/facts/h1.md` }]),
-  "qmd-recall": (dir) => setCachedQmdRecall(`qmd-recall:${dir}`, { bundle: dir }, { maxEntries: 16 }),
+  "derived-episode-map": (dir: string) => void setCachedEpisodeMap(dir, [makeMemory("e1", `${dir}/facts/e1.md`)], 1),
+  "derived-rule-memories": (dir: string) => void setCachedRuleMemories(dir, [makeMemory("r1", `${dir}/facts/r1.md`)], 1),
+  "qmd-search": (dir: string) => setCachedQmdSearch(`qmd-search:${dir}`, [{ path: `${dir}/facts/h1.md` }]),
+  "qmd-recall": (dir: string) => setCachedQmdRecall(`qmd-recall:${dir}`, { bundle: dir }, { maxEntries: 16 }),
 };
 
 /** String-keyed lookup over the inferred seeder map; the boundary carries the Record contract. */
