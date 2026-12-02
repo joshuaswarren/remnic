@@ -1120,3 +1120,32 @@ test("pendingHashes still resolves when the spill scan fails, and the chain keep
   await outbox.enqueue(entryInput("second"));
   assert.deepEqual([...(await outbox.pendingHashes())].sort(), ["hash-first", "hash-second"], "the operation chain stays usable");
 });
+
+test("hasDueEntry answers for the next drain: backed-off heads mask fresh same-session tails", async () => {
+  const filePath = tmpOutboxPath("has-due-heads");
+  const outbox = new ObserveOutbox(filePath);
+  const baseTime = 1_800_000_000_000;
+  await outbox.enqueue({ ...entryInput("backed-off head"), sessionKey: "sess-backed" });
+  await outbox.enqueue({ ...entryInput("fresh tail"), sessionKey: "sess-backed" });
+  let attempts = 0;
+  await outbox.drain(
+    async () => {
+      attempts += 1;
+      throw new RemnicHttpError(503, "busy", "buffer_admission_refused", 60_000);
+    },
+    { jitterRatio: 0, now: () => baseTime }
+  );
+  assert.equal(attempts, 1, "only the session head was attempted");
+
+  // The head is backed off for 60s; the fresh tail of the SAME session cannot
+  // be delivered, so the coalescer must see nothing due.
+  assert.equal(
+    await outbox.hasDueEntry(undefined),
+    false,
+    "a fresh tail behind a backed-off same-session head does not make the queue due",
+  );
+
+  // A due head of ANOTHER session does.
+  await outbox.enqueue({ ...entryInput("other session"), sessionKey: "sess-other" });
+  assert.equal(await outbox.hasDueEntry(undefined), true, "a due session head makes the queue due");
+});

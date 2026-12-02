@@ -451,7 +451,7 @@ test("background drains coalesce: within the window a drain runs only when an en
   let failSends = true;
   client.observe = async () => {
     sends += 1;
-    if (failSends) throw new RemnicHttpError(503, "at capacity", "capture_capacity_exceeded", 0);
+    if (failSends) throw new RemnicHttpError(503, "at capacity", "capture_capacity_exceeded", 60_000);
     return { ok: true };
   };
   const session = { notify: () => {} };
@@ -485,7 +485,7 @@ test("a bounded drain respects a persisted backoff and sends nothing until due",
   let sends = 0;
   client.observe = async () => {
     sends += 1;
-    throw new RemnicHttpError(503, "at capacity", "capture_capacity_exceeded", 0);
+    throw new RemnicHttpError(503, "at capacity", "capture_capacity_exceeded", 60_000);
   };
   const session = { notify: () => {} };
 

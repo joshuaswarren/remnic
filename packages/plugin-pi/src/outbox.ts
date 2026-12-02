@@ -481,20 +481,27 @@ export class ObserveOutbox {
   /**
    * Persist a failed attempt on the entry so its backoff holds across drains
    * and across the processes sharing this file (COS-825). The attempts count
-   * never regresses: a concurrent drainer may have recorded a higher one.
+   * never regresses, and neither does the deadline: a concurrent writer with
+   * a stale read must not shorten a longer persisted delay, so the later
+   * `nextAttemptAt` wins.
    */
   private async recordRetryState(id: string, attempts: number, nextAttemptAt: string): Promise<void> {
-    await this.mutate(async () => {
-      const apply = (entry: ObserveOutboxEntry): void => {
-        entry.attempts = Math.max(entry.attempts ?? 0, attempts);
-        entry.nextAttemptAt = nextAttemptAt;
-      };
-      const hot = this.entries.find((entry) => entry.id === id);
-      if (hot) {
-        apply(hot);
-        return;
-      }
-      await this.updateSpillEntry(id, apply);
+    await this.withLockRetry(async () => {
+      await this.mutate(async () => {
+        const apply = (entry: ObserveOutboxEntry): void => {
+          entry.attempts = Math.max(entry.attempts ?? 0, attempts);
+          const existing = Date.parse(entry.nextAttemptAt ?? "");
+          if (!Number.isFinite(existing) || Date.parse(nextAttemptAt) >= existing) {
+            entry.nextAttemptAt = nextAttemptAt;
+          }
+        };
+        const hot = this.entries.find((entry) => entry.id === id);
+        if (hot) {
+          apply(hot);
+          return;
+        }
+        await this.updateSpillEntry(id, apply);
+      });
     });
   }
 
@@ -601,10 +608,12 @@ export class ObserveOutbox {
   }
 
   /**
-   * Whether any entry a drain on `destination` would deliver is due now
-   * (COS-825): the drain coalescer starts a real drain inside its window only
-   * when this says an entry is due. Read-only — no mutation, no lock — and
-   * the chain stays resolved when the scan fails.
+   * Whether the next drain on `destination` could deliver anything (COS-825):
+   * scans in queue order (spill segments first, then hot entries) and, per
+   * session, only its first eligible entry — a backed-off head holds back the
+   * session's later entries, so their freshness must not trigger drains that
+   * can send nothing. Read-only — no mutation, no lock — and the chain stays
+   * resolved when the scan fails.
    */
   async hasDueEntry(destination?: string): Promise<boolean> {
     const run = this.operationChain.then(async () => {
@@ -614,19 +623,24 @@ export class ObserveOutbox {
         // Unreadable files keep the last known view; read-only caller.
       }
       const nowMs = Date.now();
-      const due = (entry: ObserveOutboxEntry): boolean =>
-        entryEligibleForDestination(entry, destination) && entryIsDue(entry, nowMs);
+      const seenSessions = new Set<string>();
+      const headDue = (entry: ObserveOutboxEntry): boolean => {
+        if (!entryEligibleForDestination(entry, destination)) return false;
+        if (seenSessions.has(entry.sessionKey)) return false;
+        seenSessions.add(entry.sessionKey);
+        return entryIsDue(entry, nowMs);
+      };
       try {
         for (const file of await this.spillFiles()) {
           for await (const line of readLines(file)) {
             const entry = parseOutboxEntry(line.trim());
-            if (entry && due(entry)) return true;
+            if (entry && headDue(entry)) return true;
           }
         }
       } catch {
         // Keep the coalescer usable when the spill store is unreadable; hot entries still decide.
       }
-      return this.entries.some(due);
+      return this.entries.some(headDue);
     });
     this.operationChain = run.then(
       () => undefined,
@@ -815,9 +829,25 @@ export class ObserveOutbox {
 
   /** Remove a delivered entry, retrying briefly when another process holds the lock. */
   private async removeDelivered(id: string, sleep: (ms: number) => Promise<void>): Promise<void> {
+    await this.withLockRetry(() => this.remove(id), sleep);
+  }
+
+  /**
+   * Retry a lock-taking write briefly so a peer's short lock hold cannot
+   * strand the write (a delivered entry left queued, or a failed attempt left
+   * without its persisted backoff). Exhaustion rethrows the last error.
+   */
+  private async withLockRetry(
+    task: () => Promise<void>,
+    sleep: (ms: number) => Promise<void> = (ms) => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, ms);
+      return promise;
+    },
+  ): Promise<void> {
     for (let attempt = 1; ; attempt += 1) {
       try {
-        await this.remove(id);
+        await task();
         return;
       } catch (err) {
         if (!(err instanceof ObserveOutboxLockBusyError) || attempt >= DELIVERY_REMOVE_RETRIES) throw err;
