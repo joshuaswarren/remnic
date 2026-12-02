@@ -121,14 +121,6 @@ export interface AccessObserveWriteSurfaceDeps {
       authenticatedPrincipal?: string;
     }
   ): Promise<MemoryScopePlan>;
-  cancelPendingObservePreparations?(sessionKey: string, scopeHint?: string): void;
-  cancelPendingObserveExtractions?(
-    sessionKey: string,
-    principal?: string,
-    namespace?: string,
-    scopeHint?: string,
-    reason?: Error,
-  ): void;
   resolveReadableNamespace(namespace: string | undefined, principal?: string): string;
   validateWriteCandidate(
     request: EngramAccessMemoryStoreRequest | EngramAccessSuggestionSubmitRequest,
@@ -146,19 +138,6 @@ export class AccessObserveWriteSurface {
   private readonly pendingObserveExtractions = new PendingObserveExtractionTracker();
   private readonly observeTranscriptPersister = new ObserveTranscriptPersister();
 
-  public cancelPendingObservePreparations(sessionKey: string, scopeHint?: string): void {
-    this.pendingObserveExtractions.cancelPreparations(sessionKey, scopeHint);
-  }
-
-  public cancelPendingObserveExtractions(
-    sessionKey: string,
-    principal?: string,
-    namespace?: string,
-    scopeHint?: string,
-    reason?: Error,
-  ): void {
-    this.pendingObserveExtractions.cancel(sessionKey, principal, namespace, scopeHint, reason);
-  }
   constructor(private readonly deps: AccessObserveWriteSurfaceDeps) {}
 
   private quarantineStore(): WriteQuarantineStore {
@@ -898,7 +877,7 @@ export class AccessObserveWriteSurface {
             extraction.catch((err) => {
               log.error(`access-observe background extraction failed: ${err}`);
             });
-            this.pendingObserveExtractions.track(trackedExtractionKey, extraction, observeAbortController);
+            this.pendingObserveExtractions.track(trackedExtractionKey, extraction);
             extractionQueued = true;
           };
         }

@@ -58,3 +58,74 @@ test("preemptRunning keeps the newest-slot fallback for keyless calls", () => {
   assert.deepEqual(first.aborted, []);
   assert.deepEqual(second.aborted, ["sess-b"]);
 });
+
+test("preemptKeyed latches a key: the retried generation is not re-preempted", () => {
+  const coordinator = new ExtractionQueueCoordinator();
+  const first: Capture = { key: "sess-a", aborted: [] };
+  captureSlot(coordinator, first, "sess-a");
+  coordinator.preemptKeyed("sess-a");
+  assert.deepEqual(first.aborted, ["sess-a"]);
+
+  // The retry arms a fresh slot; a second flush must let it finish (COS-825
+  // preemption livelock: repeated flushes killed every retried generation).
+  const retried: Capture = { key: "sess-a", aborted: [] };
+  captureSlot(coordinator, retried, "sess-a");
+  coordinator.preemptKeyed("sess-a");
+  assert.deepEqual(retried.aborted, [], "a key already preempted once must not be preempted again");
+});
+
+test("a successful task for the key clears the latch and restores flush priority", async () => {
+  const coordinator = new ExtractionQueueCoordinator();
+  const first: Capture = { key: "sess-a", aborted: [] };
+  captureSlot(coordinator, first, "sess-a");
+  coordinator.preemptKeyed("sess-a");
+  assert.deepEqual(first.aborted, ["sess-a"]);
+
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+  coordinator.enqueue(() => gate, { key: "sess-a" });
+  release();
+  assert.equal(await coordinator.waitForIdle(2000), true);
+
+  const next: Capture = { key: "sess-a", aborted: [] };
+  captureSlot(coordinator, next, "sess-a");
+  coordinator.preemptKeyed("sess-a");
+  assert.deepEqual(next.aborted, ["sess-a"], "a completed episode resets priority");
+});
+
+test("preemptRunning skips a latched same-key victim but still steals an unrelated slot", () => {
+  const coordinator = new ExtractionQueueCoordinator();
+  const first: Capture = { key: "sess-a", aborted: [] };
+  captureSlot(coordinator, first, "sess-a");
+  coordinator.preemptKeyed("sess-a");
+  assert.deepEqual(first.aborted, ["sess-a"]);
+
+  const retried: Capture = { key: "sess-a", aborted: [] };
+  const other: Capture = { key: "sess-b", aborted: [] };
+  captureSlot(coordinator, retried, "sess-a");
+  captureSlot(coordinator, other, "sess-b");
+  coordinator.preemptRunning("sess-a");
+  assert.deepEqual(retried.aborted, [], "latched same-key slot must survive the flush's slot steal");
+  assert.deepEqual(other.aborted, ["sess-b"], "unrelated slot steal keeps flush priority");
+});
+
+test("keyless preemptRunning latches the victim's key too", () => {
+  const coordinator = new ExtractionQueueCoordinator();
+  const victim: Capture = { key: "sess-a", aborted: [] };
+  captureSlot(coordinator, victim, "sess-a");
+  coordinator.preemptRunning();
+  assert.deepEqual(victim.aborted, ["sess-a"]);
+
+  const retried: Capture = { key: "sess-a", aborted: [] };
+  captureSlot(coordinator, retried, "sess-a");
+  coordinator.preemptKeyed("sess-a");
+  assert.deepEqual(retried.aborted, []);
+});
+
+test("preemptKeyed with no armed match does not latch the key", () => {
+  const coordinator = new ExtractionQueueCoordinator();
+  coordinator.preemptKeyed("sess-a");
+  const later: Capture = { key: "sess-a", aborted: [] };
+  captureSlot(coordinator, later, "sess-a");
+  coordinator.preemptKeyed("sess-a");
+  assert.deepEqual(later.aborted, ["sess-a"], "nothing was preempted, so priority is intact");
+});
