@@ -102,6 +102,16 @@ export class ExtractionQueueCoordinator {
   /** Preempt slots of the currently running tasks, keyed by slot identity. */
   private readonly preemptSlots = new Map<object, PreemptSlot>();
   private preemptSeq = 0;
+  /**
+   * COS-825: keys whose running task was already preempted for a force-flush
+   * once. A flush preempts a session's extraction at most once per episode:
+   * the retried generation (the turns the preempted task left buffered) is
+   * waited for, never killed again, until some task for the key succeeds.
+   * This stops the livelock where every flush call killed the extraction that
+   * was about to finish and then died on its own deadline, so nothing ever
+   * completed.
+   */
+  private readonly preemptedKeys = new Set<string>();
   /** Running tasks per lane — the backlog share and the foreground floor. */
   private activeBacklog = 0;
   private activeForeground = 0;
@@ -211,16 +221,27 @@ export class ExtractionQueueCoordinator {
   preemptRunning(preferredKey?: string): void {
     const armed = Array.from(this.preemptSlots.values()).filter((slot) => slot.armed !== undefined);
     if (armed.length === 0) return;
-    const preferred = preferredKey !== undefined ? armed.find((slot) => slot.key === preferredKey) : undefined;
+    // COS-825: a key already preempted once is skipped as a victim — its
+    // retried work finishes instead of being killed again. An unrelated
+    // victim (slot steal) is still allowed so a flush always wins a slot.
+    const latched = preferredKey !== undefined && this.preemptedKeys.has(preferredKey);
+    const preferred = latched
+      ? undefined
+      : preferredKey !== undefined
+        ? armed.find((slot) => slot.key === preferredKey)
+        : undefined;
     // Lane-aware victim choice: with no same-key slot to abort, a flush takes
     // a foreground slot before a backlog one, so drain chunk calls survive
     // routine force-flush preemption while the flush still always wins a slot.
-    const victims = armed.some((slot) => slot.backlog !== true) ? armed.filter((slot) => slot.backlog !== true) : armed;
+    let victims = armed.some((slot) => slot.backlog !== true) ? armed.filter((slot) => slot.backlog !== true) : armed;
+    if (latched) victims = victims.filter((slot) => slot.key !== preferredKey);
+    if (victims.length === 0 && !preferred) return;
     const chosen =
       preferred ??
       victims.reduce((a, b) => ((b.armed?.seq ?? -1) > (a.armed?.seq ?? -1) ? b : a));
     const abort = chosen.armed?.abort;
     chosen.armed = undefined;
+    if (chosen.key !== undefined) this.preemptedKeys.add(chosen.key);
     abort?.();
   }
 
@@ -372,6 +393,9 @@ export class ExtractionQueueCoordinator {
     this.preemptSlots.set(slot, { key: entry.key, backlog: entry.backlog });
     try {
       await entry.run(this.createPreemptHandle(slot));
+      // A completed task for the key closes the preemption episode: the next
+      // flush regains first-strike priority (COS-825).
+      if (entry.key !== undefined) this.preemptedKeys.delete(entry.key);
     } catch (err) {
       this.logExtractionQueueFailure(err, "task");
     } finally {
@@ -395,14 +419,21 @@ export class ExtractionQueueCoordinator {
    *  `key` and abort nothing when none does. Unlike `preemptRunning` there is
    *  deliberately no newest-slot fallback - a keyed caller (force-flush on
    *  session K) must never take out an unrelated background task just
-   *  because K's own extraction is not (yet) armed. */
+   *  because K's own extraction is not (yet) armed.
+   *  COS-825: at most one preemption per key episode — once K's task has
+   *  been preempted, later flushes wait for the retried work; the latch
+   *  clears when a task for K succeeds. */
   preemptKeyed(key: string): void {
+    if (this.preemptedKeys.has(key)) return;
+    let preempted = false;
     for (const state of this.preemptSlots.values()) {
       if (state.key !== key || state.armed === undefined) continue;
       const abort = state.armed.abort;
       state.armed = undefined;
+      preempted = true;
       abort();
     }
+    if (preempted) this.preemptedKeys.add(key);
   }
 
   private createPreemptHandle(slot: PreemptSlot): ExtractionPreemptHandle {

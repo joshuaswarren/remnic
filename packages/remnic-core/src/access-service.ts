@@ -4410,19 +4410,6 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   ): Promise<EngramAccessExtractionForceFlushResponse> {
     return delegateExtractionForceFlush(this.accessObserveWriteSurface, request);
   }
-  cancelPendingObservePreparations(sessionKey: string, scopeHint?: string): void {
-    this.accessObserveWriteSurface.cancelPendingObservePreparations(sessionKey, scopeHint);
-  }
-
-  cancelPendingObserveExtractions(
-    sessionKey: string,
-    principal?: string,
-    namespace?: string,
-    scopeHint?: string,
-    reason?: Error,
-  ): void {
-    this.accessObserveWriteSurface.cancelPendingObserveExtractions(sessionKey, principal, namespace, scopeHint, reason);
-  }
   async lcmCompactionRecord(
     request: EngramAccessLcmCompactionRecordRequest
   ): Promise<EngramAccessLcmCompactionRecordResponse> {
