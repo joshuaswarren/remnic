@@ -413,6 +413,12 @@ export function buildHourlySummaryCronJob(
  * restarts and never clobbers a user's schedule/delivery customizations.
  * Exported for testing.
  */
+/** Runtime view of a cron job's schedule object (jobs.json is operator-editable). */
+interface CronScheduleView {
+  kind?: unknown;
+  expr?: unknown;
+}
+
 export function reconcileHourlySummaryCronRouting(
   existing: HourlySummaryCronJob,
   cfg: HourlySummaryCronConfig,
@@ -442,7 +448,7 @@ export function reconcileHourlySummaryCronRouting(
   // only inside the expression family this module generates (a minute-pinned
   // hourly or step cron expr). A foreign customized schedule is never rewritten.
   const existingSchedule = isRecordLike(existing.schedule)
-    ? (existing.schedule as { kind?: unknown; expr?: unknown })
+    ? (existing.schedule as CronScheduleView)
     : undefined;
   const existingExpr =
     existingSchedule !== undefined && typeof existingSchedule.expr === "string"
