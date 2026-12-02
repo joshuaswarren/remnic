@@ -425,18 +425,18 @@ test("a failing refresh is retried at most once per TTL, not on every stale read
     const clock = t.mock.method(Date, "now", () => start);
     assert.equal((await read(memoryDir)).nodes.length, 1);
     const restore = await breakNodeStore(memoryDir);
-    clock.mock.mockImplementation(() => start + 31_000);
+    clock.mock.mockImplementation(() => start + 301_000);
     const missesBefore = harmonicGraphCacheStats.misses;
     assert.equal((await read(memoryDir)).nodes.length, 1, "the stale graph is still served");
     // The failing build bumps `misses` before it reads the broken store: wait for it to settle, not for a time.
     await settleHarmonicGraphBuilds();
     assert.equal(harmonicGraphCacheStats.misses, missesBefore + 1, "one refresh was started");
-    clock.mock.mockImplementation(() => start + 40_000);
+    clock.mock.mockImplementation(() => start + 310_000);
     for (let i = 0; i < 5; i += 1) await read(memoryDir);
     await settleHarmonicGraphBuilds();
     assert.equal(harmonicGraphCacheStats.misses, missesBefore + 1, "no new build inside the backoff");
     await restore();
-    clock.mock.mockImplementation(() => start + 62_000);
+    clock.mock.mockImplementation(() => start + 602_000);
     await read(memoryDir);
     await until(async () => harmonicGraphCacheStats.misses === missesBefore + 2);
   });

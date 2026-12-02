@@ -4653,7 +4653,13 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       // newer version, or our patched corpus lacks a peer's write — either way
       // leave it version-rejected so the next read rescans.
       const patched = getCachedMemories(this.baseDir, prevVersion, keyId);
-      if (patched) setCachedMemories(this.baseDir, patched, produced, keyId, this.hotCacheTtlMs());
+      if (patched) {
+        // COS-825: carry the stat snapshot through the re-key (updateCacheOnWrite
+        // already refreshed the written file's entry) so later version churn can
+        // still be validated instead of re-read.
+        const stats = getHotCacheEntry(this.baseDir, keyId)?.stats;
+        setCachedMemories(this.baseDir, patched, produced, keyId, this.hotCacheTtlMs(), stats);
+      }
     }
     // Evict the non-hot layers; the hot layer is patched (or intentionally left
     // to be version-rejected) above, not dropped here. Scope-aware (issue #1904):
@@ -6691,7 +6697,14 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
                 }
               : m;
           });
-          setCachedMemories(this.baseDir, reapplied, produced, keyId, this.hotCacheTtlMs());
+          setCachedMemories(
+            this.baseDir,
+            reapplied,
+            produced,
+            keyId,
+            this.hotCacheTtlMs(),
+            getHotCacheEntry(this.baseDir, keyId)?.stats,
+          );
         }
       }
       // Evict the derived (episode/rule) + global (QMD recall/search) layers,

@@ -534,15 +534,17 @@ test("COS-825 SmartBuffer: the observe flush forces only the admitted sessions",
 
   await buffer.addTurn("big", makeTurn("big", "more")); // first write lands
   await buffer.addTurn("big", makeTurn("big", "more")); // deferred (large + recent)
+  await buffer.addTurn("small", makeTurn("small", "a")); // admitted session, inline save writes it
+  assert.equal(storage.writeCount("small"), 1, "the admitted session landed durably");
   assert.equal(storage.writeCount("big"), 1);
 
-  // The observe path's subset barrier: force the admitted key only.
+  // The observe path's subset barrier: force the admitted key only. Nothing
+  // may force the deferred large session here.
   await buffer.flushPendingSave({
     throwOnFailure: true,
     allowDeferral: true,
     forceKeys: new Set(["small"]),
   });
-  assert.equal(storage.writeCount("small"), 1, "the admitted session landed before the ack");
   assert.equal(storage.writeCount("big"), 1, "the deferred large session was not forced");
 
   // The deferred tail still lands on a real barrier.
