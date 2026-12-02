@@ -43,7 +43,8 @@ import type { CodingContext, MemoryCategory, MemoryFrontmatter, PluginConfig } f
  */
 export const REDACTED = "<redacted>";
 
-const SENSITIVE_KEY_RE = /(token|secret|password|api[_-]?key|bearer|authorization|credential|private[_-]?key)/i;
+const SENSITIVE_KEY_SOURCE = "(?:token|secret|password|api[_-]?key|bearer|authorization|credential|private[_-]?key)";
+const SENSITIVE_KEY_RE = new RegExp(SENSITIVE_KEY_SOURCE, "i");
 const BEARER_VALUE_RE = /^(bearer|sk-|pk-|xox[bp]-|AKIA)/i;
 const LONG_OPAQUE_RE = /^[A-Za-z0-9_\-]{32,}$/;
 
@@ -98,6 +99,27 @@ function walkRedact(value: unknown, key: string | undefined): unknown {
     return out;
   }
   return value;
+}
+
+/**
+ * Redact a raw config-file text dump for display (COS-825). Parses JSON and
+ * walks it with `redactSensitive`, so nested credentials (e.g. replica peer
+ * tokens) get the same key/value rules the admin surfaces use. Files that do
+ * not parse as JSON keep their original text and fall back to a conservative
+ * regex: every `"<sensitive-key>": "<value>"` pair at any depth has its value
+ * replaced with the redaction marker.
+ */
+export function redactConfigText(raw: string): string {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return JSON.stringify(redactSensitive(parsed), null, 2);
+  } catch {
+    const fallback = new RegExp(
+      `("[^"]*${SENSITIVE_KEY_SOURCE}[^"]*"\\s*:\\s*")((?:[^"\\\\]|\\\\.)*)(")`,
+      "gi",
+    );
+    return raw.replace(fallback, `$1${REDACTED}$3`);
+  }
 }
 
 // ---------------------------------------------------------------------------

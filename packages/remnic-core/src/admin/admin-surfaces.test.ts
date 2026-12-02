@@ -24,6 +24,7 @@ import {
   listAdminNamespaces,
   promoteMemory,
   REDACTED,
+  redactConfigText,
   redactSensitive,
   type PromotionStorageProvider,
 } from "./admin-surfaces.js";
@@ -98,6 +99,70 @@ test("redactSensitive leaves primitives untouched", () => {
   assert.equal(redactSensitive(42), 42);
   assert.equal(redactSensitive(true), true);
   assert.equal(redactSensitive(null), null);
+});
+
+// ---------------------------------------------------------------------------
+// redactConfigText (COS-825: nested secrets leaked through config dumps)
+// ---------------------------------------------------------------------------
+
+test("redactConfigText redacts nested secret keys in parsed config text", () => {
+  const raw = JSON.stringify({
+    memoryDir: "/tmp/synthetic-memory",
+    qmdEnabled: true,
+    consolidateEveryN: 10,
+    server: { authToken: "synthetic-server-token", port: 4318 },
+    replicaPeers: {
+      peers: [{ url: "http://peer-one.invalid:9100", token: "synthetic-peer-token" }],
+    },
+    providers: { openai: { apiKey: "synthetic-openai-key" } },
+    database: { password: "synthetic-db-password" },
+    authorName: "kept-author",
+  });
+  const out = redactConfigText(raw);
+  const parsed: {
+    server: { authToken: string; port: number };
+    replicaPeers: { peers: Array<{ url: string; token: string }> };
+    providers: { openai: { apiKey: string } };
+    database: { password: string };
+    memoryDir: string;
+    authorName: string;
+    qmdEnabled: boolean;
+    consolidateEveryN: number;
+  } = JSON.parse(out);
+  assert.equal(parsed.server.authToken, REDACTED);
+  assert.equal(parsed.replicaPeers.peers[0].token, REDACTED);
+  assert.equal(parsed.providers.openai.apiKey, REDACTED);
+  assert.equal(parsed.database.password, REDACTED);
+  assert.equal(parsed.memoryDir, "/tmp/synthetic-memory");
+  assert.equal(parsed.replicaPeers.peers[0].url, "http://peer-one.invalid:9100");
+  assert.equal(parsed.authorName, "kept-author");
+  assert.equal(parsed.qmdEnabled, true);
+  assert.equal(parsed.consolidateEveryN, 10);
+  for (const secret of [
+    "synthetic-server-token",
+    "synthetic-peer-token",
+    "synthetic-openai-key",
+    "synthetic-db-password",
+  ]) {
+    assert.equal(out.includes(secret), false, `expected "${secret}" to be redacted from the dump`);
+  }
+});
+
+test("redactConfigText falls back to conservative regex redaction for unparsable files", () => {
+  const raw = [
+    "{",
+    '  "memoryDir": "/tmp/synthetic-memory", // humans keep comments in this file',
+    '  "server": { "authToken": "synthetic-server-token" },',
+    '  "replicaPeers": { "peers": [{ "url": "http://peer-one.invalid:9100", "token": "synthetic-peer-token" }] },',
+    '  "authorName": "kept-author"',
+    "}",
+  ].join("\n");
+  const out = redactConfigText(raw);
+  assert.equal(out.includes("synthetic-server-token"), false, "expected authToken redacted by fallback");
+  assert.equal(out.includes("synthetic-peer-token"), false, "expected nested token redacted by fallback");
+  assert.match(out, /<redacted>/);
+  assert.match(out, /kept-author/);
+  assert.match(out, /peer-one\.invalid:9100/);
 });
 
 // ---------------------------------------------------------------------------

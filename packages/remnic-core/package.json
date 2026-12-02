@@ -31,6 +31,16 @@
       "remnic-source": "./src/maintenance/atomic-file.ts",
       "import": "./dist/maintenance/atomic-file.js"
     },
+    "./admin/admin-surfaces": {
+      "types": "./dist/admin/admin-surfaces.d.ts",
+      "remnic-source": "./src/admin/admin-surfaces.ts",
+      "import": "./dist/admin/admin-surfaces.js"
+    },
+    "./admin/admin-surfaces.js": {
+      "types": "./dist/admin/admin-surfaces.d.ts",
+      "remnic-source": "./src/admin/admin-surfaces.ts",
+      "import": "./dist/admin/admin-surfaces.js"
+    },
     "./abort-error": {
       "types": "./dist/abort-error.d.ts",
       "remnic-source": "./src/abort-error.ts",
