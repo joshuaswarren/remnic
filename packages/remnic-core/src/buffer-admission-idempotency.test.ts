@@ -311,3 +311,118 @@ test("observe idempotency ring retains keys past the old 512-entry bound", () =>
   assert.ok(hasBufferedAdmissionIdempotencyKey(state, "k0"), "oldest of 600 keys still deduped");
   assert.equal(state.admissionIdempotencyOrder!.length, 600);
 });
+
+test("COS-825 full ring keeps FIFO eviction and dedup at the 4096 cap", () => {
+  const state: BufferState = {
+    turns: [],
+    lastExtractionAt: null,
+    extractionCount: 0,
+  };
+  for (let i = 0; i < BUFFER_ADMISSION_IDEMPOTENCY_CAP; i++) {
+    recordBufferedAdmissionIdempotencyKey(state, `k${i}`, 1);
+  }
+  const order = state.admissionIdempotencyOrder!;
+  assert.equal(order.length, BUFFER_ADMISSION_IDEMPOTENCY_CAP);
+  assert.equal(order[0], "k0");
+
+  // Same key again: dedup (no re-push, no eviction), turn count refreshed.
+  recordBufferedAdmissionIdempotencyKey(state, "k4095", 2);
+  assert.equal(order.length, BUFFER_ADMISSION_IDEMPOTENCY_CAP);
+  assert.equal(order[order.length - 1], "k4095");
+  assert.equal(state.admissionIdempotency!["k4095"], 2);
+
+  // One new key evicts exactly the oldest entry.
+  recordBufferedAdmissionIdempotencyKey(state, "k4096", 1);
+  assert.equal(order.length, BUFFER_ADMISSION_IDEMPOTENCY_CAP);
+  assert.equal(order[0], "k1");
+  assert.equal(hasBufferedAdmissionIdempotencyKey(state, "k0"), false);
+  assert.equal(hasBufferedAdmissionIdempotencyKey(state, "k4096"), true);
+  assert.equal(hasBufferedAdmissionIdempotencyKey(state, "k1"), true);
+});
+
+test("COS-825 perf: 10k record calls on a full ring stay well under 1s", () => {
+  const state: BufferState = {
+    turns: [],
+    lastExtractionAt: null,
+    extractionCount: 0,
+  };
+  for (let i = 0; i < BUFFER_ADMISSION_IDEMPOTENCY_CAP; i++) {
+    recordBufferedAdmissionIdempotencyKey(state, `seed${i}`, 1);
+  }
+  const t0 = performance.now();
+  for (let i = 0; i < 10_000; i++) {
+    recordBufferedAdmissionIdempotencyKey(state, `new${i}`, 1);
+  }
+  const ms = performance.now() - t0;
+  assert.ok(
+    ms < 500,
+    `10k record calls on a full ring took ${ms.toFixed(0)}ms — ring reconciliation is not O(n) amortized`,
+  );
+  assert.equal(state.admissionIdempotencyOrder!.length, BUFFER_ADMISSION_IDEMPOTENCY_CAP);
+  assert.equal(hasBufferedAdmissionIdempotencyKey(state, "seed0"), false, "oldest seed evicted");
+  assert.equal(hasBufferedAdmissionIdempotencyKey(state, "new9999"), true, "newest key retained");
+});
+
+test("COS-825 admission idempotency persists at most once per second under steady load", async () => {
+  class AdmissionRateStorage {
+    admissionPersistSaves = 0;
+    private initial: BufferState = { turns: [], lastExtractionAt: null, extractionCount: 0 };
+    async loadBuffer(): Promise<BufferState> {
+      return structuredClone(this.initial);
+    }
+    async saveBuffer(state: BufferState): Promise<void> {
+      this.initial = structuredClone(state);
+    }
+    async saveBufferSession(): Promise<void> {}
+    async saveBufferAdmissionIdempotency(): Promise<void> {
+      this.admissionPersistSaves++;
+    }
+    async deleteBufferSession(): Promise<void> {}
+    isBufferSessionClaimed(): boolean {
+      return false;
+    }
+  }
+
+  const storage = new AdmissionRateStorage();
+  const entries = new Map<string, BufferEntryState>();
+  const peek = (key: string) => entries.get(key);
+  const persistence = new BufferSessionPersistence();
+  let now = 1_000;
+  const clock = () => now;
+  const state: BufferState = {
+    turns: [],
+    lastExtractionAt: null,
+    extractionCount: 0,
+    admissionIdempotency: { "obs-key": 1 },
+  };
+
+  // First persist under steady load writes (never defers a first write).
+  persistence.markAdmissionIdempotencyDirty();
+  const first = await persistence.persist(storage, state, peek, undefined, { now: clock, allowDeferral: true });
+  assert.equal(storage.admissionPersistSaves, 1, "first admission write is immediate");
+  assert.equal(persistence.hasPending(), false);
+
+  // A write less than a second later is rate-limited: dirty stays, retry armed.
+  persistence.markAdmissionIdempotencyDirty();
+  now += 100;
+  const second = await persistence.persist(storage, state, peek, undefined, { now: clock, allowDeferral: true });
+  assert.equal(storage.admissionPersistSaves, 1, "second write within 1s is coalesced");
+  assert.equal(persistence.hasPending(), true, "coalesced write stays pending");
+  assert.ok(
+    second.deferredRetryDelayMs !== undefined && second.deferredRetryDelayMs <= 900,
+    `retry armed for the tail write, got ${second.deferredRetryDelayMs}`,
+  );
+
+  // Past the interval the pending write lands.
+  now += 1_000;
+  await persistence.persist(storage, state, peek, undefined, { now: clock, allowDeferral: true });
+  assert.equal(storage.admissionPersistSaves, 2, "interval elapse lands the pending write");
+  assert.equal(persistence.hasPending(), false);
+
+  // Durability barrier (no allowDeferral) writes immediately despite the rate limit.
+  persistence.markAdmissionIdempotencyDirty();
+  now += 100;
+  await persistence.persist(storage, state, peek, undefined, { now: clock });
+  assert.equal(storage.admissionPersistSaves, 3, "barrier writes bypass the rate limit");
+  assert.equal(persistence.hasPending(), false);
+});
