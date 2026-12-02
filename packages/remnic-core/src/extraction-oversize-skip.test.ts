@@ -1,0 +1,160 @@
+// COS-825: oversize observe-turn extraction skip — decision rule and durable
+// replay log. Skipped turns stay in the transcript store; only LLM extraction
+// is skipped, and every skip is recorded for later replay.
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { parseConfig } from "./config.js";
+import {
+  isOversizeTurnSkipped,
+  oversizeSkipLogPath,
+  recordSkippedOversizeTurns,
+  sampleUnit,
+} from "./extraction-oversize-skip.js";
+import type { BufferTurn, PluginConfig } from "./types.js";
+
+function turn(content: string, overrides: Partial<BufferTurn> = {}): BufferTurn {
+  return { role: "assistant", content, timestamp: "2026-11-19T00:00:00.000Z", ...overrides };
+}
+
+function skipOn(overrides: Record<string, unknown> = {}): PluginConfig {
+  return parseConfig({
+    memoryDir: "/tmp/remnic-oversize-test",
+    extractionOversizeSkipEnabled: true,
+    extractionOversizeMaxChars: 100,
+    ...overrides,
+  });
+}
+
+test("oversize skip: default config never skips (flag off)", () => {
+  const config = parseConfig({ memoryDir: "/tmp/remnic-oversize-test" });
+  const huge = turn("x".repeat(1000));
+  assert.equal(isOversizeTurnSkipped(config, "pi:s1", huge, 0), false);
+});
+
+test("oversize skip: turns at or under the char cap are kept", () => {
+  const config = skipOn();
+  assert.equal(isOversizeTurnSkipped(config, "pi:s1", turn("x".repeat(100)), 0), false);
+  assert.equal(isOversizeTurnSkipped(config, "pi:s1", turn("x".repeat(50)), 0), false);
+});
+
+test("oversize skip: oversized turns skip with sample rate 0", () => {
+  const config = skipOn({ extractionOversizeSampleRate: 0 });
+  assert.equal(isOversizeTurnSkipped(config, "pi:s1", turn("x".repeat(101)), 0), true);
+});
+
+test("oversize skip: sample rate 1 keeps every oversized turn", () => {
+  const config = skipOn({ extractionOversizeSampleRate: 1 });
+  assert.equal(isOversizeTurnSkipped(config, "pi:s1", turn("x".repeat(101)), 0), false);
+  assert.equal(isOversizeTurnSkipped(config, "pi:s2", turn("y".repeat(200)), 3), false);
+});
+
+test("oversize skip: sampling is deterministic per turn identity", () => {
+  const config = skipOn({ extractionOversizeSampleRate: 0.5 });
+  const big = turn("x".repeat(1000));
+  const first = isOversizeTurnSkipped(config, "pi:s1", big, 7);
+  for (let i = 0; i < 20; i += 1) {
+    assert.equal(isOversizeTurnSkipped(config, "pi:s1", big, 7), first, "same turn must decide the same way every time");
+  }
+});
+
+test("oversize skip: sampleUnit is stable and in [0, 1)", () => {
+  assert.equal(sampleUnit("fixed-key"), sampleUnit("fixed-key"));
+  assert.notEqual(sampleUnit("a"), sampleUnit("b"));
+  for (const key of ["a", "pi:s1:2026-11-19T00:00:00.000Z:user:3", "zzz"]) {
+    const unit = sampleUnit(key);
+    assert.ok(unit >= 0 && unit < 1, `sampleUnit(${key}) in [0,1), got ${unit}`);
+  }
+});
+
+test("oversize skip: replay log records required fields for later replay", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-"));
+  try {
+    const config = skipOn();
+    const big = turn("x".repeat(1000));
+    const { dir, count } = await recordSkippedOversizeTurns(memoryDir, config, [
+      { bufferKey: "pi:s1", turn: big, index: 1, writeNamespace: "ns-work" },
+    ]);
+    assert.equal(count, 1);
+    const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
+    const entry = JSON.parse(raw.trim()) as Record<string, unknown>;
+
+    assert.equal(entry.sessionKey, "pi:s1");
+    assert.equal(entry.turnIndex, 1);
+    assert.equal(entry.timestamp, "2026-11-19T00:00:00.000Z");
+    assert.equal(entry.role, "assistant");
+    assert.equal(entry.charLength, 1000);
+    assert.equal(entry.reason, "oversize");
+    assert.equal(entry.oversizeMaxChars, 100);
+    assert.equal(entry.writeNamespace, "ns-work");
+    assert.ok(typeof entry.skippedAt === "string" && entry.skippedAt.length > 0);
+    assert.ok(typeof entry.transcriptPath === "string" && entry.transcriptPath.startsWith(memoryDir));
+    assert.ok(String(entry.transcriptPath).includes("transcripts"));
+    assert.ok(String(entry.transcriptPath).endsWith("2026-11-19.jsonl"));
+    assert.ok(typeof entry.bufferPath === "string" && entry.bufferPath.startsWith(memoryDir));
+    assert.ok(String(entry.bufferPath).includes(path.join("state", "buffer")));
+    assert.equal(dir, path.join(memoryDir, "state", "extraction-skipped"));
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("oversize skip: replay log appends across calls and groups by turn date", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-"));
+  try {
+    const config = skipOn();
+    const first = turn("x".repeat(1000));
+    const nextDay = turn("y".repeat(1000), {
+      timestamp: "2026-11-20T05:00:00.000Z",
+    });
+    await recordSkippedOversizeTurns(memoryDir, config, [
+      { bufferKey: "pi:s1", turn: first, index: 0 },
+    ]);
+    await recordSkippedOversizeTurns(memoryDir, config, [
+      { bufferKey: "pi:s1", turn: nextDay, index: 1 },
+    ]);
+
+    const dayOne = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
+    const dayTwo = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-20"), "utf-8");
+    assert.equal(dayOne.trim().split("\n").length, 1);
+    assert.equal(dayTwo.trim().split("\n").length, 1);
+    assert.equal((JSON.parse(dayTwo) as Record<string, unknown>).timestamp, "2026-11-20T05:00:00.000Z");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("oversize skip: no records means no log write", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-"));
+  try {
+    const config = skipOn();
+    const { count } = await recordSkippedOversizeTurns(memoryDir, config, []);
+    assert.equal(count, 0);
+    await assert.rejects(
+      readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"),
+      /ENOENT/,
+    );
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("oversize skip: log line omits unset namespace/principal pins", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-"));
+  try {
+    const config = skipOn();
+    await recordSkippedOversizeTurns(memoryDir, config, [
+      { bufferKey: "pi:s1", turn: turn("x".repeat(1000)), index: 0 },
+    ]);
+    const entry = JSON.parse(
+      await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"),
+    ) as Record<string, unknown>;
+    assert.ok(!("writeNamespace" in entry));
+    assert.ok(!("principalOverride" in entry));
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});

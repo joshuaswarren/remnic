@@ -1,0 +1,126 @@
+/**
+ * COS-825: oversize observe-turn extraction skip.
+ *
+ * Observe capture floods the extraction LLM: a small share of oversized turns
+ * carries most of the characters (production sample: >6000 chars = 6.4% of
+ * turns / 47.6% of chars), and `extractionCallMaxChars` truncates that content
+ * anyway. When `extractionOversizeSkipEnabled` is on, oversized turns are
+ * excluded from extraction-buffer ADMISSION on the buffered observe path —
+ * transcript/LCM storage is untouched, only LLM extraction skips them — and
+ * every skip is appended to a durable JSONL replay log
+ * (`state/extraction-skipped/YYYY-MM-DD.jsonl`) so the turn can be replayed
+ * later (`remnic extraction replay-skipped`).
+ *
+ * Deterministic sampling keeps a configurable share (`extractionOversizeSampleRate`)
+ * of oversized turns in extraction: the decision is a hash of the turn identity
+ * (fingerprint, or session+timestamp+role+index), stable across restarts.
+ */
+
+import { createHash } from "node:crypto";
+import { appendFile, mkdir } from "node:fs/promises";
+import path from "node:path";
+
+import { sessionStoragePaths } from "./session-identity.js";
+import { bufferSessionFileName } from "./storage/buffer-session-files.js";
+import type { BufferTurn, PluginConfig } from "./types.js";
+
+/** One admission-excluded oversized turn, with the pins needed for later replay. */
+export interface SkippedOversizeTurn {
+  bufferKey: string;
+  turn: BufferTurn;
+  /** Position of the turn within its session batch (id part of the sampling identity). */
+  index: number;
+  writeNamespace?: string;
+  principalOverride?: string;
+}
+
+export interface OversizeSkipLogOutcome {
+  dir: string;
+  count: number;
+}
+
+/** Replay-log file for one UTC day (`state/extraction-skipped/YYYY-MM-DD.jsonl`). */
+export function oversizeSkipLogPath(memoryDir: string, date: string): string {
+  return path.join(memoryDir, "state", "extraction-skipped", `${date}.jsonl`);
+}
+
+/** Maps a turn identity onto [0, 1) deterministically (sha256, top 53 bits). */
+export function sampleUnit(key: string): number {
+  const digest = createHash("sha256").update(key).digest();
+  return Number(digest.readBigUInt64BE(0) >> 11n) / 2 ** 53;
+}
+
+function samplingIdentity(bufferKey: string, turn: BufferTurn, index: number): string {
+  if (typeof turn.turnFingerprint === "string" && turn.turnFingerprint.length > 0) {
+    return turn.turnFingerprint;
+  }
+  return `${bufferKey}:${turn.timestamp}:${turn.role}:${index}`;
+}
+
+/** Narrow gate view of PluginConfig — the extraction-demand flags only. */
+export type OversizeSkipConfig = Pick<
+  PluginConfig,
+  "extractionOversizeSkipEnabled" | "extractionOversizeMaxChars" | "extractionOversizeSampleRate"
+>;
+
+/** True when this observe turn must skip LLM extraction (oversize + not sampled in). */
+export function isOversizeTurnSkipped(
+  oversize: OversizeSkipConfig,
+  bufferKey: string,
+  turn: BufferTurn,
+  index: number,
+): boolean {
+  if (oversize.extractionOversizeSkipEnabled !== true) return false;
+  if (turn.content.length <= oversize.extractionOversizeMaxChars) return false;
+  const rate = oversize.extractionOversizeSampleRate;
+  if (rate > 0 && sampleUnit(samplingIdentity(bufferKey, turn, index)) < rate) return false;
+  return true;
+}
+
+function transcriptPathFor(memoryDir: string, sessionKey: string, date: string): string {
+  const paths = sessionStoragePaths(sessionKey);
+  const dir = typeof paths.dir === "string" && paths.dir.length > 0 ? paths.dir : "";
+  return path.join(memoryDir, "transcripts", dir, `${date}.jsonl`);
+}
+
+/**
+ * Append the skip records to the durable replay log (one file per capture
+ * day; one `appendFile` per file so concurrent ingests interleave whole
+ * lines). The transcript and buffer paths let an operator (or
+ * `remnic extraction replay-skipped`) find the durable copy later.
+ */
+export async function recordSkippedOversizeTurns(
+  memoryDir: string,
+  oversize: OversizeSkipConfig,
+  skipped: readonly SkippedOversizeTurn[],
+): Promise<OversizeSkipLogOutcome> {
+  const dir = path.join(memoryDir, "state", "extraction-skipped");
+  if (skipped.length === 0) return { dir, count: 0 };
+  const linesByDate = new Map<string, string[]>();
+  const skippedAt = new Date().toISOString();
+  for (const { bufferKey, turn, index, writeNamespace, principalOverride } of skipped) {
+    const date = turn.timestamp.slice(0, 10);
+    const entry: Record<string, unknown> = {
+      sessionKey: bufferKey,
+      turnIndex: index,
+      timestamp: turn.timestamp,
+      role: turn.role,
+      charLength: turn.content.length,
+      reason: "oversize",
+      oversizeMaxChars: oversize.extractionOversizeMaxChars,
+      transcriptPath: transcriptPathFor(memoryDir, bufferKey, date),
+      bufferPath: path.join(memoryDir, "state", "buffer", bufferSessionFileName(bufferKey)),
+      skippedAt,
+    };
+    if (writeNamespace !== undefined) entry.writeNamespace = writeNamespace;
+    if (principalOverride !== undefined) entry.principalOverride = principalOverride;
+    const lines = linesByDate.get(date) ?? [];
+    lines.push(JSON.stringify(entry));
+    linesByDate.set(date, lines);
+  }
+  await mkdir(dir, { recursive: true });
+  for (const [date, lines] of linesByDate) {
+    await appendFile(oversizeSkipLogPath(memoryDir, date), `${lines.join("\n")}\n`, "utf-8");
+  }
+  return { dir, count: skipped.length };
+}

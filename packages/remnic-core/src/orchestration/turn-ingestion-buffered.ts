@@ -2,6 +2,8 @@
 
 import { ReplayAdmissionRefusedError, StorageTargetRequiredError } from "../buffer-admission.js";
 import type { BoundedAdmissionRefusal } from "../buffer-add-turns-bounded.js";
+import { isOversizeTurnSkipped, recordSkippedOversizeTurns, type SkippedOversizeTurn } from "../extraction-oversize-skip.js";
+import { log } from "../logger.js";
 import { resolveNamespaceCapabilities } from "../capabilities.js";
 import type { BufferTurn, CodingContext } from "../types.js";
 import type { ResolvedScopeProfilePlan } from "../namespaces/scope-profiles.js";
@@ -38,7 +40,31 @@ export async function ingestReplayBatchBuffered(
     return pinned;
   };
   const admissionKey = options.bufferAdmissionIdempotencyKey?.trim();
-  const batches = [...bySession].map(([bufferKey, sessionTurns]) => ({ bufferKey, turns: sessionTurns.map(pin) }));
+  const pinnedBatches = [...bySession].map(([bufferKey, sessionTurns]) => ({ bufferKey, turns: sessionTurns.map(pin) }));
+  // COS-825: oversized observe turns stay in the transcript store but skip
+  // LLM extraction admission (deterministic sampling may keep a share).
+  const batches: { bufferKey: string; turns: BufferTurn[] }[] = [];
+  const oversizeSkipped: SkippedOversizeTurn[] = [];
+  let oversizeTotal = 0;
+  for (const { bufferKey, turns } of pinnedBatches) {
+    oversizeTotal += turns.length;
+    const kept: BufferTurn[] = [];
+    for (let index = 0; index < turns.length; index += 1) {
+      const turn = turns[index];
+      if (isOversizeTurnSkipped(deps.config, bufferKey, turn, index)) {
+        oversizeSkipped.push({
+          bufferKey,
+          turn,
+          index,
+          writeNamespace: resolvedWriteTarget,
+          ...(options.principalOverride !== undefined ? { principalOverride: options.principalOverride } : {}),
+        });
+        continue;
+      }
+      kept.push(turn);
+    }
+    if (kept.length > 0) batches.push({ bufferKey, turns: kept });
+  }
   let refusal: BoundedAdmissionRefusal | undefined;
   const onRefused = (reason: BoundedAdmissionRefusal): void => {
     refusal = reason;
@@ -50,6 +76,14 @@ export async function ingestReplayBatchBuffered(
   if (outcomes === null) throw replayRefusal(refusal, batches);
 
   await deps.buffer.flushPendingSave({ throwOnFailure: true });
+
+  if (oversizeSkipped.length > 0) {
+    const { dir, count } = await recordSkippedOversizeTurns(deps.config.memoryDir, deps.config, oversizeSkipped);
+    log.info(
+      `extraction oversize skip: ${count}/${oversizeTotal} observe turns skipped from LLM extraction ` +
+        `(>${deps.config.extractionOversizeMaxChars} chars, sampleRate=${deps.config.extractionOversizeSampleRate}); replay log ${dir}`,
+    );
+  }
 
   if (options.archiveLcm !== false && deps.lcmEngine?.enabled) {
     for (const [bufferKey, sessionTurns] of bySession) {

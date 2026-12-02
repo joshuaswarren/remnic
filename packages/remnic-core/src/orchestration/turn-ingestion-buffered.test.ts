@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 import { ReplayAdmissionRefusedError, StorageTargetRequiredError } from "../buffer-admission.js";
 import type { AddTurnOutcome } from "../buffer-types.js";
 import { SmartBuffer } from "../buffer.js";
 import { parseConfig } from "../config.js";
+import { oversizeSkipLogPath } from "../extraction-oversize-skip.js";
 import type { BufferEntryState, BufferState, BufferTurn, PluginConfig } from "../types.js";
 import { ingestReplayBatchBuffered } from "./turn-ingestion-buffered.js";
 import type { TurnIngestionDeps } from "./turn-ingestion.js";
@@ -272,4 +276,161 @@ test("buffered ingest: a new session refused at the session-entry cap keeps the 
       return true;
     },
   );
+});
+
+function extractRows(batches: readonly { bufferKey: string; turns: readonly BufferTurn[] }[]): OutcomeRow[] {
+  return batches.flatMap(({ bufferKey, turns }) =>
+    turns.map((t) => ({
+      bufferKey,
+      turn: t,
+      outcome: { decision: "extract_now", extractionTurns: [t] } satisfies AddTurnOutcome,
+    })),
+  );
+}
+
+async function withTempMemoryDir(run: (memoryDir: string) => Promise<void>): Promise<void> {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-ingest-"));
+  try {
+    await run(memoryDir);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+}
+
+function oversizeConfig(memoryDir: string, overrides: Record<string, unknown> = {}): PluginConfig {
+  return parseConfig({
+    memoryDir,
+    extractionOversizeSkipEnabled: true,
+    extractionOversizeMaxChars: 100,
+    ...overrides,
+  });
+}
+
+test("buffered ingest oversize skip: oversized turn skips extraction admission, stays in transcript archive, and is logged", async () => {
+  await withTempMemoryDir(async (memoryDir) => {
+    const seenBatches: TurnBatch = [];
+    const queuedTurns: readonly BufferTurn[] = [];
+    const observedLcmCounts: number[] = [];
+    // SAFETY: the stub implements only the enabled flag and observeMessages the buffered path calls.
+    const lcmEngine = {
+      enabled: true,
+      observeMessages: async (_bufferKey: string, messages: unknown[]) => {
+        observedLcmCounts.push(messages.length);
+      },
+    } as Deps["lcmEngine"];
+    const { deps } = depsFor({
+      config: oversizeConfig(memoryDir),
+      lcmEngine,
+      buffer: {
+        addTurnsBounded: async (batches) => {
+          seenBatches.push(...batches.map((b) => ({ bufferKey: b.bufferKey, turns: b.turns })));
+          return extractRows(batches);
+        },
+      },
+      queueBufferedExtraction: (async (turns: readonly BufferTurn[]) => {
+        queuedTurns.push(...turns);
+        // SAFETY: the stub narrows the option bag to the fields this test observes.
+      }) as never,
+    });
+
+    const small = turn("small");
+    const huge = { ...turn("x".repeat(1000)), role: "assistant" as const };
+    await ingestReplayBatchBuffered(
+      deps,
+      new Map([["pi:s1", [small, huge]]]),
+      { writeNamespaceOverride: "ns-work" },
+    );
+
+    assert.deepEqual(
+      seenBatches[0]?.turns.map((t) => t.content.length),
+      [5],
+      "only the small turn reaches extraction admission",
+    );
+    assert.deepEqual(observedLcmCounts, [2], "transcript/LCM archive still observes BOTH turns");
+    assert.deepEqual(
+      queuedTurns.map((t) => t.content.length),
+      [5],
+      "extraction queue never receives the oversized turn",
+    );
+
+    const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
+    const entry = JSON.parse(raw.trim()) as Record<string, unknown>;
+    assert.equal(entry.sessionKey, "pi:s1");
+    assert.equal(entry.turnIndex, 1);
+    assert.equal(entry.role, "assistant");
+    assert.equal(entry.charLength, 1000);
+    assert.equal(entry.oversizeMaxChars, 100);
+    assert.equal(entry.writeNamespace, "ns-work");
+    assert.ok(String(entry.transcriptPath).includes("transcripts"));
+    assert.ok(String(entry.bufferPath).includes(path.join("state", "buffer")));
+  });
+});
+
+test("buffered ingest oversize skip: default-off admits oversized turns unchanged and logs nothing", async () => {
+  await withTempMemoryDir(async (memoryDir) => {
+    const seenBatches: TurnBatch = [];
+    const { deps } = depsFor({
+      config: parseConfig({ memoryDir }),
+      buffer: {
+        addTurnsBounded: async (batches) => {
+          seenBatches.push(...batches.map((b) => ({ bufferKey: b.bufferKey, turns: b.turns })));
+          return extractRows(batches);
+        },
+      },
+    });
+
+    await ingestReplayBatchBuffered(
+      deps,
+      new Map([["pi:s1", [turn("small"), turn("x".repeat(1000))]]]),
+      { writeNamespaceOverride: "ns-work" },
+    );
+
+    assert.deepEqual(
+      seenBatches[0]?.turns.map((t) => t.content.length),
+      [5, 1000],
+      "flag off: both turns admitted exactly as before COS-825",
+    );
+    await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"), /ENOENT/);
+  });
+});
+
+test("buffered ingest oversize skip: duplicate admission does not double-log skips", async () => {
+  await withTempMemoryDir(async (memoryDir) => {
+    const { deps } = depsFor({
+      config: oversizeConfig(memoryDir),
+      buffer: { addTurnsBoundedForObserveReplay: async () => "duplicate" },
+    });
+
+    await ingestReplayBatchBuffered(
+      deps,
+      new Map([["pi:s1", [turn("x".repeat(1000))]]]),
+      { writeNamespaceOverride: "ns-work", bufferAdmissionIdempotencyKey: "key-1" },
+    );
+
+    await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"), /ENOENT/);
+  });
+});
+
+test("buffered ingest oversize skip: sample rate 1 admits oversized turns and logs nothing", async () => {
+  await withTempMemoryDir(async (memoryDir) => {
+    const seenBatches: TurnBatch = [];
+    const { deps } = depsFor({
+      config: oversizeConfig(memoryDir, { extractionOversizeSampleRate: 1 }),
+      buffer: {
+        addTurnsBounded: async (batches) => {
+          seenBatches.push(...batches.map((b) => ({ bufferKey: b.bufferKey, turns: b.turns })));
+          return extractRows(batches);
+        },
+      },
+    });
+
+    await ingestReplayBatchBuffered(
+      deps,
+      new Map([["pi:s1", [turn("small"), turn("x".repeat(1000))]]]),
+      { writeNamespaceOverride: "ns-work" },
+    );
+
+    assert.deepEqual(seenBatches[0]?.turns.map((t) => t.content.length), [5, 1000]);
+    await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"), /ENOENT/);
+  });
 });
