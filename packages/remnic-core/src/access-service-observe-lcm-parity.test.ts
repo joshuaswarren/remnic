@@ -1371,7 +1371,7 @@ test("COS-825: one dead flush caller cannot abort a deep queue of observe extrac
   abortController.abort();
   await assert.rejects(
     flushPromise,
-    (error: unknown) => error instanceof Error && error.message === "extraction force-flush aborted",
+    (error) => error instanceof Error && error.message === "extraction force-flush aborted",
   );
   assert.ok(
     queued.every((entry) => entry.signal?.aborted === false),
