@@ -1335,6 +1335,53 @@ test("COS-825: the first flush still preempts the running extraction for its own
   assert.equal((await flushPromise).flushed, true);
 });
 
+test("COS-825: one dead flush caller cannot abort a deep queue of observe extractions", async () => {
+  // SAFETY: { namespacesEnabled: false } is a valid PluginConfig override —
+  // the same single-store shape every other test in this file passes.
+  const probe = makeParityProbe({ namespacesEnabled: false } as Partial<PluginConfig>);
+  const queued: Array<{
+    promise: Promise<void>;
+    signal: AbortSignal | undefined;
+    resolve: () => void;
+  }> = [];
+  probe.orch.ingestReplayBatch = async (_turns, options = {}) => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    queued.push({ promise, signal: options.abortSignal, resolve });
+    options.onExtractionQueued?.(promise);
+  };
+  const service = new EngramAccessService(probe.orch);
+  const sessionKey = "deep-queue-one-cascade";
+
+  // The production failure shape: one force-flush call whose caller times out
+  // used to abort EVERY generation queued under the session (thousands of
+  // `extraction aborted (during_storage)` per call, versus ~2 preemptions,
+  // because preemption kills only the running task while the cancel cascade
+  // killed all queued ones).
+  for (let index = 0; index < 50; index += 1) {
+    await service.observe(observeRequest({ sessionKey, skipExtraction: false }));
+  }
+  assert.equal(queued.length, 50);
+
+  const abortController = new AbortController();
+  const flushPromise = service.extractionForceFlush({
+    sessionKey,
+    abortSignal: abortController.signal,
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  abortController.abort();
+  await assert.rejects(
+    flushPromise,
+    (error: unknown) => error instanceof Error && error.message === "extraction force-flush aborted",
+  );
+  assert.ok(
+    queued.every((entry) => entry.signal?.aborted === false),
+    "no queued generation may be aborted by a dead flush caller",
+  );
+  for (const entry of queued) entry.resolve();
+  await Promise.all(queued.map((entry) => entry.promise));
+  assert.equal((await service.extractionForceFlush({ sessionKey })).flushed, true);
+});
+
 test("#2128: force-flush scope resolution does not overwrite a concurrent observe context", async () => {
   const probe = makeParityProbe(withSelfPolicyPrefix("pi-geek"));
   const service = new EngramAccessService(probe.orch);
