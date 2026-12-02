@@ -613,16 +613,17 @@ export class ObserveOutbox {
    * session, only its first eligible entry — a backed-off head holds back the
    * session's later entries, so their freshness must not trigger drains that
    * can send nothing. Read-only — no mutation, no lock — and the chain stays
-   * resolved when the scan fails.
+   * resolved when the scan fails. `now` is the clock seam for tests;
+   * production uses the wall clock, matching the coalescer.
    */
-  async hasDueEntry(destination?: string): Promise<boolean> {
+  async hasDueEntry(destination?: string, now: () => number = Date.now): Promise<boolean> {
     const run = this.operationChain.then(async () => {
       try {
         await this.refresh();
       } catch {
         // Unreadable files keep the last known view; read-only caller.
       }
-      const nowMs = Date.now();
+      const nowMs = now();
       const seenSessions = new Set<string>();
       const headDue = (entry: ObserveOutboxEntry): boolean => {
         if (!entryEligibleForDestination(entry, destination)) return false;

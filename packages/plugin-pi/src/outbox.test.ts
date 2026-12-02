@@ -1125,6 +1125,10 @@ test("hasDueEntry answers for the next drain: backed-off heads mask fresh same-s
   const filePath = tmpOutboxPath("has-due-heads");
   const outbox = new ObserveOutbox(filePath);
   const baseTime = 1_800_000_000_000;
+  // hasDueEntry reads the SAME controlled clock as the drain: the deadline is
+  // baseTime + 30s (60s Retry-After capped), and the observed time stays
+  // inside it, so the assertions cannot flip with the wall clock.
+  const observeAt = () => baseTime + 29_000;
   await outbox.enqueue({ ...entryInput("backed-off head"), sessionKey: "sess-backed" });
   await outbox.enqueue({ ...entryInput("fresh tail"), sessionKey: "sess-backed" });
   let attempts = 0;
@@ -1133,19 +1137,19 @@ test("hasDueEntry answers for the next drain: backed-off heads mask fresh same-s
       attempts += 1;
       throw new RemnicHttpError(503, "busy", "buffer_admission_refused", 60_000);
     },
-    { jitterRatio: 0, now: () => baseTime }
+    { jitterRatio: 0, now: observeAt }
   );
   assert.equal(attempts, 1, "only the session head was attempted");
 
-  // The head is backed off for 60s; the fresh tail of the SAME session cannot
-  // be delivered, so the coalescer must see nothing due.
+  // The head is backed off past the observed time; the fresh tail of the SAME
+  // session cannot be delivered, so the coalescer must see nothing due.
   assert.equal(
-    await outbox.hasDueEntry(undefined),
+    await outbox.hasDueEntry(undefined, observeAt),
     false,
     "a fresh tail behind a backed-off same-session head does not make the queue due",
   );
 
   // A due head of ANOTHER session does.
   await outbox.enqueue({ ...entryInput("other session"), sessionKey: "sess-other" });
-  assert.equal(await outbox.hasDueEntry(undefined), true, "a due session head makes the queue due");
+  assert.equal(await outbox.hasDueEntry(undefined, observeAt), true, "a due session head makes the queue due");
 });
