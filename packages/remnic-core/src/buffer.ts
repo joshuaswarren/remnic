@@ -252,7 +252,7 @@ export class SmartBuffer {
     reconcile?: { key: string; drained: import("./buffer-turn-helpers.js").DrainedTurnSets },
     opts?: { allowDeferral?: boolean; forceKeys?: ReadonlySet<string> },
   ): Promise<import("./buffer-persistence.js").BufferPersistOutcome> {
-    const outcome = await this.persistence.persist(this.storage, this.state, (key) => this.peekEntry(key) ?? undefined, reconcile, { allowDeferral: opts?.allowDeferral === true });
+    const outcome = await this.persistence.persist(this.storage, this.state, (key) => this.peekEntry(key) ?? undefined, reconcile, { allowDeferral: opts?.allowDeferral === true, forceKeys: opts?.forceKeys });
     const { handedOver, drainedTurns } = outcome;
     // A drain tombstone: the turns the drain extracted leave this copy too,
     // so a stale owner never extracts (or persists) them a second time.

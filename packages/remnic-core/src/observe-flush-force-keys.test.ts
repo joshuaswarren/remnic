@@ -97,3 +97,34 @@ test("COS-825 the observe ingest does not force unrelated deferred sessions", as
   await buffer.save();
   assert.equal(storage.writeCount("big"), 2, "a full barrier flushes the deferred session");
 });
+
+test("COS-825 the observe flush forces a recently-persisted large admitted session", async () => {
+  // The review finding: deferral requires lastPersistedAt, so a never-persisted
+  // admitted session always writes regardless of forceKeys. Admit into a large
+  // session that WAS persisted within the defer interval — the forced path is
+  // the only thing keeping its turns durable before the ack.
+  const state = emptyState();
+  state.entries = { hot: bigEntry() };
+  const storage = new CountingStorage(state);
+  const buffer = new SmartBuffer(
+    parseConfig({ triggerMode: "every_n", bufferMaxTurns: 1_000, bufferSaveDebounceMs: 0 }),
+    storage,
+  );
+
+  await buffer.addTurn("hot", makeTurn("hot", "more")); // first write lands (lastPersistedAt set)
+  await buffer.addTurn("hot", makeTurn("hot", "more")); // large + recent: deferred, stays dirty
+  assert.equal(storage.writeCount("hot"), 1);
+
+  await ingestReplayBatchBuffered(
+    {
+      config: parseConfig({ memoryDir: "/tmp/remnic-observe-flush" }),
+      buffer,
+      lcmEngine: null,
+      queueBufferedExtraction: async () => {},
+    },
+    new Map([["hot", [makeTurn("hot", "more observe turn")]]]),
+    { archiveLcm: false, writeNamespaceOverride: "test-ns" },
+  );
+
+  assert.equal(storage.writeCount("hot"), 2, "the admitted turns of a large recent session are durable before the ack");
+});

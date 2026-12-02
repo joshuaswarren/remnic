@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { statSync } from "node:fs";
 import type { EntityFile, MemoryFile } from "./types.js";
 import { clearQmdRecallCache, qmdRecallCacheSize } from "./qmd-recall-cache.js";
 
@@ -142,18 +141,13 @@ export function updateCacheOnWrite(baseDir: string, memory: MemoryFile, keyId = 
   // MemoryFile into its entry would leak plaintext across the key boundary.
   if (entry && entry.keyId === keyId) {
     entry.memories.set(memory.path, memory);
-    // COS-825: keep the stat snapshot true for the patched file so the
-    // validation path can promote this entry instead of re-reading. A failed
-    // stat drops the snapshot entirely: validation then misses (full re-read)
-    // — never a false pass.
-    if (entry.stats) {
-      try {
-        const st = statSync(memory.path);
-        entry.stats.set(memory.path, { mtimeMs: st.mtimeMs, size: st.size });
-      } catch {
-        entry.stats = undefined;
-      }
-    }
+    // COS-825 review: a peer can rewrite the same path between our content
+    // write and any stat we take, which would let the snapshot vouch the
+    // peer's bytes for our content on every later validation. Drop the
+    // snapshot instead: the entry keeps serving at its current version, and
+    // the next version churn costs the same full re-read as before this
+    // optimization. Never a false pass.
+    entry.stats = undefined;
   }
 }
 

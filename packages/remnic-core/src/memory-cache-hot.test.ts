@@ -162,6 +162,15 @@ test("hot cache: validation entry is keyId-scoped and absent without stats", () 
   clearMemoryCache();
 });
 
+test("hot cache: updateCacheOnWrite drops the stat snapshot (never a false pass)", () => {
+  const dir = "/tmp/remnic-hot-unit-stats-patch";
+  clearMemoryCache();
+  setCachedMemories(dir, [mem("a.md")], 5, "", 0, STATS);
+  updateCacheOnWrite(dir, mem("a.md", "rewritten"), "");
+  assert.equal(getHotCacheEntry(dir, ""), null, "a patched entry carries no snapshot and cannot validate");
+  clearMemoryCache();
+});
+
 test("hot cache: read counters track validated hits vs full scans", () => {
   clearMemoryCache();
   assert.equal(hotCacheReadStats.validatedHits, 0);
