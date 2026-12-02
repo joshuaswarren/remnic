@@ -3359,6 +3359,16 @@
       "types": "./dist/local-llm-helpers.d.ts",
       "remnic-source": "./src/local-llm-helpers.ts",
       "import": "./dist/local-llm-helpers.js"
+    },
+    "./extraction-skip-replay": {
+      "types": "./dist/extraction-skip-replay.d.ts",
+      "remnic-source": "./src/extraction-skip-replay.ts",
+      "import": "./dist/extraction-skip-replay.js"
+    },
+    "./extraction-skip-replay.js": {
+      "types": "./dist/extraction-skip-replay.d.ts",
+      "remnic-source": "./src/extraction-skip-replay.ts",
+      "import": "./dist/extraction-skip-replay.js"
     }
   },
   "files": [

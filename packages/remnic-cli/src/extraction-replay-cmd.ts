@@ -1,0 +1,154 @@
+/**
+ * `remnic extraction replay-skipped` — re-ingest turns the COS-825 oversize
+ * skip excluded from LLM extraction.
+ *
+ * Reads the durable JSONL skip log for one UTC day, recovers each turn's
+ * content from its transcript file (extraction-skip-replay.ts), and re-ingests
+ * through the immediate replay path — which bypasses the oversize skip — so
+ * the turns finally reach extraction. Same out-of-daemon boot as `remnic
+ * buffer drain` / `remnic import`: the caller passes the resolved config and
+ * memory dirs; this process owns extraction.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+
+import {
+  Orchestrator,
+  parseConfig,
+  resolveRemnicConfigRecord,
+} from "@remnic/core";
+import {
+  parseSkipLogLine,
+  recoverSkippedTurns,
+  skipLogDirFor,
+  type ExtractionSkipRecord,
+} from "@remnic/core/extraction-skip-replay.js";
+
+export const EXTRACTION_REPLAY_USAGE =
+  "usage: remnic extraction replay-skipped --date YYYY-MM-DD [--limit N] [--dry-run]";
+
+export interface ExtractionReplayDeps {
+  stdout: (line: string) => void;
+  stderr: (line: string) => void;
+  configPath: string;
+  memoryDir: string;
+}
+
+interface ReplayArgs {
+  date: string;
+  limit?: number;
+  dryRun: boolean;
+}
+
+function parseArgs(argv: readonly string[]): ReplayArgs | null {
+  const args: ReplayArgs = { date: "", dryRun: false };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    const value = argv[index + 1];
+    if (arg === "--date" && value) {
+      args.date = value;
+      index += 1;
+    } else if (arg === "--limit" && value) {
+      const parsed = Number.parseInt(value, 10);
+      if (!Number.isInteger(parsed) || parsed <= 0) return null;
+      args.limit = parsed;
+      index += 1;
+    } else if (arg === "--dry-run") {
+      args.dryRun = true;
+    } else {
+      return null;
+    }
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(args.date)) return null;
+  return args;
+}
+
+function loadRecords(logPath: string): { records: ExtractionSkipRecord[]; malformed: number } {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(logPath, "utf8");
+  } catch {
+    return { records: [], malformed: 0 };
+  }
+  const records: ExtractionSkipRecord[] = [];
+  let malformed = 0;
+  for (const line of raw.split("\n")) {
+    const record = parseSkipLogLine(line);
+    if (record === null) {
+      if (line.trim().length > 0) malformed += 1;
+      continue;
+    }
+    records.push(record);
+  }
+  return { records, malformed };
+}
+
+export async function runExtractionReplay(argv: readonly string[], deps: ExtractionReplayDeps): Promise<number> {
+  const args = parseArgs(argv);
+  if (args === null) {
+    deps.stderr(EXTRACTION_REPLAY_USAGE);
+    return 2;
+  }
+
+  const logPath = path.join(skipLogDirFor(deps.memoryDir), `${args.date}.jsonl`);
+  const { records, malformed } = loadRecords(logPath);
+  if (records.length === 0) {
+    deps.stdout(`no skipped-turn records for ${args.date} at ${logPath}${malformed > 0 ? ` (${malformed} malformed lines ignored)` : ""}`);
+    return 0;
+  }
+  const selected = args.limit === undefined ? records : records.slice(0, args.limit);
+
+  const { turns, unresolved } = await recoverSkippedTurns(selected);
+  deps.stdout(
+    `replay ${args.date}: ${records.length} skipped-turn records, ${turns.length} recovered from transcripts, ${unresolved.length} unresolved, ${malformed} malformed log lines`,
+  );
+  for (const miss of unresolved) {
+    deps.stderr(
+      `unresolved: session=${miss.sessionKey} timestamp=${miss.timestamp} charLength=${miss.charLength} transcript=${miss.transcriptPath}`,
+    );
+  }
+  if (args.dryRun || turns.length === 0) {
+    return unresolved.length > 0 ? 1 : 0;
+  }
+
+  const raw = fs.existsSync(deps.configPath) ? JSON.parse(fs.readFileSync(deps.configPath, "utf8")) : {};
+  const config = parseConfig(resolveRemnicConfigRecord(raw));
+  config.memoryDir = deps.memoryDir;
+  const orchestrator = new Orchestrator(config);
+  await orchestrator.initialize();
+  await orchestrator.deferredReady;
+
+  try {
+    // The skip log can cover several observe scopes in one day; each pinned
+    // namespace must re-ingest as its own batch (one writeNamespaceOverride
+    // per ingest call).
+    const byNamespace = new Map<string, typeof turns>();
+    for (let index = 0; index < turns.length; index += 1) {
+      const namespace = selected[index]?.writeNamespace ?? "";
+      const bucket = byNamespace.get(namespace) ?? [];
+      bucket.push(turns[index]);
+      byNamespace.set(namespace, bucket);
+    }
+    let failures = 0;
+    for (const [namespace, namespaceTurns] of byNamespace) {
+      try {
+        await orchestrator.ingestReplayBatch(namespaceTurns, {
+          extractionMode: "immediate",
+          archiveLcm: false,
+          ...(namespace.length > 0 ? { writeNamespaceOverride: namespace } : {}),
+          ...(selected.find((r) => r.writeNamespace === namespace)?.principalOverride
+            ? { principalOverride: selected.find((r) => r.writeNamespace === namespace)?.principalOverride }
+            : {}),
+        });
+        deps.stdout(`reingested ${namespaceTurns.length} turns into namespace=${namespace.length > 0 ? namespace : "(default)"}`);
+      } catch (err) {
+        failures += 1;
+        deps.stderr(`reingest failed for namespace=${namespace.length > 0 ? namespace : "(default)"}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return failures > 0 ? 1 : 0;
+  } finally {
+    await orchestrator.destroy().catch(() => {});
+  }
+}

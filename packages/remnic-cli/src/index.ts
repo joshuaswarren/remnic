@@ -188,6 +188,7 @@ import { runMeetingsBinaryCommand } from "./commands/meetings.js"; import { runT
 import { initCliLogger } from "./cli-logger.js";
 import { joinStartupSyncOrWarn } from "./startup-sync-join.js";
 import { BUFFER_DRAIN_USAGE, runBufferDrain } from "./buffer-drain-cmd.js";
+import { EXTRACTION_REPLAY_USAGE, runExtractionReplay } from "./extraction-replay-cmd.js";
 import { runOkfBinaryCommand } from "./commands/okf.js";
 import { runExportOkfBinaryCommand } from "./commands/export-okf.js";
 import { runCodegraphBinaryCommand } from "./commands/codegraph.js";
@@ -479,6 +480,7 @@ type CommandName =
   | "external-wiki"
   | "capsule"
   | "buffer"
+  | "extraction"
   | "offline"
   | "capture"
   | "oauth"
@@ -13226,6 +13228,26 @@ Other:
       break;
     }
 
+    case "extraction": {
+      // `remnic extraction replay-skipped` — re-ingest COS-825 oversize-skipped
+      // observe turns from the durable skip log via their transcripts.
+      const subAction = rest[0] ?? "help";
+      if (subAction !== "replay-skipped") {
+        console.error(subAction === "help" ? EXTRACTION_REPLAY_USAGE : `remnic extraction: unknown subcommand: ${subAction}`);
+        if (subAction !== "help") console.error(EXTRACTION_REPLAY_USAGE);
+        if (subAction !== "help") process.exit(2);
+        break;
+      }
+      const exitCode = await runExtractionReplay(rest.slice(1), {
+        stdout: (line) => console.log(line),
+        stderr: (line) => console.error(line),
+        configPath: resolveConfigPath(),
+        memoryDir: resolveMemoryDir(),
+      });
+      if (exitCode !== 0) process.exit(exitCode);
+      break;
+    }
+
     case "capsule": {
       // `remnic capsule fork <source-archive> --target <root> --fork-id <id>`
       // Issue #676 PR 4/6: formalise fork semantics — lineage breadcrumb +
@@ -13493,6 +13515,9 @@ Usage:
     forks/<fork-id>/lineage.json (issue #676 PR 4/6).
   remnic capsule lineage --fork-id <id> --root <dir>
     Print the fork lineage breadcrumb for a given fork id.
+  remnic extraction replay-skipped --date YYYY-MM-DD [--limit N] [--dry-run]
+    Re-ingest observe turns the oversize skip (COS-825) excluded from LLM
+    extraction, recovering content from the transcript store.
 
 Options:
   --json    Output in JSON format

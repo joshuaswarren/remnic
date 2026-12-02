@@ -111,6 +111,7 @@ const DOCUMENTED_COMMANDS = [
   "meetings",
   "location",
   "capsule",
+  "extraction",
   "offline",
   "oauth",
  ] as const;
@@ -197,6 +198,7 @@ test("every recognised command dispatches to its own handler, not the banner", a
     "import-lossless-claw": ["import-lossless-claw", "--help"],
     "action-confidence": ["action-confidence"],
     capsule: ["capsule"],
+    extraction: ["extraction"],
     offline: ["offline", "status"],
     location: ["location", "--help"],
     oauth: ["oauth", "--help"],
