@@ -8,22 +8,7 @@
  */
 
 import { coerceBool, coerceNumber } from "./connectors/coerce.js";
-
-export interface ExtractionDemandConfig {
-  // v2.4 Extended hourly summaries (default off) — relocated from config.ts.
-  hourlySummariesExtendedEnabled: boolean;
-  hourlySummariesIncludeToolStats: boolean;
-  hourlySummariesIncludeSystemMessages: boolean;
-  hourlySummariesMaxTurnsPerRun: number;
-  /** Hours between hourly-summary runs; the summary window spans the whole interval (1 = pre-COS-825). */
-  hourlySummaryIntervalHours: number;
-  /** Skip extraction (not storage) for observe turns longer than extractionOversizeMaxChars. */
-  extractionOversizeSkipEnabled: boolean;
-  /** Char threshold above which an observe turn counts as oversized. */
-  extractionOversizeMaxChars: number;
-  /** 0..1 share of oversized turns deterministically kept in extraction; 0 skips all. */
-  extractionOversizeSampleRate: number;
-}
+import type { ExtractionDemandConfig } from "./extraction-span-config.js";
 
 /**
  * Raw config surface handed to delegated parsers by parseConfig. Fields are
