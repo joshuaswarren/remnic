@@ -24,22 +24,39 @@ import type { ReplayTurn } from "./replay/types.js";
  * extraction-oversize-skip.ts). The five fields the recovery needs are
  * required; the writer's forensic extras stay optional so older logs parse.
  */
-const SkipRecordSchema = z.object({
-  sessionKey: z.string(),
-  turnIndex: z.number(),
-  timestamp: z.string(),
-  role: z.string(),
-  charLength: z.number(),
-  transcriptPath: z.string(),
-  bufferPath: z.string().optional(),
-  skippedAt: z.string().optional(),
-  reason: z.string().optional(),
-  oversizeMaxChars: z.number().optional(),
-  writeNamespace: z.string().optional(),
-  principalOverride: z.string().optional(),
-  transcriptSessionKey: z.string().optional(),
-  contentFingerprint: z.string().optional(),
-});
+const SkipRecordSchema = z
+  .object({
+    sessionKey: z.string().optional(),
+    turnIndex: z.number().optional(),
+    timestamp: z.string().optional(),
+    role: z.string().optional(),
+    charLength: z.number().optional(),
+    transcriptPath: z.string().optional(),
+    bufferPath: z.string().optional(),
+    skippedAt: z.string().optional(),
+    reason: z.string().optional(),
+    oversizeMaxChars: z.number().optional(),
+    writeNamespace: z.string().optional(),
+    principalOverride: z.string().optional(),
+    transcriptSessionKey: z.string().optional(),
+    contentFingerprint: z.string().optional(),
+  })
+  // Two ledger line kinds: an oversize skip record (identity fields + where
+  // the durable copy lives) and a replay completion marker (fingerprint +
+  // when). Anything else is malformed.
+  .refine(
+    (record) => {
+      if (record.reason === "replayed") return record.contentFingerprint !== undefined;
+      return (
+        record.sessionKey !== undefined &&
+        record.timestamp !== undefined &&
+        record.role !== undefined &&
+        record.charLength !== undefined &&
+        record.transcriptPath !== undefined
+      );
+    },
+    { message: "line is neither an oversize record nor a replayed marker" },
+  );
 
 export type ExtractionSkipRecord = z.infer<typeof SkipRecordSchema>;
 
@@ -112,6 +129,10 @@ export async function recoverSkippedTurns(
       alreadyReplayed.push(record);
       continue;
     }
+    if (record.transcriptPath === undefined) {
+      unresolved.push(record);
+      continue;
+    }
     // The transcript dedupes identical (session, role, content) appends, so
     // one line can stand for several logged records — replay it once. The
     // fingerprint is consumed only on SUCCESS: a record that fails to resolve
@@ -153,15 +174,24 @@ export async function recoverSkippedTurns(
       continue;
     }
     seenFingerprints.add(record.contentFingerprint);
+    // SAFETY: the ledger refine validated oversize records carry these exact
+    // identity fields; the assertion only restates that guarantee for TS.
+    const identity = record as {
+      sessionKey: string;
+      timestamp: string;
+      role: string;
+      charLength: number;
+      transcriptPath: string;
+    };
     recovered.push({
       record,
       turn: {
         source: "openclaw",
         role: record.role === "user" ? "user" : "assistant",
         content: match.content,
-        timestamp: record.timestamp,
-        sessionKey: record.sessionKey,
-        sourceValidAt: record.timestamp,
+        timestamp: identity.timestamp,
+        sessionKey: identity.sessionKey,
+        sourceValidAt: identity.timestamp,
       },
     });
   }
