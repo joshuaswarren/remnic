@@ -26,55 +26,88 @@ export interface ExtractionDemandConfig {
 }
 
 /**
+ * Raw config surface handed to delegated parsers by parseConfig. Fields are
+ * explicitly unknown: this interface IS the parsing boundary for the keys it
+ * names.
+ */
+interface RawConfig {
+  hourlySummariesExtendedEnabled?: unknown;
+  hourlySummariesIncludeToolStats?: unknown;
+  hourlySummariesIncludeSystemMessages?: unknown;
+  hourlySummariesMaxTurnsPerRun?: unknown;
+  hourlySummaryIntervalHours?: unknown;
+  extractionOversizeSkipEnabled?: unknown;
+  extractionOversizeMaxChars?: unknown;
+  extractionOversizeSampleRate?: unknown;
+}
+
+/**
  * Cadences the cron hour-step representation can implement uniformly: the
- * step must divide 24, or the schedule wraps — a step of 5 fires at hours
- * 0, 5, 10, 15, 20 and then 0, a 4h gap that would overlap 5h summary
- * windows. Multi-day cadences need an elapsed-time scheduler and are
- * deliberately out of scope.
+ * step must divide 24 — a step of 5 fires at hours 0, 5, 10, 15, 20 and then
+ * 0, a 4h gap that would overlap 5h summary windows. Multi-day cadences need
+ * an elapsed-time scheduler and are deliberately out of scope.
  */
 const ALLOWED_CADENCE_HOURS = [1, 2, 3, 4, 6, 8, 12, 24];
 
-function parseIntervalHours(value: unknown): number {
-  if (value === undefined || value === null) return 1;
-  const coerced = coerceNumber(value);
-  if (coerced === undefined || !ALLOWED_CADENCE_HOURS.includes(coerced)) {
+function intervalHoursFrom(cfg: RawConfig): number {
+  if (cfg.hourlySummaryIntervalHours === undefined || cfg.hourlySummaryIntervalHours === null) return 1;
+  const coerced = coerceNumber(cfg.hourlySummaryIntervalHours);
+  const allowed = ALLOWED_CADENCE_HOURS.find((hour) => hour === coerced);
+  if (allowed === undefined) {
     throw new Error(
-      `hourlySummaryIntervalHours must be one of 1, 2, 3, 4, 6, 8, 12 or 24 (the cron hour step must divide the day for a uniform window); got ${JSON.stringify(value)}`,
+      `hourlySummaryIntervalHours must be one of 1, 2, 3, 4, 6, 8, 12 or 24 (the cron hour step must divide the day for a uniform window); got ${JSON.stringify(cfg.hourlySummaryIntervalHours)}`,
     );
   }
-  return coerced;
+  return allowed;
 }
 
-function parsePositiveIntegerField(value: unknown, keyName: string): number | undefined {
-  if (value === undefined || value === null) return undefined;
-  const coerced = coerceNumber(value);
-  if (coerced === undefined || !Number.isFinite(coerced) || !Number.isInteger(coerced) || coerced <= 0) {
-    throw new Error(`${keyName} must be a positive integer; got ${JSON.stringify(value)}`);
+function maxTurnsPerRunFrom(cfg: RawConfig): number {
+  const coerced = coerceNumber(cfg.hourlySummariesMaxTurnsPerRun);
+  // Equality with the coerced value keeps the moved config.ts semantics: a
+  // real number (any finite one) is honored, anything else — including a
+  // numeric string — falls back to 200 silently.
+  return coerced !== undefined && coerced === cfg.hourlySummariesMaxTurnsPerRun ? coerced : 200;
+}
+
+function positiveIntFrom(cfg: RawConfig, key: "extractionOversizeMaxChars"): number | undefined {
+  const raw = cfg[key];
+  if (raw === undefined || raw === null) return undefined;
+  const coerced = coerceNumber(raw);
+  // Identity against the raw value keeps the original "must be a number"
+  // semantics: a numeric string coerces but never equals its raw form.
+  if (coerced === undefined || !Number.isInteger(coerced) || coerced <= 0 || coerced !== raw) {
+    throw new Error(`${key} must be a positive integer; got ${JSON.stringify(raw)}`);
   }
   return coerced;
 }
 
-function parseUnitInterval(value: unknown, keyName: string): number | undefined {
-  if (value === undefined || value === null) return undefined;
-  const coerced = coerceNumber(value);
-  if (coerced === undefined || !Number.isFinite(coerced) || coerced < 0 || coerced > 1) {
-    throw new Error(`${keyName} must be a number between 0 and 1; got ${JSON.stringify(value)}`);
+function unitIntervalFrom(cfg: RawConfig, key: "extractionOversizeSampleRate"): number | undefined {
+  const raw = cfg[key];
+  if (raw === undefined || raw === null) return undefined;
+  const coerced = coerceNumber(raw);
+  // Same identity check as positiveIntFrom: numeric strings are rejected,
+  // not silently reinterpreted.
+  if (coerced === undefined || coerced < 0 || coerced > 1 || coerced !== raw) {
+    throw new Error(`${key} must be a number between 0 and 1; got ${JSON.stringify(raw)}`);
   }
   return coerced;
 }
 
-export function parseExtractionDemandConfig(cfg: Record<string, unknown>): ExtractionDemandConfig {
+export function parseExtractionDemandConfig(cfg: RawConfig): ExtractionDemandConfig {
   return {
-    hourlySummariesExtendedEnabled: cfg.hourlySummariesExtendedEnabled === true,
-    hourlySummariesIncludeToolStats: cfg.hourlySummariesIncludeToolStats === true,
-    hourlySummariesIncludeSystemMessages: cfg.hourlySummariesIncludeSystemMessages === true,
-    hourlySummariesMaxTurnsPerRun:
-      typeof cfg.hourlySummariesMaxTurnsPerRun === "number" ? cfg.hourlySummariesMaxTurnsPerRun : 200,
-    hourlySummaryIntervalHours: parseIntervalHours(cfg.hourlySummaryIntervalHours),
-    extractionOversizeSkipEnabled: coerceBool(cfg.extractionOversizeSkipEnabled, "extractionOversizeSkipEnabled") === true,
+    hourlySummariesExtendedEnabled:
+      coerceBool(cfg.hourlySummariesExtendedEnabled, "hourlySummariesExtendedEnabled") === true,
+    hourlySummariesIncludeToolStats:
+      coerceBool(cfg.hourlySummariesIncludeToolStats, "hourlySummariesIncludeToolStats") === true,
+    hourlySummariesIncludeSystemMessages:
+      coerceBool(cfg.hourlySummariesIncludeSystemMessages, "hourlySummariesIncludeSystemMessages") === true,
+    hourlySummariesMaxTurnsPerRun: maxTurnsPerRunFrom(cfg),
+    hourlySummaryIntervalHours: intervalHoursFrom(cfg),
+    extractionOversizeSkipEnabled:
+      coerceBool(cfg.extractionOversizeSkipEnabled, "extractionOversizeSkipEnabled") === true,
     extractionOversizeMaxChars:
-      parsePositiveIntegerField(cfg.extractionOversizeMaxChars, "extractionOversizeMaxChars") ?? 6000,
+      positiveIntFrom(cfg, "extractionOversizeMaxChars") ?? 6000,
     extractionOversizeSampleRate:
-      parseUnitInterval(cfg.extractionOversizeSampleRate, "extractionOversizeSampleRate") ?? 0,
+      unitIntervalFrom(cfg, "extractionOversizeSampleRate") ?? 0,
   };
 }

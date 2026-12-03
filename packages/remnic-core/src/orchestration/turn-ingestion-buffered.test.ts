@@ -8,7 +8,7 @@ import { ReplayAdmissionRefusedError, StorageTargetRequiredError } from "../buff
 import type { AddTurnOutcome } from "../buffer-types.js";
 import { SmartBuffer } from "../buffer.js";
 import { parseConfig } from "../config.js";
-import { oversizeSkipLogPath } from "../extraction-oversize-skip.js";
+import { oversizeSkipLogPath, type SkipLogEntry } from "../extraction-oversize-skip.js";
 import type { BufferEntryState, BufferState, BufferTurn, PluginConfig } from "../types.js";
 import { ingestReplayBatchBuffered } from "./turn-ingestion-buffered.js";
 import type { TurnIngestionDeps } from "./turn-ingestion.js";
@@ -278,6 +278,14 @@ test("buffered ingest: a new session refused at the session-entry cap keeps the 
   );
 });
 
+/** Override bag for parseConfig probes in the oversize-skip scenarios. */
+interface ConfigOverrides {
+  transcriptEnabled?: boolean;
+  extractionOversizeSkipEnabled?: boolean;
+  extractionOversizeMaxChars?: number;
+  extractionOversizeSampleRate?: number;
+}
+
 function extractRows(batches: readonly { bufferKey: string; turns: readonly BufferTurn[] }[]): OutcomeRow[] {
   return batches.flatMap(({ bufferKey, turns }) =>
     turns.map((t) => ({
@@ -297,7 +305,7 @@ async function withTempMemoryDir(run: (memoryDir: string) => Promise<void>): Pro
   }
 }
 
-function oversizeConfig(memoryDir: string, overrides: Record<string, unknown> = {}): PluginConfig {
+function oversizeConfig(memoryDir: string, overrides: ConfigOverrides = {}): PluginConfig {
   return parseConfig({
     memoryDir,
     transcriptEnabled: true,
@@ -309,8 +317,8 @@ function oversizeConfig(memoryDir: string, overrides: Record<string, unknown> = 
 
 test("buffered ingest oversize skip: oversized turn skips extraction admission, stays in transcript archive, and is logged", async () => {
   await withTempMemoryDir(async (memoryDir) => {
-    const seenBatches: TurnBatch = [];
-    const queuedTurns: readonly BufferTurn[] = [];
+    const seenBatches: { bufferKey: string; turns: readonly BufferTurn[] }[] = [];
+    const queuedTurns: BufferTurn[] = [];
     const observedLcmCounts: number[] = [];
     // SAFETY: the stub implements only the enabled flag and observeMessages the buffered path calls.
     const lcmEngine = {
@@ -336,9 +344,9 @@ test("buffered ingest oversize skip: oversized turn skips extraction admission, 
           return extractRows(batches);
         },
       },
+      // SAFETY: the stub narrows the option bag to the fields this test observes.
       queueBufferedExtraction: (async (turns: readonly BufferTurn[]) => {
         queuedTurns.push(...turns);
-        // SAFETY: the stub narrows the option bag to the fields this test observes.
       }) as never,
     });
 
@@ -364,15 +372,16 @@ test("buffered ingest oversize skip: oversized turn skips extraction admission, 
     assert.equal(logExistedAtAdmission, true, "skip record durable before admission recorded the idempotency key");
 
     const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
-    const entry = JSON.parse(raw.trim()) as Record<string, unknown>;
+    // SAFETY: the writer emits exactly one JSON object per line; assertions pin its fields.
+    const entry = JSON.parse(raw.trim()) as SkipLogEntry;
     assert.equal(entry.sessionKey, "pi:s1");
     assert.equal(entry.turnIndex, 1);
     assert.equal(entry.role, "assistant");
     assert.equal(entry.charLength, 1000);
     assert.equal(entry.oversizeMaxChars, 100);
     assert.equal(entry.writeNamespace, "ns-work");
-    assert.ok(typeof entry.transcriptSessionKey === "string" && entry.transcriptSessionKey.length > 0);
-    assert.ok(typeof entry.contentFingerprint === "string" && entry.contentFingerprint.length === 64);
+    assert.ok(entry.transcriptSessionKey !== undefined && entry.transcriptSessionKey.length > 0);
+    assert.ok(entry.contentFingerprint !== undefined && entry.contentFingerprint.length === 64);
     assert.ok(String(entry.transcriptPath).includes("transcripts"));
     assert.ok(String(entry.bufferPath).includes(path.join("state", "buffer")));
   });
@@ -380,7 +389,7 @@ test("buffered ingest oversize skip: oversized turn skips extraction admission, 
 
 test("buffered ingest oversize skip: default-off admits oversized turns unchanged and logs nothing", async () => {
   await withTempMemoryDir(async (memoryDir) => {
-    const seenBatches: TurnBatch = [];
+    const seenBatches: { bufferKey: string; turns: readonly BufferTurn[] }[] = [];
     const { deps } = depsFor({
       config: parseConfig({ memoryDir }),
       buffer: {
@@ -429,7 +438,7 @@ test("buffered ingest oversize skip: duplicate admission does not double-log ski
 
 test("buffered ingest oversize skip: without transcript persistence oversized turns are admitted (no durable copy, no skip)", async () => {
   await withTempMemoryDir(async (memoryDir) => {
-    const seenBatches: TurnBatch = [];
+    const seenBatches: { bufferKey: string; turns: readonly BufferTurn[] }[] = [];
     const { deps } = depsFor({
       config: oversizeConfig(memoryDir, { transcriptEnabled: false }),
       buffer: {
@@ -457,7 +466,7 @@ test("buffered ingest oversize skip: without transcript persistence oversized tu
 
 test("buffered ingest oversize skip: sample rate 1 admits oversized turns and logs nothing", async () => {
   await withTempMemoryDir(async (memoryDir) => {
-    const seenBatches: TurnBatch = [];
+    const seenBatches: { bufferKey: string; turns: readonly BufferTurn[] }[] = [];
     const { deps } = depsFor({
       config: oversizeConfig(memoryDir, { extractionOversizeSampleRate: 1 }),
       buffer: {

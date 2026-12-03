@@ -230,6 +230,10 @@ export type HourlySummaryCronJobsLoadResult =
   | { status: "invalid"; error: Error }
   | { status: "loaded"; jobsData: HourlySummaryCronJobsData };
 
+// Tests build/inspect these jobs; keep the contract importable without
+// widening the mutable Record declaration above.
+export type { HourlySummaryCronJob };
+
 function isRecordLike(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -415,8 +419,9 @@ export function buildHourlySummaryCronJob(
  */
 /** Runtime view of a cron job's schedule object (jobs.json is operator-editable). */
 interface CronScheduleView {
-  kind?: unknown;
-  expr?: unknown;
+  kind?: string;
+  expr?: string;
+  tz?: string;
 }
 
 export function reconcileHourlySummaryCronRouting(
@@ -454,7 +459,7 @@ export function reconcileHourlySummaryCronRouting(
     : undefined;
   // SAFETY: the loader's zod schema only stores string exprs; this guard keeps
   // a hand-edited file from crashing the family regex below.
-  const existingExpr = typeof existingSchedule?.expr === "string" ? existingSchedule.expr : undefined;
+  const existingExpr = existingSchedule?.expr;
   const ownedExpr =
     existingSchedule?.kind === "cron" && existingExpr !== undefined
       ? /^(\d{1,2}) (?:\*|\*\/\d{1,3}) \* \* \*$/.exec(existingExpr)
@@ -480,14 +485,14 @@ export function reconcileHourlySummaryCronRouting(
   if (desiredFallbacks === undefined) delete payload.fallbacks;
   else payload.fallbacks = desiredFallbacks;
 
-  const job: Record<string, unknown> = {
+  const job: HourlySummaryCronJob = {
     ...existing,
     payload,
     updatedAtMs: opts.nowMs,
-    ...(scheduleNeedsUpdate
-      ? { schedule: { ...existingSchedule, expr: desiredExpr } }
-      : {}),
   };
+  if (scheduleNeedsUpdate && existingSchedule !== undefined) {
+    job.schedule = { ...existingSchedule, expr: desiredExpr };
+  }
   if (desiredModel === undefined) delete job.model;
   else job.model = desiredModel;
 

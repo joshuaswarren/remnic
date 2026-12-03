@@ -13,6 +13,7 @@ import {
   oversizeSkipLogPath,
   recordSkippedOversizeTurns,
   sampleUnit,
+  type SkipLogEntry,
 } from "./extraction-oversize-skip.js";
 import type { BufferTurn, PluginConfig } from "./types.js";
 
@@ -20,7 +21,14 @@ function turn(content: string, overrides: Partial<BufferTurn> = {}): BufferTurn 
   return { role: "assistant", content, timestamp: "2026-11-19T00:00:00.000Z", ...overrides };
 }
 
-function skipOn(overrides: Record<string, unknown> = {}): PluginConfig {
+/** Override bag for parseConfig probes in the oversize-skip scenarios. */
+interface ConfigOverrides {
+  extractionOversizeSkipEnabled?: boolean;
+  extractionOversizeMaxChars?: number;
+  extractionOversizeSampleRate?: number;
+}
+
+function skipOn(overrides: ConfigOverrides = {}): PluginConfig {
   return parseConfig({
     memoryDir: "/tmp/remnic-oversize-test",
     extractionOversizeSkipEnabled: true,
@@ -88,7 +96,7 @@ test("oversize skip: replay log records required fields for later replay", async
     assert.equal(count, 1);
     const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
     // SAFETY: the writer emits exactly one JSON object per line; the assertions below pin its fields.
-    const entry = JSON.parse(raw.trim()) as Record<string, unknown>;
+    const entry = JSON.parse(raw.trim()) as SkipLogEntry;
 
     assert.equal(entry.sessionKey, "pi:s1");
     assert.equal(entry.turnIndex, 1);
@@ -100,11 +108,11 @@ test("oversize skip: replay log records required fields for later replay", async
     assert.equal(entry.writeNamespace, "ns-work");
     assert.equal(entry.transcriptSessionKey, "ns-work:pi:s1");
     assert.equal(entry.contentFingerprint, "abc123");
-    assert.ok(typeof entry.skippedAt === "string" && entry.skippedAt.length > 0);
-    assert.ok(typeof entry.transcriptPath === "string" && entry.transcriptPath.startsWith(memoryDir));
+    assert.ok(entry.skippedAt !== undefined && entry.skippedAt.length > 0);
+    assert.ok(entry.transcriptPath !== undefined && entry.transcriptPath.startsWith(memoryDir));
     assert.ok(String(entry.transcriptPath).includes("transcripts"));
     assert.ok(String(entry.transcriptPath).endsWith("2026-11-19.jsonl"));
-    assert.ok(typeof entry.bufferPath === "string" && entry.bufferPath.startsWith(memoryDir));
+    assert.ok(entry.bufferPath !== undefined && entry.bufferPath.startsWith(memoryDir));
     assert.ok(String(entry.bufferPath).includes(path.join("state", "buffer")));
     assert.equal(dir, path.join(memoryDir, "state", "extraction-skipped"));
   } finally {
@@ -132,7 +140,7 @@ test("oversize skip: replay log appends across calls and groups by turn date", a
     assert.equal(dayOne.trim().split("\n").length, 1);
     assert.equal(dayTwo.trim().split("\n").length, 1);
     // SAFETY: single-line JSONL written by the test one step above.
-    assert.equal((JSON.parse(dayTwo) as Record<string, unknown>).timestamp, "2026-11-20T05:00:00.000Z");
+    assert.equal((JSON.parse(dayTwo) as SkipLogEntry).timestamp, "2026-11-20T05:00:00.000Z");
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }
@@ -183,7 +191,7 @@ test("oversize skip: log line omits unset namespace/principal pins", async () =>
     // SAFETY: single-line JSONL written by this test one step above.
     const entry = JSON.parse(
       await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"),
-    ) as Record<string, unknown>;
+    ) as SkipLogEntry;
     assert.ok(!("writeNamespace" in entry));
     assert.ok(!("principalOverride" in entry));
   } finally {

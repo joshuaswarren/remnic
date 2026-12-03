@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { parseConfig } from "@remnic/core/config";
+import type { HourlySummaryCronJob } from "../src/index.js";
 import {
   buildHourlySummaryCronJob,
   loadHourlySummaryCronJobsData,
@@ -38,6 +39,18 @@ function staleExistingJob(
     state: {},
     ...overrides,
   };
+}
+
+interface JobSchedule {
+  expr?: string;
+  kind?: string;
+  tz?: string;
+}
+
+function scheduleOf(job: HourlySummaryCronJob): JobSchedule {
+  // SAFETY: buildHourlySummaryCronJob and the reconciler always write a plain
+  // schedule object with string kind/expr/tz; these tests only read those fields.
+  return (job as { schedule?: JobSchedule }).schedule ?? {};
 }
 
 const CRON_OPTS = {
@@ -275,7 +288,7 @@ test("hourly cron job schedules hourly by default", () => {
 
   const job = buildHourlySummaryCronJob(cfg, CRON_OPTS);
 
-  assert.equal((job.schedule as Record<string, unknown>).expr, "17 * * * *");
+  assert.equal(scheduleOf(job).expr, "17 * * * *");
 });
 
 test("hourly cron job steps the cron expression by the configured interval", () => {
@@ -283,7 +296,7 @@ test("hourly cron job steps the cron expression by the configured interval", () 
 
   const job = buildHourlySummaryCronJob(cfg, CRON_OPTS);
 
-  assert.equal((job.schedule as Record<string, unknown>).expr, "17 */4 * * *");
+  assert.equal(scheduleOf(job).expr, "17 */4 * * *");
 });
 
 test("reconcile steps an existing auto-registered schedule to the configured interval", () => {
@@ -293,7 +306,7 @@ test("reconcile steps an existing auto-registered schedule to the configured int
   const { changed, job } = reconcileHourlySummaryCronRouting(existing, cfg, { nowMs: 222 });
 
   assert.equal(changed, true);
-  const schedule = job.schedule as Record<string, unknown>;
+  const schedule = scheduleOf(job);
   assert.equal(schedule.expr, "42 */4 * * *");
   assert.equal(schedule.tz, "America/Chicago", "operator timezone preserved");
 });
@@ -309,7 +322,7 @@ test("reconcile leaves a foreign customized schedule untouched", () => {
   const { changed, job } = reconcileHourlySummaryCronRouting(existing, cfg, { nowMs: 222 });
 
   assert.equal(changed, false);
-  assert.equal((job.schedule as Record<string, unknown>).expr, "42 3 * * 1");
+  assert.equal(scheduleOf(job).expr, "42 3 * * 1");
 });
 
 test("reconcile is a no-op when the schedule already matches the interval", () => {

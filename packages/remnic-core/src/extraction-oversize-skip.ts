@@ -58,7 +58,7 @@ export function sampleUnit(key: string): number {
 }
 
 function samplingIdentity(bufferKey: string, turn: BufferTurn, index: number): string {
-  if (typeof turn.turnFingerprint === "string" && turn.turnFingerprint.length > 0) {
+  if (turn.turnFingerprint !== undefined && turn.turnFingerprint.length > 0) {
     return turn.turnFingerprint;
   }
   return `${bufferKey}:${turn.timestamp}:${turn.role}:${index}`;
@@ -86,12 +86,11 @@ export function isOversizeTurnSkipped(
 
 function transcriptPathFor(memoryDir: string, sessionKey: string, date: string): string {
   const paths = sessionStoragePaths(sessionKey);
-  const dir = typeof paths.dir === "string" && paths.dir.length > 0 ? paths.dir : "";
-  return path.join(memoryDir, "transcripts", dir, `${date}.jsonl`);
+  return path.join(memoryDir, "transcripts", paths.dir, `${date}.jsonl`);
 }
 
 /** The JSONL contract of one skip-log line (parsed by extraction-skip-replay.ts). */
-interface SkipLogEntry {
+export interface SkipLogEntry {
   sessionKey: string;
   turnIndex: number;
   timestamp: string;

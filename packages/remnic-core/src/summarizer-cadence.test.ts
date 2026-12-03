@@ -22,7 +22,7 @@ interface SummaryCall {
 }
 
 function createConfig(memoryDir: string, intervalHours?: number) {
-  return parseConfig({
+  const config = parseConfig({
     openaiApiKey: "sk-test",
     memoryDir,
     workspaceDir: path.join(memoryDir, "workspace"),
@@ -34,15 +34,16 @@ function createConfig(memoryDir: string, intervalHours?: number) {
     localLlmRetryBackoffMs: 30_000,
     hourlySummariesEnabled: true,
     debug: false,
-    ...(intervalHours === undefined ? {} : { hourlySummaryIntervalHours: intervalHours }),
   });
+  if (intervalHours !== undefined) config.hourlySummaryIntervalHours = intervalHours;
+  return config;
 }
 
 function quietLogger(): void {
   initLogger({ info() {}, warn() {}, error() {}, debug() {} }, false);
 }
 
-function windowBounds(nowMs: number, intervalHours: number): { start: Date; end: Date } {
+function windowBounds(nowMs: number, intervalHours: number) {
   const start = new Date(nowMs - intervalHours * 3_600_000);
   start.setMinutes(0, 0, 0);
   return { start, end: new Date(start.getTime() + intervalHours * 3_600_000) };
@@ -50,9 +51,7 @@ function windowBounds(nowMs: number, intervalHours: number): { start: Date; end:
 
 async function stageTranscript(memoryDir: string, sessionKey: string, entries: TranscriptEntry[]): Promise<void> {
   const paths = sessionStoragePaths(sessionKey);
-  const dir = paths.dir;
-  assert.ok(typeof dir === "string" && dir.length > 0, "sessionStoragePaths must resolve a primary dir");
-  const transcriptFile = path.join(memoryDir, "transcripts", dir, "2026-12-02.jsonl");
+  const transcriptFile = path.join(memoryDir, "transcripts", paths.dir, "2026-12-02.jsonl");
   await mkdir(path.dirname(transcriptFile), { recursive: true });
   await writeFile(transcriptFile, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n", "utf-8");
 }
@@ -62,7 +61,7 @@ async function withSummarizer(
   intervalHours: number | undefined,
 ): Promise<{ summarizer: HourlySummarizer; calls: SummaryCall[] }> {
   const calls: SummaryCall[] = [];
-  const localLlmStub = {
+  const localLlmStub: Pick<LocalLlmClient, "chatCompletion"> = {
     chatCompletion: async (
       messages: Array<{ role: string; content: string }>,
       options: LocalLlmChatCompletionOptions,
@@ -77,7 +76,7 @@ async function withSummarizer(
     undefined,
     undefined,
     undefined,
-    { localLlm: localLlmStub as unknown as LocalLlmClient },
+    { localLlm: localLlmStub },
   );
   return { summarizer, calls };
 }

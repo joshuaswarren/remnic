@@ -65,7 +65,13 @@ function parseArgs(argv: readonly string[]): ReplayArgs | null {
   return args;
 }
 
-function loadRecords(logPath: string): { records: ExtractionSkipRecord[]; malformed: number } {
+/** What one day's skip log yielded on disk. */
+interface LoadedSkipLog {
+  records: ExtractionSkipRecord[];
+  malformed: number;
+}
+
+function loadRecords(logPath: string): LoadedSkipLog {
   let raw: string;
   try {
     raw = fs.readFileSync(logPath, "utf8");

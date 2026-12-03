@@ -134,7 +134,6 @@ export function extractDefaultOffGates(source) {
 export function extractDefaultOffGatesFromSurface(surface) {
   const gates = new Set(extractDefaultOffGates(surface.primary));
   for (const source of surface.delegated) {
-    if (typeof source !== "string") continue;
     for (const gate of scanDefaultOffPatternLines(source.split("\n"))) {
       gates.add(gate);
     }

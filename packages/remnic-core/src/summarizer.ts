@@ -175,6 +175,12 @@ export class HourlySummarizer {
     log.info("hourly summarizer initialized");
   }
 
+  private get summaryWindowMs(): number {
+    const configured = this.config.hourlySummaryIntervalHours;
+    const hours = Number.isFinite(configured) && configured > 0 ? configured : 1;
+    return hours * 60 * 60 * 1000;
+  }
+
   private async summarySessionDir(sessionKey: string): Promise<string> {
     return resolveSafeStoragePath(this.summariesDir, encodeStoragePathSegment(sessionKey, "session"));
   }
@@ -352,7 +358,7 @@ Respond with valid JSON matching this schema:
     const hourIso = hourStart.toISOString();
     const startTime = Date.now();
 
-    const hourEnd = new Date(hourStart.getTime() + this.config.hourlySummaryIntervalHours * 60 * 60 * 1000);
+    const hourEnd = new Date(hourStart.getTime() + this.summaryWindowMs);
     let toolCounts: Record<string, number> = {};
     if (this.config.hourlySummariesIncludeToolStats && this.transcript) {
       const uses = await this.transcript.readToolUse(sessionKey, hourStart, hourEnd);
@@ -808,9 +814,11 @@ Respond with valid JSON matching this schema:
 
     for (const sessionKey of sessions) {
       // Calculate the window we want to summarize (the whole cadence interval,
-      // not just the trailing hour — COS-825).
+      // not just the trailing hour — COS-825). Hand-built configs (tests,
+      // legacy hosts) may lack the field; fall back to the 1h default rather
+      // than producing an Invalid Date.
       const now = new Date();
-      const intervalMs = this.config.hourlySummaryIntervalHours * 60 * 60 * 1000;
+      const intervalMs = this.summaryWindowMs;
       const hourStart = new Date(now.getTime() - intervalMs);
       hourStart.setMinutes(0, 0, 0);
       const hourEnd = new Date(hourStart.getTime() + intervalMs);
