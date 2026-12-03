@@ -113,10 +113,14 @@ export function setCachedMemories(
 export function getHotCacheEntry(
   baseDir: string,
   keyId: string,
-): { memories: ReadonlyMap<string, MemoryFile>; stats: HotCacheStatsSnapshot } | null {
+): {
+  memories: ReadonlyMap<string, MemoryFile>;
+  stats: HotCacheStatsSnapshot;
+  loadedAt: number;
+} | null {
   const entry = hotCacheByDir.get(baseDir);
   if (!entry || entry.keyId !== keyId || !entry.stats) return null;
-  return { memories: entry.memories, stats: entry.stats };
+  return { memories: entry.memories, stats: entry.stats, loadedAt: entry.loadedAt };
 }
 
 /**

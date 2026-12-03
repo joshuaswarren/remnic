@@ -688,6 +688,7 @@ export class EntityStore {
 
     try {
       const scanned = await scanEntitiesDir(this.deps, /* warn */ true, options);
+      checkCorpusReadAbort(options);
       // A symlinked/replaced entities root has no readable entries (merged
       // #3207 semantics): resolve empty rather than following it. Within a
       // trusted root, readdir directly so planted entries reach the secure

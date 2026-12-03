@@ -5,6 +5,7 @@ import {
   hotCacheReadStats,
   promoteHotCacheVersion,
   setCachedMemories,
+  type HotCacheStatEntry,
   type HotCacheStatsSnapshot,
 } from "../memory-cache.js";
 import type { MemoryFile } from "../types.js";
@@ -45,7 +46,7 @@ export async function publishCorpusAfterScan(
   memories: MemoryFile[],
   version: number,
   keyId: string,
-  snapshot: HotCacheStatsSnapshot,
+  snapshot?: HotCacheStatsSnapshot,
 ): Promise<void> {
   hotCacheReadStats.fullScans++;
   if (
@@ -70,26 +71,32 @@ export async function readWithStableStat(
   snapshot: HotCacheStatsSnapshot | undefined,
   read: () => Promise<string>,
 ): Promise<{ raw: string; stat: { mtimeMs: number; size: number } } | null> {
-  let before: { mtimeMs: number; size: number } | undefined;
-  if (snapshot) {
+  if (!snapshot) return { raw: await read(), stat: { mtimeMs: 0, size: 0 } };
+  // One retry when a write straddled the read: the retried read pairs fresh
+  // content with a fresh stat, so the file stays in the corpus instead of
+  // being dropped from recall until the next full scan. A second straddle
+  // skips the file entirely — fail closed (COS-825 review round 4).
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let before: HotCacheStatEntry;
     try {
       const st = await stat(fullPath);
       before = { mtimeMs: st.mtimeMs, size: st.size };
     } catch {
       return null;
     }
+    const raw = await read();
+    try {
+      const st = await stat(fullPath);
+      if (st.mtimeMs === before.mtimeMs && st.size === before.size) {
+        return { raw, stat: before };
+      }
+    } catch {
+      // The file vanished after a successful read: skip it entirely so
+      // validation misses instead of promoting.
+      return null;
+    }
   }
-  const raw = await read();
-  if (!snapshot || !before) return { raw, stat: before ?? { mtimeMs: 0, size: 0 } };
-  try {
-    const st = await stat(fullPath);
-    if (st.mtimeMs !== before.mtimeMs || st.size !== before.size) return null;
-  } catch {
-    // The file vanished after a successful read: skip it entirely so
-    // validation misses instead of promoting.
-    return null;
-  }
-  return { raw, stat: before };
+  return null;
 }
 
 /**
@@ -103,11 +110,17 @@ export async function readWithStableStat(
  * freshness (missing snapshot, unreadable file), returns null.
  */
 export async function serveHotMemoriesValidated(host: HotCacheHost, abortSignal?: AbortSignal): Promise<MemoryFile[] | null> {
+  if (!host.isHotCacheEnabled()) return null;
   const keyId = host.hotCacheKeyId();
   const cached = getCachedMemories(host.dir, host.getMemoryCorpusVersion(), keyId, host.hotCacheTtlMs());
   if (cached !== null) return cached;
   const entry = getHotCacheEntry(host.dir, keyId);
   if (!entry) return null;
+  // The TTL is the recovery bound for edits that preserve size and mtime: an
+  // expired entry is never validated, it forces the full scan that re-arms a
+  // fresh snapshot (COS-825 review round 4).
+  const ttlMs = host.hotCacheTtlMs();
+  if (ttlMs > 0 && Date.now() - entry.loadedAt > ttlMs) return null;
   // A peer write during this walk must not be promoted over: capture the
   // version now and refuse promotion if it moved (the caller's scan path
   // handles the changed corpus instead).
