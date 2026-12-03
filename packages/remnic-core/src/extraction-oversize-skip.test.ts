@@ -80,6 +80,7 @@ test("oversize skip: sampleUnit is stable and in [0, 1)", () => {
 
 test("oversize skip: replay log records required fields for later replay", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-"));
+  const today = new Date().toISOString().slice(0, 10);
   try {
     const config = skipOn();
     const big = turn("x".repeat(1000));
@@ -94,7 +95,7 @@ test("oversize skip: replay log records required fields for later replay", async
       },
     ]);
     assert.equal(count, 1);
-    const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
+    const raw = await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8");
     // SAFETY: the writer emits exactly one JSON object per line; the assertions below pin its fields.
     const entry = JSON.parse(raw.trim()) as SkipLogEntry;
 
@@ -111,7 +112,7 @@ test("oversize skip: replay log records required fields for later replay", async
     assert.ok(entry.skippedAt !== undefined && entry.skippedAt.length > 0);
     assert.ok(entry.transcriptPath !== undefined && entry.transcriptPath.startsWith(memoryDir));
     assert.ok(String(entry.transcriptPath).includes("transcripts"));
-    assert.ok(String(entry.transcriptPath).endsWith("2026-11-19.jsonl"));
+    assert.ok(String(entry.transcriptPath).endsWith(`${today}.jsonl`));
     assert.ok(entry.bufferPath !== undefined && entry.bufferPath.startsWith(memoryDir));
     assert.ok(String(entry.bufferPath).includes(path.join("state", "buffer")));
     assert.equal(dir, path.join(memoryDir, "state", "extraction-skipped"));
@@ -122,6 +123,7 @@ test("oversize skip: replay log records required fields for later replay", async
 
 test("oversize skip: replay log appends across calls and groups by turn date", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-"));
+  const today = new Date().toISOString().slice(0, 10);
   try {
     const config = skipOn();
     const first = turn("x".repeat(1000));
@@ -135,12 +137,13 @@ test("oversize skip: replay log appends across calls and groups by turn date", a
       { bufferKey: "pi:s1", turn: nextDay, index: 1 },
     ]);
 
-    const dayOne = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
-    const dayTwo = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-20"), "utf-8");
-    assert.equal(dayOne.trim().split("\n").length, 1);
-    assert.equal(dayTwo.trim().split("\n").length, 1);
-    // SAFETY: single-line JSONL written by the test one step above.
-    assert.equal((JSON.parse(dayTwo) as SkipLogEntry).timestamp, "2026-11-20T05:00:00.000Z");
+    const dayOne = await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8");
+    // Persist-date partitioning: both records land in today's file (the
+    // durable transcript copy is written when the observe call lands).
+    assert.equal(dayOne.trim().split("\n").length, 2);
+    // SAFETY: single-line JSONL written by the writer this test exercises; the
+    // second line is the second record with its own timestamp.
+    assert.equal((JSON.parse(dayOne.trim().split("\n")[1]) as SkipLogEntry).timestamp, "2026-11-20T05:00:00.000Z");
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }
@@ -148,12 +151,13 @@ test("oversize skip: replay log appends across calls and groups by turn date", a
 
 test("oversize skip: no records means no log write", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-"));
+  const today = new Date().toISOString().slice(0, 10);
   try {
     const config = skipOn();
     const { count } = await recordSkippedOversizeTurns(memoryDir, config, []);
     assert.equal(count, 0);
     await assert.rejects(
-      readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"),
+      readFile(oversizeSkipLogPath(memoryDir, today), "utf-8"),
       /ENOENT/,
     );
   } finally {
@@ -163,6 +167,7 @@ test("oversize skip: no records means no log write", async () => {
 
 test("oversize skip: same-process retry inside the window does not double-log", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-"));
+  const today = new Date().toISOString().slice(0, 10);
   try {
     const config = skipOn();
     const big = turn("x".repeat(1000));
@@ -174,7 +179,7 @@ test("oversize skip: same-process retry inside the window does not double-log", 
     ]);
     assert.equal(first.count, 1);
     assert.equal(second.count, 0, "codex round 2: the retry window suppresses the duplicate line");
-    const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
+    const raw = await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8");
     assert.equal(raw.trim().split("\n").length, 1);
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
@@ -184,6 +189,7 @@ test("oversize skip: same-process retry inside the window does not double-log", 
 test("oversize skip: identical fingerprints in different stores both log (per-store retry window)", async () => {
   const dirA = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-a-"));
   const dirB = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-b-"));
+  const today = new Date().toISOString().slice(0, 10);
   try {
     const config = skipOn();
     const big = turn("x".repeat(1000));
@@ -195,8 +201,9 @@ test("oversize skip: identical fingerprints in different stores both log (per-st
     ]);
     assert.equal(first.count, 1);
     assert.equal(second.count, 1, "coderabbit Major: a different destination store suppresses independently");
-    assert.ok(await readFile(oversizeSkipLogPath(dirA, "2026-11-19"), "utf-8").then(() => true, () => false));
-    assert.ok(await readFile(oversizeSkipLogPath(dirB, "2026-11-19"), "utf-8").then(() => true, () => false));
+    const today = new Date().toISOString().slice(0, 10);
+    assert.ok(await readFile(oversizeSkipLogPath(dirA, today), "utf-8").then(() => true, () => false));
+    assert.ok(await readFile(oversizeSkipLogPath(dirB, today), "utf-8").then(() => true, () => false));
   } finally {
     await rm(dirA, { recursive: true, force: true });
     await rm(dirB, { recursive: true, force: true });
@@ -205,6 +212,7 @@ test("oversize skip: identical fingerprints in different stores both log (per-st
 
 test("oversize skip: log line omits unset namespace/principal pins", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-"));
+  const today = new Date().toISOString().slice(0, 10);
   try {
     const config = skipOn();
     await recordSkippedOversizeTurns(memoryDir, config, [
@@ -212,7 +220,7 @@ test("oversize skip: log line omits unset namespace/principal pins", async () =>
     ]);
     // SAFETY: single-line JSONL written by this test one step above.
     const entry = JSON.parse(
-      await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"),
+      await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8"),
     ) as SkipLogEntry;
     assert.ok(!("writeNamespace" in entry));
     assert.ok(!("principalOverride" in entry));

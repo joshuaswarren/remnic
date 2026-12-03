@@ -13,6 +13,9 @@ import type { BufferEntryState, BufferState, BufferTurn, PluginConfig } from "..
 import { ingestReplayBatchBuffered } from "./turn-ingestion-buffered.js";
 import type { TurnIngestionDeps } from "./turn-ingestion.js";
 
+// Skip records are day-partitioned by persist time; tests read today's file.
+const today = new Date().toISOString().slice(0, 10);
+
 type Deps = Pick<TurnIngestionDeps, "config" | "buffer" | "lcmEngine" | "queueBufferedExtraction">;
 type OutcomeRow = { bufferKey: string; turn: BufferTurn; outcome: AddTurnOutcome };
 type TurnBatch = readonly { bufferKey: string; turns: readonly BufferTurn[] }[];
@@ -341,7 +344,7 @@ test("buffered ingest oversize skip: oversized turn skips extraction admission, 
           // codex round 2: the skip record must be durable BEFORE admission
           // records its idempotency key, or a retry via "duplicate" can
           // never discover the excluded turn.
-          logExistedAtAdmission = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8").then(
+          logExistedAtAdmission = await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8").then(
             () => true,
             () => false,
           );
@@ -375,7 +378,7 @@ test("buffered ingest oversize skip: oversized turn skips extraction admission, 
     );
     assert.equal(logExistedAtAdmission, true, "skip record durable before admission recorded the idempotency key");
 
-    const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
+    const raw = await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8");
     // SAFETY: the writer emits exactly one JSON object per line; assertions pin its fields.
     const entry = JSON.parse(raw.trim()) as SkipLogEntry;
     assert.equal(entry.sessionKey, "pi:s1");
@@ -415,7 +418,7 @@ test("buffered ingest oversize skip: default-off admits oversized turns unchange
       [5, 1000],
       "flag off: both turns admitted exactly as before COS-825",
     );
-    await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"), /ENOENT/);
+    await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, today), "utf-8"), /ENOENT/);
   });
 });
 
@@ -435,7 +438,7 @@ test("buffered ingest oversize skip: duplicate admission does not double-log ski
     // The retry appends BEFORE admission discovers the duplicate (the first
     // attempt's line is deduped by the writer's retry window); either way the
     // record exists exactly once for the replayer.
-    const raw = await readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8");
+    const raw = await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8");
     assert.equal(raw.trim().split("\n").length, 1);
   });
 });
@@ -464,7 +467,7 @@ test("buffered ingest oversize skip: without transcript persistence oversized tu
       [5, 1000],
       "codex P1: skipping without a durable copy would lose the turn entirely",
     );
-    await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"), /ENOENT/);
+    await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, today), "utf-8"), /ENOENT/);
   });
 });
 
@@ -488,6 +491,6 @@ test("buffered ingest oversize skip: sample rate 1 admits oversized turns and lo
     );
 
     assert.deepEqual(seenBatches[0]?.turns.map((t) => t.content.length), [5, 1000]);
-    await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, "2026-11-19"), "utf-8"), /ENOENT/);
+    await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, today), "utf-8"), /ENOENT/);
   });
 });

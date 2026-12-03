@@ -69,14 +69,20 @@ function parseArgs(argv: readonly string[]): ReplayArgs | null {
 interface LoadedSkipLog {
   records: ExtractionSkipRecord[];
   malformed: number;
+  /** Set when the log exists but could not be read (permissions, I/O). */
+  readError?: string;
 }
 
 function loadRecords(logPath: string): LoadedSkipLog {
   let raw: string;
   try {
     raw = fs.readFileSync(logPath, "utf8");
-  } catch {
-    return { records: [], malformed: 0 };
+  } catch (err) {
+    // SAFETY: fs errors carry the POSIX code on the ErrnoException shape; the
+    // guard only reads `code` and tolerates any non-conforming error.
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { records: [], malformed: 0 };
+    return { records: [], malformed: 0, readError: err instanceof Error ? err.message : String(err) };
   }
   const records: ExtractionSkipRecord[] = [];
   let malformed = 0;
@@ -99,7 +105,13 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
   }
 
   const logPath = path.join(skipLogDirFor(deps.memoryDir), `${args.date}.jsonl`);
-  const { records, malformed } = loadRecords(logPath);
+  const { records, malformed, readError } = loadRecords(logPath);
+  if (readError !== undefined) {
+    // A log that exists but cannot be read is NOT an empty log: proceeding
+    // would report a bogus all-clear.
+    deps.stderr(`cannot read ${logPath}: ${readError}`);
+    return 1;
+  }
   if (records.length === 0) {
     deps.stdout(`no skipped-turn records for ${args.date} at ${logPath}${malformed > 0 ? ` (${malformed} malformed lines ignored)` : ""}`);
     return 0;
@@ -129,8 +141,8 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
   try {
     // codex round 4: with namespaces off, an explicit writeNamespaceOverride
     // would silently fall back to the default store and move private content
-    // across namespace boundaries. Reject unavailable pins instead of
-    // re-routing them.
+    // across namespace boundaries. A pin to the DEFAULT namespace routes to
+    // the same store and is safe; foreign pins are rejected instead.
     const namespacesEnabled = config.namespacesEnabled === true;
     const groups = new Map<string, { namespace?: string; principal?: string; turns: RecoveredSkipTurn["turn"][] }>();
     for (const { record, turn } of recovered) {
@@ -141,10 +153,20 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
       group.turns.push(turn);
       groups.set(key, group);
     }
+    // codex round 4b: captureMode=explicit makes ingestReplayBatch silently
+    // drop implicit extraction — replaying here would report success while
+    // extracting nothing. Refuse instead.
+    if (config.captureMode === "explicit") {
+      deps.stderr(
+        "refusing replay: captureMode=explicit suppresses implicit extraction for re-ingested turns; switch the capture mode before replaying skipped turns",
+      );
+      return 1;
+    }
     let failures = 0;
     for (const group of groups.values()) {
       const label = group.namespace ?? "(default)";
-      if (group.namespace !== undefined && !namespacesEnabled) {
+      const foreignPin = group.namespace !== undefined && group.namespace !== config.defaultNamespace;
+      if (foreignPin && !namespacesEnabled) {
         failures += 1;
         deps.stderr(
           `refusing ${group.turns.length} turns pinned to namespace=${group.namespace}: namespaces are disabled in this config; enable them before replay so content keeps its storage routing`,

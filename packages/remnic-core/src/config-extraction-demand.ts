@@ -60,8 +60,9 @@ function positiveIntFrom(cfg: RawConfig, key: "extractionOversizeMaxChars"): num
   const coerced = coerceNumber(raw);
   // Identity against the raw value keeps the original "must be a number"
   // semantics: a numeric string coerces but never equals its raw form.
-  if (coerced === undefined || !Number.isInteger(coerced) || coerced <= 0 || coerced !== raw) {
-    throw new Error(`${key} must be a positive integer; got ${JSON.stringify(raw)}`);
+  // The upper bound matches the manifest constraint (100000).
+  if (coerced === undefined || !Number.isInteger(coerced) || coerced <= 0 || coerced > 100000 || coerced !== raw) {
+    throw new Error(`${key} must be a positive integer up to 100000; got ${JSON.stringify(raw)}`);
   }
   return coerced;
 }

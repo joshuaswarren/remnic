@@ -133,12 +133,28 @@ export function extractDefaultOffGates(source) {
  */
 export function extractDefaultOffGatesFromSurface(surface) {
   const gates = new Set(extractDefaultOffGates(surface.primary));
+  // Delegated sibling parsers are small, reviewed files whose wrapped
+  // `key:`/coerce pairs must count as gates (codex round 4). The parseConfig
+  // body keeps the original single-line scan: its long history of wrapped
+  // constructs predates the registry and is tracked separately.
   for (const source of surface.delegated) {
-    for (const gate of scanDefaultOffPatternLines(source.split("\n"))) {
+    for (const gate of scanDefaultOffPatternLines(joinWrappedKeyLines(source.split("\n")))) {
       gates.add(gate);
     }
   }
   return sortUnique([...gates]);
+}
+
+function joinWrappedKeyLines(lines) {
+  const joined = [];
+  for (const line of lines) {
+    if (joined.length > 0 && /:\s*$/.test(joined[joined.length - 1]) && /^\s*(?:coerceBool|coerceNumber|coerceBooleanLike|cfg\.)/.test(line)) {
+      joined[joined.length - 1] = `${joined[joined.length - 1]} ${line.trim()}`;
+      continue;
+    }
+    joined.push(line);
+  }
+  return joined;
 }
 
 function scanDefaultOffPatternLines(lines) {
@@ -373,7 +389,16 @@ export function evaluateReleaseDiscipline(input) {
       );
     }
   }
-  if (levels.has("stable") && newGates.length > 0) {
+  if (
+    levels.has("stable") &&
+    !levels.has("alpha") &&
+    !levels.has("beta") &&
+    newGates.length > 0
+  ) {
+    // A long-lived branch's diff can carry UNRELATED stable changesets merged
+    // from main alongside an alpha declaration for the new gate; that mixed
+    // case is fine (the branch ships experimental). Fire only when the diff
+    // declares stable ALONE while adding default-off gates.
     violations.push(
       `A changeset declares \`Stability: stable\`, but this diff adds default-off gate(s) ` +
         `${newGates.join(", ")}. Stable work ships default-on; ship it as alpha instead, or graduate ` +

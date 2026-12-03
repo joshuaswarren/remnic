@@ -177,10 +177,19 @@ export function recordSkippedOversizeTurns(
     const appendedByDate = new Map<string, SkippedOversizeTurn[]>();
     const skippedAt = new Date().toISOString();
     const appended: SkippedOversizeTurn[] = [];
+    const batchSeen = new Set<string>();
     for (const record of skipped) {
+      // A batch can carry the same oversized turn twice (client re-POST);
+      // write its record once, keyed by content identity.
+      const batchKey = record.contentFingerprint ?? `${record.bufferKey}:${record.index}`;
+      if (batchSeen.has(batchKey)) continue;
+      batchSeen.add(batchKey);
       if (fingerprintRecentlyLogged(dir, record.contentFingerprint)) continue;
       const { bufferKey, turn, index, writeNamespace, principalOverride, transcriptSessionKey, contentFingerprint } = record;
-      const date = turn.timestamp.slice(0, 10);
+      // The transcript persister rotates files by APPEND date and stamps its
+      // own time, so the durable copy of this turn lives in today's file —
+      // not the capture-timestamp day.
+      const date = skippedAt.slice(0, 10);
       const entry: SkipLogEntry = {
         sessionKey: bufferKey,
         turnIndex: index,
