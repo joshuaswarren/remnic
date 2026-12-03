@@ -1,7 +1,13 @@
 import type { RemnicClient, ObserveMessage, ObserveOptions } from "./client.js";
 import type { RemnicPiConfig } from "./config.js";
 import { hashObservedMessage, toObserveMessage } from "./messages.js";
-import { classifyObserveFailure, type DrainOptions, type ObserveFailureClass, type ObserveOutbox } from "./outbox.js";
+import {
+  classifyObserveFailure,
+  ObserveOutboxLockBusyError,
+  type DrainOptions,
+  type ObserveFailureClass,
+  type ObserveOutbox,
+} from "./outbox.js";
 
 /** Minimal session surface the outbox drain needs. */
 export type OutboxSession = { notify: (message: string, level: "info" | "success" | "warning" | "error") => void };
@@ -110,6 +116,10 @@ export async function drainObserveOutbox(
       observeOptions.timeoutMs = Math.min(config.turnRequestTimeoutMs, STARTUP_DRAIN_ATTEMPT_MS);
     }
     try {
+      // The daemon answers a replayed idempotency key with 202 and
+      // `idempotencyReplay: true` (the capture was already admitted). That is
+      // a DELIVERY, not a failure: resolving here removes the entry, so a
+      // capture admitted on an earlier attempt is never re-queued (COS-825).
       await client.observe(entry.sessionKey, entry.cwd, entry.messages, observeOptions);
       stopReason = undefined;
     } catch (err) {
@@ -155,6 +165,20 @@ export async function drainObserveOutbox(
 const inFlightDrains = new WeakMap<ObserveOutbox, Set<Promise<void>>>();
 
 /**
+ * Drain coalescing (COS-825): every pi process on the host drains the SAME
+ * outbox file after every live observe, so a queued capture was re-sent by
+ * every pane on every turn. A background drain may start at most once per
+ * this window per process — unless an entry is due, which always drains.
+ */
+const DEFAULT_DRAIN_COALESCE_MS = 30_000;
+const lastBackgroundDrainStartAt = new WeakMap<ObserveOutbox, number>();
+
+export type StartObserveOutboxDrainOptions = {
+  /** Coalesce window override (tests). Default 30s. */
+  coalesceMs?: number;
+};
+
+/**
  * Replay queued entries after a successful live observe. The returned promise never rejects;
  * live hooks ignore it (background), shutdown awaits it (`bounded`: no retries or backoff).
  *
@@ -163,7 +187,8 @@ const inFlightDrains = new WeakMap<ObserveOutbox, Set<Promise<void>>>();
  * about 84 s against the host's ~30 s handler window) nor see its failures: a drain
  * problem is reported as an outbox warning and never re-queues the live turns, which
  * the daemon already accepted. `OutboxSession.notify` may throw once the UI is gone,
- * so the report itself is guarded.
+ * so the report itself is guarded. Losing the outbox file lock to another process is
+ * a normal skip (that process is already draining the shared file) and stays silent.
  */
 export function startObserveOutboxDrain(
   session: OutboxSession,
@@ -174,23 +199,46 @@ export function startObserveOutboxDrain(
   liveObservedReplayKeys?: Map<string, number>,
   bounded = false,
   stateForSession?: (sessionKey: string) => OutboxDrainTarget | undefined,
+  options?: StartObserveOutboxDrainOptions,
 ): Promise<void> {
-  const run: Promise<void> = drainObserveOutbox(session, client, config, outbox, observedHashes, liveObservedReplayKeys, bounded, stateForSession)
-    .catch((err: Error) => {
-      try {
-        // The drain only throws Errors (lock timeout, write failure); coerce defensively for the message.
-        session.notify(`Remnic observe outbox drain failed: ${String(err.message ?? err)}`, "warning");
-      } catch {
-        // The session UI is gone; the queue itself is untouched and replays next time.
-      }
-    })
-    .finally(() => {
+  const beginDrain = (): Promise<void> => {
+    lastBackgroundDrainStartAt.set(outbox, Date.now());
+    return drainObserveOutbox(session, client, config, outbox, observedHashes, liveObservedReplayKeys, bounded, stateForSession)
+      .catch((err: Error) => {
+        if (err instanceof ObserveOutboxLockBusyError) return;
+        try {
+          // The drain only throws Errors (write failure, unexpected state); coerce defensively for the message.
+          session.notify(`Remnic observe outbox drain failed: ${String(err.message ?? err)}`, "warning");
+        } catch {
+          // The session UI is gone; the queue itself is untouched and replays next time.
+        }
+      });
+  };
+  // Only BACKGROUND drains coalesce; startup and shutdown replays always run.
+  const coalescingApplies = !bounded && withinDrainCoalesceWindow(outbox, options?.coalesceMs);
+  const run: Promise<void> = (coalescingApplies ? maybeCoalescedDrain(outbox, config, beginDrain) : beginDrain()).finally(
+    () => {
       inFlightDrains.get(outbox)?.delete(run);
-    });
+    },
+  );
   const running = inFlightDrains.get(outbox) ?? new Set<Promise<void>>();
   running.add(run);
   inFlightDrains.set(outbox, running);
   return run;
+}
+
+function withinDrainCoalesceWindow(outbox: ObserveOutbox, coalesceMs = DEFAULT_DRAIN_COALESCE_MS): boolean {
+  if (coalesceMs <= 0) return false;
+  const last = lastBackgroundDrainStartAt.get(outbox);
+  return last !== undefined && Date.now() - last < coalesceMs;
+}
+
+/** Inside the coalesce window: run only when an entry is due; otherwise skip silently. */
+function maybeCoalescedDrain(outbox: ObserveOutbox, config: RemnicPiConfig, beginDrain: () => Promise<void>): Promise<void> {
+  return outbox
+    .hasDueEntry(config.remnicDaemonUrl)
+    .catch(() => true)
+    .then((due) => (due ? beginDrain() : Promise.resolve()));
 }
 
 /** Resolves when every background drain started for this outbox has finished. */

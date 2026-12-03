@@ -363,6 +363,58 @@ test("config with no config file reports it is missing", async () => {
   }
 });
 
+test("config redacts nested secrets in a parsed config file", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-cfg-redact-"));
+  try {
+    await writeFile(
+      path.join(dir, "remnic.config.json"),
+      JSON.stringify({
+        memoryDir: path.join(dir, "memory"),
+        qmdEnabled: true,
+        server: { authToken: "synthetic-server-token", port: 4318 },
+        replicaPeers: {
+          peers: [{ url: "http://peer-one.invalid:9100", token: "synthetic-peer-token" }],
+        },
+        authorName: "kept-author",
+      }),
+      "utf8",
+    );
+    const result = await runCli(["config"], { cwd: dir });
+    assert.equal(result.exitCode, 0);
+    assert.match(result.stdout, /Config: /);
+    assert.equal(result.stdout.includes("synthetic-server-token"), false);
+    assert.equal(result.stdout.includes("synthetic-peer-token"), false);
+    assert.match(result.stdout, /<redacted>/);
+    assert.match(result.stdout, /kept-author/);
+    assert.match(result.stdout, /peer-one\.invalid:9100/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("config redacts secrets when the config file is unparsable", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-cfg-redact-raw-"));
+  try {
+    await writeFile(
+      path.join(dir, "remnic.config.json"),
+      [
+        "{",
+        '  "server": { "authToken": "synthetic-server-token" }, // trailing comment',
+        '  "authorName": "kept-author"',
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    const result = await runCli(["config"], { cwd: dir });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.stdout.includes("synthetic-server-token"), false);
+    assert.match(result.stdout, /<redacted>/);
+    assert.match(result.stdout, /kept-author/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("doctor runs diagnostics and reports the Node.js version check", async () => {
   const result = await runCli(["doctor"]);
   assert.equal(result.exitCode, 0);

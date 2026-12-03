@@ -33,6 +33,7 @@ import { EngramAccessInputError, EngramAccessService } from "./access-service.js
 import { EngramAccessForbiddenError } from "./access-errors.js";
 import { Orchestrator } from "./orchestrator.js";
 import { ExtractionDeadlineError } from "./orchestration/extraction-run.js";
+import { ExtractionQueueCoordinator } from "./orchestration/extraction-queue-coordinator.js";
 import { SessionOwnershipError } from "./orchestration/session-context.js";
 import type { EngramAccessObserveRequest, MemoryScopePlan } from "./access-service.js";
 import {
@@ -656,55 +657,53 @@ test("#2128: a failed observe extraction is consumed after force-flush reports i
   await assert.doesNotReject(() => service.extractionForceFlush({ sessionKey }));
 });
 
-test("#2128: force-flush deadline cancels the pending observe extraction", async () => {
+test("#2128/COS-825: force-flush deadline stops the wait but not the pending observe extraction", async (t) => {
   const probe = makeParityProbe({ namespacesEnabled: false } as Partial<PluginConfig>);
   let extractionSignal: AbortSignal | undefined;
+  const { promise: pendingExtraction, resolve: resolveExtraction } = Promise.withResolvers<void>();
   probe.orch.ingestReplayBatch = async (_turns, options = {}) => {
     extractionSignal = options.abortSignal;
-    const { promise, reject } = Promise.withResolvers<void>();
-    options.abortSignal?.addEventListener(
-      "abort",
-      () => reject(new Error("extraction cancelled")),
-      { once: true },
-    );
-    options.onExtractionQueued?.(promise);
+    options.onExtractionQueued?.(pendingExtraction);
   };
   const service = new EngramAccessService(probe.orch);
-  const sessionKey = "deadline-cancelled-extraction";
+  const sessionKey = "deadline-keeps-extraction";
 
   await service.observe(observeRequest({ sessionKey, skipExtraction: false }));
-  const keepAlive = setInterval(() => {}, 5);
+  // Mocked clock, same reason as the #2206 deadline test below: the flush
+  // deadline is a real unref'd timer in production, and a drained event loop
+  // on a loaded runner can otherwise strand the flush.
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   try {
+    const flush = service.extractionForceFlush({ sessionKey, deadlineMs: 25 });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(25);
     await assert.rejects(
-      service.extractionForceFlush({
-        sessionKey,
-        deadlineMs: 25,
-      }),
+      flush,
       (error: unknown) =>
         error instanceof EngramAccessInputError &&
         error.message.includes("pending_observe_extraction"),
     );
   } finally {
-    clearInterval(keepAlive);
+    t.mock.timers.reset();
   }
-  assert.equal(extractionSignal?.aborted, true);
+  // The queued extraction was accepted by another observe: a flush caller's
+  // own budget expiring must not cancel it (COS-825).
+  assert.equal(extractionSignal?.aborted, false);
+  resolveExtraction();
+  await pendingExtraction;
+  assert.equal((await service.extractionForceFlush({ sessionKey })).flushed, true);
 });
 
-test("#2128: force-flush abort signal cancels the pending observe extraction", async () => {
+test("#2128/COS-825: force-flush abort stops the wait but not the pending observe extraction", async () => {
   const probe = makeParityProbe({ namespacesEnabled: false } as Partial<PluginConfig>);
   let extractionSignal: AbortSignal | undefined;
+  const { promise: pendingExtraction, resolve: resolveExtraction } = Promise.withResolvers<void>();
   probe.orch.ingestReplayBatch = async (_turns, options = {}) => {
     extractionSignal = options.abortSignal;
-    const { promise, reject } = Promise.withResolvers<void>();
-    options.abortSignal?.addEventListener(
-      "abort",
-      () => reject(new Error("extraction cancelled")),
-      { once: true },
-    );
-    options.onExtractionQueued?.(promise);
+    options.onExtractionQueued?.(pendingExtraction);
   };
   const service = new EngramAccessService(probe.orch);
-  const sessionKey = "abort-cancelled-extraction";
+  const sessionKey = "abort-keeps-extraction";
   const abortController = new AbortController();
 
   await service.observe(observeRequest({ sessionKey, skipExtraction: false }));
@@ -718,10 +717,15 @@ test("#2128: force-flush abort signal cancels the pending observe extraction", a
     flushPromise,
     (error: unknown) => error instanceof Error && error.message === "extraction force-flush aborted",
   );
-  assert.equal(extractionSignal?.aborted, true);
+  // The queued extraction belongs to another observe: a disconnecting flush
+  // caller must not cancel it (COS-825).
+  assert.equal(extractionSignal?.aborted, false);
+  resolveExtraction();
+  await pendingExtraction;
+  assert.equal((await service.extractionForceFlush({ sessionKey })).flushed, true);
 });
 
-test("#2128: force-flush abort only cancels the resolved namespace barrier", async () => {
+test("#2128/COS-825: force-flush abort leaves every namespace barrier untouched", async () => {
   const probe = makeParityProbe({
     namespacePolicies: [
       { name: "project-a", readPrincipals: ["pi-geek"], writePrincipals: ["pi-geek"] },
@@ -733,13 +737,8 @@ test("#2128: force-flush abort only cancels the resolved namespace barrier", asy
   probe.orch.ingestReplayBatch = async (_turns, options = {}) => {
     const namespace = options.writeNamespaceOverride ?? "";
     extractionSignals.set(namespace, options.abortSignal);
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const { promise, resolve } = Promise.withResolvers<void>();
     extractionResolvers.set(namespace, resolve);
-    options.abortSignal?.addEventListener(
-      "abort",
-      () => reject(options.abortSignal?.reason ?? new Error("extraction cancelled")),
-      { once: true },
-    );
     options.onExtractionQueued?.(promise);
   };
   const service = new EngramAccessService(probe.orch);
@@ -779,10 +778,18 @@ test("#2128: force-flush abort only cancels the resolved namespace barrier", asy
     flushA,
     (error: unknown) => error instanceof Error && error.message === "extraction force-flush aborted",
   );
-  assert.equal(extractionSignals.get(namespaceA)?.aborted, true);
+  // Neither scope's accepted extraction may be cancelled by the dead caller.
+  assert.equal(extractionSignals.get(namespaceA)?.aborted, false);
   assert.equal(extractionSignals.get(namespaceB)?.aborted, false);
-
+  extractionResolvers.get(namespaceA)?.();
   extractionResolvers.get(namespaceB)?.();
+  await assert.doesNotReject(() =>
+    service.extractionForceFlush({
+      sessionKey,
+      authenticatedPrincipal: "pi-geek",
+      namespace: namespaceA,
+    }),
+  );
   await assert.doesNotReject(() =>
     service.extractionForceFlush({
       sessionKey,
@@ -1055,7 +1062,7 @@ test("#3140: a duration deadline reaches scope resolution and aborts it when it 
   assert.equal(probe.extractionForceFlushCalls.length, 0);
 });
 
-test("#2206: abort during scope resolution cancels pre-resolution observe preparations", async () => {
+test("#2206/COS-825: abort during scope resolution leaves pre-resolution observe preparations intact", async () => {
   const probe = makeParityProbe(withSelfPolicyPrefix("pi-geek"));
   const service = new EngramAccessService(probe.orch);
   const abortController = new AbortController();
@@ -1086,6 +1093,15 @@ test("#2206: abort during scope resolution cancels pre-resolution observe prepar
     signalFlushScopeStarted();
     return new Promise<never>(() => {});
   };
+  probe.orch.ingestReplayBatch = async (turns, options = {}) => {
+    probe.extractionCalls.push({
+      sessionKeys: turns.map((turn) => turn.sessionKey),
+      writeNamespaceOverride: options.writeNamespaceOverride,
+      principalOverride: options.principalOverride,
+      sessionOwnerPrincipal: options.sessionOwnerPrincipal,
+    });
+    options.onExtractionQueued?.(Promise.resolve());
+  };
 
   const observe = service.observe(observeRequest({
     sessionKey: "pi-geek:abort-scope-resolution",
@@ -1106,13 +1122,13 @@ test("#2206: abort during scope resolution cancels pre-resolution observe prepar
   await assert.rejects(flush, /extraction force-flush aborted/);
   releaseObserveScope();
   const response = await observe;
-  // Cancelled preparation aborts only the extraction; the durable capture is
-  // preserved (#3252), so ingest is still called once with nothing queued.
-  assert.equal(response.extractionQueued, false);
+  // The observe's work is its own: a dead flush caller must not cancel its
+  // preparation, so the accepted capture still queues extraction (COS-825).
+  assert.equal(response.extractionQueued, true);
   assert.equal(probe.extractionCalls.length, 1);
 });
 
-test("#2206: scope-resolution deadline cancels preparations by raw projectTag and cwd hints", async (t) => {
+test("#2206/COS-825: scope-resolution deadline leaves raw projectTag and cwd preparations intact", async (t) => {
   // The deadline budget is a real, unref'd timer in production
   // (session-context.ts), so a 1ms wall-clock budget can elapse BEFORE the
   // flush enters the blocked scope stub on a loaded runner (assertion then
@@ -1154,6 +1170,15 @@ test("#2206: scope-resolution deadline cancels preparations by raw projectTag an
       flushScopeStarted = true;
       return new Promise<never>(() => {});
     };
+    probe.orch.ingestReplayBatch = async (turns, options = {}) => {
+      probe.extractionCalls.push({
+        sessionKeys: turns.map((turn) => turn.sessionKey),
+        writeNamespaceOverride: options.writeNamespaceOverride,
+        principalOverride: options.principalOverride,
+        sessionOwnerPrincipal: options.sessionOwnerPrincipal,
+      });
+      options.onExtractionQueued?.(Promise.resolve());
+    };
 
     const observe = service.observe(observeRequest({
       sessionKey: "pi-geek:raw-hint-deadline",
@@ -1186,9 +1211,9 @@ test("#2206: scope-resolution deadline cancels preparations by raw projectTag an
       releaseObserveScope();
     }
     const response = await observe;
-    // Cancelled preparation aborts only the extraction; the durable capture
-    // is preserved (#3252), so ingest is still called once with nothing queued.
-    assert.equal(response.extractionQueued, false);
+    // The flush budget expiring is the flush's problem only: the observe's
+    // preparation survives and its capture still queues extraction (COS-825).
+    assert.equal(response.extractionQueued, true);
     assert.equal(probe.extractionCalls.length, 1);
   }
 });
@@ -1229,52 +1254,6 @@ test("#2128: aborted or expired extraction force-flush never touches a buffer", 
   assert.equal(probe.extractionForceFlushCalls.length, 0);
 });
 
-test("#2128: self-deps wires force-flush cancellation into the observe tracker", async () => {
-  const probe = makeParityProbe(withSelfPolicyPrefix("pi-geek"));
-  const service = new EngramAccessService(probe.orch);
-  const cancellations: Array<{
-    sessionKey: string;
-    principal?: string;
-    namespace?: string;
-  }> = [];
-  const surface = (service as unknown as {
-    accessObserveWriteSurface: {
-      cancelPendingObserveExtractions(
-        sessionKey: string,
-        principal?: string,
-        namespace?: string,
-      ): void;
-    };
-  }).accessObserveWriteSurface;
-  surface.cancelPendingObserveExtractions = (sessionKey, principal, namespace) => {
-    cancellations.push({ sessionKey, principal, namespace });
-  };
-
-  // #3140: a tiny budget elapsing while scope work is blocked still cancels
-  // the pending observe preparations via the same deadline hook.
-  const internals = service as unknown as {
-    resolveMemoryScopePlan: (request: unknown) => Promise<never>;
-  };
-  internals.resolveMemoryScopePlan = async () => new Promise<never>(() => {});
-  await assert.rejects(
-    () =>
-      service.extractionForceFlush({
-        sessionKey: "pi-geek:cancel-hook",
-        namespace: "pi-geek",
-        authenticatedPrincipal: "pi-geek",
-        deadlineMs: 1,
-      }),
-    (error: unknown) =>
-      error instanceof EngramAccessInputError &&
-      error.message === "replay extraction deadline exceeded (scope_resolution)",
-  );
-  assert.deepEqual(cancellations, [{
-    sessionKey: "pi-geek:cancel-hook",
-    principal: "pi-geek",
-    namespace: "pi-geek",
-  }]);
-});
-
 test("#2128: late extraction deadline is surfaced as an access input error", async () => {
   const probe = makeParityProbe(withSelfPolicyPrefix("pi-geek"));
   probe.orch.flushSession = async () => {
@@ -1293,6 +1272,114 @@ test("#2128: late extraction deadline is surfaced as an access input error", asy
       error instanceof EngramAccessInputError &&
       error.message === "replay extraction deadline exceeded (during_extract)",
   );
+});
+
+test("COS-825: a session already preempted once is waited for, not re-preempted, by the next flush", async () => {
+  // SAFETY: { namespacesEnabled: false } is a valid PluginConfig override —
+  // the same single-store shape every other test in this file passes.
+  const probe = makeParityProbe({ namespacesEnabled: false } as Partial<PluginConfig>);
+  const coordinator = new ExtractionQueueCoordinator(2);
+  // The flush's preempt callback reads the coordinator off the orchestrator
+  // stub at runtime; Object.assign avoids narrowing the Orchestrator type.
+  Object.assign(probe.orch, { extractionQueueCoordinator: coordinator });
+  const abortedKeys: string[] = [];
+  const slot = coordinator.registerPreemptSlot("repreempt-guarded");
+  slot.arm(() => void abortedKeys.push("repreempt-guarded"));
+  // An earlier flush already preempted this session's running extraction once;
+  // the slot here stands in for its retry, which must be allowed to finish.
+  coordinator.preemptKeyed("repreempt-guarded");
+  assert.deepEqual(abortedKeys, ["repreempt-guarded"]);
+
+  const { promise: pendingExtraction, resolve: resolveExtraction } = Promise.withResolvers<void>();
+  probe.orch.ingestReplayBatch = async (_turns, options = {}) => {
+    options.onExtractionQueued?.(pendingExtraction);
+  };
+  const service = new EngramAccessService(probe.orch);
+  const sessionKey = "repreempt-guarded";
+  await service.observe(observeRequest({ sessionKey, skipExtraction: false }));
+
+  const flushPromise = service.extractionForceFlush({ sessionKey, deadlineMs: 5000 });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  // The flush's wait admission must not kill the retried generation.
+  assert.deepEqual(abortedKeys, ["repreempt-guarded"]);
+  resolveExtraction();
+  assert.equal((await flushPromise).flushed, true);
+  assert.equal(probe.extractionForceFlushCalls.length, 1);
+});
+
+test("COS-825: the first flush still preempts the running extraction for its own session", async () => {
+  // SAFETY: { namespacesEnabled: false } is a valid PluginConfig override —
+  // the same single-store shape every other test in this file passes.
+  const probe = makeParityProbe({ namespacesEnabled: false } as Partial<PluginConfig>);
+  const coordinator = new ExtractionQueueCoordinator(2);
+  // The flush's preempt callback reads the coordinator off the orchestrator
+  // stub at runtime; Object.assign avoids narrowing the Orchestrator type.
+  Object.assign(probe.orch, { extractionQueueCoordinator: coordinator });
+  const abortedKeys: string[] = [];
+  const slot = coordinator.registerPreemptSlot("first-preempt");
+  slot.arm(() => void abortedKeys.push("first-preempt"));
+
+  const { promise: pendingExtraction, resolve: resolveExtraction } = Promise.withResolvers<void>();
+  probe.orch.ingestReplayBatch = async (_turns, options = {}) => {
+    options.onExtractionQueued?.(pendingExtraction);
+  };
+  const service = new EngramAccessService(probe.orch);
+  const sessionKey = "first-preempt";
+  await service.observe(observeRequest({ sessionKey, skipExtraction: false }));
+
+  const flushPromise = service.extractionForceFlush({ sessionKey, deadlineMs: 5000 });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  // Force-flush priority is kept: the first preemption per session still fires.
+  assert.deepEqual(abortedKeys, ["first-preempt"]);
+  resolveExtraction();
+  assert.equal((await flushPromise).flushed, true);
+});
+
+test("COS-825: one dead flush caller cannot abort a deep queue of observe extractions", async () => {
+  // SAFETY: { namespacesEnabled: false } is a valid PluginConfig override —
+  // the same single-store shape every other test in this file passes.
+  const probe = makeParityProbe({ namespacesEnabled: false } as Partial<PluginConfig>);
+  const queued: Array<{
+    promise: Promise<void>;
+    signal: AbortSignal | undefined;
+    resolve: () => void;
+  }> = [];
+  probe.orch.ingestReplayBatch = async (_turns, options = {}) => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    queued.push({ promise, signal: options.abortSignal, resolve });
+    options.onExtractionQueued?.(promise);
+  };
+  const service = new EngramAccessService(probe.orch);
+  const sessionKey = "deep-queue-one-cascade";
+
+  // The production failure shape: one force-flush call whose caller times out
+  // used to abort EVERY generation queued under the session (thousands of
+  // `extraction aborted (during_storage)` per call, versus ~2 preemptions,
+  // because preemption kills only the running task while the cancel cascade
+  // killed all queued ones).
+  for (let index = 0; index < 50; index += 1) {
+    await service.observe(observeRequest({ sessionKey, skipExtraction: false }));
+  }
+  assert.equal(queued.length, 50);
+
+  const abortController = new AbortController();
+  const flushPromise = service.extractionForceFlush({
+    sessionKey,
+    abortSignal: abortController.signal,
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  abortController.abort();
+  await assert.rejects(
+    flushPromise,
+    (error) => error instanceof Error && error.message === "extraction force-flush aborted",
+  );
+  assert.ok(
+    queued.every((entry) => entry.signal?.aborted === false),
+    "no queued generation may be aborted by a dead flush caller",
+  );
+  for (const entry of queued) entry.resolve();
+  await Promise.all(queued.map((entry) => entry.promise));
+  assert.equal((await service.extractionForceFlush({ sessionKey })).flushed, true);
 });
 
 test("#2128: force-flush scope resolution does not overwrite a concurrent observe context", async () => {

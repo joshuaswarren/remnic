@@ -11,7 +11,7 @@ import type { RemnicPiConfig } from "./config.js";
 import { createRemnicPiExtension, observeMessages } from "./index.js";
 import type { PiApi } from "./index.js";
 import { observedMessageDedupeKey, sessionKeyFromContext, toObserveMessage } from "./messages.js";
-import { drainObserveOutbox, settleObserveOutboxDrain } from "./observe-flow.js";
+import { drainObserveOutbox, settleObserveOutboxDrain, startObserveOutboxDrain } from "./observe-flow.js";
 import { ObserveOutbox } from "./outbox.js";
 
 // ---------------------------------------------------------------------------
@@ -119,10 +119,10 @@ test("a live observe returns without waiting for a refused queued replay", async
   assert.ok(replayAttempts <= 4, "the drain made at most its bounded attempts");
 });
 
-test("a drain failure never reports the delivered live turn as failed or re-queues it", async (t) => {
+test("losing the outbox lock race after a delivered replay stays silent and keeps the entry queued", async (t) => {
   const outboxPath = tmpOutboxPath();
   const config = drainTestConfig(outboxPath);
-  // The drain's remove() will wait at most 150 ms for the file lock.
+  // The drain's removal retries will wait at most 150 ms per attempt for the file lock.
   const outbox = new ObserveOutbox(outboxPath, { lockMaxWaitMs: 150 });
   await outbox.enqueue(queuedEntry);
 
@@ -138,7 +138,8 @@ test("a drain failure never reports the delivered live turn as failed or re-queu
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
 
-  // Another pi process holds the outbox lock for the whole drain.
+  // Another pi process holds the outbox lock for the whole drain: the replay
+  // send reaches the daemon, but recording the delivery cannot take the lock.
   const acquired = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const holder = withHeldFileLock(`${outboxPath}.lock`, { staleMs: 60_000, maxWaitMs: 1000 }, async (got) => {
@@ -164,16 +165,17 @@ test("a drain failure never reports the delivered live turn as failed or re-queu
 
   assert.deepEqual(sent, ["live turn", "queued earlier"], "both POSTs succeeded");
   assert.ok(!notifications.some((n) => n.level === "error"), `no error notification (got ${JSON.stringify(notifications)})`);
-  assert.ok(
-    notifications.some((n) => n.level === "warning" && /outbox drain failed/.test(n.message)),
-    "the failure is reported as a drain problem, not a failed observe"
+  assert.deepEqual(
+    notifications.filter((n) => n.level === "warning"),
+    [],
+    "losing the lock race is a normal skip, not a user-facing warning",
   );
   const queued = fs
     .readFileSync(outboxPath, "utf8")
     .split("\n")
     .filter((line) => line.trim().length > 0);
   assert.equal(queued.length, 1, "the delivered live turn was not queued again");
-  assert.ok(queued[0].includes("queued earlier"));
+  assert.ok(queued[0].includes("queued earlier"), "the unrecorded replay stays queued and converges on a later drain");
 });
 
 test("session start survives a locked outbox: no rejection, bounded, and the startup probe still runs", async (t) => {
@@ -437,4 +439,84 @@ test("a successful bounded send leaving entries reports no daemon saturation", a
     false,
     "normal bounded pacing after a successful send is not saturation"
   );
+});
+
+test("background drains coalesce: within the window a drain runs only when an entry is due", async () => {
+  const outboxPath = tmpOutboxPath();
+  const config = drainTestConfig(outboxPath);
+  const outbox = new ObserveOutbox(outboxPath);
+  await outbox.enqueue(queuedEntry);
+  const client = new RemnicClient(config);
+  let sends = 0;
+  let failSends = true;
+  client.observe = async () => {
+    sends += 1;
+    if (failSends) throw new RemnicHttpError(503, "at capacity", "capture_capacity_exceeded", 60_000);
+    return { ok: true };
+  };
+  const session = { notify: () => {} };
+  const coalesce = { coalesceMs: 60_000 };
+
+  // First trigger drains: the send fails and the entry earns a persisted backoff.
+  await startObserveOutboxDrain(session, client, config, outbox, new Set<string>(), undefined, false, undefined, coalesce);
+  await settleObserveOutboxDrain(outbox);
+  assert.equal(sends, 1, "the first trigger drained");
+
+  // Second trigger inside the window: the entry is not due yet, so no drain runs.
+  await startObserveOutboxDrain(session, client, config, outbox, new Set<string>(), undefined, false, undefined, coalesce);
+  await settleObserveOutboxDrain(outbox);
+  assert.equal(sends, 1, "the coalesced trigger skipped the not-yet-due entry");
+
+  // A fresh entry (due now) inside the window still drains, and delivers.
+  await outbox.enqueue({ ...queuedEntry, sessionKey: "fresh-session", messageHashes: ["hash-fresh"] });
+  failSends = false;
+  await startObserveOutboxDrain(session, client, config, outbox, new Set<string>(), undefined, false, undefined, coalesce);
+  await settleObserveOutboxDrain(outbox);
+  assert.equal(sends, 2, "an entry due now overrides the coalesce window");
+  assert.equal(await outbox.size(), 1, "only the backed-off entry remains");
+});
+
+test("a bounded drain respects a persisted backoff and sends nothing until due", async () => {
+  const outboxPath = tmpOutboxPath();
+  const config = drainTestConfig(outboxPath);
+  const outbox = new ObserveOutbox(outboxPath);
+  await outbox.enqueue(queuedEntry);
+  const client = new RemnicClient(config);
+  let sends = 0;
+  client.observe = async () => {
+    sends += 1;
+    throw new RemnicHttpError(503, "at capacity", "capture_capacity_exceeded", 60_000);
+  };
+  const session = { notify: () => {} };
+
+  await drainObserveOutbox(session, client, config, outbox, new Set<string>(), undefined, true);
+  assert.equal(sends, 1, "the bounded drain attempted the fresh entry");
+
+  // Immediately after the failure the entry is inside its persisted backoff:
+  // startup and shutdown replays must not stomp it.
+  await drainObserveOutbox(session, client, config, outbox, new Set<string>(), undefined, true);
+  assert.equal(sends, 1, "the bounded drain skipped the not-yet-due entry");
+  assert.equal(await outbox.size(), 1, "the entry stays queued for its due time");
+});
+
+test("a daemon response showing the capture was already admitted delivers the entry", async () => {
+  const outboxPath = tmpOutboxPath();
+  const config = drainTestConfig(outboxPath);
+  const outbox = new ObserveOutbox(outboxPath);
+  await outbox.enqueue(queuedEntry);
+  const client = new RemnicClient(config);
+  let sends = 0;
+  client.observe = async () => {
+    sends += 1;
+    // The daemon answers a replayed idempotency key from its cache (HTTP 202 shape).
+    return { ok: true, idempotencyReplay: true };
+  };
+  const warnings: string[] = [];
+  const session = { notify: (message: string) => warnings.push(message) };
+
+  await drainObserveOutbox(session, client, config, outbox, new Set<string>(), undefined, true);
+
+  assert.equal(sends, 1, "the queued entry was replayed once");
+  assert.equal(await outbox.size(), 0, "an already-admitted capture is removed, never re-queued");
+  assert.deepEqual(warnings, [], "an admitted replay is a delivery, not a saturation event");
 });

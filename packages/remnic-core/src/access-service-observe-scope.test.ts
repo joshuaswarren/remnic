@@ -241,7 +241,7 @@ test("#2128 pending observe preparation is a force-flush barrier", async () => {
   await Promise.resolve();
   assert.equal(waited, false, "a force flush must wait while observe is still resolving scope");
 
-  tracker.track(tracker.key("session-z", "alice", "team-project"), extraction, new AbortController());
+  tracker.track(tracker.key("session-z", "alice", "team-project"), extraction);
   preparation.release();
   await Promise.resolve();
   assert.equal(waited, false, "registration must remain a barrier until extraction settles");
@@ -254,42 +254,28 @@ test("#2128 pending observe preparation is a force-flush barrier", async () => {
 test("a preempted observe extraction does not block the next force-flush", async () => {
   const tracker = new PendingObserveExtractionTracker();
   const key = tracker.key("session-a", "alice", "default");
-  tracker.track(key, Promise.reject(preemptedExtractionError()), new AbortController());
+  tracker.track(key, Promise.reject(preemptedExtractionError()));
   await tracker.wait("session-a", "alice", "default");
   // A settled failure is no longer pending: the entry is removed on ANY
   // settle, so the next flush is neither blocked nor failed by work that
   // already finished. (A flush overlapping the failing extraction still
   // surfaces its error — covered in access-observe-helpers.test.ts.)
-  tracker.track(key, Promise.reject(new Error("extraction failed")), new AbortController());
+  tracker.track(key, Promise.reject(new Error("extraction failed")));
   const { promise, resolve } = Promise.withResolvers<void>();
   setImmediate(resolve);
   await promise;
   await tracker.wait("session-a", "alice", "default");
 });
 
-test("cancelling a tracked extraction with a preemption reason does not block the next flush", async () => {
-  const tracker = new PendingObserveExtractionTracker();
-  const controller = new AbortController();
-  const extraction = new Promise<void>((_resolve, reject) => {
-    controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
-  });
-  tracker.track(tracker.key("session-a", "alice", "default"), extraction, controller);
-  tracker.cancel("session-a", "alice", "default", undefined, preemptedExtractionError());
-  await tracker.wait("session-a", "alice", "default");
-});
-
 test("flush preemption waits for admission and does not cancel the preparation", async () => {
   const tracker = new PendingObserveExtractionTracker();
   const preparation = tracker.reserve("session-a");
-  const controller = new AbortController();
-  const extraction = new Promise<void>((_resolve, reject) => {
-    controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
-  });
-  tracker.track(tracker.key("session-a", "alice", "default"), extraction, controller);
+  const { promise: extraction, reject } = Promise.withResolvers<void>();
+  tracker.track(tracker.key("session-a", "alice", "default"), extraction);
   let waited = false;
   const pending = tracker.wait(
     "session-a", "alice", "default", undefined, undefined, undefined,
-    () => controller.abort(preemptedExtractionError()),
+    () => reject(preemptedExtractionError()),
   ).then(() => { waited = true; });
   await Promise.resolve();
   assert.equal(waited, false);
@@ -300,34 +286,33 @@ test("flush preemption waits for admission and does not cancel the preparation",
   assert.equal(preparation.isCancelled(), false);
 });
 
-test("a cancelled flush does not preempt after admission", async () => {
+test("a stopped wait does not cancel the preparation or preempt after admission", async () => {
   const tracker = new PendingObserveExtractionTracker();
   const preparation = tracker.reserve("session-a");
   let preempted = false;
-  let cancel: (() => void) | undefined;
+  let stop: (() => void) | undefined;
   const pending = tracker.wait(
-    "session-a", "alice", "default", undefined, (fn) => { cancel = fn; }, undefined, () => { preempted = true; },
+    "session-a", "alice", "default", undefined, (registered) => { stop = registered; }, undefined, () => { preempted = true; },
   );
   await Promise.resolve();
-  cancel?.();
+  // COS-825: the registered cancellation (a flush deadline) stops the WAIT
+  // only — the observe's preparation stays intact.
+  stop?.();
   preparation.release();
   await pending;
   assert.equal(preempted, false);
-  assert.equal(preparation.isCancelled(), true);
+  assert.equal(preparation.isCancelled(), false);
 });
 
 test("flush preemption does not wait for a second queued extraction", async () => {
   const tracker = new PendingObserveExtractionTracker();
-  const first = new AbortController();
-  const firstPromise = new Promise<void>((_resolve, reject) => {
-    first.signal.addEventListener("abort", () => reject(first.signal.reason), { once: true });
-  });
-  const secondPromise = new Promise<void>(() => {});
   const key = tracker.key("session-a", "alice", "default");
-  tracker.track(key, firstPromise, first);
-  tracker.track(key, secondPromise, new AbortController());
+  const { promise: firstPromise, reject } = Promise.withResolvers<void>();
+  const secondPromise = new Promise<void>(() => {});
+  tracker.track(key, firstPromise);
+  tracker.track(key, secondPromise);
   await tracker.wait("session-a", "alice", "default", undefined, undefined, undefined, () => {
-    first.abort(preemptedExtractionError());
+    reject(preemptedExtractionError());
   });
 });
 
@@ -461,59 +446,6 @@ test("#2206 unresolved preparation without a hint remains a conservative barrier
   assert.equal(settled, true);
 });
 
-test("#2206 raw-hint cancellation only cancels matching preparations", async () => {
-  const tracker = new PendingObserveExtractionTracker();
-  const unresolved = tracker.reserve("opaque-session", "projectTag:project-a");
-  const resolved = tracker.reserve("opaque-session", "projectTag:project-a");
-  const unrelated = tracker.reserve("opaque-session", "projectTag:project-b");
-  resolved.setScope("alice", "alice-project-a");
-  let releaseExtraction!: () => void;
-  const extraction = new Promise<void>((resolve) => {
-    releaseExtraction = resolve;
-  });
-  const unrelatedController = new AbortController();
-  tracker.track(
-    tracker.key("opaque-session", "alice", "alice-project-b"),
-    extraction,
-    unrelatedController,
-  );
-
-  tracker.cancelPreparations("opaque-session", "projectTag:project-a");
-
-  assert.equal(unresolved.isCancelled(), true);
-  assert.equal(resolved.isCancelled(), true);
-  assert.equal(unrelated.isCancelled(), false);
-  assert.equal(unrelatedController.signal.aborted, false);
-  unresolved.release();
-  resolved.release();
-  unrelated.release();
-  releaseExtraction();
-  await extraction;
-});
-
-test("#2128 scoped observe preparation cancellation preserves another project", () => {
-  const tracker = new PendingObserveExtractionTracker();
-  const projectA = tracker.reserve("opaque-session", "projectTag:project-a");
-  const projectB = tracker.reserve("opaque-session", "projectTag:project-b");
-
-  tracker.cancel("opaque-session", undefined, "alice-project-a", "projectTag:project-a");
-
-  assert.equal(projectA.isCancelled(), true);
-  assert.equal(projectB.isCancelled(), false);
-  projectA.release();
-  projectB.release();
-});
-
-test("#2128 cancellation matches resolved scope despite a different request hint", () => {
-  const tracker = new PendingObserveExtractionTracker();
-  const preparation = tracker.reserve("session-z", "cwd:/workspace/project/src");
-  preparation.setScope("alice", "alice-project");
-
-  tracker.cancel("session-z", "alice", "alice-project", "projectTag:Acme/Webshop");
-
-  assert.equal(preparation.isCancelled(), true);
-  preparation.release();
-});
 test("#2128 concurrent scope plans do not share temporary coding context", async () => {
   const probe = makeObserveProbe(withSelfPolicyPrefix("pi-geek"));
   const service = new EngramAccessService(probe.orch);

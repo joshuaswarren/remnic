@@ -24,6 +24,7 @@ import {
   listAdminNamespaces,
   promoteMemory,
   REDACTED,
+  redactConfigText,
   redactSensitive,
   type PromotionStorageProvider,
 } from "./admin-surfaces.js";
@@ -98,6 +99,176 @@ test("redactSensitive leaves primitives untouched", () => {
   assert.equal(redactSensitive(42), 42);
   assert.equal(redactSensitive(true), true);
   assert.equal(redactSensitive(null), null);
+});
+
+// ---------------------------------------------------------------------------
+// redactConfigText (COS-825: nested secrets leaked through config dumps)
+// ---------------------------------------------------------------------------
+
+test("redactConfigText redacts nested secret keys in parsed config text", () => {
+  const raw = JSON.stringify({
+    memoryDir: "/tmp/synthetic-memory",
+    qmdEnabled: true,
+    consolidateEveryN: 10,
+    server: { authToken: "synthetic-server-token", port: 4318 },
+    replicaPeers: {
+      peers: [{ url: "http://peer-one.invalid:9100", token: "synthetic-peer-token" }],
+    },
+    providers: { openai: { apiKey: "synthetic-openai-key" } },
+    database: { password: "synthetic-db-password" },
+    authorName: "kept-author",
+  });
+  const out = redactConfigText(raw);
+  const parsed: {
+    server: { authToken: string; port: number };
+    replicaPeers: { peers: Array<{ url: string; token: string }> };
+    providers: { openai: { apiKey: string } };
+    database: { password: string };
+    memoryDir: string;
+    authorName: string;
+    qmdEnabled: boolean;
+    consolidateEveryN: number;
+  } = JSON.parse(out);
+  assert.equal(parsed.server.authToken, REDACTED);
+  assert.equal(parsed.replicaPeers.peers[0].token, REDACTED);
+  assert.equal(parsed.providers.openai.apiKey, REDACTED);
+  assert.equal(parsed.database.password, REDACTED);
+  assert.equal(parsed.memoryDir, "/tmp/synthetic-memory");
+  assert.equal(parsed.replicaPeers.peers[0].url, "http://peer-one.invalid:9100");
+  assert.equal(parsed.authorName, "kept-author");
+  assert.equal(parsed.qmdEnabled, true);
+  assert.equal(parsed.consolidateEveryN, 10);
+  for (const secret of [
+    "synthetic-server-token",
+    "synthetic-peer-token",
+    "synthetic-openai-key",
+    "synthetic-db-password",
+  ]) {
+    assert.equal(out.includes(secret), false, `expected "${secret}" to be redacted from the dump`);
+  }
+});
+
+test("redactConfigText falls back to conservative regex redaction for unparsable files", () => {
+  const raw = [
+    "{",
+    '  "memoryDir": "/tmp/synthetic-memory", // humans keep comments in this file',
+    '  "server": { "authToken": "synthetic-server-token" },',
+    '  "replicaPeers": { "peers": [{ "url": "http://peer-one.invalid:9100", "token": "synthetic-peer-token" }] },',
+    '  "authorName": "kept-author"',
+    "}",
+  ].join("\n");
+  const out = redactConfigText(raw);
+  assert.equal(out.includes("synthetic-server-token"), false, "expected authToken redacted by fallback");
+  assert.equal(out.includes("synthetic-peer-token"), false, "expected nested token redacted by fallback");
+  assert.match(out, /<redacted>/);
+  assert.match(out, /kept-author/);
+  assert.match(out, /peer-one\.invalid:9100/);
+});
+
+test("redactConfigText redacts JSONC comments between a sensitive key and its value", () => {
+  const raw = '{ "server": { "authToken" /* lagging note */ : "synthetic-server-token" } }';
+  const out = redactConfigText(raw);
+  assert.equal(out.includes("synthetic-server-token"), false, "expected comment-gap authToken redacted");
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText takes the structured path for JSONC files and keeps non-secret fields", () => {
+  const raw = [
+    "{",
+    '  // operator note',
+    '  "server": { "authToken": "synthetic-server-token", "port": 4318 },',
+    '  "authorName": "kept-author", /* trailing note */',
+    '  "url": "http://peer-one.invalid:9100/x" // comment with a URL must not break strings',
+    "}",
+  ].join("\n");
+  const out = redactConfigText(raw);
+  const parsed: {
+    server: { authToken: string; port: number };
+    authorName: string;
+    url: string;
+  } = JSON.parse(out);
+  assert.equal(parsed.server.authToken, REDACTED);
+  assert.equal(parsed.server.port, 4318);
+  assert.equal(parsed.authorName, "kept-author");
+  assert.equal(parsed.url, "http://peer-one.invalid:9100/x");
+});
+
+test("redactConfigText survives an unterminated comment via the regex fallback", () => {
+  const raw = [
+    "{",
+    '  "server": { "authToken": "synthetic-server-token" },',
+    '  "authorName": "kept-author" /* never closed',
+    "}",
+  ].join("\n");
+  const out = redactConfigText(raw);
+  assert.equal(out.includes("synthetic-server-token"), false, "expected adjacent authToken redacted");
+  assert.match(out, /kept-author/);
+});
+
+test("redactSensitive redacts the whole value of a sensitive key regardless of type", () => {
+  const record = redactSensitive({
+    apiKeys: ["synthetic-short-key", "synthetic-second-key"],
+    credentials: { user: "kept-inside-credential-block", note: 42 },
+    memoryDir: "/tmp/synthetic-memory",
+    port: 4318,
+  });
+  assert.equal(record.apiKeys, REDACTED);
+  assert.equal(record.credentials, REDACTED);
+  assert.equal(record.memoryDir, "/tmp/synthetic-memory");
+  assert.equal(record.port, 4318);
+});
+
+test("redactConfigText redacts trailing-comma JSONC via the structured path", () => {
+  const out = redactConfigText('{"apiKeys": ["synthetic-short-key",], "memoryDir": "/tmp/keep"}');
+  const parsed: { apiKeys: unknown; memoryDir: string } = JSON.parse(out);
+  assert.equal(parsed.apiKeys, REDACTED);
+  assert.equal(parsed.memoryDir, "/tmp/keep");
+});
+
+test("redactConfigText redacts an EOF line comment config through the structured path", () => {
+  const out = redactConfigText('{"authToken": "synthetic-server-token", "authorName": "kept-author"} // trailing note');
+  const parsed: { authToken: string; authorName: string } = JSON.parse(out);
+  assert.equal(parsed.authToken, REDACTED);
+  assert.equal(parsed.authorName, "kept-author");
+});
+
+test("redactConfigText decodes escaped key names in the fallback", () => {
+  const out = redactConfigText('{"auth\\u0054oken": "synthetic-server-token" oops');
+  assert.equal(out.includes("synthetic-server-token"), false, "expected escaped-key value redacted");
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText redacts the property after a missing comma between scalars", () => {
+  const out = redactConfigText('{"port": 4318 "authToken": "synthetic-server-token"}');
+  assert.equal(out.includes("synthetic-server-token"), false, "expected authToken redacted after bare scalar");
+  assert.match(out, /4318/);
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText redacts the property after a missing comma following true", () => {
+  const out = redactConfigText('{"qmdEnabled": true "openaiApiKey": "synthetic-openai-key"}');
+  assert.equal(out.includes("synthetic-openai-key"), false, "expected apiKey redacted after true scalar");
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText redacts the credential after a line-broken unfinished string", () => {
+  const out = redactConfigText('{"label": "unfinished\n"authToken": "synthetic-server-token"}');
+  assert.equal(out.includes("synthetic-server-token"), false, "expected credential redacted across line break");
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText redacts the credential after a line-broken property name", () => {
+  const out = redactConfigText('{"a\n": 1, "authToken": "synthetic-server-token"}');
+  // The broken key suppresses the unpairable rest of its line: the credential
+  // never appears and no <redacted> marker is needed.
+  assert.equal(out.includes("synthetic-server-token"), false, "expected credential redacted after broken key");
+  assert.equal(out.includes("authToken"), false, "expected the detached pair suppressed");
+});
+
+test("redactConfigText redacts everything after a line-break-split sensitive value", () => {
+  const out = redactConfigText('{"authToken": "synthetic-server-token\nmore-secret-value"}');
+  assert.equal(out.includes("synthetic-server-token"), false, "expected first secret segment redacted");
+  assert.equal(out.includes("more-secret-value"), false, "expected post-break secret text redacted");
 });
 
 // ---------------------------------------------------------------------------

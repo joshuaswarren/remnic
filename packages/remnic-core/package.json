@@ -1,6 +1,6 @@
 {
   "name": "@remnic/core",
-  "version": "10.0.188",
+  "version": "10.0.190",
   "description": "Framework-agnostic Remnic memory engine — orchestrator, storage, extraction, search, trust zones",
   "type": "module",
   "main": "dist/index.js",
@@ -30,6 +30,16 @@
       "types": "./dist/maintenance/atomic-file.d.ts",
       "remnic-source": "./src/maintenance/atomic-file.ts",
       "import": "./dist/maintenance/atomic-file.js"
+    },
+    "./admin/admin-surfaces": {
+      "types": "./dist/admin/admin-surfaces.d.ts",
+      "remnic-source": "./src/admin/admin-surfaces.ts",
+      "import": "./dist/admin/admin-surfaces.js"
+    },
+    "./admin/admin-surfaces.js": {
+      "types": "./dist/admin/admin-surfaces.d.ts",
+      "remnic-source": "./src/admin/admin-surfaces.ts",
+      "import": "./dist/admin/admin-surfaces.js"
     },
     "./abort-error": {
       "types": "./dist/abort-error.d.ts",
@@ -3433,7 +3443,7 @@
     "core"
   ],
   "peerDependencies": {
-    "@remnic/coding-graph": "^10.0.188"
+    "@remnic/coding-graph": "^10.0.190"
   },
   "peerDependenciesMeta": {
     "@remnic/coding-graph": {
