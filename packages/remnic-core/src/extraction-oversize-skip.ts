@@ -140,53 +140,80 @@ function rememberLoggedFingerprints(destinationDir: string, records: readonly Sk
 }
 
 /**
+ * One append chain per destination store: concurrent observe ingests for the
+ * same memory dir serialize their log writes, so overlapping calls cannot
+ * interleave the retry-window check and double-log a record.
+ */
+const appendQueues = new Map<string, Promise<unknown>>();
+
+function enqueueAppend(
+  dir: string,
+  task: () => Promise<OversizeSkipLogOutcome>,
+): Promise<OversizeSkipLogOutcome> {
+  const prev = appendQueues.get(dir) ?? Promise.resolve();
+  const next = prev.then(task);
+  appendQueues.set(
+    dir,
+    next.catch(() => undefined),
+  );
+  return next;
+}
+
+/**
  * Append the skip records to the durable replay log (one file per capture
  * day; one `appendFile` per file so concurrent ingests interleave whole
  * lines). The transcript and buffer paths let an operator (or
  * `remnic extraction replay-skipped`) find the durable copy later.
  */
-export async function recordSkippedOversizeTurns(
+export function recordSkippedOversizeTurns(
   memoryDir: string,
   oversize: OversizeSkipConfig,
   skipped: readonly SkippedOversizeTurn[],
 ): Promise<OversizeSkipLogOutcome> {
   const dir = path.join(memoryDir, "state", "extraction-skipped");
-  if (skipped.length === 0) return { dir, count: 0 };
-  const linesByDate = new Map<string, string[]>();
-  const skippedAt = new Date().toISOString();
-  const appended: SkippedOversizeTurn[] = [];
-  for (const record of skipped) {
-    if (fingerprintRecentlyLogged(dir, record.contentFingerprint)) continue;
-    const { bufferKey, turn, index, writeNamespace, principalOverride, transcriptSessionKey, contentFingerprint } = record;
-    const date = turn.timestamp.slice(0, 10);
-    const entry: SkipLogEntry = {
-      sessionKey: bufferKey,
-      turnIndex: index,
-      timestamp: turn.timestamp,
-      role: turn.role,
-      charLength: turn.content.length,
-      reason: "oversize",
-      oversizeMaxChars: oversize.extractionOversizeMaxChars,
-      transcriptPath: transcriptPathFor(memoryDir, transcriptSessionKey ?? bufferKey, date),
-      bufferPath: path.join(memoryDir, "state", "buffer", bufferSessionFileName(bufferKey)),
-      skippedAt,
-    };
-    if (writeNamespace !== undefined) entry.writeNamespace = writeNamespace;
-    if (principalOverride !== undefined) entry.principalOverride = principalOverride;
-    if (transcriptSessionKey !== undefined) entry.transcriptSessionKey = transcriptSessionKey;
-    if (contentFingerprint !== undefined) entry.contentFingerprint = contentFingerprint;
-    const lines = linesByDate.get(date) ?? [];
-    lines.push(JSON.stringify(entry));
-    linesByDate.set(date, lines);
-    appended.push(record);
-  }
-  if (linesByDate.size === 0) return { dir, count: 0 };
-  await mkdir(dir, { recursive: true });
-  for (const [date, lines] of linesByDate) {
-    await appendFile(oversizeSkipLogPath(memoryDir, date), `${lines.join("\n")}\n`, "utf-8");
-  }
-  // Only after every line is durable: a failed append must leave the retry
-  // window free to write the record again.
-  rememberLoggedFingerprints(dir, appended);
-  return { dir, count: appended.length };
+  if (skipped.length === 0) return Promise.resolve({ dir, count: 0 });
+  return enqueueAppend(dir, async () => {
+    const linesByDate = new Map<string, string[]>();
+    const appendedByDate = new Map<string, SkippedOversizeTurn[]>();
+    const skippedAt = new Date().toISOString();
+    const appended: SkippedOversizeTurn[] = [];
+    for (const record of skipped) {
+      if (fingerprintRecentlyLogged(dir, record.contentFingerprint)) continue;
+      const { bufferKey, turn, index, writeNamespace, principalOverride, transcriptSessionKey, contentFingerprint } = record;
+      const date = turn.timestamp.slice(0, 10);
+      const entry: SkipLogEntry = {
+        sessionKey: bufferKey,
+        turnIndex: index,
+        timestamp: turn.timestamp,
+        role: turn.role,
+        charLength: turn.content.length,
+        reason: "oversize",
+        oversizeMaxChars: oversize.extractionOversizeMaxChars,
+        transcriptPath: transcriptPathFor(memoryDir, transcriptSessionKey ?? bufferKey, date),
+        bufferPath: path.join(memoryDir, "state", "buffer", bufferSessionFileName(bufferKey)),
+        skippedAt,
+      };
+      if (writeNamespace !== undefined) entry.writeNamespace = writeNamespace;
+      if (principalOverride !== undefined) entry.principalOverride = principalOverride;
+      if (transcriptSessionKey !== undefined) entry.transcriptSessionKey = transcriptSessionKey;
+      if (contentFingerprint !== undefined) entry.contentFingerprint = contentFingerprint;
+      const lines = linesByDate.get(date) ?? [];
+      lines.push(JSON.stringify(entry));
+      linesByDate.set(date, lines);
+      const dateRecords = appendedByDate.get(date) ?? [];
+      dateRecords.push(record);
+      appendedByDate.set(date, dateRecords);
+      appended.push(record);
+    }
+    if (linesByDate.size === 0) return { dir, count: 0 };
+    await mkdir(dir, { recursive: true });
+    // Remember each date's fingerprints the moment its file is durable: a
+    // failure on a LATER date must not cause an earlier date's records to be
+    // rewritten (and duplicated) by the retry.
+    for (const [date, lines] of linesByDate) {
+      await appendFile(oversizeSkipLogPath(memoryDir, date), `${lines.join("\n")}\n`, "utf-8");
+      rememberLoggedFingerprints(dir, appendedByDate.get(date) ?? []);
+    }
+    return { dir, count: appended.length };
+  });
 }
