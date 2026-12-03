@@ -74,6 +74,30 @@ test("skip replay: recovers the exact turn content via the transcript fingerprin
   }
 });
 
+test("skip replay: records already marked replayed are skipped on retry", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-skip-replay-"));
+  try {
+    const transcriptPath = path.join(dir, "2026-11-19.jsonl");
+    await writeFile(
+      transcriptPath,
+      JSON.stringify({ role: "assistant", content: "hugest", timestamp: "2026-11-19T00:00:00.000Z", sessionKey: TRANSCRIPT_SESSION }),
+      "utf-8",
+    );
+    const fp = observeTranscriptFingerprint(TRANSCRIPT_SESSION, "assistant", "hugest");
+    const { recovered, alreadyReplayed, unresolved } = await recoverSkippedTurns([
+      record({ transcriptPath, contentFingerprint: fp }),
+      record({ transcriptPath, reason: "replayed", contentFingerprint: fp }),
+      record({ transcriptPath, reason: "oversize", contentFingerprint: fp }),
+    ]);
+    assert.equal(recovered.length, 0, "a retry must not re-extract already-replayed turns");
+    // All three records share the fingerprint the marker declares replayed.
+    assert.equal(alreadyReplayed.length, 3);
+    assert.equal(unresolved.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("skip replay: a missing, changed, or fingerprint-less record is reported unresolved, not dropped", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-skip-replay-"));
   try {

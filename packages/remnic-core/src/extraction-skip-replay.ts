@@ -11,7 +11,7 @@
  * match.
  */
 
-import { readFile } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { z } from "zod";
@@ -85,15 +85,31 @@ export interface RecoveredSkipTurn {
  */
 export async function recoverSkippedTurns(
   records: readonly ExtractionSkipRecord[],
-): Promise<{ recovered: RecoveredSkipTurn[]; unresolved: ExtractionSkipRecord[] }> {
+): Promise<{
+  recovered: RecoveredSkipTurn[];
+  unresolved: ExtractionSkipRecord[];
+  alreadyReplayed: ExtractionSkipRecord[];
+}> {
   const transcriptCache = new Map<string, TranscriptLine[]>();
   const seenFingerprints = new Set<string>();
+  const replayedFingerprints = new Set(
+    records
+      .filter((r) => r.reason === "replayed" && r.contentFingerprint !== undefined)
+      .map((r) => r.contentFingerprint),
+  );
   const recovered: RecoveredSkipTurn[] = [];
   const unresolved: ExtractionSkipRecord[] = [];
+  const alreadyReplayed: ExtractionSkipRecord[] = [];
 
   for (const record of records) {
     if (record.contentFingerprint === undefined) {
       unresolved.push(record);
+      continue;
+    }
+    // A ledger marker (or an identical record) marked replayed: the retry
+    // must not re-extract the turn.
+    if (record.reason === "replayed" || replayedFingerprints.has(record.contentFingerprint)) {
+      alreadyReplayed.push(record);
       continue;
     }
     // The transcript dedupes identical (session, role, content) appends, so
@@ -150,10 +166,27 @@ export async function recoverSkippedTurns(
     });
   }
 
-  return { recovered, unresolved };
+  return { recovered, unresolved, alreadyReplayed };
 }
 
 /** Default skip-log location for a memory dir + date (UTC day the turn was captured). */
 export function skipLogDirFor(memoryDir: string): string {
   return path.join(memoryDir, "state", "extraction-skipped");
+}
+
+/** Append replay-completion markers to the ledger so retries skip these records. */
+export async function appendReplayCompletions(
+  logPath: string,
+  fingerprints: readonly string[],
+): Promise<string> {
+  const skippedAt = new Date().toISOString();
+  const lines = fingerprints.map((fingerprint) =>
+    JSON.stringify({ reason: "replayed", contentFingerprint: fingerprint, completedAt: skippedAt }),
+  );
+  if (lines.length === 0) return logPath;
+  // One appendFile per completion batch: the markers land whole, and a crash
+  // mid-append can only lose a marker (a safe re-extract), never corrupt a
+  // prior line.
+  await appendFile(logPath, `${lines.join("\n")}\n`, "utf-8");
+  return logPath;
 }

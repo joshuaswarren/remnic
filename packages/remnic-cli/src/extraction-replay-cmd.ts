@@ -19,6 +19,7 @@ import {
   resolveRemnicConfigRecord,
 } from "@remnic/core";
 import {
+  appendReplayCompletions,
   parseSkipLogLine,
   recoverSkippedTurns,
   skipLogDirFor,
@@ -118,7 +119,7 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
   }
   const selected = args.limit === undefined ? records : records.slice(0, args.limit);
 
-  const { recovered, unresolved } = await recoverSkippedTurns(selected);
+  const { recovered, unresolved, alreadyReplayed } = await recoverSkippedTurns(selected);
   deps.stdout(
     `replay ${args.date}: ${records.length} skipped-turn records, ${recovered.length} recovered from transcripts, ${unresolved.length} unresolved, ${malformed} malformed log lines`,
   );
@@ -128,6 +129,9 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
     );
   }
   if (args.dryRun || recovered.length === 0) {
+    if (alreadyReplayed.length > 0) {
+      deps.stdout(`${alreadyReplayed.length} record(s) already replayed — nothing to do${unresolved.length > 0 ? `, ${unresolved.length} unresolved` : ""}`);
+    }
     return unresolved.length > 0 ? 1 : 0;
   }
 
@@ -144,12 +148,16 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
     // across namespace boundaries. A pin to the DEFAULT namespace routes to
     // the same store and is safe; foreign pins are rejected instead.
     const namespacesEnabled = config.namespacesEnabled === true;
-    const groups = new Map<string, { namespace?: string; principal?: string; turns: RecoveredSkipTurn["turn"][] }>();
+    const groups = new Map<
+      string,
+      { namespace?: string; principal?: string; records: ExtractionSkipRecord[]; turns: RecoveredSkipTurn["turn"][] }
+    >();
     for (const { record, turn } of recovered) {
       const key = `${record.writeNamespace ?? ""}\u0000${record.principalOverride ?? ""}`;
-      const group = groups.get(key) ?? { turns: [] };
+      const group = groups.get(key) ?? { records: [], turns: [] };
       if (record.writeNamespace !== undefined) group.namespace = record.writeNamespace;
       if (record.principalOverride !== undefined) group.principal = record.principalOverride;
+      group.records.push(record);
       group.turns.push(turn);
       groups.set(key, group);
     }
@@ -163,6 +171,7 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
       return 1;
     }
     let failures = 0;
+    const completedFingerprints: string[] = [];
     for (const group of groups.values()) {
       const label = group.namespace ?? "(default)";
       const foreignPin = group.namespace !== undefined && group.namespace !== config.defaultNamespace;
@@ -181,11 +190,20 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
         if (group.namespace !== undefined) ingestOptions.writeNamespaceOverride = group.namespace;
         if (group.principal !== undefined) ingestOptions.principalOverride = group.principal;
         await orchestrator.ingestReplayBatch(group.turns, ingestOptions);
+        // Persist completion identity in the ledger itself: a retry of the
+        // same day skips these records instead of re-extracting them.
+        for (const record of group.records) {
+          if (record.contentFingerprint !== undefined) completedFingerprints.push(record.contentFingerprint);
+        }
         deps.stdout(`reingested ${group.turns.length} turns into namespace=${label}`);
       } catch (err) {
         failures += 1;
         deps.stderr(`reingest failed for namespace=${label}: ${err instanceof Error ? err.message : String(err)}`);
       }
+    }
+    if (completedFingerprints.length > 0) {
+      await appendReplayCompletions(logPath, completedFingerprints);
+      deps.stdout(`marked ${completedFingerprints.length} records replayed in the ledger`);
     }
     // Unresolved records count as failure in a real replay too: scripts use
     // the exit status to decide whether recovery COMPLETED (codex round 2).
