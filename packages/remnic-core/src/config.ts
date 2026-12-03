@@ -1760,12 +1760,7 @@ export function parseConfig(
     ),
     sessionObserverBands,
     injectQuestions: cfg.injectQuestions === true,
-    commitmentDecayDays: parseIntegerAtLeast(
-      cfg.commitmentDecayDays,
-      90,
-      1,
-      "commitmentDecayDays",
-    ),
+    commitmentDecayDays: parseIntegerAtLeast(cfg.commitmentDecayDays, 90, 1, "commitmentDecayDays"),
     workspaceDir:
       typeof cfg.workspaceDir === "string" && cfg.workspaceDir.length > 0
         ? expandTildePath(cfg.workspaceDir)
@@ -2480,6 +2475,8 @@ export function parseConfig(
     memoryPoisoningDefenseEnabled: cfg.memoryPoisoningDefenseEnabled === true,
     memoryRedTeamBenchEnabled: cfg.memoryRedTeamBenchEnabled === true,
     harmonicRetrievalEnabled: cfg.harmonicRetrievalEnabled === true,
+    harmonicGraphCacheTtlMs: parseIntegerInClosedRange(
+      cfg.harmonicGraphCacheTtlMs, 1_000, 3_600_000, 300_000, "harmonicGraphCacheTtlMs"),
     episodicContextEnabled: cfg.episodicContextEnabled === true,
     abstractionAnchorsEnabled: cfg.abstractionAnchorsEnabled === true,
     verifiedRecallEnabled: cfg.verifiedRecallEnabled === true,

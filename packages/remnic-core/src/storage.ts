@@ -75,17 +75,20 @@ import { decodeYamlScalar } from "./utils/yaml-scalar.js";
 import { qmdCollectionPathParts, qmdResultPathCandidates } from "./orchestration/qmd-result-resolver.js";
 import {
   clearMemoryCache,
-  getCachedEntities,
   getCachedMemories,
+  getHotCacheEntry,
   invalidateAllForDir,
   invalidateDerivedAndGlobalForDir,
   invalidateForScope,
   invalidateForScopeExceptHot,
-  setCachedEntities,
   setCachedMemories,
   updateCacheOnDelete,
   updateCacheOnWrite,
+  type HotCacheStatsSnapshot,
 } from "./memory-cache.js";
+import {
+  publishCorpusAfterScan, readWithStableStat, serveHotMemoriesValidated,
+} from "./storage/hot-cache-validation.js";
 import {
   attachInFlightReader,
   beginCoalescedScan,
@@ -93,6 +96,7 @@ import {
   deleteInFlightReadsForDir,
   clearInFlightReads,
 } from "./in-flight-reads.js";
+
 import { entityMentionEpoch } from "./entity-mention-epoch.js";
 import { holdMentionNeutralFrontmatter } from "./storage/entity-mention-frontmatter-hold.js";
 import * as archive from "./archive-mutation-version.js";
@@ -4359,15 +4363,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // keep the file text, and publishing the raw-free objects would strip it
     // for every later caller.
     if (options?.retainRaw === false) return this._readAllMemoriesFromDisk(options);
-    if (this.hotMemoriesCacheEnabled) {
-      const cached = getCachedMemories(
-        this.baseDir,
-        this.getMemoryCorpusVersion(),
-        this.hotCacheKeyId(),
-        this.hotCacheTtlMs()
-      );
-      if (cached !== null) return this.rememberMemorySnapshots(cached);
-    }
+    const cached = this.hotMemoriesCacheEnabled
+      ? getCachedMemories(this.baseDir, this.getMemoryCorpusVersion(), this.hotCacheKeyId(), this.hotCacheTtlMs())
+      : null;
+    if (cached !== null) return this.rememberMemorySnapshots(cached);
     // Snapshot the secure-store key identity ONCE (issue #1902, Codex Medium):
     // hotCacheKeyId() can change mid-scan if setSecureStoreKey(null/other) runs
     // during the await. Recomputing it at publish time would store K-decrypted
@@ -4376,35 +4375,22 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // The in-flight slot get/set/delete also key on this snapshot so a mid-scan
     // key change can't orphan the slot registered under the old identity.
     const keyId = this.hotCacheKeyId();
-    const inFlight = attachInFlightReader(this.baseDir, keyId, options?.abortSignal);
-    if (inFlight) {
-      // A joiner never cancels the shared scan on its own, but it does stop waiting
-      // on it, and its departure counts: if it was the last waiter the scan is
-      // cancelled (issue #2307 review).
-      try {
-        return this.rememberMemorySnapshots(
-          await raceAbort(inFlight.read, options?.abortSignal, "corpus read aborted"),
-        );
-      } finally {
-        inFlight.waiter.leave();
-      }
-    }
+    const joined = await this.tryJoinInFlight(keyId, options);
+    if (joined !== null) return joined;
+    const served = await serveHotMemoriesValidated(this, options?.abortSignal);
+    if (served !== null) return this.rememberMemorySnapshots(served);
+    // COS-825 round-5 re-probe: cold bursts all pass the first probe before validation yields.
+    const rejoined = await this.tryJoinInFlight(keyId, options);
+    if (rejoined !== null) return rejoined;
 
-    // Sole-waiter cancellation lives with the registry that decides whether this
-    // scan is still cancellable at all — see `beginCoalescedScan` (issue #2307).
+    // Sole-waiter cancellation lives with the registry that decides whether this scan is
+    // still cancellable at all — see `beginCoalescedScan` (issue #2307).
     const scan = beginCoalescedScan(this.baseDir, keyId, options?.abortSignal);
     const readPromise = (async (): Promise<MemoryFile[]> => {
       const version = this.getMemoryCorpusVersion();
-      const memories = await this._readAllMemoriesFromDisk({ abortSignal: scan.scanSignal });
-      // Publish only if neither the corpus version NOR the key identity changed
-      // during the scan. The version guard prevents clobbering a newer patched +
-      // re-keyed entry; the keyId guard prevents publishing this key's decrypted
-      // corpus under a since-changed identity (Codex Medium, #1902). A cancelled
-      // scan never arrives here — the checkpoints throw — so a partial corpus is
-      // never published.
-      if (this.hotMemoriesCacheEnabled && this.getMemoryCorpusVersion() === version && this.hotCacheKeyId() === keyId) {
-        setCachedMemories(this.baseDir, memories, version, keyId, this.hotCacheTtlMs());
-      }
+      const snapshot: HotCacheStatsSnapshot | undefined = this.isHotCacheEnabled() ? new Map() : undefined;
+      const memories = await this._readAllMemoriesFromDisk({ abortSignal: scan.scanSignal }, snapshot);
+      await publishCorpusAfterScan(this, memories, version, keyId, snapshot);
       return memories;
     })();
     scan.arm(readPromise);
@@ -4422,6 +4408,17 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     } finally {
       scan.leave();
       deleteInFlightRead(this.baseDir, keyId, readPromise);
+    }
+  }
+
+  /** Join an in-flight corpus scan if one exists (null = caller starts the scan); joins precede COS-825 validation. */
+  private async tryJoinInFlight(keyId: string, options?: CorpusReadOptions): Promise<MemoryFile[] | null> {
+    const inFlight = attachInFlightReader(this.baseDir, keyId, options?.abortSignal);
+    if (!inFlight) return null;
+    try {
+      return this.rememberMemorySnapshots(await raceAbort(inFlight.read, options?.abortSignal, "corpus read aborted"));
+    } finally {
+      inFlight.waiter.leave();
     }
   }
 
@@ -4606,7 +4603,13 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       // newer version, or our patched corpus lacks a peer's write — either way
       // leave it version-rejected so the next read rescans.
       const patched = getCachedMemories(this.baseDir, prevVersion, keyId);
-      if (patched) setCachedMemories(this.baseDir, patched, produced, keyId, this.hotCacheTtlMs());
+      if (patched) {
+        // COS-825: carry the stat snapshot through the re-key (updateCacheOnWrite
+        // already refreshed the written file's entry) so later version churn can
+        // still be validated instead of re-read.
+        const stats = getHotCacheEntry(this.baseDir, keyId)?.stats;
+        setCachedMemories(this.baseDir, patched, produced, keyId, this.hotCacheTtlMs(), stats);
+      }
     }
     // Evict the non-hot layers; the hot layer is patched (or intentionally left
     // to be version-rejected) above, not dropped here. Scope-aware (issue #1904):
@@ -4707,6 +4710,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     filePaths: string[],
     batchSize?: number,
     options?: CorpusReadOptions,
+    snapshot?: HotCacheStatsSnapshot,
   ): Promise<MemoryFile[]> {
     if (filePaths.length === 0) return [];
 
@@ -4720,8 +4724,11 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       const results = await Promise.all(
         batch.map(async (fullPath) => {
           try {
-            const raw = await readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir);
-            const parsed = parseFrontmatter(raw);
+            const read = await readWithStableStat(fullPath, snapshot, () =>
+              readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir));
+            if (read === null) return null;
+            const parsed = parseFrontmatter(read.raw);
+            if (parsed && snapshot) snapshot.set(fullPath, read.stat); // COS-825 round 3
             if (!parsed) return null;
             const memory = {
               path: fullPath,
@@ -4732,7 +4739,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
               ),
               content: parsed.content,
             } satisfies MemoryFile;
-            return options?.retainRaw === false ? memory : rememberRawFrontmatter(memory, raw);
+            return options?.retainRaw === false ? memory : rememberRawFrontmatter(memory, read.raw);
           } catch (err) {
             // Re-throw store-locked errors so a locked encrypted store fails
             // loudly rather than appearing as an empty memory corpus (Cursor
@@ -4854,9 +4861,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return readWindowedMemories(this.memoryReadStore, options, { enabled: this.hotMemoriesCacheEnabled, baseDir: this.baseDir, corpusVersion: this.getMemoryCorpusVersion(), cacheKeyId: this.hotCacheKeyId(), ttlMs: this.hotCacheTtlMs() }, (memories) => this.rememberMemorySnapshots(memories));
   }
 
-  private async _readAllMemoriesFromDisk(options?: CorpusReadOptions): Promise<MemoryFile[]> {
+  private async _readAllMemoriesFromDisk(options?: CorpusReadOptions, snapshot?: HotCacheStatsSnapshot): Promise<MemoryFile[]> {
     const filePaths = await this.collectActiveMemoryPaths(options);
-    return this.readParsedMemoriesFromPaths(filePaths, 50, options);
+    return this.readParsedMemoriesFromPaths(filePaths, 50, options, snapshot);
   }
 
   async readAllColdMemories(options?: CorpusReadOptions): Promise<MemoryFile[]> {
@@ -6611,7 +6618,14 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
                 }
               : m;
           });
-          setCachedMemories(this.baseDir, reapplied, produced, keyId, this.hotCacheTtlMs());
+          setCachedMemories(
+            this.baseDir,
+            reapplied,
+            produced,
+            keyId,
+            this.hotCacheTtlMs(),
+            getHotCacheEntry(this.baseDir, keyId)?.stats,
+          );
         }
       }
       // Evict the derived (episode/rule) + global (QMD recall/search) layers,

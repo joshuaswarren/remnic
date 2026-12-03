@@ -470,3 +470,84 @@ test("#3389 a debounce-off deferred retry re-arms after a transient write failur
     "a failed deferred save must re-arm a retry even with debounce off",
   );
 });
+
+// COS-825: the observe path needs a subset barrier — the sessions it just
+// admitted must land durably before the ack, but OTHER dirty sessions keep
+// their steady-state deferral instead of being forced by every observe.
+test("COS-825 a forced key writes despite the defer window", async () => {
+  const storage = new DeferStorage(emptyState());
+  const entries = new Map<string, BufferEntryState>([["big", bigEntry()]]);
+  const peek = (key: string) => entries.get(key);
+  const persistence = new BufferSessionPersistence();
+  let now = 1_000;
+  const clock = () => now;
+
+  persistence.markDirty("big");
+  await persistence.persist(storage, emptyState(), peek, undefined, { now: clock, allowDeferral: true });
+  persistence.markDirty("big");
+  now += 1_000; // still inside the defer interval
+  await persistence.persist(storage, emptyState(), peek, undefined, {
+    now: clock,
+    allowDeferral: true,
+    forceKeys: new Set(["big"]),
+  });
+  assert.equal(storage.writeCount("big"), 2, "a forced key is written now");
+  assert.equal(persistence.hasPending(), false);
+});
+
+test("COS-825 a subset barrier defers unforced large sessions and writes forced keys", async () => {
+  const storage = new DeferStorage(emptyState());
+  const entries = new Map<string, BufferEntryState>([
+    ["big", bigEntry()],
+    ["small", { turns: [makeTurn("small", "tiny")], lastExtractionAt: null, extractionCount: 0 }],
+  ]);
+  const peek = (key: string) => entries.get(key);
+  const persistence = new BufferSessionPersistence();
+  let now = 1_000;
+  const clock = () => now;
+
+  persistence.markDirty("big");
+  await persistence.persist(storage, emptyState(), peek, undefined, { now: clock, allowDeferral: true });
+  persistence.markDirty("big");
+  persistence.markDirty("small");
+  now += 1_000;
+  const outcome = await persistence.persist(storage, emptyState(), peek, undefined, {
+    now: clock,
+    allowDeferral: true,
+    forceKeys: new Set(["small"]),
+  });
+  assert.equal(storage.writeCount("small"), 1, "the admitted session is durable");
+  assert.equal(storage.writeCount("big"), 1, "the unrelated large session is not forced");
+  assert.deepEqual(outcome.deferred, ["big"]);
+  assert.ok(outcome.deferredRetryDelayMs !== undefined, "the deferred tail arms a retry");
+  assert.equal(persistence.hasPending(), true, "the deferred session stays pending");
+});
+
+test("COS-825 SmartBuffer: the observe flush forces only the admitted sessions", async () => {
+  const state = emptyState();
+  state.entries = { big: bigEntry() };
+  const storage = new DeferStorage(state);
+  const buffer = new SmartBuffer(
+    parseConfig({ triggerMode: "every_n", bufferMaxTurns: 1_000, bufferSaveDebounceMs: 0 }),
+    storage,
+  );
+
+  await buffer.addTurn("big", makeTurn("big", "more")); // first write lands
+  await buffer.addTurn("big", makeTurn("big", "more")); // deferred (large + recent)
+  await buffer.addTurn("small", makeTurn("small", "a")); // admitted session, inline save writes it
+  assert.equal(storage.writeCount("small"), 1, "the admitted session landed durably");
+  assert.equal(storage.writeCount("big"), 1);
+
+  // The observe path's subset barrier: force the admitted key only. Nothing
+  // may force the deferred large session here.
+  await buffer.flushPendingSave({
+    throwOnFailure: true,
+    allowDeferral: true,
+    forceKeys: new Set(["small"]),
+  });
+  assert.equal(storage.writeCount("big"), 1, "the deferred large session was not forced");
+
+  // The deferred tail still lands on a real barrier.
+  await buffer.save();
+  assert.equal(storage.writeCount("big"), 2, "a full barrier flushes the deferred session");
+});

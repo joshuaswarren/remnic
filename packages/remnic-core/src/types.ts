@@ -1447,6 +1447,8 @@ export interface PluginConfig
   memoryRedTeamBenchEnabled: boolean;
   // Harmonic retrieval foundation
   harmonicRetrievalEnabled: boolean;
+  /** COS-825: shared harmonic graph cache time-to-live in ms; writes invalidate immediately. */
+  harmonicGraphCacheTtlMs: number;
   abstractionAnchorsEnabled: boolean;
   abstractionNodeStoreDir: string;
   episodicContextEnabled: boolean;

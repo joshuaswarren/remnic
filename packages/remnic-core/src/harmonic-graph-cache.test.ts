@@ -43,7 +43,7 @@ async function withDir(run: (memoryDir: string, storage: StorageManager) => Prom
   }
 }
 
-const read = (memoryDir: string, extra: { nowMs?: number } = {}) =>
+const read = (memoryDir: string, extra: { nowMs?: number; ttlMs?: number } = {}) =>
   readProjectedHarmonicGraph({ memoryDir, anchorsEnabled: true, useCache: true, ...extra });
 
 test("a second cached read does no file reads", async () => {
@@ -274,13 +274,32 @@ test("a read past the TTL answers from the stale graph and refreshes behind it",
     const clock = t.mock.method(Date, "now", () => start);
     assert.equal((await read(memoryDir)).nodes.length, 1);
     await rm(nodeFile, { force: true });
-    clock.mock.mockImplementation(() => start + 29_000);
+    clock.mock.mockImplementation(() => start + 299_000);
     assert.equal((await read(memoryDir)).nodes.length, 1, "still cached inside the TTL");
     const missesBefore = harmonicGraphCacheStats.misses;
-    clock.mock.mockImplementation(() => start + 31_000);
+    clock.mock.mockImplementation(() => start + 301_000);
     assert.equal((await read(memoryDir)).nodes.length, 1, "past the TTL the caller does not wait for a rebuild");
     assert.equal(harmonicGraphCacheStats.misses, missesBefore + 1, "a refresh was started");
     await until(async () => (await read(memoryDir)).nodes.length === 0);
+  });
+});
+
+test("a custom ttlMs moves the refresh boundary (COS-825)", async (t) => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", "theta ttl fact", { source: "test" });
+    const nodeFile = await recordAbstractionNode({ memoryDir, node: node("n1", "theta ttl fact", [memory.id]) });
+    const start = Date.now();
+    const clock = t.mock.method(Date, "now", () => start);
+    assert.equal((await read(memoryDir, { ttlMs: 2_000 })).nodes.length, 1);
+    await rm(nodeFile, { force: true });
+    clock.mock.mockImplementation(() => start + 1_999);
+    const before = { ...harmonicGraphCacheStats };
+    assert.equal((await read(memoryDir, { ttlMs: 2_000 })).nodes.length, 1, "fresh inside the custom TTL");
+    assert.equal(harmonicGraphCacheStats.misses, before.misses, "no refresh inside the custom TTL");
+    clock.mock.mockImplementation(() => start + 2_001);
+    assert.equal((await read(memoryDir, { ttlMs: 2_000 })).nodes.length, 1, "past the custom TTL the stale graph is served");
+    assert.equal(harmonicGraphCacheStats.misses, before.misses + 1, "a refresh was started at the custom TTL");
+    await until(async () => (await read(memoryDir, { ttlMs: 2_000 })).nodes.length === 0);
   });
 });
 
@@ -292,8 +311,8 @@ test("a graph past the stale limit is rebuilt before it is served", async (t) =>
     const clock = t.mock.method(Date, "now", () => start);
     assert.equal((await read(memoryDir)).nodes.length, 1);
     await rm(nodeFile, { force: true });
-    clock.mock.mockImplementation(() => start + 330_000);
-    assert.equal((await read(memoryDir)).nodes.length, 0, "the stale window ends 300 s after the TTL, at 330 s");
+    clock.mock.mockImplementation(() => start + 601_000);
+    assert.equal((await read(memoryDir)).nodes.length, 0, "the stale window ends 300 s after the 300 s TTL, at 600 s");
   });
 });
 
@@ -305,7 +324,7 @@ test("a graph is still served stale one millisecond before the stale window ends
     const clock = t.mock.method(Date, "now", () => start);
     assert.equal((await read(memoryDir)).nodes.length, 1);
     await rm(nodeFile, { force: true });
-    clock.mock.mockImplementation(() => start + 329_999);
+    clock.mock.mockImplementation(() => start + 599_999);
     assert.equal((await read(memoryDir)).nodes.length, 1, "up to 300 s past the TTL the stale graph is served");
     await settleHarmonicGraphBuilds();
   });
@@ -406,18 +425,18 @@ test("a failing refresh is retried at most once per TTL, not on every stale read
     const clock = t.mock.method(Date, "now", () => start);
     assert.equal((await read(memoryDir)).nodes.length, 1);
     const restore = await breakNodeStore(memoryDir);
-    clock.mock.mockImplementation(() => start + 31_000);
+    clock.mock.mockImplementation(() => start + 301_000);
     const missesBefore = harmonicGraphCacheStats.misses;
     assert.equal((await read(memoryDir)).nodes.length, 1, "the stale graph is still served");
     // The failing build bumps `misses` before it reads the broken store: wait for it to settle, not for a time.
     await settleHarmonicGraphBuilds();
     assert.equal(harmonicGraphCacheStats.misses, missesBefore + 1, "one refresh was started");
-    clock.mock.mockImplementation(() => start + 40_000);
+    clock.mock.mockImplementation(() => start + 310_000);
     for (let i = 0; i < 5; i += 1) await read(memoryDir);
     await settleHarmonicGraphBuilds();
     assert.equal(harmonicGraphCacheStats.misses, missesBefore + 1, "no new build inside the backoff");
     await restore();
-    clock.mock.mockImplementation(() => start + 62_000);
+    clock.mock.mockImplementation(() => start + 602_000);
     await read(memoryDir);
     await until(async () => harmonicGraphCacheStats.misses === missesBefore + 2);
   });

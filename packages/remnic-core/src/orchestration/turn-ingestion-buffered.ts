@@ -49,7 +49,11 @@ export async function ingestReplayBatchBuffered(
   if (outcomes === "duplicate") return;
   if (outcomes === null) throw replayRefusal(refusal, batches);
 
-  await deps.buffer.flushPendingSave({ throwOnFailure: true });
+  // COS-825 subset barrier: the sessions THIS observe admitted must be durable
+  // before the ack, but other dirty sessions keep their #3389 steady-state
+  // deferral (armed retry lands the tail) instead of being forced per observe.
+  const forceKeys = new Set(outcomes.map(({ bufferKey }) => bufferKey));
+  await deps.buffer.flushPendingSave({ throwOnFailure: true, allowDeferral: true, forceKeys });
 
   if (options.archiveLcm !== false && deps.lcmEngine?.enabled) {
     for (const [bufferKey, sessionTurns] of bySession) {
