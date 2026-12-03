@@ -106,7 +106,20 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
   }
 
   const logPath = path.join(skipLogDirFor(deps.memoryDir), `${args.date}.jsonl`);
-  const { records, malformed, readError } = loadRecords(logPath);
+  const allRecords = loadRecords(logPath);
+  const readError = allRecords.readError;
+  const malformed = allRecords.malformed;
+  // Partition BEFORE --limit: completion markers live anywhere in the ledger,
+  // so a truncated read could drop them and re-extract completed turns.
+  const replayed = new Set(
+    allRecords.records
+      .filter((r) => r.reason === "replayed" && r.contentFingerprint !== undefined)
+      .map((r) => r.contentFingerprint),
+  );
+  const pending = allRecords.records.filter(
+    (r) => r.reason === "oversize" && (r.contentFingerprint === undefined || !replayed.has(r.contentFingerprint)),
+  );
+  const records = pending;
   if (readError !== undefined) {
     // A log that exists but cannot be read is NOT an empty log: proceeding
     // would report a bogus all-clear.
