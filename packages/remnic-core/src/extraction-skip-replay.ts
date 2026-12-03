@@ -109,7 +109,15 @@ export async function recoverSkippedTurns(
           .split("\n")
           .filter((line) => line.trim().length > 0)
           .flatMap((line) => {
-            const parsed = TranscriptLineSchema.safeParse(JSON.parse(line));
+            // One malformed line (e.g. a partial trailing append) must not
+            // blank the whole file — skip just that entry.
+            let parsedValue: unknown;
+            try {
+              parsedValue = JSON.parse(line);
+            } catch {
+              return [];
+            }
+            const parsed = TranscriptLineSchema.safeParse(parsedValue);
             return parsed.success ? [parsed.data] : [];
           });
       } catch {

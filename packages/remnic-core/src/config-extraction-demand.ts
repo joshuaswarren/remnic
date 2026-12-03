@@ -95,12 +95,9 @@ function unitIntervalFrom(cfg: RawConfig, key: "extractionOversizeSampleRate"): 
 
 export function parseExtractionDemandConfig(cfg: RawConfig): ExtractionDemandConfig {
   return {
-    hourlySummariesExtendedEnabled:
-      coerceBool(cfg.hourlySummariesExtendedEnabled, "hourlySummariesExtendedEnabled") === true,
-    hourlySummariesIncludeToolStats:
-      coerceBool(cfg.hourlySummariesIncludeToolStats, "hourlySummariesIncludeToolStats") === true,
-    hourlySummariesIncludeSystemMessages:
-      coerceBool(cfg.hourlySummariesIncludeSystemMessages, "hourlySummariesIncludeSystemMessages") === true,
+    hourlySummariesExtendedEnabled: coerceBool(cfg.hourlySummariesExtendedEnabled, "hourlySummariesExtendedEnabled") === true,
+    hourlySummariesIncludeToolStats: coerceBool(cfg.hourlySummariesIncludeToolStats, "hourlySummariesIncludeToolStats") === true,
+    hourlySummariesIncludeSystemMessages: coerceBool(cfg.hourlySummariesIncludeSystemMessages, "hourlySummariesIncludeSystemMessages") === true,
     hourlySummariesMaxTurnsPerRun: maxTurnsPerRunFrom(cfg),
     hourlySummaryIntervalHours: intervalHoursFrom(cfg),
     extractionOversizeSkipEnabled:

@@ -127,10 +127,11 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
   await orchestrator.deferredReady;
 
   try {
-    // The skip log can cover several observe scopes in one day; each distinct
-    // (namespace, principal) pin must re-ingest as its own batch — one
-    // writeNamespaceOverride/principalOverride pair per ingest call, taken
-    // from the record each recovered turn was paired with.
+    // codex round 4: with namespaces off, an explicit writeNamespaceOverride
+    // would silently fall back to the default store and move private content
+    // across namespace boundaries. Reject unavailable pins instead of
+    // re-routing them.
+    const namespacesEnabled = config.namespacesEnabled === true;
     const groups = new Map<string, { namespace?: string; principal?: string; turns: RecoveredSkipTurn["turn"][] }>();
     for (const { record, turn } of recovered) {
       const key = `${record.writeNamespace ?? ""}\u0000${record.principalOverride ?? ""}`;
@@ -143,6 +144,13 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
     let failures = 0;
     for (const group of groups.values()) {
       const label = group.namespace ?? "(default)";
+      if (group.namespace !== undefined && !namespacesEnabled) {
+        failures += 1;
+        deps.stderr(
+          `refusing ${group.turns.length} turns pinned to namespace=${group.namespace}: namespaces are disabled in this config; enable them before replay so content keeps its storage routing`,
+        );
+        continue;
+      }
       try {
         const ingestOptions: Parameters<Orchestrator["ingestReplayBatch"]>[1] = {
           extractionMode: "immediate",

@@ -3165,9 +3165,18 @@
       },
       "hourlySummaryIntervalHours": {
         "type": "integer",
-        "minimum": 1,
         "default": 1,
-        "description": "Hours between hourly-summary runs; must divide 24 so the cron hour step is uniform (1, 2, 3, 4, 6, 8, 12 or 24); the summarizer window spans the whole interval (COS-825)."
+        "description": "Hours between hourly-summary runs; must divide 24 so the cron hour step is uniform (1, 2, 3, 4, 6, 8, 12 or 24); the summarizer window spans the whole interval (COS-825).",
+        "enum": [
+          1,
+          2,
+          3,
+          4,
+          6,
+          8,
+          12,
+          24
+        ]
       },
       "hourlySummaryCronAutoRegister": {
         "type": "boolean",
@@ -7676,12 +7685,15 @@
         "type": "integer",
         "minimum": 1,
         "default": 6000,
-        "description": "Char length above which an observe turn counts as oversized for extractionOversizeSkipEnabled."
+        "description": "Char length above which an observe turn counts as oversized for extractionOversizeSkipEnabled.",
+        "maximum": 100000
       },
       "extractionOversizeSampleRate": {
         "type": "number",
         "default": 0,
-        "description": "Share (0..1) of oversized observe turns deterministically kept in extraction; 0 skips all oversized turns."
+        "description": "Share (0..1) of oversized observe turns deterministically kept in extraction; 0 skips all oversized turns.",
+        "minimum": 0,
+        "maximum": 1
       },
       "extractionParseEmptyMaxAttempts": {
         "type": "number",
