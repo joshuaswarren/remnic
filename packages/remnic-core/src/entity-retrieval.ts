@@ -122,7 +122,14 @@ function uniqueStrings(values: string[]): string[] {
 const COMPACT_LINE_PRESLICE_UNITS = 4_096;
 
 function compactLine(value: string, maxLength: number = 220): string {
-  const sliced = value.length > COMPACT_LINE_PRESLICE_UNITS ? value.slice(0, COMPACT_LINE_PRESLICE_UNITS) : value;
+  let sliced = value.length > COMPACT_LINE_PRESLICE_UNITS ? value.slice(0, COMPACT_LINE_PRESLICE_UNITS) : value;
+  // Never split a surrogate pair at the prefix boundary: a lone high surrogate
+  // would survive normalization and render as a malformed snippet (COS-825
+  // review round 3).
+  if (sliced.length > 0) {
+    const last = sliced.charCodeAt(sliced.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff && sliced.length < value.length) sliced = sliced.slice(0, -1);
+  }
   const normalized = sliced.replace(/\s+/g, " ").trim();
   if (normalized.length <= maxLength && sliced === value) return normalized;
   return `${truncateGraphemeSafe(normalized, maxLength - 1).trimEnd()}…`;

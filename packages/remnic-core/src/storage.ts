@@ -4365,7 +4365,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     if (options?.retainRaw === false) return this._readAllMemoriesFromDisk(options);
     if (this.hotMemoriesCacheEnabled) {
       // COS-825: fast hit, then stat-snapshot validation (hot-cache-validation.ts).
-      const served = await serveHotMemoriesValidated(this);
+      const served = await serveHotMemoriesValidated(this, options?.abortSignal);
       if (served !== null) return this.rememberMemorySnapshots(served);
     }
     // Snapshot the secure-store key identity ONCE (issue #1902, Codex Medium):
@@ -4722,10 +4722,14 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       const results = await Promise.all(
         batch.map(async (fullPath) => {
           try {
-            const raw = await readWithStableStat(fullPath, snapshot, () =>
+            const read = await readWithStableStat(fullPath, snapshot, () =>
               readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir));
-            if (raw === null) return null;
-            const parsed = parseFrontmatter(raw);
+            if (read === null) return null;
+            const parsed = parseFrontmatter(read.raw);
+            // A file whose frontmatter never parses must not enter the
+            // snapshot: its stat token would let validation alias a corpus
+            // where a real memory was deleted (COS-825 review round 3).
+            if (parsed && snapshot) snapshot.set(fullPath, read.stat);
             if (!parsed) return null;
             const memory = {
               path: fullPath,
@@ -4736,7 +4740,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
               ),
               content: parsed.content,
             } satisfies MemoryFile;
-            return options?.retainRaw === false ? memory : rememberRawFrontmatter(memory, raw);
+            return options?.retainRaw === false ? memory : rememberRawFrontmatter(memory, read.raw);
           } catch (err) {
             // Re-throw store-locked errors so a locked encrypted store fails
             // loudly rather than appearing as an empty memory corpus (Cursor

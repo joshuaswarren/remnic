@@ -680,14 +680,14 @@ export class EntityStore {
       this.deps.getEntityMutationVersion(),
     ].join("\u0000");
     const cached = getCachedEntities(this.deps.baseDir, cacheKey);
-    if (cached && (await entitiesListingUnchanged(this.deps, cached.listing))) {
+    if (cached && (await entitiesListingUnchanged(this.deps, cached.listing, options))) {
       entityCacheStats.hits++;
       return cached.entities;
     }
     entityCacheStats.rebuilds++;
 
     try {
-      const scanned = await scanEntitiesDir(this.deps, /* warn */ true);
+      const scanned = await scanEntitiesDir(this.deps, /* warn */ true, options);
       // A symlinked/replaced entities root has no readable entries (merged
       // #3207 semantics): resolve empty rather than following it. Within a
       // trusted root, readdir directly so planted entries reach the secure

@@ -3082,6 +3082,8 @@
       },
       "harmonicGraphCacheTtlMs": {
         "type": "number",
+        "minimum": 1000,
+        "maximum": 3600000,
         "default": 300000,
         "description": "Time-to-live in milliseconds for the shared harmonic graph cache. Memory, node, and anchor writes invalidate it immediately regardless of this value. Integer in [1000, 3600000]."
       },

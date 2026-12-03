@@ -27,7 +27,8 @@ export interface HotCacheHost {
  * COS-825: per-file stat snapshot for the hot-memories cache. The snapshot is
  * captured by the scan itself (stat before and after each file's read), so a
  * peer write that straddled a read omits that file and validation later
- * misses — a snapshot can only vouch bytes actually read. Fail closed.
+ * misses — a snapshot can only vouch bytes actually read. Fail closed; an edit that
+ * preserves size and mtime is outside what file metadata can observe.
  */
 
 /**
@@ -59,15 +60,16 @@ export async function publishCorpusAfterScan(
 
 /**
  * COS-825: read one memory file for a snapshot-bearing scan. Stats before and
- * after the read: only a read that no write straddled records a snapshot
- * entry — a straddled write or a vanished file returns null and the caller
- * skips the memory, so a snapshot can only vouch bytes actually read.
+ * after the read: only a read that no write straddled yields a stat entry for
+ * the caller to record — a straddled write or a vanished file yields null, so
+ * a snapshot can only vouch bytes actually read. The entry is recorded by the
+ * CALLER after parsing succeeds, so malformed files never enter a snapshot.
  */
 export async function readWithStableStat(
   fullPath: string,
   snapshot: HotCacheStatsSnapshot | undefined,
   read: () => Promise<string>,
-): Promise<string | null> {
+): Promise<{ raw: string; stat: { mtimeMs: number; size: number } } | null> {
   let before: { mtimeMs: number; size: number } | undefined;
   if (snapshot) {
     try {
@@ -78,17 +80,16 @@ export async function readWithStableStat(
     }
   }
   const raw = await read();
-  if (!snapshot || !before) return raw;
+  if (!snapshot || !before) return { raw, stat: before ?? { mtimeMs: 0, size: 0 } };
   try {
     const st = await stat(fullPath);
-    if (st.mtimeMs === before.mtimeMs && st.size === before.size) {
-      snapshot.set(fullPath, before);
-    }
+    if (st.mtimeMs !== before.mtimeMs || st.size !== before.size) return null;
   } catch {
-    // The file vanished after a successful read: omit it from the snapshot so
+    // The file vanished after a successful read: skip it entirely so
     // validation misses instead of promoting.
+    return null;
   }
-  return raw;
+  return { raw, stat: before };
 }
 
 /**
@@ -101,15 +102,19 @@ export async function readWithStableStat(
  * disk change (out-of-band edit, delete, add), or an inability to prove
  * freshness (missing snapshot, unreadable file), returns null.
  */
-export async function serveHotMemoriesValidated(host: HotCacheHost): Promise<MemoryFile[] | null> {
+export async function serveHotMemoriesValidated(host: HotCacheHost, abortSignal?: AbortSignal): Promise<MemoryFile[] | null> {
   const keyId = host.hotCacheKeyId();
   const cached = getCachedMemories(host.dir, host.getMemoryCorpusVersion(), keyId, host.hotCacheTtlMs());
   if (cached !== null) return cached;
   const entry = getHotCacheEntry(host.dir, keyId);
   if (!entry) return null;
+  // A peer write during this walk must not be promoted over: capture the
+  // version now and refuse promotion if it moved (the caller's scan path
+  // handles the changed corpus instead).
+  const versionAtStart = host.getMemoryCorpusVersion();
   let paths: string[];
   try {
-    paths = await host.collectActiveMemoryPaths();
+    paths = await host.collectActiveMemoryPaths({ abortSignal });
   } catch {
     return null;
   }
@@ -125,6 +130,7 @@ export async function serveHotMemoriesValidated(host: HotCacheHost): Promise<Mem
       return null;
     }
   }
-  return promoteHotCacheVersion(host.dir, host.getMemoryCorpusVersion(), keyId);
+  if (host.getMemoryCorpusVersion() !== versionAtStart) return null;
+  return promoteHotCacheVersion(host.dir, versionAtStart, keyId);
 }
 

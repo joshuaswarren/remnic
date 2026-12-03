@@ -128,7 +128,10 @@ export function promoteHotCacheVersion(baseDir: string, version: number, keyId: 
   const entry = hotCacheByDir.get(baseDir);
   if (!entry || entry.keyId !== keyId || version === 0) return null;
   entry.version = version;
-  entry.loadedAt = Date.now();
+  // loadedAt is deliberately NOT refreshed: the TTL is the recovery bound for
+  // edits that preserve size and mtime, and resetting it here would let
+  // repeated version churn defer that fresh scan indefinitely (COS-825 review
+  // round 3).
   hotCacheReadStats.validatedHits++;
   return [...entry.memories.values()];
 }
