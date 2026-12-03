@@ -4375,29 +4375,19 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // The in-flight slot get/set/delete also key on this snapshot so a mid-scan
     // key change can't orphan the slot registered under the old identity.
     const keyId = this.hotCacheKeyId();
-    const inFlight = attachInFlightReader(this.baseDir, keyId, options?.abortSignal);
-    if (inFlight) {
-      // A joiner never cancels the shared scan on its own, but it does stop waiting
-      // on it, and its departure counts: if it was the last waiter the scan is
-      // cancelled (issue #2307 review). The COS-825 validation runs after this
-      // join probe: validating first delayed joins past a dead starter's cleanup.
-      try {
-        return this.rememberMemorySnapshots(
-          await raceAbort(inFlight.read, options?.abortSignal, "corpus read aborted"),
-        );
-      } finally {
-        inFlight.waiter.leave();
-      }
-    }
-    const served = await serveHotMemoriesValidated(this, options?.abortSignal); // COS-825 validation
+    const joined = await this.tryJoinInFlight(keyId, options);
+    if (joined !== null) return joined;
+    const served = await serveHotMemoriesValidated(this, options?.abortSignal);
     if (served !== null) return this.rememberMemorySnapshots(served);
-    // Sole-waiter cancellation lives with the registry that decides whether this
-    // scan is still cancellable at all — see `beginCoalescedScan` (issue #2307).
+    // COS-825 round-5 re-probe: cold bursts all pass the first probe before validation yields.
+    const rejoined = await this.tryJoinInFlight(keyId, options);
+    if (rejoined !== null) return rejoined;
+
+    // Sole-waiter cancellation lives with the registry that decides whether this scan is
+    // still cancellable at all — see `beginCoalescedScan` (issue #2307).
     const scan = beginCoalescedScan(this.baseDir, keyId, options?.abortSignal);
     const readPromise = (async (): Promise<MemoryFile[]> => {
       const version = this.getMemoryCorpusVersion();
-      // SAFETY: Map<string, HotCacheStatEntry> is exactly HotCacheStatsSnapshot; the
-      // snapshot is captured during the scan (publishCorpusAfterScan guards publication).
       const snapshot: HotCacheStatsSnapshot | undefined = this.isHotCacheEnabled() ? new Map() : undefined;
       const memories = await this._readAllMemoriesFromDisk({ abortSignal: scan.scanSignal }, snapshot);
       await publishCorpusAfterScan(this, memories, version, keyId, snapshot);
@@ -4418,6 +4408,17 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     } finally {
       scan.leave();
       deleteInFlightRead(this.baseDir, keyId, readPromise);
+    }
+  }
+
+  /** Join an in-flight corpus scan if one exists (null = caller starts the scan); joins precede COS-825 validation. */
+  private async tryJoinInFlight(keyId: string, options?: CorpusReadOptions): Promise<MemoryFile[] | null> {
+    const inFlight = attachInFlightReader(this.baseDir, keyId, options?.abortSignal);
+    if (!inFlight) return null;
+    try {
+      return this.rememberMemorySnapshots(await raceAbort(inFlight.read, options?.abortSignal, "corpus read aborted"));
+    } finally {
+      inFlight.waiter.leave();
     }
   }
 
@@ -4727,9 +4728,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
               readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir));
             if (read === null) return null;
             const parsed = parseFrontmatter(read.raw);
-            // COS-825 round 3: an unparsed file must not enter the snapshot — its
-            // stat token would let validation alias a corpus where a real memory was deleted.
-            if (parsed && snapshot) snapshot.set(fullPath, read.stat);
+            if (parsed && snapshot) snapshot.set(fullPath, read.stat); // COS-825 round 3
             if (!parsed) return null;
             const memory = {
               path: fullPath,
