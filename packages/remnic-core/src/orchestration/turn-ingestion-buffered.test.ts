@@ -26,7 +26,7 @@ interface StubBuffer {
     batches: readonly { bufferKey: string; turns: readonly BufferTurn[] }[],
     admissionKey: string,
   ): Promise<OutcomeRow[] | null | "duplicate">;
-  flushPendingSave(opts?: { throwOnFailure?: boolean }): Promise<void>;
+  flushPendingSave(opts?: { throwOnFailure?: boolean; allowDeferral?: boolean; forceKeys?: ReadonlySet<string> }): Promise<void>;
 }
 
 function turn(content: string): BufferTurn {
@@ -178,7 +178,11 @@ test("buffered ingest: accepted batches flush the pending save and queue non-buf
 
   await ingestReplayBatchBuffered(deps, new Map([["s1", [turn("a")]]]), { writeNamespaceOverride: "ns-work" });
 
-  assert.deepEqual(calls.flushArgs, [{ throwOnFailure: true }]);
+  assert.deepEqual(calls.flushArgs, [{
+    throwOnFailure: true,
+    allowDeferral: true,
+    forceKeys: new Set(["s1"]),
+  }]);
   assert.equal(queued.length, 1);
   assert.deepEqual(queued[0]?.turns, [extractionTurn]);
   assert.equal(queued[0]?.opts.bufferKey, "s1");

@@ -1,7 +1,7 @@
 {
   "id": "openclaw-remnic",
   "name": "Remnic OpenClaw Plugin",
-  "version": "10.0.190",
+  "version": "10.0.192",
   "kind": "memory",
   "description": "Local semantic memory for OpenClaw with bundled Remnic core. Needs plugins.slots.memory = this plugin id for hooks to fire.",
   "setup": {
@@ -3079,6 +3079,13 @@
         "type": "boolean",
         "default": false,
         "description": "Harmonic retrieval blending over abstraction nodes and cue anchors, incl. recall-section assembly and harmonic diagnostics."
+      },
+      "harmonicGraphCacheTtlMs": {
+        "type": "number",
+        "minimum": 1000,
+        "maximum": 3600000,
+        "default": 300000,
+        "description": "Time-to-live in milliseconds for the shared harmonic graph cache. Memory, node, and anchor writes invalidate it immediately regardless of this value. Integer in [1000, 3600000]."
       },
       "heartbeat": {
         "type": "object",
@@ -8607,6 +8614,10 @@
     },
     "harmonicRetrievalEnabled": {
       "label": "Harmonic Retrieval"
+    },
+    "harmonicGraphCacheTtlMs": {
+      "label": "Harmonic Graph Cache TTL",
+      "advanced": true
     },
     "abstractionAnchorsEnabled": {
       "label": "Abstraction Anchors",

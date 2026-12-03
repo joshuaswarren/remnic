@@ -1,0 +1,116 @@
+/**
+ * COS-825 hot-path fixes for the entity recall section.
+ *
+ * Two production-profile hotspots, each pinned by a test:
+ *
+ * 1. `readAllEntityFiles` keyed its cache on the memory-status version, which
+ *    churns with every plain memory write. Under observe traffic the cache was
+ *    busted on every recall, so the whole entity store was re-read (and
+ *    re-decrypted) per recall. The cache is now validated by an entities-dir
+ *    listing snapshot (name, mtime, size) plus the entity-mutation version,
+ *    so unrelated memory writes no longer force a re-read while any entity
+ *    file change — including one made without a version bump — does.
+ *
+ * 2. `readMemorySnippet` normalized (and `compactLine` re-normalized) the FULL
+ *    memory content, then grapheme-truncated it to 180 units. `compactLine`
+ *    now pre-slices its input to a bounded prefix before normalization, which
+ *    bounds the regex + grapheme work per snippet. The pin below asserts the
+ *    truncated output is unchanged for long plain-text content.
+ */
+import assert from "node:assert/strict";
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { buildEntityRecallSection } from "./entity-retrieval.js";
+import { clearMemoryCache, entityCacheStats } from "./memory-cache.js";
+import { StorageManager } from "./storage.js";
+import { parseConfig } from "./config.js";
+import type { TranscriptEntry } from "./types.js";
+
+async function withDir(run: (memoryDir: string, storage: StorageManager) => Promise<void>) {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-entity-hot-"));
+  clearMemoryCache();
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    await run(memoryDir, storage);
+  } finally {
+    clearMemoryCache();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+}
+
+async function entityFilePath(memoryDir: string): Promise<string> {
+  const dir = path.join(memoryDir, "entities");
+  const entries = (await readdir(dir)).filter((name) => name.endsWith(".md"));
+  assert.equal(entries.length, 1, "expected exactly one entity file in the fixture");
+  return path.join(dir, entries[0]!);
+}
+
+test("a plain memory write does not force an entity store re-read (COS-825)", async () => {
+  await withDir(async (_memoryDir, storage) => {
+    await storage.writeEntity("Alice", "person", ["Alice keeps the ledger."]);
+    await storage.readAllEntityFiles();
+    const afterFirstRead = { ...entityCacheStats };
+    assert.equal(afterFirstRead.rebuilds, 1, "first read rebuilds");
+
+    // A plain fact write bumps memory-status + corpus versions and the mention
+    // epoch, but touches no entity file.
+    await storage.writeMemory("fact", "an unrelated fact about whales", { source: "test" });
+    const entities = await storage.readAllEntityFiles();
+    assert.equal(entityCacheStats.rebuilds, afterFirstRead.rebuilds, "no re-read after a memory-only write");
+    assert.equal(entityCacheStats.hits, afterFirstRead.hits + 1);
+    assert.ok(entities.some((entity) => entity.name === "Alice"));
+  });
+});
+
+test("an entity file edit invalidates by listing snapshot even without a version bump (COS-825)", async () => {
+  await withDir(async (memoryDir, storage) => {
+    await storage.writeEntity("Alice", "person", ["Alice keeps the ledger."]);
+    await storage.readAllEntityFiles();
+    const afterFirstRead = { ...entityCacheStats };
+
+    // Out-of-band edit: no storage-layer write, no version bump. The listing
+    // snapshot (mtime + size) is the only signal.
+    const filePath = await entityFilePath(memoryDir);
+    const raw = await readFile(filePath, "utf8");
+    await writeFile(filePath, raw.replace("Alice keeps the ledger.", "Alice keeps the DOUBLE ledger."));
+    await utimes(filePath, new Date(), new Date(Date.now() + 5_000));
+
+    const entities = await storage.readAllEntityFiles();
+    assert.equal(entityCacheStats.rebuilds, afterFirstRead.rebuilds + 1, "the edit forces one rebuild");
+    const alice = entities.find((entity) => entity.name === "Alice");
+    assert.ok(alice, "Alice is still present");
+    assert.ok(
+      alice.facts.some((fact) => fact.includes("DOUBLE ledger")),
+      "the rebuilt entity carries the edited fact",
+    );
+  });
+});
+
+test("a long memory still yields the exact 180-unit snippet (COS-825 pre-slice pin)", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const entityRef = await storage.writeEntity("Bob", "person", []);
+    const longBody = `${"deployment note. ".repeat(400)}final marker`;
+    await storage.writeMemory("fact", longBody, { source: "test", entityRef });
+    const transcriptEntries: TranscriptEntry[] = [];
+    const section = await buildEntityRecallSection({
+      storage,
+      config: parseConfig({ memoryDir, workspaceDir: path.join(memoryDir, "workspace") }),
+      query: "What is the deployment note for Bob?",
+      recentTurns: 0,
+      maxHints: 2,
+      maxSupportingFacts: 2,
+      maxRelatedEntities: 2,
+      maxChars: 10_000,
+      transcriptEntries,
+    });
+    assert.ok(section, "the section builds");
+    const normalized = longBody.replace(/\s+/g, " ").trim();
+    const expected = `${normalized.slice(0, 179)}…`;
+    assert.match(section, new RegExp(expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.doesNotMatch(section, /final marker/, "content past the 180-unit budget stays out");
+  });
+});

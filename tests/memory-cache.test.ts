@@ -198,9 +198,11 @@ function makeEntity(name: string): EntityFile {
   };
 }
 
+const NO_LISTING = new Map<string, string>();
+
 test("getCachedEntities returns null on cold cache", () => {
   clearMemoryCache();
-  const result = getCachedEntities("/some/dir", 0);
+  const result = getCachedEntities("/some/dir", "key");
   assert.equal(result, null);
 });
 
@@ -209,73 +211,73 @@ test("after setCachedEntities, getCachedEntities returns the entities", () => {
   const dir = "/test/entity-set-get";
   const e1 = makeEntity("Alice");
   const e2 = makeEntity("Bob");
-  setCachedEntities(dir, [e1, e2], 5);
-  const result = getCachedEntities(dir, 5);
+  setCachedEntities(dir, [e1, e2], "key", NO_LISTING);
+  const result = getCachedEntities(dir, "key");
   assert.ok(result);
-  assert.equal(result.length, 2);
-  const names = result.map((e) => e.name).sort();
+  assert.equal(result.entities.length, 2);
+  const names = result.entities.map((e) => e.name).sort();
   assert.deepEqual(names, ["Alice", "Bob"]);
 });
 
-test("getCachedEntities returns null when version does not match", () => {
+test("getCachedEntities returns null when the cache key does not match", () => {
   clearMemoryCache();
   const dir = "/test/entity-version-mismatch";
   const e1 = makeEntity("Alice");
-  setCachedEntities(dir, [e1], 3);
-  const result = getCachedEntities(dir, 4);
+  setCachedEntities(dir, [e1], "key-v3", NO_LISTING);
+  const result = getCachedEntities(dir, "key-v4");
   assert.equal(result, null);
 });
 
 test("clearMemoryCache also clears entity cache", () => {
   clearMemoryCache();
   const dir = "/test/entity-clear";
-  setCachedEntities(dir, [makeEntity("Alice")], 1);
-  assert.ok(getCachedEntities(dir, 1));
+  setCachedEntities(dir, [makeEntity("Alice")], "key", NO_LISTING);
+  assert.ok(getCachedEntities(dir, "key"));
 
   clearMemoryCache();
 
-  assert.equal(getCachedEntities(dir, 1), null);
+  assert.equal(getCachedEntities(dir, "key"), null);
 });
 
-// --- Entity schemaKey normalization (issue #1535, point 3) ---
+// --- Entity cache key normalization (issue #1535, point 3) ---
+// COS-825: the caller passes one composite cache key (secure-store key,
+// schema key, entity-mutation version); normalization still funnels through
+// a single builder shared with the invalidation prefix.
 
-test("entity cache: omitted and empty-string schemaKey resolve to the same entry", () => {
+test("entity cache: empty and normalized keys resolve to the same entry", () => {
   clearMemoryCache();
   const dir = "/test/entity-schema-normalize";
-  setCachedEntities(dir, [makeEntity("Alice")], 1); // schemaKey omitted
-  const viaEmpty = getCachedEntities(dir, 1, "");
-  const viaOmitted = getCachedEntities(dir, 1);
+  setCachedEntities(dir, [makeEntity("Alice")], "", NO_LISTING);
+  const viaEmpty = getCachedEntities(dir, "");
   assert.ok(viaEmpty);
-  assert.ok(viaOmitted);
-  assert.equal(viaEmpty[0].name, "Alice");
-  assert.equal(viaOmitted[0].name, "Alice");
+  assert.equal(viaEmpty.entities[0].name, "Alice");
 });
 
-test("invalidateCachedEntities clears entries for every schemaKey of the dir", () => {
+test("invalidateCachedEntities clears entries for every key of the dir", () => {
   clearMemoryCache();
   const dir = "/test/entity-schema-invalidate";
-  setCachedEntities(dir, [makeEntity("Alice")], 1);
-  setCachedEntities(dir, [makeEntity("Bob")], 1, "schema-v2");
-  assert.ok(getCachedEntities(dir, 1));
-  assert.ok(getCachedEntities(dir, 1, "schema-v2"));
+  setCachedEntities(dir, [makeEntity("Alice")], "key-a", NO_LISTING);
+  setCachedEntities(dir, [makeEntity("Bob")], "key-b", NO_LISTING);
+  assert.ok(getCachedEntities(dir, "key-a"));
+  assert.ok(getCachedEntities(dir, "key-b"));
 
   invalidateCachedEntities(dir);
 
-  assert.equal(getCachedEntities(dir, 1), null);
-  assert.equal(getCachedEntities(dir, 1, "schema-v2"), null);
+  assert.equal(getCachedEntities(dir, "key-a"), null);
+  assert.equal(getCachedEntities(dir, "key-b"), null);
 });
 
 test("invalidateCachedEntities does not clear a sibling dir sharing a string prefix", () => {
   clearMemoryCache();
   const dir = "/test/entity-prefix";
   const sibling = "/test/entity-prefix-sibling";
-  setCachedEntities(dir, [makeEntity("Alice")], 1);
-  setCachedEntities(sibling, [makeEntity("Bob")], 1);
+  setCachedEntities(dir, [makeEntity("Alice")], "key", NO_LISTING);
+  setCachedEntities(sibling, [makeEntity("Bob")], "key", NO_LISTING);
 
   invalidateCachedEntities(dir);
 
-  assert.equal(getCachedEntities(dir, 1), null);
-  assert.ok(getCachedEntities(sibling, 1));
+  assert.equal(getCachedEntities(dir, "key"), null);
+  assert.ok(getCachedEntities(sibling, "key"));
 });
 
 // --- Invalidation chokepoint fitness tests (issue #1535) ---
@@ -285,22 +287,30 @@ test("invalidateCachedEntities does not clear a sibling dir sharing a string pre
 // Adding a new cache layer REQUIRES adding a seeder below — the first test
 // fails loudly otherwise.
 
-const layerSeeders: Record<string, (dir: string) => void> = {
-  "hot-memories": (dir) => setCachedMemories(dir, [makeMemory("h1", `${dir}/facts/h1.md`)], 1),
-  "archive-memories": (dir) => setCachedArchivedMemories(dir, [makeMemory("a1", `${dir}/archive/a1.md`)], 1),
-  entities: (dir) => {
-    setCachedEntities(dir, [makeEntity("Alice")], 1);
-    setCachedEntities(dir, [makeEntity("Bob")], 1, "schema-v2");
+const layerSeeders = {
+  "hot-memories": (dir: string) => setCachedMemories(dir, [makeMemory("h1", `${dir}/facts/h1.md`)], 1),
+  "archive-memories": (dir: string) => setCachedArchivedMemories(dir, [makeMemory("a1", `${dir}/archive/a1.md`)], 1),
+  entities: (dir: string) => {
+    setCachedEntities(dir, [makeEntity("Alice")], "key", NO_LISTING);
+    setCachedEntities(dir, [makeEntity("Bob")], "key-schema-v2", NO_LISTING);
   },
-  "derived-episode-map": (dir) => void setCachedEpisodeMap(dir, [makeMemory("e1", `${dir}/facts/e1.md`)], 1),
-  "derived-rule-memories": (dir) => void setCachedRuleMemories(dir, [makeMemory("r1", `${dir}/facts/r1.md`)], 1),
-  "qmd-search": (dir) => setCachedQmdSearch(`qmd-search:${dir}`, [{ path: `${dir}/facts/h1.md` }]),
-  "qmd-recall": (dir) => setCachedQmdRecall(`qmd-recall:${dir}`, { bundle: dir }, { maxEntries: 16 }),
+  "derived-episode-map": (dir: string) => void setCachedEpisodeMap(dir, [makeMemory("e1", `${dir}/facts/e1.md`)], 1),
+  "derived-rule-memories": (dir: string) => void setCachedRuleMemories(dir, [makeMemory("r1", `${dir}/facts/r1.md`)], 1),
+  "qmd-search": (dir: string) => setCachedQmdSearch(`qmd-search:${dir}`, [{ path: `${dir}/facts/h1.md` }]),
+  "qmd-recall": (dir: string) => setCachedQmdRecall(`qmd-recall:${dir}`, { bundle: dir }, { maxEntries: 16 }),
 };
+
+/** String-keyed lookup over the inferred seeder map; the boundary carries the Record contract. */
+function seederFor(
+  seeders: Record<string, (dir: string) => void>,
+  name: string,
+): ((dir: string) => void) | undefined {
+  return Object.hasOwn(seeders, name) ? seeders[name] : undefined;
+}
 
 function seedAllLayers(dir: string): void {
   for (const layer of ALL_CACHE_LAYERS) {
-    const seeder = layerSeeders[layer.name];
+    const seeder = seederFor(layerSeeders, layer.name);
     assert.ok(seeder, `no test seeder for cache layer "${layer.name}" — add one to layerSeeders`);
     seeder(dir);
   }
@@ -310,7 +320,7 @@ test("fitness: every registered cache layer has a test seeder", () => {
   clearMemoryCache();
   for (const layer of ALL_CACHE_LAYERS) {
     assert.ok(
-      layerSeeders[layer.name],
+      seederFor(layerSeeders, layer.name),
       `cache layer "${layer.name}" has no seeder in this test — new layers must be covered here`,
     );
   }

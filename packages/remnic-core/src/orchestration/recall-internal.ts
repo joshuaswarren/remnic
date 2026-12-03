@@ -1504,6 +1504,7 @@ export class RecallInternalCoordinator {
               anchorsEnabled: resolveConsolidationCapabilities(this.deps.config).abstractionAnchors,
               temporalExpiredInInjection: this.deps.config.temporalExpiredInInjection,
               abortSignal: harmonicRetrievalAbort.signal, useGraphCache: true,
+              graphCacheTtlMs: this.deps.config.harmonicGraphCacheTtlMs,
             }),
           ),
         );

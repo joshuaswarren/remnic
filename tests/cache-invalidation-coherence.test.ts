@@ -22,7 +22,7 @@ import path from "node:path";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 
 import { StorageManager } from "@remnic/core/storage";
-import { ALL_CACHE_LAYERS, clearMemoryCache } from "@remnic/core/memory-cache";
+import { ALL_CACHE_LAYERS, clearMemoryCache, entityCacheStats } from "@remnic/core/memory-cache";
 import {
   buildQmdRecallCacheKey,
   getCachedQmdRecall,
@@ -72,29 +72,37 @@ function makeEntity(name: string): EntityFile {
   };
 }
 
+/** String-keyed lookup over the inferred seeder map; the boundary carries the Record contract. */
+function seederRecordFor(
+  seeders: Record<string, (baseDir: string) => void>,
+  name: string,
+): ((baseDir: string) => void) | undefined {
+  return Object.hasOwn(seeders, name) ? seeders[name] : undefined;
+}
+
 /** Seed every registered cache layer for `dir`. Fails loudly when a layer
  *  has no seeder, so adding a cache layer forces updating this test. */
 function seedAllLayers(dir: string): void {
-  const seeders: Record<string, (baseDir: string) => void> = {
+  const seeders = {
     // Seed the hot layer at a version that cannot collide with the small
     // corpus-version sentinel these tiny tests produce (issue #1902): reads
     // must miss this fake entry (version mismatch) and rescan real disk data,
     // so read-then-mutate paths (e.g. invalidateMemory) find the real memory.
-    "hot-memories": (baseDir) => setCachedMemories(baseDir, [makeMemory("h1", `${baseDir}/facts/h1.md`)], 1_000_000),
-    "archive-memories": (baseDir) =>
+    "hot-memories": (baseDir: string) => setCachedMemories(baseDir, [makeMemory("h1", `${baseDir}/facts/h1.md`)], 1_000_000),
+    "archive-memories": (baseDir: string) =>
       setCachedArchivedMemories(baseDir, [makeMemory("a1", `${baseDir}/archive/a1.md`)], 1),
-    entities: (baseDir) => {
-      setCachedEntities(baseDir, [makeEntity("Alice")], 1);
-      setCachedEntities(baseDir, [makeEntity("Bob")], 1, "schema-v2");
+    entities: (baseDir: string) => {
+      setCachedEntities(baseDir, [makeEntity("Alice")], "cos825-key-a", new Map());
+      setCachedEntities(baseDir, [makeEntity("Bob")], "cos825-key-b", new Map());
     },
-    "derived-episode-map": (baseDir) => void setCachedEpisodeMap(baseDir, [makeMemory("e1", `${baseDir}/facts/e1.md`)], 1),
-    "derived-rule-memories": (baseDir) =>
+    "derived-episode-map": (baseDir: string) => void setCachedEpisodeMap(baseDir, [makeMemory("e1", `${baseDir}/facts/e1.md`)], 1),
+    "derived-rule-memories": (baseDir: string) =>
       void setCachedRuleMemories(baseDir, [makeMemory("r1", `${baseDir}/facts/r1.md`)], 1),
-    "qmd-search": (baseDir) => setCachedQmdSearch(`qmd-search:${baseDir}`, [{ path: `${baseDir}/facts/h1.md` }]),
-    "qmd-recall": (baseDir) => setCachedQmdRecall(`qmd-recall:${baseDir}`, { bundle: baseDir }, { maxEntries: 16 }),
+    "qmd-search": (baseDir: string) => setCachedQmdSearch(`qmd-search:${baseDir}`, [{ path: `${baseDir}/facts/h1.md` }]),
+    "qmd-recall": (baseDir: string) => setCachedQmdRecall(`qmd-recall:${baseDir}`, { bundle: baseDir }, { maxEntries: 16 }),
   };
   for (const layer of ALL_CACHE_LAYERS) {
-    const seeder = seeders[layer.name];
+    const seeder = seederRecordFor(seeders, layer.name);
     assert.ok(seeder, `no seeder for cache layer "${layer.name}" — add one to this test`);
     seeder(dir);
     assert.equal(layer.hasEntriesFor(dir), true, `seeding layer "${layer.name}" had no effect`);
@@ -346,7 +354,7 @@ test("#1904: concurrent creates leave a warmed QMD recall entry and the entity c
       memoryDir: dir,
     });
     setCachedQmdRecall(recallKey, { bundle: "on-call rotation" }, { maxEntries: 32 });
-    setCachedEntities(dir, [makeEntity("Alice")], storage.getMemoryStatusVersion());
+    setCachedEntities(dir, [makeEntity("Alice")], "cos825-warm", new Map());
 
     const entitiesLayer = ALL_CACHE_LAYERS.find((l) => l.name === "entities");
     assert.ok(entitiesLayer);
@@ -396,30 +404,33 @@ test("#1904: a superseded memory cannot be served from a pre-supersede recall bu
   });
 });
 
-test("#1904: entity cache survives 1000 sequential fact creates without a status bump", async () => {
+test("#1904+COS-825: entity cache survives 1000 sequential fact creates without a re-read", async () => {
   await withStorage(async (storage, dir) => {
-    // Establish a non-zero memory-status version (the entity cache never caches
-    // at version 0). writeEntity bumps memory-status and clears the entity cache.
     await storage.writeEntity("Alice", "person", ["Alice is a test entity"], { source: "test" });
     const v1 = storage.getMemoryStatusVersion();
     assert.ok(v1 > 0, "writeEntity must bump memory-status above 0");
-    // Warm the entity cache at that version, the way readAllEntityFiles()/
-    // buildKnowledgeIndex() do.
-    setCachedEntities(dir, [makeEntity("Alice"), makeEntity("Bob")], v1);
-    assert.ok(getCachedEntities(dir, v1), "entity cache warm before the create burst");
+    // Warm the parsed entity cache through the real read path (COS-825: the
+    // cache is validated by an entities-dir listing snapshot, not the
+    // memory-status version).
+    await storage.readAllEntityFiles();
+    const rebuildsBefore = entityCacheStats.rebuilds;
+    const hitsBefore = entityCacheStats.hits;
 
     for (let i = 0; i < 1000; i++) {
       await storage.writeMemory("fact", `bulk create ${i}`, { source: "test" });
     }
 
-    // Creates do NOT bump memory-status (issue #1902/#1904), so the version the
-    // entity cache keys on is unchanged and the cache is never invalidated —
-    // no per-create re-read of the ~1,800-file entity dir.
+    // Creates do NOT touch entity files and do not bump memory-status
+    // (issue #1902/#1904): the listing snapshot is unchanged, so the parsed
+    // cache survives with zero re-reads of the entities dir.
     assert.equal(storage.getMemoryStatusVersion(), v1, "a fact create must not bump memory-status");
-    assert.ok(
-      getCachedEntities(dir, v1),
+    await storage.readAllEntityFiles();
+    assert.equal(
+      entityCacheStats.rebuilds,
+      rebuildsBefore,
       "entity cache must survive 1000 creates without a re-read (create scope does not evict entities)",
     );
+    assert.equal(entityCacheStats.hits, hitsBefore + 1, "the warmed entry validated and served");
   });
 });
 

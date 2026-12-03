@@ -15,7 +15,24 @@ interface CacheEntry {
   // so the opportunistic sweep can evict abandoned corpora that are never
   // revisited. 0 = no TTL (never swept by age).
   ttlMs: number;
+  // COS-825: per-file stat snapshot (path -> mtime+size) taken when the entry
+  // was read from disk. Lets a version-mismatched entry be validated by
+  // metadata instead of a full corpus re-read (the write path patches the
+  // entry in place, so its contents are usually already current).
+  stats?: HotCacheStatsSnapshot;
 }
+
+/** COS-825: one file's entry in a hot-cache stat snapshot. */
+export interface HotCacheStatEntry {
+  mtimeMs: number;
+  size: number;
+}
+
+/** COS-825: per-file stat snapshot carried by a hot-cache entry. */
+export type HotCacheStatsSnapshot = Map<string, HotCacheStatEntry>;
+
+/** COS-825 diagnostics for the hot-memories read path. */
+export const hotCacheReadStats = { validatedHits: 0, fullScans: 0 };
 
 // Module-level singleton — shared across all StorageManager instances and sessions
 const hotCacheByDir = new Map<string, CacheEntry>();
@@ -77,13 +94,50 @@ export function setCachedMemories(
   version: number,
   keyId = "",
   ttlMs = 0,
+  stats?: HotCacheStatsSnapshot,
 ): void {
   const map = new Map<string, MemoryFile>();
   for (const m of memories) map.set(m.path, m);
   const now = Date.now();
-  hotCacheByDir.set(baseDir, { memories: map, version, loadedAt: now, keyId, ttlMs });
+  hotCacheByDir.set(baseDir, { memories: map, version, loadedAt: now, keyId, ttlMs, stats });
   // Release abandoned corpora that expired but were never revisited (Codex Medium).
   sweepExpiredHotEntries(now);
+}
+
+/**
+ * COS-825: the raw entry for stat validation. Returns the entry only when its
+ * secure-store key identity matches AND it carries a stat snapshot; callers
+ * validate the snapshot against disk and then promote via
+ * {@link promoteHotCacheVersion}.
+ */
+export function getHotCacheEntry(
+  baseDir: string,
+  keyId: string,
+): {
+  memories: ReadonlyMap<string, MemoryFile>;
+  stats: HotCacheStatsSnapshot;
+  loadedAt: number;
+} | null {
+  const entry = hotCacheByDir.get(baseDir);
+  if (!entry || entry.keyId !== keyId || !entry.stats) return null;
+  return { memories: entry.memories, stats: entry.stats, loadedAt: entry.loadedAt };
+}
+
+/**
+ * COS-825: after stat validation passes, re-key the patched entry to the
+ * current corpus version and serve it — the equivalent of a fresh full read
+ * without the read. Counts as a validated hit.
+ */
+export function promoteHotCacheVersion(baseDir: string, version: number, keyId: string): MemoryFile[] | null {
+  const entry = hotCacheByDir.get(baseDir);
+  if (!entry || entry.keyId !== keyId || version === 0) return null;
+  entry.version = version;
+  // loadedAt is deliberately NOT refreshed: the TTL is the recovery bound for
+  // edits that preserve size and mtime, and resetting it here would let
+  // repeated version churn defer that fresh scan indefinitely (COS-825 review
+  // round 3).
+  hotCacheReadStats.validatedHits++;
+  return [...entry.memories.values()];
 }
 
 export function updateCacheOnWrite(baseDir: string, memory: MemoryFile, keyId = ""): void {
@@ -92,12 +146,24 @@ export function updateCacheOnWrite(baseDir: string, memory: MemoryFile, keyId = 
   // Medium). A concurrent differently-keyed manager may have replaced the
   // single hotCacheByDir slot during an awaited parse; inserting our decrypted
   // MemoryFile into its entry would leak plaintext across the key boundary.
-  if (entry && entry.keyId === keyId) entry.memories.set(memory.path, memory);
+  if (entry && entry.keyId === keyId) {
+    entry.memories.set(memory.path, memory);
+    // COS-825 review: a peer can rewrite the same path between our content
+    // write and any stat we take, which would let the snapshot vouch the
+    // peer's bytes for our content on every later validation. Drop the
+    // snapshot instead: the entry keeps serving at its current version, and
+    // the next version churn costs the same full re-read as before this
+    // optimization. Never a false pass.
+    entry.stats = undefined;
+  }
 }
 
 export function updateCacheOnDelete(baseDir: string, filePath: string, keyId = ""): void {
   const entry = hotCacheByDir.get(baseDir);
-  if (entry && entry.keyId === keyId) entry.memories.delete(filePath);
+  if (entry && entry.keyId === keyId) {
+    entry.memories.delete(filePath);
+    entry.stats?.delete(filePath);
+  }
 }
 // Archive cache — same pattern, separate store
 export function getCachedArchivedMemories(
@@ -125,7 +191,23 @@ export function setCachedArchivedMemories(
 }
 
 // Entity cache — same pattern as memory cache, but keyed by schema-aware parse inputs.
-const entityCacheByDir = new Map<string, { entities: EntityFile[]; version: number; loadedAt: number }>();
+// COS-825: validity is the entities-dir listing snapshot (name, mtime, size)
+// carried by the entry, NOT the memory-status version — status churns with
+// unrelated memory lifecycle writes (supersede/archive/cleanup) and used to
+// bust this cache on every recall under observe traffic. Entity-file changes
+// always change the listing (and bump the entity-mutation version, which is
+// part of the caller's cache key).
+interface EntityCacheEntry {
+  entities: EntityFile[];
+  loadedAt: number;
+  /** Snapshot of the entities dir at build time: name -> `${mtimeMs}:${size}`. */
+  listing: ReadonlyMap<string, string>;
+}
+
+const entityCacheByDir = new Map<string, EntityCacheEntry>();
+
+/** COS-825 diagnostics: a hit is a served cache entry whose listing validated. */
+export const entityCacheStats = { hits: 0, rebuilds: 0 };
 
 /**
  * Single normalization point for the entity-cache schema key (issue #1535).
@@ -146,26 +228,19 @@ function buildEntityCacheKey(baseDir: string, schemaKey?: string): string {
   return `${entityCacheKeyPrefix(baseDir)}${normalizeEntitySchemaKey(schemaKey)}`;
 }
 
-export function getCachedEntities(
-  baseDir: string,
-  currentVersion: number,
-  schemaKey: string = "",
-): EntityFile[] | null {
-  if (currentVersion === 0) return null;
-  const entry = entityCacheByDir.get(buildEntityCacheKey(baseDir, schemaKey));
-  if (!entry || entry.version !== currentVersion) return null;
-  return entry.entities;
+export function getCachedEntities(baseDir: string, cacheKey: string): EntityCacheEntry | null {
+  return entityCacheByDir.get(buildEntityCacheKey(baseDir, cacheKey)) ?? null;
 }
 
 export function setCachedEntities(
   baseDir: string,
   entities: EntityFile[],
-  version: number,
-  schemaKey: string = "",
+  cacheKey: string,
+  listing: ReadonlyMap<string, string>,
 ): void {
-  entityCacheByDir.set(buildEntityCacheKey(baseDir, schemaKey), {
+  entityCacheByDir.set(buildEntityCacheKey(baseDir, cacheKey), {
     entities,
-    version,
+    listing,
     loadedAt: Date.now(),
   });
 }
@@ -491,6 +566,10 @@ export function clearMemoryCache(baseDir?: string): void {
   for (const layer of ALL_CACHE_LAYERS) {
     layer.clearAll();
   }
+  hotCacheReadStats.validatedHits = 0;
+  hotCacheReadStats.fullScans = 0;
+  entityCacheStats.hits = 0;
+  entityCacheStats.rebuilds = 0;
 }
 
 /**
