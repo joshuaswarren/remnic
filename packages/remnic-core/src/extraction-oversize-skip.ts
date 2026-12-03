@@ -111,28 +111,32 @@ export interface SkipLogEntry {
  * Retry-window dedupe, mirroring ObserveTranscriptPersister's bounded FIFO:
  * the log is appended BEFORE admission records its idempotency key, so a
  * client retry within this window must not write the same fingerprint twice.
- * Across a restart the TTL set is empty and a duplicate line can appear;
- * recovery dedupes by fingerprint.
+ * The key includes the destination directory: two plugin instances in one
+ * process with different memory dirs must never suppress each other's
+ * records. Across a restart the window is empty and a duplicate line can
+ * appear; recovery dedupes by fingerprint.
  */
 const LOGGED_FINGERPRINT_TTL_MS = 10 * 60 * 1000;
 const LOGGED_FINGERPRINT_MAX = 8192;
 const loggedFingerprints = new Map<string, number>();
 
-function fingerprintRecentlyLogged(fingerprint: string | undefined): boolean {
+function fingerprintRecentlyLogged(destinationDir: string, fingerprint: string | undefined): boolean {
   if (fingerprint === undefined) return false;
-  const seenAt = loggedFingerprints.get(fingerprint);
+  const seenAt = loggedFingerprints.get(`${destinationDir}\u0000${fingerprint}`);
   if (seenAt !== undefined && Date.now() - seenAt < LOGGED_FINGERPRINT_TTL_MS) return true;
-  if (seenAt !== undefined) loggedFingerprints.delete(fingerprint);
+  if (seenAt !== undefined) loggedFingerprints.delete(`${destinationDir}\u0000${fingerprint}`);
   return false;
 }
 
-function rememberLoggedFingerprint(fingerprint: string | undefined): void {
-  if (fingerprint === undefined) return;
-  if (loggedFingerprints.size >= LOGGED_FINGERPRINT_MAX) {
-    const oldest = loggedFingerprints.keys().next().value;
-    if (oldest !== undefined) loggedFingerprints.delete(oldest);
+function rememberLoggedFingerprints(destinationDir: string, records: readonly SkippedOversizeTurn[]): void {
+  for (const record of records) {
+    if (record.contentFingerprint === undefined) continue;
+    if (loggedFingerprints.size >= LOGGED_FINGERPRINT_MAX) {
+      const oldest = loggedFingerprints.keys().next().value;
+      if (oldest !== undefined) loggedFingerprints.delete(oldest);
+    }
+    loggedFingerprints.set(`${destinationDir}\u0000${record.contentFingerprint}`, Date.now());
   }
-  loggedFingerprints.set(fingerprint, Date.now());
 }
 
 /**
@@ -152,7 +156,7 @@ export async function recordSkippedOversizeTurns(
   const skippedAt = new Date().toISOString();
   const appended: SkippedOversizeTurn[] = [];
   for (const record of skipped) {
-    if (fingerprintRecentlyLogged(record.contentFingerprint)) continue;
+    if (fingerprintRecentlyLogged(dir, record.contentFingerprint)) continue;
     const { bufferKey, turn, index, writeNamespace, principalOverride, transcriptSessionKey, contentFingerprint } = record;
     const date = turn.timestamp.slice(0, 10);
     const entry: SkipLogEntry = {
@@ -183,6 +187,6 @@ export async function recordSkippedOversizeTurns(
   }
   // Only after every line is durable: a failed append must leave the retry
   // window free to write the record again.
-  for (const record of appended) rememberLoggedFingerprint(record.contentFingerprint);
+  rememberLoggedFingerprints(dir, appended);
   return { dir, count: appended.length };
 }

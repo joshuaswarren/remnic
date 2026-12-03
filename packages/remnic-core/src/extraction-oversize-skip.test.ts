@@ -181,6 +181,28 @@ test("oversize skip: same-process retry inside the window does not double-log", 
   }
 });
 
+test("oversize skip: identical fingerprints in different stores both log (per-store retry window)", async () => {
+  const dirA = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-a-"));
+  const dirB = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-b-"));
+  try {
+    const config = skipOn();
+    const big = turn("x".repeat(1000));
+    const first = await recordSkippedOversizeTurns(dirA, config, [
+      { bufferKey: "pi:s1", turn: big, index: 0, contentFingerprint: "shared-fp" },
+    ]);
+    const second = await recordSkippedOversizeTurns(dirB, config, [
+      { bufferKey: "pi:s1", turn: big, index: 0, contentFingerprint: "shared-fp" },
+    ]);
+    assert.equal(first.count, 1);
+    assert.equal(second.count, 1, "coderabbit Major: a different destination store suppresses independently");
+    assert.ok(await readFile(oversizeSkipLogPath(dirA, "2026-11-19"), "utf-8").then(() => true, () => false));
+    assert.ok(await readFile(oversizeSkipLogPath(dirB, "2026-11-19"), "utf-8").then(() => true, () => false));
+  } finally {
+    await rm(dirA, { recursive: true, force: true });
+    await rm(dirB, { recursive: true, force: true });
+  }
+});
+
 test("oversize skip: log line omits unset namespace/principal pins", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-log-"));
   try {
