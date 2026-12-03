@@ -241,6 +241,7 @@ import type {
   TokenEntry,
 } from "@remnic/core";
 import { briefingLocationSection, locationTaggingEnabled } from "@remnic/core/location";
+import { redactConfigText } from "@remnic/core/admin/admin-surfaces";
 // @remnic/bench is an optional install surface. Import types only at the
 // top level (erased at compile time); runtime access goes through
 // loadBenchModule() / tryLoadBenchModule() so the CLI stays functional for
@@ -6409,11 +6410,7 @@ function cmdConfig(): void {
   }
   console.log(`Config: ${configPath}`);
   const rawConfig = fs.readFileSync(configPath, "utf8");
-  const redacted = rawConfig.replace(
-    /("(?:openaiApiKey|localLlmApiKey|authToken|apiKey|remoteSearchApiKey|meilisearchApiKey|opikApiKey)"\s*:\s*")([^"]*)(")/g,
-    '$1[REDACTED]$3',
-  );
-  console.log(redacted);
+  console.log(redactConfigText(rawConfig));
 }
 
 async function cmdMigrate(json: boolean, rollback: boolean): Promise<void> {
