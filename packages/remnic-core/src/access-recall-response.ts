@@ -9,6 +9,7 @@ import type { AccessAuditResult } from "./access-audit.js";
 import type { AccessRecallSurfaceDeps } from "./access-recall-surface.js";
 import {
   EngramAccessInputError,
+  type EngramAccessMemorySummary,
   type EngramAccessRecallRequest,
   type EngramAccessRecallResponse,
 } from "./access-service.js";
@@ -16,6 +17,8 @@ import { type BudgetDecision, toBudgetWarning } from "./cross-namespace-budget.j
 import { decideDisclosureEscalation } from "./recall-disclosure-escalation.js";
 import { type TagMatchMode, applyTagFilter, normalizeTags, parseTagMatch } from "./recall-tag-filter.js";
 import { resolveRecallAuxiliaryCapabilities } from "./capabilities.js";
+import type { IncludedMemory } from "./included-memories.js";
+import { filterRenderedRecallMemories, recallMemoryKey, type RenderedRecallMemories } from "./recall-rendered-memories.js";
 import type { RecallDisclosure, RecallPlanMode } from "./types.js";
 import { displaySafeRecallSnapshot } from "./orchestration/recall-result-formatter.js";
 import {
@@ -181,9 +184,11 @@ export async function assembleRecallResponse(
           authenticatedPrincipal,
         )
       : undefined;
+  const includedByResult = new Map<EngramAccessMemorySummary, IncludedMemory>();
   let results = await deps.serializeRecallResults(snapshot, disclosure, {
     query,
     sessionKey: trimmedSessionKey,
+    includedByResult,
     ...(rawExcerptNamespace ? { rawExcerptNamespace } : {}),
     ...(rawExcerptSessionIds !== undefined ? { rawExcerptSessionIds } : {}),
     ...(rawExcerptsSuppressed ? { rawExcerptsSuppressed } : {}),
@@ -203,9 +208,9 @@ export async function assembleRecallResponse(
     );
   }
   let effectiveComposition: RecallContextComposition = contextComposition ?? { context };
-  let effectiveContext = composeRecallContext(effectiveComposition);
+  let tagsDroppedResults = false;
   if (filterTags && filterTags.length > 0) {
-    const beforeIds = results.map((r) => r.id);
+    const beforeCount = results.length;
     const { results: admitted } = applyTagFilter(results, {
       tags: filterTags,
       tagMatch: tagMatchMode,
@@ -263,7 +268,6 @@ export async function assembleRecallResponse(
                 },
               }
           : rebuilt;
-      effectiveContext = composeRecallContext(effectiveComposition);
     }
   }
   const filteredMemoryIds = results.map((result) => result.id);
