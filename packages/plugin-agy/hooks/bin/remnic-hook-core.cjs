@@ -88,8 +88,19 @@ function run(config) {
       } catch {
         /* handled below */
       }
+      // RAW_DAEMON_URL can carry credentials or query tokens (a pasted URL
+      // with secrets); log protocol+hostname only, never the raw value — it
+      // reaches stderr AND the host model context via additionalContext.
+      let redacted = "<unparseable URL>";
+      try {
+        const rp = new URL(RAW_DAEMON_URL);
+        redacted = `${rp.protocol}//${rp.hostname}${rp.port ? ":" + rp.port : ""}`;
+      } catch {
+        const scheme = /^\s*([a-z][a-z0-9+.-]*):/i.exec(RAW_DAEMON_URL);
+        if (scheme) redacted = `${scheme[1]}://<unparseable>`;
+      }
       DAEMON_CONFIG_ERROR =
-        'REMNIC_DAEMON_URL="' + RAW_DAEMON_URL + '" is not a valid http(s) URL — ' +
+        'REMNIC_DAEMON_URL=' + redacted + ' is not a valid http(s) URL — ' +
         "daemon disabled (recall/observe/flush will no-op). Set a valid " +
         "http(s):// URL or unset REMNIC_DAEMON_URL to use REMNIC_HOST/REMNIC_PORT.";
       if (process.env.REMNIC_HOOK_QUIET !== "1") {

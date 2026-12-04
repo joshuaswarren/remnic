@@ -791,3 +791,22 @@ test("hook proceeds with a warning when the cleartext opt-in is set", async () =
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("config-disabled session-start reports guidance without echoing secret-bearing URL input", async () => {
+  const home = mkHome();
+  const { server, port, calls } = await startServer(okServer());
+  try {
+    const { json, stderr, stdout } = await runHook(
+      "session-start",
+      { session_id: "cleartext-3", source: "startup" },
+      { port, home, env: { extra: { REMNIC_DAEMON_URL: "http://ops:hunter2@bad?token=hunter2", REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "", AGY_PROJECT_DIR: home } } },
+    );
+    assert.equal(json.continue, true);
+    assert.doesNotMatch(stdout + stderr, /hunter2/, "raw URL input must never reach stderr or additionalContext");
+    assert.match(String(json.hookSpecificOutput && json.hookSpecificOutput.additionalContext), /REMNIC_MCP_ALLOW_CLEARTEXT_HTTP|not a valid/);
+    assert.ok(!calls.find((c) => c.url === "/engram/v1/recall"), "no request attempted for a config-disabled daemon");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
