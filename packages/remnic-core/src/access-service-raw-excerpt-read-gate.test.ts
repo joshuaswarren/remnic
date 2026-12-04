@@ -115,7 +115,7 @@ function makeRawExcerptProbe(options: {
       .update("what database are we using?")
       .digest("hex"),
     queryLen: 5,
-    memoryIds: [...(options.memories?.keys() ?? [])],
+    memoryIds: options.retrievedIds ?? [...(options.memories?.keys() ?? [])],
     namespace: options.snapshotNamespace,
     recallNamespaces: [options.snapshotNamespace],
     includedMemories: options.includedMemories ?? [],
