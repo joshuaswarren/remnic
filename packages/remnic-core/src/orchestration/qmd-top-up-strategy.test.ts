@@ -29,7 +29,7 @@ for (const strategy of ["lex", "lex-vec", "hybrid"] as const) {
         return [];
       };
       const deps: Partial<RecallSearchPipelineDeps> = {
-        config: parseConfig({ qmdSearchStrategy: strategy, searchBackend: "qmd" }),
+        config: parseConfig({ memoryDir: "synthetic-memory-root", qmdSearchStrategy: strategy, searchBackend: "qmd" }),
         namespaceFromPath: () => "default",
         qmd,
         searchAcrossNamespaces: async ({ mode }) => {
@@ -57,7 +57,7 @@ for (const strategy of ["lex", "lex-vec", "hybrid"] as const) {
         },
       });
 
-      assert.deepEqual(results.map(({ path }) => path), [hit.path]);
+      assert.deepEqual(results.map(({ docid }) => docid), [hit.docid]);
       assert.equal(hybridCalls, strategy === "hybrid" ? 1 : 0);
     });
   }
