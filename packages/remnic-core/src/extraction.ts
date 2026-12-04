@@ -1040,6 +1040,9 @@ export class ExtractionEngine {
       });
       return detailed.result;
     }
+    if (operation === "consolidation" && !this.client) {
+      log.warn(`gateway consolidation failed: ${detailed.failureReason}`);
+    }
     return null;
   }
 
@@ -1724,7 +1727,7 @@ ${existingList || "(none)"}
 New memories to consolidate:
 ${newList}
 
-Consolidate the new memories against existing ones.`,
+Consolidate the new memories against existing ones. Return only JSON matching this shape:\n${CONSOLIDATION_RESPONSE_SCHEMA}`,
         },
       ],
       { temperature: 0.3, maxTokens: Math.max(4096, this.config.extractionMaxOutputTokens) },
@@ -1739,10 +1742,7 @@ Consolidate the new memories against existing ones.`,
     }
 
     // Fall back to OpenAI API
-    if (!this.client) {
-      log.warn("consolidation skipped — no OpenAI API key and local LLM failed/disabled");
-      return { items: [], profileUpdates: [], entityUpdates: [] };
-    }
+    if (!this.client) return { items: [], profileUpdates: [], entityUpdates: [] };
 
     try {
       const instructionText = `${buildConsolidationSystemPrompt(this.config)}

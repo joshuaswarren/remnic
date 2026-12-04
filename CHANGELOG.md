@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Recall honors the QMD `lex-vec` strategy when the primary search returns fewer results than requested.
+- Gateway consolidation sends the JSON response shape and records why gateway output could not be used.
 
 ## [v10.0.200] — 2026-12-07
 
