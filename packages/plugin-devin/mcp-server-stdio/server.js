@@ -42,6 +42,20 @@ function readEnv(name, fallback) {
   return v;
 }
 
+// Operator-facing messages must never echo credentials or raw input: mask
+// userinfo, drop path/query/fragment, and log protocol+hostname only. Even an
+// unparseable URL is reduced to scheme + <unparseable> so raw input — which
+// may carry secrets — never reaches stderr or the JSON-RPC error envelope.
+function redactUrl(raw) {
+  try {
+    const u = new URL(raw);
+    return `${u.protocol}//${u.hostname}${u.port ? `:${u.port}` : ""}`;
+  } catch {
+    const scheme = /^\s*([a-z][a-z0-9+.-]*):/i.exec(String(raw));
+    return scheme ? `${scheme[1]}://<unparseable>` : "<unparseable URL>";
+  }
+}
+
 function fatal(msg) {
   process.stderr.write(`remnic-mcp-proxy: ${msg}\n`);
   process.exit(2);
@@ -130,7 +144,7 @@ let parsed;
 try {
   parsed = new URL(daemonUrl);
 } catch {
-  fatal(`REMNIC_PLUGIN_DAEMON_URL is not a parseable URL: ${daemonUrl}`);
+  fatal(`REMNIC_PLUGIN_DAEMON_URL is not a parseable URL: ${redactUrl(daemonUrl)}`);
 }
 if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
   fatal(

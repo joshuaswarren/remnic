@@ -1334,3 +1334,109 @@ test("health probe uses the same bearer as the operation it gates", async () => 
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+// A non-internal IPv4 from the host's own interfaces: classified non-loopback
+// by the hook's gate, yet still reachable by a server bound to the same
+// address — keeps both gate tests hermetic. Tests skip when the host has none.
+function nonLoopbackIPv4() {
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const ni of list || []) {
+      if (ni.family === "IPv4" && !ni.internal) return ni.address;
+    }
+  }
+  return null;
+}
+
+const lanIPv4 = nonLoopbackIPv4();
+
+// The cleartext gate must apply to the URL composed from the legacy
+// REMNIC_HOST/REMNIC_PORT fallback, not just an explicit REMNIC_DAEMON_URL —
+// that composed path is what the plugin README's backward-compat claim covers.
+test("hook refuses a legacy REMNIC_HOST/REMNIC_PORT pair pointing at a non-loopback plain-http daemon", { skip: !lanIPv4 && "no non-loopback interface" }, async () => {
+  const host = lanIPv4;
+  const home = mkHome();
+  // Bind to the same non-loopback address the hook will target, so "no
+  // request arrived" is a real observation, not a vacuous connection failure.
+  const server = http.createServer((req, res) => {
+    if (req.url === "/engram/v1/live") return res.writeHead(200).end("ok");
+    if (req.url === "/engram/v1/recall") {
+      return res.writeHead(200, { "Content-Type": "application/json" }).end(
+        JSON.stringify({ context: "leaked", count: 1, mode: "auto" }),
+      );
+    }
+    res.writeHead(404).end();
+  });
+  const listening = Promise.withResolvers();
+  server.listen(0, host, () => listening.resolve());
+  await listening.promise;
+  const port = server.address().port;
+  const calls = [];
+  server.on("request", (req) => calls.push({ url: req.url }));
+  try {
+    const { json, stderr } = await runHook(
+      "session-start",
+      { session_id: "cleartext-host-1", cwd: home },
+      {
+        port,
+        home,
+        env: {
+          extra: {
+            REMNIC_HOST: host,
+            REMNIC_PORT: String(port),
+            REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "",
+          },
+        },
+      },
+    );
+    assert.equal(json.continue, true, "hook must not break the host session");
+    assert.match(stderr, /REMNIC_MCP_ALLOW_CLEARTEXT_HTTP/, "refusal names the opt-in");
+    assert.ok(!stderr.slice(stderr.indexOf("plain http://")).includes(host), "refusal must not echo the configured host");
+    assert.equal(calls.length, 0, "no request may reach the remote http daemon");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("hook proceeds with a warning when the cleartext opt-in is set and only legacy REMNIC_HOST/REMNIC_PORT configure the daemon", { skip: !lanIPv4 && "no non-loopback interface" }, async () => {
+  const host = lanIPv4;
+  const home = mkHome();
+  const server = http.createServer((req, res) => {
+    if (req.url === "/engram/v1/live") return res.writeHead(200).end("ok");
+    if (req.url === "/engram/v1/recall") {
+      return res.writeHead(200, { "Content-Type": "application/json" }).end(
+        JSON.stringify({ context: "remembered", count: 1, mode: "auto" }),
+      );
+    }
+    res.writeHead(404).end();
+  });
+  const listening = Promise.withResolvers();
+  server.listen(0, host, () => listening.resolve());
+  await listening.promise;
+  const port = server.address().port;
+  const calls = [];
+  server.on("request", (req) => calls.push({ url: req.url }));
+  try {
+    const { json, stderr } = await runHook(
+      "session-start",
+      { session_id: "cleartext-host-2", cwd: home },
+      {
+        port,
+        home,
+        env: {
+          extra: {
+            REMNIC_HOST: host,
+            REMNIC_PORT: String(port),
+            REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "1",
+          },
+        },
+      },
+    );
+    assert.equal(json.continue, true);
+    assert.match(stderr, /cleartext/i, "opt-in still warns");
+    assert.ok(calls.find((c) => c.url === "/engram/v1/recall"), "opt-in lets the hook send");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -78,7 +78,7 @@ function run(config) {
   // operator fixes the URL rather than debugging silent cross-store writes
   // (#1571 review).
   let DAEMON_CONFIG_ERROR = "";
-  const DAEMON_URL = (function resolveDaemonUrl() {
+  let DAEMON_URL = (function resolveDaemonUrl() {
     if (RAW_DAEMON_URL) {
       try {
         const parsed = new URL(RAW_DAEMON_URL);
@@ -88,8 +88,19 @@ function run(config) {
       } catch {
         /* handled below */
       }
+      // RAW_DAEMON_URL can carry credentials or query tokens (a pasted URL
+      // with secrets); log protocol+hostname only, never the raw value — it
+      // reaches stderr AND the host model context via additionalContext.
+      let redacted = "<unparseable URL>";
+      try {
+        const rp = new URL(RAW_DAEMON_URL);
+        redacted = `${rp.protocol}//${rp.hostname}${rp.port ? ":" + rp.port : ""}`;
+      } catch {
+        const scheme = /^\s*([a-z][a-z0-9+.-]*):/i.exec(RAW_DAEMON_URL);
+        if (scheme) redacted = `${scheme[1]}://<unparseable>`;
+      }
       DAEMON_CONFIG_ERROR =
-        'REMNIC_DAEMON_URL="' + RAW_DAEMON_URL + '" is not a valid http(s) URL — ' +
+        'REMNIC_DAEMON_URL=' + redacted + ' is not a valid http(s) URL — ' +
         "daemon disabled (recall/observe/flush will no-op). Set a valid " +
         "http(s):// URL or unset REMNIC_DAEMON_URL to use REMNIC_HOST/REMNIC_PORT.";
       if (process.env.REMNIC_HOOK_QUIET !== "1") {
@@ -110,27 +121,45 @@ function run(config) {
   // prefix silently dropped and requests hit the host root (#1571 review).
   // Trailing slashes are stripped so "/remnic/" + "/engram/v1/observe"
   // becomes "/remnic/engram/v1/observe"; a bare root ("/") yields "".
-  const DAEMON_BASE_PATH = DAEMON_URL ? DAEMON_URL.pathname.replace(/\/+$/, "") : "";
+  let DAEMON_BASE_PATH = DAEMON_URL ? DAEMON_URL.pathname.replace(/\/+$/, "") : "";
 
   // URL.hostname keeps the brackets on IPv6 literals ("[::1]"); Node's
   // http(s).request options.hostname does not accept them, so strip them
   // once here for every request path below.
-  const DAEMON_HOSTNAME = DAEMON_URL
+  let DAEMON_HOSTNAME = DAEMON_URL
     ? DAEMON_URL.hostname.replace(/^\[|\]$/g, "")
     : "";
 
-  // Plain-http daemon URLs to non-loopback hosts send the bearer token
-  // cleartext. Remote-daemon-over-http is a supported deployment shape
-  // (trusted LAN/Tailscale), so this warns rather than refuses — but the
-  // operator should see the exposure once per hook invocation batch.
+  // Plain-http daemon URLs to non-loopback hosts send the bearer token AND
+  // the observe/recall bodies cleartext. The MCP proxy refuses this outright
+  // unless REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1; the hook must not be the loose
+  // link, so it now fails closed the same way: daemon disabled (recall/
+  // observe/flush no-op) with the opt-in named, warn-and-proceed only when
+  // the opt-in is explicitly set. Migration: switch REMNIC_DAEMON_URL to
+  // https:// or a loopback address, or set REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1
+  // in the host session's environment on a trusted network.
   if (DAEMON_URL && DAEMON_URL.protocol === "http:" && !isLoopbackHost(DAEMON_HOSTNAME)) {
-    if (process.env.REMNIC_HOOK_QUIET !== "1") {
-      try {
-        process.stderr.write(
-          `[${PROG_NAME}] REMNIC_DAEMON_URL uses plain http:// to a non-loopback host; ` +
-            "the bearer token will be sent cleartext — prefer https:// for remote daemons.\n",
-        );
-      } catch {}
+    if (process.env.REMNIC_MCP_ALLOW_CLEARTEXT_HTTP === "1") {
+      if (process.env.REMNIC_HOOK_QUIET !== "1") {
+        try {
+          process.stderr.write(
+            `[${PROG_NAME}] REMNIC_DAEMON_URL uses plain http:// to a non-loopback host; ` +
+              "the bearer token will be sent cleartext because REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 is set.\n",
+          );
+        } catch {}
+      }
+    } else {
+      DAEMON_URL = null;
+      DAEMON_BASE_PATH = "";
+      DAEMON_HOSTNAME = "";
+      DAEMON_CONFIG_ERROR =
+        'REMNIC_DAEMON_URL uses plain http:// to a non-loopback host — daemon disabled ' +
+        "(recall/observe/flush will no-op) because the bearer token would travel cleartext. " +
+        "Migration: use https:// or a loopback address (http://localhost / http://127.0.0.x), " +
+        "or set REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 on a trusted network.";
+      if (process.env.REMNIC_HOOK_QUIET !== "1") {
+        try { process.stderr.write(`[${PROG_NAME}] ${DAEMON_CONFIG_ERROR}\n`); } catch {}
+      }
     }
   }
 
@@ -138,7 +167,22 @@ function run(config) {
     const h = (hostname || "").toLowerCase();
     if (h === "localhost") return true;
     if (h === "::1") return true;
-    return /^127(?:\.\d{1,3}){3}$/.test(h);
+    // IPv4-mapped IPv6: Node's URL parser normalizes [::ffff:127.0.0.1] to
+    // [::ffff:7f00:1], so classify by the embedded IPv4 in either its dotted
+    // or hex form. "::" (unspecified) is deliberately NOT loopback — dialing
+    // it means "any interface", which can leave the host.
+    const mapped = /^::ffff:(.+)$/.exec(h);
+    if (mapped) return isIPv4LoopbackText(mapped[1]);
+    return isIPv4LoopbackText(h);
+  }
+
+  function isIPv4LoopbackText(s) {
+    if (/^127(?:\.\d{1,3}){3}$/.test(s)) return true;
+    // Hex pair form ("7f00:1"): the high 16-bit group carries the first two
+    // bytes of the embedded IPv4.
+    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(s);
+    if (hex) return parseInt(hex[1], 16) >>> 8 === 127;
+    return false;
   }
 
   // Internal re-entrant mode: post-tool-observe spawns a detached copy of
@@ -989,6 +1033,21 @@ function run(config) {
         }
         log(`cleared done marker for session ${sessionId} (checkpoint=${checkpoint})`);
       }
+    }
+
+    // Policy-disabled or invalid daemon URL: starting a local daemon cannot
+    // repair the configured (remote) URL, and the gate already told the
+    // operator what to change. Surface the guidance instead of probing.
+    if (DAEMON_CONFIG_ERROR) {
+      log("daemon disabled by config; skipping health recovery");
+      emit({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: "SessionStart",
+          additionalContext: `[Remnic: daemon disabled — ${DAEMON_CONFIG_ERROR}]`,
+        },
+      });
+      return;
     }
 
     // Health check — start daemon if not running.
