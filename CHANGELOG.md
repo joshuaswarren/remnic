@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- QMD version and collection probes can finish while another subprocess search is running.
+
 ## [v10.0.163] — 2026-11-21
 
 ### Performance
