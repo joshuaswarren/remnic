@@ -17,7 +17,7 @@ test("resolveConfigPath uses the Pi extension config location by default", () =>
   try {
     assert.equal(
       resolveConfigPath({ env: { HOME: home } }),
-      path.join(home, ".pi", "agent", "extensions", "remnic", "remnic.config.json"),
+      path.join(home, ".pi", "agent", "extensions", "remnic", "remnic.config.json")
     );
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
@@ -29,7 +29,7 @@ test("resolveConfigPath honors REMNIC_OMP_CONFIG for omp direct loads", () => {
     resolveConfigPath({
       env: { HOME: "/home/alice", REMNIC_OMP_CONFIG: "/x/omp/remnic.config.json" },
     }),
-    "/x/omp/remnic.config.json",
+    "/x/omp/remnic.config.json"
   );
 });
 
@@ -42,7 +42,7 @@ test("resolveConfigPath prefers REMNIC_PI_CONFIG over REMNIC_OMP_CONFIG", () => 
         REMNIC_OMP_CONFIG: "/omp/remnic.config.json",
       },
     }),
-    "/pi/remnic.config.json",
+    "/pi/remnic.config.json"
   );
 });
 
@@ -63,15 +63,15 @@ test("resolveConfigPath honors Pi agent directory overrides", () => {
           PI_HOME: path.join(root, "wrong-pi-home"),
         },
       }),
-      path.join(codingAgentDir, "extensions", "remnic", "remnic.config.json"),
+      path.join(codingAgentDir, "extensions", "remnic", "remnic.config.json")
     );
     assert.equal(
       resolveConfigPath({ env: { HOME: home, PI_AGENT_HOME: agentHome } }),
-      path.join(agentHome, "extensions", "remnic", "remnic.config.json"),
+      path.join(agentHome, "extensions", "remnic", "remnic.config.json")
     );
     assert.equal(
       resolveConfigPath({ env: { HOME: home, PI_HOME: piHome } }),
-      path.join(piHome, "agent", "extensions", "remnic", "remnic.config.json"),
+      path.join(piHome, "agent", "extensions", "remnic", "remnic.config.json")
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -86,15 +86,15 @@ test("resolveConfigPath expands tilde in explicit and env config paths", () => {
 
     assert.equal(
       resolveConfigPath({ configPath: "~/custom/remnic.config.json", env: {} }),
-      path.join(home, "custom", "remnic.config.json"),
+      path.join(home, "custom", "remnic.config.json")
     );
     assert.equal(
       resolveConfigPath({ env: { REMNIC_PI_CONFIG: "~/env/remnic.config.json" } }),
-      path.join(home, "env", "remnic.config.json"),
+      path.join(home, "env", "remnic.config.json")
     );
   } finally {
     if (previousHome === undefined) {
-      delete process.env.HOME;
+      process.env.HOME = undefined;
     } else {
       process.env.HOME = previousHome;
     }
@@ -116,7 +116,7 @@ test("loadConfig reads a tilde-expanded env config path", () => {
     assert.equal(config.authToken, "remnic_pi_tilde");
   } finally {
     if (previousHome === undefined) {
-      delete process.env.HOME;
+      process.env.HOME = undefined;
     } else {
       process.env.HOME = previousHome;
     }
@@ -160,7 +160,7 @@ test("loadConfig merges file values and coerces boolean-like strings", () => {
         firstTurnRecallBudgetMs: "0",
         recallTimeoutThreshold: "3",
         recallTimeoutWindow: "5",
-      }),
+      })
     );
 
     const config = loadConfig({ configPath, env: {} });
@@ -190,7 +190,7 @@ test("loadConfig fails closed on malformed config files", () => {
 
     assert.throws(
       () => loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "http://127.0.0.1:5555" } }),
-      /Failed to load Remnic Pi config/,
+      /Failed to load Remnic Pi config/
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -203,10 +203,7 @@ test("loadConfig fails closed when config file is not an object", () => {
   try {
     fs.writeFileSync(configPath, "[]");
 
-    assert.throws(
-      () => loadConfig({ configPath, env: {} }),
-      /expected a JSON object/,
-    );
+    assert.throws(() => loadConfig({ configPath, env: {} }), /expected a JSON object/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -220,7 +217,7 @@ test("loadConfig fails closed on invalid boolean gate values", () => {
 
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid boolean value for Remnic Pi config field observeEnabled/,
+      /Invalid boolean value for Remnic Pi config field observeEnabled/
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -234,19 +231,19 @@ test("loadConfig fails closed on invalid daemon URL values", () => {
     fs.writeFileSync(configPath, JSON.stringify({ remnicDaemonUrl: 4318 }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid URL value for Remnic Pi config field remnicDaemonUrl/,
+      /Invalid URL value for Remnic Pi config field remnicDaemonUrl/
     );
 
     fs.writeFileSync(configPath, JSON.stringify({ remnicDaemonUrl: "not-a-url" }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid URL value for Remnic Pi config field remnicDaemonUrl/,
+      /Invalid URL value for Remnic Pi config field remnicDaemonUrl/
     );
 
     fs.writeFileSync(configPath, JSON.stringify({}));
     assert.throws(
       () => loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "not-a-url" } }),
-      /Invalid URL value for Remnic Pi config field REMNIC_DAEMON_URL/,
+      /Invalid URL value for Remnic Pi config field REMNIC_DAEMON_URL/
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -261,7 +258,7 @@ test("loadConfig fails closed on invalid auth token values", () => {
 
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid string value for Remnic Pi config field authToken/,
+      /Invalid string value for Remnic Pi config field authToken/
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -274,10 +271,7 @@ test("loadConfig fails closed on invalid recall modes", () => {
   try {
     fs.writeFileSync(configPath, JSON.stringify({ recallMode: "no-recall" }));
 
-    assert.throws(
-      () => loadConfig({ configPath, env: {} }),
-      /Invalid recallMode value for Remnic Pi config/,
-    );
+    assert.throws(() => loadConfig({ configPath, env: {} }), /Invalid recallMode value for Remnic Pi config/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -290,55 +284,52 @@ test("loadConfig fails closed on invalid numeric values", () => {
     fs.writeFileSync(configPath, JSON.stringify({ recallTopK: "abc" }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid numeric value for Remnic Pi config field recallTopK/,
+      /Invalid numeric value for Remnic Pi config field recallTopK/
     );
 
     fs.writeFileSync(configPath, JSON.stringify({ recallBudgetChars: 0 }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid numeric value for Remnic Pi config field recallBudgetChars/,
+      /Invalid numeric value for Remnic Pi config field recallBudgetChars/
     );
 
     fs.writeFileSync(configPath, JSON.stringify({ requestTimeoutMs: 10.5 }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid numeric value for Remnic Pi config field requestTimeoutMs/,
+      /Invalid numeric value for Remnic Pi config field requestTimeoutMs/
     );
 
     fs.writeFileSync(configPath, JSON.stringify({ startupRequestTimeoutMs: "slow" }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid numeric value for Remnic Pi config field startupRequestTimeoutMs/,
+      /Invalid numeric value for Remnic Pi config field startupRequestTimeoutMs/
     );
 
     fs.writeFileSync(configPath, JSON.stringify({ recallTopK: true }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid numeric value for Remnic Pi config field recallTopK/,
+      /Invalid numeric value for Remnic Pi config field recallTopK/
     );
 
     fs.writeFileSync(configPath, JSON.stringify({ recallTopK: [5] }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid numeric value for Remnic Pi config field recallTopK/,
+      /Invalid numeric value for Remnic Pi config field recallTopK/
     );
     fs.writeFileSync(configPath, JSON.stringify({ recallTimeoutThreshold: 0 }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid numeric value for Remnic Pi config field recallTimeoutThreshold/,
+      /Invalid numeric value for Remnic Pi config field recallTimeoutThreshold/
     );
 
     fs.writeFileSync(configPath, JSON.stringify({ recallTimeoutWindow: "slow" }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid numeric value for Remnic Pi config field recallTimeoutWindow/,
+      /Invalid numeric value for Remnic Pi config field recallTimeoutWindow/
     );
 
     fs.writeFileSync(configPath, JSON.stringify({ recallTimeoutThreshold: 6, recallTimeoutWindow: 5 }));
-    assert.throws(
-      () => loadConfig({ configPath, env: {} }),
-      /threshold \(6\) cannot exceed window \(5\)/,
-    );
+    assert.throws(() => loadConfig({ configPath, env: {} }), /threshold \(6\) cannot exceed window \(5\)/);
 
     fs.writeFileSync(configPath, JSON.stringify({ recallTimeoutThreshold: 5, recallTimeoutWindow: 5 }));
     assert.equal(loadConfig({ configPath, env: {} }).recallTimeoutThreshold, 5);
@@ -359,13 +350,13 @@ test("loadConfig fails closed on invalid namespace values", () => {
     fs.writeFileSync(configPath, JSON.stringify({ namespace: ["work"] }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid string value for Remnic Pi config field namespace/,
+      /Invalid string value for Remnic Pi config field namespace/
     );
 
     fs.writeFileSync(configPath, JSON.stringify({ namespace: "   " }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid string value for Remnic Pi config field namespace/,
+      /Invalid string value for Remnic Pi config field namespace/
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -408,7 +399,7 @@ test("loadConfig accepts observeMaxRetries: 0 to disable retries (review codex)"
     fs.writeFileSync(configPath, JSON.stringify({ observeMaxRetries: -1 }));
     assert.throws(
       () => loadConfig({ configPath, env: {} }),
-      /Invalid numeric value for Remnic Pi config field observeMaxRetries/,
+      /Invalid numeric value for Remnic Pi config field observeMaxRetries/
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -436,20 +427,20 @@ test("loadConfig reads principal from file and REMNIC_PI_PRINCIPAL env", () => {
     assert.equal(
       loadConfig({ configPath: filePath, env: { REMNIC_PI_PRINCIPAL: "env-principal" } }).principal,
       "lane-a@host-b",
-      "file value takes precedence over env, matching authToken",
+      "file value takes precedence over env, matching authToken"
     );
 
     const emptyPath = path.join(dir, "empty.config.json");
     fs.writeFileSync(emptyPath, JSON.stringify({}), "utf8");
     assert.equal(
       loadConfig({ configPath: emptyPath, env: { REMNIC_PI_PRINCIPAL: "env-principal" } }).principal,
-      "env-principal",
+      "env-principal"
     );
     assert.equal(loadConfig({ configPath: emptyPath, env: {} }).principal, undefined);
     assert.equal(
       loadConfig({ configPath: emptyPath, env: { REMNIC_PI_PRINCIPAL: "" } }).principal,
       undefined,
-      "empty env var means unset, matching authToken (Kilo review)",
+      "empty env var means unset, matching authToken (Kilo review)"
     );
 
     const derived = loadConfig({ configPath: emptyPath, env: { HERDR_PANE_ID: "w7F:p1" } }).principal;
@@ -458,7 +449,7 @@ test("loadConfig reads principal from file and REMNIC_PI_PRINCIPAL env", () => {
       loadConfig({ configPath: emptyPath, env: { HERDR_PANE_ID: "w7F:p1", REMNIC_PI_PRINCIPAL: "env-principal" } })
         .principal,
       "env-principal",
-      "explicit env beats derivation",
+      "explicit env beats derivation"
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -476,19 +467,19 @@ test("loadConfig rejects principals the transport or daemon cannot carry", () =>
     assert.throws(
       () => loadConfig({ configPath: badFile, env: {} }),
       /principal/i,
-      "non-ASCII principal fails at load: Headers.set would throw on every request otherwise",
+      "non-ASCII principal fails at load: Headers.set would throw on every request otherwise"
     );
 
     assert.throws(
       () => loadConfig({ configPath: emptyPath, env: { REMNIC_PI_PRINCIPAL: "bad principal" } }),
       /principal/i,
-      "whitespace fails the daemon's trust-boundary contract at load",
+      "whitespace fails the daemon's trust-boundary contract at load"
     );
 
     assert.equal(
       loadConfig({ configPath: emptyPath, env: { HERDR_PANE_ID: "bad pane" } }).principal,
       undefined,
-      "an underivable pane id degrades to unset rather than crashing pane startup",
+      "an underivable pane id degrades to unset rather than crashing pane startup"
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -502,25 +493,38 @@ test("loadConfig refuses plain http to non-loopback daemon hosts (cleartext toke
     fs.writeFileSync(configPath, JSON.stringify({ authToken: "tok" }));
     assert.throws(
       () => loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "http://192.168.1.10:4318" } }),
-      /REMNIC_MCP_ALLOW_CLEARTEXT_HTTP/,
+      /REMNIC_MCP_ALLOW_CLEARTEXT_HTTP/
     );
     // Loopback and https pass through.
     assert.equal(
       loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "http://127.0.0.1:4318" } }).remnicDaemonUrl,
-      "http://127.0.0.1:4318",
+      "http://127.0.0.1:4318"
     );
     assert.equal(
       loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "https://remnic.example.com:4318" } }).remnicDaemonUrl,
-      "https://remnic.example.com:4318",
+      "https://remnic.example.com:4318"
     );
     // Explicit opt-in proceeds with a warning on stderr.
     const warnings: string[] = [];
     const origWrite = process.stderr.write;
-    process.stderr.write = ((chunk: any) => { warnings.push(String(chunk)); return true; }) as any;
+    const captureWrite = (
+      chunk: Uint8Array | string,
+      _encoding?: BufferEncoding | ((err?: Error | null) => void),
+      _cb?: (err?: Error | null) => void
+    ): boolean => {
+      warnings.push(String(chunk));
+      return true;
+    };
+    // process.stderr.write's overloads are narrower than this capture; the
+    // cast is to the exact property type, checked by the return values used.
+    process.stderr.write = captureWrite as typeof process.stderr.write;
     try {
       assert.equal(
-        loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "http://192.168.1.10:4318", REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "1" } }).remnicDaemonUrl,
-        "http://192.168.1.10:4318",
+        loadConfig({
+          configPath,
+          env: { REMNIC_DAEMON_URL: "http://192.168.1.10:4318", REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "1" },
+        }).remnicDaemonUrl,
+        "http://192.168.1.10:4318"
       );
     } finally {
       process.stderr.write = origWrite;

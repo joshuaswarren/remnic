@@ -3,12 +3,12 @@ import http from "node:http";
 import test from "node:test";
 
 import {
+  type ObserveMessage,
   RemnicClient,
   RemnicHttpError,
   RemnicRequestAbortedError,
   chunkObservePayload,
   isTransientNetworkError,
-  type ObserveMessage,
 } from "./client.js";
 import type { RemnicPiConfig } from "./config.js";
 
@@ -16,7 +16,9 @@ test("RemnicClient reports request timeouts with actionable context", async (t) 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_input, init) =>
     new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" })));
+      init?.signal?.addEventListener("abort", () =>
+        reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }))
+      );
     });
   t.after(() => {
     globalThis.fetch = originalFetch;
@@ -24,17 +26,16 @@ test("RemnicClient reports request timeouts with actionable context", async (t) 
 
   const client = new RemnicClient({ ...baseConfig(), requestTimeoutMs: 1 });
 
-  await assert.rejects(
-    () => client.health(),
-    /Remnic request timed out after 1ms/,
-  );
+  await assert.rejects(() => client.health(), /Remnic request timed out after 1ms/);
 });
 
 test("RemnicClient allows startup callers to use a shorter timeout", async (t) => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_input, init) =>
     new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" })));
+      init?.signal?.addEventListener("abort", () =>
+        reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }))
+      );
     });
   t.after(() => {
     globalThis.fetch = originalFetch;
@@ -42,20 +43,14 @@ test("RemnicClient allows startup callers to use a shorter timeout", async (t) =
 
   const client = new RemnicClient({ ...baseConfig(), requestTimeoutMs: 60000 });
 
-  await assert.rejects(
-    () => client.health({ timeoutMs: 2 }),
-    /Remnic request timed out after 2ms/,
-  );
+  await assert.rejects(() => client.health({ timeoutMs: 2 }), /Remnic request timed out after 2ms/);
 });
 
 test("RemnicClient rejects invalid timeout overrides", async () => {
   const client = new RemnicClient(baseConfig());
 
   for (const timeoutMs of [0, -1, Number.NaN, 1.5]) {
-    await assert.rejects(
-      () => client.health({ timeoutMs }),
-      /Request timeoutMs must be a positive integer/,
-    );
+    await assert.rejects(() => client.health({ timeoutMs }), /Request timeoutMs must be a positive integer/);
   }
 });
 
@@ -63,7 +58,9 @@ test("RemnicClient forwards caller aborts to MCP tool requests", async (t) => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_input, init) =>
     new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" })));
+      init?.signal?.addEventListener("abort", () =>
+        reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }))
+      );
     });
   t.after(() => {
     globalThis.fetch = originalFetch;
@@ -79,7 +76,7 @@ test("RemnicClient forwards caller aborts to MCP tool requests", async (t) => {
     (err) => {
       assert.ok(err instanceof RemnicRequestAbortedError);
       return true;
-    },
+    }
   );
 });
 
@@ -87,7 +84,9 @@ test("RemnicClient forwards caller aborts to observe requests", async (t) => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_input, init) =>
     new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" })));
+      init?.signal?.addEventListener("abort", () =>
+        reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }))
+      );
     });
   t.after(() => {
     globalThis.fetch = originalFetch;
@@ -105,7 +104,7 @@ test("RemnicClient forwards caller aborts to observe requests", async (t) => {
     (err) => {
       assert.ok(err instanceof RemnicRequestAbortedError);
       return true;
-    },
+    }
   );
 });
 
@@ -155,7 +154,9 @@ test("a timed-out observe is replayed under its replay nonce, and a new observe 
   // The caller owns the replay identity (the live hook and the outbox persist it), so a
   // replay in a later call or process reuses the key; there is no hidden in-memory map.
   const replayNonce = "33333333-4444-5555-6666-777777777777";
-  await assert.rejects(() => client.observe("session", "/cwd", messages, { timeoutMs: 40, maxRetries: 0, replayNonce }));
+  await assert.rejects(() =>
+    client.observe("session", "/cwd", messages, { timeoutMs: 40, maxRetries: 0, replayNonce })
+  );
   await client.observe("session", "/cwd", messages, { timeoutMs: 5000, maxRetries: 0, replayNonce });
   const timedOut = JSON.parse(bodies[0] ?? "");
   const retried = JSON.parse(bodies[1] ?? "");
@@ -177,7 +178,10 @@ test("observe bodies stay within observeMaxBytes after the key is added", async 
   });
   const cap = 50000;
   const client = new RemnicClient({ ...baseConfig(), observeMaxBytes: cap });
-  await client.observe("sess", "/cwd", [{ role: "user", content: "x".repeat(200000) }], { timeoutMs: 5000, maxRetries: 0 });
+  await client.observe("sess", "/cwd", [{ role: "user", content: "x".repeat(200000) }], {
+    timeoutMs: 5000,
+    maxRetries: 0,
+  });
   assert.ok(bodies.length >= 1);
   const encoder = new TextEncoder();
   for (const body of bodies) {
@@ -225,13 +229,14 @@ test("RemnicClient preserves HTTP status for non-JSON daemon errors", async (t) 
       assert.equal(err.status, 502);
       assert.match(err.message, /Bad Gateway/);
       return true;
-    },
+    }
   );
 });
 
 test("RemnicClient preserves HTTP status for non-JSON internal server errors", async (t) => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response("Internal Server Error", { status: 500, statusText: "Internal Server Error" });
+  globalThis.fetch = async () =>
+    new Response("Internal Server Error", { status: 500, statusText: "Internal Server Error" });
   t.after(() => {
     globalThis.fetch = originalFetch;
   });
@@ -245,7 +250,7 @@ test("RemnicClient preserves HTTP status for non-JSON internal server errors", a
       assert.equal(err.status, 500);
       assert.match(err.message, /Internal Server Error/);
       return true;
-    },
+    }
   );
 });
 
@@ -253,8 +258,14 @@ test("RemnicHttpError carries the daemon's machine-readable error code (issue #2
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () =>
     new Response(
-      JSON.stringify({ ok: false, ready: false, warmupAttempts: 154, lastError: "StartupSyncPendingError", code: "not_ready" }),
-      { status: 503, statusText: "Service Unavailable" },
+      JSON.stringify({
+        ok: false,
+        ready: false,
+        warmupAttempts: 154,
+        lastError: "StartupSyncPendingError",
+        code: "not_ready",
+      }),
+      { status: 503, statusText: "Service Unavailable" }
     );
   t.after(() => {
     globalThis.fetch = originalFetch;
@@ -269,10 +280,9 @@ test("RemnicHttpError carries the daemon's machine-readable error code (issue #2
       assert.equal(err.status, 503);
       assert.equal(err.code, "not_ready");
       return true;
-    },
+    }
   );
 });
-
 
 test("RemnicClient reports invalid JSON clearly for successful daemon responses", async (t) => {
   const originalFetch = globalThis.fetch;
@@ -283,10 +293,7 @@ test("RemnicClient reports invalid JSON clearly for successful daemon responses"
 
   const client = new RemnicClient(baseConfig());
 
-  await assert.rejects(
-    () => client.health(),
-    /Invalid JSON response from Remnic daemon/,
-  );
+  await assert.rejects(() => client.health(), /Invalid JSON response from Remnic daemon/);
 });
 
 // ---------------------------------------------------------------------------
@@ -332,10 +339,7 @@ test("RemnicClient.live falls back to legacy /health only on 404, within one bud
   const client = new RemnicClient(baseConfig());
 
   assert.deepEqual(await client.live({ timeoutMs: 5000 }), { ok: true });
-  assert.deepEqual(urls, [
-    "http://127.0.0.1:4318/engram/v1/live",
-    "http://127.0.0.1:4318/engram/v1/health",
-  ]);
+  assert.deepEqual(urls, ["http://127.0.0.1:4318/engram/v1/live", "http://127.0.0.1:4318/engram/v1/health"]);
 });
 
 test("RemnicClient.live never re-probes 503 not_ready", async (t) => {
@@ -343,10 +347,10 @@ test("RemnicClient.live never re-probes 503 not_ready", async (t) => {
   let calls = 0;
   globalThis.fetch = async () => {
     calls += 1;
-    return new Response(
-      JSON.stringify({ ok: false, ready: false, code: "not_ready" }),
-      { status: 503, statusText: "Service Unavailable" },
-    );
+    return new Response(JSON.stringify({ ok: false, ready: false, code: "not_ready" }), {
+      status: 503,
+      statusText: "Service Unavailable",
+    });
   };
   t.after(() => {
     globalThis.fetch = originalFetch;
@@ -361,7 +365,7 @@ test("RemnicClient.live never re-probes 503 not_ready", async (t) => {
       assert.equal(err.status, 503);
       assert.equal(err.code, "not_ready");
       return true;
-    },
+    }
   );
   assert.equal(calls, 1, "503 must be a final answer with no legacy retry");
 });
@@ -381,10 +385,9 @@ test("RemnicClient.live surfaces 404 when the legacy path is also missing", asyn
       assert.ok(err instanceof RemnicHttpError);
       assert.equal(err.status, 404);
       return true;
-    },
+    }
   );
 });
-
 
 // ---------------------------------------------------------------------------
 // Issue #1600: 413 on large turns — observe chunking & truncation
@@ -424,7 +427,9 @@ test("observe chunks an oversize batch into multiple POSTs under the cap (#1600)
     bodyBytes.push(new TextEncoder().encode(body).length);
     return new Response(JSON.stringify({ count: 1 }), { status: 200 });
   };
-  t.after(() => { globalThis.fetch = originalFetch; });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
 
   const client = new RemnicClient({ ...baseConfig(), observeMaxBytes: 50000 });
   const messages = Array.from({ length: 5 }, (_, i) => ({
@@ -440,8 +445,11 @@ test("observe chunks an oversize batch into multiple POSTs under the cap (#1600)
 
 test("observe 413 error message includes the body size for operator tuning (#1600)", async (t) => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response("request_body_too_large", { status: 413, statusText: "Request Entity Too Large" });
-  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async () =>
+    new Response("request_body_too_large", { status: 413, statusText: "Request Entity Too Large" });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
 
   const client = new RemnicClient(baseConfig());
   await assert.rejects(
@@ -451,7 +459,7 @@ test("observe 413 error message includes the body size for operator tuning (#160
       assert.equal((err as RemnicHttpError).status, 413);
       assert.match((err as RemnicHttpError).message, /observed body \d+ bytes/);
       return true;
-    },
+    }
   );
 });
 
@@ -475,11 +483,15 @@ test("observe retries on transient socket close and succeeds (#1602)", async (t)
   globalThis.fetch = async () => {
     calls += 1;
     if (calls === 1) {
-      throw new Error("The socket connection was closed unexpectedly. For more information, pass \`verbose: true\` in the second argument to fetch()");
+      throw new Error(
+        "The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()"
+      );
     }
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
-  t.after(() => { globalThis.fetch = originalFetch; });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
 
   const client = new RemnicClient({ ...baseConfig(), observeMaxRetries: 2 });
   const result = await client.observe("sess", "/cwd", [{ role: "user", content: "hello" }]);
@@ -495,7 +507,9 @@ test("observe does not retry on HTTP 500 (only transient connection errors)", as
     calls += 1;
     return new Response("Internal Server Error", { status: 500, statusText: "Internal Server Error" });
   };
-  t.after(() => { globalThis.fetch = originalFetch; });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
 
   const client = new RemnicClient({ ...baseConfig(), observeMaxRetries: 3 });
   await assert.rejects(() => client.observe("sess", "/cwd", [{ role: "user", content: "hi" }]));
@@ -509,12 +523,14 @@ test("observe gives up after exhausting the retry budget on repeated transient f
     calls += 1;
     throw new Error("The socket connection was closed unexpectedly.");
   };
-  t.after(() => { globalThis.fetch = originalFetch; });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
 
   const client = new RemnicClient({ ...baseConfig(), observeMaxRetries: 2 });
   await assert.rejects(
     () => client.observe("sess", "/cwd", [{ role: "user", content: "hi" }]),
-    /socket connection was closed/,
+    /socket connection was closed/
   );
   assert.equal(calls, 3, "1 initial + 2 retries");
 });
@@ -528,15 +544,17 @@ test("recall honors a turn-scoped timeout override below the general budget (#16
   globalThis.fetch = async (_input, init) =>
     new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener("abort", () =>
-        reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" })),
+        reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }))
       );
     });
-  t.after(() => { globalThis.fetch = originalFetch; });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
 
   const client = new RemnicClient({ ...baseConfig(), requestTimeoutMs: 60000 });
   await assert.rejects(
     () => client.recall("query", "sess", "/cwd", { timeoutMs: 40 }),
-    /Remnic request timed out after 40ms/,
+    /Remnic request timed out after 40ms/
   );
 });
 
@@ -562,8 +580,6 @@ test("markUnreachableIfGeneration drops stale samples after a newer markReachabl
   client.markUnreachableIfGeneration(fresh, 5000);
   assert.ok(!client.isReachable(), "a fresh sample after success still trips");
 });
-
-
 
 test("truncateObserveMessage drops bulky rawContent and parts so the chunk fits (#1600, review cursor+codex)", () => {
   const config = baseConfig();
@@ -591,7 +607,7 @@ test("chunkObservePayload never overshoots the cap once array commas are counted
   // Many small messages near the cap boundary exercise the comma accounting.
   const messages: ObserveMessage[] = Array.from({ length: 200 }, (_, i) => ({
     role: "user" as const,
-    content: "m" + String(i).padStart(3, "0"),
+    content: `m${String(i).padStart(3, "0")}`,
   }));
   const chunks = chunkObservePayload(config, "sess", "/cwd", messages, 3000);
   assert.ok(chunks.length > 1);
@@ -613,7 +629,9 @@ test("requestWithRetry keeps retries within the shared per-turn budget instead o
     calls += 1;
     throw new Error("The socket connection was closed unexpectedly.");
   };
-  t.after(() => { globalThis.fetch = originalFetch; });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
 
   // Budget (50ms) is smaller than the first exponential backoff (200ms), so a
   // retry would already be past the deadline. The old code retried with a fresh
@@ -621,7 +639,7 @@ test("requestWithRetry keeps retries within the shared per-turn budget instead o
   const client = new RemnicClient({ ...baseConfig(), observeMaxRetries: 3 });
   await assert.rejects(
     () => client.recall("query", "sess", "/cwd", { timeoutMs: 50, maxRetries: 3 }),
-    /exceeded the 50ms budget before retry/,
+    /exceeded the 50ms budget before retry/
   );
   assert.equal(calls, 1, "the shared deadline stopped further retries instead of looping");
 });
@@ -633,11 +651,13 @@ test("single-chunk observe is bounded by the turn budget, not the general reques
     calls += 1;
     return new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener("abort", () =>
-        reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" })),
+        reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }))
       );
     });
   };
-  t.after(() => { globalThis.fetch = originalFetch; });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
 
   // General budget 60s, turn budget 30ms. A single small message must time out
   // at the TURN budget (30ms), proving the single-chunk path no longer falls
@@ -645,7 +665,7 @@ test("single-chunk observe is bounded by the turn budget, not the general reques
   const client = new RemnicClient({ ...baseConfig(), requestTimeoutMs: 60000, turnRequestTimeoutMs: 30 });
   await assert.rejects(
     () => client.observe("sess", "/cwd", [{ role: "user", content: "hi" }]),
-    /Remnic request timed out after 30ms/,
+    /Remnic request timed out after 30ms/
   );
   assert.equal(calls, 1);
 });
@@ -665,7 +685,7 @@ test("chunkObservePayload truncates oversize messages even when the per-message 
   assert.match(
     chunks[0].messages[0].content,
     /\[Remnic observe truncated/,
-    "oversize message was truncated rather than passed through",
+    "oversize message was truncated rather than passed through"
   );
 });
 
@@ -676,7 +696,9 @@ test("requestWithRetry bails before the backoff sleep when the budget is smaller
     calls += 1;
     throw new Error("The socket connection was closed unexpectedly.");
   };
-  t.after(() => { globalThis.fetch = originalFetch; });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
 
   const client = new RemnicClient({ ...baseConfig(), observeMaxRetries: 3 });
   // Budget (50ms) is far below the first 200ms exponential backoff. The old
@@ -685,7 +707,7 @@ test("requestWithRetry bails before the backoff sleep when the budget is smaller
   const start = Date.now();
   await assert.rejects(
     () => client.recall("query", "sess", "/cwd", { timeoutMs: 50, maxRetries: 3 }),
-    /exceeded the 50ms budget before retry/,
+    /exceeded the 50ms budget before retry/
   );
   const elapsed = Date.now() - start;
   assert.ok(elapsed < 150, `bailed before the 200ms backoff (elapsed ${elapsed}ms)`);
@@ -699,13 +721,12 @@ test("recall shares a per-turn deadline across retries even when the caller omit
     calls += 1;
     throw new Error("The socket connection was closed unexpectedly.");
   };
-  t.after(() => { globalThis.fetch = originalFetch; });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
 
   const client = new RemnicClient({ ...baseConfig(), turnRequestTimeoutMs: 50, observeMaxRetries: 3 });
-  await assert.rejects(
-    () => client.recall("query", "sess", "/cwd"),
-    /exceeded the 50ms budget before retry/,
-  );
+  await assert.rejects(() => client.recall("query", "sess", "/cwd"), /exceeded the 50ms budget before retry/);
   assert.equal(calls, 1, "recall defaulted to the turn budget and stopped retries instead of looping unbounded");
 });
 
@@ -744,7 +765,11 @@ test("observe bodies carry a per-call random idempotencyKey that a replay nonce 
 
   // Same nonce but a re-split/different payload must not reuse a key (server would answer a payload conflict).
   await client.observe("sess-a", "/tmp/work", [{ role: "user", content: "different" }], { replayNonce: nonce });
-  assert.notEqual(bodies[3].idempotencyKey, bodies[4].idempotencyKey, "same nonce + different payload => different key");
+  assert.notEqual(
+    bodies[3].idempotencyKey,
+    bodies[4].idempotencyKey,
+    "same nonce + different payload => different key"
+  );
 });
 
 test("chunked observe assigns distinct keys per chunk, stable under the same replay nonce", () => {
@@ -759,9 +784,24 @@ test("chunked observe assigns distinct keys per chunk, stable under the same rep
   const keys = chunks.map((chunk) => chunk.idempotencyKey);
   assert.equal(new Set(keys).size, keys.length, "each chunk has its own identity");
   const again = chunkObservePayload(config, "sess-a", "/tmp/work", messages, 2048, nonce);
-  assert.deepEqual(keys, again.map((chunk) => chunk.idempotencyKey), "keys are stable for a replay of the same entry");
-  const other = chunkObservePayload(config, "sess-a", "/tmp/work", messages, 2048, "ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee");
-  assert.notDeepEqual(keys, other.map((chunk) => chunk.idempotencyKey), "a different enqueued entry never shares keys");
+  assert.deepEqual(
+    keys,
+    again.map((chunk) => chunk.idempotencyKey),
+    "keys are stable for a replay of the same entry"
+  );
+  const other = chunkObservePayload(
+    config,
+    "sess-a",
+    "/tmp/work",
+    messages,
+    2048,
+    "ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee"
+  );
+  assert.notDeepEqual(
+    keys,
+    other.map((chunk) => chunk.idempotencyKey),
+    "a different enqueued entry never shares keys"
+  );
   for (const chunk of chunks) {
     const bytes = Buffer.byteLength(JSON.stringify(chunk), "utf8");
     assert.ok(bytes <= 2048, `chunk with key stays within the byte budget (${bytes})`);
@@ -859,7 +899,11 @@ test("RemnicClient.setCodingContext posts the resolved context to /engram/v1/cod
   const originalFetch = globalThis.fetch;
   const seen: Array<{ url: string; method: string | undefined; body: unknown }> = [];
   globalThis.fetch = async (input, init) => {
-    seen.push({ url: String(input), method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    seen.push({
+      url: String(input),
+      method: init?.method,
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
   t.after(() => {
@@ -869,11 +913,13 @@ test("RemnicClient.setCodingContext posts the resolved context to /engram/v1/cod
   const client = new RemnicClient(baseConfig());
   const codingContext = { projectId: "origin:aaaa0001", branch: "main", rootPath: "/repo/a", defaultBranch: "main" };
   await client.setCodingContext("sess-1", codingContext, { timeoutMs: 1000 });
-  assert.deepEqual(seen, [{
-    url: "http://127.0.0.1:4318/engram/v1/coding-context",
-    method: "POST",
-    body: { sessionKey: "sess-1", codingContext },
-  }]);
+  assert.deepEqual(seen, [
+    {
+      url: "http://127.0.0.1:4318/engram/v1/coding-context",
+      method: "POST",
+      body: { sessionKey: "sess-1", codingContext },
+    },
+  ]);
 });
 
 test("RemnicClient.setCodingContext posts null to clear the attached context", async (t) => {

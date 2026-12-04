@@ -14,7 +14,17 @@ export interface RecallResponse {
 
 export interface ObserveMessagePart {
   ordinal?: number;
-  kind: "text" | "tool_call" | "tool_result" | "patch" | "file_read" | "file_write" | "step_start" | "step_finish" | "snapshot" | "retry";
+  kind:
+    | "text"
+    | "tool_call"
+    | "tool_result"
+    | "patch"
+    | "file_read"
+    | "file_write"
+    | "step_start"
+    | "step_finish"
+    | "snapshot"
+    | "retry";
   payload: Record<string, unknown>;
   toolName?: string | null;
   filePath?: string | null;
@@ -84,7 +94,7 @@ export class RemnicHttpError extends Error {
     /** Machine-readable error code from the daemon's JSON error body (e.g. `not_ready`). */
     readonly code?: string,
     /** Server backpressure hint from the `retry-after` header, parsed to ms. */
-    readonly retryAfterMs?: number,
+    readonly retryAfterMs?: number
   ) {
     super(message);
   }
@@ -204,11 +214,15 @@ export class RemnicClient {
     this.versionCheckStarted = true;
     try {
       // Health has no release version; MCP initialize advertises serverInfo.version.
-      const result = await this.mcpRequest("initialize", {
-        protocolVersion: "2024-11-05",
-        capabilities: {},
-        clientInfo: { name: "remnic-plugin-pi", version: pluginVersion },
-      }, options);
+      const result = await this.mcpRequest(
+        "initialize",
+        {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "remnic-plugin-pi", version: pluginVersion },
+        },
+        options
+      );
       const serverInfo = result.serverInfo as { version?: unknown } | undefined;
       const daemonVersion = serverInfo?.version;
       if (
@@ -216,7 +230,9 @@ export class RemnicClient {
         /^\d{1,8}\.\d{1,8}\.\d{1,8}(?:[-+][0-9A-Za-z.+-]{1,100})?$/.test(daemonVersion) &&
         daemonVersion !== pluginVersion
       ) {
-        console.warn(`[remnic] Version mismatch: plugin-pi ${pluginVersion}, daemon ${daemonVersion}; update both to the same release and restart the session.`);
+        console.warn(
+          `[remnic] Version mismatch: plugin-pi ${pluginVersion}, daemon ${daemonVersion}; update both to the same release and restart the session.`
+        );
       }
     } catch {
       // An unavailable/older daemon must not turn a diagnostic into a startup failure.
@@ -233,7 +249,7 @@ export class RemnicClient {
    */
   async preflightNamespace(
     sessionKey: string | undefined,
-    options: RequestOptions = {},
+    options: RequestOptions = {}
   ): Promise<NamespacePreflightResult> {
     const params = new URLSearchParams();
     if (this.config.namespace) params.set("namespace", this.config.namespace);
@@ -248,17 +264,13 @@ export class RemnicClient {
         "GET",
         path,
         undefined,
-        options,
+        options
       );
       // Both branches require the full contract before they are trusted: an
       // `ok:true` without a concrete namespace, or an `ok:false` without a known
       // reason + concrete namespace, is malformed → indeterminate, never a false
       // writable/not-writable verdict.
-      if (
-        payload?.ok === true &&
-        typeof payload.namespace === "string" &&
-        payload.namespace.length > 0
-      ) {
+      if (payload?.ok === true && typeof payload.namespace === "string" && payload.namespace.length > 0) {
         return { status: "writable", namespace: payload.namespace };
       }
       if (
@@ -275,12 +287,7 @@ export class RemnicClient {
     }
   }
 
-  async recall(
-    query: string,
-    sessionKey: string,
-    cwd: string,
-    options: RequestOptions = {},
-  ): Promise<RecallResponse> {
+  async recall(query: string, sessionKey: string, cwd: string, options: RequestOptions = {}): Promise<RecallResponse> {
     // Recall is a read-only query; retry transient connection failures with the
     // same budget as observe (#1602). Default to the per-turn budget when the
     // caller omits timeoutMs so the retries share one deadline (like observe)
@@ -303,7 +310,7 @@ export class RemnicClient {
         topK: this.config.recallTopK,
         mode: this.config.recallMode,
       },
-      merged,
+      merged
     );
   }
 
@@ -315,7 +322,7 @@ export class RemnicClient {
         sessionKey,
         namespace: this.config.namespace,
       },
-      options,
+      options
     );
   }
 
@@ -323,7 +330,7 @@ export class RemnicClient {
     sessionKey: string,
     cwd: string,
     messages: ObserveMessage[],
-    options: ObserveOptions = {},
+    options: ObserveOptions = {}
   ): Promise<Record<string, unknown>> {
     const maxBytes = options.maxBytes ?? this.config.observeMaxBytes;
     // Observe runs on the live turn hooks, so bound it by the per-turn budget
@@ -345,7 +352,7 @@ export class RemnicClient {
       cwd,
       messages,
       maxBytes,
-      options.replayNonce ?? randomUUID(),
+      options.replayNonce ?? randomUUID()
     );
     if (chunks.length === 1) {
       return this.requestWithRetry("POST", "/engram/v1/observe", chunks[0], retryOptions);
@@ -361,7 +368,7 @@ export class RemnicClient {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         throw new Error(
-          `Remnic observe exceeded the per-turn budget of ${turnBudgetMs}ms across ${chunks.length} chunks (completed ${i})`,
+          `Remnic observe exceeded the per-turn budget of ${turnBudgetMs}ms across ${chunks.length} chunks (completed ${i})`
         );
       }
       const chunkOptions: RequestOptions = { ...retryOptions, timeoutMs: remaining };
@@ -382,17 +389,25 @@ export class RemnicClient {
   async setCodingContext(
     sessionKey: string,
     codingContext: GitContext | null,
-    options: RequestOptions = {},
+    options: RequestOptions = {}
   ): Promise<SetCodingContextResponse> {
     return this.requestWithRetry(
       "POST",
       "/engram/v1/coding-context",
       { sessionKey, codingContext },
-      { ...options, timeoutMs: options.timeoutMs ?? this.config.turnRequestTimeoutMs, maxRetries: options.maxRetries ?? 0 },
+      {
+        ...options,
+        timeoutMs: options.timeoutMs ?? this.config.turnRequestTimeoutMs,
+        maxRetries: options.maxRetries ?? 0,
+      }
     );
   }
 
-  async storeMemory(content: string, sessionKey: string, options: RequestOptions = {}): Promise<Record<string, unknown>> {
+  async storeMemory(
+    content: string,
+    sessionKey: string,
+    options: RequestOptions = {}
+  ): Promise<Record<string, unknown>> {
     const body = {
       idempotencyKey: randomUUID(),
       content,
@@ -414,32 +429,46 @@ export class RemnicClient {
   }
 
   async lcmCompactionFlush(sessionKey: string, options: RequestOptions = {}): Promise<void> {
-    await this.requestWithRetry("POST", "/engram/v1/lcm/compaction/flush", {
-      sessionKey,
-      namespace: this.config.namespace,
-    }, options);
+    await this.requestWithRetry(
+      "POST",
+      "/engram/v1/lcm/compaction/flush",
+      {
+        sessionKey,
+        namespace: this.config.namespace,
+      },
+      options
+    );
   }
 
   async lcmCompactionRecord(
     sessionKey: string,
     tokensBefore: number,
     tokensAfter: number,
-    options: RequestOptions = {},
+    options: RequestOptions = {}
   ): Promise<void> {
-    await this.requestWithRetry("POST", "/engram/v1/lcm/compaction/record", {
-      sessionKey,
-      namespace: this.config.namespace,
-      tokensBefore,
-      tokensAfter,
-    }, options);
+    await this.requestWithRetry(
+      "POST",
+      "/engram/v1/lcm/compaction/record",
+      {
+        sessionKey,
+        namespace: this.config.namespace,
+        tokensBefore,
+        tokensAfter,
+      },
+      options
+    );
   }
 
   async contextCheckpoint(sessionKey: string, context: string, options: RequestOptions = {}): Promise<void> {
-    await this.mcpTool("remnic.context_checkpoint", {
-      sessionKey,
-      context,
-      namespace: this.config.namespace,
-    }, options);
+    await this.mcpTool(
+      "remnic.context_checkpoint",
+      {
+        sessionKey,
+        context,
+        namespace: this.config.namespace,
+      },
+      options
+    );
   }
 
   async mcpListTools(options: RequestOptions = {}): Promise<McpTool[]> {
@@ -457,19 +486,31 @@ export class RemnicClient {
   async mcpTool(
     name: string,
     args: Record<string, unknown>,
-    options: RequestOptions = {},
+    options: RequestOptions = {}
   ): Promise<Record<string, unknown>> {
     if (name === "remnic.memory_store" || name === "remnic_memory_store") {
       const storeArgs = { ...args, idempotencyKey: args.idempotencyKey ?? randomUUID() };
-      return this.storeWithRetry(() => this.mcpRequest("tools/call", {
-        name,
-        arguments: storeArgs,
-      }, options), options);
+      return this.storeWithRetry(
+        () =>
+          this.mcpRequest(
+            "tools/call",
+            {
+              name,
+              arguments: storeArgs,
+            },
+            options
+          ),
+        options
+      );
     }
-    return this.mcpRequest("tools/call", {
-      name,
-      arguments: args,
-    }, options);
+    return this.mcpRequest(
+      "tools/call",
+      {
+        name,
+        arguments: args,
+      },
+      options
+    );
   }
 
   /**
@@ -480,7 +521,7 @@ export class RemnicClient {
    */
   private async storeWithRetry(
     send: () => Promise<Record<string, unknown>>,
-    options: RequestOptions,
+    options: RequestOptions
   ): Promise<Record<string, unknown>> {
     for (let attempt = 0; ; attempt++) {
       await sleep(attempt * RETRY_BASE_DELAY_MS + Math.floor(Math.random() * (STORE_JITTER_MS + 1)), options.signal);
@@ -488,11 +529,15 @@ export class RemnicClient {
         return await send();
       } catch (err) {
         if (
-          attempt >= 1 || options.maxRetries === 0 ||
-          !(err instanceof RemnicRequestTimeoutError ||
+          attempt >= 1 ||
+          options.maxRetries === 0 ||
+          !(
+            err instanceof RemnicRequestTimeoutError ||
             (err instanceof RemnicHttpError && err.status === 503) ||
-            isTransientNetworkError(err))
-        ) throw err;
+            isTransientNetworkError(err)
+          )
+        )
+          throw err;
       }
     }
   }
@@ -505,7 +550,7 @@ export class RemnicClient {
     method: string,
     pathname: string,
     body?: unknown,
-    options: RequestOptions = {},
+    options: RequestOptions = {}
   ): Promise<T> {
     const controller = new AbortController();
     let timedOut = false;
@@ -565,13 +610,20 @@ export class RemnicClient {
         const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
         if (response.status === 413) {
           const bodyBytes = body === undefined ? 0 : jsonBytes(body);
-          throw new RemnicHttpError(response.status, `${message} (observed body ${bodyBytes} bytes; cap via observeMaxBytes)`, code, retryAfterMs);
+          throw new RemnicHttpError(
+            response.status,
+            `${message} (observed body ${bodyBytes} bytes; cap via observeMaxBytes)`,
+            code,
+            retryAfterMs
+          );
         }
         throw new RemnicHttpError(response.status, message, code, retryAfterMs);
       }
       if (parseError) {
         const reason = parseError instanceof Error ? parseError.message : String(parseError);
-        throw new Error(`Invalid JSON response from Remnic daemon (${response.status} ${response.statusText || "OK"}): ${reason}`);
+        throw new Error(
+          `Invalid JSON response from Remnic daemon (${response.status} ${response.statusText || "OK"}): ${reason}`
+        );
       }
       return payload as T;
     } catch (err) {
@@ -596,7 +648,7 @@ export class RemnicClient {
     method: string,
     pathname: string,
     body: unknown,
-    options: RequestOptions = {},
+    options: RequestOptions = {}
   ): Promise<T> {
     const maxRetries = options.maxRetries ?? 0;
     // Share ONE deadline across all attempts (including backoff sleeps) when the
@@ -624,7 +676,7 @@ export class RemnicClient {
           const remainingBeforeSleep = deadline - Date.now();
           if (remainingBeforeSleep <= delayMs) {
             throw new Error(
-              `Remnic request exceeded the ${budgetMs}ms budget before retry ${attempt + 1} (${method} ${pathname})`,
+              `Remnic request exceeded the ${budgetMs}ms budget before retry ${attempt + 1} (${method} ${pathname})`
             );
           }
         }
@@ -634,7 +686,7 @@ export class RemnicClient {
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
             throw new Error(
-              `Remnic request exceeded the ${budgetMs}ms budget before retry ${attempt} (${method} ${pathname})`,
+              `Remnic request exceeded the ${budgetMs}ms budget before retry ${attempt} (${method} ${pathname})`
             );
           }
           attemptOptions = { ...options, timeoutMs: remaining };
@@ -646,15 +698,20 @@ export class RemnicClient {
   private async mcpRequest(
     method: string,
     params: Record<string, unknown>,
-    options: RequestOptions = {},
+    options: RequestOptions = {}
   ): Promise<Record<string, unknown>> {
     this.requestId += 1;
-    const payload = await this.request<Record<string, unknown>>("POST", "/mcp", {
-      jsonrpc: "2.0",
-      id: this.requestId,
-      method,
-      params,
-    }, options);
+    const payload = await this.request<Record<string, unknown>>(
+      "POST",
+      "/mcp",
+      {
+        jsonrpc: "2.0",
+        id: this.requestId,
+        method,
+        params,
+      },
+      options
+    );
     if (payload.error) {
       throw new Error(JSON.stringify(payload.error));
     }
@@ -715,7 +772,12 @@ function jsonBytes(value: unknown): number {
   return encoder.encode(JSON.stringify(value)).length;
 }
 
-function buildObserveEnvelope(config: RemnicPiConfig, sessionKey: string, cwd: string, messages: ObserveMessage[]): ObserveBody {
+function buildObserveEnvelope(
+  config: RemnicPiConfig,
+  sessionKey: string,
+  cwd: string,
+  messages: ObserveMessage[]
+): ObserveBody {
   return {
     sessionKey,
     cwd,
@@ -737,14 +799,16 @@ export function chunkObservePayload(
   cwd: string,
   messages: ObserveMessage[],
   maxBytes: number,
-  nonce: string = randomUUID(),
+  nonce: string = randomUUID()
 ): ObserveBody[] {
   const emptyEnvelope = buildObserveEnvelope(config, sessionKey, cwd, []);
-  const envelopeOverhead = jsonBytes(emptyEnvelope) +
+  const envelopeOverhead =
+    jsonBytes(emptyEnvelope) +
     // The idempotencyKey is appended after hashing, so it adds a fixed number of
     // serialized bytes (fixed for a given nonce); reserve exactly that much so bodies
     // still respect observeMaxBytes (#1600 caps).
-    (jsonBytes({ ...emptyEnvelope, idempotencyKey: observeIdempotencyKey(emptyEnvelope, nonce) }) - jsonBytes(emptyEnvelope));
+    (jsonBytes({ ...emptyEnvelope, idempotencyKey: observeIdempotencyKey(emptyEnvelope, nonce) }) -
+      jsonBytes(emptyEnvelope));
   const messageBudget = maxBytes - envelopeOverhead;
   if (messageBudget <= 0) {
     // The envelope overhead alone meets/exceeds the cap, so no valid body can
@@ -787,7 +851,7 @@ export function chunkObservePayload(
     return [withIdempotencyKey(buildObserveEnvelope(config, sessionKey, cwd, []), nonce)];
   }
   return chunks.map((msgs, index) =>
-    withIdempotencyKey(buildObserveEnvelope(config, sessionKey, cwd, msgs), nonce, index),
+    withIdempotencyKey(buildObserveEnvelope(config, sessionKey, cwd, msgs), nonce, index)
   );
 }
 
@@ -905,7 +969,7 @@ export function parseRetryAfterMs(value: string | null): number | undefined {
 export function observeIdempotencyKey(
   body: Omit<ObserveBody, "idempotencyKey">,
   nonce: string,
-  chunkIndex = 0,
+  chunkIndex = 0
 ): string {
   const identity = chunkIndex === 0 ? JSON.stringify(body) : `${chunkIndex}:${JSON.stringify(body)}`;
   return `obs-${nonce}-${createHash("sha256").update(identity).digest("hex").slice(0, 16)}`;
