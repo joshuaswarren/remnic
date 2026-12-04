@@ -167,6 +167,10 @@ function run(config) {
     const h = (hostname || "").toLowerCase();
     if (h === "localhost") return true;
     if (h === "::1") return true;
+    if (h === "::") return true;
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d): classify by the embedded IPv4.
+    const mapped = /^::ffff:(.+)$/.exec(h);
+    if (mapped) return /^127(?:\.\d{1,3}){3}$/.test(mapped[1]) || mapped[1] === "localhost";
     return /^127(?:\.\d{1,3}){3}$/.test(h);
   }
 
