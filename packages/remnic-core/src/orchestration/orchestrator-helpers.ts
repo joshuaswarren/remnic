@@ -11,7 +11,7 @@ import { resolveLifecycleState } from "../lifecycle.js";
 import { log } from "../logger.js";
 import type { GraphRecallRankedResult, GraphRecallShadowComparison } from "./graph-recall-coordinator.js";
 import { parseQmdExplain } from "../qmd.js";
-import type { GraphRecallExpandedEntry } from "../recall-state.js";
+import type { GraphRecallExpandedEntry, LastRecallSnapshot } from "../recall-state.js";
 import type { SearchDegradation, SearchQueryOptions } from "../search/port.js";
 import type { RecallXrayServedBy } from "../recall-xray.js";
 import type { RecallContextComposition } from "../recall-context-composition.js";
@@ -268,14 +268,14 @@ export interface RecallInvocationOptions {
    * values are absolute; smaller values read as a budget from now — the
    * force-flush convention (issue #3140).  Caps the request's outer
    * deadline at `min(configured, client)` so a client whose own budget is
-   * tighter than `recallOuterTimeoutMs` gets a degraded recall inside what
-   * remains instead of an answer it can no longer use.  Never a rejection:
+   * tighter than `recallOuterTimeoutMs` gets a degraded recall. Never a rejection:
    * an already-passed deadline behaves like a 0-remaining budget.
    */
   deadlineMs?: number;
   /** Caller-known trace ID (issue #3499); replaces the derived snapshot `traceId`. */
   traceId?: string;
   onContextComposition?: (composition: RecallContextComposition) => void | PromiseLike<void>;
+  onSnapshot?: (snapshot: LastRecallSnapshot) => void;
 }
 
 export type QueryAwarePrefilter = {

@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Recall honors the QMD `lex-vec` strategy when the primary search returns fewer results than requested.
+- Structured recall results come from the current request, including requests without a session key.
 
 ## [v10.0.200] — 2026-12-07
 
