@@ -1,8 +1,13 @@
 /** Buffered durable replay ingest (#3368 split from turn-ingestion.ts — 1200-line ratchet). */
 
+import path from "node:path";
+
 import { ReplayAdmissionRefusedError, StorageTargetRequiredError } from "../buffer-admission.js";
 import type { BoundedAdmissionRefusal } from "../buffer-add-turns-bounded.js";
-import { resolveNamespaceCapabilities } from "../capabilities.js";
+import { observeTranscriptFingerprint, observeTranscriptSessionKey } from "../access-observe-transcript.js";
+import { isOversizeTurnSkipped, recordSkippedOversizeTurns, type SkippedOversizeTurn } from "../extraction-oversize-skip.js";
+import { log } from "../logger.js";
+import { resolveNamespaceCapabilities, resolvePresentationCapabilities } from "../capabilities.js";
 import type { BufferTurn, CodingContext } from "../types.js";
 import type { ResolvedScopeProfilePlan } from "../namespaces/scope-profiles.js";
 import { queueBufferedCaptureScopeGroups } from "./extraction-task-queueing.js";
@@ -38,11 +43,52 @@ export async function ingestReplayBatchBuffered(
     return pinned;
   };
   const admissionKey = options.bufferAdmissionIdempotencyKey?.trim();
-  const batches = [...bySession].map(([bufferKey, sessionTurns]) => ({ bufferKey, turns: sessionTurns.map(pin) }));
+  const pinnedBatches = [...bySession].map(([bufferKey, sessionTurns]) => ({ bufferKey, turns: sessionTurns.map(pin) }));
+  // COS-825: oversized observe turns stay in the transcript store but skip
+  // LLM extraction admission (deterministic sampling may keep a share). The
+  // observe path archives ONLY to the transcript store (archiveLcm:false),
+  // so with transcript persistence off an oversized turn would exist
+  // nowhere — skip stays off and the turn is admitted as before.
+  const transcriptDurablyArchived = resolvePresentationCapabilities(deps.config).transcript;
+  const batches: { bufferKey: string; turns: BufferTurn[] }[] = [];
+  const oversizeSkipped: SkippedOversizeTurn[] = [];
+  let oversizeTotal = 0;
+  for (const { bufferKey, turns } of pinnedBatches) {
+    oversizeTotal += turns.length;
+    const kept: BufferTurn[] = [];
+    for (let index = 0; index < turns.length; index += 1) {
+      const turn = turns[index];
+      if (transcriptDurablyArchived && isOversizeTurnSkipped(deps.config, bufferKey, turn, index)) {
+        const transcriptSessionKey = observeTranscriptSessionKey(bufferKey, resolvedWriteTarget, deps.config);
+        const skippedTurn: SkippedOversizeTurn = {
+          bufferKey,
+          turn,
+          index,
+          writeNamespace: resolvedWriteTarget,
+          transcriptSessionKey,
+          contentFingerprint: observeTranscriptFingerprint(transcriptSessionKey, turn.role, turn.content),
+        };
+        if (options.principalOverride !== undefined) skippedTurn.principalOverride = options.principalOverride;
+        oversizeSkipped.push(skippedTurn);
+        continue;
+      }
+      kept.push(turn);
+    }
+    if (kept.length > 0) batches.push({ bufferKey, turns: kept });
+  }
   let refusal: BoundedAdmissionRefusal | undefined;
   const onRefused = (reason: BoundedAdmissionRefusal): void => {
     refusal = reason;
   };
+  // COS-825 (codex round 2): append the skip log BEFORE admission — admission
+  // records its idempotency key, so a retry that short-circuits at
+  // "duplicate" must already find the records on disk. An append failure
+  // aborts the ingest before the key is recorded, so the client retry starts
+  // clean; the writer's TTL dedupe keeps same-process retries from
+  // double-logging.
+  if (transcriptDurablyArchived && oversizeSkipped.length > 0) {
+    await recordSkippedOversizeTurns(deps.config.memoryDir, deps.config, oversizeSkipped);
+  }
   const outcomes = admissionKey
     ? await deps.buffer.addTurnsBoundedForObserveReplay(batches, admissionKey, onRefused)
     : await deps.buffer.addTurnsBounded(batches, onRefused);
@@ -54,6 +100,13 @@ export async function ingestReplayBatchBuffered(
   // deferral (armed retry lands the tail) instead of being forced per observe.
   const forceKeys = new Set(outcomes.map(({ bufferKey }) => bufferKey));
   await deps.buffer.flushPendingSave({ throwOnFailure: true, allowDeferral: true, forceKeys });
+
+  if (oversizeSkipped.length > 0) {
+    log.info(
+      `extraction oversize skip: ${oversizeSkipped.length}/${oversizeTotal} observe turns skipped from LLM extraction ` +
+        `(>${deps.config.extractionOversizeMaxChars} chars, sampleRate=${deps.config.extractionOversizeSampleRate}); replay log ${path.join(deps.config.memoryDir, "state", "extraction-skipped")}`,
+    );
+  }
 
   if (options.archiveLcm !== false && deps.lcmEngine?.enabled) {
     for (const [bufferKey, sessionTurns] of bySession) {

@@ -3170,6 +3170,21 @@
         "default": 200,
         "description": "Maximum transcript turns to consider per session per hourly summarizer run."
       },
+      "hourlySummaryIntervalHours": {
+        "type": "integer",
+        "default": 1,
+        "description": "Hours between hourly-summary runs; must divide 24 so the cron hour step is uniform (1, 2, 3, 4, 6, 8, 12 or 24); the summarizer window spans the whole interval (COS-825).",
+        "enum": [
+          1,
+          2,
+          3,
+          4,
+          6,
+          8,
+          12,
+          24
+        ]
+      },
       "hourlySummaryCronAutoRegister": {
         "type": "boolean",
         "default": false,
@@ -7667,6 +7682,25 @@
         "minimum": 1,
         "default": 12000,
         "description": "Max rendered characters per extraction call; oversized turns split into verbatim extractionPartOf parts."
+      },
+      "extractionOversizeSkipEnabled": {
+        "type": "boolean",
+        "default": false,
+        "description": "Skip LLM extraction (not transcript storage) for observe turns longer than extractionOversizeMaxChars; skips are replay-logged under state/extraction-skipped/ (COS-825)."
+      },
+      "extractionOversizeMaxChars": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 6000,
+        "description": "Char length above which an observe turn counts as oversized for extractionOversizeSkipEnabled.",
+        "maximum": 100000
+      },
+      "extractionOversizeSampleRate": {
+        "type": "number",
+        "default": 0,
+        "description": "Share (0..1) of oversized observe turns deterministically kept in extraction; 0 skips all oversized turns.",
+        "minimum": 0,
+        "maximum": 1
       },
       "extractionParseEmptyMaxAttempts": {
         "type": "number",

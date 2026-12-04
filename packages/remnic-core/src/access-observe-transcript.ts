@@ -52,6 +52,18 @@ export function observeTranscriptSessionKey(
   return lcmSessionKeyForNamespace(writeNamespace, sessionKey, config.defaultNamespace) ?? sessionKey;
 }
 
+/**
+ * The transcript-side dedupe identity for one observe turn — the same digest
+ * ObserveTranscriptPersister records in its bounded FIFO. Exported so the
+ * COS-825 extraction-skip replay log carries the SAME identity: transcript
+ * entries are stamped with the persister's own append time (never the
+ * capture timestamp) under the namespace-scoped session key, so a replay
+ * runner matches turns by this fingerprint, not by timestamp.
+ */
+export function observeTranscriptFingerprint(sessionKey: string, role: string, content: string): string {
+  return createHash("sha256").update(`${sessionKey}\0${role}\0${content}`).digest("hex");
+}
+
 /** Bounded FIFO of seen fingerprints; insertion order is the eviction order. */
 export class ObserveTranscriptPersister {
   private readonly seenFingerprintsAt = new Map<string, number>();
@@ -86,9 +98,7 @@ export class ObserveTranscriptPersister {
       // Fixed-size digest, never the raw content: 8192 retained entries of
       // full turn text is an avoidable heap-exhaustion surface on a daemon
       // that accepts arbitrary observe payloads (review round 2).
-      const fingerprint = createHash("sha256")
-        .update(`${sessionKey}\0${message.role}\0${message.content}`)
-        .digest("hex");
+      const fingerprint = observeTranscriptFingerprint(sessionKey, message.role, message.content);
       // Two identical observes can overlap before either records its
       // fingerprint; both would then append and the transcript would carry
       // the turn twice. The attempt loop serializes per fingerprint: a caller

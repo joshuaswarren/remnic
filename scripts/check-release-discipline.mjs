@@ -59,6 +59,15 @@ import { inferTouchedPackages } from "./changeset-stub.mjs";
 
 export const CONFIG_PATH = "packages/remnic-core/src/config.ts";
 export const REGISTRY_PATH = "scripts/flag-graduation.json";
+
+/**
+ * Sibling config-parser modules delegated from parseConfig (issue #1990
+ * pattern, e.g. config-search-backend.ts, config-extraction-demand.ts).
+ * Flag-liveness checks treat them as part of the config surface so a flag
+ * that MOVES into a delegated parser does not read as deleted code.
+ */
+const SIBLING_CONFIG_SOURCE_DIR = "packages/remnic-core/src";
+const SIBLING_CONFIG_SOURCE_RE = /(?:^|\/)(?:config-[^/]*|[A-Za-z0-9-]-config)\.ts$/;
 export const STABILITY_LEVELS = Object.freeze(["alpha", "beta", "stable"]);
 
 /** Registry entry fields. Every one is required; none may be empty. */
@@ -113,17 +122,57 @@ export function extractDefaultOffGates(source) {
     throw new Error(`Could not locate the end of \`parseConfig\` in ${CONFIG_PATH}`);
   }
 
+  return sortUnique(scanDefaultOffPatternLines(lines.slice(start, end)));
+}
+
+/**
+ * Default-off gates across a whole config-surface: parseConfig's body plus
+ * every delegated sibling config parser (whole file — a delegated parser's
+ * returned object keys ARE top-level config keys). Sorting/dedup shared with
+ * {@link extractDefaultOffGates}.
+ */
+export function extractDefaultOffGatesFromSurface(surface) {
+  const gates = new Set(extractDefaultOffGates(surface.primary));
+  // Delegated sibling parsers are small, reviewed files whose wrapped
+  // `key:`/coerce pairs must count as gates (codex round 4). The parseConfig
+  // body keeps the original single-line scan: its long history of wrapped
+  // constructs predates the registry and is tracked separately.
+  for (const source of surface.delegated) {
+    for (const gate of scanDefaultOffPatternLines(joinWrappedKeyLines(source.split("\n")))) {
+      gates.add(gate);
+    }
+  }
+  return sortUnique([...gates]);
+}
+
+function joinWrappedKeyLines(lines) {
+  const joined = [];
+  for (const line of lines) {
+    if (joined.length > 0 && /:\s*$/.test(joined[joined.length - 1]) && /^\s*(?:coerceBool|coerceNumber|coerceBooleanLike|cfg\.)/.test(line)) {
+      joined[joined.length - 1] = `${joined[joined.length - 1]} ${line.trim()}`;
+      continue;
+    }
+    joined.push(line);
+  }
+  return joined;
+}
+
+function scanDefaultOffPatternLines(lines) {
   const found = new Set();
-  for (let index = start; index < end; index += 1) {
+  for (const line of lines) {
     for (const pattern of DEFAULT_OFF_PATTERNS) {
-      const match = lines[index].match(pattern);
+      const match = line.match(pattern);
       if (match) {
         found.add(match[1]);
         break;
       }
     }
   }
-  return [...found].sort(compareStrings);
+  return [...found];
+}
+
+function sortUnique(values) {
+  return [...new Set(values)].sort(compareStrings);
 }
 
 /** Total comparator: -1 / 0 / 1, and 0 for equal values. */
@@ -340,7 +389,16 @@ export function evaluateReleaseDiscipline(input) {
       );
     }
   }
-  if (levels.has("stable") && newGates.length > 0) {
+  if (
+    levels.has("stable") &&
+    !levels.has("alpha") &&
+    !levels.has("beta") &&
+    newGates.length > 0
+  ) {
+    // A long-lived branch's diff can carry UNRELATED stable changesets merged
+    // from main alongside an alpha declaration for the new gate; that mixed
+    // case is fine (the branch ships experimental). Fire only when the diff
+    // declares stable ALONE while adding default-off gates.
     violations.push(
       `A changeset declares \`Stability: stable\`, but this diff adds default-off gate(s) ` +
         `${newGates.join(", ")}. Stable work ships default-on; ship it as alpha instead, or graduate ` +
@@ -461,18 +519,54 @@ export function discoverPackagesAtRef(git, ref) {
   return packages;
 }
 
+/**
+ * The full config surface at a ref, for flag-LIVENESS checks (identifier
+ * search): config.ts plus every delegated sibling config parser present in
+ * that tree. `null` only when config.ts itself is missing (checked by the
+ * caller, which keeps its existing error).
+ */
+export function collectConfigSources(git, ref) {
+  const surface = collectGateSources(git, ref);
+  if (surface === null) return null;
+  return [surface.primary, ...surface.delegated].join("\n");
+}
+
+/**
+ * The config surface split for gate DETECTION: parseConfig's body only sees
+ * config.ts; delegated siblings are scanned whole (their returned keys are
+ * top-level config keys). `null` only when config.ts itself is missing.
+ */
+export function collectGateSources(git, ref) {
+  const primary = showAtRef(git, ref, CONFIG_PATH);
+  if (primary === null) return null;
+  let delegated = [];
+  try {
+    const listing = git(["ls-tree", "-r", "--name-only", ref, SIBLING_CONFIG_SOURCE_DIR]);
+    delegated = listing
+      .split("\n")
+      .filter((filePath) => filePath !== CONFIG_PATH && SIBLING_CONFIG_SOURCE_RE.test(filePath))
+      .map((filePath) => showAtRef(git, ref, filePath))
+      .filter((source) => source !== null);
+  } catch {
+    delegated = [];
+  }
+  return { primary, delegated };
+}
+
 /** Collect every input `evaluateReleaseDiscipline` needs from git. */
 export function collectFromGit({ repoRoot, baseRef, headRef, git = makeGit(repoRoot) }) {
   const changedFiles = changedFilesBetween(git, baseRef, headRef);
 
-  const headConfigSource = showAtRef(git, headRef, CONFIG_PATH);
+  const headConfigSource = collectConfigSources(git, headRef);
   if (headConfigSource === null) {
     throw new Error(`${CONFIG_PATH} not found at ${headRef}`);
   }
-  const baseConfigSource = showAtRef(git, baseRef, CONFIG_PATH);
+  const baseConfigSource = collectConfigSources(git, baseRef);
   if (baseConfigSource === null) {
     throw new Error(`${CONFIG_PATH} not found at ${baseRef}`);
   }
+  const headGateSources = collectGateSources(git, headRef);
+  const baseGateSources = collectGateSources(git, baseRef);
 
   const headRegistryRaw = showAtRef(git, headRef, REGISTRY_PATH);
   if (headRegistryRaw === null) {
@@ -511,8 +605,8 @@ export function collectFromGit({ repoRoot, baseRef, headRef, git = makeGit(repoR
     changedFiles,
     packages,
     changesets,
-    baseGates: extractDefaultOffGates(baseConfigSource),
-    headGates: extractDefaultOffGates(headConfigSource),
+    baseGates: extractDefaultOffGatesFromSurface(baseGateSources),
+    headGates: extractDefaultOffGatesFromSurface(headGateSources),
     baseRegistry: baseRegistryRaw === null ? new Map() : parseRegistry(baseRegistryRaw),
     headRegistry: parseRegistry(headRegistryRaw),
     headConfigSource,

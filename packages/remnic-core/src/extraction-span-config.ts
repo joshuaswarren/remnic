@@ -11,6 +11,27 @@
 import { z } from "zod";
 import { parseExtractionLivenessConfig } from "./extraction-liveness.js";
 
+/**
+ * COS-825 extraction demand-cut config fields. Hosted beside the extraction
+ * config types so `types.ts` can extend PluginConfig without new lines
+ * (ratchet ceiling); parsed by config-extraction-demand.ts.
+ */
+export interface ExtractionDemandConfig {
+  // v2.4 Extended hourly summaries (default off) — relocated from config.ts.
+  hourlySummariesExtendedEnabled: boolean;
+  hourlySummariesIncludeToolStats: boolean;
+  hourlySummariesIncludeSystemMessages: boolean;
+  hourlySummariesMaxTurnsPerRun: number;
+  /** Hours between hourly-summary runs; the summary window spans the whole interval (1 = pre-COS-825). */
+  hourlySummaryIntervalHours: number;
+  /** Skip extraction (not storage) for observe turns longer than extractionOversizeMaxChars. */
+  extractionOversizeSkipEnabled: boolean;
+  /** Char threshold above which an observe turn counts as oversized. */
+  extractionOversizeMaxChars: number;
+  /** 0..1 share of oversized turns deterministically kept in extraction; 0 skips all. */
+  extractionOversizeSampleRate: number;
+}
+
 export interface ExtractionSpanConfig {
   /**
    * - "off" (default): extraction generates content as before.

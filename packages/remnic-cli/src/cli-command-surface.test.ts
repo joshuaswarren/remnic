@@ -111,6 +111,7 @@ const DOCUMENTED_COMMANDS = [
   "meetings",
   "location",
   "capsule",
+  "extraction",
   "offline",
   "oauth",
  ] as const;
@@ -167,7 +168,7 @@ test("every recognised command dispatches to its own handler, not the banner", a
   // signature tests + their own subsystem suites. The fast commands here give
   // full coverage of the switch's routing branches that can be exercised
   // deterministically.
-  const fast: Record<string, string[]> = {
+  const fast = new Map<string, string[]>(Object.entries({
     // NOTE: `init` and `migrate` are intentionally excluded — both have
     // filesystem side effects (init writes remnic.config.json to cwd;
     // migrate writes ~/.remnic state). init is covered by its dedicated
@@ -197,13 +198,14 @@ test("every recognised command dispatches to its own handler, not the banner", a
     "import-lossless-claw": ["import-lossless-claw", "--help"],
     "action-confidence": ["action-confidence"],
     capsule: ["capsule"],
+    extraction: ["extraction"],
     offline: ["offline", "status"],
     location: ["location", "--help"],
     oauth: ["oauth", "--help"],
-   };
+  }));
 
   for (const command of ALL_COMMAND_NAMES) {
-    const argv = fast[command];
+    const argv = fast.get(command);
     if (!argv) continue;
     const result = await runCli(argv);
     assert.equal(

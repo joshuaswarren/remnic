@@ -230,6 +230,10 @@ export type HourlySummaryCronJobsLoadResult =
   | { status: "invalid"; error: Error }
   | { status: "loaded"; jobsData: HourlySummaryCronJobsData };
 
+// Tests build/inspect these jobs; keep the contract importable without
+// widening the mutable Record declaration above.
+export type { HourlySummaryCronJob };
+
 function isRecordLike(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -293,7 +297,7 @@ export async function loadHourlySummaryCronJobsData(
  */
 type HourlySummaryCronConfig = Pick<
   ReturnType<typeof parseConfig>,
-  "summaryModel" | "taskModelChain" | "gatewayConfig"
+  "summaryModel" | "taskModelChain" | "gatewayConfig" | "hourlySummaryIntervalHours"
 >;
 
 /**
@@ -367,7 +371,12 @@ export function buildHourlySummaryCronJob(
     updatedAtMs: opts.nowMs,
     schedule: {
       kind: "cron",
-      expr: `${opts.minute} * * * *`, // Every hour at the given minute
+      // COS-825: hourlySummaryIntervalHours (default 1) steps the cadence;
+      // 4 fires every 4 hours at the same minute.
+      expr:
+        cfg.hourlySummaryIntervalHours > 1
+          ? `${opts.minute} */${cfg.hourlySummaryIntervalHours} * * *`
+          : `${opts.minute} * * * *`,
       tz: "America/Chicago",
     },
     sessionTarget: "isolated",
@@ -408,6 +417,13 @@ export function buildHourlySummaryCronJob(
  * restarts and never clobbers a user's schedule/delivery customizations.
  * Exported for testing.
  */
+/** Runtime view of a cron job's schedule object (jobs.json is operator-editable). */
+interface CronScheduleView {
+  kind?: string;
+  expr?: string;
+  tz?: string;
+}
+
 export function reconcileHourlySummaryCronRouting(
   existing: HourlySummaryCronJob,
   cfg: HourlySummaryCronConfig,
@@ -432,8 +448,35 @@ export function reconcileHourlySummaryCronRouting(
     curFallbacks === undefined && desiredFallbacks === undefined
       ? true
       : JSON.stringify(curFallbacks) === JSON.stringify(desiredFallbacks);
+
+  // COS-825: keep the schedule in step with hourlySummaryIntervalHours, but
+  // only inside the expression family this module generates (a minute-pinned
+  // hourly or step cron expr). A foreign customized schedule is never rewritten.
+  // SAFETY: jobs.json is operator-editable, so isRecordLike re-verifies the
+  // schedule object before the view cast; only kind/expr are read.
+  const existingSchedule = isRecordLike(existing.schedule)
+    ? (existing.schedule as CronScheduleView)
+    : undefined;
+  // SAFETY: the loader's zod schema only stores string exprs; this guard keeps
+  // a hand-edited file from crashing the family regex below.
+  const existingExpr = existingSchedule?.expr;
+  const ownedExpr =
+    existingSchedule?.kind === "cron" && existingExpr !== undefined
+      ? /^(\d{1,2}) (?:\*|\*\/\d{1,3}) \* \* \*$/.exec(existingExpr)
+      : null;
+  const desiredExpr =
+    ownedExpr === null
+      ? undefined
+      : cfg.hourlySummaryIntervalHours > 1
+        ? `${ownedExpr[1]} */${cfg.hourlySummaryIntervalHours} * * *`
+        : `${ownedExpr[1]} * * * *`;
+  const scheduleNeedsUpdate = desiredExpr !== undefined && existingExpr !== desiredExpr;
+
   const changed =
-    curRoot !== desiredModel || curPayloadModel !== desiredModel || !fallbacksEqual;
+    curRoot !== desiredModel ||
+    curPayloadModel !== desiredModel ||
+    !fallbacksEqual ||
+    scheduleNeedsUpdate;
 
   if (!changed) return { changed: false, job: existing };
 
@@ -442,11 +485,14 @@ export function reconcileHourlySummaryCronRouting(
   if (desiredFallbacks === undefined) delete payload.fallbacks;
   else payload.fallbacks = desiredFallbacks;
 
-  const job: Record<string, unknown> = {
+  const job: HourlySummaryCronJob = {
     ...existing,
     payload,
     updatedAtMs: opts.nowMs,
   };
+  if (scheduleNeedsUpdate && existingSchedule !== undefined) {
+    job.schedule = { ...existingSchedule, expr: desiredExpr };
+  }
   if (desiredModel === undefined) delete job.model;
   else job.model = desiredModel;
 
