@@ -1,5 +1,5 @@
 import { sharedContextMcpTools } from "./access-mcp-shared-context-tools.js";
-import { isAllReadableMemorySearch } from "./access-memory-search-fanout.js";
+import { allReadableMemorySearchArgs } from "./access-memory-search-fanout.js";
 import { correctionMcpTools } from "./access-mcp-correction-tools.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -2377,7 +2377,7 @@ export class EngramMcpServer {
         }
         if (
           !("namespace" in argumentsObject) &&
-          !isAllReadableMemorySearch(name, argumentsObject) &&
+          !(toLegacyToolName(name) === "engram.memory_search" && allReadableMemorySearchArgs.safeParse(argumentsObject).success) &&
           options?.namespaceOverride &&
           this.toolAcceptsArgument(name, "namespace")
         ) {
