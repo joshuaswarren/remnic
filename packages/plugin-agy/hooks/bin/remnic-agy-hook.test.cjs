@@ -754,15 +754,20 @@ test("readBounded returns maxBytes + 1 so the caller can reject the cap", () => 
 test("hook refuses to send to a non-loopback plain-http daemon without the cleartext opt-in", async () => {
   const home = mkHome();
   const { server, port, calls } = await startServer(okServer());
+  const configuredUrl = `http://[::ffff:127.0.0.1]:${port}`;
+  const [configuredHost, configuredPort] = ["[::ffff:127.0.0.1]", String(port)];
   try {
     const { json, stderr } = await runHook(
       "session-start",
       { session_id: "cleartext-1", source: "startup" },
-      { port, home, env: { extra: { REMNIC_DAEMON_URL: `http://[::ffff:127.0.0.1]:${port}`, REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "", AGY_PROJECT_DIR: home } } },
+      { port, home, env: { extra: { REMNIC_DAEMON_URL: configuredUrl, REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "", AGY_PROJECT_DIR: home } } },
     );
     assert.equal(json.continue, true, "hook must not break the host session");
     assert.match(stderr, /REMNIC_MCP_ALLOW_CLEARTEXT_HTTP/, "refusal names the opt-in");
-    assert.doesNotMatch(stderr, /:4318|192\.0\.2\.1/, "refusal must not echo the raw URL");
+    const hostEscaped = configuredHost.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const refusals = stderr.split("REMNIC_DAEMON_URL uses plain http://").slice(1).join("");
+    assert.ok(!refusals.includes(configuredPort), "refusal must not echo the configured port");
+    assert.ok(!refusals.includes("ffff"), "refusal must not echo the configured hostname");
     assert.ok(!calls.find((c) => c.url === "/engram/v1/recall"), "no recall may reach the remote http daemon");
   } finally {
     server.close();

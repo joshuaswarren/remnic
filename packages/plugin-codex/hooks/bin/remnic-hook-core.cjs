@@ -1009,6 +1009,21 @@ function run(config) {
       }
     }
 
+    // Policy-disabled or invalid daemon URL: starting a local daemon cannot
+    // repair the configured (remote) URL, and the gate already told the
+    // operator what to change. Surface the guidance instead of probing.
+    if (DAEMON_CONFIG_ERROR) {
+      log("daemon disabled by config; skipping health recovery");
+      emit({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: "SessionStart",
+          additionalContext: `[Remnic: daemon disabled — ${DAEMON_CONFIG_ERROR}]`,
+        },
+      });
+      return;
+    }
+
     // Health check — start daemon if not running.
     if (!(await httpHealthy(2000, token))) {
       log("daemon not responding, attempting start...");
