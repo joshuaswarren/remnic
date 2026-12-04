@@ -1,6 +1,7 @@
 ---
 "@remnic/plugin-agy": patch
 "@remnic/plugin-devin": patch
+Stability: stable
 ---
 
 Two transport-hygiene fixes, mirroring the plugin-pi gate (#3754):
