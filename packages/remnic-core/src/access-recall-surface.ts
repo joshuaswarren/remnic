@@ -178,7 +178,7 @@ export interface AccessRecallSurfaceDeps {
     memoryPath: string,
     primaryNamespace: string,
     recallNamespaces?: readonly string[],
-  ): Promise<{ storage: StorageManager; dir: string } | null>;
+  ): Promise<{ storage: StorageManager; dir: string; namespace: string } | null>;
 }
 
 export class AccessRecallSurface {
@@ -375,7 +375,7 @@ export class AccessRecallSurface {
     const readResultPath = async (
       memoryPath: string,
       preferredNamespace?: string,
-    ): Promise<{ memory: MemoryFile; baseDir: string } | null> => {
+    ): Promise<{ memory: MemoryFile; baseDir: string; namespace: string } | null> => {
       const parts = qmdCollectionPathParts(memoryPath);
       const coldCollection =
         this.deps.orchestrator.config.qmdColdCollection ?? "openclaw-engram-cold";
@@ -387,33 +387,32 @@ export class AccessRecallSurface {
       );
       if (preferredAttempted) {
         try {
-          const preferredStorage = await this.deps.orchestrator.getStorage(
-            this.deps.resolveNamespace(preferredNamespace),
-          );
+          const owner = this.deps.resolveNamespace(preferredNamespace);
+          const preferredStorage = await this.deps.orchestrator.getStorage(owner);
           for (const candidate of qmdResultPathCandidates(
             preferredStorage.dir,
             memoryPath,
           )) {
             const memory = await preferredStorage.readMemoryByPath(candidate);
-            if (memory) return { memory, baseDir: preferredStorage.dir };
+            if (memory) return { memory, baseDir: preferredStorage.dir, namespace: owner };
           }
         } catch (err) {
           if (err instanceof SecureStoreLockedError) throw err;
         }
       }
       if (parts && parts.collection === coldCollection) {
-        const storages: Array<{ storage: StorageManager; dir: string }> = [];
+        const storages: Array<{ storage: StorageManager; dir: string; namespace: string }> = [];
         const seenStorageDirs = new Set<string>();
-        const addStorage = (candidateStorage: StorageManager): void => {
+        const addStorage = (candidateStorage: StorageManager, owner: string): void => {
           const candidateDir = nodePath.resolve(candidateStorage.dir);
           if (seenStorageDirs.has(candidateDir)) return;
           seenStorageDirs.add(candidateDir);
-          storages.push({ storage: candidateStorage, dir: candidateDir });
+          storages.push({ storage: candidateStorage, dir: candidateDir, namespace: owner });
         };
-        addStorage(storage);
+        addStorage(storage, namespace);
         for (const recallNamespace of recallNamespaces) {
           try {
-            addStorage(await this.deps.orchestrator.getStorage(recallNamespace));
+            addStorage(await this.deps.orchestrator.getStorage(recallNamespace), recallNamespace);
           } catch {
             continue;
           }
@@ -427,7 +426,7 @@ export class AccessRecallSurface {
             )) {
               const memory =
                 await candidateStorage.storage.readMemoryByPath(candidatePath);
-              if (memory) return { memory, baseDir: candidateStorage.dir };
+              if (memory) return { memory, baseDir: candidateStorage.dir, namespace: candidateStorage.namespace };
             }
           } catch (err) {
             if (err instanceof SecureStoreLockedError) throw err;
@@ -447,7 +446,7 @@ export class AccessRecallSurface {
             parts.relativePath,
           )) {
             const memory = await collectionStorage.readMemoryByPath(candidate);
-            if (memory) return { memory, baseDir: collectionStorage.dir };
+            if (memory) return { memory, baseDir: collectionStorage.dir, namespace: collectionNamespace };
           }
           return null;
         } catch (err) {
@@ -468,7 +467,7 @@ export class AccessRecallSurface {
           memoryPath,
         )) {
           const memory = await ownerStorage.storage.readMemoryByPath(candidate);
-          if (memory) return { memory, baseDir: ownerStorage.dir };
+          if (memory) return { memory, baseDir: ownerStorage.dir, namespace: ownerStorage.namespace };
         }
         return null;
       }
@@ -481,7 +480,7 @@ export class AccessRecallSurface {
 
       for (const candidate of qmdResultPathCandidates(storageDir, memoryPath)) {
         const memory = await storage.readMemoryByPath(candidate);
-        if (memory) return { memory, baseDir: storageDir };
+        if (memory) return { memory, baseDir: storageDir, namespace };
       }
       return null;
     };
@@ -520,7 +519,7 @@ export class AccessRecallSurface {
               : null,
           );
     const rawExcerpts = rawExcerptsResult ?? undefined;
-    const pending: Array<{ memory: MemoryFile; baseDir: string }> = [];
+    const pending: Array<{ memory: MemoryFile; baseDir: string; namespace: string }> = [];
     for (const included of coerceIncludedMemories(snapshot)) {
       const memoryPath = included.path;
       if (!memoryPath) continue;
@@ -529,9 +528,8 @@ export class AccessRecallSurface {
       if (seen.has(seenKey)) continue;
       const resolved = await readResultPath(memoryPath, memoryNamespace);
       if (!resolved) continue;
-      const { memory, baseDir } = resolved;
       seen.add(seenKey);
-      pending.push({ memory, baseDir });
+      pending.push(resolved);
     }
 
     if (pending.length === 0) {
@@ -539,7 +537,7 @@ export class AccessRecallSurface {
         const memory = await storage.getMemoryById(memoryId);
         if (!memory || seen.has(memory.path)) continue;
         seen.add(memory.path);
-        pending.push({ memory, baseDir: storageDir });
+        pending.push({ memory, baseDir: storageDir, namespace });
       }
     }
 
@@ -547,15 +545,11 @@ export class AccessRecallSurface {
       pending.map((entry) => entry.memory),
       rawExcerpts,
     );
+    const namespaced = resolveNamespaceCapabilities(this.deps.orchestrator.config).namespaces;
     for (const [index, entry] of pending.entries()) {
-      results.push(
-        this.deps.serializeMemorySummary(
-          entry.memory,
-          entry.baseDir,
-          disclosure,
-          attributed[index],
-        ),
-      );
+      const result = this.deps.serializeMemorySummary(entry.memory, entry.baseDir, disclosure, attributed[index]);
+      if (namespaced) result.namespace = entry.namespace;
+      results.push(result);
     }
     return results;
   }
