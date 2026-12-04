@@ -4596,3 +4596,17 @@ test("createRemnicPiExtension applies cleartext gate to options.config (opt-in w
   resetProcessRecallBreakerForTest({ ...config, remnicDaemonUrl: "http://192.168.1.10:4318" });
   assert.match(warnings.join(""), /cleartext/);
 });
+
+test("createRemnicPiExtension rejects malformed direct-config daemon URLs before the gate", () => {
+  const config: RemnicPiConfig = {
+    ...DEFAULT_CONFIG,
+    authToken: "tok",
+    remnicDaemonUrl: "http:",
+    observeEnabled: false,
+    mcpToolsEnabled: false,
+  };
+  assert.throws(
+    () => createRemnicPiExtension({ config, env: {} }),
+    /expected an http or https URL/,
+  );
+});
