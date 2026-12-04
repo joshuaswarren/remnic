@@ -566,10 +566,10 @@ export class RecallInternalCoordinator {
           log.debug(`x-ray capture (no_recall) failed: ${err}`);
         }
       }
-      if (sessionKey) {
+      if (sessionKey || options.onSnapshot) {
         this.deps.trackRecallBackgroundWrite(
           this.deps.lastRecall.record({
-            sessionKey,
+            sessionKey: sessionKey ?? "", onSnapshot: options.onSnapshot,
             query: prompt,
             memoryIds: [],
             namespace: selfNamespace,
@@ -5211,11 +5211,11 @@ export class RecallInternalCoordinator {
       }
     }
 
-    if (sessionKey) {
+    if (sessionKey || options.onSnapshot) {
       throwIfRecallAborted(options.abortSignal);
       this.deps.trackRecallBackgroundWrite(
         this.deps.lastRecall.record({
-          sessionKey,
+          sessionKey: sessionKey ?? "", onSnapshot: options.onSnapshot,
           query: prompt,
           memoryIds: recalledMemoryIds,
           namespace: selfNamespace,
@@ -5251,7 +5251,7 @@ export class RecallInternalCoordinator {
       );
       // Record admitted ids when handles render OR navigation needs authority.
       // Handles-off + navigation-on is the shipped default; skip only when both are off.
-      if (shouldRecordRecallAuthorityHistory(this.deps.config) && recalledMemoryIds.length > 0) {
+      if (sessionKey && shouldRecordRecallAuthorityHistory(this.deps.config) && recalledMemoryIds.length > 0) {
         // Only handle-eligible ids aid resolution; filter out non-memory .md
         // basenames (entity reconstructions) so the resolver never records a
         // citation target that cannot be loaded.
