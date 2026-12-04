@@ -2030,8 +2030,8 @@ export interface PluginConfig
   behaviorLoopMinSignalCount: number;
   behaviorLoopMaxDeltaPerCycle: number;
   behaviorLoopProtectedParams: string[];
-  // v8.0 Phase 1: recall planner + intent routing + verbatim artifacts
   recallPlannerEnabled: boolean;
+  recallExplicitMinimumEnabled?: boolean;
   /**
    * Opt-in gate for LLM-based recall planning (issue #1367 / Option C). When
    * false (the default) recall mode is decided by the regex heuristic
