@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { canReadNamespace, defaultNamespaceForPrincipal } from "./namespaces/principal.js";
 import type { ResolvedScopeProfilePlan } from "./namespaces/scope-profiles.js";
 import { EngramAccessInputError } from "./access-errors.js";
@@ -189,13 +190,12 @@ export async function runMemorySearchFanout<TResult>(options: {
  * short-circuit: changing only the requested result count must never make an
  * invalid request succeed.
  */
-export function isAllReadableMemorySearch(tool: string, args: unknown): boolean {
-  if (tool !== "remnic.memory_search" && tool !== "engram.memory_search") return false;
-  if (!args || typeof args !== "object" || Array.isArray(args)) return false;
-  // SAFETY: the object check excludes arrays and primitives. Fields are checked below.
-  const { scope, namespace, collection, mode } = args as Record<string, unknown>;
-  return scope === "all" && namespace == null && collection == null && (mode == null || mode === "search");
-}
+export const allReadableMemorySearchArgs = z.object({
+  scope: z.literal("all"),
+  namespace: z.null().optional(),
+  collection: z.null().optional(),
+  mode: z.literal("search").nullable().optional(),
+});
 
 export async function resolveAllSearchNamespaces(
   config: PluginConfig,
