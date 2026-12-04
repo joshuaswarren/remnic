@@ -95,19 +95,36 @@ hooks route every recall / observe / compaction call there:
 
 ```bash
 # Point this Codex install at the central daemon on `macstudio` over Tailscale.
-export REMNIC_DAEMON_URL="http://macstudio.tail-XXXX.ts.net:4318"
+# Plain http:// to a non-loopback host is refused by the cleartext gate below —
+# use https:// (daemon TLS or a reverse proxy / tailscale serve).
+export REMNIC_DAEMON_URL="https://macstudio.tail-XXXX.ts.net:4318"
 ```
 
 - `REMNIC_DAEMON_URL` (primary) / `ENGRAM_DAEMON_URL` (legacy alias) — full base
-  URL, e.g. `http://host:4318` or `https://remnic.internal:443`. An explicit
+  URL, e.g. `http://127.0.0.1:4318` or `https://remnic.internal:443`. An explicit
   `http:` / `https:` scheme is required; an HTTPS URL selects the TLS transport
   so daemons behind a reverse proxy work without extra config.
 - `REMNIC_HOST` / `REMNIC_PORT` (and `ENGRAM_*` aliases) — still honored as a
-  backward-compat fallback when no full URL is set. Existing installs and CI
-  that set only the host/port pair keep working unchanged.
+  backward-compat fallback when no full URL is set. They compose an
+  `http://host:port` base URL, so the cleartext gate below applies to them too:
+  a loopback host/port pair keeps working unchanged, while a pair pointing
+  off-machine is gated exactly like an explicit remote `http://` URL. The pair
+  cannot express TLS, so remote installs should set `REMNIC_DAEMON_URL` with
+  `https://` instead.
 - `REMNIC_NAMESPACE` / `ENGRAM_NAMESPACE` — optional. When set, attaches a
   namespace to the compaction flush (parity with `@remnic/plugin-pi`'s
   `config.namespace`). Unset → the daemon resolves the default namespace.
+
+**Cleartext-http gate:** the MCP proxy refuses a plain `http://` URL to a
+non-loopback host unless `REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1`, and the hooks
+apply the same gate: a non-loopback `http://` daemon URL — explicit or composed
+from `REMNIC_HOST`/`REMNIC_PORT` — disables the daemon (recall/observe/flush
+no-op with an explanatory stderr line; the host session still gets
+`continue: true`). With the opt-in set they warn on stderr and proceed.
+Migration for existing remote-http installs, including legacy host/port
+installs pointing off-machine: switch to `https://` or a loopback address, or
+export `REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1` in the host session's environment
+on a trusted network.
 
 The bearer token is resolved in this order:
 
