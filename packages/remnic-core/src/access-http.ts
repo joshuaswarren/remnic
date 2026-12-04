@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { isAllReadableMemorySearch } from "./access-memory-search-fanout.js";
+import { allReadableMemorySearchArgs } from "./access-memory-search-fanout.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -949,7 +949,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       if (!operation) throw new EngramAccessInputError("access-boundary: operation not registered: memory_search");
       // The explicit wide route intersects the bearer and principal permissions per namespace.
       const rawBody = await this.readJsonBody(req);
-      const all = isAllReadableMemorySearch("remnic.memory_search", rawBody);
+      const all = allReadableMemorySearchArgs.safeParse(rawBody).success;
       const body = all ? rawBody : this.gatedBodyNamespace(req, rawBody);
       if (!all && body.namespace === undefined && tokenCapabilityStore.getStore()?.namespaces !== undefined) {
         body.namespace = this.service.configRef?.defaultNamespace ?? "";
@@ -3304,7 +3304,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     // wearables) stay ungated, matching the REST surface. Fail closed (403)
     // BEFORE op.run; no-op for unrestricted tokens.
     if (request.method === "tools/call" && this.mcpServer.toolAcceptsNamespace(toolName)
-      && !isAllReadableMemorySearch(toolName, toolArgs)) {
+      && !(toolName === "remnic.memory_search" && allReadableMemorySearchArgs.safeParse(toolArgs).success)) {
       const mcpExplicitNamespace =
         toolArgs !== null && typeof toolArgs === "object" && !Array.isArray(toolArgs)
           && typeof (toolArgs as Record<string, unknown>).namespace === "string"
