@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { isAllReadableMemorySearch } from "./access-memory-search-fanout.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -946,18 +947,11 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       this.enforceTokenOp("memory_search"); // boundary dispatch (issue #1525)
       const operation = getOperation("memory_search");
       if (!operation) throw new EngramAccessInputError("access-boundary: operation not registered: memory_search");
-      // The body `namespace` is user-controlled, so it must pass the same
-      // effective-namespace allow-list gate as every other namespace-scoped
-      // route (issue #1850 finding 2); the authenticated principal — never a
-      // client-supplied value — then scopes the readable namespace fan-out.
-      const body = this.gatedBodyNamespace(req, await this.readJsonBody(req));
-      // memory_search is a FAN-OUT: an absent namespace searches everything
-      // the principal can read. A namespace-scoped bearer may read fewer
-      // namespaces than its principal, so leaving it absent would return
-      // results the token was never authorized for. The allow-list gate above
-      // already proved the server default is permitted for such a token, so
-      // binding the effective namespace explicitly is both safe and closed.
-      if (body.namespace === undefined && tokenCapabilityStore.getStore()?.namespaces !== undefined) {
+      // The explicit wide route intersects the bearer and principal permissions per namespace.
+      const rawBody = await this.readJsonBody(req);
+      const all = isAllReadableMemorySearch("remnic.memory_search", rawBody);
+      const body = all ? rawBody : this.gatedBodyNamespace(req, rawBody);
+      if (!all && body.namespace === undefined && tokenCapabilityStore.getStore()?.namespaces !== undefined) {
         body.namespace = this.service.configRef?.defaultNamespace ?? "";
       }
       const output = (await operation.run(body, {
@@ -3309,7 +3303,8 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     // namespace-scoped tools are gated — namespace-agnostic tools (peer/
     // wearables) stay ungated, matching the REST surface. Fail closed (403)
     // BEFORE op.run; no-op for unrestricted tokens.
-    if (request.method === "tools/call" && this.mcpServer.toolAcceptsNamespace(toolName)) {
+    if (request.method === "tools/call" && this.mcpServer.toolAcceptsNamespace(toolName)
+      && !isAllReadableMemorySearch(toolName, toolArgs)) {
       const mcpExplicitNamespace =
         toolArgs !== null && typeof toolArgs === "object" && !Array.isArray(toolArgs)
           && typeof (toolArgs as Record<string, unknown>).namespace === "string"

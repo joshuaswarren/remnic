@@ -361,7 +361,7 @@ const TOOL_OUTPUT_SCHEMAS: Readonly<Record<string, Record<string, unknown>>> = {
     activated: T_BOOLEAN,
     guidelineVersion: { type: ["number", "null"] } as const,
   }),
-  memory_search: objectSchema({ query: T_STRING, results: T_ARRAY, count: T_NUMBER }),
+  memory_search: objectSchema({ query: T_STRING, results: T_ARRAY, count: T_NUMBER, scope: { const: "all" }, inventoryComplete: T_BOOLEAN }),
   external_wiki_search: objectSchema(
     {
       query: T_STRING,

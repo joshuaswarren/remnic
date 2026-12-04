@@ -97,6 +97,7 @@ export const memoryGetOperation = defineOperation<MemoryGetInput, MemoryGetOutpu
 
 const memorySearchSchema = z.object({
   query: z.string().trim().min(1, "query is required").max(2048),
+  scope: z.literal("all").optional(),
   namespace: z.string().trim().max(256).nullable().optional(),
   // No upper cap: the pre-boundary MCP handler forwarded any finite number to
   // memorySearch, and the QMD/search backends honor large limits. Capping at
@@ -111,6 +112,7 @@ const memorySearchSchema = z.object({
 
 export interface MemorySearchInput {
   readonly query: string;
+  readonly scope?: "all";
   readonly namespace?: string | null;
   readonly maxResults?: number | null;
   readonly collection?: string | null;
@@ -122,6 +124,8 @@ export interface MemorySearchOutput {
     readonly query: string;
     readonly results: ReadonlyArray<MemorySearchResult>;
     readonly count: number;
+    readonly scope?: "all";
+    readonly inventoryComplete?: boolean;
   };
 }
 
@@ -132,6 +136,7 @@ export const memorySearchOperation = defineOperation<MemorySearchInput, MemorySe
   handler: async (input, ctx) => {
     const result = await ctx.service.memorySearch({
       query: input.query,
+      scope: input.scope,
       namespace: input.namespace ?? undefined,
       maxResults: input.maxResults ?? undefined,
       collection: input.collection ?? undefined,
