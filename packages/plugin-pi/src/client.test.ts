@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 
 import {
@@ -902,7 +903,9 @@ test("RemnicClient fails closed on daemon redirects instead of forwarding the be
   const targetListening = Promise.withResolvers<void>();
   target.listen(0, "127.0.0.1", () => targetListening.resolve());
   await targetListening.promise;
-  const targetPort = target.address().port;
+  // SAFETY: both servers listen on 127.0.0.1 TCP sockets, so address() is an
+  // AddressInfo, never a string or null, once the listening callback fired.
+  const targetPort = (target.address() as AddressInfo).port;
   const server = http.createServer((_req, res) => {
     res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/moved` });
     res.end();
@@ -910,7 +913,8 @@ test("RemnicClient fails closed on daemon redirects instead of forwarding the be
   const serverListening = Promise.withResolvers<void>();
   server.listen(0, "127.0.0.1", () => serverListening.resolve());
   await serverListening.promise;
-  const port = server.address().port;
+  // SAFETY: same as above — a bound TCP listener reports an AddressInfo.
+  const port = (server.address() as AddressInfo).port;
   const client = new RemnicClient({ ...baseConfig(), remnicDaemonUrl: `http://127.0.0.1:${port}` });
   try {
     // undici surfaces the refused redirect as TypeError("fetch failed").
