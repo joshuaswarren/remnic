@@ -263,7 +263,7 @@ export function evaluateExtractionLiveness(input: {
   watermarkPending?: boolean;
   /** Daemon-wide claimed-drain totals (sidecar scan); absent → no claim fields. */
   claims?: DrainClaimTotals | null;
-  /** Last extraction-LLM failure; appended to the claimed-backlog reason when present. */
+  /** Last extraction-LLM failure; degrades known pending work without waiting for staleness. */
   llmFailureReason?: string | null;
 }): ExtractionLivenessStatus {
   const { config, lastExtractionAt, snapshot, nowMs } = input;
@@ -284,8 +284,10 @@ export function evaluateExtractionLiveness(input: {
   const claimsPending = claims?.claimedPendingTurns ?? 0;
   const claimsOldestAge = ageMsFrom(claims?.oldestClaimedTurnAt ?? null, nowMs);
   const claimedStale = claimsPending > 0 && claimsOldestAge !== null && claimsOldestAge >= config.staleWindowMs;
-  const degraded =
-    config.enabled && (metaReadFailed || readFailed || claimedStale || (!watermarkPending && hasBacklog && stale));
+  const providerFailedWithBacklog = Boolean(input.llmFailureReason) && (hasBacklog || claimsPending > 0);
+  const degraded = config.enabled && (
+    metaReadFailed || readFailed || claimedStale || providerFailedWithBacklog || (!watermarkPending && hasBacklog && stale)
+  );
 
   let degradedReason: string | null = null;
   if (degraded) {
@@ -299,6 +301,8 @@ export function evaluateExtractionLiveness(input: {
         `${claimsPending} claimed turn(s) pending extraction, oldest waiting ${formatAgeMs(claimsOldestAge ?? 0)}` +
         (claims?.truncated === true ? " (scan truncated)" : "") +
         (input.llmFailureReason ? `; extraction LLM unavailable: ${input.llmFailureReason}` : "");
+    } else if (providerFailedWithBacklog) {
+      degradedReason = `extraction LLM unavailable with work pending: ${input.llmFailureReason}`;
     } else {
       const watermark = hasWatermark
         ? `last succeeded ${formatAgeMs(nowMs - lastMs)} ago`
