@@ -115,16 +115,19 @@ export REMNIC_DAEMON_URL="https://macstudio.tail-XXXX.ts.net:4318"
   namespace to the compaction flush (parity with `@remnic/plugin-pi`'s
   `config.namespace`). Unset → the daemon resolves the default namespace.
 
-**Cleartext-http gate:** the MCP proxy refuses a plain `http://` URL to a
-non-loopback host unless `REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1`, and the hooks
-apply the same gate: a non-loopback `http://` daemon URL — explicit or composed
-from `REMNIC_HOST`/`REMNIC_PORT` — disables the daemon (recall/observe/flush
-no-op with an explanatory stderr line; the host session still gets
-`continue: true`). With the opt-in set they warn on stderr and proceed.
-Migration for existing remote-http installs, including legacy host/port
-installs pointing off-machine: switch to `https://` or a loopback address, or
-export `REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1` in the host session's environment
-on a trusted network.
+**Cleartext-http gate (hooks only):** unlike the AGY/Devin plugins, this
+plugin ships no MCP proxy — the MCP URL in `~/.codex/config.toml` goes
+straight to Codex, and Remnic does not gate it: a non-loopback MCP host must
+use `https://`, and `REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1` does not change the
+MCP URL. The hooks gate themselves: a non-loopback `http://` daemon URL —
+explicit `REMNIC_DAEMON_URL` or composed from `REMNIC_HOST`/`REMNIC_PORT` —
+disables the daemon (recall/observe/flush no-op with an explanatory stderr
+line; the host session still gets `continue: true`) unless
+`REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1` is set, in which case they warn on stderr
+and proceed. Migration for existing remote-http hook installs, including
+legacy host/port installs pointing off-machine: switch to `https://` or a
+loopback address, or export the opt-in in the host session's environment on a
+trusted network.
 
 The bearer token is resolved in this order:
 

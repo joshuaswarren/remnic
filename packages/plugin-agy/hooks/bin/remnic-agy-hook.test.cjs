@@ -787,7 +787,7 @@ test("hook refuses to send to a non-loopback plain-http daemon without the clear
     assert.equal(json.continue, true, "hook must not break the host session");
     assert.match(stderr, /REMNIC_MCP_ALLOW_CLEARTEXT_HTTP/, "refusal names the opt-in");
     assert.ok(!stderr.slice(stderr.indexOf("plain http://")).includes(host), "refusal must not echo the configured host");
-    assert.ok(!calls.find((c) => c.url === "/engram/v1/recall"), "no recall may reach the remote http daemon");
+    assert.equal(calls.length, 0, "no request may reach the remote http daemon");
   } finally {
     server.close();
     fs.rmSync(home, { recursive: true, force: true });
