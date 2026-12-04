@@ -149,20 +149,14 @@ function coercePositiveInt(value: unknown, fallback: number, max: number, fieldN
     const trimmed = value.trim();
     if (trimmed.length === 0) return fallback;
     if (!/^[+-]?\d+$/.test(trimmed)) {
-      throw new Error(
-        `Invalid numeric value for Remnic Pi config field ${fieldName}: expected an integer from 1 to ${max}`
-      );
+      throw new Error(`Invalid numeric value for Remnic Pi config field ${fieldName}: expected an integer from 1 to ${max}`);
     }
     parsed = Number(trimmed);
   } else {
-    throw new Error(
-      `Invalid numeric value for Remnic Pi config field ${fieldName}: expected an integer from 1 to ${max}`
-    );
+    throw new Error(`Invalid numeric value for Remnic Pi config field ${fieldName}: expected an integer from 1 to ${max}`);
   }
   if (!Number.isInteger(parsed) || parsed <= 0 || parsed > max) {
-    throw new Error(
-      `Invalid numeric value for Remnic Pi config field ${fieldName}: expected an integer from 1 to ${max}`
-    );
+    throw new Error(`Invalid numeric value for Remnic Pi config field ${fieldName}: expected an integer from 1 to ${max}`);
   }
   return parsed;
 }
@@ -181,20 +175,14 @@ function coerceNonNegativeInt(value: unknown, fallback: number, max: number, fie
     const trimmed = value.trim();
     if (trimmed.length === 0) return fallback;
     if (!/^[+-]?\d+$/.test(trimmed)) {
-      throw new Error(
-        `Invalid numeric value for Remnic Pi config field ${fieldName}: expected an integer from 0 to ${max}`
-      );
+      throw new Error(`Invalid numeric value for Remnic Pi config field ${fieldName}: expected an integer from 0 to ${max}`);
     }
     parsed = Number(trimmed);
   } else {
-    throw new Error(
-      `Invalid numeric value for Remnic Pi config field ${fieldName}: expected an integer from 0 to ${max}`
-    );
+    throw new Error(`Invalid numeric value for Remnic Pi config field ${fieldName}: expected an integer from 0 to ${max}`);
   }
   if (!Number.isInteger(parsed) || parsed < 0 || parsed > max) {
-    throw new Error(
-      `Invalid numeric value for Remnic Pi config field ${fieldName}: expected an integer from 0 to ${max}`
-    );
+    throw new Error(`Invalid numeric value for Remnic Pi config field ${fieldName}: expected an integer from 0 to ${max}`);
   }
   return parsed;
 }
@@ -232,7 +220,13 @@ function coerceOptionalHttpUrl(value: unknown, fieldName: string): string | unde
 
 function coerceRecallMode(value: unknown): RemnicPiConfig["recallMode"] {
   if (value === undefined || value === null || value === "") return DEFAULT_CONFIG.recallMode;
-  if (value === "minimal" || value === "full" || value === "graph_mode" || value === "no_recall" || value === "auto") {
+  if (
+    value === "minimal" ||
+    value === "full" ||
+    value === "graph_mode" ||
+    value === "no_recall" ||
+    value === "auto"
+  ) {
     return value;
   }
   throw new Error(`Invalid recallMode value for Remnic Pi config: ${JSON.stringify(value)}`);
@@ -258,7 +252,7 @@ function isSendablePrincipal(value: string): boolean {
 function assertSendablePrincipal(value: string, fieldName: string): string {
   if (!isSendablePrincipal(value)) {
     throw new Error(
-      `Invalid principal for Remnic Pi config field ${fieldName}: must be 1-128 printable ASCII chars with no whitespace or path separators`
+      `Invalid principal for Remnic Pi config field ${fieldName}: must be 1-128 printable ASCII chars with no whitespace or path separators`,
     );
   }
   return value;
@@ -307,7 +301,9 @@ export function resolveConfigPath(options: LoadConfigOptions = {}): string {
   // omp (oh-my-pi) direct load (`omp -e npm:@remnic/plugin-pi`) point the shared
   // runtime module at its own config without an explicit configPath. Connector
   // installs always pass an explicit configPath, so this only affects direct loads.
-  return expandTildePath(options.configPath || env.REMNIC_PI_CONFIG || env.REMNIC_OMP_CONFIG || defaultConfigPath(env));
+  return expandTildePath(
+    options.configPath || env.REMNIC_PI_CONFIG || env.REMNIC_OMP_CONFIG || defaultConfigPath(env),
+  );
 }
 
 // Mirror the plugin-agy/plugin-devin transport safeguard (#3456, #3438): the
@@ -326,12 +322,13 @@ function applyCleartextHttpGate(daemonUrl: string, env: NodeJS.ProcessEnv): stri
   if (loopback) return daemonUrl;
   if (env.REMNIC_MCP_ALLOW_CLEARTEXT_HTTP === "1") {
     process.stderr.write(
-      `remnic-plugin-pi: WARNING: daemon URL ${daemonUrl} uses plain http:// to a non-loopback host (${parsed.hostname}); the bearer token will be sent cleartext because REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 is set.\n`
+      `remnic-plugin-pi: WARNING: daemon URL ${daemonUrl} uses plain http:// to a non-loopback host (${parsed.hostname}); the bearer token will be sent cleartext because REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 is set.\n`,
     );
     return daemonUrl;
   }
   throw new Error(
-    `Invalid daemon URL ${daemonUrl}: plain http:// to a non-loopback host (${parsed.hostname}) would send the bearer token cleartext. Use https:// or a loopback address (http://localhost / http://127.0.0.x), or set REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 on a trusted network.`
+    `Invalid daemon URL ${daemonUrl}: plain http:// to a non-loopback host (${parsed.hostname}) would send the bearer token cleartext. ` +
+      "Use https:// or a loopback address (http://localhost / http://127.0.0.x), or set REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 on a trusted network.",
   );
 }
 
@@ -342,7 +339,7 @@ export function loadConfig(options: LoadConfigOptions = {}): RemnicPiConfig {
     coerceOptionalHttpUrl(fileConfig.remnicDaemonUrl, "remnicDaemonUrl") ??
       coerceOptionalHttpUrl(env.REMNIC_DAEMON_URL, "REMNIC_DAEMON_URL") ??
       DEFAULT_CONFIG.remnicDaemonUrl,
-    env
+    env,
   );
   const authToken =
     coerceOptionalString(fileConfig.authToken, "authToken") ??
@@ -366,7 +363,7 @@ export function loadConfig(options: LoadConfigOptions = {}): RemnicPiConfig {
     fileConfig.requestTimeoutMs,
     DEFAULT_CONFIG.requestTimeoutMs,
     60_000,
-    "requestTimeoutMs"
+    "requestTimeoutMs",
   );
   // When turnRequestTimeoutMs is not explicitly set, derive it from the
   // configured requestTimeoutMs (capped at the default turn budget) so an
@@ -377,23 +374,23 @@ export function loadConfig(options: LoadConfigOptions = {}): RemnicPiConfig {
     fileConfig.turnRequestTimeoutMs,
     turnFallback,
     25_000,
-    "turnRequestTimeoutMs"
+    "turnRequestTimeoutMs",
   );
   const recallTimeoutThreshold = coercePositiveInt(
     fileConfig.recallTimeoutThreshold,
     DEFAULT_CONFIG.recallTimeoutThreshold,
     1000,
-    "recallTimeoutThreshold"
+    "recallTimeoutThreshold",
   );
   const recallTimeoutWindow = coercePositiveInt(
     fileConfig.recallTimeoutWindow,
     DEFAULT_CONFIG.recallTimeoutWindow,
     1000,
-    "recallTimeoutWindow"
+    "recallTimeoutWindow",
   );
   if (recallTimeoutThreshold > recallTimeoutWindow) {
     throw new Error(
-      `Invalid recall timeout circuit breaker config: threshold (${recallTimeoutThreshold}) cannot exceed window (${recallTimeoutWindow})`
+      `Invalid recall timeout circuit breaker config: threshold (${recallTimeoutThreshold}) cannot exceed window (${recallTimeoutWindow})`,
     );
   }
 
@@ -404,24 +401,11 @@ export function loadConfig(options: LoadConfigOptions = {}): RemnicPiConfig {
     principal,
     recallMode: coerceRecallMode(fileConfig.recallMode),
     recallTopK: coercePositiveInt(fileConfig.recallTopK, DEFAULT_CONFIG.recallTopK, 50, "recallTopK"),
-    recallBudgetChars: coercePositiveInt(
-      fileConfig.recallBudgetChars,
-      DEFAULT_CONFIG.recallBudgetChars,
-      64000,
-      "recallBudgetChars"
-    ),
+    recallBudgetChars: coercePositiveInt(fileConfig.recallBudgetChars, DEFAULT_CONFIG.recallBudgetChars, 64000, "recallBudgetChars"),
     recallEnabled: coerceBoolean(fileConfig.recallEnabled, DEFAULT_CONFIG.recallEnabled, "recallEnabled"),
     observeEnabled: coerceBoolean(fileConfig.observeEnabled, DEFAULT_CONFIG.observeEnabled, "observeEnabled"),
-    observeSkipExtraction: coerceBoolean(
-      fileConfig.observeSkipExtraction,
-      DEFAULT_CONFIG.observeSkipExtraction,
-      "observeSkipExtraction"
-    ),
-    compactionEnabled: coerceBoolean(
-      fileConfig.compactionEnabled,
-      DEFAULT_CONFIG.compactionEnabled,
-      "compactionEnabled"
-    ),
+    observeSkipExtraction: coerceBoolean(fileConfig.observeSkipExtraction, DEFAULT_CONFIG.observeSkipExtraction, "observeSkipExtraction"),
+    compactionEnabled: coerceBoolean(fileConfig.compactionEnabled, DEFAULT_CONFIG.compactionEnabled, "compactionEnabled"),
     mcpToolsEnabled: coerceBoolean(fileConfig.mcpToolsEnabled, DEFAULT_CONFIG.mcpToolsEnabled, "mcpToolsEnabled"),
     statusEnabled: coerceBoolean(fileConfig.statusEnabled, DEFAULT_CONFIG.statusEnabled, "statusEnabled"),
     requestTimeoutMs,
@@ -429,40 +413,30 @@ export function loadConfig(options: LoadConfigOptions = {}): RemnicPiConfig {
       fileConfig.startupRequestTimeoutMs,
       DEFAULT_CONFIG.startupRequestTimeoutMs,
       60_000,
-      "startupRequestTimeoutMs"
+      "startupRequestTimeoutMs",
     ),
     turnRequestTimeoutMs,
     firstTurnRecallBudgetMs: coerceNonNegativeInt(
       fileConfig.firstTurnRecallBudgetMs,
       DEFAULT_CONFIG.firstTurnRecallBudgetMs,
       25_000,
-      "firstTurnRecallBudgetMs"
+      "firstTurnRecallBudgetMs",
     ),
     observeMaxBytes: coercePositiveInt(
       fileConfig.observeMaxBytes,
       DEFAULT_CONFIG.observeMaxBytes,
       8_388_608,
-      "observeMaxBytes"
+      "observeMaxBytes",
     ),
-    observeMaxRetries: coerceNonNegativeInt(
-      fileConfig.observeMaxRetries,
-      DEFAULT_CONFIG.observeMaxRetries,
-      5,
-      "observeMaxRetries"
-    ),
+    observeMaxRetries: coerceNonNegativeInt(fileConfig.observeMaxRetries, DEFAULT_CONFIG.observeMaxRetries, 5, "observeMaxRetries"),
     observeOutboxPath: coerceOptionalString(fileConfig.observeOutboxPath, "observeOutboxPath"),
     observeOutboxMaxEntries: coercePositiveInt(
       fileConfig.observeOutboxMaxEntries,
       DEFAULT_CONFIG.observeOutboxMaxEntries ?? 5000,
       100_000,
-      "observeOutboxMaxEntries"
+      "observeOutboxMaxEntries",
     ),
-    daemonCooldownMs: coercePositiveInt(
-      fileConfig.daemonCooldownMs,
-      DEFAULT_CONFIG.daemonCooldownMs,
-      60_000,
-      "daemonCooldownMs"
-    ),
+    daemonCooldownMs: coercePositiveInt(fileConfig.daemonCooldownMs, DEFAULT_CONFIG.daemonCooldownMs, 60_000, "daemonCooldownMs"),
     recallTimeoutThreshold,
     recallTimeoutWindow,
   };
