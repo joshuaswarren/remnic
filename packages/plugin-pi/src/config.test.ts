@@ -494,3 +494,39 @@ test("loadConfig rejects principals the transport or daemon cannot carry", () =>
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("loadConfig refuses plain http to non-loopback daemon hosts (cleartext token gate)", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "remnic-pi-config-cleartext-"));
+  const configPath = path.join(root, "remnic.config.json");
+  try {
+    fs.writeFileSync(configPath, JSON.stringify({ authToken: "tok" }));
+    assert.throws(
+      () => loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "http://192.168.1.10:4318" } }),
+      /REMNIC_MCP_ALLOW_CLEARTEXT_HTTP/,
+    );
+    // Loopback and https pass through.
+    assert.equal(
+      loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "http://127.0.0.1:4318" } }).remnicDaemonUrl,
+      "http://127.0.0.1:4318",
+    );
+    assert.equal(
+      loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "https://remnic.example.com:4318" } }).remnicDaemonUrl,
+      "https://remnic.example.com:4318",
+    );
+    // Explicit opt-in proceeds with a warning on stderr.
+    const warnings: string[] = [];
+    const origWrite = process.stderr.write;
+    process.stderr.write = ((chunk: any) => { warnings.push(String(chunk)); return true; }) as any;
+    try {
+      assert.equal(
+        loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "http://192.168.1.10:4318", REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "1" } }).remnicDaemonUrl,
+        "http://192.168.1.10:4318",
+      );
+    } finally {
+      process.stderr.write = origWrite;
+    }
+    assert.match(warnings.join(""), /cleartext/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
