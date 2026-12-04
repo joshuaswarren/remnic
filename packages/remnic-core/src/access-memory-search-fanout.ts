@@ -388,12 +388,15 @@ export async function runScopedMemorySearch(options: {
     search: (limit) =>
       options.namespacesEnabled ? options.namespaced(limit) : options.flatCorpus(limit),
   });
-  return results.map((hit) => ({
-    path: hit.path,
-    score: hit.score,
-    snippet: (hit.snippet ?? "").slice(0, 800),
-    ...(options.namespacesEnabled && hit.namespace ? { namespace: hit.namespace } : {}),
-  }));
+  return results.map((hit) => {
+    const result: MemorySearchResult = {
+      path: hit.path,
+      score: hit.score,
+      snippet: (hit.snippet ?? "").slice(0, 800),
+    };
+    if (options.namespacesEnabled && hit.namespace) result.namespace = hit.namespace;
+    return result;
+  });
 }
 
 /** Everything the ranked memory-search surface needs from the service. */
