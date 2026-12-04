@@ -42,18 +42,17 @@ function fail(message) {
   process.exit(2);
 }
 
-// Operator-facing messages must never echo credentials: mask userinfo and
-// drop query strings (daemon tokens are header-borne, but a pasted URL can
-// carry secrets in either).
+// Operator-facing messages must never echo credentials or raw input: mask
+// userinfo, drop path/query/fragment, and log protocol+hostname only. Even an
+// unparseable URL is reduced to scheme + <unparseable> so raw input — which
+// may carry secrets — never reaches stderr or the JSON-RPC error envelope.
 function redactUrl(raw) {
   try {
     const u = new URL(raw);
-    const auth = u.username || u.password ? "***@" : "";
-    return `${u.protocol}//${auth}${u.host}${u.pathname}`;
+    return `${u.protocol}//${u.hostname}${u.port ? `:${u.port}` : ""}`;
   } catch {
-    // Strip anything after the scheme so a garbage-but-secret-bearing
-    // string cannot reach stderr.
-    return String(raw).replace(/^([a-z]+:).*/i, "$1 <redacted>");
+    const scheme = /^\s*([a-z][a-z0-9+.-]*):/i.exec(String(raw));
+    return scheme ? `${scheme[1]}://<unparseable>` : "<unparseable URL>";
   }
 }
 

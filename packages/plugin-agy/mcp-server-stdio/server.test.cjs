@@ -170,3 +170,17 @@ test("unparseable daemon URL is redacted in the fatal message", async () => {
   assert.equal(code, 2);
   assert.doesNotMatch(stderr, /hunter2/, "credentials must never reach stderr");
 });
+
+test("proxy logs protocol and hostname only — path, query, and fragment never reach stderr", async () => {
+  const { code, stderr } = await runProxy("http://ops:hunter2@192.0.2.1:4318/private/mcp?token=hunter2#frag");
+  assert.equal(code, 2);
+  assert.match(stderr, /192\.0\.2\.1/);
+  assert.doesNotMatch(stderr, /hunter2|private|frag/);
+});
+
+test("unparseable daemon URL is reduced to scheme + marker, never raw input", async () => {
+  const { code, stderr } = await runProxy("http://ops:hunter2@");
+  assert.equal(code, 2);
+  assert.doesNotMatch(stderr, /hunter2/);
+  assert.match(stderr, /<unparseable>/);
+});
