@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Ranked memory search accepts an explicit all-readable scope for a namespaced server.
+
 ## [v10.0.200] — 2026-12-07
 
 ### Fixed
