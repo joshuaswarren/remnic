@@ -20,6 +20,7 @@ import remnicPiExtension, {
 } from "./index.js";
 import type { PiApi } from "./index.js";
 import type { RemnicPiConfig } from "./config.js";
+import { DEFAULT_CONFIG } from "./config.js";
 
 type TestPiEventHandler = Parameters<PiApi["on"]>[1];
 type TestPiCommandHandler = Parameters<PiApi["registerCommand"]>[1]["handler"];
@@ -4543,4 +4544,52 @@ test("a throwing deferred appendEntry does not break session_start and later ent
   assert.ok(warnings.some((line) => line.includes("deferred state entry dropped: boom")));
   queue.append("third", { level: "info", code: "NAMESPACE_OK", message: "c" });
   assert.deepEqual(recorded, ["second", "third"], "post-load entries go straight through");
+});
+
+test("createRemnicPiExtension applies cleartext gate to options.config (rejection)", () => {
+  const config: RemnicPiConfig = {
+    ...DEFAULT_CONFIG,
+    authToken: "tok",
+    remnicDaemonUrl: "http://192.168.1.10:4318",
+    observeEnabled: false,
+    mcpToolsEnabled: false,
+  };
+  assert.throws(
+    () => createRemnicPiExtension({ config, env: {} }),
+    /REMNIC_MCP_ALLOW_CLEARTEXT_HTTP/,
+  );
+});
+
+test("createRemnicPiExtension applies cleartext gate to options.config (opt-in warns, loopback passes)", () => {
+  const config: RemnicPiConfig = {
+    ...DEFAULT_CONFIG,
+    authToken: "tok",
+    observeEnabled: false,
+    mcpToolsEnabled: false,
+  };
+  const warnings: string[] = [];
+  const origWrite = process.stderr.write;
+  process.stderr.write = ((chunk: Uint8Array | string) => {
+    warnings.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    // Explicit opt-in via injected env proceeds with a warning.
+    const ext = createRemnicPiExtension({
+      config: { ...config, remnicDaemonUrl: "http://192.168.1.10:4318" },
+      env: { REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "1" },
+    });
+    assert.equal(typeof ext, "function");
+    // Loopback http needs no opt-in.
+    const loopback = createRemnicPiExtension({
+      config: { ...config, remnicDaemonUrl: "http://127.0.0.1:4318" },
+      env: {},
+    });
+    assert.equal(typeof loopback, "function");
+  } finally {
+    process.stderr.write = origWrite;
+  }
+  resetProcessRecallBreakerForTest(config);
+  resetProcessRecallBreakerForTest({ ...config, remnicDaemonUrl: "http://192.168.1.10:4318" });
+  assert.match(warnings.join(""), /cleartext/);
 });

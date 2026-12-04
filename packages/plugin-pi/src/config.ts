@@ -309,7 +309,7 @@ export function resolveConfigPath(options: LoadConfigOptions = {}): string {
 // Mirror the plugin-agy/plugin-devin transport safeguard (#3456, #3438): the
 // bearer token must never travel plain http:// to a non-loopback host unless
 // REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 is set explicitly (warn + proceed).
-function applyCleartextHttpGate(daemonUrl: string, env: NodeJS.ProcessEnv): string {
+export function applyCleartextHttpGate(daemonUrl: string, env: NodeJS.ProcessEnv): string {
   let parsed: URL;
   try {
     parsed = new URL(daemonUrl);
