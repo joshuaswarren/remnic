@@ -277,7 +277,7 @@ import { AccessIdentityContinuitySurface } from "./access-identity-continuity-su
 import { AccessLcmSurface } from "./access-lcm-surface.js";
 import { AccessObserveWriteSurface } from "./access-observe-write-surface.js";
 import { type OfflineSyncManifestStreamResponse, createOfflineSyncManifestStream } from "./access-offline-manifest.js";
-import { AccessRecallSurface } from "./access-recall-surface.js";
+import { AccessRecallSurface, type RecallSerializationContext } from "./access-recall-surface.js";
 import {
   type ActionConfidenceInput,
   type ActionConfidenceResult,
@@ -2072,38 +2072,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   private async serializeRecallResults(
     snapshot: LastRecallSnapshot | null,
     disclosure: RecallDisclosure,
-    rawContext: {
-      query: string;
-      sessionKey?: string;
-      /**
-       * Read-authorization-gated namespace for the raw-excerpt LCM lookup
-       * (#1505 thread 2f7). When the caller supplies it, the raw lookup uses
-       * THIS namespace prefix instead of `snapshot.namespace` (the
-       * write/overlay namespace), so raw disclosure honours the SAME read
-       * gate as normal recall + `lcmSearch`. Omitted ⇒ falls back to the
-       * snapshot namespace (single-store / sessionless callers, unchanged).
-       */
-      rawExcerptNamespace?: string;
-      /**
-       * Ordered, read-authorized LCM read session_id SET (#1505 fallback
-       * unification). When supplied, raw disclosure queries each key (primary
-       * coding overlay → read fallbacks) and merges rows so a branch-scoped
-       * session finds excerpts archived at project/root scope. Already
-       * read-gated, so no unauthorized overlay key is present. Omitted ⇒ the
-       * legacy single `rawExcerptNamespace`-prefixed key (unchanged).
-       */
-      rawExcerptSessionIds?: string[];
-      /**
-       * Force NO raw excerpts even when `disclosure === "raw"` (#1505 thread
-       * NBHWz). Set by callers when the IMPLICIT raw-excerpt read gate found
-       * NO readable LCM namespace (a restrictive `default` READ policy with
-       * no readable overlay/self namespace). The lookup must NOT fall back to
-       * `snapshot.namespace` (the write/overlay namespace the read gate
-       * excludes) — it returns empty excerpts so raw recall degrades
-       * gracefully instead of leaking unreadable rows or throwing.
-       */
-      rawExcerptsSuppressed?: boolean;
-    } | null = null
+    rawContext: RecallSerializationContext | null = null,
   ): Promise<EngramAccessMemorySummary[]> {
     return this.accessRecallSurface.serializeRecallResults(snapshot, disclosure, rawContext);
   }

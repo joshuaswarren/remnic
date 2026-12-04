@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Recall keeps the original citations for tag-matching memories and drops citations whose records can no longer be loaded.
+
 ## [v10.0.200] — 2026-12-07
 
 ### Fixed

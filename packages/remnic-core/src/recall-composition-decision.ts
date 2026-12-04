@@ -7,6 +7,7 @@
  * and turns outer-recall failures into the missing-note instead of "".
  */
 
+import type { RecallCompositionObserver, RenderedRecallMemories } from "./recall-rendered-memories.js";
 import { isAbortError } from "./abort-error.js";
 import {
   boundRecallContextComposition,
@@ -130,15 +131,14 @@ export function decideRecallContextComposition(
 }
 
 export function notifyContextComposition(
-  onContextComposition:
-    | ((composition: RecallContextComposition) => void | PromiseLike<void>)
-    | undefined,
+  onContextComposition: RecallCompositionObserver | undefined,
   composition: RecallContextComposition,
   onError: (err: unknown) => void,
+  renderedMemories?: RenderedRecallMemories,
 ): void {
   if (!onContextComposition) return;
   try {
-    const result = onContextComposition(composition);
+    const result = onContextComposition(composition, renderedMemories);
     if (result && typeof result.then === "function") {
       void Promise.resolve(result).catch(onError);
     }
