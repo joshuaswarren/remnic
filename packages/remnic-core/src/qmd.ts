@@ -465,13 +465,10 @@ function runQmd(
   signal?: AbortSignal,
   runtimeEnv?: QmdRuntimeEnv
 ): Promise<{ stdout: string; stderr: string }> {
-  // Serialize all qmd calls. This avoids SQLite lock contention when multiple
-  // channels/agents trigger QMD operations at nearly the same time.
-  return QMD_MUTEX.runExclusive(async () => {
+  const command = args[0] === "--index" ? args.slice(2) : args[0]?.startsWith("--index=") ? args.slice(1) : args;
+  const metadataProbe = command[0] === "--version" || (command[0] === "collection" && command[1] === "list");
+  const invoke = async () => {
     throwIfAborted(signal, `qmd ${args.join(" ")} aborted before start`);
-    // Mark the mutation only once the caller actually holds the store lock:
-    // counting queue time would degrade concurrent searches with no real
-    // contention underneath them.
     const mutation = isLikelyWriteCommand(args);
     if (mutation) qmdIndexMutationStarted();
     try {
@@ -496,7 +493,8 @@ function runQmd(
     } finally {
       if (mutation) qmdIndexMutationEnded();
     }
-  }, signal);
+  };
+  return metadataProbe ? invoke() : QMD_MUTEX.runExclusive(invoke, signal);
 }
 
 
