@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Generic recall keeps root profile projections in their dedicated profile section.
+
 ## [v10.0.163] — 2026-11-21
 
 ### Performance
