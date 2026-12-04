@@ -767,9 +767,17 @@ function nonLoopbackIPv4() {
 const lanIPv4 = nonLoopbackIPv4();
 
 test("hook refuses to send to a non-loopback plain-http daemon without the cleartext opt-in", { skip: !lanIPv4 && "no non-loopback interface" }, async () => {
-  const host = lanIPv4 || "192.0.2.1";
+  const host = lanIPv4;
   const home = mkHome();
-  const { server, port, calls } = await startServer(okServer());
+  // Bind to the same non-loopback address the hook will target, so "no
+  // request arrived" is a real observation, not a vacuous connection failure.
+  const server = http.createServer((req, res) => okServer()(req, res));
+  const listening = Promise.withResolvers();
+  server.listen(0, host, () => listening.resolve());
+  await listening.promise;
+  const port = server.address().port;
+  const calls = [];
+  server.on("request", (req) => calls.push({ url: req.url }));
   try {
     const { json, stderr } = await runHook(
       "session-start",

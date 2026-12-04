@@ -167,11 +167,22 @@ function run(config) {
     const h = (hostname || "").toLowerCase();
     if (h === "localhost") return true;
     if (h === "::1") return true;
-    if (h === "::") return true;
-    // IPv4-mapped IPv6 (::ffff:a.b.c.d): classify by the embedded IPv4.
+    // IPv4-mapped IPv6: Node's URL parser normalizes [::ffff:127.0.0.1] to
+    // [::ffff:7f00:1], so classify by the embedded IPv4 in either its dotted
+    // or hex form. "::" (unspecified) is deliberately NOT loopback — dialing
+    // it means "any interface", which can leave the host.
     const mapped = /^::ffff:(.+)$/.exec(h);
-    if (mapped) return /^127(?:\.\d{1,3}){3}$/.test(mapped[1]) || mapped[1] === "localhost";
-    return /^127(?:\.\d{1,3}){3}$/.test(h);
+    if (mapped) return isIPv4LoopbackText(mapped[1]);
+    return isIPv4LoopbackText(h);
+  }
+
+  function isIPv4LoopbackText(s) {
+    if (/^127(?:\.\d{1,3}){3}$/.test(s)) return true;
+    // Hex pair form ("7f00:1"): the high 16-bit group carries the first two
+    // bytes of the embedded IPv4.
+    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(s);
+    if (hex) return parseInt(hex[1], 16) >>> 8 === 127;
+    return false;
   }
 
   // Internal re-entrant mode: post-tool-observe spawns a detached copy of
