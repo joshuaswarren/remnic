@@ -157,3 +157,16 @@ test("trickling daemon front: the request fails at its 30s deadline", async () =
     front.close();
   }
 });
+
+test("proxy fatal messages redact URL credentials and query strings", async () => {
+  const { code, stderr } = await runProxy("http://ops:hunter2@192.0.2.1:4318/mcp?token=hunter2");
+  assert.equal(code, 2);
+  assert.match(stderr, /192\.0\.2\.1/);
+  assert.doesNotMatch(stderr, /hunter2/, "credentials must never reach stderr");
+});
+
+test("unparseable daemon URL is redacted in the fatal message", async () => {
+  const { code, stderr } = await runProxy("http://ops:hunter2@");
+  assert.equal(code, 2);
+  assert.doesNotMatch(stderr, /hunter2/, "credentials must never reach stderr");
+});

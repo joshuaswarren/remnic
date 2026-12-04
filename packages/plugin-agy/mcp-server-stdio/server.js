@@ -42,6 +42,18 @@ function readEnv(name, fallback) {
   return v;
 }
 
+// Operator-facing messages must never echo credentials: mask userinfo and
+// drop query strings (a pasted daemon URL can carry secrets in either).
+function redactUrl(raw) {
+  try {
+    const u = new URL(raw);
+    const auth = u.username || u.password ? "***@" : "";
+    return `${u.protocol}//${auth}${u.host}${u.pathname}`;
+  } catch {
+    return String(raw).replace(/^([a-z]+:).*/i, "$1 <redacted>");
+  }
+}
+
 function fatal(msg) {
   process.stderr.write(`remnic-mcp-proxy: ${msg}\n`);
   process.exit(2);
@@ -130,7 +142,7 @@ let parsed;
 try {
   parsed = new URL(daemonUrl);
 } catch {
-  fatal(`REMNIC_PLUGIN_DAEMON_URL is not a parseable URL: ${daemonUrl}`);
+  fatal(`REMNIC_PLUGIN_DAEMON_URL is not a parseable URL: ${redactUrl(daemonUrl)}`);
 }
 if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
   fatal(

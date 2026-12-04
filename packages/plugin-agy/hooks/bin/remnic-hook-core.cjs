@@ -78,7 +78,7 @@ function run(config) {
   // operator fixes the URL rather than debugging silent cross-store writes
   // (#1571 review).
   let DAEMON_CONFIG_ERROR = "";
-  const DAEMON_URL = (function resolveDaemonUrl() {
+  let DAEMON_URL = (function resolveDaemonUrl() {
     if (RAW_DAEMON_URL) {
       try {
         const parsed = new URL(RAW_DAEMON_URL);
@@ -110,27 +110,45 @@ function run(config) {
   // prefix silently dropped and requests hit the host root (#1571 review).
   // Trailing slashes are stripped so "/remnic/" + "/engram/v1/observe"
   // becomes "/remnic/engram/v1/observe"; a bare root ("/") yields "".
-  const DAEMON_BASE_PATH = DAEMON_URL ? DAEMON_URL.pathname.replace(/\/+$/, "") : "";
+  let DAEMON_BASE_PATH = DAEMON_URL ? DAEMON_URL.pathname.replace(/\/+$/, "") : "";
 
   // URL.hostname keeps the brackets on IPv6 literals ("[::1]"); Node's
   // http(s).request options.hostname does not accept them, so strip them
   // once here for every request path below.
-  const DAEMON_HOSTNAME = DAEMON_URL
+  let DAEMON_HOSTNAME = DAEMON_URL
     ? DAEMON_URL.hostname.replace(/^\[|\]$/g, "")
     : "";
 
-  // Plain-http daemon URLs to non-loopback hosts send the bearer token
-  // cleartext. Remote-daemon-over-http is a supported deployment shape
-  // (trusted LAN/Tailscale), so this warns rather than refuses — but the
-  // operator should see the exposure once per hook invocation batch.
+  // Plain-http daemon URLs to non-loopback hosts send the bearer token AND
+  // the observe/recall bodies cleartext. The MCP proxy refuses this outright
+  // unless REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1; the hook must not be the loose
+  // link, so it now fails closed the same way: daemon disabled (recall/
+  // observe/flush no-op) with the opt-in named, warn-and-proceed only when
+  // the opt-in is explicitly set. Migration: switch REMNIC_DAEMON_URL to
+  // https:// or a loopback address, or set REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1
+  // in the host session's environment on a trusted network.
   if (DAEMON_URL && DAEMON_URL.protocol === "http:" && !isLoopbackHost(DAEMON_HOSTNAME)) {
-    if (process.env.REMNIC_HOOK_QUIET !== "1") {
-      try {
-        process.stderr.write(
-          `[${PROG_NAME}] REMNIC_DAEMON_URL uses plain http:// to a non-loopback host; ` +
-            "the bearer token will be sent cleartext — prefer https:// for remote daemons.\n",
-        );
-      } catch {}
+    if (process.env.REMNIC_MCP_ALLOW_CLEARTEXT_HTTP === "1") {
+      if (process.env.REMNIC_HOOK_QUIET !== "1") {
+        try {
+          process.stderr.write(
+            `[${PROG_NAME}] REMNIC_DAEMON_URL uses plain http:// to a non-loopback host; ` +
+              "the bearer token will be sent cleartext because REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 is set.\n",
+          );
+        } catch {}
+      }
+    } else {
+      DAEMON_URL = null;
+      DAEMON_BASE_PATH = "";
+      DAEMON_HOSTNAME = "";
+      DAEMON_CONFIG_ERROR =
+        'REMNIC_DAEMON_URL uses plain http:// to a non-loopback host — daemon disabled ' +
+        "(recall/observe/flush will no-op) because the bearer token would travel cleartext. " +
+        "Migration: use https:// or a loopback address (http://localhost / http://127.0.0.x), " +
+        "or set REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 on a trusted network.";
+      if (process.env.REMNIC_HOOK_QUIET !== "1") {
+        try { process.stderr.write(`[${PROG_NAME}] ${DAEMON_CONFIG_ERROR}\n`); } catch {}
+      }
     }
   }
 

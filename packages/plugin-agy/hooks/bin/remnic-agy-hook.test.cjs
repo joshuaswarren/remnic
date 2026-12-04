@@ -750,3 +750,39 @@ test("readBounded returns maxBytes + 1 so the caller can reject the cap", () => 
     fs.rmSync(path.dirname(file), { recursive: true, force: true });
   }
 });
+
+test("hook refuses to send to a non-loopback plain-http daemon without the cleartext opt-in", async () => {
+  const home = mkHome();
+  const { server, port, calls } = await startServer(okServer());
+  try {
+    const { json, stderr } = await runHook(
+      "session-start",
+      { session_id: "cleartext-1", source: "startup" },
+      { port, home, env: { extra: { REMNIC_DAEMON_URL: `http://[::ffff:127.0.0.1]:${port}`, REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "", AGY_PROJECT_DIR: home } } },
+    );
+    assert.equal(json.continue, true, "hook must not break the host session");
+    assert.match(stderr, /REMNIC_MCP_ALLOW_CLEARTEXT_HTTP/, "refusal names the opt-in");
+    assert.doesNotMatch(stderr, /:4318|192\.0\.2\.1/, "refusal must not echo the raw URL");
+    assert.ok(!calls.find((c) => c.url === "/engram/v1/recall"), "no recall may reach the remote http daemon");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("hook proceeds with a warning when the cleartext opt-in is set", async () => {
+  const home = mkHome();
+  const { server, port, calls } = await startServer(okServer());
+  try {
+    const { stderr } = await runHook(
+      "session-start",
+      { session_id: "cleartext-2", source: "startup" },
+      { port, home, env: { extra: { REMNIC_DAEMON_URL: `http://[::ffff:127.0.0.1]:${port}`, REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "1", AGY_PROJECT_DIR: home } } },
+    );
+    assert.match(stderr, /cleartext/i, "opt-in still warns");
+    assert.ok(calls.find((c) => c.url === "/engram/v1/recall"), "opt-in lets the hook send");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
