@@ -847,9 +847,8 @@ export class AccessRecallSurface {
       namespace: namespaceOverride,
       topK,
       mode,
-      onContextComposition: (composition) => {
-        contextComposition = composition;
-      },
+      ensureMinimumRetrieval: this.deps.orchestrator.config.recallExplicitMinimumEnabled,
+      onContextComposition: (composition) => { contextComposition = composition; },
       onRecallPlanResolved: createRecallCorpusVersionCapture(this.deps.orchestrator, request.abortSignal, (versions) => { storageCorpusVersionsAtRecallStart = mergeRecallCorpusVersions(storageCorpusVersionsAtRecallStart, versions); }, true, { deadlineMs: request.deadlineMs }),
       ...(authenticatedPrincipal ? { principalOverride: authenticatedPrincipal } : {}),
       ...(request.sourceConnector ? { sourceConnector: request.sourceConnector } : {}),
@@ -1075,7 +1074,7 @@ export class AccessRecallSurface {
           ...(budgetOverride !== undefined
             ? { budgetCharsOverride: budgetOverride }
             : {}),
-          ...(mode !== undefined ? { mode } : {}),
+          mode, ensureMinimumRetrieval: this.deps.orchestrator.config.recallExplicitMinimumEnabled,
           onRecallPlanResolved: createRecallCorpusVersionCapture(this.deps.orchestrator, request.abortSignal, (versions) => { storageCorpusVersionsAtRecallStart = mergeRecallCorpusVersions(storageCorpusVersionsAtRecallStart, versions); }, true),
           // When the caller supplies an authenticated principal, forward
           // it via the dedicated override channel so orchestrator-side
