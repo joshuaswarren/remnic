@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import test from "node:test";
 
 import {
@@ -889,4 +890,34 @@ test("RemnicClient.setCodingContext posts null to clear the attached context", a
   const client = new RemnicClient(baseConfig());
   await client.setCodingContext("sess-1", null, { timeoutMs: 1000 });
   assert.deepEqual(seen, [{ body: { sessionKey: "sess-1", codingContext: null } }]);
+});
+
+test("RemnicClient fails closed on daemon redirects instead of forwarding the bearer token", async () => {
+  let forwarded = 0;
+  const target = http.createServer((_req, res) => {
+    forwarded += 1;
+    res.writeHead(200);
+    res.end("{}");
+  });
+  const targetListening = Promise.withResolvers<void>();
+  target.listen(0, "127.0.0.1", () => targetListening.resolve());
+  await targetListening.promise;
+  const targetPort = target.address().port;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/moved` });
+    res.end();
+  });
+  const serverListening = Promise.withResolvers<void>();
+  server.listen(0, "127.0.0.1", () => serverListening.resolve());
+  await serverListening.promise;
+  const port = server.address().port;
+  const client = new RemnicClient({ ...baseConfig(), remnicDaemonUrl: `http://127.0.0.1:${port}` });
+  try {
+    // undici surfaces the refused redirect as TypeError("fetch failed").
+    await assert.rejects(() => client.health({ timeoutMs: 5000 }), /fetch failed/);
+    assert.equal(forwarded, 0, "redirect target must never receive the request");
+  } finally {
+    server.close();
+    target.close();
+  }
 });

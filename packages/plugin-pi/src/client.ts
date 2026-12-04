@@ -545,6 +545,9 @@ export class RemnicClient {
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
+        // Fail closed: a daemon redirect (including an https -> http downgrade
+        // or a bounce to another host) must never carry the bearer token.
+        redirect: "error",
       });
       const text = await response.text();
       let payload: unknown = {};
