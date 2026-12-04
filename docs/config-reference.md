@@ -662,6 +662,7 @@ Direct `includeFiles` sync plus the OpenClaw workspace adapter both persist incr
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `recallPlannerEnabled` | `true` | Lightweight retrieve-vs-think gating |
+| `recallExplicitMinimumEnabled` | `false` | Run minimal retrieval when an explicit automatic access recall with a nonempty query would otherwise skip. Implicit recall and a requested `no_recall` keep their usual behavior. |
 | `recallPlannerLlmEnabled` | `false` | Opt in to **LLM-based** recall planning (issue #1367). When off, recall mode is decided by the regex heuristic. When on, `recallPlannerModel` classifies recall intent via the gateway/fallback LLM chain (provider-agnostic) and falls back to the heuristic on timeout/error. Requires `recallPlannerEnabled`. See [Heuristic vs LLM planning](architecture/retrieval-pipeline.md#heuristic-vs-llm-planning-issue-1367-option-c). |
 | `recallPlannerMaxQmdResultsMinimal` | `4` | QMD cap in `minimal` recall mode |
 | `memoryBoxesEnabled` | `false` | Enable Memory Box topic-windowed grouping |

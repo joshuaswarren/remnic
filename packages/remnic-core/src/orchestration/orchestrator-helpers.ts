@@ -185,6 +185,7 @@ export interface RecallInvocationOptions {
   namespace?: string;
   topK?: number;
   mode?: RecallPlanMode;
+  ensureMinimumRetrieval?: boolean;
   onRecallPlanResolved?: (mode: RecallPlanMode, readNamespaces: readonly string[]) => void | Promise<void>;
   abortSignal?: AbortSignal;
   /** Server-resolved identity of the connector performing this recall. */
@@ -257,8 +258,7 @@ export interface RecallInvocationOptions {
    */
   currentContextScopes?: readonly unknown[];
   /**
-   * Wall-clock ms the caller waited to begin execution — per-principal
-   * semaphore queue + single-flight wait (issue #1906). Folded into
+   * Per-principal queue and single-flight latency (issue #1906). Folded into
    * recall-timings additively as `queueWaitMs`; omitted phases are simply
    * absent, so existing timing consumers are unaffected.
    */

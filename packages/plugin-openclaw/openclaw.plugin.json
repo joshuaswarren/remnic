@@ -5507,6 +5507,11 @@
           ]
         }
       },
+      "recallExplicitMinimumEnabled": {
+        "type": "boolean",
+        "default": false,
+        "description": "Run minimal retrieval when an explicit automatic access recall would otherwise skip search."
+      },
       "recallPlannerEnabled": {
         "type": "boolean",
         "default": true,

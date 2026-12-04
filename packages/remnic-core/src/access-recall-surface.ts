@@ -1070,7 +1070,7 @@ export class AccessRecallSurface {
           ...(budgetOverride !== undefined
             ? { budgetCharsOverride: budgetOverride }
             : {}),
-          ...(mode !== undefined ? { mode } : {}),
+          mode, ensureMinimumRetrieval: this.deps.orchestrator.config.recallExplicitMinimumEnabled,
           onRecallPlanResolved: createRecallCorpusVersionCapture(this.deps.orchestrator, request.abortSignal, (versions) => { storageCorpusVersionsAtRecallStart = mergeRecallCorpusVersions(storageCorpusVersionsAtRecallStart, versions); }, true),
           // When the caller supplies an authenticated principal, forward
           // it via the dedicated override channel so orchestrator-side
