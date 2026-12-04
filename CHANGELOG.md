@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Ranked memory search preserves each result’s namespace when searching a namespaced corpus.
+
 ## [v10.0.200] — 2026-12-07
 
 ### Fixed
