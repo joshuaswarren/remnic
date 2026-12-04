@@ -489,9 +489,9 @@ function runQmd(
   signal?: AbortSignal,
   runtimeEnv?: QmdRuntimeEnv
 ): Promise<{ stdout: string; stderr: string }> {
-  // Serialize all qmd calls. This avoids SQLite lock contention when multiple
-  // channels/agents trigger QMD operations at nearly the same time.
-  return QMD_MUTEX.runExclusive(async () => {
+  const command = args[0] === "--index" ? args.slice(2) : args[0]?.startsWith("--index=") ? args.slice(1) : args;
+  const metadataProbe = command[0] === "--version" || (command[0] === "collection" && command[1] === "list");
+  const invoke = async () => {
     throwIfAborted(signal, `qmd ${args.join(" ")} aborted before start`);
     const maxAttempts = isLikelyWriteCommand(args) ? 3 : 1;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -501,17 +501,15 @@ function runQmd(
         if (isAbortError(err)) throw err;
         const msg = err instanceof Error ? err.message : String(err);
         if (attempt < maxAttempts && isSqliteBusyError(msg)) {
-          // Another qmd call (or an external qmd process) currently holds the DB.
-          // Back off briefly and retry.
           await sleepWithSignal(1500 * attempt, signal);
           continue;
         }
         throw err;
       }
     }
-    // unreachable
     throw new Error("qmd command failed");
-  }, signal);
+  };
+  return metadataProbe ? invoke() : QMD_MUTEX.runExclusive(invoke, signal);
 }
 
 function isLikelyWriteCommand(args: string[]): boolean {
