@@ -321,13 +321,14 @@ export function applyCleartextHttpGate(daemonUrl: string, env: NodeJS.ProcessEnv
   const loopback = bare === "localhost" || bare === "::1" || /^127(?:\.\d{1,3}){3}$/.test(bare);
   if (loopback) return daemonUrl;
   if (env.REMNIC_MCP_ALLOW_CLEARTEXT_HTTP === "1") {
+    // Redact userinfo/path/query/fragment: only the origin is safe to echo.
     process.stderr.write(
-      `remnic-plugin-pi: WARNING: daemon URL ${daemonUrl} uses plain http:// to a non-loopback host (${parsed.hostname}); the bearer token will be sent cleartext because REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 is set.\n`,
+      `remnic-plugin-pi: WARNING: daemon URL ${parsed.origin} uses plain http:// to a non-loopback host (${parsed.hostname}); the bearer token will be sent cleartext because REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 is set.\n`,
     );
     return daemonUrl;
   }
   throw new Error(
-    `Invalid daemon URL ${daemonUrl}: plain http:// to a non-loopback host (${parsed.hostname}) would send the bearer token cleartext. ` +
+    `Invalid daemon URL ${parsed.origin}: plain http:// to a non-loopback host (${parsed.hostname}) would send the bearer token cleartext. ` +
       "Use https:// or a loopback address (http://localhost / http://127.0.0.x), or set REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 on a trusted network.",
   );
 }

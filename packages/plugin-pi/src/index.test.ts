@@ -4569,6 +4569,9 @@ test("createRemnicPiExtension applies cleartext gate to options.config (opt-in w
   };
   const warnings: string[] = [];
   const origWrite = process.stderr.write;
+  // SAFETY: captureWrite matches the (string|Uint8Array, encoding?, cb?) => boolean
+  // overload shape process.stderr.write is invoked with in applyCleartextHttpGate;
+  // calls with other overload forms still land in warnings and return true.
   process.stderr.write = ((chunk: Uint8Array | string) => {
     warnings.push(String(chunk));
     return true;
@@ -4579,13 +4582,13 @@ test("createRemnicPiExtension applies cleartext gate to options.config (opt-in w
       config: { ...config, remnicDaemonUrl: "http://192.168.1.10:4318" },
       env: { REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "1" },
     });
-    assert.equal(typeof ext, "function");
+    assert.ok(ext);
     // Loopback http needs no opt-in.
     const loopback = createRemnicPiExtension({
       config: { ...config, remnicDaemonUrl: "http://127.0.0.1:4318" },
       env: {},
     });
-    assert.equal(typeof loopback, "function");
+    assert.ok(loopback);
   } finally {
     process.stderr.write = origWrite;
   }

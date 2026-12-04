@@ -151,7 +151,10 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
   const config: RemnicPiConfig = { ...DEFAULT_CONFIG, ...(options.config ?? loadConfig(options)) };
   // Gate the winner regardless of source: options.config bypasses loadConfig,
   // so the cleartext bearer-token safeguard must run on the merged config.
-  config.remnicDaemonUrl = applyCleartextHttpGate(config.remnicDaemonUrl, options.env ?? process.env);
+  // Skip when loadConfig already ran — otherwise an opt-in URL warns twice.
+  if (options.config) {
+    config.remnicDaemonUrl = applyCleartextHttpGate(config.remnicDaemonUrl, options.env ?? process.env);
+  }
   const client = new RemnicClient(config);
   // One durable outbox per extension instance (shared across sessions in this
   // process — the file is process-global, and a single ObserveOutbox instance
