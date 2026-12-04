@@ -516,7 +516,21 @@ test("loadConfig refuses plain http to non-loopback daemon hosts (cleartext toke
     // Explicit opt-in proceeds with a warning on stderr.
     const warnings: string[] = [];
     const origWrite = process.stderr.write;
-    process.stderr.write = ((chunk: any) => { warnings.push(String(chunk)); return true; }) as any;
+    // SAFETY: captureWrite matches the (string, encoding?, callback?) => boolean
+    // overload shape process.stderr.write is invoked with in loadConfig; any
+    // call with other overload forms still lands in warnings and returns true.
+    const captureWrite = (
+      chunk: Uint8Array | string,
+      _encoding?: BufferEncoding | ((err?: Error | null) => void),
+      _cb?: (err?: Error | null) => void,
+    ): boolean => {
+      warnings.push(String(chunk));
+      return true;
+    };
+    // SAFETY: captureWrite's shape matches the process.stderr.write overload
+    // loadConfig invokes (string|Uint8Array first arg, boolean return); the
+    // assertion is to the exact property type, not a fabricated shape.
+    process.stderr.write = captureWrite as typeof process.stderr.write;
     try {
       assert.equal(
         loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "http://192.168.1.10:4318", REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "1" } }).remnicDaemonUrl,
