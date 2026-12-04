@@ -38,6 +38,7 @@ for (const strategy of ["lex", "lex-vec", "hybrid"] as const) {
           return [hit];
         },
       };
+      // SAFETY: this test calls only the top-up method, which uses the stubbed dependencies.
       const coordinator = new RecallSearchPipelineCoordinator(deps as RecallSearchPipelineDeps);
       const results = await coordinator.fetchQmdMemoryResultsWithArtifactTopUp("synthetic canary", 4, 4, {
         namespacesEnabled: namespaced,
