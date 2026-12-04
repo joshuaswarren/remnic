@@ -494,3 +494,107 @@ test("loadConfig rejects principals the transport or daemon cannot carry", () =>
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("cleartext gate messages redact URL userinfo/path/query to origin (rejection)", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "remnic-pi-config-redact-"));
+  const configPath = path.join(root, "remnic.config.json");
+  try {
+    fs.writeFileSync(configPath, JSON.stringify({ authToken: "tok" }));
+    let message = "";
+    try {
+      loadConfig({
+        configPath,
+        env: { REMNIC_DAEMON_URL: "http://user:hunter2@192.168.1.10:4318/p/riv?token=shh#frag" },
+      });
+      assert.fail("expected gate rejection");
+    } catch (err) {
+      // SAFETY: the gate throws plain Error objects; err is not a non-Error throw.
+      message = String((err as Error).message);
+    }
+    assert.doesNotMatch(message, /hunter2|token=shh|\/p\/riv|#frag|user@/);
+    assert.match(message, /http:\/\/192\.168\.1\.10:4318/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("cleartext gate messages redact URL userinfo/path/query to origin (opt-in warning)", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "remnic-pi-config-redact-warn-"));
+  const configPath = path.join(root, "remnic.config.json");
+  const warnings: string[] = [];
+  const origWrite = process.stderr.write;
+  // SAFETY: captureWrite matches the (string|Uint8Array, encoding?, cb?) => boolean
+  // overload shape process.stderr.write is invoked with in applyCleartextHttpGate;
+  // calls with other overload forms still land in warnings and return true.
+  process.stderr.write = ((chunk: Uint8Array | string) => {
+    warnings.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    fs.writeFileSync(configPath, JSON.stringify({ authToken: "tok" }));
+    const cfg = loadConfig({
+      configPath,
+      env: {
+        REMNIC_DAEMON_URL: "http://user:hunter2@192.168.1.10:4318/p/riv?token=shh#frag",
+        REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "1",
+      },
+    });
+    assert.equal(cfg.remnicDaemonUrl, "http://user:hunter2@192.168.1.10:4318/p/riv?token=shh#frag");
+  } finally {
+    process.stderr.write = origWrite;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  const joined = warnings.join("");
+  assert.doesNotMatch(joined, /hunter2|token=shh|\/p\/riv|#frag|user@/);
+  assert.match(joined, /http:\/\/192\.168\.1\.10:4318/);
+});
+
+test("loadConfig refuses plain http to non-loopback daemon hosts (cleartext token gate)", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "remnic-pi-config-cleartext-"));
+  const configPath = path.join(root, "remnic.config.json");
+  try {
+    fs.writeFileSync(configPath, JSON.stringify({ authToken: "tok" }));
+    assert.throws(
+      () => loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "http://192.168.1.10:4318" } }),
+      /REMNIC_MCP_ALLOW_CLEARTEXT_HTTP/,
+    );
+    // Loopback and https pass through.
+    assert.equal(
+      loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "http://127.0.0.1:4318" } }).remnicDaemonUrl,
+      "http://127.0.0.1:4318",
+    );
+    assert.equal(
+      loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "https://remnic.example.com:4318" } }).remnicDaemonUrl,
+      "https://remnic.example.com:4318",
+    );
+    // Explicit opt-in proceeds with a warning on stderr.
+    const warnings: string[] = [];
+    const origWrite = process.stderr.write;
+    // SAFETY: captureWrite matches the (string, encoding?, callback?) => boolean
+    // overload shape process.stderr.write is invoked with in loadConfig; any
+    // call with other overload forms still lands in warnings and returns true.
+    const captureWrite = (
+      chunk: Uint8Array | string,
+      _encoding?: BufferEncoding | ((err?: Error | null) => void),
+      _cb?: (err?: Error | null) => void,
+    ): boolean => {
+      warnings.push(String(chunk));
+      return true;
+    };
+    // SAFETY: captureWrite's shape matches the process.stderr.write overload
+    // loadConfig invokes (string|Uint8Array first arg, boolean return); the
+    // assertion is to the exact property type, not a fabricated shape.
+    process.stderr.write = captureWrite as typeof process.stderr.write;
+    try {
+      assert.equal(
+        loadConfig({ configPath, env: { REMNIC_DAEMON_URL: "http://192.168.1.10:4318", REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "1" } }).remnicDaemonUrl,
+        "http://192.168.1.10:4318",
+      );
+    } finally {
+      process.stderr.write = origWrite;
+    }
+    assert.match(warnings.join(""), /cleartext/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

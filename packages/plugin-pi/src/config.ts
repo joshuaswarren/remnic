@@ -306,13 +306,55 @@ export function resolveConfigPath(options: LoadConfigOptions = {}): string {
   );
 }
 
+// Mirror the plugin-agy/plugin-devin transport safeguard (#3456, #3438): the
+// bearer token must never travel plain http:// to a non-loopback host unless
+// REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 is set explicitly (warn + proceed).
+function applyCleartextHttpGate(daemonUrl: string, env: NodeJS.ProcessEnv): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(daemonUrl);
+  } catch {
+    return daemonUrl; // already rejected by coerceOptionalHttpUrl
+  }
+  if (parsed.protocol !== "http:") return daemonUrl;
+  const bare = parsed.hostname.startsWith("[") ? parsed.hostname.slice(1, -1) : parsed.hostname;
+  const loopback = bare === "localhost" || bare === "::1" || /^127(?:\.\d{1,3}){3}$/.test(bare);
+  if (loopback) return daemonUrl;
+  if (env.REMNIC_MCP_ALLOW_CLEARTEXT_HTTP === "1") {
+    // Redact userinfo/path/query/fragment: only the origin is safe to echo.
+    process.stderr.write(
+      `remnic-plugin-pi: WARNING: daemon URL ${parsed.origin} uses plain http:// to a non-loopback host (${parsed.hostname}); the bearer token will be sent cleartext because REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 is set.\n`,
+    );
+    return daemonUrl;
+  }
+  throw new Error(
+    `Invalid daemon URL ${parsed.origin}: plain http:// to a non-loopback host (${parsed.hostname}) would send the bearer token cleartext. ` +
+      "Use https:// or a loopback address (http://localhost / http://127.0.0.x), or set REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 on a trusted network.",
+  );
+}
+
+// Apply the cleartext gate to a programmatically supplied config; loadConfig
+// already gates its own result, so callers skip this on that path (avoids a
+// double opt-in warning).
+export function gateDirectConfigDaemonUrl(config: RemnicPiConfig, env: NodeJS.ProcessEnv): void {
+  // Direct config bypasses loadConfig's coercion, and the gate's parse-error
+  // catch would otherwise return a malformed URL (e.g. "http:") un-gated.
+  const coerced = coerceOptionalHttpUrl(config.remnicDaemonUrl, "remnicDaemonUrl");
+  if (coerced === undefined) {
+    throw new Error("Invalid remnicDaemonUrl: expected an http or https URL");
+  }
+  config.remnicDaemonUrl = applyCleartextHttpGate(coerced, env);
+}
+
 export function loadConfig(options: LoadConfigOptions = {}): RemnicPiConfig {
   const env = options.env ?? process.env;
   const fileConfig = readConfigFile(resolveConfigPath(options));
-  const daemonUrl =
+  const daemonUrl = applyCleartextHttpGate(
     coerceOptionalHttpUrl(fileConfig.remnicDaemonUrl, "remnicDaemonUrl") ??
-    coerceOptionalHttpUrl(env.REMNIC_DAEMON_URL, "REMNIC_DAEMON_URL") ??
-    DEFAULT_CONFIG.remnicDaemonUrl;
+      coerceOptionalHttpUrl(env.REMNIC_DAEMON_URL, "REMNIC_DAEMON_URL") ??
+      DEFAULT_CONFIG.remnicDaemonUrl,
+    env,
+  );
   const authToken =
     coerceOptionalString(fileConfig.authToken, "authToken") ??
     coerceOptionalString(env.REMNIC_PI_AUTH_TOKEN, "REMNIC_PI_AUTH_TOKEN");

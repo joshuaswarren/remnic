@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 
-import { DEFAULT_CONFIG, loadConfig, type LoadConfigOptions, type RemnicPiConfig } from "./config.js";
+import { DEFAULT_CONFIG, gateDirectConfigDaemonUrl, loadConfig, type LoadConfigOptions, type RemnicPiConfig } from "./config.js";
 import {
   RemnicClient,
   RemnicHttpError,
@@ -149,6 +149,7 @@ export function resetProcessRecallBreakerForTest(
 
 export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) {
   const config: RemnicPiConfig = { ...DEFAULT_CONFIG, ...(options.config ?? loadConfig(options)) };
+  if (options.config) gateDirectConfigDaemonUrl(config, options.env ?? process.env);
   const client = new RemnicClient(config);
   // One durable outbox per extension instance (shared across sessions in this
   // process — the file is process-global, and a single ObserveOutbox instance
