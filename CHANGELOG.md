@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Structured recall counts only memories that appear in the response results.
+
 ## [v10.0.163] — 2026-11-21
 
 ### Performance

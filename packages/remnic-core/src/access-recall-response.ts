@@ -274,9 +274,7 @@ export async function assembleRecallResponse(
       effectiveContext = composeRecallContext(effectiveComposition);
     }
   }
-  const filteredMemoryIds = filterTags && filterTags.length > 0
-    ? results.map((r) => r.id)
-    : (snapshot?.memoryIds ?? []);
+  const filteredMemoryIds = results.map((result) => result.id);
   const debug = await deps.buildRecallDebug(
     snapshot,
     effectiveNamespace,
@@ -348,9 +346,7 @@ export async function assembleRecallResponse(
       contextComposition: effectiveComposition,
       storageCorpusVersionsAtRecallStart,
       ...(retrievalFailure ? { retrievalFailure } : {}),
-      count: filterTags && filterTags.length > 0
-        ? results.length
-        : (snapshot?.memoryIds.length ?? results.length),
+      count: results.length,
       memoryIds: filteredMemoryIds,
       results,
       recordedAt: snapshot?.recordedAt,
