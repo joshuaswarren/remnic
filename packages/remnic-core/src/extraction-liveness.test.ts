@@ -18,6 +18,27 @@ import type { BufferState, BufferTurn } from "./types.js";
 const NOW = 1_700_000_000_000;
 const WINDOW = 1000;
 
+test("a recent extraction provider failure degrades pending work immediately", () => {
+  const backlog = snapshot({ bufferedSessionCount: 1, pendingTurnCount: 2 });
+  const assessment = {
+    config: { enabled: true, staleWindowMs: WINDOW },
+    lastExtractionAt: new Date(NOW - 1).toISOString(),
+    nowMs: NOW,
+    llmFailureReason: "synthetic_provider_unavailable",
+  };
+
+  const failed = evaluateExtractionLiveness({ ...assessment, snapshot: backlog });
+  assert.equal(failed.degraded, true);
+  assert.match(failed.degradedReason ?? "", /synthetic_provider_unavailable/);
+  assert.equal(evaluateExtractionLiveness({ ...assessment, snapshot: snapshot() }).degraded, false);
+  assert.equal(evaluateExtractionLiveness({ ...assessment, snapshot: backlog, llmFailureReason: null }).degraded, false);
+  assert.equal(evaluateExtractionLiveness({
+    ...assessment,
+    config: { ...assessment.config, enabled: false },
+    snapshot: backlog,
+  }).degraded, false);
+});
+
 function turn(timestamp: string, content = "hi"): BufferTurn {
   return { role: "user", content, timestamp };
 }
