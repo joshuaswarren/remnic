@@ -3315,9 +3315,9 @@ export function parseConfig(
     // shadow-mode/telemetry/enable flags are documented rollout switches and
     // must not silently ignore string values (gotcha #36, #1428 review).
     recallPlannerEnabled: coerceBooleanLike(cfg.recallPlannerEnabled) ?? true,
-    // Issue #1367 / Option C: LLM-based recall planning is opt-in so the
-    // default recall path stays heuristic (no added latency / LLM call unless
-    // the operator asks for it — gotcha #30). Coerce boolean-like strings so
+    recallExplicitMinimumEnabled: coerceBooleanLike(cfg.recallExplicitMinimumEnabled) ?? false,
+    // LLM-based recall planning is opt-in so the
+    // default stays heuristic. Coerce boolean-like strings so
     // CLI/env surfaces (`--config recallPlannerLlmEnabled=true`) actually
     // enable it (gotcha #36); defaults off.
     recallPlannerLlmEnabled: coerceBooleanLike(cfg.recallPlannerLlmEnabled) ?? false,
