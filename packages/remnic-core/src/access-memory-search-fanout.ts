@@ -1,6 +1,9 @@
+import { z } from "zod";
 import { canReadNamespace, defaultNamespaceForPrincipal } from "./namespaces/principal.js";
 import type { ResolvedScopeProfilePlan } from "./namespaces/scope-profiles.js";
 import { EngramAccessInputError } from "./access-errors.js";
+import { isNamespaceAllowed, tokenCapabilityStore } from "./access-token-capabilities.js";
+import type { NamespaceCatalog } from "./namespaces/catalog.js";
 import { log } from "./logger.js";
 import type { SearchDegradation, SearchExecutionOptions } from "./search/port.js";
 import type { PluginConfig } from "./types.js";
@@ -187,6 +190,30 @@ export async function runMemorySearchFanout<TResult>(options: {
  * short-circuit: changing only the requested result count must never make an
  * invalid request succeed.
  */
+export const allReadableMemorySearchArgs = z.object({
+  scope: z.literal("all"),
+  namespace: z.null().optional(),
+  collection: z.null().optional(),
+  mode: z.literal("search").nullable().optional(),
+});
+
+export async function resolveAllSearchNamespaces(
+  config: PluginConfig,
+  catalog: Pick<NamespaceCatalog, "enabled" | "listNamespaces">,
+  principal: string,
+  configured: string[],
+): Promise<{ namespaces: string[]; inventoryComplete: boolean }> {
+  let inventoryComplete = catalog.enabled;
+  const discovered = catalog.enabled ? await catalog.listNamespaces(undefined, {
+    onIncomplete: () => { inventoryComplete = false; },
+  }) : [];
+  const candidates = new Set([...configured, ...discovered.map(({ namespace }) => namespace)]);
+  const caps = tokenCapabilityStore.getStore();
+  const namespaces = [...candidates].filter((namespace) => canReadNamespace(principal, namespace, config)
+    && isNamespaceAllowed(caps, namespace, config.defaultNamespace));
+  return { namespaces, inventoryComplete };
+}
+
 export const MEMORY_SEARCH_MODES = ["search", "hybrid", "bm25", "vector"] as const;
 
 export type MemorySearchMode = (typeof MEMORY_SEARCH_MODES)[number];
@@ -400,6 +427,7 @@ export interface ScopedMemorySearchDeps {
   ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
   /** Flat-corpus authorization; throws when the namespace is unreadable. */
   authorizeFlatCorpus(namespace: string | undefined, principal: string | undefined): void;
+  authorizeAllNamespaces?(principal: string): Promise<{ namespaces: string[]; inventoryComplete: boolean }>;
   /** Namespace-aware authorization; throws, else returns the search fan-out. */
   authorizeNamespaces(
     namespace: string | undefined,
@@ -428,6 +456,7 @@ export async function memorySearchThroughScope(
   deps: ScopedMemorySearchDeps,
   request: {
     query: string;
+    scope?: "all";
     namespace?: string;
     maxResults?: number;
     collection?: string;
@@ -438,8 +467,14 @@ export async function memorySearchThroughScope(
   query: string;
   results: Array<{ path: string; score: number; snippet: string }>;
   count: number;
+  scope?: "all";
+  inventoryComplete?: boolean;
 }> {
-  const { query, namespace, maxResults, mode, principal } = request;
+  const { query, namespace, maxResults, mode, principal, scope } = request;
+  if (scope !== undefined && scope !== "all") throw new EngramAccessInputError("unsupported search scope");
+  if (scope === "all" && (
+    !deps.namespacesEnabled || namespace != null || request.collection != null || (mode != null && mode !== "search")
+  )) throw new EngramAccessInputError("scope=all requires namespace support and ordinary search without namespace or collection");
   // BOTH branches take the mode, and only the flat one reaches
   // `assertFlatCorpusOptions` — validate here so a namespaced request cannot
   // rank differently on a typo, and before any budget short-circuit.
@@ -450,6 +485,7 @@ export async function memorySearchThroughScope(
     throw new EngramAccessInputError("collection must be a non-empty string");
   }
   let searchNamespaces: string[] = [];
+  let inventoryComplete = false;
   const privateVisibilityCache = new Map<string, boolean>();
   const results = await runScopedMemorySearch({
     query, collection, mode,
@@ -473,7 +509,14 @@ export async function memorySearchThroughScope(
         assertFlatCorpusOptions(mode, collection);
         return deps.authorizeFlatCorpus(namespace, principal);
       }
-      searchNamespaces = await deps.authorizeNamespaces(namespace, principal, collection);
+      if (scope === "all") {
+        if (!principal || !deps.authorizeAllNamespaces) {
+          throw new EngramAccessInputError("an authenticated principal is required for scope=all");
+        }
+        ({ namespaces: searchNamespaces, inventoryComplete } = await deps.authorizeAllNamespaces(principal));
+      } else {
+        searchNamespaces = await deps.authorizeNamespaces(namespace, principal, collection);
+      }
     },
     flatCorpus: (limit) =>
       runFlatCorpusMemorySearch({
@@ -490,5 +533,7 @@ export async function memorySearchThroughScope(
         search: (p) => deps.searchAcrossNamespaces(p),
       }),
   });
-  return { query, results, count: results.length };
+  const response = { query, results, count: results.length };
+  if (scope !== "all") return response;
+  return { ...response, scope, inventoryComplete };
 }
