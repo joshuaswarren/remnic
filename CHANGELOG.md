@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Structured recall includes each result’s owning namespace in a namespaced corpus.
+
 ## [v10.0.163] — 2026-11-21
 
 ### Performance
