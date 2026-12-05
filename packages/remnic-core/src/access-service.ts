@@ -47,7 +47,7 @@ import {
 } from "./access-coding-context-resolution.js";
 import {
   defaultNamespaceAtFlatRoot,
-  memorySearchThroughScope,
+  memorySearchThroughScope, type MemorySearchResult,
   mergeMemorySearchDefaultFallback,
   resolveMemorySearchDefaultFallback,
 } from "./access-memory-search-fanout.js";
@@ -4789,7 +4789,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     collection?: string;
     mode?: "search" | "hybrid" | "bm25" | "vector";
     principal?: string;
-  }): Promise<{ query: string; results: Array<{ path: string; score: number; snippet: string }>; count: number }> {
+  }): Promise<{ query: string; results: MemorySearchResult[]; count: number }> {
     const { qmd, config } = this.orchestrator;
     return memorySearchThroughScope(
       {

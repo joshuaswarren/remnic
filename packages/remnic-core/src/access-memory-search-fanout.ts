@@ -345,6 +345,15 @@ export async function searchWithGenericExclusion<TResult extends { path: string 
  * and the `memory_search` tool: pick the flat-corpus or namespace-aware
  * backend, then apply generic-recall exclusions before the caller's cap.
  */
+export interface MemorySearchResult {
+  path: string;
+  score: number;
+  snippet: string;
+  namespace?: string;
+}
+
+type MemorySearchHit = Omit<MemorySearchResult, "snippet"> & { snippet?: string };
+
 export async function runScopedMemorySearch(options: {
   query: string;
   budget: number;
@@ -361,15 +370,15 @@ export async function runScopedMemorySearch(options: {
   namespacesEnabled: boolean;
   isExcluded(memoryPath: string): boolean;
   filterPrivate(
-    results: Array<{ path: string; score: number; snippet?: string }>,
-  ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
+    results: MemorySearchHit[],
+  ): Promise<MemorySearchHit[]>;
   flatCorpus(
     limit: number | undefined,
-  ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
+  ): Promise<MemorySearchHit[]>;
   namespaced(
     limit: number | undefined,
-  ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
-}): Promise<Array<{ path: string; score: number; snippet: string }>> {
+  ): Promise<MemorySearchHit[]>;
+}): Promise<MemorySearchResult[]> {
   await options.authorizeScope();
   const results = await searchWithGenericExclusion({
     budget: options.budget,
@@ -379,11 +388,15 @@ export async function runScopedMemorySearch(options: {
     search: (limit) =>
       options.namespacesEnabled ? options.namespaced(limit) : options.flatCorpus(limit),
   });
-  return results.map((hit) => ({
-    path: hit.path,
-    score: hit.score,
-    snippet: (hit.snippet ?? "").slice(0, 800),
-  }));
+  return results.map((hit) => {
+    const result: MemorySearchResult = {
+      path: hit.path,
+      score: hit.score,
+      snippet: (hit.snippet ?? "").slice(0, 800),
+    };
+    if (options.namespacesEnabled && hit.namespace) result.namespace = hit.namespace;
+    return result;
+  });
 }
 
 /** Everything the ranked memory-search surface needs from the service. */
@@ -393,11 +406,11 @@ export interface ScopedMemorySearchDeps {
   memoryCollections: readonly string[];
   isExcluded(memoryPath: string): boolean;
   filterPrivate(
-    results: Array<{ path: string; score: number; snippet?: string }>,
+    results: MemorySearchHit[],
     namespaces: readonly string[],
     preserveUnresolved?: boolean,
     visibilityCache?: Map<string, boolean>,
-  ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
+  ): Promise<MemorySearchHit[]>;
   /** Flat-corpus authorization; throws when the namespace is unreadable. */
   authorizeFlatCorpus(namespace: string | undefined, principal: string | undefined): void;
   /** Namespace-aware authorization; throws, else returns the search fan-out. */
@@ -411,16 +424,16 @@ export interface ScopedMemorySearchDeps {
     namespaces?: string[];
     maxResults?: number;
     mode?: "search" | "hybrid" | "bm25" | "vector";
-  }): Promise<Array<{ path: string; score: number; snippet?: string }>>;
+  }): Promise<MemorySearchHit[]>;
   searchGlobal(
     query: string,
     maxResults?: number,
-  ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
+  ): Promise<MemorySearchHit[]>;
   search(
     query: string,
     collection?: string,
     maxResults?: number,
-  ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
+  ): Promise<MemorySearchHit[]>;
 }
 
 /** The whole `memory_search` surface: validate, authorize, search, shape. */
@@ -436,7 +449,7 @@ export async function memorySearchThroughScope(
   },
 ): Promise<{
   query: string;
-  results: Array<{ path: string; score: number; snippet: string }>;
+  results: MemorySearchResult[];
   count: number;
 }> {
   const { query, namespace, maxResults, mode, principal } = request;
