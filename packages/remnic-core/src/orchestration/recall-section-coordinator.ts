@@ -18,6 +18,7 @@
  */
 
 import type { IncludedMemory, LastRecallBudgetSummary } from "../recall-state.js";
+import type { RenderedRecallMemories, RenderedRecallMemory } from "../recall-rendered-memories.js";
 import { estimateTokenCount } from "../token-estimate.js";
 import { graphemeUnits, truncateGraphemeSafe } from "../whitespace.js";
 import type { PluginConfig, RecallSectionConfig } from "../types.js";
@@ -43,6 +44,20 @@ export interface RecallSectionChunk {
   memoryPath?: string;
   memoryNamespace?: string;
   packetKey?: string;
+}
+
+export interface RecallSectionAssembly {
+  sections: string[];
+  renderedMemories?: RenderedRecallMemories;
+  includedIds: string[];
+  omittedIds: string[];
+  truncated: boolean;
+  finalChars: number;
+  includedMemories: IncludedMemory[];
+  includedMemoryIds: string[];
+  includedMemoryPaths: string[];
+  includedMemoryNamespaces: Array<string | undefined>;
+  omittedMemoryIds: string[];
 }
 
 export type RecallSectionBuckets = Map<
@@ -276,18 +291,7 @@ export class RecallSectionCoordinator {
   assembleRecallSections(
     sectionBuckets: RecallSectionBuckets,
     budgetOverride?: number,
-  ): {
-    sections: string[];
-    includedIds: string[];
-    omittedIds: string[];
-    truncated: boolean;
-    finalChars: number;
-    includedMemories: IncludedMemory[];
-    includedMemoryIds: string[];
-    includedMemoryPaths: string[];
-    includedMemoryNamespaces: Array<string | undefined>;
-    omittedMemoryIds: string[];
-  } {
+  ): RecallSectionAssembly {
     type OrderedSection = { id: string; chunks: RecallSectionChunk[] };
     const normalizeChunk = (
       chunk: string | RecallSectionChunk,
@@ -384,6 +388,7 @@ export class RecallSectionCoordinator {
       }
     }
     const includedMemories: IncludedMemory[] = [];
+    const renderedMemoryRows: RenderedRecallMemory[] = [];
     let usedChars = 0;
     let usedTokens = 0;
     let truncated = false;
@@ -481,16 +486,18 @@ export class RecallSectionCoordinator {
             packetMembers.get(first)!.push(index);
           }
         }
-        const admitMemoryRefs = (memberIndexes: readonly number[]): void => {
+        const admitMemoryRefs = (memberIndexes: readonly number[], start: number): void => {
           for (const memberIndex of memberIndexes) {
             const member = section.chunks[memberIndex]!;
+            let reference: IncludedMemory | undefined;
             if (member.memoryId && member.memoryPath) {
-              includedMemories.push(
-                member.memoryNamespace
-                  ? { id: member.memoryId, path: member.memoryPath, namespace: member.memoryNamespace }
-                  : { id: member.memoryId, path: member.memoryPath },
-              );
+              reference = { id: member.memoryId, path: member.memoryPath };
+              if (member.memoryNamespace) reference.namespace = member.memoryNamespace;
+              includedMemories.push(reference);
             }
+            const end = start + member.content.length;
+            renderedMemoryRows.push({ reference, start, end });
+            start = end + 2;
           }
         };
         for (const [index, chunk] of section.chunks.entries()) {
@@ -541,7 +548,7 @@ export class RecallSectionCoordinator {
               rendered = content;
               includedLeadingContent = false;
               includedAtomicCount += memberIndexes.length;
-              admitMemoryRefs(memberIndexes);
+              admitMemoryRefs(memberIndexes, 0);
               continue;
             }
             if (
@@ -564,7 +571,7 @@ export class RecallSectionCoordinator {
           rendered = candidate;
           if (chunk.atomic) {
             includedAtomicCount += memberIndexes.length;
-            admitMemoryRefs(memberIndexes);
+            admitMemoryRefs(memberIndexes, rendered.length - content.length);
           } else {
             includedPostAtomicContent = true;
             postAtomicContents.push(content);
@@ -607,7 +614,8 @@ export class RecallSectionCoordinator {
         omittedIds.push(section.id);
       }
     }
-    return {
+    const memorySectionIndex = includedIds.indexOf("memories");
+    const assembly: RecallSectionAssembly = {
       sections,
       includedIds,
       omittedIds,
@@ -631,6 +639,10 @@ export class RecallSectionCoordinator {
           .map((chunk) => chunk.id);
       })(),
     };
+    if (memorySectionIndex >= 0 && renderedMemoryRows.length > 0) {
+      assembly.renderedMemories = { sections, sectionIndex: memorySectionIndex, rows: renderedMemoryRows };
+    }
+    return assembly;
   }
 
   buildLastRecallBudgetSummary(options: {

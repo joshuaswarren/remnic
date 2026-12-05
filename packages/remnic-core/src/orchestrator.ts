@@ -270,7 +270,6 @@ import { NegativeExampleStore } from "./negative.js";
 import {
   LastRecallStore,
   RecallHandleHistoryStore,
-  type IncludedMemory,
   type LastRecallBudgetSummary,
   TierMigrationStatusStore,
   clampGraphRecallExpandedEntries,
@@ -2779,17 +2778,7 @@ export class Orchestrator {
   private assembleRecallSections(
     sectionBuckets: RecallSectionBuckets,
     budgetOverride?: number,
-  ): {
-    sections: string[];
-    includedIds: string[];
-    omittedIds: string[];
-    truncated: boolean;
-    includedMemories: IncludedMemory[];
-    includedMemoryIds: string[];
-    includedMemoryPaths: string[];
-    includedMemoryNamespaces: Array<string | undefined>;
-    omittedMemoryIds: string[];
-  } {
+  ): ReturnType<RecallSectionCoordinator["assembleRecallSections"]> {
     return this.recallSectionCoordinator.assembleRecallSections(
       sectionBuckets,
       budgetOverride,

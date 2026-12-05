@@ -14,7 +14,7 @@ import { parseQmdExplain } from "../qmd.js";
 import type { GraphRecallExpandedEntry } from "../recall-state.js";
 import type { SearchDegradation, SearchQueryOptions } from "../search/port.js";
 import type { RecallXrayServedBy } from "../recall-xray.js";
-import type { RecallContextComposition } from "../recall-context-composition.js";
+import type { RecallCompositionObserver } from "../recall-rendered-memories.js";
 import { type BufferTurn, type MemoryActionEvent, type MemoryFile, type MemoryFrontmatter, type MemoryIntent, type PluginConfig, type QmdSearchResult, type RecallPlanMode, confidenceTier } from "../types.js";
 import { categoryDirName } from "../utils/category-dir.js";
 import { parseFlexibleIsoTimestamp } from "../utils/iso-timestamp.js";
@@ -273,7 +273,7 @@ export interface RecallInvocationOptions {
    * an already-passed deadline behaves like a 0-remaining budget.
    */
   deadlineMs?: number;
-  onContextComposition?: (composition: RecallContextComposition) => void | PromiseLike<void>;
+  onContextComposition?: RecallCompositionObserver;
 }
 
 export type QueryAwarePrefilter = {
