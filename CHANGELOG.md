@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Gateway consolidation sends the JSON response shape and records why gateway output could not be used.
+
 ## [v10.0.163] — 2026-11-21
 
 ### Performance
