@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- QMD startup warmup queries the configured hot collection.
+
 ## [v10.0.163] — 2026-11-21
 
 ### Performance
