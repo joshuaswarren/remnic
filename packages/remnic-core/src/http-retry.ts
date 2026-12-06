@@ -13,7 +13,8 @@
  * `@remnic/core/abort-error`) — the root index stays untouched.
  */
 
-import { sleep as defaultSleep } from "./utils/sleep.js";
+import { raceAbort } from "./abort-error.js";
+import { sleepAbortable } from "./utils/sleep.js";
 
 export interface RetryingFetchOptions {
   /** Request init for every attempt. Ignored when `buildInit` is set. */
@@ -114,6 +115,18 @@ export function retryAfterHeaderMs(response: Response, capMs: number): number | 
   return undefined;
 }
 
+async function waitForRetry(ms: number, { signal, sleep }: RetryingFetchOptions): Promise<void> {
+  signal?.throwIfAborted();
+  try {
+    if (!sleep) await sleepAbortable(ms, signal);
+    else if (!signal) await sleep(ms);
+    else await raceAbort(Promise.resolve().then(() => sleep(ms)), signal);
+  } catch (err) {
+    signal?.throwIfAborted();
+    throw err;
+  }
+}
+
 /**
  * Fetch with retries on network failures, 429, and 5xx. Returns the
  * final response (ok or non-retryable status) for the caller to
@@ -125,7 +138,6 @@ export async function retryingFetch(
   options: RetryingFetchOptions,
 ): Promise<Response> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const sleep = options.sleep ?? defaultSleep;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
   const maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
@@ -154,7 +166,7 @@ export async function retryingFetch(
       // The caller's abort always propagates unwrapped and unretried.
       if (options.signal?.aborted) throw err;
       if (attempt < maxRetries) {
-        await sleep(backoffMs(attempt));
+        await waitForRetry(backoffMs(attempt), options);
         continue;
       }
       throw options.networkError(err, attempts, { timedOut: timeoutSignal.aborted });
@@ -166,7 +178,7 @@ export async function retryingFetch(
         const override = options.retryAfterMs ? await options.retryAfterMs(response) : undefined;
         const delay = override ?? retryAfterHeaderMs(response, maxRetryDelayMs) ?? backoffMs(attempt);
         discardResponseBody(response);
-        await sleep(delay);
+        await waitForRetry(delay, options);
         continue;
       }
       discardResponseBody(response);
