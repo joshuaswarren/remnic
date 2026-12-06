@@ -65,6 +65,13 @@ function stubResponse(results: unknown[]): EngramAccessRecallResponse {
   return { results } as unknown as EngramAccessRecallResponse;
 }
 
+// Single trusted cast point for the private seams a stub replaces.
+function asHostSeam<T>(cause: unknown): T {
+  // SAFETY: the caller supplies the locally-declared seam contract; the cast
+  // re-labels the EngramAccessService prototype instance to that contract.
+  return cause as T;
+}
+
 function readResults(response: EngramAccessRecallResponse): unknown[] {
   assert.ok(response && typeof response === "object" && "results" in response);
   const { results } = response as { results: unknown[] };
@@ -2229,4 +2236,62 @@ test("a keyed follower does not inherit its leader's queued-deadline rejection (
   );
   assert.equal(pipelineRuns, 2, "holder + the one shared pipeline");
   await holder;
+});
+
+test("coalesced followers echo their own caller traceId, not the leader's", async () => {
+  const { service } = makeService({
+    limit: 0,
+    singleFlight: true,
+    pipeline: async (request) => ({
+      ...stubResponse([{ id: "m1" }]),
+      traceId: request.traceId,
+    }),
+  });
+
+  const req: EngramAccessRecallRequest = { query: "same", sessionKey: "s1" };
+  const [leader, followerA, followerB] = await Promise.all([
+    service.recall({ ...req, traceId: "leader-tid" }),
+    service.recall({ ...req, traceId: "follower-a" }),
+    service.recall({ ...req }),
+  ]);
+
+  assert.equal(leader.traceId, "leader-tid");
+  assert.equal(followerA.traceId, "follower-a", "a caller-supplied traceId must survive single-flight coalescing");
+  assert.equal(followerB.traceId, "leader-tid", "a caller without traceId keeps the pipeline's value");
+});
+
+test("an idempotent replay echoes the REPLAYING caller's traceId, not the original attempt's", async () => {
+  const store = new Map<string, EngramAccessRecallResponse>();
+  const h = makeService({
+    limit: 0,
+    singleFlight: false,
+    crossNamespace: true,
+    pipeline: async (request) => ({
+      ...stubResponse([{ id: "m1" }]),
+      traceId: request.traceId,
+    }),
+  });
+  const host = asHostSeam<{
+    handleIdempotentRead: (options: {
+      idempotencyKey?: string;
+      execute: () => Promise<EngramAccessRecallResponse>;
+    }) => Promise<EngramAccessRecallResponse>;
+  }>(h.service);
+  host.handleIdempotentRead = async (options) => {
+    const key = options.idempotencyKey ?? "";
+    const cached = store.get(key);
+    if (cached) return cached;
+    const response = await options.execute();
+    store.set(key, response);
+    return response;
+  };
+
+  const first = await h.service.recall({ query: "same", idempotencyKey: "k", traceId: "first-tid" });
+  const replay = await h.service.recall({ query: "same", idempotencyKey: "k", traceId: "second-tid" });
+  const replayAgain = await h.service.recall({ query: "same", idempotencyKey: "k", traceId: "third-tid" });
+
+  assert.equal(first.traceId, "first-tid");
+  assert.equal(replay.traceId, "second-tid", "a replay must echo the replaying caller's trace ID");
+  assert.equal(replayAgain.traceId, "third-tid", "an earlier replay's stamp must not corrupt the stored record");
+  assert.equal(store.get("k")!.traceId, "first-tid", "the stored record keeps the original attempt's ID");
 });

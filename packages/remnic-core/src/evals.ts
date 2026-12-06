@@ -1,4 +1,5 @@
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { listJsonFiles, listNamedFiles, readJsonFile } from "./json-store.js";
 
@@ -925,17 +926,16 @@ export async function importEvalBenchmarkPack(options: {
   };
 }
 
-export async function recordEvalShadowRecall(options: {
-  memoryDir: string;
-  evalStoreDir?: string;
-  record: EvalShadowRecallRecord;
-}): Promise<string> {
+export async function recordEvalShadowRecall(
+  options: { memoryDir: string; evalStoreDir?: string; record: EvalShadowRecallRecord },
+): Promise<string> {
   const rootDir = resolveEvalStoreDir(options.memoryDir, options.evalStoreDir);
   const validated = validateEvalShadowRecallRecord(options.record);
   const day = validated.recordedAt.slice(0, 10);
   const shadowRoot = path.join(rootDir, "shadow");
   const shadowDir = path.join(shadowRoot, day);
-  const targetPath = path.join(shadowDir, `${validated.traceId}.json`);
+  // Filename is a deterministic hash, not the raw ID: caller-supplied IDs may carry filename-unsafe chars (#3499).
+  const targetPath = path.join(shadowDir, `${createHash("sha256").update(validated.traceId).digest("hex").slice(0, 24)}.json`);
   assertPathWithin(shadowRoot, targetPath, "shadow recall record path");
   await mkdir(shadowDir, { recursive: true });
   await writeFile(targetPath, JSON.stringify(validated, null, 2), "utf-8");

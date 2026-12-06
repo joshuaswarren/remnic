@@ -2640,9 +2640,10 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     const deadlineAtMs = resolveClientDeadlineAtMs(request.deadlineMs, Date.now());
     const normalizedRequest = { ...request, query };
     if (deadlineAtMs !== null) normalizedRequest.deadlineMs = deadlineAtMs;
-    // `deadlineMs` is per-call QoS, not work identity: two identical recalls
-    // carrying different client deadlines must still coalesce (#3514 review).
-    const { abortSignal: _abortSignal, deadlineMs: _deadlineMs, ...requestFingerprint } = normalizedRequest;
+    // `deadlineMs`/`traceId` are per-call QoS + correlation, not work
+    // identity: two identical recalls carrying different values must still
+    // coalesce (#3514 review, #3499 trace plumbing).
+    const { abortSignal: _abortSignal, deadlineMs: _deadlineMs, traceId: _traceId, ...requestFingerprint } = normalizedRequest;
     const authenticatedPrincipal = request.authenticatedPrincipal?.trim();
     const principal = this.resolveRequestPrincipal(request.sessionKey, authenticatedPrincipal);
     if (resolveNamespaceCapabilities(this.orchestrator.config).namespaces && !principal) {

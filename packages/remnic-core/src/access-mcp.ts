@@ -638,6 +638,14 @@ export class EngramMcpServer {
                 "Opt in to state-aware recall views (issue #1952); ORs with the recallStateViews config flag.",
             },
             searchOptions: engramRecallSearchOptionsMcpProperty,
+            deadlineMs: {
+              type: "number", minimum: 0,
+              description: "Client deadline (issue #3499): epoch-absolute or ms budget from now; clamps the recall outer deadline.",
+            },
+            traceId: {
+              type: "string", maxLength: 128, pattern: "^[\\w:.-]+$",
+              description: "Caller-known trace ID (issue #3499); echoed on response + daemon timing lines for timeout correlation.",
+            },
           },
           required: ["query"],
           additionalProperties: false,
