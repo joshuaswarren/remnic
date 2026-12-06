@@ -1727,7 +1727,7 @@ ${newList}
 Consolidate the new memories against existing ones.`,
         },
       ],
-      { temperature: 0.3, maxTokens: 4096 },
+      { temperature: 0.3, maxTokens: Math.max(4096, this.config.extractionMaxOutputTokens) },
     );
     if (fallbackResult) {
       log.debug(`consolidation: ${fallbackResult.items.length} decisions via fallback`);

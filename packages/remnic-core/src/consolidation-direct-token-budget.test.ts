@@ -33,3 +33,41 @@ test("direct consolidation honors the configured output budget", async () => {
   const limit = requests[0].max_completion_tokens ?? requests[0].max_tokens;
   assert.equal(limit, 8192);
 });
+
+// Same budget parity for the gateway fallback route: when the direct call
+// returns no_models the gateway call must still request the configured
+// output budget, not a fixed 4096.
+test("gateway consolidation honors the configured output budget", async () => {
+  const engine = new ExtractionEngine(parseConfig({ openaiApiKey: "fixture-key", extractionMaxOutputTokens: 8192 }));
+  const requests: Record<string, unknown>[] = [];
+  const client = {
+    chat: {
+      completions: {
+        async create(request: Record<string, unknown>) {
+          requests.push(request);
+          return { choices: [{ message: { content: '{"items":[]}' } }] };
+        },
+      },
+    },
+  };
+  const gatewayCalls: { messages: unknown; schema: unknown; options: Record<string, unknown> }[] = [];
+  const fallbackLlm = {
+    async parseWithSchemaDetailed(
+      messages: Array<{ role: string; content: string }>,
+      schema: { parse: (data: unknown) => unknown },
+      options: Record<string, unknown> = {},
+    ) {
+      gatewayCalls.push({ messages, schema, options });
+      return { result: null, failureReason: "no_models", errorClass: "no_models" };
+    },
+  };
+  assert.equal(Reflect.set(engine, "client", client), true);
+  assert.equal(Reflect.set(engine, "fallbackLlm", fallbackLlm), true);
+
+  await engine.consolidate([], [], "Synthetic observatory profile");
+
+  assert.equal(gatewayCalls.length, 1);
+  assert.ok(Array.isArray(gatewayCalls[0].messages));
+  assert.equal(typeof gatewayCalls[0].schema?.parse, "function");
+  assert.equal(gatewayCalls[0].options.maxTokens, 8192);
+});
