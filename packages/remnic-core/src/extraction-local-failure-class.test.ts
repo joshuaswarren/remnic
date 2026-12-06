@@ -64,7 +64,7 @@ const GATEWAY_400 = { result: null, failureReason: "http_error" as const, httpSt
 // drain's own bound instead of dead-lettering (#3757, codex P1).
 test("transient primary + terminal-looking gateway refusal stays provider_retryable", async () => {
   for (const status of [408, 429, 500, 503]) {
-    const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
+    const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true, openaiApiKey: false }));
     const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
     assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
     assert.equal(Reflect.set(engine, "localLlm", { async chatCompletion() { throw withStatus(status); } }), true);
@@ -87,7 +87,7 @@ test("transient direct-client failure + terminal-looking gateway refusal stays p
 test("a permanent primary refusal does not rescue a terminal gateway refusal", async () => {
   // A droppable-status local rejection is permanent evidence about the window
   // itself — two refusals agree, so the class stays provider_permanent.
-  const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
+  const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true, openaiApiKey: false }));
   const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
   assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
   assert.equal(Reflect.set(engine, "localLlm", { async chatCompletion() { throw new LocalLlmRejectedError(400); } }), true);
@@ -101,7 +101,7 @@ test("a permanent primary refusal does not rescue a terminal gateway refusal", a
 // null (#3757).
 test("a null local reply carrying transient diag evidence keeps a terminal gateway refusal retryable", async () => {
   for (const status of [429, 500, 503]) {
-    const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
+    const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true, openaiApiKey: false }));
     const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
     assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
     const local = {
@@ -123,7 +123,7 @@ test("a null local reply carrying transient diag evidence keeps a terminal gatew
 test("an empty local reply with no diag evidence keeps a gateway refusal permanent", async () => {
   // An HTTP-200 empty completion records nothing on the diagnostic — an absent
   // lastError is NOT a transient attempt, so the refusal dead-letters (#3757).
-  const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
+  const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true, openaiApiKey: false }));
   const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
   assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
   assert.equal(Reflect.set(engine, "localLlm", { async chatCompletion() { return null; } }), true);
@@ -135,7 +135,7 @@ test("an empty local reply with no diag evidence keeps a gateway refusal permane
 test("a throw after a recorded transient attempt keeps a gateway refusal retryable", async () => {
   // A retried 5xx followed by an unusable reply throws a statusless rejection:
   // the class is parse_empty but the diagnostic flag still proves the attempt.
-  const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
+  const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true, openaiApiKey: false }));
   const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
   assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
   const local = {
@@ -153,7 +153,7 @@ test("a throw after a recorded transient attempt keeps a gateway refusal retryab
 test("a null local reply carrying non-transient diag evidence keeps the refusal permanent", async () => {
   // A missing route/model (404) is the endpoint setup's problem, not a
   // transient attempt — the gateway refusal must still dead-letter.
-  const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
+  const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true, openaiApiKey: false }));
   const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
   assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
   const local = {
