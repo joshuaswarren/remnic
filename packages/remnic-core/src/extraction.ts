@@ -810,9 +810,8 @@ export class ExtractionEngine {
         ? '- Source quotes: For each fact, include a "quote" field with the EXACT verbatim words from the conversation that support the fact (a contiguous span from a single turn, not a paraphrase). Cap at ~300 chars.'
         : "",
       // #1578: emit the same event-time guidance as the primary extraction
-      // paths so proactive-recovered facts also carry an optional eventTime
-      // (chatgpt-codex thread on extraction.ts:1607). Returns "" when the
-      // bi-temporal gate is off, keeping the prompt unchanged by default.
+      // paths so proactive-recovered facts also carry an optional eventTime.
+      // Returns "" when the bi-temporal gate is off.
       eventTimePromptInstruction(this.config),
       headerConnector(sourceConnector) !== undefined && resolveMemoryLifecycleCapabilities(this.config).extractionScopeClassification
         ? `Tool, command, or CLI-flag instructions tied to the ${sourceConnector} agent are "project" scope; when you recover one, begin the fact with a leading "In ${sourceConnector}, " clause naming that agent (e.g. "In ${sourceConnector}, use the search tool with a repository path.").`
@@ -1091,10 +1090,9 @@ export class ExtractionEngine {
           : turn.content,
       }))
       .filter((turn) => turn.content.trim().length > 0);
-    // One derivation, over the turns the model actually sees (boundedTurns) —
-    // the same set the qualifier, grounding source, and telemetry filter
-    // operate on. result.sourceConnector carries it to persistence so the
-    // orchestrator does not recompute over a different turn set (#2183).
+    // One derivation over the turns the model sees (boundedTurns) — the same
+    // set the qualifier, grounding source, and telemetry filter use. Carried
+    // to persistence via result.sourceConnector (#2183).
     const resolvedConnector = resolveSourceConnector(boundedTurns);
     // Ambient-capture provenance (issue #2294): true when any contributing turn
     // came from an always-on recorder, so the prompt warns about media audio
@@ -1191,8 +1189,9 @@ export class ExtractionEngine {
     if (this.shouldUseLocalLlm) {
       this.profiler.startSpan("local-llm", extractionTraceId);
       primaryExtractorAttempted = true;
+      const localDiag: LocalFailureDiag = {};
       try {
-        const localResult = await this.extractWithLocalLlm(conversation, signal, ambientCapture);
+        const localResult = await this.extractWithLocalLlm(conversation, signal, ambientCapture, localDiag);
         throwIfExtractionAborted(signal);
         if (localResult) {
           const durationMs = Date.now() - startTime;
@@ -1225,6 +1224,7 @@ export class ExtractionEngine {
             extractionFailureClass: "provider_retryable",
           };
         }
+        primaryTransientAttemptSeen ||= localDiag.sawTransientAttempt === true || classifyExtractionThrownError(localDiag.lastError) === "provider_retryable";
         log.info("extraction: local LLM unavailable, falling back to gateway default AI");
       } catch (err) {
         if (signal?.aborted) throw err;
@@ -1435,6 +1435,7 @@ export class ExtractionEngine {
     conversation: string,
     signal?: AbortSignal,
     ambientCapture = false,
+    diag?: LocalFailureDiag,
   ): Promise<ExtractionResult | null> {
     const lifecycleCaps = resolveMemoryLifecycleCapabilities(this.config);
     log.debug(
@@ -1490,7 +1491,7 @@ Conversation:
 ${truncatedConversation}`;
 
     log.debug(`extractWithLocalLlm: calling localLlm.chatCompletion with prompt length ${localPrompt.length}...`);
-    const failureDiag: LocalFailureDiag = {};
+    const failureDiag: LocalFailureDiag = diag ?? {};
     const response = await this.localLlm.chatCompletion(
       [
         { role: "system", content: "You are a memory extraction system. Output valid JSON only." },
@@ -1513,7 +1514,7 @@ ${truncatedConversation}`;
       const rejected = localRejectionStatus(failureDiag);
       if (rejected !== undefined) {
         log.warn(formatUnusableReplyDiagnostic(buildUnusableReplyDiagnostic("", failureDiag.finishReason, 0, contextSizes.maxOutputTokens)));
-        throw new LocalLlmRejectedError(rejected, failureDiag.finishReason, rejected === 400 && isParameterConfigRejection(failureDiag.lastError)); // the endpoint is up and refuses this input
+        throw new LocalLlmRejectedError(rejected, failureDiag.finishReason, rejected === 400 && isParameterConfigRejection(failureDiag.lastError), failureDiag.sawTransientAttempt); // the endpoint is up and refuses this input
       }
       log.debug("extractWithLocalLlm: chatCompletion returned null or empty content");
       return null;

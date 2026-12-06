@@ -221,7 +221,7 @@ export function formatExtractionParseFailureLog(input: {
  * chunk that keeps drawing it is dropped after its recovery copy is saved.
  */
 export class LocalLlmRejectedError extends Error {
-  constructor(readonly httpStatus?: number, readonly finishReason?: string, readonly parameterRefusal?: boolean) {
+  constructor(readonly httpStatus?: number, readonly finishReason?: string, readonly parameterRefusal?: boolean, readonly sawTransientAttempt?: boolean) {
     super(httpStatus === undefined ? "local LLM answered with unusable content" : `local LLM rejected the input (HTTP ${httpStatus})`);
     this.name = "LocalLlmRejectedError";
   }
@@ -238,6 +238,9 @@ export function classifyLocalLlmRejected(err: LocalLlmRejectedError): Extraction
   // A 400 that refuses a request PARAMETER is the endpoint setup's problem, not
   // the chunk's — retain it parked instead of dead-lettering valid turns.
   if (err.parameterRefusal) return "auth_config";
+  // A status-bearing rejection after a transient sibling attempt is inconclusive:
+  // the window is not proven unextractable, so it stays retryable (#3757).
+  if (err.sawTransientAttempt === true && err.httpStatus !== undefined) return "provider_retryable";
   // A status-bearing rejection refuses THIS input (400/413/422 — `localRejectionStatus`
   // already filtered the droppable set): dead-letter at the permanent cap instead
   // of parking at the parse_empty cap. Only the statusless unusable reply stays parse_empty.
@@ -249,6 +252,8 @@ export interface LocalFailureDiag {
   lastError?: unknown;
   /** The completion's `finish_reason` as the client received it (validated before it is logged). */
   finishReason?: string;
+  /** A transient attempt (timeout, network error, 408/429/5xx) was consumed inside the local retry loop before the final failure. */
+  sawTransientAttempt?: boolean;
 }
 
 /** The HTTP status when the local endpoint answered and refuses this input (400, 413, 422); else undefined. A wrong model name or route (404, 405, 410), auth, timeout and rate limiting are the setup's problem, not the chunk's. */

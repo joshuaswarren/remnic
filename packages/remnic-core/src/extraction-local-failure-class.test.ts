@@ -95,3 +95,41 @@ test("a permanent primary refusal does not rescue a terminal gateway refusal", a
   const result = await engine.extract(TURNS);
   assert.equal(result.extractionFailureClass, "provider_permanent");
 });
+
+// The null-return path carries the same evidence as a throw: LocalLlmClient
+// records network/HTTP failures on failureDiag and returns null (#3757).
+test("a null local reply carrying transient diag evidence keeps a terminal gateway refusal retryable", async () => {
+  for (const status of [429, 500, 503]) {
+    const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
+    const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
+    assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
+    const local = {
+      async chatCompletion(_messages: LocalMessages, options: { failureDiag?: { lastError?: Error } }) {
+        if (options.failureDiag) options.failureDiag.lastError = withStatus(status);
+        return null;
+      },
+    };
+    assert.equal(Reflect.set(engine, "localLlm", local), true);
+    assert.equal(Reflect.set(engine, "fallbackLlm", { async parseWithSchemaDetailed() { return GATEWAY_400; } }), true);
+    const result = await engine.extract(TURNS);
+    assert.equal(result.extractionFailureClass, "provider_retryable", `HTTP ${status}`);
+  }
+});
+
+test("a null local reply carrying non-transient diag evidence keeps the refusal permanent", async () => {
+  // A missing route/model (404) is the endpoint setup's problem, not a
+  // transient attempt — the gateway refusal must still dead-letter.
+  const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
+  const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
+  assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
+  const local = {
+    async chatCompletion(_messages: LocalMessages, options: { failureDiag?: { lastError?: Error } }) {
+      if (options.failureDiag) options.failureDiag.lastError = withStatus(404);
+      return null;
+    },
+  };
+  assert.equal(Reflect.set(engine, "localLlm", local), true);
+  assert.equal(Reflect.set(engine, "fallbackLlm", { async parseWithSchemaDetailed() { return GATEWAY_400; } }), true);
+  const result = await engine.extract(TURNS);
+  assert.equal(result.extractionFailureClass, "provider_permanent");
+});
