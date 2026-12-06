@@ -283,6 +283,11 @@ export const CONSOLIDATION_RESPONSE_SCHEMA = `{
   "entityUpdates": [{"name": "person-jane-doe", "type": "person", "facts": ["Now leads the backend team", "Recently migrated the user service to TypeScript"]}]
 }`;
 
+export const IDENTITY_CONSOLIDATION_RESPONSE_SCHEMA = `{
+  "learnedPatterns": ["pattern 1", "pattern 2", "pattern 3"],
+  "summary": "brief summary of consolidation"
+}`;
+
 export const PROFILE_CONSOLIDATION_RESPONSE_SCHEMA = `{
   "consolidatedProfile": "# Behavioral Profile\\n\\n... (complete markdown)",
   "removedCount": 42,

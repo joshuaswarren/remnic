@@ -43,6 +43,7 @@ import { buildUnusableReplyDiagnostic, formatUnusableReplyDiagnostic, looksLikeE
 import { AMBIENT_CAPTURE_PROMPT_SECTION_COMPACT, clampAmbientCaptureConfidence } from "./ambient-provenance.js";
 import {
   CONSOLIDATION_RESPONSE_SCHEMA,
+  IDENTITY_CONSOLIDATION_RESPONSE_SCHEMA,
   CUE_ANCHOR_PROMPT_INSTRUCTION,
   extractionResponseShape,
   OUTPUT_LANGUAGE_POLICY,
@@ -184,9 +185,8 @@ export class ExtractionEngine {
             config.gatewayAgentId ? ` (agent: ${config.gatewayAgentId})` : " (defaults)"),
       );
     } else if (config.taskModelChain) {
-      // taskModelChain resolves through gateway providers, so it only applies
-      // under modelSource: "gateway". Warn rather than silently ignore it so a
-      // misconfigured plugin-mode setup is visible. Issue #1365 / PR #1370.
+      // taskModelChain only applies under modelSource: "gateway" — warn rather
+      // than silently ignore a misconfigured plugin-mode setup (#1365, PR #1370).
       log.warn(
         `taskModelChain is set but modelSource is "${config.modelSource}"; the chain is ignored. ` +
           `Set modelSource: "gateway" to use it for extraction/consolidation/summarization.`,
@@ -207,9 +207,8 @@ export class ExtractionEngine {
   }
 
   /**
-   * Span-mode materialization (issue #2333 Phase B): sibling module, called
-   * after parse and before sanitize/grounding so downstream sees one content
-   * form. Offsets index the exact prompt turn texts and die at materialization.
+   * Span-mode materialization (issue #2333 Phase B): called after parse and
+   * before sanitize/grounding so downstream sees one content form.
    */
   private applySpanMaterialization(
     result: ExtractionResult,
@@ -809,9 +808,8 @@ export class ExtractionEngine {
       this.config.provenance?.enabled
         ? '- Source quotes: For each fact, include a "quote" field with the EXACT verbatim words from the conversation that support the fact (a contiguous span from a single turn, not a paraphrase). Cap at ~300 chars.'
         : "",
-      // #1578: emit the same event-time guidance as the primary extraction
-      // paths so proactive-recovered facts also carry an optional eventTime.
-      // Returns "" when the bi-temporal gate is off.
+      // #1578: same event-time guidance as primary extraction so recovered
+      // facts carry an optional eventTime; "" when the bi-temporal gate is off.
       eventTimePromptInstruction(this.config),
       headerConnector(sourceConnector) !== undefined && resolveMemoryLifecycleCapabilities(this.config).extractionScopeClassification
         ? `Tool, command, or CLI-flag instructions tied to the ${sourceConnector} agent are "project" scope; when you recover one, begin the fact with a leading "In ${sourceConnector}, " clause naming that agent (e.g. "In ${sourceConnector}, use the search tool with a repository path.").`
@@ -1040,6 +1038,9 @@ export class ExtractionEngine {
       });
       return detailed.result;
     }
+    if (detailed.failureReason !== "no_models") {
+      log.warn(`task LLM ${operation}: structured fallback failed — failureReason=${detailed.failureReason} errorClass=${detailed.errorClass ?? "unknown"}${detailed.attemptedModel ? ` attemptedModel=${detailed.attemptedModel}` : ""}`);
+    }
     return null;
   }
 
@@ -1071,8 +1072,7 @@ export class ExtractionEngine {
     signal?: AbortSignal,
   ): Promise<ExtractionResult> {
     const lifecycleCaps = resolveMemoryLifecycleCapabilities(this.config);
-    // Resolved only when a gateway/direct prompt needs it; the local path
-    // (every call on local-first deployments) never reads the list.
+    // Resolved only when a gateway/direct prompt needs it; the local path never reads it.
     const resolveEntities = memoizeExistingEntities(existingEntities);
 
     // Guard: skip if buffer is empty or all turns are whitespace-only
@@ -1094,14 +1094,12 @@ export class ExtractionEngine {
     // set the qualifier, grounding source, and telemetry filter use. Carried
     // to persistence via result.sourceConnector (#2183).
     const resolvedConnector = resolveSourceConnector(boundedTurns);
-    // Ambient-capture provenance (issue #2294): true when any contributing turn
-    // came from an always-on recorder, so the prompt warns about media audio
-    // and the finalize chokepoint clamps high-impact personal facts.
+    // Ambient-capture provenance (#2294): true when any turn came from an
+    // always-on recorder — prompts warn about media audio; finalize clamps facts.
     const ambientCapture = boundedTurns.some(
       (turn) => turn.ambientCapture === true && turn.extractionContextOnly !== true,
     );
-    // The header and qualifier strip/restore are gated on the scope-classification
-    // capability; persistence records resolvedConnector regardless (trusted metadata).
+    // Header/qualifier strip+restore are gated on scope classification; persistence records resolvedConnector regardless.
     const sourceConnector = lifecycleCaps.extractionScopeClassification
       ? resolvedConnector
       : undefined;
@@ -1162,8 +1160,7 @@ export class ExtractionEngine {
     };
 
     const traceId = crypto.randomUUID();
-    // Only emit llm_start for the direct path when a client or local LLM is configured.
-    // Fallback-only deployments skip this to avoid fake spans in Opik.
+    // Only emit llm_start for the direct path when configured — fallback-only deployments skip it (no fake Opik spans).
     const emittedDirectStart = !!(this.shouldUseDirectClient || this.shouldUseLocalLlm);
     if (emittedDirectStart) {
       this.emit({ kind: "llm_start", traceId, model: this.config.model, operation: "extraction", input: conversation });
@@ -1177,9 +1174,8 @@ export class ExtractionEngine {
       localLlm: resolveLocalLlmCapabilities(this.config).localLlm,
     });
     this.profiler.startSpan("total", extractionTraceId);
-    // True when a primary extractor ran before the gateway fallback: a gateway
-    // "no models" isn't auth_config then (codex review), and a transient
-    // primary attempt makes a terminal-looking refusal inconclusive (#3757).
+    // True when a primary extractor ran before gateway fallback: "no models"
+    // isn't auth_config then, and a transient primary makes a refusal inconclusive (#3757).
     let primaryExtractorAttempted = false, primaryTransientAttemptSeen = false;
     // Direct client refused the request as too large (#3531): report that if the gateway fails too.
     let directInputTooLarge = false;
@@ -1724,7 +1720,10 @@ ${existingList || "(none)"}
 New memories to consolidate:
 ${newList}
 
-Consolidate the new memories against existing ones.`,
+Consolidate the new memories against existing ones.
+
+Respond with valid JSON only, matching this schema:
+${CONSOLIDATION_RESPONSE_SCHEMA}`,
         },
       ],
       { temperature: 0.3, maxTokens: 4096 },
@@ -1740,7 +1739,8 @@ Consolidate the new memories against existing ones.`,
 
     // Fall back to OpenAI API
     if (!this.client) {
-      log.warn("consolidation skipped — no OpenAI API key and local LLM failed/disabled");
+      // Gateway failure already logged above — don't mask it as a missing key.
+      if (!this.useGatewayModelSource) log.warn("consolidation skipped — no OpenAI API key and local LLM failed/disabled");
       return { items: [], profileUpdates: [], entityUpdates: [] };
     }
 
@@ -1932,7 +1932,10 @@ ${CONSOLIDATION_RESPONSE_SCHEMA}`;
       [
         {
           role: "system",
-          content: buildProfileConsolidationSystemPrompt(targetLines),
+          content: `${buildProfileConsolidationSystemPrompt(targetLines)}
+
+Respond with valid JSON matching this schema:
+${PROFILE_CONSOLIDATION_RESPONSE_SCHEMA}`,
         },
         { role: "user", content: fullProfileContent },
       ],
@@ -1947,7 +1950,7 @@ ${CONSOLIDATION_RESPONSE_SCHEMA}`;
 
     // Fall back to OpenAI API
     if (!this.client) {
-      log.warn("profile consolidation skipped — no OpenAI API key and local LLM failed/disabled");
+      if (!this.useGatewayModelSource) log.warn("profile consolidation skipped — no OpenAI API key and local LLM failed/disabled");
       return null;
     }
 
@@ -2127,7 +2130,10 @@ ${PROFILE_CONSOLIDATION_RESPONSE_SCHEMA}`;
 5. Prioritize patterns that are actionable and recurring over one-off observations
 6. Write a brief summary paragraph
 
-The goal is to reduce a bloated file to a compact, high-signal set of learned patterns while preserving all genuinely useful self-knowledge.`,
+The goal is to reduce a bloated file to a compact, high-signal set of learned patterns while preserving all genuinely useful self-knowledge.
+
+Respond with valid JSON matching this schema:
+${IDENTITY_CONSOLIDATION_RESPONSE_SCHEMA}`,
         },
         { role: "user", content: fullIdentityContent },
       ],
@@ -2142,7 +2148,7 @@ The goal is to reduce a bloated file to a compact, high-signal set of learned pa
 
     // Fall back to OpenAI API
     if (!this.client) {
-      log.warn("identity consolidation skipped — no OpenAI API key and local LLM failed/disabled");
+      if (!this.useGatewayModelSource) log.warn("identity consolidation skipped — no OpenAI API key and local LLM failed/disabled");
       return null;
     }
 
@@ -2159,10 +2165,7 @@ The goal is to reduce a bloated file to a compact, high-signal set of learned pa
 The goal is to reduce a bloated file to a compact, high-signal set of learned patterns while preserving all genuinely useful self-knowledge.
 
 Respond with valid JSON matching this schema:
-{
-  "learnedPatterns": ["pattern 1", "pattern 2", "pattern 3"],
-  "summary": "brief summary of consolidation"
-}`;
+${IDENTITY_CONSOLIDATION_RESPONSE_SCHEMA}`;
 
       const response = await this.client.chat.completions.create({
         model: this.config.model,
@@ -2252,10 +2255,7 @@ IDENTITY.md content:
 ${fullIdentityContent}
 
 Respond with valid JSON matching this schema:
-{
-  "learnedPatterns": ["pattern 1", "pattern 2", "pattern 3"],
-  "summary": "brief summary of consolidation"
-}`;
+${IDENTITY_CONSOLIDATION_RESPONSE_SCHEMA}`;
 
     const response = await this.localLlm.chatCompletion(
       [
