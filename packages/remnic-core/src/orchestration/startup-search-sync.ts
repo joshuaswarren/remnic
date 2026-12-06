@@ -280,7 +280,7 @@ export class StartupSearchSyncRunner {
       try {
         await this.host.deps.qmd.search(
           "warmup",
-          this.host.deps.config.defaultNamespace,
+          this.host.deps.config.qmdCollection,
           1,
           undefined,
           { signal: warmupAbort.controller.signal },
