@@ -222,7 +222,10 @@ test("recordEvalShadowRecall writes valid records under the dated shadow directo
     record: makeShadowRecord(),
   });
 
-  assert.equal(targetPath, path.join(evalStoreDir, "shadow", "2026-03-06", "trace-001.json"));
+  assert.equal(
+    targetPath,
+    path.join(evalStoreDir, "shadow", "2026-03-06", "367d9aa66e70b105ba7c0bc8.json"),
+  );
   const written = JSON.parse(await readFile(targetPath, "utf8")) as EvalShadowRecallRecord;
   assert.equal(written.traceId, "trace-001");
   assert.equal(written.recordedAt, "2026-03-06T10:03:00.000Z");
