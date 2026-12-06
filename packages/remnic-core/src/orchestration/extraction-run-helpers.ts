@@ -81,6 +81,9 @@ export interface ExtractionRetryStateEntry {
   nextEligibleAtMs: number;
   firstFailedAtMs: number;
   lastFailureClass: ExtractionFailureClass;
+  /** Only `provider_permanent` failures count here — transient/setup failures
+   *  must not consume the terminal-refusal allowance (issue #3757). */
+  permanentAttempts?: number;
 }
 
 export interface ExtractionResilienceStatus {
@@ -150,7 +153,7 @@ export function extractionFailureLongParks(
   return (
     cls === "output_truncated" ||
     (cls === "parse_empty" && attempts > parseEmptyMaxAttempts) ||
-    (cls === "provider_permanent" && attempts > providerPermanentMaxAttempts)
+    (cls === "provider_permanent" && attempts >= providerPermanentMaxAttempts)
   );
 }
 
@@ -509,37 +512,50 @@ export async function maybeDeadLetterPermanentExtractionFailure(args: {
   readonly recorded: boolean;
   readonly dropAllowed: boolean;
   readonly failureClass: ExtractionFailureClass;
-  readonly attempts: number;
+  /** Permanent-refusal count only — transient/setup failures never consume the allowance. */
+  readonly permanentAttempts: number;
   readonly permanentMaxAttempts: number;
   readonly storage: StorageManager;
   readonly bufferKey: string;
   readonly turns: readonly BufferTurn[];
+  /** In-flight part copy → its buffered source turn (`extractionPartOf` splits). */
+  readonly partParents?: ReadonlyMap<BufferTurn, BufferTurn>;
   readonly fingerprint: string;
-  readonly clearBuffer: () => Promise<void>;
+  readonly clearBufferedTurns: (dropTurns: readonly BufferTurn[]) => Promise<void>;
   readonly recordProcessed: (
     storage: StorageManager,
     fingerprint: string,
     meta: MetaState,
   ) => Promise<void>;
-  readonly clearRetryEntry: (meta: MetaState) => boolean;
+  /** Drop the fingerprint from persisted retry state only (inside the meta mutator). */
+  readonly clearPersistedRetryEntry: (meta: MetaState) => boolean;
+  /** Drop the fingerprint from the in-memory mirror — called only after the save lands. */
+  readonly clearRetryMirror: () => void;
   readonly isDeadlineError: (err: Error) => boolean;
   readonly runDeadlineAware: <T>(
     operation: () => Promise<T>,
     phase: string,
     clearTimerOnError?: boolean,
   ) => Promise<T>;
-}): Promise<void> {
+}): Promise<boolean> {
   // No-drop callers (fail-closed flushes, claim drains) retain the window: the
   // permanent failure stays parked for replay rather than silently processed.
-  if (!args.recorded || !args.dropAllowed || args.failureClass !== "provider_permanent") return;
-  if (args.attempts < Math.max(1, args.permanentMaxAttempts)) return;
+  if (!args.recorded || !args.dropAllowed || args.failureClass !== "provider_permanent") return false;
+  if (args.permanentAttempts < Math.max(1, args.permanentMaxAttempts)) return false;
+  // Split turns: slice copies match nothing buffered, so the drop set is the
+  // parents — same rule as the drain's drop path. Dropping only the copies
+  // would strand the parent and re-enter the retry cycle forever.
+  const dropTurns =
+    args.partParents === undefined
+      ? args.turns
+      : [...new Set(args.turns.map((t) => args.partParents?.get(t) ?? t))];
   const reason =
-    `dead-lettered after ${args.attempts} provider_permanent extraction failures ` +
+    `dead-lettered after ${args.permanentAttempts} provider_permanent extraction failures ` +
     "(a resend of the identical request cannot succeed)";
   let copyPath: string | null = null;
   try {
     copyPath = await args.runDeadlineAware(
-      () => args.storage.saveDroppedExtractionChunk(args.bufferKey, reason, args.turns),
+      () => args.storage.saveDroppedExtractionChunk(args.bufferKey, reason, dropTurns),
       "during_dead_letter_copy",
       false,
     );
@@ -549,22 +565,27 @@ export async function maybeDeadLetterPermanentExtractionFailure(args: {
       "runExtraction: could not save the dead-letter recovery copy; keeping the window buffered and parked",
       err,
     );
-    return;
+    return false;
   }
   try {
     await args.runDeadlineAware(
       () =>
         args.storage.updateMeta(async (freshMeta) => {
           await args.recordProcessed(args.storage, args.fingerprint, freshMeta);
-          args.clearRetryEntry(freshMeta);
+          args.clearPersistedRetryEntry(freshMeta);
         }),
       "during_dead_letter_mark",
       false,
     );
+    // The mirror entry clears only after the save lands: a failed save would
+    // otherwise restart the permanent-attempt count at zero in this process
+    // while the persisted entry stayed at the cap.
+    args.clearRetryMirror();
   } catch (err) {
     if (err instanceof Error && args.isDeadlineError(err)) throw err;
     log.warn("runExtraction: failed to mark dead-lettered fingerprint processed (non-fatal)", err);
   }
   log.warn(`runExtraction: ${reason}; recovery copy saved to ${copyPath}`);
-  await args.runDeadlineAware(() => args.clearBuffer(), "during_dead_letter_clear");
+  await args.runDeadlineAware(() => args.clearBufferedTurns(dropTurns), "during_dead_letter_clear");
+  return true;
 }

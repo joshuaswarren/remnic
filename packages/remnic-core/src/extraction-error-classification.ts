@@ -1,5 +1,4 @@
 import type { ExtractionFailureClass, ExtractionResult } from "./types.js";
-import { isTransientHttpError } from "./connectors/live/transient-errors.js";
 
 /**
  * Read a numeric HTTP status off a thrown error without re-implementing the
@@ -35,12 +34,13 @@ export function classifyExtractionThrownError(err: unknown): ExtractionFailureCl
   try {
     const status = httpStatusFromError(err);
     if (status === 401 || status === 403) return "auth_config";
-    // The refusal set resolves before the transient check: `isTransientHttpError`
-    // cannot read every status property name (e.g. `statusCode`), and a 400/413/422
-    // it fails to see would otherwise be mis-bucketed as a plain network failure.
-    if (status !== undefined && [400, 413, 422].includes(status)) return "provider_permanent";
-    if (isTransientHttpError(err)) return "provider_retryable";
-    if (status !== undefined) return "auth_config";
+    // A recognized status resolves retryability directly: `isTransientHttpError`
+    // cannot read every status property name (e.g. `statusCode`), so deferring to
+    // it would mis-bucket terminal local statuses (404/405/410) as retryable.
+    if (status !== undefined) {
+      if (status === 400 || status === 413 || status === 422) return "provider_permanent";
+      return status === 408 || status === 429 || status >= 500 ? "provider_retryable" : "auth_config";
+    }
     return "provider_retryable";
   } catch {
     return "provider_retryable";
@@ -181,7 +181,11 @@ export class LocalLlmRejectedError extends Error {
  * or refused reply stays `parse_empty`.
  */
 export function classifyLocalLlmRejected(err: LocalLlmRejectedError): ExtractionFailureClass {
-  return err.finishReason === "length" ? "output_truncated" : "parse_empty";
+  if (err.finishReason === "length") return "output_truncated";
+  // A status-bearing rejection refuses THIS input (400/413/422 — `localRejectionStatus`
+  // already filtered the droppable set): dead-letter at the permanent cap instead
+  // of parking at the parse_empty cap. Only the statusless unusable reply stays parse_empty.
+  return err.httpStatus !== undefined ? "provider_permanent" : "parse_empty";
 }
 
 /** What the local client recorded about a failed call (`failureDiag`). */

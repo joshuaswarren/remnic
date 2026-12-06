@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { classifyExtractionThrownError, classifyFallbackParseFailure, formatExtractionParseFailureLog } from "./extraction.js";
+import { classifyLocalLlmRejected, LocalLlmRejectedError } from "./extraction-error-classification.js";
 
 test("classifyExtractionThrownError: 401/403 → auth_config", () => {
   assert.equal(classifyExtractionThrownError({ status: 401 }), "auth_config");
@@ -50,6 +51,26 @@ test("classifyExtractionThrownError: other terminal status → auth_config (setu
   assert.equal(classifyExtractionThrownError({ status: 404 }), "auth_config");
   assert.equal(classifyExtractionThrownError({ status: 405 }), "auth_config");
   assert.equal(classifyExtractionThrownError({ status: 410 }), "auth_config");
+  // `statusCode` spellings resolve the same way: the recognized status — not a
+  // statusless transient fallback — decides retryability (405/410 included).
+  assert.equal(classifyExtractionThrownError({ statusCode: 404 }), "auth_config");
+  assert.equal(classifyExtractionThrownError({ statusCode: 405 }), "auth_config");
+  assert.equal(classifyExtractionThrownError({ statusCode: 410 }), "auth_config");
+});
+
+test("classifyExtractionThrownError: statusCode transient statuses stay provider_retryable", () => {
+  assert.equal(classifyExtractionThrownError({ statusCode: 429 }), "provider_retryable");
+  assert.equal(classifyExtractionThrownError({ statusCode: 503 }), "provider_retryable");
+});
+
+test("classifyLocalLlmRejected: status-bearing rejections dead-letter, statusless stays parse_empty", () => {
+  // 400/413/422 refuse THIS input (localRejectionStatus already filtered the set):
+  // bounded by the permanent cap, not by the parse_empty long-park.
+  assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(400)), "provider_permanent");
+  assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(413)), "provider_permanent");
+  assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(422)), "provider_permanent");
+  assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(undefined)), "parse_empty");
+  assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(400, "length")), "output_truncated");
 });
 
 test("classifyFallbackParseFailure: maps the gateway parse-failure reasons", () => {

@@ -3523,8 +3523,7 @@ export interface MetaState {
   }>;
   /**
    * Per-fingerprint extraction retry/backoff state (extraction hot-loop
-   * hardening). Optional and default-safe: older meta files without it load
-   * unchanged. Bounded to the newest entries at write time.
+   * hardening). Optional and default-safe; bounded to the newest entries at write time.
    */
   extractionRetryState?: Array<{
     fingerprint: string;
@@ -3532,6 +3531,7 @@ export interface MetaState {
     nextEligibleAt: string; // ISO
     firstFailedAt: string; // ISO
     lastFailureClass: ExtractionFailureClass;
+    permanentAttempts?: number;
   }>;
 }
 

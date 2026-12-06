@@ -113,7 +113,7 @@ export class ExtractionDrain {
     // Forward the drain's drop policy so the run layer dead-letters a
     // permanently-failing window only where dropping failures is permitted.
     this.runExtraction = (turns, runOptions) =>
-      deps.runExtraction(turns, { ...runOptions, dropFailedChunks: this.dropFailedChunks });
+      deps.runExtraction(turns, { ...runOptions, dropFailedChunks: this.dropFailedChunks && runOptions?.dropFailedChunks !== false });
   }
 
   private readonly runExtraction: ExtractionDrainDeps["runExtraction"];
@@ -366,7 +366,7 @@ export class ExtractionDrain {
       const failures = this.failureCount(bufferKey, chunk);
       let result: ExtractionRunResult;
       try {
-        result = await this.runExtraction(chunk, chunkOptions);
+        result = await this.runExtraction(chunk, { ...chunkOptions, partParents });
       } catch (err) {
         this.rethrowChunkAbort(err, preempt, runOptions.abortSignal?.aborted === true);
         // A successfully dropped thrown chunk does not end the drain: later

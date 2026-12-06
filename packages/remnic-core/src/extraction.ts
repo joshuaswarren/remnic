@@ -1299,10 +1299,8 @@ export class ExtractionEngine {
       } catch { /* trace emit must not block fallback */ }
     }
 
-    // In gateway mode this is the primary extraction path. In plugin mode it is the
-    // final fallback after local/direct attempts fail. Emit a fresh llm_start so the
-    // gateway-backed call gets its own trace rather than being orphaned under the
-    // direct-client traceId.
+    // In gateway mode this is the primary extraction path; in plugin mode it is the
+    // final fallback. Emit a fresh llm_start so the gateway call gets its own trace.
     const fallbackTraceId = crypto.randomUUID();
     const fallbackStartTime = Date.now();
     if (this.useGatewayModelSource) {
@@ -1386,10 +1384,13 @@ export class ExtractionEngine {
       const fallbackParseFailureClass: ExtractionFailureClass =
         detailed.result === null
           ? detailed.failureReason === "no_models" && primaryExtractorAttempted
-            ? // Gateway had no models, but a local/direct extractor already failed —
-              // the root cause is the primary (transient), not gateway auth/config.
+            ? // The root cause is the primary's failure, not gateway auth/config.
               "provider_retryable"
-            : classifyFallbackParseFailure(detailed.failureReason)
+            : // Status-bearing refusals resolve through the thrown-error classifier — a
+              // gateway-backed poisoned window cannot retry unboundedly (#3757).
+              detailed.failureReason === "http_error" && detailed.httpStatus !== undefined
+              ? classifyExtractionThrownError({ status: detailed.httpStatus })
+              : classifyFallbackParseFailure(detailed.failureReason)
           : "parse_empty";
       if (directInputTooLarge) return directInputTooLargeResult();
       return {
