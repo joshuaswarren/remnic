@@ -1,4 +1,5 @@
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { listJsonFiles, listNamedFiles, readJsonFile } from "./json-store.js";
 
@@ -935,7 +936,11 @@ export async function recordEvalShadowRecall(options: {
   const day = validated.recordedAt.slice(0, 10);
   const shadowRoot = path.join(rootDir, "shadow");
   const shadowDir = path.join(shadowRoot, day);
-  const targetPath = path.join(shadowDir, `${validated.traceId}.json`);
+  // The filename is a hash, not the raw traceId: caller-supplied IDs may
+  // carry characters that are unsafe or reserved in filenames (#3499 review).
+  // The raw ID stays in the record payload and daemon log lines.
+  const fileKey = createHash("sha256").update(validated.traceId).digest("hex").slice(0, 24);
+  const targetPath = path.join(shadowDir, `${fileKey}.json`);
   assertPathWithin(shadowRoot, targetPath, "shadow recall record path");
   await mkdir(shadowDir, { recursive: true });
   await writeFile(targetPath, JSON.stringify(validated, null, 2), "utf-8");

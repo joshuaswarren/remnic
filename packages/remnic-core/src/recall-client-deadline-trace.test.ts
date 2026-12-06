@@ -16,10 +16,12 @@
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import test from "node:test";
 
 import { recallRequestSchema } from "./access-schema.js";
+import { recordEvalShadowRecall } from "./evals.js";
 import { EngramMcpServer } from "./access-mcp.js";
 import type { EngramAccessService } from "./access-service.js";
 import { parseConfig } from "./config.js";
@@ -156,6 +158,52 @@ test("#3499: a caller-supplied traceId becomes the snapshot traceId", async () =
     );
   } finally {
     await orchestrator.destroy();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("#3499: shadow-eval filenames are hash-derived, safe for special-char caller traceIds", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-shadow-"));
+  try {
+    // A caller traceId like "lane-8z:attempt-2" is valid per the request
+    // schema but carries ':' — unsafe as a filename on some filesystems.
+    const recordTraceId = "lane-8z:attempt.2-1765123456789";
+    const targetPath = await recordEvalShadowRecall({
+      memoryDir,
+      record: {
+        schemaVersion: 1,
+        traceId: recordTraceId,
+        recordedAt: "2026-12-06T17:55:00.000Z",
+        sessionKey: "sess-shadow",
+        promptHash: "a".repeat(16),
+        promptLength: 24,
+        retrievalQueryHash: "b".repeat(16),
+        retrievalQueryLength: 30,
+        recallMode: "full",
+        recallResultLimit: 5,
+        source: "hot_qmd",
+        recalledMemoryCount: 2,
+        injected: true,
+        contextChars: 400,
+        memoryIds: [],
+        durationMs: 1234,
+      },
+    });
+
+    const fileName = path.basename(targetPath);
+    assert.match(fileName, /^[0-9a-f]{24}\.json$/, "filename is a hex hash, not the raw caller ID");
+    assert.equal(
+      fileName,
+      `${createHash("sha256").update(recordTraceId).digest("hex").slice(0, 24)}.json`,
+      "the filename deterministically derives from the record traceId",
+    );
+
+    // The raw caller-bearing ID stays in the JSON payload for correlation.
+    // SAFETY: recordEvalShadowRecall writes the validated record verbatim;
+    // traceId is a required string field of that record.
+    const payload = JSON.parse(await readFile(targetPath, "utf-8")) as { traceId: string };
+    assert.equal(payload.traceId, recordTraceId);
+  } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
