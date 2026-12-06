@@ -8,7 +8,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -108,7 +108,7 @@ interface Harness {
   run: (
     coord: ExtractionRunCoordinator,
     content: string,
-    opts?: { force?: boolean; failClosed?: boolean; writeNamespaceOverride?: string },
+    opts?: { force?: boolean; failClosed?: boolean; writeNamespaceOverride?: string; dropFailedChunks?: boolean },
   ) => Promise<{ status: string; reason?: string; failureClass?: string; retainedBuffer?: boolean }>;
   cleanup: () => Promise<void>;
   passiveCapture: () => { principal?: string; namespace?: string } | null;
@@ -248,6 +248,7 @@ async function makeHarness(overrides: Record<string, unknown> = {}): Promise<Har
         failOnExtractionFailure: opts.failClosed === true,
         forceExtractionAttempt: opts.force === true,
         writeNamespaceOverride: opts.writeNamespaceOverride,
+        dropFailedChunks: opts.dropFailedChunks,
       });
       return { status: result.status, reason: result.reason, failureClass: result.failureClass, retainedBuffer: result.retainedBuffer };
     },
@@ -995,6 +996,112 @@ test("provider_permanent: dead-letters the fingerprint at extractionProviderPerm
     const skipped = await h.run(coord, "fp-1");
     assert.equal(skipped.reason, "processed_fingerprint");
     assert.equal(h.engineCalls(), calls, "a processed fingerprint never calls extract() again");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("provider_permanent: no-drop callers retain the window — no processed mark, no clear, no copy", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    h.setFingerprintRecorder(async (_storage, fingerprint, meta) => {
+      if (meta === undefined) return;
+      meta.processedExtractionFingerprints = [
+        ...(meta.processedExtractionFingerprints ?? []),
+        { fingerprint, observedAt: new Date().toISOString() },
+      ];
+    });
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    const droppedDir = path.join(h.baseDir, "ns-default", "state", "dropped");
+
+    // Claim-drain policy (dropFailedChunks:false): the cap must NOT dead-letter.
+    await h.run(coord, "fp-nodrop", { force: true, dropFailedChunks: false });
+    const retained = await h.run(coord, "fp-nodrop", { force: true, dropFailedChunks: false });
+    assert.equal(retained.retainedBuffer, true, "no-drop run retains the failed window");
+    assert.equal(h.recordedProcessedCount(), 0, "no-drop path never marks the fingerprint processed");
+    const storage = await h.storageForNs("default");
+    const meta = await storage.loadMeta();
+    assert.ok(
+      (meta.extractionRetryState ?? []).length > 0,
+      "the parked retry entry survives — a retained window keeps retrying per policy",
+    );
+    // SAFETY: a missing dropped/ dir reads as an empty name list.
+    assert.deepEqual(
+      await readdir(droppedDir).catch(() => [] as string[]),
+      [],
+      "no drop happened, so no recovery copy is written",
+    );
+
+    // Fail-closed flush (failOnExtractionFailure): throws after recording; the
+    // window must stay for the caller's replay, never dead-lettered.
+    await assert.rejects(() => h.run(coord, "fp-closed", { force: true, failClosed: true }));
+    await assert.rejects(() => h.run(coord, "fp-closed", { force: true, failClosed: true }));
+    assert.equal(h.recordedProcessedCount(), 0, "fail-closed path never marks the fingerprint processed");
+    // SAFETY: a missing dropped/ dir reads as an empty name list.
+    assert.deepEqual(
+      await readdir(droppedDir).catch(() => [] as string[]),
+      [],
+      "fail-closed path writes no recovery copy — the caller still owns the window",
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("provider_permanent: dead-letter recovery copy preserves the original cleared turns", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+    extractionMaxTurnChars: 20,
+  });
+  try {
+    h.setFingerprintRecorder(async (_storage, fingerprint, meta) => {
+      if (meta === undefined) return;
+      meta.processedExtractionFingerprints = [
+        ...(meta.processedExtractionFingerprints ?? []),
+        { fingerprint, observedAt: new Date().toISOString() },
+      ];
+    });
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    const tail = "x".repeat(200); // trimmed to 20 chars for extraction, but cleared in full
+    // SAFETY: the literal turns satisfy BufferTurn's structural fields for this harness.
+    const turns = [
+      { role: "user", content: `u:fp-full-${tail}`, timestamp: "2026-07-15T00:00:00Z", persistProcessedFingerprint: true },
+      { role: "assistant", content: `a:fp-full-${tail}`, timestamp: "2026-07-15T00:00:01Z", persistProcessedFingerprint: true },
+      { role: "user", content: "context-only turn", timestamp: "2026-07-15T00:00:02Z", extractionContextOnly: true, persistProcessedFingerprint: true },
+    ] as BufferTurn[];
+    const runOpts = {
+      skipCharThreshold: true, skipUserTurnThreshold: true, clearBufferAfterExtraction: false,
+      bufferKey: "fp-full", failOnExtractionFailure: false, forceExtractionAttempt: true,
+    };
+    await coord.runExtraction(turns, runOpts);
+    await coord.runExtraction(turns, runOpts); // attempt 2 hits the cap → dead-letter
+
+    const droppedDir = path.join(h.baseDir, "ns-default", "state", "dropped");
+    // SAFETY: a missing dropped/ dir reads as an empty name list.
+    const dropped = await readdir(droppedDir).catch(() => [] as string[]);
+    assert.equal(dropped.length, 1, "exactly one recovery copy was written");
+    const payload = JSON.parse(await readFile(path.join(droppedDir, dropped[0]), "utf8"));
+    assert.equal(payload.turns.length, 3, "recovery copy keeps every cleared turn — context-only included");
+    assert.ok(
+      payload.turns[0].content.endsWith(tail),
+      "recovery copy keeps the untrimmed tail beyond extractionMaxTurnChars",
+    );
+    assert.ok(
+      payload.turns.some((t: BufferTurn) => t.extractionContextOnly === true),
+      "context-only turns are preserved in the recovery copy",
+    );
   } finally {
     await h.cleanup();
   }

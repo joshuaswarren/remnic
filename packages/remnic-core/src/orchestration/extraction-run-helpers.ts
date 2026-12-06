@@ -507,6 +507,7 @@ export async function extractChunkedExtraction(
  */
 export async function maybeDeadLetterPermanentExtractionFailure(args: {
   readonly recorded: boolean;
+  readonly dropAllowed: boolean;
   readonly failureClass: ExtractionFailureClass;
   readonly attempts: number;
   readonly permanentMaxAttempts: number;
@@ -528,7 +529,9 @@ export async function maybeDeadLetterPermanentExtractionFailure(args: {
     clearTimerOnError?: boolean,
   ) => Promise<T>;
 }): Promise<void> {
-  if (!args.recorded || args.failureClass !== "provider_permanent") return;
+  // No-drop callers (fail-closed flushes, claim drains) retain the window: the
+  // permanent failure stays parked for replay rather than silently processed.
+  if (!args.recorded || !args.dropAllowed || args.failureClass !== "provider_permanent") return;
   if (args.attempts < Math.max(1, args.permanentMaxAttempts)) return;
   const reason =
     `dead-lettered after ${args.attempts} provider_permanent extraction failures ` +

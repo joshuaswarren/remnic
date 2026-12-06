@@ -248,9 +248,7 @@ export class ExtractionRunCoordinator {
     return true;
   }
 
-  // -------------------------------------------------------------------------
-  // Processed-fingerprint recording
-  // -------------------------------------------------------------------------
+  // ---- Processed-fingerprint recording ----
 
   async recordProcessedExtractionFingerprint(
     storage: StorageManager,
@@ -440,6 +438,8 @@ export class ExtractionRunCoordinator {
        * gate (extraction hot-loop hardening). Set by explicit flush paths.
        */
       forceExtractionAttempt?: boolean;
+      /** Caller drop policy: false → retain a permanently-failing window, never dead-letter (claim drains). Default true. */
+      dropFailedChunks?: boolean;
     } = {}
   ): Promise<ExtractionRunResult> {
     log.debug(`running extraction on ${turns.length} turns`);
@@ -968,7 +968,8 @@ export class ExtractionRunCoordinator {
         // A provider_permanent failure at its cap dead-letters — a resend can never succeed (drain safety).
         await maybeDeadLetterPermanentExtractionFailure({
           recorded: recordedRetryFailure, failureClass, storage, bufferKey, clearBuffer, runDeadlineAware,
-          turns: targetTurns, fingerprint: extractionFingerprint,
+          turns, fingerprint: extractionFingerprint,
+          dropAllowed: options.dropFailedChunks !== false && options.failOnExtractionFailure !== true,
           attempts: this.extractionRetryState.get(selfNamespace)?.get(extractionFingerprint)?.attempts ?? 0,
           permanentMaxAttempts: this.config.extractionProviderPermanentMaxAttempts,
           recordProcessed: (st, fp, meta) => this.deps.recordProcessedExtractionFingerprint(st, fp, meta),
