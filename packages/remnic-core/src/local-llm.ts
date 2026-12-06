@@ -1,4 +1,5 @@
 import { log } from "./logger.js";
+import { isParameterConfigRejection } from "./extraction-error-classification.js";
 import { isUnsupportedJsonSchemaError } from "./fallback-llm-codex-subscription.js";
 import { estimateTokenCount } from "./token-estimate.js";
 import type { PluginConfig } from "./types.js";
@@ -903,22 +904,16 @@ export class LocalLlmClient {
       this.nativeSchemaGate.attach(requestBody, options, requestModel);
 
       // Suppress thinking/reasoning for operations that benefit from terse,
-      // structured output. Thinking-capable models (Qwen 3.5, Gemma 4,
-      // DeepSeek) default to thinking-on via their chat template; sending
-      // `chat_template_kwargs: { enable_thinking: false }` tells the template
-      // to skip reasoning tokens. Consolidation operations on the main client
-      // intentionally keep thinking enabled so entity resolution and
-      // deduplication can use the model's reasoning path. Fast-tier callers can
-      // still force suppression per request to preserve their low-latency
-      // contract.
+      // structured output: thinking-capable models (Qwen 3.5, Gemma 4, DeepSeek)
+      // default to thinking-on; `chat_template_kwargs: { enable_thinking: false }`
+      // skips it. Consolidation keeps thinking on so entity resolution and dedup
+      // can use the reasoning path; fast-tier callers can still force suppression
+      // per request to preserve their low-latency contract.
       //
-      // Gate the injection on detected backend support (issue #548,
-      // Codex P1 on PR #550): `chat_template_kwargs` is an LM Studio /
-      // vLLM / llama.cpp extension, not part of standard OpenAI chat
-      // completions.  Strict OpenAI-compatible backends reject
-      // unknown fields with 400, which trips the 400-cooldown path and
-      // can effectively disable local extraction.  Fail open when the
-      // backend hasn't been positively identified as thinking-capable.
+      // Gate on detected backend support (issue #548, Codex P1 on PR #550):
+      // `chat_template_kwargs` is an LM Studio / vLLM / llama.cpp extension —
+      // strict OpenAI backends reject unknown fields with 400, tripping the
+      // 400-cooldown. Fail open when the backend isn't positively identified.
       const shouldSuppressThinking =
         options.forceDisableThinking === true ||
         ((options.disableThinking ?? this._disableThinking) &&
@@ -931,14 +926,11 @@ export class LocalLlmClient {
         requestBody.chat_template_kwargs = { enable_thinking: false };
       } else if (shouldSuppressThinking && this.detectedType === "ollama") {
         // Ollama's /v1 endpoint silently drops `chat_template_kwargs` AND
-        // `enable_thinking` — the ONLY field it maps to think-off is
-        // `reasoning_effort` ("none" → ThinkValue{false} in openai.go;
-        // verified against Ollama 0.32.0 source and live probes,
-        // issue #1996). Without this, thinking-capable models (Gemma 4,
-        // Qwen 3.5+) burn 1,700-2,000 reasoning tokens per extraction on
-        // Ollama, exceed the client timeout, and retry forever. The effort
-        // is configurable via `localLlmReasoningEffort` (default "none");
-        // an empty value disables injection (pre-#1996 behavior).
+        // `enable_thinking` — the only field it maps to think-off is
+        // `reasoning_effort` ("none" → ThinkValue{false}; verified against
+        // Ollama 0.32.0, issue #1996). Without it, thinking-capable models burn
+        // ~2k reasoning tokens per extraction, exceed the timeout, and retry
+        // forever. Empty `localLlmReasoningEffort` disables injection (pre-#1996).
         const effort = this.config.localLlmReasoningEffort;
         if (effort) {
           requestBody.reasoning_effort = effort;
@@ -1103,9 +1095,11 @@ export class LocalLlmClient {
         if (lastRateLimitDelayMs !== null)
           log.warn(`local LLM rate-limit retries exhausted: op=${operation} retries=${rateLimit.retryCount} nextBackoffMs=${lastRateLimitDelayMs}`);
         let reason = "";
+        let providerMessage: string | undefined;
         try {
           const parsed = JSON.parse(responseBody) as { error?: { message?: string } };
-          reason = parsed?.error?.message ? ` — ${parsed.error.message}` : "";
+          providerMessage = parsed?.error?.message;
+          reason = providerMessage ? ` — ${providerMessage}` : "";
         } catch {
           if (!options.redactProviderErrors) log.debug(`local LLM error body: ${responseBody.slice(0, 500)}`);
         }
@@ -1139,10 +1133,15 @@ export class LocalLlmClient {
         } else {
           this.consecutive400s = 0;
         }
-        if (options.failureDiag)
-          options.failureDiag.lastError = Object.assign(new Error("local LLM http failure"), {
-            status: response.status,
-          });
+        if (options.failureDiag) {
+          const lastError = Object.assign(new Error("local LLM http failure"), { status: response.status });
+          // Tag a parameter-refusing rejection so classification parks the window
+          // as a config failure instead of dead-lettering; the code is sanitized —
+          // emitted even under redactProviderErrors (#3757).
+          if (providerMessage !== undefined && isParameterConfigRejection({ message: providerMessage }))
+            Object.assign(lastError, { code: "unsupported_parameter" });
+          options.failureDiag.lastError = lastError;
+        }
         return null;
       }
       this.consecutive400s = 0;

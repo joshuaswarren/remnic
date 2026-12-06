@@ -583,7 +583,11 @@ export async function maybeDeadLetterPermanentExtractionFailure(args: {
     args.clearRetryMirror();
   } catch (err) {
     if (err instanceof Error && args.isDeadlineError(err)) throw err;
-    log.warn("runExtraction: failed to mark dead-lettered fingerprint processed (non-fatal)", err);
+    // Without a durable processed mark the window must stay buffered: clearing
+    // it here would let recaptured content reach the provider again after a
+    // restart instead of being skipped as processed_fingerprint.
+    log.warn("runExtraction: failed to mark dead-lettered fingerprint processed; keeping the window parked", err);
+    return false;
   }
   log.warn(`runExtraction: ${reason}; recovery copy saved to ${copyPath}`);
   await args.runDeadlineAware(() => args.clearBufferedTurns(dropTurns), "during_dead_letter_clear");

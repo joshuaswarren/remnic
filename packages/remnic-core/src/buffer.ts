@@ -314,14 +314,12 @@ export class SmartBuffer {
     this.pendingSave = true;
     if (this.firstPendingAtMs === null) this.firstPendingAtMs = now;
     if (now - this.firstPendingAtMs >= ms * BUFFER_SAVE_MAX_DEFER_MULTIPLIER) {
-      // Staleness cap hit: run the persist pass inline rather than re-arming
-      // the debounce. Session-level deferral (#3389) may still rate-limit a
-      // large rewrite; when it does, armDeferredRetry keeps the save pending
-      // and retries at the session's eligibility time, so the pass's tail
-      // cannot sit in memory waiting for a turn that may never come (3481
-      // review). Drop the armed timer and only mark clean on success — a
-      // failure keeps the save pending + re-arms so shutdown/the next timer
-      // retries (issue #1909 review round 2), never diverging memory from disk.
+      // Staleness cap hit: run the persist pass inline rather than re-arming the
+      // debounce. Session-level deferral (#3389) may still rate-limit a large
+      // rewrite; armDeferredRetry keeps the save pending and retries at the
+      // session's eligibility, so the pass's tail cannot wait on a turn that may
+      // never come (3481 review). Drop the armed timer and only mark clean on
+      // success — a failure keeps the save pending + re-arms (#1909 review 2).
       clearTimeout(this.saveTimer ?? undefined);
       this.saveTimer = null;
       try {
@@ -844,13 +842,9 @@ export class SmartBuffer {
   ): Promise<number | null> {
     if (!this.surpriseProbe) return null;
     try {
-      // Hard timeout around the probe so a hung embedder cannot stall
-      // `addTurn()` before `save()`. A slow probe would otherwise
-      // prevent the just-appended turn from ever being persisted. The
-      // timeout is a soft bound — we race it against the probe, take
-      // whichever settles first, and treat the timeout as
-      // "probe unavailable, fall through" rather than an error that
-      // surfaces to the caller.
+      // Hard timeout around the probe: a hung embedder must not stall
+      // `addTurn()` before `save()`. Soft bound — on timeout we treat the
+      // probe as unavailable and fall through rather than erroring.
       const score = await probeWithTimeout(
         this.surpriseProbe.scoreTurn(bufferKey, turn, priorTurns),
         this.config.bufferSurpriseProbeTimeoutMs,
@@ -1050,7 +1044,7 @@ export class SmartBuffer {
   async clearAfterExtraction(
     bufferKey = "default",
     extractedTurns?: readonly BufferTurn[],
-    options?: { allowNonPrefix?: boolean },
+    options?: { allowNonPrefix?: boolean; dropRetainedTurns?: boolean },
   ): Promise<void> {
     await this.enqueueMutation(async () => {
       // Drop any armed debounce TIMER so it cannot fire mid-mutation and race
@@ -1100,6 +1094,13 @@ export class SmartBuffer {
               `buffer[${bufferKey}]: extraction clear skipped because live turns changed before clear`,
             );
           }
+        }
+        // Dead-letter callers also drop the retained (judge-deferred) copies in
+        // the window: survivors would be prepended into later windows and could
+        // re-poison them (#3757). Normal clears keep retainedTurns as intended.
+        if (options?.dropRetainedTurns === true && entry.retainedTurns && entry.retainedTurns.length > 0) {
+          entry.retainedTurns = subtractBufferTurns(entry.retainedTurns, extractedTurns);
+          if (entry.retainedTurns.length === 0) delete entry.retainedTurns;
         }
         if (!clearedLiveTurns) {
           await this.saveNowRetainingPendingOnFailure("clearAfterExtraction");

@@ -1389,7 +1389,7 @@ export class ExtractionEngine {
             : // Status-bearing refusals resolve through the thrown-error classifier — a
               // gateway-backed poisoned window cannot retry unboundedly (#3757).
               detailed.failureReason === "http_error" && detailed.httpStatus !== undefined
-              ? classifyExtractionThrownError({ status: detailed.httpStatus, code: detailed.errorClass })
+              ? classifyExtractionThrownError({ status: detailed.httpStatus, code: detailed.errorClass, transientAttemptSeen: detailed.sawTransientAttempt })
               : classifyFallbackParseFailure(detailed.failureReason)
           : "parse_empty";
       if (directInputTooLarge) return directInputTooLargeResult();

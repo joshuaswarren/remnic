@@ -527,7 +527,7 @@ export class ExtractionRunCoordinator {
         await this.deps
           .getBuffer()
           .clearAfterExtraction(bufferKey, dropTurns ?? turns,
-            clearMatchingTurns || dropTurns !== undefined ? { allowNonPrefix: true } : undefined);
+            clearMatchingTurns || dropTurns !== undefined ? { allowNonPrefix: true, dropRetainedTurns: dropTurns !== undefined } : undefined);
       }
     };
 

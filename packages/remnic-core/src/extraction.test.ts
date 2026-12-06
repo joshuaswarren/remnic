@@ -73,9 +73,21 @@ test("classifyExtractionThrownError: parameter/config 400 stays auth_config; inp
   assert.equal(classifyExtractionThrownError({ status: 400, code: "unsupported_parameter", param: "temperature" }), "auth_config");
   assert.equal(classifyExtractionThrownError({ status: 400, code: "http_4xx_parameter" }), "auth_config");
   assert.equal(classifyExtractionThrownError({ status: 400, error: { code: "unknown_parameter" } }), "auth_config");
-  // Ambiguous and content-refusing 400s still dead-letter as input refusals.
+  // Ambiguous and content-refusing 400s still dead-letter as input refusals —
+  // including a bare `unexpected value` phrase that names the payload, not a
+  // request parameter (#3757).
   assert.equal(classifyExtractionThrownError({ status: 400, message: "content violates the provider usage policy" }), "provider_permanent");
+  assert.equal(classifyExtractionThrownError({ status: 400, message: "Input content rejected: unexpected value in messages[0].content" }), "provider_permanent");
   assert.equal(classifyExtractionThrownError({ status: 400 }), "provider_permanent");
+});
+
+test("classifyExtractionThrownError: a refusal beside a transient sibling attempt stays retryable", () => {
+  // Model-chain exhaustion where an earlier attempt failed transiently is not
+  // conclusive proof the window is unextractable — the drain's own bound governs.
+  assert.equal(classifyExtractionThrownError({ status: 413, transientAttemptSeen: true }), "provider_retryable");
+  assert.equal(classifyExtractionThrownError({ status: 422, transientAttemptSeen: true }), "provider_retryable");
+  assert.equal(classifyExtractionThrownError({ status: 413, transientAttemptSeen: false }), "provider_permanent");
+  assert.equal(classifyExtractionThrownError({ status: 413 }), "provider_permanent");
 });
 
 test("classifyLocalLlmRejected: status-bearing rejections dead-letter, statusless stays parse_empty", () => {

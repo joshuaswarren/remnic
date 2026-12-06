@@ -43,7 +43,14 @@ export function classifyExtractionThrownError(err: unknown): ExtractionFailureCl
     // it would mis-bucket terminal local statuses (404/405/410) as retryable.
     if (status !== undefined) {
       if (status === 400 && isParameterConfigRejection(err)) return "auth_config";
-      if (status === 400 || status === 413 || status === 422) return "provider_permanent";
+      if (status === 400 || status === 413 || status === 422) {
+        // A permanent-looking refusal alongside a transient sibling attempt is
+        // not conclusive proof the window is unextractable — retry under the
+        // drain's own bound instead of dead-lettering (#3757).
+        return err instanceof Object && "transientAttemptSeen" in err && err.transientAttemptSeen === true
+          ? "provider_retryable"
+          : "provider_permanent";
+      }
       return status === 408 || status === 429 || status >= 500 ? "provider_retryable" : "auth_config";
     }
     return "provider_retryable";
@@ -55,9 +62,9 @@ export function classifyExtractionThrownError(err: unknown): ExtractionFailureCl
 /** Provider error codes that name a rejected request parameter rather than the payload. `http_4xx_parameter` is the fallback transport's own token. */
 const PARAMETER_CONFIG_CODE =
   /^(?:unsupported_parameter|unsupported_value|unknown_parameter|invalid_parameter|parameter_not_supported|http_4xx_parameter)$/i;
-/** Provider message shapes that blame the request shape/setup, not the content. */
+/** Provider message shapes that blame the request shape/setup, not the content. `value` is deliberately not a subject — a content refusal like `unexpected value in messages[0].content` must stay an input refusal, not park the window as a config problem (#3757). */
 const PARAMETER_CONFIG_MESSAGE =
-  /(?:unsupported|unknown|unexpected|unrecognized) (?:parameter|param|field|option|value)\b|not supported (?:with|for|by) this model|additional propert(?:y|ies) (?:are )?not allowed/i;
+  /(?:unsupported|unknown|unexpected|unrecognized) (?:parameter|param|field|option)\b|not supported (?:with|for|by) this model|additional propert(?:y|ies) (?:are )?not allowed/i;
 
 /**
  * True when a provider 400 refuses the request's configuration — an unsupported

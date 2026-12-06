@@ -1277,6 +1277,77 @@ test("provider_permanent: a dead-lettered split chunk drops its buffered parent 
   }
 });
 
+test("provider_permanent: dead-letter clears pass dropRetainedTurns so deferred copies die with the window", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    const clearOpts: Array<{ dropRetainedTurns?: boolean } | undefined> = [];
+    h.buffer.clearAfterExtraction = async (_key, _ts, opts) => {
+      clearOpts.push(opts);
+    };
+    const runOpts = {
+      skipCharThreshold: true, skipUserTurnThreshold: true, clearBufferAfterExtraction: true,
+      bufferKey: "fp-retained", forceExtractionAttempt: true,
+    };
+    // SAFETY: the literal turn satisfies BufferTurn's structural fields for this harness.
+    const turn = { role: "user", content: "x", timestamp: "2026-07-15T00:00:00Z" } as BufferTurn;
+    await coord.runExtraction([turn], runOpts);
+    await coord.runExtraction([turn], runOpts); // permanentAttempts 2 → dead-letter
+    const last = clearOpts.at(-1);
+    assert.ok(last !== undefined, "the dead-letter ran a buffer clear");
+    assert.equal(last.dropRetainedTurns, true, "the dead-letter also drops retained (judge-deferred) turns");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("provider_permanent: a failed processed-mark keeps the window parked — no clear, still retained", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    h.setFingerprintRecorder(() => {
+      throw new Error("meta save failed");
+    });
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    const clearSets: BufferTurn[][] = [];
+    h.buffer.clearAfterExtraction = async (_key, ts) => {
+      clearSets.push([...(ts ?? [])]);
+    };
+    await h.run(coord, "fp-unsaved", { force: true }); // attempt 1
+    const res = await h.run(coord, "fp-unsaved", { force: true }); // attempt 2 → copy saved, meta mark fails
+    assert.equal(res.retainedBuffer, true, "an unsaved processed mark keeps the window parked for a later pass");
+    assert.equal(clearSets.length, 0, "no buffer clear without a durable processed mark");
+    assert.equal(h.recordedProcessedCount(), 1, "the dead-letter attempted the processed mark");
+    const meta = await (await h.storageForNs("default")).loadMeta();
+    assert.equal(
+      (meta.processedExtractionFingerprints ?? []).length,
+      0,
+      "the failed mark left nothing persisted in meta",
+    );
+    // The recovery copy still landed — the next dead-letter pass rewrites it.
+    // SAFETY: a missing dropped/ dir reads as an empty name list.
+    const dropped = await readdir(path.join(h.baseDir, "ns-default", "state", "dropped")).catch(
+      () => [] as string[],
+    );
+    assert.equal(dropped.length, 1, "recovery copy saved even though the processed mark failed");
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("invariant: a failing extraction never records a processed fingerprint", async () => {
   const h = await makeHarness({ extractionBreakerFailureThreshold: 100 });
   try {
