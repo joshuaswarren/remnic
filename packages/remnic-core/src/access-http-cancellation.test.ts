@@ -4,6 +4,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 
 import { EngramAccessHttpServer } from "./access-http.js";
 import { EngramAccessService, type EngramAccessRecallRequest } from "./access-service.js";
@@ -163,7 +164,10 @@ test("disconnecting a wearable sync cancels the provider fetch and leaves the da
       method: "POST", headers, body, signal: AbortSignal.timeout(2_000),
     });
     assert.equal(response.status, 200);
-    assert.partialDeepStrictEqual(await response.json(), { summaries: [{ source, days: ["2026-06-11"] }] });
+    const { summaries } = z.object({
+      summaries: z.array(z.object({ source: z.string(), days: z.array(z.string()) })),
+    }).parse(await response.json());
+    assert.deepEqual(summaries, [{ source, days: ["2026-06-11"] }]);
     assert.equal(attempts, 2);
   } finally {
     client.destroy();
