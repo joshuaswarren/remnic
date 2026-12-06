@@ -10,7 +10,7 @@ import { log } from "../logger.js";
 import type { ResolvedScopeProfilePlan } from "../namespaces/scope-profiles.js";
 import type { BufferTurn, CodingContext } from "../types.js";
 import type { ExtractionDrain } from "./extraction-drain.js";
-import { scopeClassKey, type TurnRepresentationIndex } from "./extraction-queue-snapshot-sharing.js";
+import { createTurnRepresentationIndex, scopeClassKey, type TurnRepresentationIndex } from "./extraction-queue-snapshot-sharing.js";
 import type { ExtractionRunResult } from "./extraction-run.js";
 import type { TurnIngestionDeps } from "./turn-ingestion.js";
 
@@ -49,6 +49,76 @@ export interface PendingScopeTask {
   settlers: Array<(cause?: unknown, result?: ExtractionRunResult) => void>;
   /** Folded callers' durable-commit callbacks, fired on the task's commit. */
   durableCommits: Array<() => void>;
+}
+
+export function createPendingScopeTask(turns: readonly BufferTurn[]): PendingScopeTask {
+  return {
+    extras: [],
+    covered: createTurnRepresentationIndex(turns),
+    settlers: [],
+    durableCommits: [],
+  };
+}
+
+/**
+ * Coalesce slots (#3701): one unstarted queued task per enqueue-coalesce
+ * key. A task removes its slot when it starts (window frozen) or settles
+ * (unless folded callers still wait — the queued entry then extracts the
+ * union on their behalf, so the slot stays open for more folds). Deletes
+ * are ownership-guarded so a settle/late-start can never remove a
+ * successor's fresh registration under the same key.
+ */
+export class PendingScopeRegistry {
+  private readonly tasks = new Map<string, PendingScopeTask>();
+
+  /** The record later same-scope enqueues fold into, when one is pending. */
+  pending(key: string): PendingScopeTask | undefined {
+    return this.tasks.get(key);
+  }
+
+  register(key: string, record: PendingScopeTask): void {
+    this.tasks.set(key, record);
+  }
+
+  /** Delete the slot ONLY while `record` still owns it. */
+  releaseOwned(key: string, record: PendingScopeTask): boolean {
+    if (this.tasks.get(key) !== record) return false;
+    this.tasks.delete(key);
+    return true;
+  }
+}
+
+/**
+ * Invoke + drain the record's folded settlers with one shared outcome.
+ * splice() empties the list so a second delivery path cannot double-settle.
+ */
+export function fanOutPendingSettlers(
+  record: PendingScopeTask,
+  cause: unknown,
+  result?: ExtractionRunResult,
+): void {
+  for (const settler of record.settlers.splice(0)) {
+    try {
+      settler(cause, result);
+    } catch (settlerError) {
+      log.error(`coalesced extraction settler failed: ${settlerError}`);
+    }
+  }
+}
+
+/**
+ * Invoke + drain the record's folded durable-commit callbacks once the
+ * WHOLE union window persists — folded extras land in the tail chunks, so
+ * a per-chunk commit would report them durable too early.
+ */
+export function firePendingDurableCommits(record: PendingScopeTask): void {
+  for (const callback of record.durableCommits.splice(0)) {
+    try {
+      callback();
+    } catch (commitError) {
+      log.error(`coalesced extraction durable-commit callback failed: ${commitError}`);
+    }
+  }
 }
 
 /** Option surface of `queueBufferedExtraction` that shapes task execution. */

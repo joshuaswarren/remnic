@@ -67,7 +67,7 @@ interface BufferOverrides {
   namespacePolicies?: unknown[];
 }
 
-function makeHarness(bufferMaxTurns = 1, configOverrides: BufferOverrides = {}): Harness {
+function makeHarness(bufferMaxTurns = 1, configOverrides: BufferOverrides = {}, runExtractionHook?: (turns: readonly BufferTurn[]) => void): Harness {
   const memoryDir = mkdtempSync(join(tmpdir(), "remnic-queue-retention-"));
   const storage = new FakeStorage({ turns: [], lastExtractionAt: null, extractionCount: 0 });
   const buffer = new SmartBuffer(
@@ -117,6 +117,7 @@ function makeHarness(bufferMaxTurns = 1, configOverrides: BufferOverrides = {}):
     },
     runExtraction: async (turns: BufferTurn[]) => {
       received.push(turns);
+      runExtractionHook?.(turns);
       await gate;
       return {
         status: "completed" as const,
@@ -251,6 +252,51 @@ test("a folded caller's abort settles early; the pending task keeps its turns (#
   assert.deepEqual(h.received[1]?.map((turn) => turn.content), ["leader window", "fold then abort"]);
 });
 
+test("a leader's abort never settles folded callers; the entry still extracts (#3701)", async () => {
+  const h = makeHarness();
+  await h.coordinator.processTurn("user", "running", "k");
+  const controller = new AbortController();
+  await h.coordinator.queueBufferedExtraction([makeTurn("leader")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+    abortSignal: controller.signal,
+  });
+  const settled: string[] = [];
+  await h.coordinator.queueBufferedExtraction([makeTurn("folded")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+    onTaskSettled: (error, result) => settled.push(error === undefined ? `ok:${result?.status}` : "err"),
+  });
+  assert.equal(h.queue.length, 1, "one pending entry: the leader's");
+  controller.abort();
+  assert.deepEqual(settled, [], "the leader's abort must not settle folded callers");
+  await h.release();
+  assert.deepEqual(h.received.map((window) => window.map((turn) => turn.content)), [
+    ["running"],
+    ["leader", "folded"],
+  ], "the leader's stale entry still extracts the union for the folded callers");
+  assert.deepEqual(settled, ["ok:completed"], "folded caller settles with the run's result");
+});
+
+test("a folded caller's onDurableCommit fires once, with the completed union (#3701)", async () => {
+  const h = makeHarness();
+  await h.coordinator.processTurn("user", "running", "k");
+  await h.coordinator.queueBufferedExtraction([makeTurn("leader")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+  });
+  let commits = 0;
+  await h.coordinator.queueBufferedExtraction([makeTurn("folded")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+    onDurableCommit: () => {
+      commits += 1;
+    },
+  });
+  await h.release();
+  assert.equal(commits, 1, "the folded caller's commit fires once with the completed window");
+});
+
 test("a settled task never deletes a successor's coalesce registration (#3701)", async () => {
   const h = makeHarness();
   // A occupies the worker and blocks on the drain gate. Its onTaskSettled
@@ -278,6 +324,44 @@ test("a settled task never deletes a successor's coalesce registration (#3701)",
   await h.release();
   assert.equal(h.received.length, 2, "D folded into B — A's settle kept B's registration");
   assert.deepEqual(h.received[1]?.map((turn) => turn.content), ["b", "d"]);
+});
+
+test("an aborted task's stale entry never deletes a successor's registration (#3701)", async () => {
+  // Queue order: [A-stale, X, B]. A aborted while queued, so its entry is
+  // stale — its task-start delete must not remove B's fresh registration.
+  // X sits between them with a different scope class; inside X's run a
+  // same-scope enqueue D must still fold into B (B's record present), not
+  // register a third task.
+  let dSent = false;
+  const h = makeHarness(1, {}, (turns) => {
+    if (!dSent && turns.some((turn) => turn.content === "x")) {
+      dSent = true;
+      void h.coordinator.queueBufferedExtraction([makeTurn("d")], "trigger_mode", {
+        bufferKey: "k",
+        preemptable: true,
+      });
+    }
+  });
+  await h.coordinator.processTurn("user", "running", "k");
+  const controller = new AbortController();
+  await h.coordinator.queueBufferedExtraction([makeTurn("a")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+    abortSignal: controller.signal,
+  });
+  const xTurn = { ...makeTurn("x"), writeNamespaceOverride: "ns-x" };
+  await h.coordinator.queueBufferedExtraction([xTurn], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+  });
+  controller.abort();
+  await h.coordinator.queueBufferedExtraction([makeTurn("b")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+  });
+  await h.release();
+  assert.equal(h.received.length, 3, "D folded into B — the stale entry kept B's registration");
+  assert.deepEqual(h.received[2]?.map((turn) => turn.content), ["b", "d"]);
 });
 
 test("distinct scopes stay independent: different accepted pins never alias", async () => {
