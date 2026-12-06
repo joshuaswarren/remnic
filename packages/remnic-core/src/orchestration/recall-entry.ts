@@ -58,7 +58,7 @@ export interface RecallEntryDeps {
   readonly initPromise: Promise<void> | null;
   lastRecallFailureAtMs: number;
   lastRecallFailureLogAtMs: number;
-  logRecallFailure(err: unknown, traceId?: string): void;
+  logRecallFailure(cause: unknown, traceId?: string): void;
   readonly profiler: ProfilingCollector;
   recallInternal(
     prompt: string,
@@ -329,9 +329,9 @@ export class RecallEntryCoordinator {
     }
   }
 
-  logRecallFailure(err: unknown, traceId?: string): void {
+  logRecallFailure(cause: unknown, traceId?: string): void {
     const now = Date.now();
-    const errorMsg = err instanceof Error ? err.message : String(err);
+    const errorMsg = cause instanceof Error ? cause.message : String(cause);
     const LOG_WINDOW_MS = 60_000;
     const idleSinceLastFailureMs = now - this.deps.lastRecallFailureAtMs;
     this.deps.lastRecallFailureAtMs = now;

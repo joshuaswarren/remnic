@@ -2508,11 +2508,11 @@ export class Orchestrator {
     );
   }
 
-  private logRecallFailure(err: unknown, traceId?: string): void {
+  private logRecallFailure(cause: unknown, traceId?: string): void {
     return (this.recallEntryCoordinator ?? new RecallEntryCoordinator(
       selfDeps<ConstructorParameters<typeof RecallEntryCoordinator>[0]>(this),
     )).logRecallFailure(
-      err,
+      cause,
       traceId,
     );
   }

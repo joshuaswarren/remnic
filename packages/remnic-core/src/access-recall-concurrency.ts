@@ -14,6 +14,7 @@
  * caller signal / flight object alone).
  */
 import { abortError, isAbortError, raceAbort, throwIfAborted } from "./abort-error.js";
+import { log } from "./logger.js";
 import { hashAccessIdempotencyPayload } from "./access-idempotency.js";
 import {
   EngramAccessDeadlineExceededError,
@@ -68,6 +69,10 @@ interface RecallFlight {
   promise: Promise<RecallExecResult>;
   controller: AbortController;
   live: number;
+  /** The leader's caller-supplied trace ID, when it sent one — used to log the
+   *  follower->leader association when a coalesced caller attaches with its
+   *  own ID (issue #3499 review). */
+  leaderTraceId?: string;
   /** Set true the instant the shared pipeline acquires its concurrency slot and
    *  begins executing. Before this, a KEYED flight whose only caller aborts must
    *  cancel (nothing has committed); after it, a keyed flight must persist
@@ -369,6 +374,13 @@ export async function consumeFlight(
   cancelOnAbort: boolean = race,
 ): Promise<{ response: EngramAccessRecallResponse; reservation: BudgetReservation | undefined }> {
   const detach = attachFlightAbort(flight, request.abortSignal, cancelOnAbort);
+  // Correlation aid (issue #3499 review): a coalesced follower's response
+  // echoes its OWN trace ID, but the daemon's start/timing lines carry the
+  // leader's — record the follower->leader association at attach, before the
+  // deadline wait, so a follower's timed-out call still maps to this run.
+  if (request.traceId !== undefined && request.traceId !== flight.leaderTraceId) {
+    log.info(`recall follower [${request.traceId}] joined flight under leader [${flight.leaderTraceId ?? "derived"}]`);
+  }
   try {
     let result: RecallExecResult;
     try {
@@ -577,6 +589,7 @@ export function createAndStartFlight(
     controller,
     live: 0,
     committed: false,
+    leaderTraceId: normalizedRequest.traceId,
     onIdle: () => {
       const unregister = () => {
         if (host.recallInFlight.get(flightKey) === flight) {

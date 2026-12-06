@@ -65,6 +65,13 @@ function stubResponse(results: unknown[]): EngramAccessRecallResponse {
   return { results } as unknown as EngramAccessRecallResponse;
 }
 
+// Single trusted cast point for the private seams a stub replaces.
+function asHostSeam<T>(cause: unknown): T {
+  // SAFETY: the caller supplies the locally-declared seam contract; the cast
+  // re-labels the EngramAccessService prototype instance to that contract.
+  return cause as T;
+}
+
 function readResults(response: EngramAccessRecallResponse): unknown[] {
   assert.ok(response && typeof response === "object" && "results" in response);
   const { results } = response as { results: unknown[] };
@@ -2264,12 +2271,12 @@ test("an idempotent replay echoes the REPLAYING caller's traceId, not the origin
       traceId: request.traceId,
     }),
   });
-  const host = h.service as unknown as {
+  const host = asHostSeam<{
     handleIdempotentRead: (options: {
       idempotencyKey?: string;
       execute: () => Promise<EngramAccessRecallResponse>;
     }) => Promise<EngramAccessRecallResponse>;
-  };
+  }>(h.service);
   host.handleIdempotentRead = async (options) => {
     const key = options.idempotencyKey ?? "";
     const cached = store.get(key);
