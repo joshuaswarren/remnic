@@ -13,6 +13,11 @@ import {
 } from "undici";
 
 import { LocalLlmClient } from "./local-llm.js";
+import {
+  classifyLocalLlmRejected,
+  isParameterConfigRejection,
+  LocalLlmRejectedError,
+} from "./extraction-error-classification.js";
 import { probeFetch, type LocalLlmChatCompletionOptions } from "./local-llm-helpers.js";
 import { classifyAnalysisProviderError } from "./activity/timeline/analysis-provider.js";
 import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS, isInvalidDispatcherArg, resolveProxyEnv, routeBudgets } from "./local-llm-transport.js";
@@ -899,4 +904,150 @@ test("the extraction transport floor is fifteen minutes, well past undici's 300s
   // generic budgets; the floor must clear 301s with room to spare.
   assert.equal(EXTRACTION_MIN_TRANSPORT_BUDGET_MS, 900_000);
   assert.ok(EXTRACTION_MIN_TRANSPORT_BUDGET_MS >= 301_000);
+});
+
+test("a local parameter-refusing 400 tags lastError so classification parks the window as auth_config (#3757)", { concurrency: false }, async () => {
+  const original = globalThis.fetch;
+  // SAFETY: the stub satisfies the only fetch call this client makes.
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({ error: { message: "Unsupported parameter: 'temperature' is not supported with this model." } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    )) as typeof fetch;
+  // Unique endpoint: the rate-limit backoff state is process-wide and keyed by
+  // URL, so earlier tests' 429s must not short-circuit this request.
+  const client = new LocalLlmClient(createConfig({ localLlmUrl: "http://127.0.0.1:43701" }));
+  try {
+    primeClient(client);
+    const options: LocalLlmChatCompletionOptions = { failureDiag: {} };
+    assert.equal(
+      await client.chatCompletion([{ role: "user", content: "test" }], options),
+      null,
+    );
+    const lastError = options.failureDiag?.lastError;
+    assert.ok(lastError instanceof Error, "expected the terminal provider error to survive the request");
+    assert.equal("status" in lastError ? lastError.status : undefined, 400, "the request reached the endpoint and was refused");
+    // The sanitized code survives the producer's diagnostic (no provider text),
+    // so the extraction-layer classification parks the window for a config fix
+    // instead of dead-lettering valid turns at the permanent-attempt cap.
+    assert.equal("code" in lastError ? lastError.code : undefined, "unsupported_parameter");
+    assert.equal(
+      classifyLocalLlmRejected(new LocalLlmRejectedError(400, undefined, isParameterConfigRejection(lastError))),
+      "auth_config",
+    );
+  } finally {
+    globalThis.fetch = original;
+    await dispatcherOf(client).close();
+  }
+});
+
+test("a local content-refusing 400 carries no parameter tag and still dead-letters as provider_permanent (#3757)", { concurrency: false }, async () => {
+  const original = globalThis.fetch;
+  // SAFETY: the stub satisfies the only fetch call this client makes.
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({ error: { message: "Input content rejected: unexpected value in messages[0].content" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    )) as typeof fetch;
+  // Unique endpoint: the rate-limit backoff state is process-wide and keyed by
+  // URL, so earlier tests' 429s must not short-circuit this request.
+  const client = new LocalLlmClient(createConfig({ localLlmUrl: "http://127.0.0.1:43702" }));
+  try {
+    primeClient(client);
+    const options: LocalLlmChatCompletionOptions = { failureDiag: {} };
+    assert.equal(
+      await client.chatCompletion([{ role: "user", content: "test" }], options),
+      null,
+    );
+    const lastError = options.failureDiag?.lastError;
+    assert.ok(lastError instanceof Error, "expected the terminal provider error to survive the request");
+    assert.equal("status" in lastError ? lastError.status : undefined, 400, "the request reached the endpoint and was refused");
+    // `unexpected value` names the payload, not a request parameter — the bare
+    // phrase must not reclassify an input refusal as a setup problem.
+    assert.equal("code" in lastError ? lastError.code : undefined, undefined);
+    assert.equal(isParameterConfigRejection(lastError), false);
+    assert.equal(
+      classifyLocalLlmRejected(new LocalLlmRejectedError(400, undefined, isParameterConfigRejection(lastError))),
+      "provider_permanent",
+    );
+  } finally {
+    globalThis.fetch = original;
+    await dispatcherOf(client).close();
+  }
+});
+
+test("a local 400 carrying a provider error code tags lastError so classification parks the window as auth_config (#3757)", { concurrency: false }, async () => {
+  const original = globalThis.fetch;
+  // SAFETY: the stub satisfies the only fetch call this client makes.
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({ error: { code: "unsupported_value", message: "the request could not be processed" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    )) as typeof fetch;
+  // Unique endpoint: the rate-limit backoff state is process-wide and keyed by
+  // URL, so earlier tests' 429s must not short-circuit this request.
+  const client = new LocalLlmClient(createConfig({ localLlmUrl: "http://127.0.0.1:43703" }));
+  try {
+    primeClient(client);
+    const options: LocalLlmChatCompletionOptions = { failureDiag: {} };
+    assert.equal(
+      await client.chatCompletion([{ role: "user", content: "test" }], options),
+      null,
+    );
+    const lastError = options.failureDiag?.lastError;
+    assert.ok(lastError instanceof Error, "expected the terminal provider error to survive the request");
+    assert.equal("status" in lastError ? lastError.status : undefined, 400, "the request reached the endpoint and was refused");
+    // The provider's machine-readable `code` field is parsed alongside the
+    // message — `unsupported_value` names the request setup, not the payload.
+    assert.equal("code" in lastError ? lastError.code : undefined, "unsupported_parameter");
+    assert.equal(
+      classifyLocalLlmRejected(new LocalLlmRejectedError(400, undefined, isParameterConfigRejection(lastError))),
+      "auth_config",
+    );
+  } finally {
+    globalThis.fetch = original;
+    await dispatcherOf(client).close();
+  }
+});
+
+test("a retried transient 5xx keeps evidence when a later 413 refusal returns null (#3757)", { concurrency: false }, async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  // SAFETY: the stub satisfies the only fetch calls this client makes.
+  globalThis.fetch = (async () => {
+    calls += 1;
+    return calls === 1
+      ? new Response("backend unavailable", { status: 500 })
+      : new Response(JSON.stringify({ error: { message: "request too large" } }), {
+          status: 413,
+          headers: { "content-type": "application/json" },
+        });
+  }) as typeof fetch;
+  const client = new LocalLlmClient(
+    createConfig({ localLlmUrl: "http://127.0.0.1:43704", localLlmRetry5xxCount: 1, localLlmRetryBackoffMs: 1 }),
+  );
+  try {
+    primeClient(client);
+    const options: LocalLlmChatCompletionOptions = { failureDiag: {} };
+    assert.equal(
+      await client.chatCompletion([{ role: "user", content: "test" }], options),
+      null,
+    );
+    assert.equal(calls, 2, "the retried 5xx must reach the endpoint before the refusal");
+    const lastError = options.failureDiag?.lastError;
+    assert.ok(lastError instanceof Error, "expected the terminal provider error to survive the request");
+    assert.equal("status" in lastError ? lastError.status : undefined, 413);
+    // The retried 500 must survive on the diagnostic — the terminal 413 alone
+    // would read as a lone refusal and dead-letter the window at the cap.
+    assert.equal(options.failureDiag?.sawTransientAttempt, true);
+    assert.equal(
+      classifyLocalLlmRejected(new LocalLlmRejectedError(413, undefined, false, options.failureDiag?.sawTransientAttempt)),
+      "provider_retryable",
+    );
+    // A lone 413 with no transient sibling stays permanent.
+    assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(413, undefined, false, undefined)), "provider_permanent");
+  } finally {
+    globalThis.fetch = original;
+    await dispatcherOf(client).close();
+  }
 });

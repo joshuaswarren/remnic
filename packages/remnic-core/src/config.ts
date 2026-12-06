@@ -2864,6 +2864,8 @@ export function parseConfig(
       typeof cfg.extractionParseEmptyMaxAttempts === "number" &&
       Number.isInteger(cfg.extractionParseEmptyMaxAttempts) && cfg.extractionParseEmptyMaxAttempts > 0
         ? cfg.extractionParseEmptyMaxAttempts : 3,
+    extractionProviderPermanentMaxAttempts:
+      parsePositiveInteger(cfg.extractionProviderPermanentMaxAttempts, "extractionProviderPermanentMaxAttempts") ?? 3,
     extractionBreakerFailureThreshold:
       typeof cfg.extractionBreakerFailureThreshold === "number" &&
       Number.isInteger(cfg.extractionBreakerFailureThreshold) && cfg.extractionBreakerFailureThreshold > 0

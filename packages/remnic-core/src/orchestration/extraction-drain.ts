@@ -110,7 +110,13 @@ export class ExtractionDrain {
   constructor(deps: ExtractionDrainDeps, options?: { dropFailedChunks?: boolean }) {
     this.deps = deps;
     this.dropFailedChunks = options?.dropFailedChunks !== false;
+    // Forward the drain's drop policy so the run layer dead-letters a
+    // permanently-failing window only where dropping failures is permitted.
+    this.runExtraction = (turns, runOptions) =>
+      deps.runExtraction(turns, { ...runOptions, dropFailedChunks: this.dropFailedChunks && runOptions?.dropFailedChunks !== false });
   }
+
+  private readonly runExtraction: ExtractionDrainDeps["runExtraction"];
 
   /** Characters the coordinator would count for this window: user/assistant text, trimmed and capped per turn, context-only turns left out. */
   private windowChars(turns: readonly BufferTurn[]): number {
@@ -204,14 +210,14 @@ export class ExtractionDrain {
     if (plan.singleRun) {
       // Without duplicates this is today's single-run path: the run judges its own
       // thresholds on the raw window.
-      if (collapsed.duplicateCount === 0) return await this.deps.runExtraction(turns, runOptions);
+      if (collapsed.duplicateCount === 0) return await this.runExtraction(turns, runOptions);
       // With duplicates, eligibility belongs to the RAW window — duplicate inflation
       // must not change whether a window qualifies (#3443). Below the threshold,
       // today's skip path runs on the raw window (unmarked, so skip/capture/clear
       // judge every identity exactly as before); above it, the representative subset
       // is never re-judged — the same rule the chunk loop applies to chunks.
-      if (this.windowBelowThreshold(turns, runOptions)) return await this.deps.runExtraction(turns, runOptions);
-      return await this.deps.runExtraction(window, {
+      if (this.windowBelowThreshold(turns, runOptions)) return await this.runExtraction(turns, runOptions);
+      return await this.runExtraction(window, {
         ...runOptions,
         skipCharThreshold: true,
         skipUserTurnThreshold: true,
@@ -221,7 +227,7 @@ export class ExtractionDrain {
     // window: a window that never qualified keeps the single-run path, which
     // judges it exactly as before.
     if (!plan.resumed && this.windowBelowThreshold(turns, runOptions)) {
-      return await this.deps.runExtraction(turns, runOptions);
+      return await this.runExtraction(turns, runOptions);
     }
     // A deduped window is never re-judged on its representative subset inside the
     // run: eligibility above (or the caller's skip flags) already decided it.
@@ -360,7 +366,7 @@ export class ExtractionDrain {
       const failures = this.failureCount(bufferKey, chunk);
       let result: ExtractionRunResult;
       try {
-        result = await this.deps.runExtraction(chunk, chunkOptions);
+        result = await this.runExtraction(chunk, { ...chunkOptions, partParents });
       } catch (err) {
         this.rethrowChunkAbort(err, preempt, runOptions.abortSignal?.aborted === true);
         // A successfully dropped thrown chunk does not end the drain: later

@@ -8,7 +8,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -88,6 +88,7 @@ const migrationSummary: TierMigrationCycleSummary = {
 // ---------------------------------------------------------------------------
 
 interface Harness {
+  baseDir: string;
   config: PluginConfig;
   buffer: SmartBuffer;
   storageForNs: (ns: string) => Promise<StorageManager>;
@@ -107,7 +108,7 @@ interface Harness {
   run: (
     coord: ExtractionRunCoordinator,
     content: string,
-    opts?: { force?: boolean; failClosed?: boolean; writeNamespaceOverride?: string },
+    opts?: { force?: boolean; failClosed?: boolean; writeNamespaceOverride?: string; dropFailedChunks?: boolean },
   ) => Promise<{ status: string; reason?: string; failureClass?: string; retainedBuffer?: boolean }>;
   cleanup: () => Promise<void>;
   passiveCapture: () => { principal?: string; namespace?: string } | null;
@@ -202,6 +203,7 @@ async function makeHarness(overrides: Record<string, unknown> = {}): Promise<Har
   });
 
   return {
+    baseDir,
     config,
     buffer,
     storageForNs,
@@ -246,6 +248,7 @@ async function makeHarness(overrides: Record<string, unknown> = {}): Promise<Har
         failOnExtractionFailure: opts.failClosed === true,
         forceExtractionAttempt: opts.force === true,
         writeNamespaceOverride: opts.writeNamespaceOverride,
+        dropFailedChunks: opts.dropFailedChunks,
       });
       return { status: result.status, reason: result.reason, failureClass: result.failureClass, retainedBuffer: result.retainedBuffer };
     },
@@ -943,11 +946,413 @@ test("output_truncated: long-parks on the first failure — a retry at the same 
   }
 });
 
+test("provider_permanent: dead-letters the fingerprint at extractionProviderPermanentMaxAttempts", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    // Record processed fingerprints into meta so the processed-skip path is exercised.
+    h.setFingerprintRecorder(async (_storage, fingerprint, meta) => {
+      if (meta === undefined) return; // the dead-letter path always passes a loaded meta
+      meta.processedExtractionFingerprints = [
+        ...(meta.processedExtractionFingerprints ?? []),
+        { fingerprint, observedAt: new Date().toISOString() },
+      ];
+    });
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    await h.run(coord, "fp-1", { force: true }); // attempt 1
+    const deadLettered = await h.run(coord, "fp-1", { force: true }); // attempt 2 hits the cap → dead-letter
+    assert.notEqual(
+      deadLettered.retainedBuffer,
+      true,
+      "a consumed window is not reported as retained — the drain treats it as drained",
+    );
+
+    const storage = await h.storageForNs("default");
+    const meta = await storage.loadMeta();
+    assert.equal(
+      h.recordedProcessedCount(),
+      1,
+      "permanent failure past its cap marks the fingerprint processed",
+    );
+    assert.ok(
+      (meta.processedExtractionFingerprints ?? []).length > 0,
+      "processed fingerprint persisted to meta",
+    );
+    assert.equal(
+      (meta.extractionRetryState ?? []).length,
+      0,
+      "a dead-lettered fingerprint leaves no retry entry to resume",
+    );
+    // SAFETY: a missing dropped/ dir reads as an empty name list.
+    const dropped = await readdir(path.join(h.baseDir, "ns-default", "state", "dropped")).catch(
+      () => [] as string[],
+    );
+    assert.ok(dropped.length > 0, "dead-letter saved a dropped-chunk recovery copy");
+    // With clearBufferAfterExtraction=false the window stays buffered for the
+    // drain's own drop path to remove — termination comes from the processed
+    // mark, which the next call observes.
+    const calls = h.engineCalls();
+    const skipped = await h.run(coord, "fp-1");
+    assert.equal(skipped.reason, "processed_fingerprint");
+    assert.equal(h.engineCalls(), calls, "a processed fingerprint never calls extract() again");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("provider_permanent: no-drop callers retain the window — no processed mark, no clear, no copy", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    h.setFingerprintRecorder(async (_storage, fingerprint, meta) => {
+      if (meta === undefined) return;
+      meta.processedExtractionFingerprints = [
+        ...(meta.processedExtractionFingerprints ?? []),
+        { fingerprint, observedAt: new Date().toISOString() },
+      ];
+    });
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    const droppedDir = path.join(h.baseDir, "ns-default", "state", "dropped");
+
+    // Claim-drain policy (dropFailedChunks:false): the cap must NOT dead-letter.
+    await h.run(coord, "fp-nodrop", { force: true, dropFailedChunks: false });
+    const retained = await h.run(coord, "fp-nodrop", { force: true, dropFailedChunks: false });
+    assert.equal(retained.retainedBuffer, true, "no-drop run retains the failed window");
+    assert.equal(h.recordedProcessedCount(), 0, "no-drop path never marks the fingerprint processed");
+    const storage = await h.storageForNs("default");
+    const meta = await storage.loadMeta();
+    assert.ok(
+      (meta.extractionRetryState ?? []).length > 0,
+      "the parked retry entry survives — a retained window keeps retrying per policy",
+    );
+    // SAFETY: a missing dropped/ dir reads as an empty name list.
+    assert.deepEqual(
+      await readdir(droppedDir).catch(() => [] as string[]),
+      [],
+      "no drop happened, so no recovery copy is written",
+    );
+
+    // Fail-closed flush (failOnExtractionFailure): throws after recording; the
+    // window must stay for the caller's replay, never dead-lettered.
+    await assert.rejects(() => h.run(coord, "fp-closed", { force: true, failClosed: true }));
+    await assert.rejects(() => h.run(coord, "fp-closed", { force: true, failClosed: true }));
+    assert.equal(h.recordedProcessedCount(), 0, "fail-closed path never marks the fingerprint processed");
+    // SAFETY: a missing dropped/ dir reads as an empty name list.
+    assert.deepEqual(
+      await readdir(droppedDir).catch(() => [] as string[]),
+      [],
+      "fail-closed path writes no recovery copy — the caller still owns the window",
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("provider_permanent: dead-letter recovery copy preserves the original cleared turns", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+    extractionMaxTurnChars: 20,
+  });
+  try {
+    h.setFingerprintRecorder(async (_storage, fingerprint, meta) => {
+      if (meta === undefined) return;
+      meta.processedExtractionFingerprints = [
+        ...(meta.processedExtractionFingerprints ?? []),
+        { fingerprint, observedAt: new Date().toISOString() },
+      ];
+    });
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    const tail = "x".repeat(200); // trimmed to 20 chars for extraction, but cleared in full
+    // SAFETY: the literal turns satisfy BufferTurn's structural fields for this harness.
+    const turns = [
+      { role: "user", content: `u:fp-full-${tail}`, timestamp: "2026-07-15T00:00:00Z", persistProcessedFingerprint: true },
+      { role: "assistant", content: `a:fp-full-${tail}`, timestamp: "2026-07-15T00:00:01Z", persistProcessedFingerprint: true },
+      { role: "user", content: "context-only turn", timestamp: "2026-07-15T00:00:02Z", extractionContextOnly: true, persistProcessedFingerprint: true },
+    ] as BufferTurn[];
+    const runOpts = {
+      skipCharThreshold: true, skipUserTurnThreshold: true, clearBufferAfterExtraction: false,
+      bufferKey: "fp-full", failOnExtractionFailure: false, forceExtractionAttempt: true,
+    };
+    await coord.runExtraction(turns, runOpts);
+    await coord.runExtraction(turns, runOpts); // attempt 2 hits the cap → dead-letter
+
+    const droppedDir = path.join(h.baseDir, "ns-default", "state", "dropped");
+    // SAFETY: a missing dropped/ dir reads as an empty name list.
+    const dropped = await readdir(droppedDir).catch(() => [] as string[]);
+    assert.equal(dropped.length, 1, "exactly one recovery copy was written");
+    const payload = JSON.parse(await readFile(path.join(droppedDir, dropped[0]), "utf8"));
+    assert.equal(payload.turns.length, 3, "recovery copy keeps every cleared turn — context-only included");
+    assert.ok(
+      payload.turns[0].content.endsWith(tail),
+      "recovery copy keeps the untrimmed tail beyond extractionMaxTurnChars",
+    );
+    assert.ok(
+      payload.turns.some((t: BufferTurn) => t.extractionContextOnly === true),
+      "context-only turns are preserved in the recovery copy",
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("provider_permanent: transient attempts never consume the permanent-refusal allowance", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    h.setFingerprintRecorder(async (_storage, fingerprint, meta) => {
+      if (meta === undefined) return;
+      meta.processedExtractionFingerprints = [
+        ...(meta.processedExtractionFingerprints ?? []),
+        { fingerprint, observedAt: new Date().toISOString() },
+      ];
+    });
+    const coord = h.newCoordinator();
+    // Two transient failures first — total attempts reach the cap early, but
+    // only provider_permanent failures may consume the dead-letter allowance.
+    h.setRespond(() => failureResult("provider_retryable"));
+    await h.run(coord, "fp-mix", { force: true });
+    await h.run(coord, "fp-mix", { force: true });
+    h.setRespond(() => failureResult("provider_permanent"));
+    await h.run(coord, "fp-mix", { force: true }); // total attempts 3 > cap 2, permanentAttempts 1
+    assert.equal(h.recordedProcessedCount(), 0, "one permanent refusal never dead-letters at the cap");
+    const storage = await h.storageForNs("default");
+    const meta = await storage.loadMeta();
+    assert.equal(
+      (meta.extractionRetryState ?? [])[0]?.permanentAttempts,
+      1,
+      "the persisted entry counts permanent refusals separately",
+    );
+    await h.run(coord, "fp-mix", { force: true }); // permanentAttempts 2 hits the cap → dead-letter
+    assert.equal(h.recordedProcessedCount(), 1, "the second permanent refusal dead-letters");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("provider_permanent: the cap-reaching failure long-parks when the recovery copy cannot be written", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    const storage = await h.storageForNs("default");
+    storage.saveDroppedExtractionChunk = async () => {
+      throw new Error("disk full");
+    };
+    await h.run(coord, "fp-nocopy", { force: true });
+    await h.run(coord, "fp-nocopy", { force: true }); // permanentAttempts 2 = cap: long-park even though the copy failed
+    const meta = await storage.loadMeta();
+    const entry = (meta.extractionRetryState ?? [])[0];
+    assert.ok(entry, "the retry entry survives a failed recovery copy");
+    const delta = Date.parse(entry.nextEligibleAt) - Date.now();
+    assert.ok(
+      delta > 8_000_000,
+      `cap-reaching failure long-parks (~maxBackoff), got ${Math.round(delta / 1000)}s`,
+    );
+    const calls = h.engineCalls();
+    await h.run(coord, "fp-nocopy");
+    assert.equal(h.engineCalls(), calls, "the parked window suppresses provider calls");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("provider_permanent: a failed processed-mark save keeps the retry cap in memory", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    const storage = await h.storageForNs("default");
+    const realUpdateMeta = storage.updateMeta.bind(storage);
+    let updateCalls = 0;
+    // The third meta write is the dead-letter mark: run the mutator, then fail
+    // the save — the mirror entry must survive so the cap still applies.
+    storage.updateMeta = async (mutate) => {
+      updateCalls += 1;
+      if (updateCalls === 3) {
+        await mutate(await storage.loadMeta());
+        throw new Error("disk full");
+      }
+      return realUpdateMeta(mutate);
+    };
+    await h.run(coord, "fp-save", { force: true });
+    await h.run(coord, "fp-save", { force: true }); // cap → dead-letter; mark save fails
+    const calls = h.engineCalls();
+    await h.run(coord, "fp-save");
+    assert.equal(
+      h.engineCalls(),
+      calls,
+      "the cap survives a failed mark save — the attempt count does not restart at zero",
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("provider_permanent: a dead-lettered split chunk drops its buffered parent turn", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    // SAFETY: the literal turns satisfy BufferTurn's structural fields for this harness.
+    const parent = {
+      role: "user", content: `parent-full-content-${"p".repeat(300)}`,
+      timestamp: "2026-07-15T00:00:00Z", persistProcessedFingerprint: true,
+    } as BufferTurn;
+    // SAFETY: the literal slice turn satisfies BufferTurn's structural fields for this harness.
+    const slice = {
+      role: "user", content: "parent-full-content-ppppp",
+      timestamp: "2026-07-15T00:00:00Z",
+      extractionPartOf: { part: 1, of: 1 }, persistProcessedFingerprint: true,
+    } as BufferTurn;
+    const partParents = new Map<BufferTurn, BufferTurn>([[slice, parent]]);
+    const clearedSets: BufferTurn[][] = [];
+    h.buffer.clearAfterExtraction = async (_key, ts) => {
+      clearedSets.push([...(ts ?? [])]);
+    };
+    const runOpts = {
+      skipCharThreshold: true, skipUserTurnThreshold: true, clearBufferAfterExtraction: true,
+      bufferKey: "fp-split", forceExtractionAttempt: true, partParents,
+    };
+    await coord.runExtraction([slice], runOpts);
+    await coord.runExtraction([slice], runOpts); // permanentAttempts 2 → dead-letter
+    const lastClear = clearedSets.at(-1);
+    assert.equal(lastClear?.length, 1, "the dead-letter clears exactly one buffered turn");
+    assert.equal(
+      lastClear?.[0],
+      parent,
+      "the drop set is the buffered parent — slice copies match nothing and would strand it",
+    );
+    const droppedDir = path.join(h.baseDir, "ns-default", "state", "dropped");
+    // SAFETY: a missing dropped/ dir reads as an empty name list.
+    const dropped = await readdir(droppedDir).catch(() => [] as string[]);
+    assert.equal(dropped.length, 1, "one recovery copy written for the dead-lettered parent");
+    const payload = JSON.parse(await readFile(path.join(droppedDir, dropped[0]), "utf8"));
+    assert.equal(
+      payload.turns[0]?.content,
+      parent.content,
+      "the recovery copy holds the parent's full content, not the slice",
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("provider_permanent: dead-letter clears pass dropRetainedTurns so deferred copies die with the window", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    const clearOpts: Array<{ dropRetainedTurns?: boolean } | undefined> = [];
+    h.buffer.clearAfterExtraction = async (_key, _ts, opts) => {
+      clearOpts.push(opts);
+    };
+    const runOpts = {
+      skipCharThreshold: true, skipUserTurnThreshold: true, clearBufferAfterExtraction: true,
+      bufferKey: "fp-retained", forceExtractionAttempt: true,
+    };
+    // SAFETY: the literal turn satisfies BufferTurn's structural fields for this harness.
+    const turn = { role: "user", content: "x", timestamp: "2026-07-15T00:00:00Z" } as BufferTurn;
+    await coord.runExtraction([turn], runOpts);
+    await coord.runExtraction([turn], runOpts); // permanentAttempts 2 → dead-letter
+    const last = clearOpts.at(-1);
+    assert.ok(last !== undefined, "the dead-letter ran a buffer clear");
+    assert.equal(last.dropRetainedTurns, true, "the dead-letter also drops retained (judge-deferred) turns");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("provider_permanent: a failed processed-mark keeps the window parked — no clear, still retained", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    h.setFingerprintRecorder(() => {
+      throw new Error("meta save failed");
+    });
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    const clearSets: BufferTurn[][] = [];
+    h.buffer.clearAfterExtraction = async (_key, ts) => {
+      clearSets.push([...(ts ?? [])]);
+    };
+    await h.run(coord, "fp-unsaved", { force: true }); // attempt 1
+    const res = await h.run(coord, "fp-unsaved", { force: true }); // attempt 2 → copy saved, meta mark fails
+    assert.equal(res.retainedBuffer, true, "an unsaved processed mark keeps the window parked for a later pass");
+    assert.equal(clearSets.length, 0, "no buffer clear without a durable processed mark");
+    assert.equal(h.recordedProcessedCount(), 1, "the dead-letter attempted the processed mark");
+    const meta = await (await h.storageForNs("default")).loadMeta();
+    assert.equal(
+      (meta.processedExtractionFingerprints ?? []).length,
+      0,
+      "the failed mark left nothing persisted in meta",
+    );
+    // The recovery copy still landed — the next dead-letter pass rewrites it.
+    // SAFETY: a missing dropped/ dir reads as an empty name list.
+    const dropped = await readdir(path.join(h.baseDir, "ns-default", "state", "dropped")).catch(
+      () => [] as string[],
+    );
+    assert.equal(dropped.length, 1, "recovery copy saved even though the processed mark failed");
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("invariant: a failing extraction never records a processed fingerprint", async () => {
   const h = await makeHarness({ extractionBreakerFailureThreshold: 100 });
   try {
     const coord = h.newCoordinator();
-    for (const cls of ["provider_retryable", "parse_empty", "output_truncated", "auth_config"] as const) {
+    for (const cls of ["provider_retryable", "parse_empty", "output_truncated", "auth_config", "provider_permanent"] as const) {
       h.setRespond(() => failureResult(cls));
       await h.run(coord, `fp-${cls}`, { force: true });
     }

@@ -79,7 +79,9 @@ test("a rejected request (HTTP 400, no reply) logs the same diagnostic once and 
     if (options.failureDiag) options.failureDiag.lastError = Object.assign(new Error("local LLM http failure"), { status: 400 });
     return null;
   });
-  assert.equal(result.extractionFailureClass, "parse_empty");
+  // A status-bearing refusal is provider_permanent (#3757): the status still
+  // classifies the window even though no reply text arrived to parse.
+  assert.equal(result.extractionFailureClass, "provider_permanent");
   const lines = warns.filter((w) => w.includes(MARKER));
   assert.equal(lines.length, 1);
   assert.match(lines[0]!, /replyChars=0 /);

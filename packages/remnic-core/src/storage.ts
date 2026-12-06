@@ -1623,9 +1623,8 @@ export interface MemoryWriteResult {
 
 /**
  * Defensively parse the persisted per-fingerprint extraction retry state from
- * meta.json. Mirrors the tolerance of the `processedExtractionFingerprints`
- * loader: unknown/legacy shapes are dropped, never thrown on. Uses `in`/typeof
- * narrowing (no inline casts) so a malformed entry can't slip through typed.
+ * meta.json — unknown/legacy shapes are dropped, never thrown on. Uses
+ * `in`/typeof narrowing (no inline casts) so a malformed entry can't slip through.
  */
 function parseExtractionRetryStateEntries(raw: unknown): NonNullable<MetaState["extractionRetryState"]> {
   if (!Array.isArray(raw)) return [];
@@ -1638,14 +1637,16 @@ function parseExtractionRetryStateEntries(raw: unknown): NonNullable<MetaState["
     if (!("firstFailedAt" in entry) || typeof entry.firstFailedAt !== "string") continue;
     if (!("lastFailureClass" in entry)) continue;
     const cls = entry.lastFailureClass;
-    if (cls !== "provider_retryable" && cls !== "parse_empty" && cls !== "output_truncated" && cls !== "auth_config") continue;
+    if (cls !== "provider_retryable" && cls !== "parse_empty" && cls !== "output_truncated" && cls !== "auth_config" && cls !== "provider_permanent") continue;
     const lastFailureClass: ExtractionFailureClass = cls;
+    const pa = "permanentAttempts" in entry ? entry.permanentAttempts : undefined;
     valid.push({
       fingerprint: entry.fingerprint,
       attempts: entry.attempts,
       nextEligibleAt: entry.nextEligibleAt,
       firstFailedAt: entry.firstFailedAt,
       lastFailureClass,
+      permanentAttempts: Number.isFinite(pa) ? pa : undefined,
     });
   }
   return valid;

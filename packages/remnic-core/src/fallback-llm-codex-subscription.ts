@@ -19,6 +19,7 @@ import {
   getCodexSubscriptionShutdownSignal,
   isDefaultRegisteredCodexSubscriptionRunner,
 } from "./providers/codex-subscription.js";
+import { isParameterConfigRejection } from "./extraction-error-classification.js";
 import type { GetRuntimeAuthForModelFn, ResolveApiKeyFn } from "./resolve-provider-secret.js";
 import { resolveHomeDir } from "./runtime/env.js";
 import type { GatewayConfig, ModelProviderConfig } from "./types.js";
@@ -267,8 +268,10 @@ export interface StructuredParseFailure {
   attemptedModel?: string;
   /** HTTP status when known. Never a response body. */
   httpStatus?: number;
-  /** Coarse class: http_4xx / http_5xx / timeout / network / empty / schema_rejection / no_models. */
+  /** Coarse class: http_4xx / http_4xx_parameter / http_5xx / timeout / network / empty / schema_rejection / no_models. */
   errorClass?: string;
+  /** An earlier model in the chain failed transiently (5xx/408/429/timeout/network) — the last-attempt refusal is not conclusive proof the window is unextractable. */
+  sawTransientAttempt?: boolean;
 }
 
 export type StructuredParseResult<T> =
@@ -306,7 +309,14 @@ export function fallbackLlmRuntimeContextFromConfig(
   };
 }
 
-const HTTP_STATUS_IN_MESSAGE = /\b([1-5]\d{2})\b/;
+// Only trust a status token at the message start (`400 {...}` SDK shape) or
+// beside an HTTP/status keyword — a bare 3-digit token elsewhere is usually
+// part of prose (e.g. "after 400 attempts") and must not masquerade as an
+// HTTP refusal (#3757). No status → `provider_retryable`, the safe direction.
+// Every quantifier is bounded so the scan stays linear on hostile messages
+// (CodeQL polynomial-regex alert on uncontrolled data).
+const HTTP_STATUS_IN_MESSAGE =
+  /(?:^\s{0,4}\(?\s{0,4}|(?:https?[\w./]{0,16}|status\s{0,4}code|status|error)\b\s{0,4}[:=]?\s{0,4}\(?\s{0,4})([1-5]\d{2})\b/i;
 
 export function isTimeoutError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -359,7 +369,11 @@ export function classifyThrownProviderError(err: unknown): Omit<StructuredParseF
     return {
       failureReason: "http_error",
       httpStatus,
-      errorClass: errorClassForHttpStatus(httpStatus),
+      // A 400 that refuses a request parameter (unsupported `temperature`,
+      // unknown field) is a setup failure — tag it so the failure-class
+      // mapping retains the window instead of dead-lettering it.
+      errorClass:
+        httpStatus === 400 && isParameterConfigRejection(err) ? "http_4xx_parameter" : errorClassForHttpStatus(httpStatus),
     };
   }
   return { failureReason: "http_error", errorClass: "network" };

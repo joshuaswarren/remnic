@@ -314,14 +314,12 @@ export class SmartBuffer {
     this.pendingSave = true;
     if (this.firstPendingAtMs === null) this.firstPendingAtMs = now;
     if (now - this.firstPendingAtMs >= ms * BUFFER_SAVE_MAX_DEFER_MULTIPLIER) {
-      // Staleness cap hit: run the persist pass inline rather than re-arming
-      // the debounce. Session-level deferral (#3389) may still rate-limit a
-      // large rewrite; when it does, armDeferredRetry keeps the save pending
-      // and retries at the session's eligibility time, so the pass's tail
-      // cannot sit in memory waiting for a turn that may never come (3481
-      // review). Drop the armed timer and only mark clean on success — a
-      // failure keeps the save pending + re-arms so shutdown/the next timer
-      // retries (issue #1909 review round 2), never diverging memory from disk.
+      // Staleness cap hit: run the persist pass inline rather than re-arming the
+      // debounce. Session-level deferral (#3389) may still rate-limit a large
+      // rewrite; armDeferredRetry retries at the session's eligibility, so the
+      // pass's tail cannot wait on a turn that may never come (3481 review).
+      // Drop the armed timer and only mark clean on success — a failure keeps
+      // the save pending + re-arms (#1909 review 2).
       clearTimeout(this.saveTimer ?? undefined);
       this.saveTimer = null;
       try {
@@ -717,18 +715,16 @@ export class SmartBuffer {
       // trailing-edge timer (issue #1909) instead of rewriting per turn.
       await this.scheduleSave();
     } else {
-      // Persist immediately within this mutation (awaited) when either:
-      //  - the turn triggered extraction (the buffer must be durable), or
-      //  - debounce is disabled (bufferSaveDebounceMs <= 0), which reproduces
-      //    the legacy save-every-turn behavior byte-for-byte.
+      // Persist immediately within this mutation (awaited) when either the turn
+      // triggered extraction (the buffer must be durable) or debounce is
+      // disabled (bufferSaveDebounceMs <= 0), which reproduces the legacy
+      // save-every-turn behavior byte-for-byte.
       // Round 8 thread 4: the write is attempted BEFORE the pending state is
       // cleared, and a failed write leaves it pending (+ a re-armed timer) for
       // shutdown/timer retry instead of dropping the in-memory turns.
       // #3389: a keep_buffering turn has no extraction barrier, so this pass
-      // may defer rewriting a large session file that was just persisted —
-      // the rewrite cadence for huge sessions collapses from per-turn to
-      // once per BUFFER_SESSION_DEFER_INTERVAL_MS. A triggering turn is a
-      // durability barrier and passes allowDeferral: false.
+      // may defer rewriting a large session file that was just persisted. A
+      // triggering turn is a durability barrier and passes allowDeferral: false.
       await this.saveNowRetainingPendingOnFailure("recordTurn", { allowDeferral: decision === "keep_buffering" });
     }
     return {
@@ -844,13 +840,9 @@ export class SmartBuffer {
   ): Promise<number | null> {
     if (!this.surpriseProbe) return null;
     try {
-      // Hard timeout around the probe so a hung embedder cannot stall
-      // `addTurn()` before `save()`. A slow probe would otherwise
-      // prevent the just-appended turn from ever being persisted. The
-      // timeout is a soft bound — we race it against the probe, take
-      // whichever settles first, and treat the timeout as
-      // "probe unavailable, fall through" rather than an error that
-      // surfaces to the caller.
+      // Hard timeout around the probe: a hung embedder must not stall
+      // `addTurn()` before `save()`. Soft bound — on timeout we treat the
+      // probe as unavailable and fall through rather than erroring.
       const score = await probeWithTimeout(
         this.surpriseProbe.scoreTurn(bufferKey, turn, priorTurns),
         this.config.bufferSurpriseProbeTimeoutMs,
@@ -1050,16 +1042,15 @@ export class SmartBuffer {
   async clearAfterExtraction(
     bufferKey = "default",
     extractedTurns?: readonly BufferTurn[],
-    options?: { allowNonPrefix?: boolean },
+    options?: { allowNonPrefix?: boolean; dropRetainedTurns?: boolean },
   ): Promise<void> {
     await this.enqueueMutation(async () => {
       // Drop any armed debounce TIMER so it cannot fire mid-mutation and race
       // our post-clear write, but KEEP the pending-save state (issue #1909
       // review round 13): the post-clear save below can fail, and clearing the
       // pending flag here would strand buffered turns — including turns from
-      // OTHER sessions that only ever entered the debounced pending state — with
-      // nothing left to retry them. saveNowRetainingPendingOnFailure clears the
-      // pending state only after a durable write, or re-arms it on failure.
+      // other sessions only ever in the debounced pending state — with nothing
+      // left to retry them. saveNowRetainingPendingOnFailure re-arms on failure.
       if (this.saveTimer) {
         clearTimeout(this.saveTimer);
         this.saveTimer = null;
@@ -1101,7 +1092,18 @@ export class SmartBuffer {
             );
           }
         }
-        if (!clearedLiveTurns) {
+        // Dead-letter callers also drop the retained (judge-deferred) copies in
+        // the window: survivors would be prepended into later windows and could
+        // re-poison them (#3757). Normal clears keep retainedTurns as intended.
+        // A retained-only removal must not early-return: session persistence
+        // writes only dirty keys, so markDirty below is what persists it.
+        let droppedRetained = false;
+        if (options?.dropRetainedTurns === true && entry.retainedTurns && entry.retainedTurns.length > 0) {
+          const kept = subtractBufferTurns(entry.retainedTurns, extractedTurns);
+          droppedRetained = kept.length !== entry.retainedTurns.length;
+          if (kept.length > 0) entry.retainedTurns = kept; else delete entry.retainedTurns;
+        }
+        if (!clearedLiveTurns && !droppedRetained) {
           await this.saveNowRetainingPendingOnFailure("clearAfterExtraction");
           return;
         }

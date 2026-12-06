@@ -223,10 +223,15 @@ export class FallbackLlmClient {
       errorClass: "network",
     };
 
+    let sawTransientAttempt = false;
     const recordFailure = (
       failure: Omit<StructuredParseFailure, "result">,
       attemptedModel?: string,
     ): void => {
+      // A transient sibling attempt (5xx/408/429/timeout/network) means the surviving
+      // last failure — even a permanent-looking refusal — is inconclusive (#3757).
+      sawTransientAttempt ||= failure.failureReason === "timeout" || failure.errorClass === "network" ||
+        failure.errorClass === "http_5xx" || failure.httpStatus === 408 || failure.httpStatus === 429;
       lastFailure = attemptedModel ? { ...failure, attemptedModel } : failure;
     };
 
@@ -368,7 +373,7 @@ export class FallbackLlmClient {
 
     const toOutcome = (response: FallbackLlmResponse | null): ChatCompletionOutcome => {
       if (response) return { ok: true, response };
-      return { ok: false, failure: lastFailure };
+      return { ok: false, failure: sawTransientAttempt ? { ...lastFailure, sawTransientAttempt: true } : lastFailure };
     };
 
     if (typeof options.timeoutMs === "number") {
@@ -442,11 +447,9 @@ export class FallbackLlmClient {
     try {
       outcome = await this.completeChat(messages, options);
     } catch (err) {
-      // Caller aborts must propagate (e.g. recall planner cancellation) — do
-      // not swallow them as a provider failure, or abort-driven callers lose
-      // cancellation and treat it as an extraction error (codex review).
-      // Terminal codex-subscription failures propagate for the same reason:
-      // their TimeoutError/auth guidance is the documented contract.
+      // Caller aborts and terminal codex-subscription failures propagate (the
+      // TimeoutError/auth guidance is their documented contract) — swallowing
+      // them as provider failures would lose abort-driven cancellation.
       if (options.signal?.aborted || isTerminalCodexSubscriptionError(err)) throw err;
       if (isTimeoutError(err)) {
         return { result: null, failureReason: "timeout", errorClass: "timeout" };
@@ -586,11 +589,9 @@ export class FallbackLlmClient {
 
     // Implicit last-resort: when a task-specific modelChain override is active,
     // append the gateway default model so a stale or exhausted taskModelChain
-    // never leaves the chain empty — Remnic should never be the reason a chat is
-    // interrupted by a flush failure. Keyed on `modelChainOverride?.primary` —
-    // the SAME activation condition chain resolution uses above — so a
-    // primary-less override (e.g. {}) that falls through to a persona/default
-    // chain does NOT get the default appended (gotcha #39). Issue #1365 / PR #1370.
+    // never interrupts a chat on a flush failure. Keyed on `modelChainOverride?.primary`
+    // (the same activation condition used above) so a primary-less override falling
+    // through to a persona/default chain does NOT get the default appended (gotcha #39). Issue #1365 / PR #1370.
     if (includeDefaultModelFallback && modelChainOverride?.primary && modelStrings.length > 0) {
       // Append the FULL gateway default chain (primary + fallbacks), not just
       // the primary — if the default primary is also unreachable, a listed
@@ -636,9 +637,8 @@ export class FallbackLlmClient {
     const modelId = parts.slice(1).join("/"); // Handle cases like "openai/gpt-5.5"
 
     // Respect the active gateway config first so profile-local overrides and
-    // credentials win. Fall back to the materialized models.json only when
-    // the provider is absent from the loaded config (for built-in providers
-    // registered by the gateway at runtime).
+    // credentials win; materialized models.json only when the provider is
+    // absent from the loaded config (runtime-registered built-ins).
     const resolvedProvider = this.resolveProviderConfig(requestedProviderId, providers);
     const providerConfig = resolvedProvider?.config;
     if (!providerConfig) {
@@ -777,10 +777,9 @@ export class FallbackLlmClient {
       return await this.callOpenAIResponses(effectiveConfig, model.modelId, messages, capped);
     }
 
-    // For OpenAI-compatible chat-completions APIs (openai-completions,
-    // ollama, etc.) and unknown formats, use chat completions — the gateway's
-    // runtime auth resolver returns request-ready base URL and credentials for
-    // most providers.
+    // For OpenAI-compatible chat-completions APIs (openai-completions, ollama,
+    // etc.) and unknown formats, use chat completions — the gateway's runtime
+    // auth resolver returns request-ready base URL and credentials for most providers.
     return await this.callOpenAI(
       effectiveConfig,
       model.modelId,

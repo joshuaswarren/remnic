@@ -1703,17 +1703,17 @@ export interface PluginConfig
   extractionRetryJitterRatio: number;
   /** Max attempts for a `parse_empty` fingerprint before it is long-parked. */
   extractionParseEmptyMaxAttempts: number;
+  /** Max attempts for a `provider_permanent` fingerprint before it dead-letters — recovery copy saved, marked processed. */
+  extractionProviderPermanentMaxAttempts: number;
   /** Consecutive provider failures before the circuit breaker opens. */
   extractionBreakerFailureThreshold: number;
   /** Breaker open cooldown (ms) for transient provider failures. */
   extractionBreakerCooldownMs: number;
   /** Breaker open cooldown (ms) for auth/config failures (longer — provider is misconfigured). */
   extractionBreakerAuthCooldownMs: number;
-  /** Consecutive failed extraction attempts after which the failing
-   *  trigger-drain chunk is dropped (side-file copy under `state/dropped/`). Default: `5`. */
+  /** Consecutive failed trigger-drain attempts after which the chunk is dropped (side-file copy under `state/dropped/`). Default: `5`. */
   extractionChunkDropAfterFailures: number;
-  /** Maximum rendered characters per extraction call; oversized turns split
-   *  into verbatim `extractionPartOf` parts so every part is extracted. Default: `12000`. */
+  /** Maximum rendered characters per extraction call; oversized turns split into verbatim `extractionPartOf` parts. Default: `12000`. */
   extractionCallMaxChars: number;
   // Local LLM fast tier (v9.1) — smaller model for quick ops
   localLlmFastEnabled: boolean;
@@ -3523,8 +3523,7 @@ export interface MetaState {
   }>;
   /**
    * Per-fingerprint extraction retry/backoff state (extraction hot-loop
-   * hardening). Optional and default-safe: older meta files without it load
-   * unchanged. Bounded to the newest entries at write time.
+   * hardening). Optional and default-safe; bounded to the newest entries at write time.
    */
   extractionRetryState?: Array<{
     fingerprint: string;
@@ -3532,6 +3531,7 @@ export interface MetaState {
     nextEligibleAt: string; // ISO
     firstFailedAt: string; // ISO
     lastFailureClass: ExtractionFailureClass;
+    permanentAttempts?: number;
   }>;
 }
 

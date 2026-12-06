@@ -81,6 +81,9 @@ export interface ExtractionRetryStateEntry {
   nextEligibleAtMs: number;
   firstFailedAtMs: number;
   lastFailureClass: ExtractionFailureClass;
+  /** Only `provider_permanent` failures count here — transient/setup failures
+   *  must not consume the terminal-refusal allowance (issue #3757). */
+  permanentAttempts?: number;
 }
 
 export interface ExtractionResilienceStatus {
@@ -135,16 +138,23 @@ export function computeExtractionRetryNextEligibleMs(
 
 /**
  * Whether a recorded failure long-parks the fingerprint: `output_truncated`
- * can never succeed at the same output ceiling, and `parse_empty` past its
- * attempt cap has shown this window unparseable — both park to max backoff.
- * The retained window still drains under a raised ceiling (#3521).
+ * can never succeed at the same output ceiling, `parse_empty` past its attempt
+ * cap has shown this window unparseable, and `provider_permanent` past its cap
+ * normally dead-letters — the park is the fallback when the dead-letter's
+ * recovery copy could not be written. The retained window still drains under a
+ * raised ceiling (#3521).
  */
 export function extractionFailureLongParks(
   cls: ExtractionFailureClass,
   attempts: number,
   parseEmptyMaxAttempts: number,
+  providerPermanentMaxAttempts: number = parseEmptyMaxAttempts,
 ): boolean {
-  return cls === "output_truncated" || (cls === "parse_empty" && attempts > parseEmptyMaxAttempts);
+  return (
+    cls === "output_truncated" ||
+    (cls === "parse_empty" && attempts > parseEmptyMaxAttempts) ||
+    (cls === "provider_permanent" && attempts >= providerPermanentMaxAttempts)
+  );
 }
 
 /**
@@ -486,4 +496,100 @@ export async function extractChunkedExtraction(
     `extraction chunked: ${turns.length} turns across ${chunks.length} calls (budget ${budget} chars)`,
   );
   return merged;
+}
+
+/**
+ * Dead-letter bound for `provider_permanent` failures (the unbounded
+ * remnic-buffer-drain loop): once a fingerprint fails `permanentMaxAttempts`
+ * times with a terminal input refusal that a resend can never fix, the retry
+ * loop must END — the fingerprint is marked processed so later attempts
+ * short-circuit. Same rule as the drain's drop path: a dropped-chunk recovery
+ * copy under `state/dropped/` is written first, and if the copy cannot be
+ * written the window stays buffered and parked instead of being silently lost.
+ * Never throws on a storage failure — the run already holds its failure result.
+ */
+export async function maybeDeadLetterPermanentExtractionFailure(args: {
+  readonly recorded: boolean;
+  readonly dropAllowed: boolean;
+  readonly failureClass: ExtractionFailureClass;
+  /** Permanent-refusal count only — transient/setup failures never consume the allowance. */
+  readonly permanentAttempts: number;
+  readonly permanentMaxAttempts: number;
+  readonly storage: StorageManager;
+  readonly bufferKey: string;
+  readonly turns: readonly BufferTurn[];
+  /** In-flight part copy → its buffered source turn (`extractionPartOf` splits). */
+  readonly partParents?: ReadonlyMap<BufferTurn, BufferTurn>;
+  readonly fingerprint: string;
+  readonly clearBufferedTurns: (dropTurns: readonly BufferTurn[]) => Promise<void>;
+  readonly recordProcessed: (
+    storage: StorageManager,
+    fingerprint: string,
+    meta: MetaState,
+  ) => Promise<void>;
+  /** Drop the fingerprint from persisted retry state only (inside the meta mutator). */
+  readonly clearPersistedRetryEntry: (meta: MetaState) => boolean;
+  /** Drop the fingerprint from the in-memory mirror — called only after the save lands. */
+  readonly clearRetryMirror: () => void;
+  readonly isDeadlineError: (err: Error) => boolean;
+  readonly runDeadlineAware: <T>(
+    operation: () => Promise<T>,
+    phase: string,
+    clearTimerOnError?: boolean,
+  ) => Promise<T>;
+}): Promise<boolean> {
+  // No-drop callers (fail-closed flushes, claim drains) retain the window: the
+  // permanent failure stays parked for replay rather than silently processed.
+  if (!args.recorded || !args.dropAllowed || args.failureClass !== "provider_permanent") return false;
+  if (args.permanentAttempts < Math.max(1, args.permanentMaxAttempts)) return false;
+  // Split turns: slice copies match nothing buffered, so the drop set is the
+  // parents — same rule as the drain's drop path. Dropping only the copies
+  // would strand the parent and re-enter the retry cycle forever.
+  const dropTurns =
+    args.partParents === undefined
+      ? args.turns
+      : [...new Set(args.turns.map((t) => args.partParents?.get(t) ?? t))];
+  const reason =
+    `dead-lettered after ${args.permanentAttempts} provider_permanent extraction failures ` +
+    "(a resend of the identical request cannot succeed)";
+  let copyPath: string | null = null;
+  try {
+    copyPath = await args.runDeadlineAware(
+      () => args.storage.saveDroppedExtractionChunk(args.bufferKey, reason, dropTurns),
+      "during_dead_letter_copy",
+      false,
+    );
+  } catch (err) {
+    if (err instanceof Error && args.isDeadlineError(err)) throw err;
+    log.warn(
+      "runExtraction: could not save the dead-letter recovery copy; keeping the window buffered and parked",
+      err,
+    );
+    return false;
+  }
+  try {
+    await args.runDeadlineAware(
+      () =>
+        args.storage.updateMeta(async (freshMeta) => {
+          await args.recordProcessed(args.storage, args.fingerprint, freshMeta);
+          args.clearPersistedRetryEntry(freshMeta);
+        }),
+      "during_dead_letter_mark",
+      false,
+    );
+    // The mirror entry clears only after the save lands: a failed save would
+    // otherwise restart the permanent-attempt count at zero in this process
+    // while the persisted entry stayed at the cap.
+    args.clearRetryMirror();
+  } catch (err) {
+    if (err instanceof Error && args.isDeadlineError(err)) throw err;
+    // Without a durable processed mark the window must stay buffered: clearing
+    // it here would let recaptured content reach the provider again after a
+    // restart instead of being skipped as processed_fingerprint.
+    log.warn("runExtraction: failed to mark dead-lettered fingerprint processed; keeping the window parked", err);
+    return false;
+  }
+  log.warn(`runExtraction: ${reason}; recovery copy saved to ${copyPath}`);
+  await args.runDeadlineAware(() => args.clearBufferedTurns(dropTurns), "during_dead_letter_clear");
+  return true;
 }
