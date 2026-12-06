@@ -313,8 +313,10 @@ export function fallbackLlmRuntimeContextFromConfig(
 // beside an HTTP/status keyword — a bare 3-digit token elsewhere is usually
 // part of prose (e.g. "after 400 attempts") and must not masquerade as an
 // HTTP refusal (#3757). No status → `provider_retryable`, the safe direction.
+// Every quantifier is bounded so the scan stays linear on hostile messages
+// (CodeQL polynomial-regex alert on uncontrolled data).
 const HTTP_STATUS_IN_MESSAGE =
-  /(?:^\s{0,4}\(?\s{0,4}|(?:http[\w./]*|status(?:\s{0,4}code)?|error)\s{0,4}[:=]?\s{0,4}\(?\s{0,4})([1-5]\d{2})\b/i;
+  /(?:^\s{0,4}\(?\s{0,4}|(?:https?[\w./]{0,16}|status\s{0,4}code|status|error)\b\s{0,4}[:=]?\s{0,4}\(?\s{0,4})([1-5]\d{2})\b/i;
 
 export function isTimeoutError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
