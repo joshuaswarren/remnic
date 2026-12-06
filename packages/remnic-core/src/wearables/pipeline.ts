@@ -16,7 +16,7 @@
  */
 
 import { fillWearableConversationLocations } from "../location/tagging.js";
-import { isAbortError } from "../abort-error.js";
+import { isAbortError, throwIfAborted } from "../abort-error.js";
 import { cleanConversation } from "./cleanup.js";
 import { describeErrorForOperator, WearablesInputError } from "./errors.js";
 import {
@@ -214,12 +214,14 @@ async function fetchAllConversationsForDate(
   const seenCursors = new Set<string>();
   const collect = () => [...byId.values()];
   for (let page = 0; page < PAGE_SAFETY_CEILING; page++) {
+    throwIfAborted(signal);
     const result = await connector.fetchConversations({
       date,
       timezone,
       cursor,
       signal,
     });
+    throwIfAborted(signal);
     for (const conversation of result.conversations) {
       byId.set(conversation.id, conversation);
     }
@@ -374,7 +376,13 @@ export async function syncWearableSource(
       timezone,
       options.signal,
       summary.warnings,
-    );
+    ).catch(async (err) => {
+      if (options.signal?.aborted || isAbortError(err)) {
+        await reindexSyncWrites(summary, deps.afterWrites);
+        throwIfAborted(options.signal);
+      }
+      throw err;
+    });
     const cleaned = cleanDay(
       fetched.conversations,
       connector.id,
@@ -591,10 +599,12 @@ export async function syncWearableSource(
         // every later sync replays the same failure and never advances.
         let result;
         try {
+          throwIfAborted(options.signal);
           result = await connector.fetchNativeMemories({
             cursor,
             signal: options.signal,
           });
+          throwIfAborted(options.signal);
           const imported = await importNativeMemories(
             connector.id,
             result.memories,
@@ -608,7 +618,11 @@ export async function syncWearableSource(
           importedNativeIds.push(...imported.importedIds);
           for (const id of imported.importedIds) alreadyImported.add(id);
         } catch (err) {
-          if (isAbortError(err)) throw err;
+          if (options.signal?.aborted || isAbortError(err)) {
+            await reindexSyncWrites(summary, deps.afterWrites);
+            throwIfAborted(options.signal);
+            throw err;
+          }
           summary.warnings.push(
             `${connector.id}: native-memory import failed: ${describeErrorForOperator(err)} — skipped; it retries on the next sync`,
           );
@@ -632,22 +646,7 @@ export async function syncWearableSource(
     }
   }
 
-  const wroteAnything =
-    summary.transcriptsWritten.length > 0 ||
-    summary.memoriesCreated > 0 ||
-    summary.memoriesPromoted > 0 ||
-    summary.memoriesDemoted > 0 ||
-    summary.memoriesBlocked > 0 ||
-    summary.nativeMemoriesImported > 0;
-  if (wroteAnything && deps.afterWrites) {
-    try {
-      await deps.afterWrites();
-    } catch (err) {
-      summary.warnings.push(
-        `search reindex failed (writes are stored and will index on the next update): ${describeErrorForOperator(err)}`,
-      );
-    }
-  }
+  await reindexSyncWrites(summary, deps.afterWrites);
 
   // Watermark advances only now — after transcript writes, memory
   // writes, and native imports all succeeded.
@@ -688,6 +687,25 @@ export async function syncWearableSource(
   await saveSyncState(deps.memoryDir, syncState);
 
   return summary;
+}
+
+async function reindexSyncWrites(summary: WearableSyncSummary, afterWrites: WearableSyncDeps["afterWrites"]): Promise<void> {
+  const wroteAnything =
+    summary.transcriptsWritten.length > 0 ||
+    summary.memoriesCreated > 0 ||
+    summary.memoriesPromoted > 0 ||
+    summary.memoriesDemoted > 0 ||
+    summary.memoriesBlocked > 0 ||
+    summary.nativeMemoriesImported > 0;
+  if (wroteAnything && afterWrites) {
+    try {
+      await afterWrites();
+    } catch (err) {
+      summary.warnings.push(
+        `search reindex failed (writes are stored and will index on the next update): ${describeErrorForOperator(err)}`,
+      );
+    }
+  }
 }
 
 /**

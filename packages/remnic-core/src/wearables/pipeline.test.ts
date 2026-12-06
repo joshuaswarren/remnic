@@ -482,6 +482,50 @@ test("a native-memory import failure warns and lets the sync complete", async ()
   }
 });
 
+for (const stage of ["conversations", "native memories"]) {
+  test(`a cancelled ${stage} fetch still indexes earlier transcript writes`, async () => {
+    const memoryDir = mkdtempSync(path.join(tmpdir(), "remnic-pipeline-"));
+    try {
+      const date = "2026-06-10";
+      const { deps, written, reindexes } = makeDeps(memoryDir);
+      const connector = fakeConnector({
+        [date]: [
+          makeConversation("c1", date, [
+            { speaker: "user", text: "The launch moved to September twelfth per the planning chat." },
+          ]),
+        ],
+      });
+      const controller = new AbortController();
+      const abortFetch = (): never => {
+        controller.abort();
+        throw new Error("provider decoder could not read the cancelled response");
+      };
+      if (stage === "conversations") {
+        const fetchConversations = connector.fetchConversations;
+        connector.fetchConversations = async (opts) =>
+          opts.date === date ? fetchConversations(opts) : abortFetch();
+      } else {
+        connector.fetchNativeMemories = async () => abortFetch();
+      }
+      await assert.rejects(
+        syncWearableSource(
+          connector,
+          settings({ importNativeMemories: "review" }),
+          config(),
+          { days: 2, signal: controller.signal },
+          deps,
+        ),
+        { name: "AbortError" },
+      );
+      assert.deepEqual(written.map((entry) => entry.date), [date]);
+      assert.equal(reindexes.count, 1);
+      assert.equal((await loadSyncState(memoryDir)).sources.testsource, undefined);
+    } finally {
+      rmSync(memoryDir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("a single failed native-memory write keeps the rest of the page", async () => {
   const memoryDir = mkdtempSync(path.join(tmpdir(), "remnic-pipeline-"));
   try {
