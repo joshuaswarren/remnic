@@ -1,4 +1,5 @@
 import type { WearablesService } from "./wearables/service.js";
+import type { WearableSyncOptions } from "./wearables/pipeline.js";
 import type { MeetingsService, MeetingsGetResult, MeetingsListResult } from "./meetings/service.js";
 import type { MeetingsDayBuildSummary } from "./meetings/build.js";
 
@@ -13,6 +14,8 @@ export type WearablesMeetingsScope = {
   authenticatedPrincipal?: string;
   namespace?: string;
 };
+
+export type WearablesSyncRequest = WearableSyncOptions & WearablesMeetingsScope & { source?: string };
 
 /**
  * The access-service capabilities the wearables + meetings surface needs.
@@ -56,12 +59,12 @@ export function wearablesStatus(
 
 export async function wearablesSync(
   host: WearablesMeetingsHost,
-  request: { source?: string; date?: string; days?: number; forceMemories?: boolean } & WearablesMeetingsScope,
+  request: WearablesSyncRequest,
 ): Promise<Awaited<ReturnType<WearablesService["sync"]>>> {
   const namespace = host.writableNamespaceFor(request.namespace, request.sessionKey, request.authenticatedPrincipal);
   const summaries = await host.orchestrator
     .getWearablesService(namespace)
-    .sync({ source: request.source, date: request.date, days: request.days, forceMemories: request.forceMemories });
+    .sync({ source: request.source, date: request.date, days: request.days, forceMemories: request.forceMemories, signal: request.signal });
   // Manual one-shot sync (HTTP/MCP/CLI): the meeting tail-step arms a
   // debounced, unref'd timer a short-lived caller exits before firing. Drain
   // it now so a manual sync's meeting build actually runs before we return.

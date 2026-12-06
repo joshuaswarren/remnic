@@ -146,7 +146,7 @@ import { wrapWorkLayerContext } from "./work/boundary.js";
 import { WorkStorage } from "./work/storage.js";
 
 import * as wearablesMeetings from "./access-wearables-meetings-surface.js";
-import type { WearablesMeetingsHost, WearablesMeetingsScope } from "./access-wearables-meetings-surface.js";
+import type { WearablesMeetingsHost, WearablesMeetingsScope, WearablesSyncRequest } from "./access-wearables-meetings-surface.js";
 export type { WearablesMeetingsScope };
 import * as nodePath from "node:path";
 import {
@@ -5714,7 +5714,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   }
 
   async wearablesSync(
-    request: { source?: string; date?: string; days?: number; forceMemories?: boolean } & WearablesMeetingsScope
+    request: WearablesSyncRequest
   ): Promise<Awaited<ReturnType<WearablesService["sync"]>>> {
     return wearablesMeetings.wearablesSync(this.wmHost, request);
   }

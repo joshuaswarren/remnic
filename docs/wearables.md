@@ -361,6 +361,9 @@ Anything that talks to Remnic over MCP (agents, Claude, Codex) gets:
 `/remnic/v1/...` aliases exist for every route. Validation errors return
 400 with a message; backend faults return 500.
 
+If an HTTP client disconnects during a provider fetch, Remnic signals the connector to stop.
+It keeps any data the sync already wrote and requests a search index update.
+
 ## Search semantics
 
 Transcript search uses the indexed backend (QMD) when available and
