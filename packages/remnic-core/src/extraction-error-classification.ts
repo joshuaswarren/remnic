@@ -243,8 +243,12 @@ export function classifyLocalLlmRejected(err: LocalLlmRejectedError): Extraction
   if (err.sawTransientAttempt === true && err.httpStatus !== undefined) return "provider_retryable";
   // A status-bearing rejection refuses THIS input (400/413/422 — `localRejectionStatus`
   // already filtered the droppable set): dead-letter at the permanent cap instead
-  // of parking at the parse_empty cap. Only the statusless unusable reply stays parse_empty.
-  return err.httpStatus !== undefined ? "provider_permanent" : "parse_empty";
+  // of parking at the parse_empty cap.
+  // A statusless unusable reply is a different shape: the endpoint answered, so this is
+  // not an outage to retry through, and a resend of the same prompt at the same output
+  // ceiling cannot produce a parseable payload either. It gets its own class so the run
+  // layer can dead-letter it at its own budget instead of parking it forever.
+  return err.httpStatus !== undefined ? "provider_permanent" : "local_llm_parse_rejected";
 }
 
 /** What the local client recorded about a failed call (`failureDiag`). */

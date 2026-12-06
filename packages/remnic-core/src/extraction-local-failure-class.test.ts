@@ -26,10 +26,13 @@ async function extractWith(local: LocalStub) {
 
 const withStatus = (status: number) => Object.assign(new Error("local LLM http failure"), { status });
 
-test("a local endpoint that answers with something unusable rejects the chunk: parse_empty", async () => {
+test("a local endpoint that answers with something unusable rejects the chunk: local_llm_parse_rejected", async () => {
   const result = await extractWith(async () => ({ content: "I cannot help with that request." }));
   assert.equal(result.extractionFailure, "local_llm_error");
-  assert.equal(result.extractionFailureClass, "parse_empty");
+  // The endpoint answered with no parseable payload and no refusal status: a
+  // retry at the same prompt and ceiling cannot fix it, so the run layer
+  // dead-letters the fingerprint instead of retrying it forever.
+  assert.equal(result.extractionFailureClass, "local_llm_parse_rejected");
 });
 
 test("a local endpoint that answers with a client error rejects the chunk: provider_permanent", async () => {
@@ -45,6 +48,10 @@ test("a local endpoint that answers with a client error rejects the chunk: provi
 });
 
 test("not the chunk's fault: unreachable, timeout, 5xx, 429, auth and a wrong model or route (404) stay provider_retryable", async () => {
+  // A null reply with NO recorded status is the endpoint refusing to speak:
+  // unreachable, timeout, 5xx and 429 all land here via `localRejectionStatus`
+  // and stay retryable. A null reply with a droppable status (401/403/404/405/
+  // 410) also retries - the endpoint refused, but another window may pass.
   const outage = await extractWith(async () => null);
   assert.equal(outage.extractionFailure, "local_llm_unavailable");
   assert.equal(outage.extractionFailureClass, "provider_retryable");

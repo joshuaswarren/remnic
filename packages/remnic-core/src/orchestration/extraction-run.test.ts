@@ -919,6 +919,77 @@ test("parse_empty: long-parks a fingerprint after extractionParseEmptyMaxAttempt
   }
 });
 
+test("local_llm_parse_rejected: a forced retry stops at the attempt cap instead of spinning forever", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionParseEmptyMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("local_llm_parse_rejected"));
+
+    // The first two attempts reach the engine; the cap is 2.
+    await h.run(coord, "fp-1", { force: true });
+    await h.run(coord, "fp-1", { force: true });
+    assert.equal(h.engineCalls(), 2, "the first two attempts reach the engine");
+
+    // Past the cap the fingerprint is dead-lettered: even a FORCED flush must
+    // not reach the engine again. This is the production shape - the buffer
+    // drain force-flushes every session on every pass, so an unbounded
+    // local_llm_error retry re-observes the same turns forever.
+    for (let i = 0; i < 5; i += 1) {
+      const res = await h.run(coord, "fp-1", { force: true });
+      assert.equal(res.status, "skipped", `attempt ${i + 3} is skipped, not retried`);
+      assert.equal(res.reason, "extraction_dead_letter");
+    }
+    assert.equal(h.engineCalls(), 2, "no engine call past the cap - the retry loop is bounded");
+    assert.equal(h.recordedProcessedCount(), 0, "a dead-lettered fingerprint is not marked processed");
+
+    // The dead letter is durable: the attempt counter stopped growing.
+    const storage = await h.storageForNs("default");
+    const meta = await storage.loadMeta();
+    const entry = (meta.extractionRetryState ?? [])[0];
+    assert.ok(
+      entry,
+      `retry state entry exists (state=${JSON.stringify(meta.extractionRetryState)} keys=${JSON.stringify(Object.keys(meta))} resilience=${JSON.stringify(coord.getExtractionResilienceStatus())})`,
+    );
+    assert.equal(entry.attempts, 2, "attempts stop at the cap");
+    assert.equal(entry.lastFailureClass, "local_llm_parse_rejected");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("local_llm_parse_rejected: the dead letter survives a restart so the loop cannot resume", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionParseEmptyMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    const first = h.newCoordinator();
+    h.setRespond(() => failureResult("local_llm_parse_rejected"));
+    await h.run(first, "fp-1", { force: true });
+    await h.run(first, "fp-1", { force: true });
+    assert.equal(h.engineCalls(), 2);
+
+    // A fresh coordinator over the same memory dir hydrates the retry state
+    // from meta.json: the dead letter must still hold after a restart.
+    const second = h.newCoordinator();
+    const res = await h.run(second, "fp-1", { force: true });
+    assert.equal(res.status, "skipped");
+    assert.equal(res.reason, "extraction_dead_letter");
+    assert.equal(h.engineCalls(), 2, "a restarted coordinator does not retry the dead-lettered fingerprint");
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("output_truncated: long-parks on the first failure — a retry at the same ceiling can never succeed", async () => {
   const h = await makeHarness({
     extractionRetryScheduleMs: [1000],

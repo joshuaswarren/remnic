@@ -11,12 +11,17 @@
  *   identical request can never succeed, so the fingerprint is dead-lettered after
  *   `extractionProviderPermanentMaxAttempts` instead of retrying unboundedly
  *   (remnic-buffer-drain.timer loop). The same class covers status-bearing local-LLM
- *   rejections and gateway `http_error` refusals; statusless errors stay retryable,
- *   and a statusless unusable local reply stays `parse_empty`.
+ *   rejections and gateway `http_error` refusals; statusless errors stay retryable.
+ * - `local_llm_parse_rejected`: the local endpoint answered but the reply carried no parseable
+ *   extraction payload (prose, or an echo of the request's own fields). No HTTP status is
+ *   attached, so `provider_permanent` does not cover it, yet a resend of the same prompt at
+ *   the same output ceiling cannot fix it either. The fingerprint is dead-lettered after its
+ *   attempt budget instead of being retried forever (remnic-buffer-drain.timer loop).
  */
 export type ExtractionFailureClass =
   | "provider_retryable"
   | "parse_empty"
   | "output_truncated"
   | "auth_config"
-  | "provider_permanent";
+  | "provider_permanent"
+  | "local_llm_parse_rejected";
