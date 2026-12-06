@@ -24,6 +24,10 @@ function httpStatusFromError(err: unknown): number | undefined {
  *   set `localRejectionStatus` uses) → `provider_permanent`: a resend of the
  *   identical request can never succeed, so the fingerprint dead-letters after
  *   `extractionProviderPermanentMaxAttempts` instead of looping the drain forever.
+ *   EXCEPTION: a 400 that refuses a request PARAMETER (`unsupported parameter:
+ *   temperature`, `unknown field`, `…not supported with this model`) is the
+ *   setup's problem — the identical request fails for every future window, so
+ *   it is `auth_config` (retained), not the chunk's.
  * - any other terminal status (404/405/410/…) → `auth_config`: a missing route or
  *   model is the endpoint setup's problem, not the chunk's — innocent windows are
  *   never dropped for it.
@@ -38,12 +42,43 @@ export function classifyExtractionThrownError(err: unknown): ExtractionFailureCl
     // cannot read every status property name (e.g. `statusCode`), so deferring to
     // it would mis-bucket terminal local statuses (404/405/410) as retryable.
     if (status !== undefined) {
+      if (status === 400 && isParameterConfigRejection(err)) return "auth_config";
       if (status === 400 || status === 413 || status === 422) return "provider_permanent";
       return status === 408 || status === 429 || status >= 500 ? "provider_retryable" : "auth_config";
     }
     return "provider_retryable";
   } catch {
     return "provider_retryable";
+  }
+}
+
+/** Provider error codes that name a rejected request parameter rather than the payload. `http_4xx_parameter` is the fallback transport's own token. */
+const PARAMETER_CONFIG_CODE =
+  /^(?:unsupported_parameter|unsupported_value|unknown_parameter|invalid_parameter|parameter_not_supported|http_4xx_parameter)$/i;
+/** Provider message shapes that blame the request shape/setup, not the content. */
+const PARAMETER_CONFIG_MESSAGE =
+  /(?:unsupported|unknown|unexpected|unrecognized) (?:parameter|param|field|option|value)\b|not supported (?:with|for|by) this model|additional propert(?:y|ies) (?:are )?not allowed/i;
+
+/**
+ * True when a provider 400 refuses the request's configuration — an unsupported
+ * or unknown parameter/field (`temperature` on a model that forbids it, an
+ * extra property the schema rejects) — rather than this input. Reads `code`,
+ * `type`, `errorClass`, a nested `error.code`, and the message; never throws.
+ * An ambiguous 400 stays an input refusal, so genuinely refused content still
+ * dead-letters instead of parking the drain forever.
+ */
+export function isParameterConfigRejection(cause: unknown): boolean {
+  try {
+    if (!(cause instanceof Object)) return false;
+    if ("code" in cause && PARAMETER_CONFIG_CODE.test(String(cause.code))) return true;
+    if ("type" in cause && PARAMETER_CONFIG_CODE.test(String(cause.type))) return true;
+    if ("errorClass" in cause && PARAMETER_CONFIG_CODE.test(String(cause.errorClass))) return true;
+    const nested = "error" in cause && cause.error instanceof Object ? cause.error : undefined;
+    if (nested && "code" in nested && PARAMETER_CONFIG_CODE.test(String(nested.code))) return true;
+    const msg = "message" in cause ? String(cause.message) : undefined;
+    return msg !== undefined && PARAMETER_CONFIG_MESSAGE.test(msg);
+  } catch {
+    return false;
   }
 }
 
@@ -168,7 +203,7 @@ export function formatExtractionParseFailureLog(input: {
  * chunk that keeps drawing it is dropped after its recovery copy is saved.
  */
 export class LocalLlmRejectedError extends Error {
-  constructor(readonly httpStatus?: number, readonly finishReason?: string) {
+  constructor(readonly httpStatus?: number, readonly finishReason?: string, readonly parameterRefusal?: boolean) {
     super(httpStatus === undefined ? "local LLM answered with unusable content" : `local LLM rejected the input (HTTP ${httpStatus})`);
     this.name = "LocalLlmRejectedError";
   }
@@ -182,6 +217,9 @@ export class LocalLlmRejectedError extends Error {
  */
 export function classifyLocalLlmRejected(err: LocalLlmRejectedError): ExtractionFailureClass {
   if (err.finishReason === "length") return "output_truncated";
+  // A 400 that refuses a request PARAMETER is the endpoint setup's problem, not
+  // the chunk's — retain it parked instead of dead-lettering valid turns.
+  if (err.parameterRefusal) return "auth_config";
   // A status-bearing rejection refuses THIS input (400/413/422 — `localRejectionStatus`
   // already filtered the droppable set): dead-letter at the permanent cap instead
   // of parking at the parse_empty cap. Only the statusless unusable reply stays parse_empty.

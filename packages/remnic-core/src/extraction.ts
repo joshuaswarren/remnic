@@ -38,7 +38,7 @@ import {
 import { applyGroundingWithConnector, headerConnector, renderExtractionConversation, resolveSourceConnector, type ExtractionGroundingContext } from "./source-agent-qualifier.js";
 import { isMemoryCategory } from "./write-envelope.js";
 export { classifyExtractionThrownError, classifyFallbackParseFailure, formatExtractionParseFailureLog } from "./extraction-error-classification.js";
-import { LocalLlmRejectedError, classifyExtractionThrownError, classifyFallbackParseFailure, classifyLocalLlmRejected, formatExtractionParseFailureLog, directInputTooLargeResult, formatDirectInputTooLargeLog, isRequestTooLargeError, localRejectionStatus, type LocalFailureDiag } from "./extraction-error-classification.js";
+import { LocalLlmRejectedError, classifyExtractionThrownError, classifyFallbackParseFailure, classifyLocalLlmRejected, formatExtractionParseFailureLog, directInputTooLargeResult, formatDirectInputTooLargeLog, isParameterConfigRejection, isRequestTooLargeError, localRejectionStatus, type LocalFailureDiag } from "./extraction-error-classification.js";
 import { buildUnusableReplyDiagnostic, formatUnusableReplyDiagnostic, looksLikeExtractionResultPayload } from "./extraction-reply-diagnostic.js";
 import { AMBIENT_CAPTURE_PROMPT_SECTION_COMPACT, clampAmbientCaptureConfidence } from "./ambient-provenance.js";
 import {
@@ -1389,7 +1389,7 @@ export class ExtractionEngine {
             : // Status-bearing refusals resolve through the thrown-error classifier — a
               // gateway-backed poisoned window cannot retry unboundedly (#3757).
               detailed.failureReason === "http_error" && detailed.httpStatus !== undefined
-              ? classifyExtractionThrownError({ status: detailed.httpStatus })
+              ? classifyExtractionThrownError({ status: detailed.httpStatus, code: detailed.errorClass })
               : classifyFallbackParseFailure(detailed.failureReason)
           : "parse_empty";
       if (directInputTooLarge) return directInputTooLargeResult();
@@ -1514,7 +1514,7 @@ ${truncatedConversation}`;
       const rejected = localRejectionStatus(failureDiag);
       if (rejected !== undefined) {
         log.warn(formatUnusableReplyDiagnostic(buildUnusableReplyDiagnostic("", failureDiag.finishReason, 0, contextSizes.maxOutputTokens)));
-        throw new LocalLlmRejectedError(rejected, failureDiag.finishReason); // the endpoint is up and refuses this input
+        throw new LocalLlmRejectedError(rejected, failureDiag.finishReason, rejected === 400 && isParameterConfigRejection(failureDiag.lastError)); // the endpoint is up and refuses this input
       }
       log.debug("extractWithLocalLlm: chatCompletion returned null or empty content");
       return null;

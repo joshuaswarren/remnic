@@ -13,6 +13,7 @@ import {
   clearSecretCache,
 } from "./resolve-provider-secret.js";
 import { CodexSubscriptionTimeoutError } from "./providers/codex-subscription.js";
+import { classifyThrownProviderError } from "./fallback-llm-codex-subscription.js";
 
 test("fallback llm sends native JSON schema to chat completions", { concurrency: false }, async () => {
   clearModelsJsonCache();
@@ -2215,4 +2216,21 @@ test("fallback llm adds reasoningHeadroomTokens to the Chat Completions token li
     clearModelsJsonCache();
     clearSecretCache();
   }
+});
+
+test("classifyThrownProviderError tags a parameter-refusing 400 as http_4xx_parameter", () => {
+  // The unsupported-`temperature` shape the transport deliberately does not
+  // recover: tagging it keeps the failure-class mapping from dead-lettering
+  // valid windows for a setup error.
+  const parameterRefusal = classifyThrownProviderError(
+    Object.assign(new Error("Unsupported parameter: 'temperature' is not supported with this model."), { status: 400 }),
+  );
+  assert.equal(parameterRefusal.failureReason, "http_error");
+  assert.equal(parameterRefusal.httpStatus, 400);
+  assert.equal(parameterRefusal.errorClass, "http_4xx_parameter");
+
+  const inputRefusal = classifyThrownProviderError(
+    Object.assign(new Error("content violates the provider usage policy"), { status: 400 }),
+  );
+  assert.equal(inputRefusal.errorClass, "http_4xx");
 });

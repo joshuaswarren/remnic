@@ -63,6 +63,21 @@ test("classifyExtractionThrownError: statusCode transient statuses stay provider
   assert.equal(classifyExtractionThrownError({ statusCode: 503 }), "provider_retryable");
 });
 
+test("classifyExtractionThrownError: parameter/config 400 stays auth_config; input-refusal 400 stays provider_permanent", () => {
+  // The fallback-llm unsupported-`temperature` shape — a setup failure, retained.
+  assert.equal(
+    classifyExtractionThrownError({ status: 400, message: "Unsupported parameter: 'temperature' is not supported with this model." }),
+    "auth_config",
+  );
+  assert.equal(classifyExtractionThrownError({ statusCode: 400, message: "unknown parameter: 'top_k'" }), "auth_config");
+  assert.equal(classifyExtractionThrownError({ status: 400, code: "unsupported_parameter", param: "temperature" }), "auth_config");
+  assert.equal(classifyExtractionThrownError({ status: 400, code: "http_4xx_parameter" }), "auth_config");
+  assert.equal(classifyExtractionThrownError({ status: 400, error: { code: "unknown_parameter" } }), "auth_config");
+  // Ambiguous and content-refusing 400s still dead-letter as input refusals.
+  assert.equal(classifyExtractionThrownError({ status: 400, message: "content violates the provider usage policy" }), "provider_permanent");
+  assert.equal(classifyExtractionThrownError({ status: 400 }), "provider_permanent");
+});
+
 test("classifyLocalLlmRejected: status-bearing rejections dead-letter, statusless stays parse_empty", () => {
   // 400/413/422 refuse THIS input (localRejectionStatus already filtered the set):
   // bounded by the permanent cap, not by the parse_empty long-park.
@@ -71,6 +86,8 @@ test("classifyLocalLlmRejected: status-bearing rejections dead-letter, statusles
   assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(422)), "provider_permanent");
   assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(undefined)), "parse_empty");
   assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(400, "length")), "output_truncated");
+  // A parameter-refusing 400 is the endpoint setup's problem: retained, never dropped.
+  assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(400, undefined, true)), "auth_config");
 });
 
 test("classifyFallbackParseFailure: maps the gateway parse-failure reasons", () => {

@@ -19,6 +19,7 @@ import {
   getCodexSubscriptionShutdownSignal,
   isDefaultRegisteredCodexSubscriptionRunner,
 } from "./providers/codex-subscription.js";
+import { isParameterConfigRejection } from "./extraction-error-classification.js";
 import type { GetRuntimeAuthForModelFn, ResolveApiKeyFn } from "./resolve-provider-secret.js";
 import { resolveHomeDir } from "./runtime/env.js";
 import type { GatewayConfig, ModelProviderConfig } from "./types.js";
@@ -359,7 +360,11 @@ export function classifyThrownProviderError(err: unknown): Omit<StructuredParseF
     return {
       failureReason: "http_error",
       httpStatus,
-      errorClass: errorClassForHttpStatus(httpStatus),
+      // A 400 that refuses a request parameter (unsupported `temperature`,
+      // unknown field) is a setup failure — tag it so the failure-class
+      // mapping retains the window instead of dead-lettering it.
+      errorClass:
+        httpStatus === 400 && isParameterConfigRejection(err) ? "http_4xx_parameter" : errorClassForHttpStatus(httpStatus),
     };
   }
   return { failureReason: "http_error", errorClass: "network" };
