@@ -14,7 +14,7 @@ import { TranscriptManager } from "../transcript.js";
 import type { BufferState, BufferTurn } from "../types.js";
 import { ExtractionQueueCoordinator } from "./extraction-queue-coordinator.js";
 import { queueBufferedCaptureScopeGroups } from "./extraction-task-queueing.js";
-import { chainPrefixEquivalent, ExtractionSnapshotSharingRegistry, materializeChain, turnRepresentationEquivalent, type SnapshotChain } from "./extraction-queue-snapshot-sharing.js";
+import { chainPrefixEquivalent, createTurnRepresentationIndex, ExtractionSnapshotSharingRegistry, materializeChain, turnRepresentationEquivalent, type SnapshotChain } from "./extraction-queue-snapshot-sharing.js";
 import { bufferTurnsEqual } from "../buffer-turn-helpers.js";
 import {
   TurnIngestionCoordinator,
@@ -249,6 +249,35 @@ test("a folded caller's abort settles early; the pending task keeps its turns (#
   await h.release();
   assert.equal(h.received.length, 2, "the pending task still runs — folded turns were moved, not dropped");
   assert.deepEqual(h.received[1]?.map((turn) => turn.content), ["leader window", "fold then abort"]);
+});
+
+test("a settled task never deletes a successor's coalesce registration (#3701)", async () => {
+  const h = makeHarness();
+  // A occupies the worker and blocks on the drain gate. Its onTaskSettled
+  // fires AFTER A's slot delete but BEFORE the worker starts B — the exact
+  // window where an unguarded delete would drop B's registration. Enqueue D
+  // inside that window: it must still fold into B's pending record.
+  await h.coordinator.queueBufferedExtraction([makeTurn("a")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+    onTaskSettled: () => {
+      void h.coordinator.queueBufferedExtraction([makeTurn("d")], "trigger_mode", {
+        bufferKey: "k",
+        preemptable: true,
+      });
+    },
+  });
+  while (h.received.length === 0) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  await h.coordinator.queueBufferedExtraction([makeTurn("b")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+  });
+  assert.equal(h.queue.length, 1, "B is the one pending task while A runs");
+  await h.release();
+  assert.equal(h.received.length, 2, "D folded into B — A's settle kept B's registration");
+  assert.deepEqual(h.received[1]?.map((turn) => turn.content), ["b", "d"]);
 });
 
 test("distinct scopes stay independent: different accepted pins never alias", async () => {
@@ -534,6 +563,23 @@ test("overlapping identical tasks keep the shared node until the last holder rel
   assert.equal(stats.queuedHolders, 0);
   assert.equal(stats.unsharedEquivalentRefs, 0);
   assert.equal(stats.queuedReachableDepth, 0);
+});
+
+test("turn representation index dedupes by consumer equivalence (#3701)", () => {
+  const base = makeTurn("same");
+  const index = createTurnRepresentationIndex([base]);
+  assert.equal(index.addIfAbsent(base), false, "same reference is already covered");
+  assert.equal(index.addIfAbsent({ ...base }), false, "equivalent copy is already covered");
+  assert.equal(
+    index.addIfAbsent({ ...base, extractionContextOnly: true }),
+    true,
+    "context-only twin is a distinct equivalence class",
+  );
+  // Bucket-collision path: two different `parts` arrays share the serializable
+  // bucket key yet stay distinct under the strict comparator.
+  assert.equal(index.addIfAbsent({ ...base, parts: [] }), true);
+  assert.equal(index.addIfAbsent({ ...base, parts: [] }), true, "a second parts ref is still its own class");
+  assert.equal(index.addIfAbsent(makeTurn("different")), true);
 });
 
 test("refusal path releases exactly once: registry stays balanced for later work", async () => {

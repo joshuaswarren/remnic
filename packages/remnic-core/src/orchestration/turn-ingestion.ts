@@ -46,7 +46,7 @@ import { ingestReplayBatchBuffered } from "./turn-ingestion-buffered.js";
 import { ExtractionDrain } from "./extraction-drain.js";
 import { skipClaimedSession } from "./buffer-drain-gate.js";
 import { queueBufferedCaptureScopeGroups, pendingScopeKey, type CaptureScopeGroupQueueOptions, type ExtractionTaskExecutionContext, type PendingScopeTask } from "./extraction-task-queueing.js";
-import { automaticSnapshotSharingEligible, ExtractionSnapshotSharingRegistry, materializeChain, turnRepresentationEquivalent, type SnapshotChain } from "./extraction-queue-snapshot-sharing.js";
+import { automaticSnapshotSharingEligible, createTurnRepresentationIndex, ExtractionSnapshotSharingRegistry, materializeChain, type SnapshotChain } from "./extraction-queue-snapshot-sharing.js";
 import { resolveScopeProfilePlan, type ResolvedScopeProfilePlan, hasExplicitNamespacePolicy } from "../namespaces/scope-profiles.js";
 import { resolveCodingNamespaceOverlay, combineNamespaces } from "../coding/coding-namespace.js";
 import { canWriteNamespace, defaultNamespaceForPrincipal } from "../namespaces/principal.js";
@@ -796,10 +796,14 @@ export class TurnIngestionCoordinator {
       settled = true;
       clearQueueWaitTimer();
       clearAbortListener();
-      // #3701: a settled task frees its coalesce slot and fans the same
+      // #3701: a settled task frees its coalesce slot ONLY while it still
+      // owns it — a started task already released the key, so a successor
+      // may have re-registered it while this task ran — then fans the same
       // settlement out to every folded caller before its own callback.
       if (pendingScope !== undefined && coalesceKey !== undefined) {
-        this.pendingScopeTasks.delete(coalesceKey);
+        if (this.pendingScopeTasks.get(coalesceKey) === pendingScope) {
+          this.pendingScopeTasks.delete(coalesceKey);
+        }
         for (const settler of pendingScope.settlers) {
           try {
             settler(error, result);
@@ -851,13 +855,7 @@ export class TurnIngestionCoordinator {
       coalesceKey !== undefined ? this.pendingScopeTasks.get(coalesceKey) : undefined;
     if (folded !== undefined) {
       for (const turn of turnsToExtract) {
-        const seen = folded.covered.some(
-          (covered) => covered === turn || turnRepresentationEquivalent(covered, turn),
-        );
-        if (!seen) {
-          folded.covered.push(turn);
-          folded.extras.push(turn);
-        }
+        if (folded.covered.addIfAbsent(turn)) folded.extras.push(turn);
       }
       folded.settlers.push(settleTask);
       if (options.onDurableCommit) folded.durableCommits.push(options.onDurableCommit);
@@ -866,7 +864,7 @@ export class TurnIngestionCoordinator {
     pendingScope =
       coalesceKey === undefined
         ? undefined
-        : { extras: [], covered: [...turnsToExtract], settlers: [], durableCommits: [] };
+        : { extras: [], covered: createTurnRepresentationIndex(turnsToExtract), settlers: [], durableCommits: [] };
     if (coalesceKey !== undefined && pendingScope !== undefined) {
       this.pendingScopeTasks.set(coalesceKey, pendingScope);
     }
@@ -882,8 +880,14 @@ export class TurnIngestionCoordinator {
     const accepted = this.deps.extractionQueueCoordinator.enqueue(async (preemptHandle) => {
       exit.start();
       // #3701: a started task's window is frozen — later same-scope turns
-      // need a subsequent pass of their own.
-      if (pendingScope !== undefined && coalesceKey !== undefined) {
+      // need a subsequent pass of their own. Ownership-guarded like the
+      // settle path: a late-running closure must not delete a successor's
+      // registration if this task's slot was already released.
+      if (
+        pendingScope !== undefined &&
+        coalesceKey !== undefined &&
+        this.pendingScopeTasks.get(coalesceKey) === pendingScope
+      ) {
         this.pendingScopeTasks.delete(coalesceKey);
       }
       try {

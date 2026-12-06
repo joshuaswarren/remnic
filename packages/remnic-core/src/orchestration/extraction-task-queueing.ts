@@ -10,7 +10,7 @@ import { log } from "../logger.js";
 import type { ResolvedScopeProfilePlan } from "../namespaces/scope-profiles.js";
 import type { BufferTurn, CodingContext } from "../types.js";
 import type { ExtractionDrain } from "./extraction-drain.js";
-import { scopeClassKey } from "./extraction-queue-snapshot-sharing.js";
+import { scopeClassKey, type TurnRepresentationIndex } from "./extraction-queue-snapshot-sharing.js";
 import type { ExtractionRunResult } from "./extraction-run.js";
 import type { TurnIngestionDeps } from "./turn-ingestion.js";
 
@@ -43,10 +43,10 @@ export interface ExtractionTaskExecutionContext {
 export interface PendingScopeTask {
   /** Turns folded in after the chain snapshot was admitted. */
   extras: BufferTurn[];
-  /** Full union window (initial snapshot + extras) — merge dedupe scans this. */
-  covered: BufferTurn[];
+  /** Union window membership index (initial snapshot + extras) — merge dedupe probes this. */
+  covered: TurnRepresentationIndex;
   /** Folded callers' settle paths, invoked with the pending task's settlement. */
-  settlers: Array<(error?: unknown, result?: ExtractionRunResult) => void>;
+  settlers: Array<(cause?: unknown, result?: ExtractionRunResult) => void>;
   /** Folded callers' durable-commit callbacks, fired on the task's commit. */
   durableCommits: Array<() => void>;
 }
