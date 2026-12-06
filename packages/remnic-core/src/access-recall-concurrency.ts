@@ -531,7 +531,7 @@ async function runRecallDirect(
     }
     throw err;
   }
-  return response;
+  return withCallerTraceId(response, request.traceId);
 }
 
 /** Register a single-flight and start its ONE shared pipeline in the
@@ -781,7 +781,20 @@ export async function leadRecallFlight(
     }
     throw err;
   }
-  return response;
+  return withCallerTraceId(response, request.traceId);
+}
+
+/** An idempotent replay returns the ORIGINAL attempt's stored response, so it
+ *  echoes the original caller's trace ID. Stamp THIS caller's ID on a shallow
+ *  copy (issue #3499 review): the stored record stays untouched for the next
+ *  replay, and a caller that logged an ID before dispatch gets it echoed.
+ *  Same contract as single-flight followers in consumeFlight. */
+function withCallerTraceId(
+  response: EngramAccessRecallResponse,
+  traceId: string | undefined,
+): EngramAccessRecallResponse {
+  if (traceId === undefined || response.traceId === traceId) return response;
+  return { ...response, traceId };
 }
 
 /** The degraded response for a recall whose deadline expired at admission,
