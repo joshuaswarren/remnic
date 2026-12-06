@@ -14,7 +14,7 @@ const TURNS: BufferTurn[] = [
 ];
 
 type LocalMessages = Array<{ role: string; content: string }>;
-type LocalStub = (messages: LocalMessages, options: { failureDiag?: { lastError?: Error } }) => Promise<{ content: string } | null>;
+type LocalStub = (messages: LocalMessages, options: { failureDiag?: { lastError?: Error; sawTransientAttempt?: boolean } }) => Promise<{ content: string } | null>;
 
 async function extractWith(local: LocalStub) {
   const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: false }));
@@ -97,15 +97,19 @@ test("a permanent primary refusal does not rescue a terminal gateway refusal", a
 });
 
 // The null-return path carries the same evidence as a throw: LocalLlmClient
-// records network/HTTP failures on failureDiag and returns null (#3757).
+// records transient attempts on failureDiag.sawTransientAttempt and returns
+// null (#3757).
 test("a null local reply carrying transient diag evidence keeps a terminal gateway refusal retryable", async () => {
   for (const status of [429, 500, 503]) {
     const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
     const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
     assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
     const local = {
-      async chatCompletion(_messages: LocalMessages, options: { failureDiag?: { lastError?: Error } }) {
-        if (options.failureDiag) options.failureDiag.lastError = withStatus(status);
+      async chatCompletion(_messages: LocalMessages, options: { failureDiag?: { lastError?: Error; sawTransientAttempt?: boolean } }) {
+        if (options.failureDiag) {
+          options.failureDiag.lastError = withStatus(status);
+          options.failureDiag.sawTransientAttempt = true;
+        }
         return null;
       },
     };
@@ -114,6 +118,36 @@ test("a null local reply carrying transient diag evidence keeps a terminal gatew
     const result = await engine.extract(TURNS);
     assert.equal(result.extractionFailureClass, "provider_retryable", `HTTP ${status}`);
   }
+});
+
+test("an empty local reply with no diag evidence keeps a gateway refusal permanent", async () => {
+  // An HTTP-200 empty completion records nothing on the diagnostic — an absent
+  // lastError is NOT a transient attempt, so the refusal dead-letters (#3757).
+  const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
+  const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
+  assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
+  assert.equal(Reflect.set(engine, "localLlm", { async chatCompletion() { return null; } }), true);
+  assert.equal(Reflect.set(engine, "fallbackLlm", { async parseWithSchemaDetailed() { return GATEWAY_400; } }), true);
+  const result = await engine.extract(TURNS);
+  assert.equal(result.extractionFailureClass, "provider_permanent");
+});
+
+test("a throw after a recorded transient attempt keeps a gateway refusal retryable", async () => {
+  // A retried 5xx followed by an unusable reply throws a statusless rejection:
+  // the class is parse_empty but the diagnostic flag still proves the attempt.
+  const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
+  const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
+  assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
+  const local = {
+    async chatCompletion(_messages: LocalMessages, options: { failureDiag?: { sawTransientAttempt?: boolean } }) {
+      if (options.failureDiag) options.failureDiag.sawTransientAttempt = true;
+      throw new LocalLlmRejectedError(undefined);
+    },
+  };
+  assert.equal(Reflect.set(engine, "localLlm", local), true);
+  assert.equal(Reflect.set(engine, "fallbackLlm", { async parseWithSchemaDetailed() { return GATEWAY_400; } }), true);
+  const result = await engine.extract(TURNS);
+  assert.equal(result.extractionFailureClass, "provider_retryable");
 });
 
 test("a null local reply carrying non-transient diag evidence keeps the refusal permanent", async () => {

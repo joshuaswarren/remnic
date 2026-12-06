@@ -1224,7 +1224,7 @@ export class ExtractionEngine {
             extractionFailureClass: "provider_retryable",
           };
         }
-        primaryTransientAttemptSeen ||= localDiag.sawTransientAttempt === true || classifyExtractionThrownError(localDiag.lastError) === "provider_retryable";
+        primaryTransientAttemptSeen ||= localDiag.sawTransientAttempt === true;
         log.info("extraction: local LLM unavailable, falling back to gateway default AI");
       } catch (err) {
         if (signal?.aborted) throw err;
@@ -1239,7 +1239,7 @@ export class ExtractionEngine {
             extractionFailureClass: err instanceof LocalLlmRejectedError ? classifyLocalLlmRejected(err) : classifyExtractionThrownError(err),
           };
         }
-        primaryTransientAttemptSeen ||= (err instanceof LocalLlmRejectedError ? classifyLocalLlmRejected(err) : classifyExtractionThrownError(err)) === "provider_retryable";
+        primaryTransientAttemptSeen ||= localDiag.sawTransientAttempt === true || (err instanceof LocalLlmRejectedError ? classifyLocalLlmRejected(err) : classifyExtractionThrownError(err)) === "provider_retryable";
         log.info("extraction: local LLM error, falling back to gateway default AI:", err);
       } finally {
         // End local-llm span if it wasn't ended on the success path

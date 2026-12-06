@@ -526,8 +526,7 @@ export class LocalLlmClient {
    */
   private getContextFromLmsCli(modelId: string): number | null {
     try {
-      // Check if lms CLI exists in common locations.
-      // HOME may be absent in launchd environments, so prefer the resolved helper.
+      // Prefer the resolved helper: HOME may be absent in launchd environments.
       const homeDir = this.resolveHomeDir();
       const lmsPaths = [
         this.config.localLmsCliPath || "",
@@ -542,8 +541,7 @@ export class LocalLlmClient {
         return null;
       }
 
-      // Run lms ps --json to get loaded models with context
-      // Use spawnSync with shell and explicit PATH to ensure lms can find its dependencies
+      // Run `lms ps --json` for loaded models; explicit PATH so lms finds its deps
       log.debug(`LMS CLI: running: ${lmsPath} ps --json`);
       const existingPath = readEnvVar("PATH") || "";
       const result = launchProcessSync(lmsPath, ["ps", "--json"], {
@@ -903,14 +901,12 @@ export class LocalLlmClient {
       };
       this.nativeSchemaGate.attach(requestBody, options, requestModel);
 
-      // Suppress thinking/reasoning for operations that benefit from terse,
-      // structured output: thinking-capable models default to thinking-on;
-      // `chat_template_kwargs: { enable_thinking: false }` skips it.
-      // Consolidation keeps thinking on so entity resolution can use the
-      // reasoning path; fast-tier callers can still force suppression.
-      // Gate on detected backend support (issue #548): `chat_template_kwargs`
-      // is an LM Studio / vLLM / llama.cpp extension — strict OpenAI backends
-      // reject unknown fields with 400. Fail open when unidentified.
+      // Suppress thinking for operations that benefit from terse output:
+      // thinking-capable models default to thinking-on; `chat_template_kwargs:
+      // { enable_thinking: false }` skips it. Consolidation keeps thinking on;
+      // fast-tier callers can force suppression. Gate on detected backend
+      // support (issue #548): strict OpenAI backends reject the extension with
+      // 400 — fail open when unidentified.
       const shouldSuppressThinking =
         options.forceDisableThinking === true ||
         ((options.disableThinking ?? this._disableThinking) &&
@@ -922,12 +918,11 @@ export class LocalLlmClient {
       ) {
         requestBody.chat_template_kwargs = { enable_thinking: false };
       } else if (shouldSuppressThinking && this.detectedType === "ollama") {
-        // Ollama's /v1 endpoint silently drops `chat_template_kwargs` AND
-        // `enable_thinking` — the only field it maps to think-off is
-        // `reasoning_effort` ("none" → ThinkValue{false}; verified against
-        // Ollama 0.32.0, issue #1996). Without it, thinking-capable models burn
-        // ~2k reasoning tokens per extraction, exceed the timeout, and retry
-        // forever. Empty `localLlmReasoningEffort` disables injection (pre-#1996).
+        // Ollama's /v1 endpoint silently drops `chat_template_kwargs` and
+        // `enable_thinking` — only `reasoning_effort` maps to think-off (issue
+        // #1996). Without it thinking models burn reasoning tokens per
+        // extraction and retry forever. Empty `localLlmReasoningEffort`
+        // disables injection (pre-#1996).
         const effort = this.config.localLlmReasoningEffort;
         if (effort) {
           requestBody.reasoning_effort = effort;
@@ -967,8 +962,10 @@ export class LocalLlmClient {
           log.warn(gate.reason === "queue"
             ? `local LLM concurrency queue exceeded the ${effectiveTimeoutMs}ms request budget; skipping request (op=${operation})`
             : `local LLM rate-limit backoff active (${gate.remainingMs}ms remaining); skipping request (op=${operation})`);
-          if (options.failureDiag)
+          if (options.failureDiag) {
             options.failureDiag.lastError = Object.assign(new Error("local LLM rate limited"), { status: 429 });
+            options.failureDiag.sawTransientAttempt = true;
+          }
           return null;
         }
         if (gate.kind === "aborted") return null;
@@ -1020,7 +1017,10 @@ export class LocalLlmClient {
             log.debug(`local LLM failed to read ${response.status} response body: ${options.redactProviderErrors ? "details redacted" : error.message}`);
           } else {
             response = null;
-            if (!isAbortError(err)) throw err;
+            if (!isAbortError(err)) {
+              if (options.failureDiag) options.failureDiag.sawTransientAttempt = true;
+              throw err;
+            }
             lastAbortError = error;
             if (options.failureDiag) options.failureDiag.sawTransientAttempt = true;
             if (attempt >= maxAttempts) break;
