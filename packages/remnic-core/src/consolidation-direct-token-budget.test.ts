@@ -34,9 +34,9 @@ test("direct consolidation honors the configured output budget", async () => {
   assert.equal(limit, 8192);
 });
 
-// Same budget parity for the gateway fallback route: when the direct call
-// returns no_models the gateway call must still request the configured
-// output budget, not a fixed 4096.
+// The gateway fallback attempt runs before the direct OpenAI route; it must
+// request the same configured output budget, not a fixed 4096. The mock
+// returns no_models so the direct route then runs as the fallback.
 test("gateway consolidation honors the configured output budget", async () => {
   const engine = new ExtractionEngine(parseConfig({ openaiApiKey: "fixture-key", extractionMaxOutputTokens: 8192 }));
   const requests: Record<string, unknown>[] = [];
@@ -50,7 +50,7 @@ test("gateway consolidation honors the configured output budget", async () => {
       },
     },
   };
-  const gatewayCalls: { messages: unknown; schema: unknown; options: Record<string, unknown> }[] = [];
+  const gatewayCalls: { messages: unknown; schema: { parse: (data: unknown) => unknown }; options: Record<string, unknown> }[] = [];
   const fallbackLlm = {
     async parseWithSchemaDetailed(
       messages: Array<{ role: string; content: string }>,
