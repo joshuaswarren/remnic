@@ -199,7 +199,9 @@ export class RecallInternalCoordinator {
       logger: log,
     });
     const promptHash = createHash("sha256").update(prompt).digest("hex");
-    const traceId = createHash("sha256")
+    // Caller-supplied traceId (issue #3499) wins: the ID a client logged
+    // before dispatch then appears verbatim on response + timing lines.
+    const traceId = options.traceId ?? createHash("sha256")
       .update(`${sessionKey ?? "default"}:${recallStart}:${promptHash}`)
       .digest("hex")
       .slice(0, 16);
@@ -4888,7 +4890,9 @@ export class RecallInternalCoordinator {
     const timingParts = Object.entries(timings)
       .map(([k, v]) => `${k}=${v}`)
       .join(", ");
-    log.info(`recall timings: ${timingParts}`);
+    // traceId on the timings line lets a client-side timeout be matched to
+    // this recall by ID, not timestamp proximity (issue #3499).
+    log.info(`recall timings [${traceId}]: ${timingParts}`);
     emitRecallTiming(this.deps.config, {
       ...timings,
       ...phase2Timings,

@@ -188,6 +188,14 @@ export const recallRequestSchema = z.object({
    * instead of an answer it can no longer use.
    */
   deadlineMs: deadlineMsSchema,
+  /**
+   * Caller-known recall trace ID (issue #3499).  When present it becomes
+   * the recall's `traceId`, echoed on the response and the daemon's
+   * request/timing lines, so a call that times out client-side can still
+   * be matched to daemon logs without timestamp correlation.  Restricted
+   * to word/colon/dot/hyphen characters because it lands in log lines.
+   */
+  traceId: z.string().trim().min(1, "traceId is required").max(128).regex(/^[\w:.-]+$/, "traceId may only contain word characters, colon, dot and hyphen").optional(),
 });
 
 export const recallExplainRequestSchema = z.object({
