@@ -1766,7 +1766,7 @@ ${CONSOLIDATION_RESPONSE_SCHEMA}`;
           { role: "user", content: "Consolidate the new memories against existing ones." },
         ],
         ...(this.config.reasoningEffort !== "none" ? { reasoning_effort: this.config.reasoningEffort } : {}),
-        ...buildChatCompletionTokenLimit(this.config.model, 4096, {
+        ...buildChatCompletionTokenLimit(this.config.model, Math.max(4096, this.config.extractionMaxOutputTokens), {
           assumeOpenAI: this.directClientUsesOpenAiTokenSemantics(),
         }),
       });
