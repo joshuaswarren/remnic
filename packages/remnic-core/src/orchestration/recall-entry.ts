@@ -58,7 +58,7 @@ export interface RecallEntryDeps {
   readonly initPromise: Promise<void> | null;
   lastRecallFailureAtMs: number;
   lastRecallFailureLogAtMs: number;
-  logRecallFailure(err: unknown): void;
+  logRecallFailure(err: unknown, traceId?: string): void;
   readonly profiler: ProfilingCollector;
   recallInternal(
     prompt: string,
@@ -162,7 +162,7 @@ export class RecallEntryCoordinator {
       // A fired client deadline is a timeout, not cancellation — the flow
       // below then degrades to the missing-note response instead of "".
       if (gateResult === "aborted" && !clientDeadlineFired) {
-        this.deps.logRecallFailure(abortRecallError("recall aborted before init"));
+        this.deps.logRecallFailure(abortRecallError("recall aborted before init"), options.traceId);
         if (clientDeadlineHandle) clearTimeout(clientDeadlineHandle);
         return "";
       }
@@ -305,7 +305,7 @@ export class RecallEntryCoordinator {
 
       return prefixStandingMemoryBlock(recallResult, standingText, standingBudget);
     } catch (err) {
-      this.deps.logRecallFailure(err);
+      this.deps.logRecallFailure(err, options.traceId);
       this.deps.profiler.endTrace();
       // A fired client deadline is a timeout, not caller cancellation: the
       // caller still expects the degraded response, not "" (issue #3499).
@@ -329,7 +329,7 @@ export class RecallEntryCoordinator {
     }
   }
 
-  logRecallFailure(err: unknown): void {
+  logRecallFailure(err: unknown, traceId?: string): void {
     const now = Date.now();
     const errorMsg = err instanceof Error ? err.message : String(err);
     const LOG_WINDOW_MS = 60_000;
@@ -344,14 +344,14 @@ export class RecallEntryCoordinator {
         this.deps.suppressedRecallFailures > 0
           ? ` (suppressed ${this.deps.suppressedRecallFailures} similar failures in last minute)`
           : "";
-      log.warn(`recall timed out or failed: ${errorMsg}${suffix}`);
+      log.warn(`recall timed out or failed${traceId ? ` [${traceId}]` : ""}: ${errorMsg}${suffix}`);
       this.deps.lastRecallFailureLogAtMs = now;
       this.deps.suppressedRecallFailures = 0;
       return;
     }
 
     this.deps.suppressedRecallFailures += 1;
-    log.debug(`recall timed out or failed (suppressed): ${errorMsg}`);
+    log.debug(`recall timed out or failed (suppressed)${traceId ? ` [${traceId}]` : ""}: ${errorMsg}`);
   }
 
   queueEvalShadowRecall(

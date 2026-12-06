@@ -195,7 +195,7 @@ export const recallRequestSchema = z.object({
    * be matched to daemon logs without timestamp correlation.  Restricted
    * to word/colon/dot/hyphen characters because it lands in log lines.
    */
-  traceId: z.string().trim().min(1, "traceId is required").max(128).regex(/^[\w:.-]+$/, "traceId may only contain word characters, colon, dot and hyphen").optional(),
+  traceId: z.string().min(1, "traceId is required").max(128).regex(/^[\w:.-]+$/, "traceId may only contain word characters, colon, dot and hyphen").optional(),
 });
 
 export const recallExplainRequestSchema = z.object({

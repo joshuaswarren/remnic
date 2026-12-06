@@ -205,6 +205,12 @@ export class RecallInternalCoordinator {
       .update(`${sessionKey ?? "default"}:${recallStart}:${promptHash}`)
       .digest("hex")
       .slice(0, 16);
+    // Shadow-eval records are files keyed by this ID; a caller ID reused
+    // across runs would overwrite them, so the shadow keeps a per-run key.
+    const evalTraceId = `${traceId}-${recallStart}`;
+    // Emitted BEFORE the timeout-prone sections so a recall that dies at a
+    // deadline still leaves an ID-tagged daemon log line (issue #3499).
+    log.info(`recall start [${traceId}]`);
     const sectionBuckets: RecallSectionBuckets = new Map();
     // The effective LCM read session_id SET is computed below from
     // `recallNamespaces` (the SAME read-authorized namespace set normal QMD/file
@@ -603,7 +609,7 @@ export class RecallInternalCoordinator {
       }
       if (sessionKey) {
         this.deps.queueEvalShadowRecall({
-          traceId,
+          traceId: evalTraceId,
           recordedAt: new Date().toISOString(),
           sessionKey,
           promptHash,
@@ -5272,7 +5278,7 @@ export class RecallInternalCoordinator {
     }
     if (sessionKey) {
       this.deps.queueEvalShadowRecall({
-        traceId,
+        traceId: evalTraceId,
         recordedAt: new Date().toISOString(),
         sessionKey,
         promptHash,

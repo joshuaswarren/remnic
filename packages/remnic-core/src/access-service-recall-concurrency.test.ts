@@ -2230,3 +2230,25 @@ test("a keyed follower does not inherit its leader's queued-deadline rejection (
   assert.equal(pipelineRuns, 2, "holder + the one shared pipeline");
   await holder;
 });
+
+test("coalesced followers echo their own caller traceId, not the leader's", async () => {
+  const { service } = makeService({
+    limit: 0,
+    singleFlight: true,
+    pipeline: async (request) => ({
+      ...stubResponse([{ id: "m1" }]),
+      traceId: request.traceId,
+    }),
+  });
+
+  const req: EngramAccessRecallRequest = { query: "same", sessionKey: "s1" };
+  const [leader, followerA, followerB] = await Promise.all([
+    service.recall({ ...req, traceId: "leader-tid" }),
+    service.recall({ ...req, traceId: "follower-a" }),
+    service.recall({ ...req }),
+  ]);
+
+  assert.equal(leader.traceId, "leader-tid");
+  assert.equal(followerA.traceId, "follower-a", "a caller-supplied traceId must survive single-flight coalescing");
+  assert.equal(followerB.traceId, "leader-tid", "a caller without traceId keeps the pipeline's value");
+});

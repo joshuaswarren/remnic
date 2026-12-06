@@ -423,6 +423,10 @@ export async function consumeFlight(
         // principal id never reaches the response / cache (round 10 #2).
         response.budgetWarning = toBudgetWarning(ownDecision);
       }
+      // A coalesced caller keeps its OWN caller-known trace ID (issue #3499):
+      // the shared pipeline ran under the leader's ID, but the follower's
+      // response must echo the ID the follower logged before dispatch.
+      if (request.traceId !== undefined) response.traceId = request.traceId;
       return { response, reservation };
     } catch (err) {
       // Clone threw on a successful pipeline — release the admission entry
@@ -812,6 +816,9 @@ function degradedDeadlineRecallResponse(
     fallbackUsed: false,
     sourcesUsed: [],
     disclosure: request.disclosure ?? DEFAULT_RECALL_DISCLOSURE,
+    // Echo the caller's trace ID on the timeout path too — that is exactly
+    // the response a client has to correlate when its deadline fires.
+    traceId: request.traceId,
   };
 }
 
