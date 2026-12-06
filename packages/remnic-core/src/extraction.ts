@@ -38,7 +38,7 @@ import {
 import { applyGroundingWithConnector, headerConnector, renderExtractionConversation, resolveSourceConnector, type ExtractionGroundingContext } from "./source-agent-qualifier.js";
 import { isMemoryCategory } from "./write-envelope.js";
 export { classifyExtractionThrownError, classifyFallbackParseFailure, formatExtractionParseFailureLog } from "./extraction-error-classification.js";
-import { LocalLlmRejectedError, classifyExtractionThrownError, classifyFallbackParseFailure, classifyLocalLlmRejected, formatExtractionParseFailureLog, directInputTooLargeResult, formatDirectInputTooLargeLog, isParameterConfigRejection, isRequestTooLargeError, localRejectionStatus, type LocalFailureDiag } from "./extraction-error-classification.js";
+import { LocalLlmRejectedError, classifyExtractionThrownError, classifyFallbackParseFailure, classifyLocalLlmRejected, downgradePermanentOnTransientAttempt, formatExtractionParseFailureLog, directInputTooLargeResult, formatDirectInputTooLargeLog, isParameterConfigRejection, isRequestTooLargeError, localRejectionStatus, type LocalFailureDiag } from "./extraction-error-classification.js";
 import { buildUnusableReplyDiagnostic, formatUnusableReplyDiagnostic, looksLikeExtractionResultPayload } from "./extraction-reply-diagnostic.js";
 import { AMBIENT_CAPTURE_PROMPT_SECTION_COMPACT, clampAmbientCaptureConfidence } from "./ambient-provenance.js";
 import {
@@ -1179,10 +1179,10 @@ export class ExtractionEngine {
       localLlm: resolveLocalLlmCapabilities(this.config).localLlm,
     });
     this.profiler.startSpan("total", extractionTraceId);
-    // True when a local or direct extractor was attempted before the gateway
-    // fallback, so a gateway "no models" result doesn't re-classify a real
-    // primary failure as auth_config (codex review: preserve direct/local failures).
-    let primaryExtractorAttempted = false;
+    // True when a primary extractor ran before the gateway fallback: a gateway
+    // "no models" isn't auth_config then (codex review), and a transient
+    // primary attempt makes a terminal-looking refusal inconclusive (#3757).
+    let primaryExtractorAttempted = false, primaryTransientAttemptSeen = false;
     // Direct client refused the request as too large (#3531): report that if the gateway fails too.
     let directInputTooLarge = false;
 
@@ -1239,6 +1239,7 @@ export class ExtractionEngine {
             extractionFailureClass: err instanceof LocalLlmRejectedError ? classifyLocalLlmRejected(err) : classifyExtractionThrownError(err),
           };
         }
+        primaryTransientAttemptSeen ||= (err instanceof LocalLlmRejectedError ? classifyLocalLlmRejected(err) : classifyExtractionThrownError(err)) === "provider_retryable";
         log.info("extraction: local LLM error, falling back to gateway default AI:", err);
       } finally {
         // End local-llm span if it wasn't ended on the success path
@@ -1262,8 +1263,7 @@ export class ExtractionEngine {
           const finalResult = await this.applyProactiveQuestionPass(conversation, grounded, groundingContext, signal);
           return this.finalizeExtractionResult(finalResult, boundedTurns, resolvedConnector, ambientCapture);
         }
-        // Emit error event so Opik sees the direct client failure before fallback.
-        // Wrapped in try/catch so a subscriber error doesn't break the fallback path.
+        // Emit llm_error for Opik before fallback; a subscriber error must not break it.
         try {
           this.emit({
             kind: "llm_error", traceId, model: this.config.model, operation: "extraction",
@@ -1283,6 +1283,7 @@ export class ExtractionEngine {
         closedDirectTrace = true;
         directInputTooLarge = err instanceof Object && isRequestTooLargeError(err);
         if (directInputTooLarge) log.warn(formatDirectInputTooLargeLog(conversation.length));
+        primaryTransientAttemptSeen ||= classifyExtractionThrownError(err) === "provider_retryable";
         log.info("extraction: direct client failed, falling back to gateway AI:", err);
       } finally {
         try { this.profiler.endSpan("direct-client", extractionTraceId); } catch { /* span may already be closed */ }
@@ -1299,8 +1300,7 @@ export class ExtractionEngine {
       } catch { /* trace emit must not block fallback */ }
     }
 
-    // In gateway mode this is the primary extraction path; in plugin mode it is the
-    // final fallback. Emit a fresh llm_start so the gateway call gets its own trace.
+    // Gateway mode: primary path; plugin mode: final fallback — a fresh llm_start gives the gateway call its own trace.
     const fallbackTraceId = crypto.randomUUID();
     const fallbackStartTime = Date.now();
     if (this.useGatewayModelSource) {
@@ -1386,10 +1386,9 @@ export class ExtractionEngine {
           ? detailed.failureReason === "no_models" && primaryExtractorAttempted
             ? // The root cause is the primary's failure, not gateway auth/config.
               "provider_retryable"
-            : // Status-bearing refusals resolve through the thrown-error classifier — a
-              // gateway-backed poisoned window cannot retry unboundedly (#3757).
+            : // Status-bearing refusals classify via the thrown-error classifier — no unbounded retry (#3757).
               detailed.failureReason === "http_error" && detailed.httpStatus !== undefined
-              ? classifyExtractionThrownError({ status: detailed.httpStatus, code: detailed.errorClass, transientAttemptSeen: detailed.sawTransientAttempt })
+              ? classifyExtractionThrownError({ status: detailed.httpStatus, code: detailed.errorClass, transientAttemptSeen: detailed.sawTransientAttempt === true || primaryTransientAttemptSeen })
               : classifyFallbackParseFailure(detailed.failureReason)
           : "parse_empty";
       if (directInputTooLarge) return directInputTooLargeResult();
@@ -1415,7 +1414,7 @@ export class ExtractionEngine {
         entities: [],
         questions: [],
         extractionFailure: "fallback_failed",
-        extractionFailureClass: classifyExtractionThrownError(err),
+        extractionFailureClass: downgradePermanentOnTransientAttempt(classifyExtractionThrownError(err), primaryTransientAttemptSeen),
       };
     } finally {
       try { this.profiler.endSpan("gateway-fallback", extractionTraceId); } catch { /* span may already be closed */ }

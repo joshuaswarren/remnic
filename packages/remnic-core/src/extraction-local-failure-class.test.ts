@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { parseConfig } from "./config.js";
 import { ExtractionEngine } from "./extraction.js";
+import { LocalLlmRejectedError } from "./extraction-error-classification.js";
 import type { BufferTurn } from "./types.js";
 
 // Follow-up to #3266: the trigger drain drops a chunk after N failures, but not for an outage. Whether a local-model failure
@@ -31,13 +32,15 @@ test("a local endpoint that answers with something unusable rejects the chunk: p
   assert.equal(result.extractionFailureClass, "parse_empty");
 });
 
-test("a local endpoint that answers with a client error rejects the chunk: parse_empty", async () => {
+test("a local endpoint that answers with a client error rejects the chunk: provider_permanent", async () => {
+  // Status-bearing rejections (400/413/422 — the droppable set) dead-letter at
+  // the permanent cap instead of parking at the parse_empty cap (#3757).
   for (const status of [400, 413, 422]) {
     const result = await extractWith(async (_messages, options) => {
       if (options.failureDiag) options.failureDiag.lastError = withStatus(status);
       return null;
     });
-    assert.equal(result.extractionFailureClass, "parse_empty", `HTTP ${status}`);
+    assert.equal(result.extractionFailureClass, "provider_permanent", `HTTP ${status}`);
   }
 });
 
@@ -52,4 +55,43 @@ test("not the chunk's fault: unreachable, timeout, 5xx, 429, auth and a wrong mo
     });
     assert.equal(result.extractionFailureClass, "provider_retryable", `HTTP ${status}`);
   }
+});
+
+const GATEWAY_400 = { result: null, failureReason: "http_error" as const, httpStatus: 400, errorClass: "http_4xx", sawTransientAttempt: false };
+
+// A transient primary failure (timeout/5xx/429) makes a later terminal-looking
+// gateway refusal inconclusive — the window must stay retryable under the
+// drain's own bound instead of dead-lettering (#3757, codex P1).
+test("transient primary + terminal-looking gateway refusal stays provider_retryable", async () => {
+  for (const status of [408, 429, 500, 503]) {
+    const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
+    const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
+    assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
+    assert.equal(Reflect.set(engine, "localLlm", { async chatCompletion() { throw withStatus(status); } }), true);
+    assert.equal(Reflect.set(engine, "fallbackLlm", { async parseWithSchemaDetailed() { return GATEWAY_400; } }), true);
+    const result = await engine.extract(TURNS);
+    assert.equal(result.extractionFailure, "fallback_no_parsed_output", `HTTP ${status}`);
+    assert.equal(result.extractionFailureClass, "provider_retryable", `HTTP ${status}`);
+  }
+});
+
+test("transient direct-client failure + terminal-looking gateway refusal stays provider_retryable", async () => {
+  const engine = new ExtractionEngine(parseConfig({ openaiApiKey: "fixture-key" }));
+  const client = { chat: { completions: { async create() { throw withStatus(503); } } } };
+  assert.equal(Reflect.set(engine, "client", client), true);
+  assert.equal(Reflect.set(engine, "fallbackLlm", { async parseWithSchemaDetailed() { return GATEWAY_400; } }), true);
+  const result = await engine.extract(TURNS);
+  assert.equal(result.extractionFailureClass, "provider_retryable");
+});
+
+test("a permanent primary refusal does not rescue a terminal gateway refusal", async () => {
+  // A droppable-status local rejection is permanent evidence about the window
+  // itself — two refusals agree, so the class stays provider_permanent.
+  const engine = new ExtractionEngine(parseConfig({ localLlmEnabled: true, localLlmModel: "fixture-local", localLlmFallback: true }));
+  const modelRegistry = { calculateContextSizes: () => ({ maxInputChars: 8_000, maxOutputTokens: 1_000, description: "fixture" }) };
+  assert.equal(Reflect.set(engine, "modelRegistry", modelRegistry), true);
+  assert.equal(Reflect.set(engine, "localLlm", { async chatCompletion() { throw new LocalLlmRejectedError(400); } }), true);
+  assert.equal(Reflect.set(engine, "fallbackLlm", { async parseWithSchemaDetailed() { return GATEWAY_400; } }), true);
+  const result = await engine.extract(TURNS);
+  assert.equal(result.extractionFailureClass, "provider_permanent");
 });

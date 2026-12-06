@@ -59,6 +59,17 @@ export function classifyExtractionThrownError(err: unknown): ExtractionFailureCl
   }
 }
 
+/**
+ * A refusal that classifies `provider_permanent` is inconclusive when a
+ * transient attempt was seen elsewhere in the request chain (a timeout/5xx
+ * primary before a 400 gateway refusal proves nothing about the window) —
+ * downgrade it to `provider_retryable` so the drain's own bound applies
+ * instead of the dead-letter cap (#3757).
+ */
+export function downgradePermanentOnTransientAttempt(cls: ExtractionFailureClass, transientAttemptSeen: boolean): ExtractionFailureClass {
+  return transientAttemptSeen && cls === "provider_permanent" ? "provider_retryable" : cls;
+}
+
 /** Provider error codes that name a rejected request parameter rather than the payload. `http_4xx_parameter` is the fallback transport's own token. */
 const PARAMETER_CONFIG_CODE =
   /^(?:unsupported_parameter|unsupported_value|unknown_parameter|invalid_parameter|parameter_not_supported|http_4xx_parameter)$/i;
