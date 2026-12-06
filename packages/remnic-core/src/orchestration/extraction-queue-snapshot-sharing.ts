@@ -75,7 +75,7 @@ export function turnRepresentationEquivalent(left: BufferTurn, right: BufferTurn
 }
 
 /** Scope-class bucket key, the same composite `groupTurnsByExtractionScope` uses. */
-function scopeClassKey(turn: BufferTurn): string {
+export function scopeClassKey(turn: BufferTurn): string {
   return [
     turn.writeNamespaceOverride ?? "",
     turn.principalOverride ?? "",

@@ -45,8 +45,8 @@ import { groupTurnsByExtractionScope, bufferTurnsEqual } from "../buffer-turn-he
 import { ingestReplayBatchBuffered } from "./turn-ingestion-buffered.js";
 import { ExtractionDrain } from "./extraction-drain.js";
 import { skipClaimedSession } from "./buffer-drain-gate.js";
-import { queueBufferedCaptureScopeGroups, type CaptureScopeGroupQueueOptions, type ExtractionTaskExecutionContext } from "./extraction-task-queueing.js";
-import { automaticSnapshotSharingEligible, ExtractionSnapshotSharingRegistry, materializeChain, type SnapshotChain } from "./extraction-queue-snapshot-sharing.js";
+import { queueBufferedCaptureScopeGroups, pendingScopeKey, type CaptureScopeGroupQueueOptions, type ExtractionTaskExecutionContext, type PendingScopeTask } from "./extraction-task-queueing.js";
+import { automaticSnapshotSharingEligible, ExtractionSnapshotSharingRegistry, materializeChain, turnRepresentationEquivalent, type SnapshotChain } from "./extraction-queue-snapshot-sharing.js";
 import { resolveScopeProfilePlan, type ResolvedScopeProfilePlan, hasExplicitNamespacePolicy } from "../namespaces/scope-profiles.js";
 import { resolveCodingNamespaceOverlay, combineNamespaces } from "../coding/coding-namespace.js";
 import { canWriteNamespace, defaultNamespaceForPrincipal } from "../namespaces/principal.js";
@@ -159,6 +159,13 @@ export class TurnIngestionCoordinator {
   private readonly drain: ExtractionDrain; // chunked trigger-drain (extraction-drain.ts)
   /** Queued automatic-snapshot chains: bounded-queue retention via structural sharing. */
   readonly snapshotSharing = new ExtractionSnapshotSharingRegistry();
+  /**
+   * Unstarted automatic tasks later same-scope enqueues fold into (#3701):
+   * keyed by scope + execution signature, an entry leaves the map when its
+   * task starts (its window freezes) or settles early. Claim-backed
+   * contexts, replay, import, and force-flush are never registered here.
+   */
+  private readonly pendingScopeTasks = new Map<string, PendingScopeTask>();
   constructor(private readonly deps: TurnIngestionDeps) {
     this.drain = new ExtractionDrain(deps);
   }
@@ -773,6 +780,14 @@ export class TurnIngestionCoordinator {
         abortHandler = undefined;
       }
     };
+    // #3701: same-scope automatic enqueues fold into one unstarted pending
+    // task — declared before settleTask so an early settle (pre-armed abort
+    // or an already-past deadline) frees the slot and fans out correctly.
+    const coalesceKey =
+      automaticSnapshotSharingEligible(options) && turnsToExtract.length > 0
+        ? pendingScopeKey(bufferKey, reason, options, turnsToExtract)
+        : undefined;
+    let pendingScope: PendingScopeTask | undefined;
     const settleTask = (
       error?: unknown,
       result?: ExtractionRunResult,
@@ -781,6 +796,18 @@ export class TurnIngestionCoordinator {
       settled = true;
       clearQueueWaitTimer();
       clearAbortListener();
+      // #3701: a settled task frees its coalesce slot and fans the same
+      // settlement out to every folded caller before its own callback.
+      if (pendingScope !== undefined && coalesceKey !== undefined) {
+        this.pendingScopeTasks.delete(coalesceKey);
+        for (const settler of pendingScope.settlers) {
+          try {
+            settler(error, result);
+          } catch (settlerError) {
+            log.error(`coalesced extraction settler failed: ${settlerError}`);
+          }
+        }
+      }
       options.onTaskSettled?.(error, result);
       exit.settled();
       return true;
@@ -816,6 +843,33 @@ export class TurnIngestionCoordinator {
     }
     if (settled) return;
     const preemptable = options.preemptable === true && options.preemptRunning !== true;
+    // #3701: an unstarted same-scope task absorbs this call's window instead
+    // of growing the FIFO with overlapping work. Turns move into the pending
+    // task's set (nothing is dropped, scopes never mix — the class signature
+    // is part of the key), and this caller's settle forwards to the task's.
+    const folded =
+      coalesceKey !== undefined ? this.pendingScopeTasks.get(coalesceKey) : undefined;
+    if (folded !== undefined) {
+      for (const turn of turnsToExtract) {
+        const seen = folded.covered.some(
+          (covered) => covered === turn || turnRepresentationEquivalent(covered, turn),
+        );
+        if (!seen) {
+          folded.covered.push(turn);
+          folded.extras.push(turn);
+        }
+      }
+      folded.settlers.push(settleTask);
+      if (options.onDurableCommit) folded.durableCommits.push(options.onDurableCommit);
+      return;
+    }
+    pendingScope =
+      coalesceKey === undefined
+        ? undefined
+        : { extras: [], covered: [...turnsToExtract], settlers: [], durableCommits: [] };
+    if (coalesceKey !== undefined && pendingScope !== undefined) {
+      this.pendingScopeTasks.set(coalesceKey, pendingScope);
+    }
     const sharingNode =
       automaticSnapshotSharingEligible(options) && turnsToExtract.length > 0
         ? this.snapshotSharing.admit(bufferKey, turnsToExtract)
@@ -823,10 +877,15 @@ export class TurnIngestionCoordinator {
     // Discriminated source so the task closure never captures the caller's
     // snapshot array when sharing: a textual reference would retain every
     // overlapping copy and defeat the bound.
-    const queuedTurnsSource: { chain: SnapshotChain } | { direct: BufferTurn[] } =
-      sharingNode ? { chain: sharingNode } : { direct: turnsToExtract };
+    const queuedTurnsSource: { chain: SnapshotChain; extras?: BufferTurn[] } | { direct: BufferTurn[] } =
+      sharingNode ? { chain: sharingNode, extras: pendingScope?.extras } : { direct: turnsToExtract };
     const accepted = this.deps.extractionQueueCoordinator.enqueue(async (preemptHandle) => {
       exit.start();
+      // #3701: a started task's window is frozen — later same-scope turns
+      // need a subsequent pass of their own.
+      if (pendingScope !== undefined && coalesceKey !== undefined) {
+        this.pendingScopeTasks.delete(coalesceKey);
+      }
       try {
         await this.deps.extractionQueueCoordinator.runPreemptable(preemptHandle, preemptable, options.abortSignal, async (abortSignal) => {
       if (settled) return;
@@ -857,7 +916,7 @@ export class TurnIngestionCoordinator {
         // WITHOUT clearing, and the plan is never retargeted.
         let effectiveTurns =
           "chain" in queuedTurnsSource
-            ? materializeChain(queuedTurnsSource.chain)
+            ? materializeChain(queuedTurnsSource.chain).concat(queuedTurnsSource.extras ?? [])
             : queuedTurnsSource.direct;
         let effectiveScopePlan = options.scopeProfileWritePlan;
         const executionBuffer = options.execution?.buffer;
@@ -991,7 +1050,15 @@ export class TurnIngestionCoordinator {
           skipUserTurnThreshold: options.skipUserTurnThreshold ?? false,
           deadlineMs: extractionDeadlineMs,
           bufferKey,
-          onDurableCommit: options.onDurableCommit,
+          onDurableCommit:
+            pendingScope === undefined
+              ? options.onDurableCommit
+              : () => {
+                  options.onDurableCommit?.();
+                  // Folded callers' commits fire with the task's commit —
+                  // their turns were part of this durable write.
+                  for (const callback of pendingScope.durableCommits) callback();
+                },
           onBeforePersist: () => preemptHandle?.disarm(),
           abortSignal,
           failOnExtractionFailure: options.failOnExtractionFailure === true,

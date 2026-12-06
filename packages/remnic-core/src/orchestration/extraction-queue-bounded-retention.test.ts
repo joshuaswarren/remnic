@@ -143,35 +143,34 @@ function makeHarness(bufferMaxTurns = 1, configOverrides: BufferOverrides = {}):
   };
 }
 
-test("overlapping queued same-key snapshots share turn objects (bounded retention)", async () => {
+test("overlapping same-scope triggers coalesce into one pending task (#3701)", async () => {
+  // The production shape of #3701: one worker held busy while fresh turns
+  // each enqueue a full prefix slice of the same buffer. Coalescing folds
+  // every later slice into the ONE unstarted pending task — the queue holds
+  // at most a running task plus one pending task per scope, and the pending
+  // window becomes the union of every folded slice (turns moved, not dropped).
   const h = makeHarness();
   const turns = 40;
   for (let index = 1; index <= turns; index += 1) {
     await h.coordinator.processTurn("user", `turn ${index} ${"x".repeat(64)}`, "k");
   }
-  assert.equal(h.outstanding(), turns, "drain blocked: every trigger stays accepted");
+  assert.equal(h.outstanding(), 2, "drain blocked: one running task + one coalesced pending task");
   await h.release();
 
-  assert.equal(h.received.length, turns, "every trigger extracts exactly its own window");
-  for (let index = 0; index < h.received.length; index += 1) {
-    assert.equal(h.received[index]?.length, index + 1, `window ${index} is the full prefix snapshot`);
-  }
-  // Bounded-memory proof: consecutive snapshots overlap by identity, so the
-  // queue retains the union of turn objects, not one deep copy per snapshot.
-  for (let index = 1; index < h.received.length; index += 1) {
-    const previous = h.received[index - 1];
-    const current = h.received[index];
-    assert.ok(previous && current, "every trigger produced a window");
-    for (let offset = 0; offset < previous.length; offset += 1) {
-      assert.ok(
-        previous[offset] === current[offset],
-        `snapshot ${index} must alias snapshot ${index - 1}'s turn at offset ${offset}`,
-      );
-    }
+  assert.equal(h.received.length, 2, "two tasks start: the first window, then the folded union");
+  assert.equal(h.received[0]?.length, 1, "the running task keeps its own first-turn window");
+  assert.equal(h.received[1]?.length, turns, "the coalesced window covers every folded trigger");
+  // Bounded-memory proof: the folded window aliases the running task's turn
+  // objects — the queue retains the union of turn objects, never copies.
+  const first = h.received[0];
+  const union = h.received[1];
+  assert.ok(first && union, "both windows present in drain order");
+  for (let offset = 0; offset < first.length; offset += 1) {
+    assert.ok(first[offset] === union[offset], `window 2 aliases window 1's turn at offset ${offset}`);
   }
 });
 
-test("behavior unchanged: FIFO windows and value equality", async () => {
+test("FIFO windows and value equality hold across coalescing", async () => {
   const h = makeHarness();
   const turns = 12;
   for (let index = 1; index <= turns; index += 1) {
@@ -179,16 +178,77 @@ test("behavior unchanged: FIFO windows and value equality", async () => {
   }
   await h.release();
 
-  assert.equal(h.received.length, turns);
-  for (let index = 0; index < turns; index += 1) {
-    const window = h.received[index];
-    assert.ok(window, "window present in drain order");
-    assert.equal(window.length, index + 1);
-    for (let offset = 0; offset <= index; offset += 1) {
-      assert.equal(window[offset]?.content, `content ${offset + 1}`);
-    }
+  assert.equal(h.received.length, 2, "the first window runs, the rest fold into one union pass");
+  assert.equal(h.received[0]?.length, 1);
+  assert.equal(h.received[0]?.[0]?.content, "content 1");
+  const union = h.received[1];
+  assert.ok(union, "folded union window present");
+  assert.equal(union.length, turns, "every triggered turn extracted exactly once");
+  for (let offset = 0; offset < turns; offset += 1) {
+    assert.equal(union[offset]?.content, `content ${offset + 1}`, "union keeps buffer order");
   }
   assert.equal(h.queue.isProcessing, false);
+});
+
+test("a folded caller's settlement forwards to the pending task's (#3701)", async () => {
+  const h = makeHarness();
+  // Occupies the single worker; later enqueues stay queued behind it.
+  await h.coordinator.processTurn("user", "running", "k");
+  const settled: string[] = [];
+  await h.coordinator.queueBufferedExtraction([makeTurn("leader window")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+  });
+  await h.coordinator.queueBufferedExtraction([makeTurn("folded turn")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+    onTaskSettled: (error, result) => settled.push(error === undefined ? `ok:${result?.status}` : "err"),
+  });
+  assert.equal(h.queue.length, 1, "the second same-scope enqueue folds instead of queueing");
+  await h.release();
+  assert.equal(h.received.length, 2, "running window + one folded-union task");
+  assert.deepEqual(h.received[1]?.map((turn) => turn.content), ["leader window", "folded turn"]);
+  assert.deepEqual(settled, ["ok:completed"], "folded caller resolves with the task's own result");
+});
+
+test("a scope-pinned window never folds into a differently-scoped pending task (#3701)", async () => {
+  const h = makeHarness();
+  await h.coordinator.processTurn("user", "running", "k");
+  await h.coordinator.queueBufferedExtraction([makeTurn("plain window")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+  });
+  const pinned = { ...makeTurn("pinned turn"), writeNamespaceOverride: "ns-x" };
+  await h.coordinator.queueBufferedExtraction([pinned], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+  });
+  assert.equal(h.queue.length, 2, "different per-turn scope class → separate pending tasks");
+  await h.release();
+  assert.equal(h.received.length, 3, "each scope drains as its own task");
+});
+
+test("a folded caller's abort settles early; the pending task keeps its turns (#3701)", async () => {
+  const h = makeHarness();
+  await h.coordinator.processTurn("user", "running", "k");
+  await h.coordinator.queueBufferedExtraction([makeTurn("leader window")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+  });
+  const controller = new AbortController();
+  const settled: unknown[] = [];
+  await h.coordinator.queueBufferedExtraction([makeTurn("fold then abort")], "trigger_mode", {
+    bufferKey: "k",
+    preemptable: true,
+    abortSignal: controller.signal,
+    onTaskSettled: (error) => settled.push(error),
+  });
+  assert.equal(h.queue.length, 1);
+  controller.abort();
+  assert.equal(settled.length, 1, "the folded caller settles on its own abort signal");
+  await h.release();
+  assert.equal(h.received.length, 2, "the pending task still runs — folded turns were moved, not dropped");
+  assert.deepEqual(h.received[1]?.map((turn) => turn.content), ["leader window", "fold then abort"]);
 });
 
 test("distinct scopes stay independent: different accepted pins never alias", async () => {
@@ -319,18 +379,21 @@ test("abort while queued: onTaskExit fires at once, not after the queue head fin
   assert.equal(exited, 1, "the later no-op closure run does not report a second exit");
 });
 
-test("sharing bound: distinct reference slots equal the union, not the snapshot sum", async () => {
+test("sharing bound: coalesced work leaves one node per task, registry drains to zero", async () => {
+  // Under #3701 coalescing only the first two same-scope snapshots become
+  // queued tasks (the running window + the one pending window); later
+  // triggers fold into the pending task's extras and never admit a node.
   const h = makeHarness();
   const turns = 30;
   for (let index = 1; index <= turns; index += 1) {
     await h.coordinator.processTurn("user", `bound ${index}`, "k");
   }
   const stats = h.coordinator.snapshotSharing.stats();
-  assert.equal(stats.queuedNodes, turns, "one chain node per accepted automatic task");
-  assert.equal(stats.queuedTailRefs, turns, "distinct reference slots = union of turns");
-  // Documents what un-shared retention would be for the same workload: the
-  // sum over full prefix snapshots (1+2+...+N), the quadratic term main pays.
-  assert.equal(stats.queuedTotalRefs, (turns * (turns + 1)) / 2);
+  assert.equal(stats.queuedNodes, 2, "one chain node per queued task, not per trigger");
+  assert.equal(stats.queuedTailRefs, 2, "distinct reference slots = union of the two windows");
+  // Documents what un-shared un-coalesced retention would be for the same
+  // workload: the sum over full prefix snapshots (1+2+...+N).
+  assert.equal(stats.queuedTotalRefs, 3, "retained refs are the two admitted windows");
   await h.release();
   const drained = h.coordinator.snapshotSharing.stats();
   assert.equal(drained.queuedNodes, 0, "registry empties after the drain");

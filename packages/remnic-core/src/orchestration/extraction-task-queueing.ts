@@ -5,11 +5,13 @@
  */
 
 import type { SmartBuffer } from "../buffer.js";
-import { groupTurnsByExtractionScope } from "../buffer-turn-helpers.js";
+import { groupTurnsByExtractionScope, scopeProfilePlanIdentity } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
 import type { ResolvedScopeProfilePlan } from "../namespaces/scope-profiles.js";
 import type { BufferTurn, CodingContext } from "../types.js";
 import type { ExtractionDrain } from "./extraction-drain.js";
+import { scopeClassKey } from "./extraction-queue-snapshot-sharing.js";
+import type { ExtractionRunResult } from "./extraction-run.js";
 import type { TurnIngestionDeps } from "./turn-ingestion.js";
 
 /**
@@ -28,6 +30,66 @@ export interface ExtractionTaskExecutionContext {
    * no-drop backlog policy).
    */
   drain: ExtractionDrain;
+}
+
+/**
+ * An unstarted queued task that later same-scope enqueues fold into
+ * (issue #3701). The task's chain snapshot is admitted at enqueue as usual;
+ * folded turns live in `extras` so the queued closure extracts the UNION of
+ * every folded window — turns are moved, never dropped. Each folded
+ * caller's own abort/deadline still settles its own promise early, and the
+ * pending task's settlement fans out to every folded caller.
+ */
+export interface PendingScopeTask {
+  /** Turns folded in after the chain snapshot was admitted. */
+  extras: BufferTurn[];
+  /** Full union window (initial snapshot + extras) — merge dedupe scans this. */
+  covered: BufferTurn[];
+  /** Folded callers' settle paths, invoked with the pending task's settlement. */
+  settlers: Array<(error?: unknown, result?: ExtractionRunResult) => void>;
+  /** Folded callers' durable-commit callbacks, fired on the task's commit. */
+  durableCommits: Array<() => void>;
+}
+
+/** Option surface of `queueBufferedExtraction` that shapes task execution. */
+export interface PendingScopeKeyOptions {
+  clearBufferAfterExtraction?: boolean;
+  clearMatchingTurns?: boolean;
+  skipCharThreshold?: boolean;
+  skipUserTurnThreshold?: boolean;
+  skipDedupeCheck?: boolean;
+  writeNamespaceOverride?: string;
+  principalOverride?: string;
+  scopeProfileWritePlan?: ResolvedScopeProfilePlan | null;
+}
+
+/**
+ * Enqueue-coalesce key for one pending task (#3701): same buffer scope,
+ * same reason, and an identical execution signature. The per-turn scope
+ * classes of the WHOLE incoming window go in the key so distinct scope
+ * pins can never fold into one task.
+ */
+export function pendingScopeKey(
+  bufferKey: string,
+  reason: "trigger_mode" | "heartbeat_observer",
+  options: PendingScopeKeyOptions,
+  turns: readonly BufferTurn[],
+): string {
+  const classes = new Set<string>();
+  for (const turn of turns) classes.add(scopeClassKey(turn));
+  return [
+    bufferKey,
+    reason,
+    String(options.clearBufferAfterExtraction ?? true),
+    String(options.clearMatchingTurns === true),
+    String(options.skipCharThreshold === true),
+    String(options.skipUserTurnThreshold === true),
+    String(options.skipDedupeCheck === true),
+    options.writeNamespaceOverride ?? "",
+    options.principalOverride ?? "",
+    scopeProfilePlanIdentity(options.scopeProfileWritePlan),
+    [...classes].sort().join("\u0001"),
+  ].join("\u0000");
 }
 
 /** Queue options the capture-scope grouping forwards to the coordinator. */
