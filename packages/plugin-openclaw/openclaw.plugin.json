@@ -7678,6 +7678,11 @@
         "default": 3,
         "description": "Attempts for a parse_empty extraction fingerprint before it is long-parked (still never marked processed)."
       },
+      "extractionProviderPermanentMaxAttempts": {
+        "type": "number",
+        "default": 3,
+        "description": "Attempts for a provider_permanent extraction fingerprint (a terminal input-refusing status that a resend can never fix) before it is dead-lettered: a recovery copy is saved under state/dropped/ and the fingerprint is marked processed, so a poisoned window cannot retry unboundedly."
+      },
       "extractionRetryEnabled": {
         "type": "boolean",
         "default": true,

@@ -134,7 +134,7 @@ import {
   countRequestedDurableOutputs,
   deriveSourceConnector,
   deriveTopicsFromExtraction, emptyExtractionResult, extractChunkedExtraction,
-  extractionFailureLongParks,
+  extractionFailureLongParks, maybeDeadLetterPermanentExtractionFailure,
   runExtractionPostPersist,
   runExtractionPostPersistBestEffort,
   EXTRACTION_RETRY_STATE_MAX_ENTRIES,
@@ -352,8 +352,9 @@ export class ExtractionRunCoordinator {
     const prev = nsMap.get(fingerprint);
     const attempts = (prev?.attempts ?? 0) + 1;
     const firstFailedAtMs = prev?.firstFailedAtMs ?? now;
-    // output_truncated or parse_empty past its cap → long-park; the window survives a raised ceiling (#3521).
-    const nextEligibleAtMs = extractionFailureLongParks(cls, attempts, this.config.extractionParseEmptyMaxAttempts)
+    // Past its cap → long-park; the window survives a raised ceiling (#3521).
+    const nextEligibleAtMs = extractionFailureLongParks(cls, attempts,
+        this.config.extractionParseEmptyMaxAttempts, this.config.extractionProviderPermanentMaxAttempts)
       ? now + Math.max(0, this.config.extractionRetryMaxBackoffMs)
       : computeExtractionRetryNextEligibleMs(
           attempts,
@@ -787,17 +788,14 @@ export class ExtractionRunCoordinator {
       };
     }
 
-    // Extraction retry/backoff + circuit-breaker gate (extraction hot-loop
-    // hardening). Suppresses re-attempts of a recently-failed fingerprint and
-    // short-circuits every fingerprint while the provider breaker is open, so a
-    // failing LLM endpoint is not hammered once per observe. Forced flushes and
-    // fail-closed callers bypass the gate (rule 18) but still record failures.
-    // On a suppressed attempt the buffer is deliberately NOT cleared, so no
-    // extractable turn is dropped — it is retried after cooldown/nextEligibleAt.
+    // Extraction retry/backoff + circuit-breaker gate (hot-loop hardening):
+    // suppresses re-attempts of a recently-failed fingerprint and short-circuits
+    // all while the breaker is open. Forced flushes and fail-closed callers bypass
+    // the gate (rule 18) but still record failures. On suppression the buffer is
+    // NOT cleared — turns retry after cooldown/nextEligibleAt, never dropped.
     const forcedExtractionAttempt =
       options.failOnExtractionFailure === true || options.forceExtractionAttempt === true;
-    // Resolve the gate through the shared lifecycle capability plan (issue
-    // #1523) rather than reading the raw config flag at each call site.
+    // Resolve the gate via the shared lifecycle capability plan (issue #1523).
     const extractionRetryEnabled = resolveMemoryLifecycleCapabilities(this.config).extractionRetry;
     let extractionProbeOwned = false;
     let extractionProbeToken: ProbeOwnerToken | undefined;
@@ -817,8 +815,7 @@ export class ExtractionRunCoordinator {
           if (st && nowMs < st.nextEligibleAtMs) suppressReason = "extraction_backoff";
         }
         if (suppressReason) {
-          // Passive correction capture is local and must not be delayed by a
-          // provider cooldown. It remains fail-open.
+          // Passive correction capture is local — never delayed by a cooldown; fail-open.
           try {
             await runDeadlineAware(
               () => runPassiveCapture(normalizedTurns as BufferTurn[], {
@@ -946,37 +943,41 @@ export class ExtractionRunCoordinator {
       recordExtractionLlmSuccess();
     }
     let recordedRetryFailure = false;
-    // Record failure into backoff/breaker state, or heal on success. Runs for
-    // every result path (empty and durable), before the fail-closed throw, so a
-    // forced flush still records its failure (rule 18). Gated by
+    // Record failure into backoff/breaker state, or heal on success — every result
+    // path (empty and durable), before the fail-closed throw (rule 18). Gated by
     // extractionRetryEnabled so a disabled feature restores prior behavior.
     if (extractionFingerprint && extractionRetryEnabled) {
       if (extractionFailure) {
         const failureClass = result.extractionFailureClass ?? "provider_retryable";
         try {
           await runDeadlineAware(
-            () =>
-              storage.updateMeta((freshMeta) =>
-                this.recordExtractionFailure(selfNamespace, extractionFingerprint, failureClass, freshMeta, Date.now(), extractionProbeToken),
-              ),
+            () => storage.updateMeta((freshMeta) =>
+              this.recordExtractionFailure(selfNamespace, extractionFingerprint, failureClass, freshMeta, Date.now(), extractionProbeToken)),
             "during_retry_bookkeeping_save",
             false,
           );
           recordedRetryFailure = true;
         } catch (err) {
           if (err instanceof ExtractionDeadlineError) throw err;
-          // Fail-open, but retain the turns (a cleared buffer with no retry state drops them). Only a
-          // LOCK skip reaches here without the mutator having run — a later save must not double-count.
+          // Fail-open, but retain the turns (a cleared buffer with no retry state drops them). Only a LOCK skip reaches here without the mutator — a later save must not double-count.
           if (err instanceof Error && err.message.includes("meta.json.lock not acquired"))
             this.applyExtractionFailureToMemory(selfNamespace, extractionFingerprint, failureClass, Date.now(), extractionProbeToken);
           recordedRetryFailure = true;
           log.warn("runExtraction: retry state kept in memory; meta persist will catch up", err);
         }
+        // A provider_permanent failure at its cap dead-letters — a resend can never succeed (drain safety).
+        await maybeDeadLetterPermanentExtractionFailure({
+          recorded: recordedRetryFailure, failureClass, storage, bufferKey, clearBuffer, runDeadlineAware,
+          turns: targetTurns, fingerprint: extractionFingerprint,
+          attempts: this.extractionRetryState.get(selfNamespace)?.get(extractionFingerprint)?.attempts ?? 0,
+          permanentMaxAttempts: this.config.extractionProviderPermanentMaxAttempts,
+          recordProcessed: (st, fp, meta) => this.deps.recordProcessedExtractionFingerprint(st, fp, meta),
+          clearRetryEntry: (meta) => this.clearExtractionRetryEntry(selfNamespace, extractionFingerprint, meta),
+          isDeadlineError: (err) => err instanceof ExtractionDeadlineError,
+        });
       } else if (result.extractionSkippedReason === undefined) {
-        // Provider responded without failure → breaker heals; clear any
-        // parked backoff for this fingerprint so it proceeds normally.
-        // PRRT_kwDORJXyws6zxG6u: pass the run's probe token so the settlement
-        // only applies to a probe this run owns.
+        // Provider responded without failure → breaker heals; clear any parked backoff.
+        // PRRT_kwDORJXyws6zxG6u: pass the run's probe token — only settle a probe this run owns.
         this.providerBreaker.success(extractionProbeToken);
         try {
           await runDeadlineAware(
@@ -1000,8 +1001,7 @@ export class ExtractionRunCoordinator {
     if (options.failOnExtractionFailure && extractionFailure) {
       throw new Error(`extraction failed: ${extractionFailure}`);
     }
-    // #3227: one count covers every enabled durable output kind, so a
-    // reflection-only or relationship-only result reaches persistence.
+    // #3227: one count covers every enabled durable output kind, so a reflection-only or relationship-only result reaches persistence.
     const durableOutputCount = countRequestedDurableOutputs(result, this.config);
     if (durableOutputCount === 0) {
       log.debug("runExtraction: extraction produced no durable outputs; skipping persistence");
@@ -1031,10 +1031,9 @@ export class ExtractionRunCoordinator {
         bufferKey,
         isLiveSession: clearBufferAfterExtraction,
       });
-      // Issue #3415: retention follows the actual extraction failure, not the
-      // retry bookkeeping. With retry disabled no backoff state is recorded,
-      // but the failed turns are still kept for the next attempt — clearing
-      // them is silent loss. A successful empty result still clears below.
+      // Issue #3415: retention follows the actual extraction failure, not retry
+      // bookkeeping. With retry disabled no backoff is recorded but the failed
+      // turns are kept — clearing them is silent loss. Success still clears below.
       if (extractionFailure) {
         log.debug("runExtraction: retaining buffer after failed extraction", { extractionFailure });
       } else {

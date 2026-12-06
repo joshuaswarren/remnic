@@ -16,16 +16,31 @@ function httpStatusFromError(err: unknown): number | undefined {
 
 /**
  * Map a thrown extraction error to a coarse failure class for the retry/breaker
- * layer. 401/403 → `auth_config` (misconfigured provider, open the breaker);
- * transient (429/5xx/network, per the shared `isTransientHttpError`) → back off;
- * anything else defaults to `provider_retryable` (fail-open toward retry, but
- * capped by the per-fingerprint attempt budget). Never throws.
+ * layer. Never throws.
+ *
+ * - 401/403 → `auth_config` (misconfigured provider, open the breaker).
+ * - transient (429/5xx/network, per the shared `isTransientHttpError`) →
+ *   `provider_retryable` (back off; a provider that comes back drains the window).
+ * - a terminal status that refuses THIS input (400/413/422 — the same droppable
+ *   set `localRejectionStatus` uses) → `provider_permanent`: a resend of the
+ *   identical request can never succeed, so the fingerprint dead-letters after
+ *   `extractionProviderPermanentMaxAttempts` instead of looping the drain forever.
+ * - any other terminal status (404/405/410/…) → `auth_config`: a missing route or
+ *   model is the endpoint setup's problem, not the chunk's — innocent windows are
+ *   never dropped for it.
+ * - no status and not transient → `provider_retryable` (unknown failure; fail
+ *   open toward retry rather than silently dead-lettering a buffered window).
  */
 export function classifyExtractionThrownError(err: unknown): ExtractionFailureClass {
   try {
     const status = httpStatusFromError(err);
     if (status === 401 || status === 403) return "auth_config";
+    // The refusal set resolves before the transient check: `isTransientHttpError`
+    // cannot read every status property name (e.g. `statusCode`), and a 400/413/422
+    // it fails to see would otherwise be mis-bucketed as a plain network failure.
+    if (status !== undefined && [400, 413, 422].includes(status)) return "provider_permanent";
     if (isTransientHttpError(err)) return "provider_retryable";
+    if (status !== undefined) return "auth_config";
     return "provider_retryable";
   } catch {
     return "provider_retryable";

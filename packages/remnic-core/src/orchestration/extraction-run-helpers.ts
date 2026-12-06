@@ -135,16 +135,23 @@ export function computeExtractionRetryNextEligibleMs(
 
 /**
  * Whether a recorded failure long-parks the fingerprint: `output_truncated`
- * can never succeed at the same output ceiling, and `parse_empty` past its
- * attempt cap has shown this window unparseable — both park to max backoff.
- * The retained window still drains under a raised ceiling (#3521).
+ * can never succeed at the same output ceiling, `parse_empty` past its attempt
+ * cap has shown this window unparseable, and `provider_permanent` past its cap
+ * normally dead-letters — the park is the fallback when the dead-letter's
+ * recovery copy could not be written. The retained window still drains under a
+ * raised ceiling (#3521).
  */
 export function extractionFailureLongParks(
   cls: ExtractionFailureClass,
   attempts: number,
   parseEmptyMaxAttempts: number,
+  providerPermanentMaxAttempts: number = parseEmptyMaxAttempts,
 ): boolean {
-  return cls === "output_truncated" || (cls === "parse_empty" && attempts > parseEmptyMaxAttempts);
+  return (
+    cls === "output_truncated" ||
+    (cls === "parse_empty" && attempts > parseEmptyMaxAttempts) ||
+    (cls === "provider_permanent" && attempts > providerPermanentMaxAttempts)
+  );
 }
 
 /**
@@ -486,4 +493,75 @@ export async function extractChunkedExtraction(
     `extraction chunked: ${turns.length} turns across ${chunks.length} calls (budget ${budget} chars)`,
   );
   return merged;
+}
+
+/**
+ * Dead-letter bound for `provider_permanent` failures (the unbounded
+ * remnic-buffer-drain loop): once a fingerprint fails `permanentMaxAttempts`
+ * times with a terminal input refusal that a resend can never fix, the retry
+ * loop must END — the fingerprint is marked processed so later attempts
+ * short-circuit. Same rule as the drain's drop path: a dropped-chunk recovery
+ * copy under `state/dropped/` is written first, and if the copy cannot be
+ * written the window stays buffered and parked instead of being silently lost.
+ * Never throws on a storage failure — the run already holds its failure result.
+ */
+export async function maybeDeadLetterPermanentExtractionFailure(args: {
+  readonly recorded: boolean;
+  readonly failureClass: ExtractionFailureClass;
+  readonly attempts: number;
+  readonly permanentMaxAttempts: number;
+  readonly storage: StorageManager;
+  readonly bufferKey: string;
+  readonly turns: readonly BufferTurn[];
+  readonly fingerprint: string;
+  readonly clearBuffer: () => Promise<void>;
+  readonly recordProcessed: (
+    storage: StorageManager,
+    fingerprint: string,
+    meta: MetaState,
+  ) => Promise<void>;
+  readonly clearRetryEntry: (meta: MetaState) => boolean;
+  readonly isDeadlineError: (err: Error) => boolean;
+  readonly runDeadlineAware: <T>(
+    operation: () => Promise<T>,
+    phase: string,
+    clearTimerOnError?: boolean,
+  ) => Promise<T>;
+}): Promise<void> {
+  if (!args.recorded || args.failureClass !== "provider_permanent") return;
+  if (args.attempts < Math.max(1, args.permanentMaxAttempts)) return;
+  const reason =
+    `dead-lettered after ${args.attempts} provider_permanent extraction failures ` +
+    "(a resend of the identical request cannot succeed)";
+  let copyPath: string | null = null;
+  try {
+    copyPath = await args.runDeadlineAware(
+      () => args.storage.saveDroppedExtractionChunk(args.bufferKey, reason, args.turns),
+      "during_dead_letter_copy",
+      false,
+    );
+  } catch (err) {
+    if (err instanceof Error && args.isDeadlineError(err)) throw err;
+    log.warn(
+      "runExtraction: could not save the dead-letter recovery copy; keeping the window buffered and parked",
+      err,
+    );
+    return;
+  }
+  try {
+    await args.runDeadlineAware(
+      () =>
+        args.storage.updateMeta(async (freshMeta) => {
+          await args.recordProcessed(args.storage, args.fingerprint, freshMeta);
+          args.clearRetryEntry(freshMeta);
+        }),
+      "during_dead_letter_mark",
+      false,
+    );
+  } catch (err) {
+    if (err instanceof Error && args.isDeadlineError(err)) throw err;
+    log.warn("runExtraction: failed to mark dead-lettered fingerprint processed (non-fatal)", err);
+  }
+  log.warn(`runExtraction: ${reason}; recovery copy saved to ${copyPath}`);
+  await args.runDeadlineAware(() => args.clearBuffer(), "during_dead_letter_clear");
 }

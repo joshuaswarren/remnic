@@ -1033,6 +1033,7 @@ Set `modelSource` to `plugin` (or remove it) to restore the original behavior wh
 | `extractionRetryMaxBackoffMs` | `21600000` | Upper bound (6h) on any single backoff interval, and the long-park interval once `parse_empty` exhausts its attempt cap. |
 | `extractionRetryJitterRatio` | `0.2` | Multiplicative jitter (±ratio) applied to each backoff interval to avoid synchronized retries. |
 | `extractionParseEmptyMaxAttempts` | `3` | Attempts for a `parse_empty` fingerprint (provider responded but produced no parseable output) before it is long-parked for `extractionRetryMaxBackoffMs`. Still never marked processed. |
+| `extractionProviderPermanentMaxAttempts` | `3` | Attempts for a `provider_permanent` fingerprint (a terminal 400/413/422 input refusal that a resend of the identical request can never fix) before it is dead-lettered: a dropped-chunk recovery copy is saved under `state/dropped/`, the fingerprint is marked processed, and the window stops retrying, so a poisoned item cannot loop the buffer drain forever. |
 | `extractionBreakerFailureThreshold` | `5` | Consecutive provider failures before the process-level circuit breaker opens and short-circuits extraction for all fingerprints. |
 | `extractionBreakerCooldownMs` | `300000` | Breaker open cooldown (5m) for transient provider failures (429/5xx/network). A half-open probe after cooldown closes the breaker on one success. |
 | `extractionBreakerAuthCooldownMs` | `1800000` | Breaker open cooldown (30m) for auth/config failures (401/403 or "no models configured"), which open the breaker immediately instead of hot-looping. |
@@ -2305,6 +2306,7 @@ value matches the shipped default.
 | `extractionRetryMaxBackoffMs` | `21600000` | `21600000` |
 | `extractionRetryJitterRatio` | `0.2` | `0.2` |
 | `extractionParseEmptyMaxAttempts` | `3` | `3` |
+| `extractionProviderPermanentMaxAttempts` | `3` | `3` |
 | `extractionBreakerFailureThreshold` | `5` | `5` |
 | `extractionBreakerCooldownMs` | `300000` | `300000` |
 | `extractionBreakerAuthCooldownMs` | `1800000` | `1800000` |

@@ -24,12 +24,32 @@ test("classifyExtractionThrownError: 429/5xx → provider_retryable", () => {
   assert.equal(classifyExtractionThrownError({ status: 503 }), "provider_retryable");
 });
 
-test("classifyExtractionThrownError: bare network error / unknown → provider_retryable (fail-open toward retry)", () => {
+test("classifyExtractionThrownError: bare network error / statusless failure → provider_retryable (fail-open toward retry)", () => {
   assert.equal(classifyExtractionThrownError(new Error("socket hang up")), "provider_retryable");
-  // A terminal non-auth 4xx still defaults to retryable (capped by the attempt budget).
-  assert.equal(classifyExtractionThrownError({ status: 400 }), "provider_retryable");
+  // A bare Error carries no status — the shared classifier treats it as a plain
+  // network failure (a local endpoint coming back up drains it).
+  assert.equal(classifyExtractionThrownError(new Error("model produced unparseable output")), "provider_retryable");
+  // Unknown non-HTTP failures stay retryable: an innocent buffered window is
+  // never silently dead-lettered for a failure shape nobody classified.
   assert.equal(classifyExtractionThrownError(null), "provider_retryable");
   assert.equal(classifyExtractionThrownError("not an object"), "provider_retryable");
+});
+
+test("classifyExtractionThrownError: input-refusing terminal status → provider_permanent", () => {
+  // 400/413/422 refuse THIS request — a resend of the identical payload can
+  // never succeed, so the fingerprint dead-letters at its attempt cap.
+  assert.equal(classifyExtractionThrownError({ status: 400 }), "provider_permanent");
+  assert.equal(classifyExtractionThrownError({ status: 413 }), "provider_permanent");
+  assert.equal(classifyExtractionThrownError({ status: 422 }), "provider_permanent");
+  assert.equal(classifyExtractionThrownError({ statusCode: 400 }), "provider_permanent");
+});
+
+test("classifyExtractionThrownError: other terminal status → auth_config (setup problem, not the chunk's)", () => {
+  // A missing route or model is the endpoint setup's problem — the breaker
+  // opens instead of dropping innocent windows.
+  assert.equal(classifyExtractionThrownError({ status: 404 }), "auth_config");
+  assert.equal(classifyExtractionThrownError({ status: 405 }), "auth_config");
+  assert.equal(classifyExtractionThrownError({ status: 410 }), "auth_config");
 });
 
 test("classifyFallbackParseFailure: maps the gateway parse-failure reasons", () => {

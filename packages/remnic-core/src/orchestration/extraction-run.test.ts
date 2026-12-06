@@ -8,7 +8,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -88,6 +88,7 @@ const migrationSummary: TierMigrationCycleSummary = {
 // ---------------------------------------------------------------------------
 
 interface Harness {
+  baseDir: string;
   config: PluginConfig;
   buffer: SmartBuffer;
   storageForNs: (ns: string) => Promise<StorageManager>;
@@ -202,6 +203,7 @@ async function makeHarness(overrides: Record<string, unknown> = {}): Promise<Har
   });
 
   return {
+    baseDir,
     config,
     buffer,
     storageForNs,
@@ -943,11 +945,66 @@ test("output_truncated: long-parks on the first failure — a retry at the same 
   }
 });
 
+test("provider_permanent: dead-letters the fingerprint at extractionProviderPermanentMaxAttempts", async () => {
+  const h = await makeHarness({
+    extractionRetryScheduleMs: [1000],
+    extractionRetryMaxBackoffMs: 9_000_000,
+    extractionProviderPermanentMaxAttempts: 2,
+    extractionBreakerFailureThreshold: 100,
+    extractionRetryJitterRatio: 0,
+  });
+  try {
+    // Record processed fingerprints into meta so the processed-skip path is exercised.
+    h.setFingerprintRecorder(async (_storage, fingerprint, meta) => {
+      if (meta === undefined) return; // the dead-letter path always passes a loaded meta
+      meta.processedExtractionFingerprints = [
+        ...(meta.processedExtractionFingerprints ?? []),
+        { fingerprint, observedAt: new Date().toISOString() },
+      ];
+    });
+    const coord = h.newCoordinator();
+    h.setRespond(() => failureResult("provider_permanent"));
+    await h.run(coord, "fp-1", { force: true }); // attempt 1
+    await h.run(coord, "fp-1", { force: true }); // attempt 2 hits the cap → dead-letter
+
+    const storage = await h.storageForNs("default");
+    const meta = await storage.loadMeta();
+    assert.equal(
+      h.recordedProcessedCount(),
+      1,
+      "permanent failure past its cap marks the fingerprint processed",
+    );
+    assert.ok(
+      (meta.processedExtractionFingerprints ?? []).length > 0,
+      "processed fingerprint persisted to meta",
+    );
+    assert.equal(
+      (meta.extractionRetryState ?? []).length,
+      0,
+      "a dead-lettered fingerprint leaves no retry entry to resume",
+    );
+    // SAFETY: a missing dropped/ dir reads as an empty name list.
+    const dropped = await readdir(path.join(h.baseDir, "ns-default", "state", "dropped")).catch(
+      () => [] as string[],
+    );
+    assert.ok(dropped.length > 0, "dead-letter saved a dropped-chunk recovery copy");
+    // With clearBufferAfterExtraction=false the window stays buffered for the
+    // drain's own drop path to remove — termination comes from the processed
+    // mark, which the next call observes.
+    const calls = h.engineCalls();
+    const skipped = await h.run(coord, "fp-1");
+    assert.equal(skipped.reason, "processed_fingerprint");
+    assert.equal(h.engineCalls(), calls, "a processed fingerprint never calls extract() again");
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("invariant: a failing extraction never records a processed fingerprint", async () => {
   const h = await makeHarness({ extractionBreakerFailureThreshold: 100 });
   try {
     const coord = h.newCoordinator();
-    for (const cls of ["provider_retryable", "parse_empty", "output_truncated", "auth_config"] as const) {
+    for (const cls of ["provider_retryable", "parse_empty", "output_truncated", "auth_config", "provider_permanent"] as const) {
       h.setRespond(() => failureResult(cls));
       await h.run(coord, `fp-${cls}`, { force: true });
     }
