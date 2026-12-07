@@ -135,7 +135,7 @@ import {
   deriveSourceConnector,
   deriveTopicsFromExtraction, emptyExtractionResult, extractChunkedExtraction,
   extractionFailureLongParks, maybeDeadLetterPermanentExtractionFailure,
-  clearExtractionRetryEntry, persistRetryStateToMeta,
+  clearExtractionRetryEntry, persistRetryStateToMeta, nextExtractionRetryState,
   runPassiveCaptureForWindow,
   runExtractionPostPersist,
   runExtractionPostPersistBestEffort,
@@ -307,8 +307,8 @@ export class ExtractionRunCoordinator {
   ): Promise<void> {
     try {
       this.hydrateRetryStateFromMeta(namespace, meta);
-      this.applyExtractionFailureToMemory(namespace, fingerprint, cls, now, probeToken);
-      persistRetryStateToMeta(this.extractionRetryState, namespace, meta, this.config.extractionParseEmptyMaxAttempts);
+      this.applyExtractionFailureToMemory(namespace, fingerprint, cls, now, probeToken, meta.extractionRetryState);
+      persistRetryStateToMeta(this.extractionRetryState, namespace, meta, this.config.extractionParseEmptyMaxAttempts, fingerprint);
       // The caller's storage.updateMeta persists this — saving here would write the same file twice.
     } catch (err) {
       // Fail-open: recording failure state must never crash observe/recall.
@@ -324,26 +324,15 @@ export class ExtractionRunCoordinator {
     cls: ExtractionFailureClass,
     now: number,
     probeToken?: ProbeOwnerToken,
+    persistedEntries?: MetaState["extractionRetryState"],
   ): void {
     const nsMap = this.extractionRetryState.get(namespace) ?? new Map<string, ExtractionRetryStateEntry>();
     const prev = nsMap.get(fingerprint);
-    const attempts = (prev?.attempts ?? 0) + 1;
-    // Terminal refusals count separately — transient/setup failures must not consume the allowance (#3757).
-    const permanentAttempts = (prev?.permanentAttempts ?? 0) + (cls === "provider_permanent" ? 1 : 0);
-    const firstFailedAtMs = prev?.firstFailedAtMs ?? now;
-    // Past its cap → long-park; the window survives a raised ceiling (#3521).
-    const nextEligibleAtMs = extractionFailureLongParks(cls,
-        cls === "provider_permanent" ? permanentAttempts : attempts,
-        this.config.extractionParseEmptyMaxAttempts, this.config.extractionProviderPermanentMaxAttempts)
-      ? now + Math.max(0, this.config.extractionRetryMaxBackoffMs)
-      : computeExtractionRetryNextEligibleMs(
-          attempts,
-          this.config.extractionRetryScheduleMs,
-          this.config.extractionRetryMaxBackoffMs,
-          this.config.extractionRetryJitterRatio,
-          now,
-        );
-    nsMap.set(fingerprint, { attempts, nextEligibleAtMs, firstFailedAtMs, lastFailureClass: cls, permanentAttempts });
+    // Another coordinator may have recorded this fingerprint after this mirror was
+    // hydrated: the count continues from the stronger of the two, so the bounded
+    // retry is not restarted here.
+    const next = nextExtractionRetryState(prev, cls, now, persistedEntries?.find((e) => e.fingerprint === fingerprint), this.config);
+    nsMap.set(fingerprint, next);
     this.extractionRetryState.set(namespace, nsMap);
     this.providerBreaker.failure(cls, now, {
       failureThreshold: this.config.extractionBreakerFailureThreshold,

@@ -205,6 +205,7 @@ export function persistRetryStateToMeta(
   namespace: string,
   meta: MetaState,
   parseEmptyMaxAttempts: number,
+  protectedFingerprint?: string,
 ): void {
   const nsMap = retryState.get(namespace);
   const entries = nsMap
@@ -217,10 +218,20 @@ export function persistRetryStateToMeta(
         permanentAttempts: st.permanentAttempts,
       }))
     : [];
+  // The fingerprint recorded in this call is pinned through capping: capping
+  // keeps the newest entries by first-failure time, so an entry whose time
+  // predates the others would be the first eviction candidate, and losing it
+  // restarts the bounded retry for that fingerprint. It never outranks a dead
+  // letter, so a namespace already full of dead letters keeps them all.
+  const keepWhenFull = (entry: { fingerprint: string; lastFailureClass: ExtractionFailureClass; attempts: number }): boolean =>
+    entry.lastFailureClass === "local_llm_parse_rejected" && entry.attempts >= parseEmptyMaxAttempts;
+  const protectWhenFull = (entry: { fingerprint: string }): boolean =>
+    protectedFingerprint !== undefined && entry.fingerprint === protectedFingerprint;
   const capped = capExtractionRetryStateEntries(
     entries.map((e) => ({ ...e, fingerprint: e.fingerprint })),
     EXTRACTION_RETRY_STATE_MAX_ENTRIES,
-    (entry) => entry.lastFailureClass === "local_llm_parse_rejected" && entry.attempts >= parseEmptyMaxAttempts,
+    keepWhenFull,
+    protectWhenFull,
   );
   // Preserve terminal entries another coordinator wrote while this run was in
   // flight: dropping them would restart their bounded retries from zero in a
@@ -235,7 +246,25 @@ export function persistRetryStateToMeta(
     if (!existing) {
       byFingerprint.set(e.fingerprint, e);
       merged.push(e);
-    } else if (e.attempts > existing.attempts) {
+      continue;
+    }
+    const persistedDeadLettered = e.attempts >= parseEmptyMaxAttempts;
+    const mirrorDeadLettered =
+      existing.lastFailureClass === "local_llm_parse_rejected" && existing.attempts >= parseEmptyMaxAttempts;
+    // A persisted dead letter outranks a stale mirror entry: keeping the
+    // mirror's nonterminal class would let a restart attempt the fingerprint
+    // again, so the terminal class survives a tie and a higher mirror count.
+    if (persistedDeadLettered && !mirrorDeadLettered) {
+      existing.lastFailureClass = e.lastFailureClass;
+      existing.attempts = Math.max(existing.attempts, e.attempts);
+      const mirrorEntry = retryState.get(namespace)?.get(e.fingerprint);
+      if (mirrorEntry) {
+        mirrorEntry.lastFailureClass = e.lastFailureClass;
+        mirrorEntry.attempts = existing.attempts;
+      }
+      continue;
+    }
+    if (e.attempts > existing.attempts) {
       existing.attempts = e.attempts;
       existing.lastFailureClass = e.lastFailureClass;
       // Keep the in-memory mirror on the stronger count too: the dead-letter check
@@ -252,10 +281,15 @@ export function persistRetryStateToMeta(
   meta.extractionRetryState = capExtractionRetryStateEntries(
     merged,
     EXTRACTION_RETRY_STATE_MAX_ENTRIES,
-    (entry) => entry.lastFailureClass === "local_llm_parse_rejected" && entry.attempts >= parseEmptyMaxAttempts,
+    keepWhenFull,
+    protectWhenFull,
   );
   if (nsMap && capped.length < nsMap.size) {
     const kept = new Set(capped.map((e) => e.fingerprint));
+    // The fingerprint recorded in this call stays in the mirror even when the
+    // cap did not keep it: the mirror holds this coordinator's live count for
+    // it, and dropping it here would restart the bounded retry.
+    if (protectedFingerprint) kept.add(protectedFingerprint);
     for (const key of Array.from(nsMap.keys())) {
       if (!kept.has(key)) nsMap.delete(key);
     }
@@ -286,15 +320,74 @@ export function clearExtractionRetryEntry(
   return true;
 }
 
+/** The retry knobs the next-state computation reads. */
+export interface ExtractionRetryBounds {
+  extractionParseEmptyMaxAttempts: number;
+  extractionProviderPermanentMaxAttempts: number;
+  extractionRetryScheduleMs: number[];
+  extractionRetryMaxBackoffMs: number;
+  extractionRetryJitterRatio: number;
+}
+
+/**
+ * The retry state for one fingerprint after a failure.
+ *
+ * The attempt count starts from the stronger of the mirror's count and the
+ * count another coordinator persisted: the mirror is hydrated once per
+ * namespace, so a fingerprint another coordinator recorded afterwards is
+ * missing from it, and counting from that stale baseline would restart the
+ * bounded retry instead of continuing it.
+ */
+export function nextExtractionRetryState(
+  prev: ExtractionRetryStateEntry | undefined,
+  cls: ExtractionFailureClass,
+  now: number,
+  persisted: { attempts: number; firstFailedAt: string; permanentAttempts?: number } | undefined,
+  bounds: ExtractionRetryBounds,
+): ExtractionRetryStateEntry {
+  const persistedAttempts = persisted?.attempts ?? 0;
+  const persistedPermanentAttempts = persisted?.permanentAttempts ?? 0;
+  const attempts = Math.max(prev?.attempts ?? 0, persistedAttempts) + 1;
+  // Terminal refusals count separately — transient/setup failures must not consume the allowance (#3757).
+  const permanentAttempts = Math.max(prev?.permanentAttempts ?? 0, persistedPermanentAttempts) + (cls === "provider_permanent" ? 1 : 0);
+  // The first-failure time stays the real one: the mirror's, or the one another
+  // coordinator recorded for this fingerprint. Keeping it truthful is what lets
+  // the cap order entries by when they first failed; the fingerprint recorded
+  // in this call is kept alive by the pin in persistRetryStateToMeta, not by
+  // moving this timestamp forward.
+  const persistedFirstFailedAtMs = persisted ? Date.parse(persisted.firstFailedAt) : Number.NaN;
+  const firstFailedAtMs = prev?.firstFailedAtMs ?? (Number.isFinite(persistedFirstFailedAtMs) ? persistedFirstFailedAtMs : now);
+  // Past its cap → long-park; the window survives a raised ceiling (#3521).
+  const nextEligibleAtMs = extractionFailureLongParks(cls,
+      cls === "provider_permanent" ? permanentAttempts : attempts,
+      bounds.extractionParseEmptyMaxAttempts, bounds.extractionProviderPermanentMaxAttempts)
+    ? now + Math.max(0, bounds.extractionRetryMaxBackoffMs)
+    : computeExtractionRetryNextEligibleMs(
+        attempts,
+        bounds.extractionRetryScheduleMs,
+        bounds.extractionRetryMaxBackoffMs,
+        bounds.extractionRetryJitterRatio,
+        now,
+      );
+  return { attempts, nextEligibleAtMs, firstFailedAtMs, lastFailureClass: cls, permanentAttempts };
+}
+
 /**
  * Cap the persisted retry-state array to the newest `maxEntries` by
  * firstFailedAt. Guards invalid caps so they cannot turn `slice(-maxEntries)`
  * into an unbounded copy (AGENTS.md rule 17).
+ *
+ * `keepWhenFull` pins the entries that must never be evicted - a dead-lettered
+ * fingerprint, whose entry is what stops its bounded retry. `protectWhenFull`
+ * pins the entry recorded by the caller in this call: it must survive the cap,
+ * but it never outranks a dead letter, so a namespace already full of dead
+ * letters keeps them all.
  */
 export function capExtractionRetryStateEntries<T extends { firstFailedAt: string }>(
   entries: readonly T[],
   maxEntries: number,
   keepWhenFull?: (entry: T) => boolean,
+  protectWhenFull?: (entry: T) => boolean,
 ): T[] {
   if (!Number.isFinite(maxEntries) || !Number.isInteger(maxEntries) || maxEntries <= 0) return [];
   const sorted = [...entries].sort((a, b) => a.firstFailedAt.localeCompare(b.firstFailedAt));
@@ -303,11 +396,14 @@ export function capExtractionRetryStateEntries<T extends { firstFailedAt: string
   // full, pinned entries are kept whole and the oldest unpinned entries go.
   if (!keepWhenFull || sorted.length <= maxEntries) return sorted.slice(-maxEntries);
   const pinned = sorted.filter(keepWhenFull).slice(-maxEntries);
-  const rest = sorted.filter((entry) => !keepWhenFull(entry));
-  const room = Math.max(0, maxEntries - pinned.length);
+  const protectedEntries = protectWhenFull ? sorted.filter((entry) => !keepWhenFull(entry) && protectWhenFull(entry)) : [];
+  const rest = sorted.filter((entry) => !keepWhenFull(entry) && !protectedEntries.includes(entry));
+  let room = Math.max(0, maxEntries - pinned.length);
+  const keptProtected = room > 0 ? protectedEntries.slice(-room) : [];
+  room -= keptProtected.length;
   // rest.slice(-0) is the whole array, not the empty slice - guard the zero.
   const keptRest = room > 0 ? rest.slice(-room) : [];
-  return [...keptRest, ...pinned].sort((a, b) => a.firstFailedAt.localeCompare(b.firstFailedAt));
+  return [...keptRest, ...keptProtected, ...pinned].sort((a, b) => a.firstFailedAt.localeCompare(b.firstFailedAt));
 }
 
 /**
