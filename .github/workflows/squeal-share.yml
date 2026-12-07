@@ -27,12 +27,12 @@ jobs:
       - name: Install Squeal (pinned 0.1.779)
         env:
           SQUEAL_PIN_SHA256: f1d571914a4cdbb3a03285be66d9dd94c004b0569ccbc76996f6e4412142c618
+        # No trimmed PATH: install.sh hard-fails when no harness CLI is visible
+        # (it installs the runtime through one), so it gets the image's PATH.
         run: |
           curl -fsSL -o /tmp/squeal-install.sh "https://github.com/hearsay-tools/squeal/releases/download/squeal--v0.1.779/install.sh"
           echo "${SQUEAL_PIN_SHA256}  /tmp/squeal-install.sh" | sha256sum -c -
-          # trimmed PATH so the installer cannot see harness CLIs and stays runtime-only
-          NODE_DIR="$(dirname "$(command -v node)")"
-          env PATH="/usr/bin:/bin:$NODE_DIR" sh /tmp/squeal-install.sh
+          sh /tmp/squeal-install.sh
           "$HOME/.local/bin/squeal" --version | grep -Fx "0.1.779" || { "$HOME/.local/bin/squeal" --version; exit 1; }
       - name: Install the plugin-hermes test environment
         run: |
