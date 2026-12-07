@@ -1,7 +1,7 @@
 {
   "id": "openclaw-engram",
   "name": "Remnic OpenClaw Plugin",
-  "version": "10.0.192",
+  "version": "10.0.202",
   "kind": "memory",
   "description": "Local semantic memory for OpenClaw with bundled Remnic core. Needs plugins.slots.memory = this plugin id for hooks to fire.",
   "setup": {
@@ -7706,6 +7706,11 @@
         "type": "number",
         "default": 3,
         "description": "Attempts for a parse_empty extraction fingerprint before it is long-parked (still never marked processed)."
+      },
+      "extractionProviderPermanentMaxAttempts": {
+        "type": "number",
+        "default": 3,
+        "description": "Attempts for a provider_permanent extraction fingerprint (a terminal input-refusing status that a resend can never fix) before it is dead-lettered: a recovery copy is saved under state/dropped/ and the fingerprint is marked processed, so a poisoned window cannot retry unboundedly."
       },
       "extractionRetryEnabled": {
         "type": "boolean",

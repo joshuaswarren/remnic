@@ -1,5 +1,4 @@
 import type { ExtractionFailureClass, ExtractionResult } from "./types.js";
-import { isTransientHttpError } from "./connectors/live/transient-errors.js";
 
 /**
  * Read a numeric HTTP status off a thrown error without re-implementing the
@@ -16,19 +15,88 @@ function httpStatusFromError(err: unknown): number | undefined {
 
 /**
  * Map a thrown extraction error to a coarse failure class for the retry/breaker
- * layer. 401/403 → `auth_config` (misconfigured provider, open the breaker);
- * transient (429/5xx/network, per the shared `isTransientHttpError`) → back off;
- * anything else defaults to `provider_retryable` (fail-open toward retry, but
- * capped by the per-fingerprint attempt budget). Never throws.
+ * layer. Never throws.
+ *
+ * - 401/403 → `auth_config` (misconfigured provider, open the breaker).
+ * - transient (429/5xx/network, per the shared `isTransientHttpError`) →
+ *   `provider_retryable` (back off; a provider that comes back drains the window).
+ * - a terminal status that refuses THIS input (400/413/422 — the same droppable
+ *   set `localRejectionStatus` uses) → `provider_permanent`: a resend of the
+ *   identical request can never succeed, so the fingerprint dead-letters after
+ *   `extractionProviderPermanentMaxAttempts` instead of looping the drain forever.
+ *   EXCEPTION: a 400 that refuses a request PARAMETER (`unsupported parameter:
+ *   temperature`, `unknown field`, `…not supported with this model`) is the
+ *   setup's problem — the identical request fails for every future window, so
+ *   it is `auth_config` (retained), not the chunk's.
+ * - any other terminal status (404/405/410/…) → `auth_config`: a missing route or
+ *   model is the endpoint setup's problem, not the chunk's — innocent windows are
+ *   never dropped for it.
+ * - no status and not transient → `provider_retryable` (unknown failure; fail
+ *   open toward retry rather than silently dead-lettering a buffered window).
  */
 export function classifyExtractionThrownError(err: unknown): ExtractionFailureClass {
   try {
     const status = httpStatusFromError(err);
     if (status === 401 || status === 403) return "auth_config";
-    if (isTransientHttpError(err)) return "provider_retryable";
+    // A recognized status resolves retryability directly: `isTransientHttpError`
+    // cannot read every status property name (e.g. `statusCode`), so deferring to
+    // it would mis-bucket terminal local statuses (404/405/410) as retryable.
+    if (status !== undefined) {
+      if (status === 400 && isParameterConfigRejection(err)) return "auth_config";
+      if (status === 400 || status === 413 || status === 422) {
+        // A permanent-looking refusal alongside a transient sibling attempt is
+        // not conclusive proof the window is unextractable — retry under the
+        // drain's own bound instead of dead-lettering (#3757).
+        return err instanceof Object && "transientAttemptSeen" in err && err.transientAttemptSeen === true
+          ? "provider_retryable"
+          : "provider_permanent";
+      }
+      return status === 408 || status === 429 || status >= 500 ? "provider_retryable" : "auth_config";
+    }
     return "provider_retryable";
   } catch {
     return "provider_retryable";
+  }
+}
+
+/**
+ * A refusal that classifies `provider_permanent` is inconclusive when a
+ * transient attempt was seen elsewhere in the request chain (a timeout/5xx
+ * primary before a 400 gateway refusal proves nothing about the window) —
+ * downgrade it to `provider_retryable` so the drain's own bound applies
+ * instead of the dead-letter cap (#3757).
+ */
+export function downgradePermanentOnTransientAttempt(cls: ExtractionFailureClass, transientAttemptSeen: boolean): ExtractionFailureClass {
+  return transientAttemptSeen && cls === "provider_permanent" ? "provider_retryable" : cls;
+}
+
+/** Provider error codes that name a rejected request parameter rather than the payload. `http_4xx_parameter` is the fallback transport's own token. */
+const PARAMETER_CONFIG_CODE =
+  /^(?:unsupported_parameter|unsupported_value|unknown_parameter|invalid_parameter|parameter_not_supported|http_4xx_parameter)$/i;
+/** Provider message shapes that blame the request shape/setup, not the content. `value` is deliberately not a subject — a content refusal like `unexpected value in messages[0].content` must stay an input refusal, not park the window as a config problem (#3757). */
+const PARAMETER_CONFIG_MESSAGE =
+  /(?:unsupported|unknown|unexpected|unrecognized) (?:parameter|param|field|option)\b|not supported (?:with|for|by) this model|additional propert(?:y|ies) (?:are )?not allowed/i;
+
+/**
+ * True when a provider 400 refuses the request's configuration — an unsupported
+ * or unknown parameter/field (`temperature` on a model that forbids it, an
+ * extra property the schema rejects) — rather than this input. Reads `code`,
+ * `type`, `errorClass`, a nested `error.code`, and the message; never throws.
+ * An ambiguous 400 stays an input refusal, so genuinely refused content still
+ * dead-letters instead of parking the drain forever.
+ */
+export function isParameterConfigRejection(cause: unknown): boolean {
+  try {
+    if (!(cause instanceof Object)) return false;
+    if ("code" in cause && PARAMETER_CONFIG_CODE.test(String(cause.code))) return true;
+    if ("type" in cause && PARAMETER_CONFIG_CODE.test(String(cause.type))) return true;
+    if ("errorClass" in cause && PARAMETER_CONFIG_CODE.test(String(cause.errorClass))) return true;
+    const nested = "error" in cause && cause.error instanceof Object ? cause.error : undefined;
+    if (nested && "code" in nested && PARAMETER_CONFIG_CODE.test(String(nested.code))) return true;
+    const msg = "message" in cause ? String(cause.message) : undefined;
+    return msg !== undefined && PARAMETER_CONFIG_MESSAGE.test(msg);
+  } catch {
+    return false;
   }
 }
 
@@ -153,7 +221,7 @@ export function formatExtractionParseFailureLog(input: {
  * chunk that keeps drawing it is dropped after its recovery copy is saved.
  */
 export class LocalLlmRejectedError extends Error {
-  constructor(readonly httpStatus?: number, readonly finishReason?: string) {
+  constructor(readonly httpStatus?: number, readonly finishReason?: string, readonly parameterRefusal?: boolean, readonly sawTransientAttempt?: boolean) {
     super(httpStatus === undefined ? "local LLM answered with unusable content" : `local LLM rejected the input (HTTP ${httpStatus})`);
     this.name = "LocalLlmRejectedError";
   }
@@ -166,7 +234,21 @@ export class LocalLlmRejectedError extends Error {
  * or refused reply stays `parse_empty`.
  */
 export function classifyLocalLlmRejected(err: LocalLlmRejectedError): ExtractionFailureClass {
-  return err.finishReason === "length" ? "output_truncated" : "parse_empty";
+  if (err.finishReason === "length") return "output_truncated";
+  // A 400 that refuses a request PARAMETER is the endpoint setup's problem, not
+  // the chunk's — retain it parked instead of dead-lettering valid turns.
+  if (err.parameterRefusal) return "auth_config";
+  // A status-bearing rejection after a transient sibling attempt is inconclusive:
+  // the window is not proven unextractable, so it stays retryable (#3757).
+  if (err.sawTransientAttempt === true && err.httpStatus !== undefined) return "provider_retryable";
+  // A status-bearing rejection refuses THIS input (400/413/422 — `localRejectionStatus`
+  // already filtered the droppable set): dead-letter at the permanent cap instead
+  // of parking at the parse_empty cap.
+  // A statusless unusable reply is a different shape: the endpoint answered, so this is
+  // not an outage to retry through, and a resend of the same prompt at the same output
+  // ceiling cannot produce a parseable payload either. It gets its own class so the run
+  // layer can dead-letter it at its own budget instead of parking it forever.
+  return err.httpStatus !== undefined ? "provider_permanent" : "local_llm_parse_rejected";
 }
 
 /** What the local client recorded about a failed call (`failureDiag`). */
@@ -174,6 +256,8 @@ export interface LocalFailureDiag {
   lastError?: unknown;
   /** The completion's `finish_reason` as the client received it (validated before it is logged). */
   finishReason?: string;
+  /** A transient attempt (timeout, network error, 408/429/5xx) was consumed inside the local retry loop before the final failure. */
+  sawTransientAttempt?: boolean;
 }
 
 /** The HTTP status when the local endpoint answered and refuses this input (400, 413, 422); else undefined. A wrong model name or route (404, 405, 410), auth, timeout and rate limiting are the setup's problem, not the chunk's. */

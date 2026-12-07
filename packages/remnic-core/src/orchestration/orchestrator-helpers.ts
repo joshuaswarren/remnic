@@ -273,6 +273,8 @@ export interface RecallInvocationOptions {
    * an already-passed deadline behaves like a 0-remaining budget.
    */
   deadlineMs?: number;
+  /** Caller-known trace ID (issue #3499); replaces the derived snapshot `traceId`. */
+  traceId?: string;
   onContextComposition?: (composition: RecallContextComposition) => void | PromiseLike<void>;
 }
 

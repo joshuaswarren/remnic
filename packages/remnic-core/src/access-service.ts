@@ -146,7 +146,7 @@ import { wrapWorkLayerContext } from "./work/boundary.js";
 import { WorkStorage } from "./work/storage.js";
 
 import * as wearablesMeetings from "./access-wearables-meetings-surface.js";
-import type { WearablesMeetingsHost, WearablesMeetingsScope } from "./access-wearables-meetings-surface.js";
+import type { WearablesMeetingsHost, WearablesMeetingsScope, WearablesSyncRequest } from "./access-wearables-meetings-surface.js";
 export type { WearablesMeetingsScope };
 import * as nodePath from "node:path";
 import {
@@ -2640,9 +2640,10 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     const deadlineAtMs = resolveClientDeadlineAtMs(request.deadlineMs, Date.now());
     const normalizedRequest = { ...request, query };
     if (deadlineAtMs !== null) normalizedRequest.deadlineMs = deadlineAtMs;
-    // `deadlineMs` is per-call QoS, not work identity: two identical recalls
-    // carrying different client deadlines must still coalesce (#3514 review).
-    const { abortSignal: _abortSignal, deadlineMs: _deadlineMs, ...requestFingerprint } = normalizedRequest;
+    // `deadlineMs`/`traceId` are per-call QoS + correlation, not work
+    // identity: two identical recalls carrying different values must still
+    // coalesce (#3514 review, #3499 trace plumbing).
+    const { abortSignal: _abortSignal, deadlineMs: _deadlineMs, traceId: _traceId, ...requestFingerprint } = normalizedRequest;
     const authenticatedPrincipal = request.authenticatedPrincipal?.trim();
     const principal = this.resolveRequestPrincipal(request.sessionKey, authenticatedPrincipal);
     if (resolveNamespaceCapabilities(this.orchestrator.config).namespaces && !principal) {
@@ -5713,7 +5714,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   }
 
   async wearablesSync(
-    request: { source?: string; date?: string; days?: number; forceMemories?: boolean } & WearablesMeetingsScope
+    request: WearablesSyncRequest
   ): Promise<Awaited<ReturnType<WearablesService["sync"]>>> {
     return wearablesMeetings.wearablesSync(this.wmHost, request);
   }

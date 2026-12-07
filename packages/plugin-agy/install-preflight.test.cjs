@@ -82,3 +82,39 @@ test("no daemon URL env at all defaults to loopback and passes", () => {
   assert.equal(status, 0);
   assert.equal(stderr, "");
 });
+
+test("preflight messages redact URL userinfo and query from secret-bearing daemon URLs", () => {
+  const { status, stderr } = runPreflight({
+    REMNIC_PLUGIN_DAEMON_URL: "http://ops:hunter2@192.0.2.1:4318/mcp?token=hunter2",
+  });
+  assert.notEqual(status, 0, "non-loopback http still refuses");
+  assert.match(stderr, /192\.0\.2\.1/, "message still names the host");
+  assert.doesNotMatch(stderr, /hunter2/, "credentials must never reach stderr");
+  assert.doesNotMatch(stderr, /token=/, "query strings must never reach stderr");
+});
+
+test("unparseable daemon URL messages are redacted too", () => {
+  const { status, stderr } = runPreflight({
+    REMNIC_PLUGIN_DAEMON_URL: "http://ops:hunter2@",
+  });
+  assert.notEqual(status, 0);
+  assert.doesNotMatch(stderr, /hunter2/, "credentials must never reach stderr");
+});
+
+test("preflight logs protocol and hostname only — path and fragment never reach stderr", () => {
+  const { status, stderr } = runPreflight({
+    REMNIC_PLUGIN_DAEMON_URL: "http://ops:hunter2@192.0.2.1:4318/private/mcp?token=hunter2#frag",
+  });
+  assert.notEqual(status, 0);
+  assert.match(stderr, /192\.0\.2\.1/);
+  assert.doesNotMatch(stderr, /hunter2|private|frag/);
+});
+
+test("unparseable URL input never appears verbatim in stderr", () => {
+  const { status, stderr } = runPreflight({
+    REMNIC_PLUGIN_DAEMON_URL: "http://ops:hunter2@bad host/internal/path",
+  });
+  assert.notEqual(status, 0);
+  assert.doesNotMatch(stderr, /hunter2|internal/);
+  assert.match(stderr, /<unparseable>/);
+});

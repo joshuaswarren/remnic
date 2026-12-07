@@ -750,3 +750,70 @@ test("readBounded returns maxBytes + 1 so the caller can reject the cap", () => 
     fs.rmSync(path.dirname(file), { recursive: true, force: true });
   }
 });
+
+// A non-internal IPv4 from the host's own interfaces: classified non-loopback
+// by the hook's gate, yet still reachable by a server bound to the same
+// address — keeps both gate tests hermetic. Tests skip when the host has none.
+function nonLoopbackIPv4() {
+  const os = require("node:os");
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const ni of list || []) {
+      if (ni.family === "IPv4" && !ni.internal) return ni.address;
+    }
+  }
+  return null;
+}
+
+const lanIPv4 = nonLoopbackIPv4();
+
+test("hook refuses to send to a non-loopback plain-http daemon without the cleartext opt-in", { skip: !lanIPv4 && "no non-loopback interface" }, async () => {
+  const host = lanIPv4;
+  const home = mkHome();
+  // Bind to the same non-loopback address the hook will target, so "no
+  // request arrived" is a real observation, not a vacuous connection failure.
+  const server = http.createServer((req, res) => okServer()(req, res));
+  const listening = Promise.withResolvers();
+  server.listen(0, host, () => listening.resolve());
+  await listening.promise;
+  const port = server.address().port;
+  const calls = [];
+  server.on("request", (req) => calls.push({ url: req.url }));
+  try {
+    const { json, stderr } = await runHook(
+      "session-start",
+      { session_id: "cleartext-1", source: "startup" },
+      { port, home, env: { extra: { REMNIC_DAEMON_URL: `http://${host}:${port}`, REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "", AGY_PROJECT_DIR: home } } },
+    );
+    assert.equal(json.continue, true, "hook must not break the host session");
+    assert.match(stderr, /REMNIC_MCP_ALLOW_CLEARTEXT_HTTP/, "refusal names the opt-in");
+    assert.ok(!stderr.slice(stderr.indexOf("plain http://")).includes(host), "refusal must not echo the configured host");
+    assert.equal(calls.length, 0, "no request may reach the remote http daemon");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("hook proceeds with a warning when the cleartext opt-in is set", { skip: !lanIPv4 && "no non-loopback interface" }, async () => {
+  const host = lanIPv4;
+  const home = mkHome();
+  const server = http.createServer((req, res) => okServer()(req, res));
+  const listening = Promise.withResolvers();
+  server.listen(0, host, () => listening.resolve());
+  await listening.promise;
+  const port = server.address().port;
+  const calls = [];
+  server.on("request", (req) => calls.push({ url: req.url }));
+  try {
+    const { stderr } = await runHook(
+      "session-start",
+      { session_id: "cleartext-2", source: "startup" },
+      { port, home, env: { extra: { REMNIC_DAEMON_URL: `http://${host}:${port}`, REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "1", AGY_PROJECT_DIR: home } } },
+    );
+    assert.match(stderr, /cleartext/i, "opt-in still warns");
+    assert.ok(calls.find((c) => c.url === "/engram/v1/recall"), "opt-in lets the hook send");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

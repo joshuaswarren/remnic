@@ -16,7 +16,7 @@
  */
 
 import { fillWearableConversationLocations } from "../location/tagging.js";
-import { isAbortError } from "../abort-error.js";
+import { isAbortError, throwIfAborted } from "../abort-error.js";
 import { cleanConversation } from "./cleanup.js";
 import { describeErrorForOperator, WearablesInputError } from "./errors.js";
 import {
@@ -48,8 +48,9 @@ import {
 } from "./redaction.js";
 import { loadSpeakerRegistry } from "./speakers.js";
 import {
+  invalidateMemoryPasses,
   loadSyncState,
-  saveSyncState,
+  modifySyncState,
   updateSourceSyncState,
 } from "./sync-state.js";
 import type { LocationConfig } from "../location/types.js";
@@ -214,12 +215,14 @@ async function fetchAllConversationsForDate(
   const seenCursors = new Set<string>();
   const collect = () => [...byId.values()];
   for (let page = 0; page < PAGE_SAFETY_CEILING; page++) {
+    throwIfAborted(signal);
     const result = await connector.fetchConversations({
       date,
       timezone,
       cursor,
       signal,
     });
+    throwIfAborted(signal);
     for (const conversation of result.conversations) {
       byId.set(conversation.id, conversation);
     }
@@ -360,12 +363,21 @@ export async function syncWearableSource(
     config.offTheRecordMarkers,
   );
 
-  let syncState = await loadSyncState(deps.memoryDir);
-  const previousState = syncState.sources[connector.id];
+  const previousState = (await loadSyncState(deps.memoryDir)).sources[connector.id];
   const dayHashes: Record<string, string> = {};
   const memoryDayHashes: Record<string, string> = {};
   const failedMemoryDays: string[] = [];
   const importedNativeIds: string[] = [];
+
+  const persistCancelledSync = async (): Promise<void> => {
+    await reindexSyncWrites(summary, deps.afterWrites);
+    if (failedMemoryDays.length > 0 || summary.transcriptsWritten.length > 0) {
+      await modifySyncState(deps.memoryDir, (state) =>
+        invalidateMemoryPasses(state, connector.id, failedMemoryDays, summary.transcriptsWritten) ? state : undefined,
+      );
+    }
+    throwIfAborted(options.signal);
+  };
 
   for (const date of dates) {
     const fetched = await fetchAllConversationsForDate(
@@ -374,7 +386,10 @@ export async function syncWearableSource(
       timezone,
       options.signal,
       summary.warnings,
-    );
+    ).catch(async (err) => {
+      if (options.signal?.aborted || isAbortError(err)) await persistCancelledSync();
+      throw err;
+    });
     const cleaned = cleanDay(
       fetched.conversations,
       connector.id,
@@ -543,9 +558,6 @@ export async function syncWearableSource(
           failedMemoryDays.push(date);
         }
       }
-    } else if (settings.memoryMode !== "off" && memoryPassComplete) {
-      // Carry the completion record forward for unchanged days.
-      memoryDayHashes[date] = bodyHash;
     }
   }
 
@@ -591,10 +603,12 @@ export async function syncWearableSource(
         // every later sync replays the same failure and never advances.
         let result;
         try {
+          throwIfAborted(options.signal);
           result = await connector.fetchNativeMemories({
             cursor,
             signal: options.signal,
           });
+          throwIfAborted(options.signal);
           const imported = await importNativeMemories(
             connector.id,
             result.memories,
@@ -608,7 +622,10 @@ export async function syncWearableSource(
           importedNativeIds.push(...imported.importedIds);
           for (const id of imported.importedIds) alreadyImported.add(id);
         } catch (err) {
-          if (isAbortError(err)) throw err;
+          if (options.signal?.aborted || isAbortError(err)) {
+            await persistCancelledSync();
+            throw err;
+          }
           summary.warnings.push(
             `${connector.id}: native-memory import failed: ${describeErrorForOperator(err)} — skipped; it retries on the next sync`,
           );
@@ -632,6 +649,25 @@ export async function syncWearableSource(
     }
   }
 
+  await reindexSyncWrites(summary, deps.afterWrites);
+
+  await modifySyncState(deps.memoryDir, (state) => {
+    const updated = updateSourceSyncState(state, connector.id, {
+      syncedAt: now.toISOString(),
+      days: dates,
+      dayHashes,
+      memoryDayHashes,
+      clearMemoryDays: failedMemoryDays,
+      importedNativeMemoryIds: importedNativeIds,
+    });
+    invalidateMemoryPasses(updated, connector.id, [], summary.transcriptsWritten);
+    return updated;
+  });
+
+  return summary;
+}
+
+async function reindexSyncWrites(summary: WearableSyncSummary, afterWrites: WearableSyncDeps["afterWrites"]): Promise<void> {
   const wroteAnything =
     summary.transcriptsWritten.length > 0 ||
     summary.memoriesCreated > 0 ||
@@ -639,55 +675,15 @@ export async function syncWearableSource(
     summary.memoriesDemoted > 0 ||
     summary.memoriesBlocked > 0 ||
     summary.nativeMemoriesImported > 0;
-  if (wroteAnything && deps.afterWrites) {
+  if (wroteAnything && afterWrites) {
     try {
-      await deps.afterWrites();
+      await afterWrites();
     } catch (err) {
       summary.warnings.push(
         `search reindex failed (writes are stored and will index on the next update): ${describeErrorForOperator(err)}`,
       );
     }
   }
-
-  // Watermark advances only now — after transcript writes, memory
-  // writes, and native imports all succeeded.
-  syncState = updateSourceSyncState(syncState, connector.id, {
-    syncedAt: now.toISOString(),
-    days: dates,
-    dayHashes,
-    memoryDayHashes,
-    clearMemoryDays: failedMemoryDays,
-    importedNativeMemoryIds: importedNativeIds,
-  });
-  // New same-day evidence invalidates OTHER sources' memory-pass
-  // completion for the days this source just (re)wrote: their next
-  // sync re-scores with this transcript available, and the promotion
-  // path upgrades earlier borderline writes in place (Cursor review on
-  // PR #1462).
-  if (summary.transcriptsWritten.length > 0) {
-    const cleared: typeof syncState.sources = {};
-    for (const [otherId, otherState] of Object.entries(syncState.sources)) {
-      if (otherId === connector.id || otherState.memoryDayHashes === undefined) {
-        cleared[otherId] = otherState;
-        continue;
-      }
-      const memoryDays = { ...otherState.memoryDayHashes };
-      let touched = false;
-      for (const date of summary.transcriptsWritten) {
-        if (date in memoryDays) {
-          delete memoryDays[date];
-          touched = true;
-        }
-      }
-      cleared[otherId] = touched
-        ? { ...otherState, memoryDayHashes: memoryDays }
-        : otherState;
-    }
-    syncState = { version: 1, sources: cleared };
-  }
-  await saveSyncState(deps.memoryDir, syncState);
-
-  return summary;
 }
 
 /**

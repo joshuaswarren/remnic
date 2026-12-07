@@ -712,11 +712,10 @@ export class OrchestratorInitCoordinator {
     // embedding-fallback JSON index so the first real recall is fast.
     const warmupPromises: Promise<void>[] = [];
     if (this.deps.qmd.isAvailable()) {
-      const warmupNs = this.deps.config.defaultNamespace;
       log.info("QMD warmup: pre-loading models with a test search");
       warmupPromises.push(
         this.deps.qmd
-          .search("warmup", warmupNs, 1, undefined, { signal })
+          .search("warmup", this.deps.config.qmdCollection, 1, undefined, { signal })
           .then(() => {
             log.info("QMD warmup: complete");
           })

@@ -109,7 +109,7 @@ export class OmiClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
-  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly sleep?: OmiClientOptions["sleep"];
 
   constructor(options: OmiClientOptions) {
     if (typeof options.apiKey !== "string" || options.apiKey.trim().length === 0) {
@@ -143,8 +143,7 @@ export class OmiClient {
     this.baseUrl = stripTrailingSlashes(options.baseUrl ?? OMI_DEFAULT_BASE_URL);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.sleep =
-      options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.sleep = options.sleep;
   }
 
   /** One page of completed conversations inside [startIso, endIso). */

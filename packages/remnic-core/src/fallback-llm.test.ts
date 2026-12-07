@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
+import { z } from "zod";
 
 import { FallbackLlmClient, gatewayTaskChainOptions } from "./fallback-llm.js";
 import { classifyAnalysisProviderError } from "./activity/timeline/analysis-provider.js";
@@ -13,6 +14,7 @@ import {
   clearSecretCache,
 } from "./resolve-provider-secret.js";
 import { CodexSubscriptionTimeoutError } from "./providers/codex-subscription.js";
+import { classifyThrownProviderError } from "./fallback-llm-codex-subscription.js";
 
 test("fallback llm sends native JSON schema to chat completions", { concurrency: false }, async () => {
   clearModelsJsonCache();
@@ -2210,6 +2212,74 @@ test("fallback llm adds reasoningHeadroomTokens to the Chat Completions token li
     const limit = (b: (typeof bodies)[number]) => b.max_completion_tokens ?? b.max_tokens;
     assert.equal(limit(bodies[0]), 64 + 1024, "headroom is added on top of the compact budget");
     assert.equal(limit(bodies[1]), 64, "no headroom option: exactly maxTokens, as before");
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearModelsJsonCache();
+    clearSecretCache();
+  }
+});
+
+test("classifyThrownProviderError tags a parameter-refusing 400 as http_4xx_parameter", () => {
+  // The unsupported-`temperature` shape the transport deliberately does not
+  // recover: tagging it keeps the failure-class mapping from dead-lettering
+  // valid windows for a setup error.
+  const parameterRefusal = classifyThrownProviderError(
+    Object.assign(new Error("Unsupported parameter: 'temperature' is not supported with this model."), { status: 400 }),
+  );
+  assert.equal(parameterRefusal.failureReason, "http_error");
+  assert.equal(parameterRefusal.httpStatus, 400);
+  assert.equal(parameterRefusal.errorClass, "http_4xx_parameter");
+
+  const inputRefusal = classifyThrownProviderError(
+    Object.assign(new Error("content violates the provider usage policy"), { status: 400 }),
+  );
+  assert.equal(inputRefusal.errorClass, "http_4xx");
+});
+
+test("classifyThrownProviderError only trusts status-shaped message tokens", () => {
+  // Prose numbers are not HTTP statuses — an unresolved-secret style message
+  // must not masquerade as an input refusal.
+  assert.equal(
+    classifyThrownProviderError(new Error("provider key lookup failed after 400 attempts")).httpStatus,
+    undefined,
+  );
+  assert.equal(
+    classifyThrownProviderError(new Error('400 {"error":{"message":"bad request"}}')).httpStatus,
+    400,
+  );
+  assert.equal(
+    classifyThrownProviderError(new Error("Request failed with status code 429")).httpStatus,
+    429,
+  );
+});
+
+test("a chain failure preserves a transient sibling attempt for classification", { concurrency: false }, async () => {
+  clearModelsJsonCache();
+  clearSecretCache();
+  const llm = new FallbackLlmClient({
+    agents: { defaults: { model: { primary: "openai/model-a", fallbacks: ["openai/model-b"] } } },
+    models: { providers: { openai: { baseUrl: "https://openai.example/v1", api: "openai-completions", apiKey: "key", models: [] } } },
+  });
+  const originalFetch = globalThis.fetch;
+  let call = 0;
+  // SAFETY: the stub returns the status sequence the chain classifier reads.
+  globalThis.fetch = (async () => {
+    call += 1;
+    return new Response("{}", { status: call === 1 ? 503 : 413 });
+  }) as typeof fetch;
+  try {
+    const detailed = await llm.parseWithSchemaDetailed(
+      [{ role: "user", content: "test" }],
+      { parse: (data) => z.object({ ok: z.literal(true) }).parse(data) },
+      { temperature: 0, maxTokens: 16 },
+    );
+    assert.ok(detailed && "failureReason" in detailed);
+    assert.equal(detailed.httpStatus, 413, "the last attempt's failure surfaces");
+    assert.equal(
+      detailed.sawTransientAttempt,
+      true,
+      "the earlier 503 marks the refusal as inconclusive for dead-lettering",
+    );
   } finally {
     globalThis.fetch = originalFetch;
     clearModelsJsonCache();

@@ -34,9 +34,13 @@ Website: <https://remnic.ai> - Source: <https://github.com/joshuaswarren/remnic>
     the bearer token travels with every request; use `https://` or a loopback
     address. On a trusted LAN/Tailscale link you can opt in explicitly with
     `REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1` — the proxy then warns on stderr and
-    proceeds. The lifecycle hooks accept any `http(s)://` daemon URL but
-    print a cleartext-token warning on stderr for non-loopback `http://`
-    targets — prefer `https://` there too.
+    proceeds. The lifecycle hooks apply the same gate: a non-loopback
+    `http://` daemon URL disables the daemon (recall/observe/flush no-op with
+    an explanatory stderr line) unless `REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1` is
+    set, in which case they warn and proceed. Migration for existing
+    remote-http installs: switch `REMNIC_DAEMON_URL` to `https://` or a
+    loopback address, or export `REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1` in the
+    host session's environment on a trusted network.
 
 ## What ships
 

@@ -354,7 +354,9 @@ export async function assembleRecallResponse(
       memoryIds: filteredMemoryIds,
       results,
       recordedAt: snapshot?.recordedAt,
-      traceId: snapshot?.traceId,
+      // Caller-supplied ID echoes even when no matching snapshot exists —
+      // sessionless recalls and timed-out recalls never recorded one (#3499).
+      traceId: snapshot?.traceId ?? request.traceId,
       plannerMode: snapshot?.plannerMode ?? mode,
       fallbackUsed: snapshot?.fallbackUsed ?? false,
       sourcesUsed: snapshot?.sourcesUsed ?? [],

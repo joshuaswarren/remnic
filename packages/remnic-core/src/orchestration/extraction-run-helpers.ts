@@ -81,6 +81,9 @@ export interface ExtractionRetryStateEntry {
   nextEligibleAtMs: number;
   firstFailedAtMs: number;
   lastFailureClass: ExtractionFailureClass;
+  /** Only `provider_permanent` failures count here — transient/setup failures
+   *  must not consume the terminal-refusal allowance (issue #3757). */
+  permanentAttempts?: number;
 }
 
 export interface ExtractionResilienceStatus {
@@ -135,30 +138,272 @@ export function computeExtractionRetryNextEligibleMs(
 
 /**
  * Whether a recorded failure long-parks the fingerprint: `output_truncated`
- * can never succeed at the same output ceiling, and `parse_empty` past its
- * attempt cap has shown this window unparseable — both park to max backoff.
- * The retained window still drains under a raised ceiling (#3521).
+ * can never succeed at the same output ceiling, `parse_empty` past its attempt
+ * cap has shown this window unparseable, and `provider_permanent` past its cap
+ * normally dead-letters — the park is the fallback when the dead-letter's
+ * recovery copy could not be written. The retained window still drains under a
+ * raised ceiling (#3521).
  */
 export function extractionFailureLongParks(
   cls: ExtractionFailureClass,
   attempts: number,
   parseEmptyMaxAttempts: number,
+  providerPermanentMaxAttempts: number = parseEmptyMaxAttempts,
 ): boolean {
-  return cls === "output_truncated" || (cls === "parse_empty" && attempts > parseEmptyMaxAttempts);
+  return (
+    cls === "output_truncated" ||
+    cls === "local_llm_parse_rejected" ||
+    (cls === "parse_empty" && attempts > parseEmptyMaxAttempts) ||
+    (cls === "provider_permanent" && attempts >= providerPermanentMaxAttempts)
+  );
+}
+
+/**
+ * Whether a recorded failure dead-letters the fingerprint: the class can never
+ * succeed at the same prompt and output ceiling, and it has already used up
+ * its attempt budget. A dead-lettered fingerprint is never attempted again —
+ * not even by a forced flush — so a provider-side parse rejection cannot spin
+ * forever (the buffer drain force-flushes every session on every pass).
+ *
+ * The attempt budget is inclusive: after `maxAttempts` recorded failures the
+ * fingerprint is dead, so it is attempted at most `maxAttempts` times.
+ */
+export function extractionFailureDeadLetters(
+  cls: ExtractionFailureClass,
+  attempts: number,
+  maxAttempts: number,
+): boolean {
+  if (cls !== "local_llm_parse_rejected") return false;
+  if (!Number.isFinite(maxAttempts) || maxAttempts <= 0) return false;
+  return attempts >= maxAttempts;
+}
+
+/**
+ * Run a passive-correction capture under the run deadline, failing open on any
+ * non-deadline error. The suppression branch and the dead-letter branch share
+ * this wrapper so neither can crash the run on capture failures.
+ */
+export async function runPassiveCaptureForWindow(args: {
+  capture: () => Promise<void>;
+  runDeadlineAware: <T>(operation: () => Promise<T>, phase: string, clearTimerOnError?: boolean) => Promise<T>;
+  isDeadlineError: (error: Error) => boolean;
+}): Promise<void> {
+  try {
+    await args.runDeadlineAware(args.capture, "during_passive_capture");
+  } catch (err) {
+    if (err instanceof Error && args.isDeadlineError(err)) throw err;
+    log.warn(`passive correction capture failed (non-fatal)`, err);
+  }
+}
+
+/**
+ * Rebuild `meta.extractionRetryState` from the in-memory namespace mirror,
+ * bounded to the newest entries, and prune the mirror to match.
+ */
+export function persistRetryStateToMeta(
+  retryState: Map<string, Map<string, ExtractionRetryStateEntry>>,
+  namespace: string,
+  meta: MetaState,
+  parseEmptyMaxAttempts: number,
+  protectedFingerprint?: string,
+): void {
+  const nsMap = retryState.get(namespace);
+  const entries = nsMap
+    ? Array.from(nsMap.entries()).map(([fingerprint, st]) => ({
+        fingerprint,
+        attempts: st.attempts,
+        nextEligibleAt: new Date(st.nextEligibleAtMs).toISOString(),
+        firstFailedAt: new Date(st.firstFailedAtMs).toISOString(),
+        lastFailureClass: st.lastFailureClass,
+        permanentAttempts: st.permanentAttempts,
+      }))
+    : [];
+  // The fingerprint recorded in this call is pinned through capping: capping
+  // keeps the newest entries by first-failure time, so an entry whose time
+  // predates the others would be the first eviction candidate, and losing it
+  // restarts the bounded retry for that fingerprint. It never outranks a dead
+  // letter, so a namespace already full of dead letters keeps them all.
+  const keepWhenFull = (entry: { fingerprint: string; lastFailureClass: ExtractionFailureClass; attempts: number }): boolean =>
+    entry.lastFailureClass === "local_llm_parse_rejected" && entry.attempts >= parseEmptyMaxAttempts;
+  const protectWhenFull = (entry: { fingerprint: string }): boolean =>
+    protectedFingerprint !== undefined && entry.fingerprint === protectedFingerprint;
+  const capped = capExtractionRetryStateEntries(
+    entries.map((e) => ({ ...e, fingerprint: e.fingerprint })),
+    EXTRACTION_RETRY_STATE_MAX_ENTRIES,
+    keepWhenFull,
+    protectWhenFull,
+  );
+  // Preserve terminal entries another coordinator wrote while this run was in
+  // flight: dropping them would restart their bounded retries from zero in a
+  // fresh coordinator. For the same fingerprint the STRONGER state wins - a
+  // mirror holding two attempts must not overwrite a fresh three-attempt dead
+  // letter. Unrelated fresh entries still yield to this mirror.
+  const merged: MetaState["extractionRetryState"] = [...capped];
+  const byFingerprint = new Map(merged.map((e) => [e.fingerprint, e]));
+  for (const e of meta.extractionRetryState ?? []) {
+    if (e.lastFailureClass !== "local_llm_parse_rejected") continue;
+    const existing = byFingerprint.get(e.fingerprint);
+    if (!existing) {
+      byFingerprint.set(e.fingerprint, e);
+      merged.push(e);
+      continue;
+    }
+    const persistedDeadLettered = e.attempts >= parseEmptyMaxAttempts;
+    const mirrorDeadLettered =
+      existing.lastFailureClass === "local_llm_parse_rejected" && existing.attempts >= parseEmptyMaxAttempts;
+    // A persisted dead letter outranks a stale mirror entry: keeping the
+    // mirror's nonterminal class would let a restart attempt the fingerprint
+    // again, so the terminal class survives a tie and a higher mirror count.
+    if (persistedDeadLettered && !mirrorDeadLettered) {
+      existing.lastFailureClass = e.lastFailureClass;
+      existing.attempts = Math.max(existing.attempts, e.attempts);
+      const mirrorEntry = retryState.get(namespace)?.get(e.fingerprint);
+      if (mirrorEntry) {
+        mirrorEntry.lastFailureClass = e.lastFailureClass;
+        mirrorEntry.attempts = existing.attempts;
+      }
+      continue;
+    }
+    if (e.attempts > existing.attempts) {
+      existing.attempts = e.attempts;
+      existing.lastFailureClass = e.lastFailureClass;
+      // Keep the in-memory mirror on the stronger count too: the dead-letter check
+      // reads the mirror first, so a stale lower count would let one more
+      // extraction run when the persisted read fails. Eligibility and the
+      // first-failure fields stay as they are.
+      const mirrorEntry = retryState.get(namespace)?.get(e.fingerprint);
+      if (mirrorEntry) {
+        mirrorEntry.attempts = e.attempts;
+        mirrorEntry.lastFailureClass = e.lastFailureClass;
+      }
+    }
+  }
+  meta.extractionRetryState = capExtractionRetryStateEntries(
+    merged,
+    EXTRACTION_RETRY_STATE_MAX_ENTRIES,
+    keepWhenFull,
+    protectWhenFull,
+  );
+  if (nsMap && capped.length < nsMap.size) {
+    const kept = new Set(capped.map((e) => e.fingerprint));
+    // The fingerprint recorded in this call stays in the mirror even when the
+    // cap did not keep it: the mirror holds this coordinator's live count for
+    // it, and dropping it here would restart the bounded retry.
+    if (protectedFingerprint) kept.add(protectedFingerprint);
+    for (const key of Array.from(nsMap.keys())) {
+      if (!kept.has(key)) nsMap.delete(key);
+    }
+  }
+}
+
+/**
+ * Delete a fingerprint's retry entry from the mirror + meta. Returns whether
+ * meta changed (so the caller can decide to persist). Does not touch the
+ * breaker — callers pair this with `resetProviderBreakerOnSuccess`.
+ */
+export function clearExtractionRetryEntry(
+  retryState: Map<string, Map<string, ExtractionRetryStateEntry>>,
+  namespace: string,
+  fingerprint: string,
+  meta: MetaState,
+  parseEmptyMaxAttempts: number,
+): boolean {
+  const nsMap = retryState.get(namespace);
+  if (!nsMap?.has(fingerprint)) return false;
+  nsMap.delete(fingerprint);
+  // The fingerprint is deliberately cleared, so it must not come back through
+  // the preserved-terminal merge below.
+  meta.extractionRetryState = (meta.extractionRetryState ?? []).filter(
+    (e) => e.fingerprint !== fingerprint,
+  );
+  persistRetryStateToMeta(retryState, namespace, meta, parseEmptyMaxAttempts);
+  return true;
+}
+
+/** The retry knobs the next-state computation reads. */
+export interface ExtractionRetryBounds {
+  extractionParseEmptyMaxAttempts: number;
+  extractionProviderPermanentMaxAttempts: number;
+  extractionRetryScheduleMs: number[];
+  extractionRetryMaxBackoffMs: number;
+  extractionRetryJitterRatio: number;
+}
+
+/**
+ * The retry state for one fingerprint after a failure.
+ *
+ * The attempt count starts from the stronger of the mirror's count and the
+ * count another coordinator persisted: the mirror is hydrated once per
+ * namespace, so a fingerprint another coordinator recorded afterwards is
+ * missing from it, and counting from that stale baseline would restart the
+ * bounded retry instead of continuing it.
+ */
+export function nextExtractionRetryState(
+  prev: ExtractionRetryStateEntry | undefined,
+  cls: ExtractionFailureClass,
+  now: number,
+  persisted: { attempts: number; firstFailedAt: string; permanentAttempts?: number } | undefined,
+  bounds: ExtractionRetryBounds,
+): ExtractionRetryStateEntry {
+  const persistedAttempts = persisted?.attempts ?? 0;
+  const persistedPermanentAttempts = persisted?.permanentAttempts ?? 0;
+  const attempts = Math.max(prev?.attempts ?? 0, persistedAttempts) + 1;
+  // Terminal refusals count separately — transient/setup failures must not consume the allowance (#3757).
+  const permanentAttempts = Math.max(prev?.permanentAttempts ?? 0, persistedPermanentAttempts) + (cls === "provider_permanent" ? 1 : 0);
+  // The first-failure time stays the real one: the mirror's, or the one another
+  // coordinator recorded for this fingerprint. Keeping it truthful is what lets
+  // the cap order entries by when they first failed; the fingerprint recorded
+  // in this call is kept alive by the pin in persistRetryStateToMeta, not by
+  // moving this timestamp forward.
+  const persistedFirstFailedAtMs = persisted ? Date.parse(persisted.firstFailedAt) : Number.NaN;
+  const firstFailedAtMs = prev?.firstFailedAtMs ?? (Number.isFinite(persistedFirstFailedAtMs) ? persistedFirstFailedAtMs : now);
+  // Past its cap → long-park; the window survives a raised ceiling (#3521).
+  const nextEligibleAtMs = extractionFailureLongParks(cls,
+      cls === "provider_permanent" ? permanentAttempts : attempts,
+      bounds.extractionParseEmptyMaxAttempts, bounds.extractionProviderPermanentMaxAttempts)
+    ? now + Math.max(0, bounds.extractionRetryMaxBackoffMs)
+    : computeExtractionRetryNextEligibleMs(
+        attempts,
+        bounds.extractionRetryScheduleMs,
+        bounds.extractionRetryMaxBackoffMs,
+        bounds.extractionRetryJitterRatio,
+        now,
+      );
+  return { attempts, nextEligibleAtMs, firstFailedAtMs, lastFailureClass: cls, permanentAttempts };
 }
 
 /**
  * Cap the persisted retry-state array to the newest `maxEntries` by
  * firstFailedAt. Guards invalid caps so they cannot turn `slice(-maxEntries)`
  * into an unbounded copy (AGENTS.md rule 17).
+ *
+ * `keepWhenFull` pins the entries that must never be evicted - a dead-lettered
+ * fingerprint, whose entry is what stops its bounded retry. `protectWhenFull`
+ * pins the entry recorded by the caller in this call: it must survive the cap,
+ * but it never outranks a dead letter, so a namespace already full of dead
+ * letters keeps them all.
  */
 export function capExtractionRetryStateEntries<T extends { firstFailedAt: string }>(
   entries: readonly T[],
   maxEntries: number,
+  keepWhenFull?: (entry: T) => boolean,
+  protectWhenFull?: (entry: T) => boolean,
 ): T[] {
   if (!Number.isFinite(maxEntries) || !Number.isInteger(maxEntries) || maxEntries <= 0) return [];
   const sorted = [...entries].sort((a, b) => a.firstFailedAt.localeCompare(b.firstFailedAt));
-  return sorted.slice(-maxEntries);
+  // A dead-lettered fingerprint must never be evicted: losing its entry
+  // restarts the bounded retry the dead letter exists to stop. When the cap is
+  // full, pinned entries are kept whole and the oldest unpinned entries go.
+  if (!keepWhenFull || sorted.length <= maxEntries) return sorted.slice(-maxEntries);
+  const pinned = sorted.filter(keepWhenFull).slice(-maxEntries);
+  const protectedEntries = protectWhenFull ? sorted.filter((entry) => !keepWhenFull(entry) && protectWhenFull(entry)) : [];
+  const rest = sorted.filter((entry) => !keepWhenFull(entry) && !protectedEntries.includes(entry));
+  let room = Math.max(0, maxEntries - pinned.length);
+  const keptProtected = room > 0 ? protectedEntries.slice(-room) : [];
+  room -= keptProtected.length;
+  // rest.slice(-0) is the whole array, not the empty slice - guard the zero.
+  const keptRest = room > 0 ? rest.slice(-room) : [];
+  return [...keptRest, ...keptProtected, ...pinned].sort((a, b) => a.firstFailedAt.localeCompare(b.firstFailedAt));
 }
 
 /**
@@ -486,4 +731,100 @@ export async function extractChunkedExtraction(
     `extraction chunked: ${turns.length} turns across ${chunks.length} calls (budget ${budget} chars)`,
   );
   return merged;
+}
+
+/**
+ * Dead-letter bound for `provider_permanent` failures (the unbounded
+ * remnic-buffer-drain loop): once a fingerprint fails `permanentMaxAttempts`
+ * times with a terminal input refusal that a resend can never fix, the retry
+ * loop must END — the fingerprint is marked processed so later attempts
+ * short-circuit. Same rule as the drain's drop path: a dropped-chunk recovery
+ * copy under `state/dropped/` is written first, and if the copy cannot be
+ * written the window stays buffered and parked instead of being silently lost.
+ * Never throws on a storage failure — the run already holds its failure result.
+ */
+export async function maybeDeadLetterPermanentExtractionFailure(args: {
+  readonly recorded: boolean;
+  readonly dropAllowed: boolean;
+  readonly failureClass: ExtractionFailureClass;
+  /** Permanent-refusal count only — transient/setup failures never consume the allowance. */
+  readonly permanentAttempts: number;
+  readonly permanentMaxAttempts: number;
+  readonly storage: StorageManager;
+  readonly bufferKey: string;
+  readonly turns: readonly BufferTurn[];
+  /** In-flight part copy → its buffered source turn (`extractionPartOf` splits). */
+  readonly partParents?: ReadonlyMap<BufferTurn, BufferTurn>;
+  readonly fingerprint: string;
+  readonly clearBufferedTurns: (dropTurns: readonly BufferTurn[]) => Promise<void>;
+  readonly recordProcessed: (
+    storage: StorageManager,
+    fingerprint: string,
+    meta: MetaState,
+  ) => Promise<void>;
+  /** Drop the fingerprint from persisted retry state only (inside the meta mutator). */
+  readonly clearPersistedRetryEntry: (meta: MetaState) => boolean;
+  /** Drop the fingerprint from the in-memory mirror — called only after the save lands. */
+  readonly clearRetryMirror: () => void;
+  readonly isDeadlineError: (err: Error) => boolean;
+  readonly runDeadlineAware: <T>(
+    operation: () => Promise<T>,
+    phase: string,
+    clearTimerOnError?: boolean,
+  ) => Promise<T>;
+}): Promise<boolean> {
+  // No-drop callers (fail-closed flushes, claim drains) retain the window: the
+  // permanent failure stays parked for replay rather than silently processed.
+  if (!args.recorded || !args.dropAllowed || args.failureClass !== "provider_permanent") return false;
+  if (args.permanentAttempts < Math.max(1, args.permanentMaxAttempts)) return false;
+  // Split turns: slice copies match nothing buffered, so the drop set is the
+  // parents — same rule as the drain's drop path. Dropping only the copies
+  // would strand the parent and re-enter the retry cycle forever.
+  const dropTurns =
+    args.partParents === undefined
+      ? args.turns
+      : [...new Set(args.turns.map((t) => args.partParents?.get(t) ?? t))];
+  const reason =
+    `dead-lettered after ${args.permanentAttempts} provider_permanent extraction failures ` +
+    "(a resend of the identical request cannot succeed)";
+  let copyPath: string | null = null;
+  try {
+    copyPath = await args.runDeadlineAware(
+      () => args.storage.saveDroppedExtractionChunk(args.bufferKey, reason, dropTurns),
+      "during_dead_letter_copy",
+      false,
+    );
+  } catch (err) {
+    if (err instanceof Error && args.isDeadlineError(err)) throw err;
+    log.warn(
+      "runExtraction: could not save the dead-letter recovery copy; keeping the window buffered and parked",
+      err,
+    );
+    return false;
+  }
+  try {
+    await args.runDeadlineAware(
+      () =>
+        args.storage.updateMeta(async (freshMeta) => {
+          await args.recordProcessed(args.storage, args.fingerprint, freshMeta);
+          args.clearPersistedRetryEntry(freshMeta);
+        }),
+      "during_dead_letter_mark",
+      false,
+    );
+    // The mirror entry clears only after the save lands: a failed save would
+    // otherwise restart the permanent-attempt count at zero in this process
+    // while the persisted entry stayed at the cap.
+    args.clearRetryMirror();
+  } catch (err) {
+    if (err instanceof Error && args.isDeadlineError(err)) throw err;
+    // Without a durable processed mark the window must stay buffered: clearing
+    // it here would let recaptured content reach the provider again after a
+    // restart instead of being skipped as processed_fingerprint.
+    log.warn("runExtraction: failed to mark dead-lettered fingerprint processed; keeping the window parked", err);
+    return false;
+  }
+  log.warn(`runExtraction: ${reason}; recovery copy saved to ${copyPath}`);
+  await args.runDeadlineAware(() => args.clearBufferedTurns(dropTurns), "during_dead_letter_clear");
+  return true;
 }

@@ -95,6 +95,66 @@ test("deferredInitialize resolves without the corpus update and leaves the retry
   }
 });
 
+test("QMD warmup uses the configured hot collection", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-warmup-"));
+  const config = { ...readyPathConfig(memoryDir), qmdCollection: "synthetic-hot" };
+  const orchestrator = new Orchestrator(config);
+  const deps = asDeps(orchestrator);
+  const collections: string[] = [];
+  try {
+    deps.qmd = {
+      ...blockingUpdateQmd([]),
+      search: async (_query: string, collection: string) => {
+        collections.push(collection);
+        return [];
+      },
+    };
+    stubWarmupDeps(deps);
+
+    await deps.deferredInitialize(new AbortController().signal);
+
+    assert.deepEqual(collections, [config.qmdCollection]);
+  } finally {
+    await orchestrator.destroy().catch(() => undefined);
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("startupSearchSync warmup uses the configured hot collection", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-sync-warmup-"));
+  const config = { ...readyPathConfig(memoryDir), qmdCollection: "synthetic-hot" };
+  const orchestrator = new Orchestrator(config);
+  const deps = asDeps(orchestrator);
+  const collections: string[] = [];
+  try {
+    deps.qmd = {
+      probe: async () => true,
+      debugStatus: () => "synthetic-qmd",
+      isAvailable: () => true,
+      search: async (_query: string, collection: string) => {
+        collections.push(collection);
+        return [];
+      },
+      update: async () => {},
+      lastUpdateRanAtMs: 1,
+      lastUpdateFailedAtMs: null,
+    };
+    deps.namespaceCatalog.listNamespaces = async () => [{ namespace: "default" }];
+    deps.namespaceSearchRouter.clearCache = () => undefined;
+    deps.namespaceSearchRouter.ensureNamespaceCollection = async () => "present";
+    deps.namespaceSearchRouter.updateNamespacesDetailed = async (ns: string[]) => ({
+      backendCount: ns.length,
+      eligibleNamespaces: [...ns],
+    });
+
+    assert.equal(await orchestrator.startupSearchSync(new AbortController().signal), true);
+    assert.deepEqual(collections, [config.qmdCollection]);
+  } finally {
+    await orchestrator.destroy().catch(() => undefined);
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
 test("startupSearchReadySync probes and ensures collections without running the corpus update", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-ready-path-"));
   const orchestrator = new Orchestrator(readyPathConfig(memoryDir));

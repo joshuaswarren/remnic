@@ -134,12 +134,15 @@ import {
   countRequestedDurableOutputs,
   deriveSourceConnector,
   deriveTopicsFromExtraction, emptyExtractionResult, extractChunkedExtraction,
-  extractionFailureLongParks,
+  extractionFailureLongParks, maybeDeadLetterPermanentExtractionFailure,
+  clearExtractionRetryEntry, persistRetryStateToMeta, nextExtractionRetryState,
+  runPassiveCaptureForWindow,
   runExtractionPostPersist,
   runExtractionPostPersistBestEffort,
   EXTRACTION_RETRY_STATE_MAX_ENTRIES,
 } from "./extraction-run-helpers.js";
 import type { ExtractionResilienceStatus, ExtractionRetryStateEntry } from "./extraction-run-helpers.js";
+import { checkExtractionDeadLetter, readMetaBounded } from "./extraction-dead-letter.js";
 import type { ExtractionPersistResult } from "./extraction-persist.js";
 import { ProviderCircuitBreaker, type ProbeOwnerToken } from "./provider-breaker.js";
 import { probeTimedOutResult, startProbeDeadline } from "./probe-deadline.js";
@@ -159,13 +162,10 @@ export type { ExtractionResilienceStatus };
  */
 export class ExtractionRunCoordinator {
   private readonly recentExtractionFingerprints = new Map<string, number>();
-  // Per-fingerprint extraction retry/backoff state (extraction hot-loop
-  // hardening). Outer key = namespace, inner key = fingerprint. Hydrated lazily
-  // from namespace-scoped meta so the hot path is a Map lookup; persisted back
-  // to meta on change (restart-safe, cross-process coherent via the shared
-  // meta.json). The breaker below is intentionally per-process in-memory
-  // (mirrors local-llm.cooldownUntilMs); a restart clears it but the persisted
-  // backoff still throttles, so a restart can't resurrect the hot loop.
+  // Per-fingerprint extraction retry/backoff state. Outer key = namespace,
+  // inner key = fingerprint; hydrated lazily from namespace-scoped meta so the
+  // hot path is a Map lookup. The breaker below is per-process in-memory by
+  // design — a restart clears it but persisted backoff still throttles.
   private readonly extractionRetryState = new Map<string, Map<string, ExtractionRetryStateEntry>>();
   private readonly hydratedRetryNamespaces = new Set<string>();
   private readonly providerBreaker: ProviderCircuitBreaker;
@@ -248,9 +248,7 @@ export class ExtractionRunCoordinator {
     return true;
   }
 
-  // -------------------------------------------------------------------------
-  // Processed-fingerprint recording
-  // -------------------------------------------------------------------------
+  // ---- Processed-fingerprint recording ----
 
   async recordProcessedExtractionFingerprint(
     storage: StorageManager,
@@ -292,33 +290,12 @@ export class ExtractionRunCoordinator {
         nextEligibleAtMs: Number.isFinite(nextEligibleAtMs) ? nextEligibleAtMs : 0,
         firstFailedAtMs: Number.isFinite(firstFailedAtMs) ? firstFailedAtMs : Date.now(),
         lastFailureClass: entry.lastFailureClass,
+        permanentAttempts: entry.permanentAttempts,
       });
     }
     this.extractionRetryState.set(namespace, nsMap);
   }
 
-  /** Rebuild `meta.extractionRetryState` from the in-memory namespace mirror,
-   *  bounded to the newest entries, and prune the mirror to match. */
-  private persistRetryStateToMeta(namespace: string, meta: MetaState): void {
-    const nsMap = this.extractionRetryState.get(namespace);
-    const entries = nsMap
-      ? Array.from(nsMap.entries()).map(([fingerprint, st]) => ({
-          fingerprint,
-          attempts: st.attempts,
-          nextEligibleAt: new Date(st.nextEligibleAtMs).toISOString(),
-          firstFailedAt: new Date(st.firstFailedAtMs).toISOString(),
-          lastFailureClass: st.lastFailureClass,
-        }))
-      : [];
-    const capped = capExtractionRetryStateEntries(entries, EXTRACTION_RETRY_STATE_MAX_ENTRIES);
-    meta.extractionRetryState = capped;
-    if (nsMap && capped.length < nsMap.size) {
-      const kept = new Set(capped.map((e) => e.fingerprint));
-      for (const key of Array.from(nsMap.keys())) {
-        if (!kept.has(key)) nsMap.delete(key);
-      }
-    }
-  }
   /** Record an extraction failure into per-fingerprint backoff state + breaker, persisting to namespace meta. Fail-open. */
   private async recordExtractionFailure(
     namespace: string,
@@ -330,8 +307,8 @@ export class ExtractionRunCoordinator {
   ): Promise<void> {
     try {
       this.hydrateRetryStateFromMeta(namespace, meta);
-      this.applyExtractionFailureToMemory(namespace, fingerprint, cls, now, probeToken);
-      this.persistRetryStateToMeta(namespace, meta);
+      this.applyExtractionFailureToMemory(namespace, fingerprint, cls, now, probeToken, meta.extractionRetryState);
+      persistRetryStateToMeta(this.extractionRetryState, namespace, meta, this.config.extractionParseEmptyMaxAttempts, fingerprint);
       // The caller's storage.updateMeta persists this — saving here would write the same file twice.
     } catch (err) {
       // Fail-open: recording failure state must never crash observe/recall.
@@ -347,22 +324,15 @@ export class ExtractionRunCoordinator {
     cls: ExtractionFailureClass,
     now: number,
     probeToken?: ProbeOwnerToken,
+    persistedEntries?: MetaState["extractionRetryState"],
   ): void {
     const nsMap = this.extractionRetryState.get(namespace) ?? new Map<string, ExtractionRetryStateEntry>();
     const prev = nsMap.get(fingerprint);
-    const attempts = (prev?.attempts ?? 0) + 1;
-    const firstFailedAtMs = prev?.firstFailedAtMs ?? now;
-    // output_truncated or parse_empty past its cap → long-park; the window survives a raised ceiling (#3521).
-    const nextEligibleAtMs = extractionFailureLongParks(cls, attempts, this.config.extractionParseEmptyMaxAttempts)
-      ? now + Math.max(0, this.config.extractionRetryMaxBackoffMs)
-      : computeExtractionRetryNextEligibleMs(
-          attempts,
-          this.config.extractionRetryScheduleMs,
-          this.config.extractionRetryMaxBackoffMs,
-          this.config.extractionRetryJitterRatio,
-          now,
-        );
-    nsMap.set(fingerprint, { attempts, nextEligibleAtMs, firstFailedAtMs, lastFailureClass: cls });
+    // Another coordinator may have recorded this fingerprint after this mirror was
+    // hydrated: the count continues from the stronger of the two, so the bounded
+    // retry is not restarted here.
+    const next = nextExtractionRetryState(prev, cls, now, persistedEntries?.find((e) => e.fingerprint === fingerprint), this.config);
+    nsMap.set(fingerprint, next);
     this.extractionRetryState.set(namespace, nsMap);
     this.providerBreaker.failure(cls, now, {
       failureThreshold: this.config.extractionBreakerFailureThreshold,
@@ -371,16 +341,6 @@ export class ExtractionRunCoordinator {
     }, probeToken);
   }
 
-  /** Delete a fingerprint's retry entry from the mirror + meta. Returns whether
-   *  meta changed (so the caller can decide to persist). Does not touch the
-   *  breaker — callers pair this with `resetProviderBreakerOnSuccess`. */
-  private clearExtractionRetryEntry(namespace: string, fingerprint: string, meta: MetaState): boolean {
-    const nsMap = this.extractionRetryState.get(namespace);
-    if (!nsMap?.has(fingerprint)) return false;
-    nsMap.delete(fingerprint);
-    this.persistRetryStateToMeta(namespace, meta);
-    return true;
-  }
 
   /** Live in-process resilience snapshot (breaker + backoff population). */
   getExtractionResilienceStatus(): ExtractionResilienceStatus {
@@ -439,6 +399,10 @@ export class ExtractionRunCoordinator {
        * gate (extraction hot-loop hardening). Set by explicit flush paths.
        */
       forceExtractionAttempt?: boolean;
+      /** Caller drop policy: false → retain a permanently-failing window, never dead-letter (claim drains). Default true. */
+      dropFailedChunks?: boolean;
+      /** In-flight part copy → its buffered source turn (drain `extractionPartOf` splits). */
+      partParents?: ReadonlyMap<BufferTurn, BufferTurn>;
     } = {}
   ): Promise<ExtractionRunResult> {
     log.debug(`running extraction on ${turns.length} turns`);
@@ -511,16 +475,18 @@ export class ExtractionRunCoordinator {
         if (deadlineTimer) clearTimeout(deadlineTimer);
       }
     };
-    const clearBuffer = async (clearOptions?: { ignoreAbort?: boolean }) => {
+    const clearBuffer = async (clearOptions?: { ignoreAbort?: boolean; dropTurns?: readonly BufferTurn[] }) => {
       options.onBeforePersist?.();
       if (clearOptions?.ignoreAbort !== true) {
         throwIfDeadlineExceeded("before_clear_buffer");
         throwIfAborted("before_clear_buffer");
       }
       if (clearBufferAfterExtraction) {
+        const dropTurns = clearOptions?.dropTurns;
         await this.deps
           .getBuffer()
-          .clearAfterExtraction(bufferKey, turns, clearMatchingTurns ? { allowNonPrefix: true } : undefined);
+          .clearAfterExtraction(bufferKey, dropTurns ?? turns,
+            clearMatchingTurns || dropTurns !== undefined ? { allowNonPrefix: true, dropRetainedTurns: dropTurns !== undefined } : undefined);
       }
     };
 
@@ -584,14 +550,10 @@ export class ExtractionRunCoordinator {
     if ((!skipCharThreshold && belowCharThreshold) || belowUserTurnThreshold) {
       log.debug(`skipping extraction: below threshold (totalChars=${totalChars}, userTurns=${userTurns.length})`);
       // Passive correction capture runs even when extraction is skipped for
-      // being below the char/user-turn threshold (review: "skipped extraction
-      // skips capture"). A short correction like "stop using Vim" is under
-      // extractionMinChars but is exactly the high-value case this feature
-      // exists for. The write namespace resolves through the SAME scope-profile
-      // plan as the full extraction path so corrections target the active
-      // profile's write layer, not just resolveSelfNamespace (review:
-      // "below-threshold wrong namespace"). The ACL in passiveCorrectionService
-      // authorizes the actual plan/apply.
+      // being below threshold — a short correction like "stop using Vim" is
+      // exactly the high-value case this feature exists for. The write
+      // namespace resolves through the SAME scope-profile plan as the full
+      // path; the ACL in passiveCorrectionService authorizes the apply.
       {
         const capturePrincipal =
           typeof options.principalOverride === "string" && options.principalOverride.length > 0
@@ -632,13 +594,11 @@ export class ExtractionRunCoordinator {
       };
     }
 
-    // Provenance principal honours the access-surface override (#1495 thread 1,
-    // mirroring the recall path's `principalOverride`, issue #570 PR 4). Access
-    // surfaces that authenticated the caller at the transport layer pass their
-    // resolved principal so provenance uses the SAME identity the surface
-    // authorized, instead of `resolvePrincipal(sessionKey)` — which on a
-    // namespace-prefixed key would collapse to `default`. The ORIGINAL,
-    // un-prefixed session key still drives threading.
+    // Provenance principal honours the access-surface override (#1495 thread 1):
+    // surfaces that authenticated the caller pass their resolved principal so
+    // provenance uses the SAME identity the surface authorized, instead of
+    // `resolvePrincipal(sessionKey)` — which on a namespace-prefixed key would
+    // collapse to `default`. The un-prefixed session key still drives threading.
     const principal =
       typeof options.principalOverride === "string" && options.principalOverride.length > 0
         ? options.principalOverride
@@ -787,17 +747,12 @@ export class ExtractionRunCoordinator {
       };
     }
 
-    // Extraction retry/backoff + circuit-breaker gate (extraction hot-loop
-    // hardening). Suppresses re-attempts of a recently-failed fingerprint and
-    // short-circuits every fingerprint while the provider breaker is open, so a
-    // failing LLM endpoint is not hammered once per observe. Forced flushes and
-    // fail-closed callers bypass the gate (rule 18) but still record failures.
-    // On a suppressed attempt the buffer is deliberately NOT cleared, so no
-    // extractable turn is dropped — it is retried after cooldown/nextEligibleAt.
+    // Retry/backoff + circuit-breaker gate: suppresses re-attempts of a
+    // recently-failed fingerprint and all while the breaker is open. On
+    // suppression the buffer is NOT cleared — turns retry, never dropped.
     const forcedExtractionAttempt =
       options.failOnExtractionFailure === true || options.forceExtractionAttempt === true;
-    // Resolve the gate through the shared lifecycle capability plan (issue
-    // #1523) rather than reading the raw config flag at each call site.
+    // Resolve the gate via the shared lifecycle capability plan (issue #1523).
     const extractionRetryEnabled = resolveMemoryLifecycleCapabilities(this.config).extractionRetry;
     let extractionProbeOwned = false;
     let extractionProbeToken: ProbeOwnerToken | undefined;
@@ -817,23 +772,19 @@ export class ExtractionRunCoordinator {
           if (st && nowMs < st.nextEligibleAtMs) suppressReason = "extraction_backoff";
         }
         if (suppressReason) {
-          // Passive correction capture is local and must not be delayed by a
-          // provider cooldown. It remains fail-open.
-          try {
-            await runDeadlineAware(
-              () => runPassiveCapture(normalizedTurns as BufferTurn[], {
+          // Passive correction capture is local — never delayed by a cooldown; fail-open.
+          await runPassiveCaptureForWindow({ // SAFETY: normalizedTurns is the coordinator's BufferTurn[] from its own claim.
+            capture: () =>
+              runPassiveCapture(normalizedTurns as BufferTurn[], {
                 sessionKey,
                 principal,
                 namespace: selfNamespace,
                 bufferKey,
                 isLiveSession: clearBufferAfterExtraction,
               }),
-              "during_passive_capture",
-            );
-          } catch (captureErr) {
-            if (captureErr instanceof ExtractionDeadlineError) throw captureErr;
-            log.warn("runExtraction: passive correction capture failed on suppressed attempt (non-fatal)", captureErr);
-          }
+            runDeadlineAware,
+            isDeadlineError: (error: Error) => error instanceof ExtractionDeadlineError,
+          });
           clearExtractionDeadlineTimer();
           // Backoff suppression exits inside the gate, before the wrapper
           // finally: release an acquired probe here (codex follow-up) so a
@@ -847,19 +798,54 @@ export class ExtractionRunCoordinator {
         log.warn("runExtraction: extraction retry gate check failed; proceeding (fail-open)", err);
       }
     }
+    if (extractionFingerprint && extractionRetryEnabled) {
+      const deadLetter = await checkExtractionDeadLetter({
+        fingerprint: extractionFingerprint,
+        namespace: selfNamespace,
+        retryState: this.extractionRetryState,
+        hydrate: async () => {
+          meta ??= await readMetaBounded(() => storage.loadMeta());
+          if (meta) this.hydrateRetryStateFromMeta(selfNamespace, meta);
+        },
+        maxAttempts: this.config.extractionParseEmptyMaxAttempts,
+        loadMeta: () => readMetaBounded(() => storage.loadMeta()),
+        isDeadlineError: (error: Error) => error instanceof ExtractionDeadlineError,
+        // The probe and the deadline timer were armed before this check; the cleanup finally below covers only what follows
+        // it, so a throwing check would hold both - release them here.
+        onThrow: () => { clearExtractionDeadlineTimer(); if (extractionProbeOwned) this.providerBreaker.releaseProbe(extractionProbeToken); },
+      });
+      if (deadLetter.deadLettered) {
+        clearExtractionDeadlineTimer();
+        if (extractionProbeOwned) this.providerBreaker.releaseProbe(extractionProbeToken);
+        if (options.failOnExtractionFailure === true) throw new Error(`extraction failed: extraction_dead_letter`);
+        await runPassiveCaptureForWindow({ // SAFETY: normalizedTurns is the coordinator's BufferTurn[] from its own claim.
+          capture: () =>
+            runPassiveCapture(normalizedTurns as BufferTurn[], {
+              sessionKey,
+              principal,
+              namespace: selfNamespace,
+              bufferKey,
+              isLiveSession: clearBufferAfterExtraction,
+            }),
+          runDeadlineAware,
+          isDeadlineError: (err) => err instanceof ExtractionDeadlineError,
+        });
+        // The window stays buffered (no-drop), so the drain must treat it as
+        // retained and keep counting toward its own drop path.
+        return { status: "skipped", reason: "extraction_dead_letter", retainedBuffer: true, persistedCount: 0, durableOutputCount: 0 };
+      }
+    }
     // Lazy entity list. A half-open probe lists first so a slow store cannot
-    // reopen the breaker. false keeps the deadline if extract() absorbs the error.
-    // The probe owner must release on ANY pre-persistence exit too (codex P1):
-    // the big try below only covers from the extract call onward.
+    // reopen the breaker; the probe owner must release on ANY pre-persistence
+    // exit too — the big try below only covers from the extract call onward.
     try {
       let entityNamesPromise: Promise<string[]> | undefined;
       const existingEntities = (): Promise<string[]> =>
         (entityNamesPromise ??= runDeadlineAware(() => storage.listEntityNames(), "during_list_entity_names", false));
       if (extractionProbeOwned) await existingEntities();
       let result: ExtractionResult;
-      // The half-open probe is bounded: one that gets no answer in time counts as
-      // a provider failure (re-opens the breaker) instead of holding every other
-      // attempt until the provider answers or times out.
+      // The half-open probe is bounded: one that gets no answer in time counts
+      // as a provider failure instead of holding every other attempt.
       const probe = startProbeDeadline(extractionProbeOwned, extractionAbortSignal, this.deps.halfOpenProbeTimeoutMs);
       const engine = this.deps.getExtraction();
       try {
@@ -875,6 +861,7 @@ export class ExtractionRunCoordinator {
         if (pastDeadline) throw new ExtractionDeadlineError("during_extract");
         if (!probe.timedOut()) throw error;
         log.warn("runExtraction: half-open probe got no answer in time; treating it as a provider failure");
+        // SAFETY: probeTimedOutResult is the coordinator's typed failure result.
         result = probeTimedOutResult();
       } finally {
         probe.stop();
@@ -891,8 +878,7 @@ export class ExtractionRunCoordinator {
       if (options.failOnExtractionFailure) {
         throw new Error("extraction failed: invalid_extraction_result");
       }
-      // Actual extraction failure: the window is retained for a retry (same
-      // no-drop contract as a recorded provider failure), never destroyed.
+      // Failure: the window is retained for retry (the no-drop contract), never destroyed.
       return {
         status: "skipped",
         reason: "invalid_extraction_result",
@@ -911,15 +897,11 @@ export class ExtractionRunCoordinator {
       .filter(([, value]) => !Array.isArray(value))
       .map(([field]) => field);
     if (invalidExtractionResultFields.length > 0) {
-      log.warn("runExtraction: extraction returned invalid collection fields", {
-        invalidFields: invalidExtractionResultFields,
-        resultKeys: typeof result === "object" && result !== null ? Object.keys(result) : [],
-      });
+      log.warn("runExtraction: extraction returned invalid collection fields", { invalidFields: invalidExtractionResultFields, resultKeys: Object.keys(result) });
       if (options.failOnExtractionFailure) {
         throw new Error("extraction failed: invalid_extraction_result");
       }
-      // Actual extraction failure: the window is retained for a retry (same
-      // no-drop contract as a recorded provider failure), never destroyed.
+      // Failure: the window is retained for retry (the no-drop contract), never destroyed.
       return {
         status: "skipped",
         reason: "invalid_extraction_result",
@@ -934,8 +916,7 @@ export class ExtractionRunCoordinator {
         ? result.extractionFailure
         : undefined;
     // Issue #3140: surface extraction-LLM outages on /health and as an
-    // ERROR-level deduplicated event instead of debug-only lines. Records on
-    // every completed attempt so a later success clears the failure.
+    // ERROR-level deduplicated event; a later success clears the failure.
     if (extractionFailure) {
       recordExtractionLlmFailure(extractionFailure);
       emitExtractionLlmFailureError(extractionFailure, result.extractionFailureClass);
@@ -946,37 +927,49 @@ export class ExtractionRunCoordinator {
       recordExtractionLlmSuccess();
     }
     let recordedRetryFailure = false;
-    // Record failure into backoff/breaker state, or heal on success. Runs for
-    // every result path (empty and durable), before the fail-closed throw, so a
-    // forced flush still records its failure (rule 18). Gated by
-    // extractionRetryEnabled so a disabled feature restores prior behavior.
+    let deadLetteredWindow = false;
+    // Record failure into backoff/breaker, or heal on success, before the fail-closed throw (rule 18).
     if (extractionFingerprint && extractionRetryEnabled) {
       if (extractionFailure) {
         const failureClass = result.extractionFailureClass ?? "provider_retryable";
         try {
           await runDeadlineAware(
-            () =>
-              storage.updateMeta((freshMeta) =>
-                this.recordExtractionFailure(selfNamespace, extractionFingerprint, failureClass, freshMeta, Date.now(), extractionProbeToken),
-              ),
+            () => storage.updateMeta((freshMeta) =>
+              this.recordExtractionFailure(selfNamespace, extractionFingerprint, failureClass, freshMeta, Date.now(), extractionProbeToken)),
             "during_retry_bookkeeping_save",
             false,
           );
           recordedRetryFailure = true;
         } catch (err) {
           if (err instanceof ExtractionDeadlineError) throw err;
-          // Fail-open, but retain the turns (a cleared buffer with no retry state drops them). Only a
-          // LOCK skip reaches here without the mutator having run — a later save must not double-count.
+          // Fail-open, but retain the turns (a cleared buffer with no retry state drops them). Only a LOCK skip reaches here without the mutator — a later save must not double-count.
           if (err instanceof Error && err.message.includes("meta.json.lock not acquired"))
             this.applyExtractionFailureToMemory(selfNamespace, extractionFingerprint, failureClass, Date.now(), extractionProbeToken);
           recordedRetryFailure = true;
           log.warn("runExtraction: retry state kept in memory; meta persist will catch up", err);
         }
+        // A provider_permanent failure at its cap dead-letters — a resend can never succeed (drain safety).
+        deadLetteredWindow = await maybeDeadLetterPermanentExtractionFailure({
+          recorded: recordedRetryFailure, failureClass, storage, bufferKey, runDeadlineAware,
+          turns, fingerprint: extractionFingerprint, partParents: options.partParents,
+          dropAllowed: options.dropFailedChunks !== false && options.failOnExtractionFailure !== true,
+          permanentAttempts: this.extractionRetryState.get(selfNamespace)?.get(extractionFingerprint)?.permanentAttempts ?? 0,
+          permanentMaxAttempts: this.config.extractionProviderPermanentMaxAttempts,
+          recordProcessed: (st, fp, meta) => this.deps.recordProcessedExtractionFingerprint(st, fp, meta),
+          clearBufferedTurns: (ts) => clearBuffer({ dropTurns: ts }),
+          clearPersistedRetryEntry: (m) => {
+            const n = m.extractionRetryState?.length ?? 0;
+            m.extractionRetryState = m.extractionRetryState?.filter((e) => e.fingerprint !== extractionFingerprint);
+            return (m.extractionRetryState?.length ?? 0) !== n;
+          },
+          clearRetryMirror: () => {
+            this.extractionRetryState.get(selfNamespace)?.delete(extractionFingerprint);
+          },
+          isDeadlineError: (err) => err instanceof ExtractionDeadlineError,
+        });
       } else if (result.extractionSkippedReason === undefined) {
-        // Provider responded without failure → breaker heals; clear any
-        // parked backoff for this fingerprint so it proceeds normally.
-        // PRRT_kwDORJXyws6zxG6u: pass the run's probe token so the settlement
-        // only applies to a probe this run owns.
+        // Provider responded without failure → breaker heals; clear any parked backoff.
+        // PRRT_kwDORJXyws6zxG6u: pass the run's probe token — only settle a probe this run owns.
         this.providerBreaker.success(extractionProbeToken);
         try {
           await runDeadlineAware(
@@ -986,7 +979,7 @@ export class ExtractionRunCoordinator {
                 // bypassed the retry gate, and a stale persisted entry would keep blocking.
                 this.hydrateRetryStateFromMeta(selfNamespace, freshMeta);
                 // `false` skips the save when nothing was parked for this fingerprint.
-                return this.clearExtractionRetryEntry(selfNamespace, extractionFingerprint, freshMeta);
+                return clearExtractionRetryEntry(this.extractionRetryState, selfNamespace, extractionFingerprint, freshMeta, this.config.extractionParseEmptyMaxAttempts);
               }),
             "during_retry_bookkeeping_save",
             false,
@@ -1000,16 +993,12 @@ export class ExtractionRunCoordinator {
     if (options.failOnExtractionFailure && extractionFailure) {
       throw new Error(`extraction failed: ${extractionFailure}`);
     }
-    // #3227: one count covers every enabled durable output kind, so a
-    // reflection-only or relationship-only result reaches persistence.
+    // #3227: one count covers every enabled durable output kind, so a reflection-only or relationship-only result reaches persistence.
     const durableOutputCount = countRequestedDurableOutputs(result, this.config);
     if (durableOutputCount === 0) {
       log.debug("runExtraction: extraction produced no durable outputs; skipping persistence");
       if (extractionFailure) {
-        log.warn(
-          "runExtraction: extraction reported failure with no durable outputs; not marking fingerprint processed",
-          { extractionFailure }
-        );
+        log.warn("runExtraction: extraction reported failure with no durable outputs; not marking fingerprint processed", { extractionFailure });
       }
       const emptySuccessCommit = {
         storage,
@@ -1031,10 +1020,9 @@ export class ExtractionRunCoordinator {
         bufferKey,
         isLiveSession: clearBufferAfterExtraction,
       });
-      // Issue #3415: retention follows the actual extraction failure, not the
-      // retry bookkeeping. With retry disabled no backoff state is recorded,
-      // but the failed turns are still kept for the next attempt — clearing
-      // them is silent loss. A successful empty result still clears below.
+      // Issue #3415: retention follows the actual extraction failure, not retry
+      // bookkeeping. With retry disabled no backoff is recorded but the failed
+      // turns are kept — clearing them is silent loss. Success still clears below.
       if (extractionFailure) {
         log.debug("runExtraction: retaining buffer after failed extraction", { extractionFailure });
       } else {
@@ -1043,7 +1031,7 @@ export class ExtractionRunCoordinator {
       if (!shouldPersistProcessedFingerprint) {
         await commitEmptySuccessExtraction(emptySuccessCommit);
       }
-      return emptyExtractionResult(Boolean(extractionFailure), result.extractionFailureClass);
+      return emptyExtractionResult(Boolean(extractionFailure) && !deadLetteredWindow, result.extractionFailureClass);
     }
 
     let threadIdForExtraction: string | null = null;

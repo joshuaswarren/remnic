@@ -45,7 +45,7 @@ import { groupTurnsByExtractionScope, bufferTurnsEqual } from "../buffer-turn-he
 import { ingestReplayBatchBuffered } from "./turn-ingestion-buffered.js";
 import { ExtractionDrain } from "./extraction-drain.js";
 import { skipClaimedSession } from "./buffer-drain-gate.js";
-import { queueBufferedCaptureScopeGroups, type CaptureScopeGroupQueueOptions, type ExtractionTaskExecutionContext } from "./extraction-task-queueing.js";
+import { createPendingScopeTask, fanOutPendingSettlers, firePendingDurableCommits, PendingScopeRegistry, queueBufferedCaptureScopeGroups, pendingScopeKey, type CaptureScopeGroupQueueOptions, type ExtractionTaskExecutionContext, type PendingScopeTask } from "./extraction-task-queueing.js";
 import { automaticSnapshotSharingEligible, ExtractionSnapshotSharingRegistry, materializeChain, type SnapshotChain } from "./extraction-queue-snapshot-sharing.js";
 import { resolveScopeProfilePlan, type ResolvedScopeProfilePlan, hasExplicitNamespacePolicy } from "../namespaces/scope-profiles.js";
 import { resolveCodingNamespaceOverlay, combineNamespaces } from "../coding/coding-namespace.js";
@@ -159,6 +159,13 @@ export class TurnIngestionCoordinator {
   private readonly drain: ExtractionDrain; // chunked trigger-drain (extraction-drain.ts)
   /** Queued automatic-snapshot chains: bounded-queue retention via structural sharing. */
   readonly snapshotSharing = new ExtractionSnapshotSharingRegistry();
+  /**
+   * Unstarted automatic tasks later same-scope enqueues fold into (#3701):
+   * keyed by scope + execution signature, an entry leaves the map when its
+   * task starts (its window freezes) or settles early. Claim-backed
+   * contexts, replay, import, and force-flush are never registered here.
+   */
+  private readonly pendingScopes = new PendingScopeRegistry();
   constructor(private readonly deps: TurnIngestionDeps) {
     this.drain = new ExtractionDrain(deps);
   }
@@ -773,17 +780,42 @@ export class TurnIngestionCoordinator {
         abortHandler = undefined;
       }
     };
-    const settleTask = (
-      error?: unknown,
-      result?: ExtractionRunResult,
-    ): boolean => {
+    // #3701: same-scope automatic enqueues fold into one unstarted pending
+    // task — declared before settleTask so an early settle fans out correctly.
+    const coalesceKey =
+      automaticSnapshotSharingEligible(options) && turnsToExtract.length > 0
+        ? pendingScopeKey(bufferKey, reason, options, turnsToExtract)
+        : undefined;
+    let pendingScope: PendingScopeTask | undefined;
+    // Folded callers still waiting on the pending task's run outcome.
+    const foldedWaiting = (): boolean =>
+      pendingScope !== undefined && pendingScope.settlers.length > 0;
+    const fanOutFolded = (cause?: unknown, result?: ExtractionRunResult): void => {
+      if (pendingScope !== undefined) fanOutPendingSettlers(pendingScope, cause, result);
+    };
+    const settleTask = (cause?: unknown, result?: ExtractionRunResult): boolean => {
       if (settled) return false;
       settled = true;
       clearQueueWaitTimer();
       clearAbortListener();
-      options.onTaskSettled?.(error, result);
+      // #3701: free the coalesce slot ONLY while this task still owns it (a
+      // started task already released the key; a successor may have re-
+      // registered it). On an ERROR settle with folded callers waiting the
+      // slot stays open: the queued entry still extracts their union — the
+      // leader's abort/deadline is its own, never theirs.
+      if (pendingScope !== undefined && coalesceKey !== undefined && (cause === undefined || !foldedWaiting())) {
+        this.pendingScopes.releaseOwned(coalesceKey, pendingScope);
+      }
+      if (pendingScope !== undefined && cause === undefined) fanOutFolded(undefined, result);
+      options.onTaskSettled?.(cause, result);
       exit.settled();
       return true;
+    };
+    // The run's outcome goes to whoever still waits on it.
+    const deliverTaskOutcome = (cause?: unknown, result?: ExtractionRunResult): boolean => {
+      if (settleTask(cause, result)) return true;
+      fanOutFolded(cause, result);
+      return false;
     };
     if (options.abortSignal) {
       const signal = options.abortSignal;
@@ -816,6 +848,23 @@ export class TurnIngestionCoordinator {
     }
     if (settled) return;
     const preemptable = options.preemptable === true && options.preemptRunning !== true;
+    // #3701: an unstarted same-scope task absorbs this call's window instead
+    // of growing the FIFO — turns move into the pending task's set (never
+    // dropped, scopes never mix), this caller's settle forwards to the task's.
+    const folded =
+      coalesceKey !== undefined ? this.pendingScopes.pending(coalesceKey) : undefined;
+    if (folded !== undefined) {
+      for (const turn of turnsToExtract) {
+        if (folded.covered.addIfAbsent(turn)) folded.extras.push(turn);
+      }
+      folded.settlers.push(settleTask);
+      if (options.onDurableCommit) folded.durableCommits.push(options.onDurableCommit);
+      return;
+    }
+    if (coalesceKey !== undefined) {
+      pendingScope = createPendingScopeTask(turnsToExtract);
+      this.pendingScopes.register(coalesceKey, pendingScope);
+    }
     const sharingNode =
       automaticSnapshotSharingEligible(options) && turnsToExtract.length > 0
         ? this.snapshotSharing.admit(bufferKey, turnsToExtract)
@@ -823,19 +872,31 @@ export class TurnIngestionCoordinator {
     // Discriminated source so the task closure never captures the caller's
     // snapshot array when sharing: a textual reference would retain every
     // overlapping copy and defeat the bound.
-    const queuedTurnsSource: { chain: SnapshotChain } | { direct: BufferTurn[] } =
-      sharingNode ? { chain: sharingNode } : { direct: turnsToExtract };
+    const queuedTurnsSource: { chain: SnapshotChain; extras?: BufferTurn[] } | { direct: BufferTurn[] } =
+      sharingNode ? { chain: sharingNode, extras: pendingScope?.extras } : { direct: turnsToExtract };
     const accepted = this.deps.extractionQueueCoordinator.enqueue(async (preemptHandle) => {
       exit.start();
+      // #3701: a started task's window is frozen — later same-scope turns
+      // need a subsequent pass of their own. Ownership-guarded like the
+      // settle path.
+      if (pendingScope !== undefined && coalesceKey !== undefined) {
+        this.pendingScopes.releaseOwned(coalesceKey, pendingScope);
+      }
       try {
-        await this.deps.extractionQueueCoordinator.runPreemptable(preemptHandle, preemptable, options.abortSignal, async (abortSignal) => {
-      if (settled) return;
+        // Folded callers' turns ride this entry even when the leader is
+        // gone — the leader's own abort must not kill work it no longer owns.
+        await this.deps.extractionQueueCoordinator.runPreemptable(preemptHandle, preemptable,
+          foldedWaiting() ? undefined : options.abortSignal, async (abortSignal) => {
+      // A leader that already settled leaves the entry to its folded
+      // callers: return only when nobody waits on this run.
+      if (settled && !foldedWaiting()) return;
       if (
+        !settled &&
         typeof extractionDeadlineMs === "number" &&
         extractionDeadlineMs <= Date.now()
       ) {
         settleTask(new ExtractionDeadlineError("queue_wait"));
-        return;
+        if (!foldedWaiting()) return;
       }
       clearQueueWaitTimer();
       // Execution-time claim recheck (review round): the scheduler's
@@ -847,7 +908,7 @@ export class TurnIngestionCoordinator {
       // claim-backed buffer and bypass this gate by construction.
       if (
         options.execution === undefined &&
-        skipClaimedSession(this.deps.buffer, bufferKey, (result) => settleTask(undefined, result))
+        skipClaimedSession(this.deps.buffer, bufferKey, (result) => deliverTaskOutcome(undefined, result))
       ) return;
       try {
         // #3251 shared execution boundary for accepted captures (trigger and
@@ -857,7 +918,7 @@ export class TurnIngestionCoordinator {
         // WITHOUT clearing, and the plan is never retargeted.
         let effectiveTurns =
           "chain" in queuedTurnsSource
-            ? materializeChain(queuedTurnsSource.chain)
+            ? materializeChain(queuedTurnsSource.chain).concat(queuedTurnsSource.extras ?? [])
             : queuedTurnsSource.direct;
         let effectiveScopePlan = options.scopeProfileWritePlan;
         const executionBuffer = options.execution?.buffer;
@@ -866,7 +927,7 @@ export class TurnIngestionCoordinator {
             .getTurns(bufferKey)
             .filter((live) => effectiveTurns.some((snapshotted) => bufferTurnsEqual(live, snapshotted)));
           if (liveTurns.length === 0) {
-            settleTask(undefined, {
+            deliverTaskOutcome(undefined, {
               status: "skipped",
               reason: "already_drained",
               persistedCount: 0,
@@ -895,8 +956,8 @@ export class TurnIngestionCoordinator {
             pinnedNamespace !== this.deps.config.defaultNamespace
           ) {
             const err = policySkipError("pinned_namespace_unavailable");
-            if (err) { settleTask(err); return; }
-            settleTask(undefined, {
+            if (err) { deliverTaskOutcome(err); return; }
+            deliverTaskOutcome(undefined, {
               status: "skipped",
               reason: "pinned_namespace_unavailable",
               persistedCount: 0,
@@ -936,8 +997,8 @@ export class TurnIngestionCoordinator {
                 : canWriteNamespace(principal, pinnedNamespace, this.deps.config);
             if (!writeAuthorized) {
               const err = policySkipError("namespace_write_revoked");
-              if (err) { settleTask(err); return; }
-              settleTask(undefined, {
+              if (err) { deliverTaskOutcome(err); return; }
+              deliverTaskOutcome(undefined, {
                 status: "skipped",
                 reason: "namespace_write_revoked",
                 persistedCount: 0,
@@ -971,8 +1032,8 @@ export class TurnIngestionCoordinator {
               fresh.writeNamespace === effectiveScopePlan.writeNamespace;
             if (!identityHolds) {
               const err = policySkipError("scope_profile_revoked");
-              if (err) { settleTask(err); return; }
-              settleTask(undefined, {
+              if (err) { deliverTaskOutcome(err); return; }
+              deliverTaskOutcome(undefined, {
                 status: "skipped",
                 reason: "scope_profile_revoked",
                 persistedCount: 0,
@@ -989,8 +1050,12 @@ export class TurnIngestionCoordinator {
           clearMatchingTurns: options.clearMatchingTurns === true,
           skipCharThreshold: options.skipCharThreshold ?? false,
           skipUserTurnThreshold: options.skipUserTurnThreshold ?? false,
-          deadlineMs: extractionDeadlineMs,
+          // A dead leader's deadline must not bound the folded callers' run.
+          deadlineMs: settled ? undefined : extractionDeadlineMs,
           bufferKey,
+          // Folded callers' commits fire only after the WHOLE window
+          // persists — their folded extras land in the tail chunks, so a
+          // per-chunk commit would report them durable too early.
           onDurableCommit: options.onDurableCommit,
           onBeforePersist: () => preemptHandle?.disarm(),
           abortSignal,
@@ -1000,11 +1065,15 @@ export class TurnIngestionCoordinator {
           scopeProfileWritePlan: effectiveScopePlan,
           forceExtractionAttempt: options.forceExtractionAttempt === true,
         }, preemptable, preemptHandle);
-        settleTask(undefined, result);
+        // A completed run committed the WHOLE union window (skipped/failed fire nothing).
+        if (pendingScope !== undefined && result.status === "completed") {
+          firePendingDurableCommits(pendingScope);
+        }
+        deliverTaskOutcome(undefined, result);
       } catch (err) {
         const reason = abortSignal.reason;
         const settledError = reason instanceof Error && isPreemptedExtraction(reason) ? reason : err;
-        if (settleTask(settledError)) {
+        if (deliverTaskOutcome(settledError)) {
           throw settledError;
         }
       }
@@ -1022,7 +1091,13 @@ export class TurnIngestionCoordinator {
     });
     if (!accepted) {
       if (sharingNode) this.snapshotSharing.release(sharingNode);
-      settleTask(new Error("extraction queue is stopped"));
+      const stoppedError = new Error("extraction queue is stopped");
+      settleTask(stoppedError);
+      // No entry exists to extract the union — settle folded callers now.
+      if (pendingScope !== undefined && coalesceKey !== undefined) {
+        this.pendingScopes.releaseOwned(coalesceKey, pendingScope);
+        fanOutFolded(stoppedError);
+      }
       exit.report();
       return;
     }

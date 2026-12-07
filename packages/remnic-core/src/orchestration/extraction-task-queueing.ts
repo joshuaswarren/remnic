@@ -5,11 +5,13 @@
  */
 
 import type { SmartBuffer } from "../buffer.js";
-import { groupTurnsByExtractionScope } from "../buffer-turn-helpers.js";
+import { groupTurnsByExtractionScope, scopeProfilePlanIdentity } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
 import type { ResolvedScopeProfilePlan } from "../namespaces/scope-profiles.js";
 import type { BufferTurn, CodingContext } from "../types.js";
 import type { ExtractionDrain } from "./extraction-drain.js";
+import { createTurnRepresentationIndex, scopeClassKey, type TurnRepresentationIndex } from "./extraction-queue-snapshot-sharing.js";
+import type { ExtractionRunResult } from "./extraction-run.js";
 import type { TurnIngestionDeps } from "./turn-ingestion.js";
 
 /**
@@ -28,6 +30,136 @@ export interface ExtractionTaskExecutionContext {
    * no-drop backlog policy).
    */
   drain: ExtractionDrain;
+}
+
+/**
+ * An unstarted queued task that later same-scope enqueues fold into
+ * (issue #3701). The task's chain snapshot is admitted at enqueue as usual;
+ * folded turns live in `extras` so the queued closure extracts the UNION of
+ * every folded window — turns are moved, never dropped. Each folded
+ * caller's own abort/deadline still settles its own promise early, and the
+ * pending task's settlement fans out to every folded caller.
+ */
+export interface PendingScopeTask {
+  /** Turns folded in after the chain snapshot was admitted. */
+  extras: BufferTurn[];
+  /** Union window membership index (initial snapshot + extras) — merge dedupe probes this. */
+  covered: TurnRepresentationIndex;
+  /** Folded callers' settle paths, invoked with the pending task's settlement. */
+  settlers: Array<(cause?: unknown, result?: ExtractionRunResult) => void>;
+  /** Folded callers' durable-commit callbacks, fired on the task's commit. */
+  durableCommits: Array<() => void>;
+}
+
+export function createPendingScopeTask(turns: readonly BufferTurn[]): PendingScopeTask {
+  return {
+    extras: [],
+    covered: createTurnRepresentationIndex(turns),
+    settlers: [],
+    durableCommits: [],
+  };
+}
+
+/**
+ * Coalesce slots (#3701): one unstarted queued task per enqueue-coalesce
+ * key. A task removes its slot when it starts (window frozen) or settles
+ * (unless folded callers still wait — the queued entry then extracts the
+ * union on their behalf, so the slot stays open for more folds). Deletes
+ * are ownership-guarded so a settle/late-start can never remove a
+ * successor's fresh registration under the same key.
+ */
+export class PendingScopeRegistry {
+  private readonly tasks = new Map<string, PendingScopeTask>();
+
+  /** The record later same-scope enqueues fold into, when one is pending. */
+  pending(key: string): PendingScopeTask | undefined {
+    return this.tasks.get(key);
+  }
+
+  register(key: string, record: PendingScopeTask): void {
+    this.tasks.set(key, record);
+  }
+
+  /** Delete the slot ONLY while `record` still owns it. */
+  releaseOwned(key: string, record: PendingScopeTask): boolean {
+    if (this.tasks.get(key) !== record) return false;
+    this.tasks.delete(key);
+    return true;
+  }
+}
+
+/**
+ * Invoke + drain the record's folded settlers with one shared outcome.
+ * splice() empties the list so a second delivery path cannot double-settle.
+ */
+export function fanOutPendingSettlers(
+  record: PendingScopeTask,
+  cause: unknown,
+  result?: ExtractionRunResult,
+): void {
+  for (const settler of record.settlers.splice(0)) {
+    try {
+      settler(cause, result);
+    } catch (settlerError) {
+      log.error(`coalesced extraction settler failed: ${settlerError}`);
+    }
+  }
+}
+
+/**
+ * Invoke + drain the record's folded durable-commit callbacks once the
+ * WHOLE union window persists — folded extras land in the tail chunks, so
+ * a per-chunk commit would report them durable too early.
+ */
+export function firePendingDurableCommits(record: PendingScopeTask): void {
+  for (const callback of record.durableCommits.splice(0)) {
+    try {
+      callback();
+    } catch (commitError) {
+      log.error(`coalesced extraction durable-commit callback failed: ${commitError}`);
+    }
+  }
+}
+
+/** Option surface of `queueBufferedExtraction` that shapes task execution. */
+export interface PendingScopeKeyOptions {
+  clearBufferAfterExtraction?: boolean;
+  clearMatchingTurns?: boolean;
+  skipCharThreshold?: boolean;
+  skipUserTurnThreshold?: boolean;
+  skipDedupeCheck?: boolean;
+  writeNamespaceOverride?: string;
+  principalOverride?: string;
+  scopeProfileWritePlan?: ResolvedScopeProfilePlan | null;
+}
+
+/**
+ * Enqueue-coalesce key for one pending task (#3701): same buffer scope,
+ * same reason, and an identical execution signature. The per-turn scope
+ * classes of the WHOLE incoming window go in the key so distinct scope
+ * pins can never fold into one task.
+ */
+export function pendingScopeKey(
+  bufferKey: string,
+  reason: "trigger_mode" | "heartbeat_observer",
+  options: PendingScopeKeyOptions,
+  turns: readonly BufferTurn[],
+): string {
+  const classes = new Set<string>();
+  for (const turn of turns) classes.add(scopeClassKey(turn));
+  return [
+    bufferKey,
+    reason,
+    String(options.clearBufferAfterExtraction ?? true),
+    String(options.clearMatchingTurns === true),
+    String(options.skipCharThreshold === true),
+    String(options.skipUserTurnThreshold === true),
+    String(options.skipDedupeCheck === true),
+    options.writeNamespaceOverride ?? "",
+    options.principalOverride ?? "",
+    scopeProfilePlanIdentity(options.scopeProfileWritePlan),
+    [...classes].sort().join("\u0001"),
+  ].join("\u0000");
 }
 
 /** Queue options the capture-scope grouping forwards to the coordinator. */

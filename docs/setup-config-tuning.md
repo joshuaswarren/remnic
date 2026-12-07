@@ -459,6 +459,7 @@ Reliability / load:
   - `extractionRetryMaxBackoffMs: 21600000` — 6h cap on any backoff interval.
   - `extractionRetryJitterRatio: 0.2` — ±20% jitter so retries don't synchronize.
   - `extractionParseEmptyMaxAttempts: 3` — after 3 unparseable responses a fingerprint is long-parked (never marked processed).
+  - `extractionProviderPermanentMaxAttempts: 3` — after 3 terminal input-refusals (400/413/422) a fingerprint is dead-lettered: recovery copy saved, marked processed, never retried again.
   - `extractionBreakerFailureThreshold: 5` — consecutive provider failures before the process-level breaker opens and short-circuits extraction for all sessions. A 401/403/"no models configured" opens it immediately.
   - `extractionBreakerCooldownMs: 300000` / `extractionBreakerAuthCooldownMs: 1800000` — breaker open cooldown for transient (5m) vs auth/config (30m) failures. After cooldown a half-open probe closes the breaker on one success and clears retry state. Watch `openclaw remnic doctor` (the `extraction-resilience` check) for a breaker stuck `open` or `auth_config` errors.
 - Trigger-drain stall protection (oversized buffer windows):

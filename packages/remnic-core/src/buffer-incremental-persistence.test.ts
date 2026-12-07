@@ -232,6 +232,29 @@ test("retained turns survive the per-session persist", async () => {
   assert.equal(record?.entry.retainedTurns?.[0]?.content, "alpha");
 });
 
+test("retained-only dead-letter clear persists the removal on session-capable storage (#3757)", async () => {
+  const retained = makeTurn("thread-a", "judge-deferred copy");
+  const storage = new IncrementalStorage({
+    turns: [],
+    lastExtractionAt: null,
+    extractionCount: 0,
+    entries: {
+      "thread-a": { turns: [], retainedTurns: [retained], lastExtractionAt: null, extractionCount: 0 },
+    },
+  });
+  const buffer = new SmartBuffer(parseConfig({ triggerMode: "every_n", bufferMaxTurns: 100 }), storage);
+
+  // The window contains only the retained copy — no live turn matches. The
+  // removal must still mark the session dirty: per-session persist writes
+  // only dirty keys, so a silent in-memory drop would resurrect the copies
+  // on restart and re-poison the next extraction window.
+  await buffer.clearAfterExtraction("thread-a", [retained], { dropRetainedTurns: true });
+
+  const record = storage.sessions.get("thread-a");
+  assert.ok(record, "retained-only removal never reached saveBufferSession — restart resurrects the copies");
+  assert.equal(record.entry.retainedTurns, undefined, "dropped retained copies must not be persisted");
+});
+
 test("buffer state survives a restart through per-session files", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "remnic-bufio-restart-"));
   try {

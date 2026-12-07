@@ -38,7 +38,7 @@
  */
 
 import type { BufferTurn } from "../types.js";
-import { bufferTurnsEqual, scopeProfilePlanIdentity } from "../buffer-turn-helpers.js";
+import { bufferTurnIdentityKey, bufferTurnsEqual, scopeProfilePlanIdentity } from "../buffer-turn-helpers.js";
 
 /** Option surface of `queueBufferedExtraction` relevant to eligibility. */
 export interface AutomaticSharingOptions {
@@ -74,8 +74,57 @@ export function turnRepresentationEquivalent(left: BufferTurn, right: BufferTurn
   );
 }
 
+/**
+ * Bucket key for `turnRepresentationEquivalent` (#3701 fold index):
+ * `bufferTurnIdentityKey` covers the `bufferTurnsEqual` half exactly
+ * (injective — pinned by buffer-turn-helpers.test), and the scalar extras
+ * narrow further. Reference-compared fields collapse to presence
+ * sentinels, so a bucket CAN hold non-equivalent turns — membership still
+ * runs the strict comparator inside the bucket, never across the union.
+ */
+function turnRepresentationBucketKey(turn: BufferTurn): string {
+  return JSON.stringify([
+    bufferTurnIdentityKey(turn),
+    turn.extractionContextOnly === true,
+    turn.sourceFormat ?? "",
+    turn.parts === undefined ? 0 : 1,
+    turn.importProvenance === undefined ? 0 : 1,
+    turn.rawContent === undefined ? 0 : 1,
+  ]);
+}
+
+/**
+ * Membership index over `turnRepresentationEquivalent` classes (#3701):
+ * turns bucket by `turnRepresentationBucketKey` and compare strictly only
+ * inside their bucket. Probes and inserts are O(bucket) — expected O(1) —
+ * instead of the O(union) rescan the folded-enqueue path ran per turn.
+ */
+export interface TurnRepresentationIndex {
+  /** Index `turn` when no equivalent is present; returns whether it was added. */
+  addIfAbsent(turn: BufferTurn): boolean;
+}
+
+export function createTurnRepresentationIndex(turns: readonly BufferTurn[]): TurnRepresentationIndex {
+  const buckets = new Map<string, BufferTurn[]>();
+  const index: TurnRepresentationIndex = {
+    addIfAbsent(turn) {
+      const key = turnRepresentationBucketKey(turn);
+      const bucket = buckets.get(key);
+      if (bucket === undefined) {
+        buckets.set(key, [turn]);
+        return true;
+      }
+      if (bucket.some((indexed) => turnRepresentationEquivalent(indexed, turn))) return false;
+      bucket.push(turn);
+      return true;
+    },
+  };
+  for (const turn of turns) index.addIfAbsent(turn);
+  return index;
+}
+
 /** Scope-class bucket key, the same composite `groupTurnsByExtractionScope` uses. */
-function scopeClassKey(turn: BufferTurn): string {
+export function scopeClassKey(turn: BufferTurn): string {
   return [
     turn.writeNamespaceOverride ?? "",
     turn.principalOverride ?? "",

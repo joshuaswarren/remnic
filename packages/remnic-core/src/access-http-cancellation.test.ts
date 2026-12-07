@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { request as httpRequest } from "node:http";
 import test from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
 
 import { EngramAccessHttpServer } from "./access-http.js";
 import { EngramAccessService, type EngramAccessRecallRequest } from "./access-service.js";
@@ -8,6 +12,9 @@ import {
   type RecallCoordinatorHost,
   withRecallConcurrency,
 } from "./access-recall-concurrency.js";
+import { parseConfig } from "./config.js";
+import { Orchestrator } from "./orchestrator.js";
+import { clearWearableConnectors, registerWearableConnector } from "./wearables/registry.js";
 
 function deferred<T = void>(): {
   promise: Promise<T>;
@@ -93,6 +100,82 @@ test("HTTP recall aborts in-flight work when the client disconnects", async () =
   } finally {
     forceRelease.resolve();
     await server.stop();
+  }
+});
+
+test("disconnecting a wearable sync cancels the provider fetch and leaves the daemon usable", async () => {
+  const memoryDir = await mkdtemp(join(tmpdir(), "remnic-http-wearable-abort-"));
+  const source = "canceltest";
+  const started = deferred();
+  const cancelled = deferred();
+  const release = deferred();
+  let attempts = 0;
+  registerWearableConnector({
+    id: source,
+    displayName: "Test wearable",
+    factory: () => ({
+      id: source,
+      displayName: "Test wearable",
+      verifyAuth: async () => ({ ok: true }),
+      fetchConversations: async ({ signal }) => {
+        if (++attempts === 1) {
+          started.resolve();
+          const aborted = deferred();
+          signal?.addEventListener("abort", () => {
+            cancelled.resolve();
+            aborted.reject(signal.reason);
+          }, { once: true });
+          await Promise.race([release.promise, aborted.promise]);
+        }
+        return { conversations: [], nextCursor: null };
+      },
+    }),
+  });
+  const orchestrator = new Orchestrator(parseConfig({
+    memoryDir,
+    workspaceDir: join(memoryDir, "workspace"),
+    qmdEnabled: false,
+    wearables: { enabled: true, autoSyncEnabled: false, sources: { [source]: { enabled: true, memoryMode: "off" } } },
+  }));
+  const server = new EngramAccessHttpServer({
+    service: new EngramAccessService(orchestrator),
+    port: 0,
+    authToken: "test-token",
+    adminConsoleEnabled: false,
+  });
+  const status = await server.start();
+  const headers = { authorization: "Bearer test-token", "content-type": "application/json" };
+  const body = JSON.stringify({ source, date: "2026-06-11" });
+  const client = httpRequest({
+    hostname: "127.0.0.1",
+    port: status.port,
+    path: "/engram/v1/wearables/sync",
+    method: "POST",
+    headers,
+  });
+  client.on("error", () => {});
+  try {
+    client.end(body);
+    await waitFor(started.promise);
+    client.destroy();
+    await waitFor(cancelled.promise);
+
+    const response = await fetch(`http://127.0.0.1:${status.port}/remnic/v1/wearables/sync`, {
+      method: "POST", headers, body, signal: AbortSignal.timeout(2_000),
+    });
+    assert.equal(response.status, 200);
+    const { summaries } = z.object({
+      summaries: z.array(z.object({ source: z.string(), days: z.array(z.string()) })),
+    }).parse(await response.json());
+    assert.deepEqual(summaries, [{ source, days: ["2026-06-11"] }]);
+    assert.equal(attempts, 2);
+  } finally {
+    client.destroy();
+    release.resolve();
+    await server.stop();
+    await orchestrator.destroy();
+    clearWearableConnectors();
+    await rm(memoryDir, { recursive: true, force: true });
   }
 });
 

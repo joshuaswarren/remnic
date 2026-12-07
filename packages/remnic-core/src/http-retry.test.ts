@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import {
   ConnectorApiError,
@@ -120,6 +121,41 @@ test("a caller abort mid-flight rethrows the raw error without retrying", async 
   await finished;
   assert.equal(calls, 1);
 });
+
+for (const failure of ["network", "rate limit"]) {
+  test(`a caller abort interrupts ${failure} backoff`, async () => {
+    const controller = new AbortController();
+    const reason = new Error("caller disconnected");
+    const started = Promise.withResolvers<void>();
+    const delay = Promise.withResolvers<void>();
+    const { fetchImpl, calls } = scriptFetch([
+      () => failure === "network" ? Promise.reject(new Error("network")) : jsonResponse({}, 429),
+    ]);
+    const pending = retryingFetch("https://api.example.invalid", {
+      fetchImpl,
+      signal: controller.signal,
+      sleep: () => {
+        started.resolve();
+        return delay.promise;
+      },
+      networkError: () => new ConnectorApiError("network"),
+      retryableError: (response) => new ConnectorApiError("retry", response.status),
+    });
+    const finished = assert.rejects(pending, (err) => err === reason);
+    try {
+      await started.promise;
+      controller.abort(reason);
+      assert.equal(
+        await Promise.race([finished.then(() => "aborted"), setImmediate("waiting")]),
+        "aborted",
+      );
+      assert.equal(calls(), 1);
+    } finally {
+      delay.resolve();
+      await finished;
+    }
+  });
+}
 
 test("Retry-After seconds and HTTP-date override the exponential backoff, capped", async () => {
   const sleeps: number[] = [];

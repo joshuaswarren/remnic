@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v10.0.200] — 2026-12-07
+
+### Fixed
+
+- Direct consolidation uses the configured output-token budget instead of a fixed 4096, matching the gateway route (#3761).
+
+## [v10.0.197] — 2026-12-06
+
+### Fixed
+
+- QMD startup warmup queries the configured hot collection.
+
 ## [v10.0.163] — 2026-11-21
 
 ### Performance

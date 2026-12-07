@@ -42,6 +42,20 @@ function fail(message) {
   process.exit(2);
 }
 
+// Operator-facing messages must never echo credentials or raw input: mask
+// userinfo, drop path/query/fragment, and log protocol+hostname only. Even an
+// unparseable URL is reduced to scheme + <unparseable> so raw input — which
+// may carry secrets — never reaches stderr or the JSON-RPC error envelope.
+function redactUrl(raw) {
+  try {
+    const u = new URL(raw);
+    return `${u.protocol}//${u.hostname}${u.port ? `:${u.port}` : ""}`;
+  } catch {
+    const scheme = /^\s*([a-z][a-z0-9+.-]*):/i.exec(String(raw));
+    return scheme ? `${scheme[1]}://<unparseable>` : "<unparseable URL>";
+  }
+}
+
 const daemonUrl =
   envOrEmpty("REMNIC_PLUGIN_DAEMON_URL") ||
   envOrEmpty("REMNIC_DAEMON_URL") ||
@@ -52,12 +66,12 @@ let parsed;
 try {
   parsed = new URL(daemonUrl);
 } catch {
-  fail(`daemon URL is not parseable: ${daemonUrl}. Fix REMNIC_PLUGIN_DAEMON_URL / REMNIC_DAEMON_URL or unset it to use the default ${URL_DEFAULT}.`);
+  fail(`daemon URL is not parseable: ${redactUrl(daemonUrl)}. Fix REMNIC_PLUGIN_DAEMON_URL / REMNIC_DAEMON_URL or unset it to use the default ${URL_DEFAULT}.`);
 }
 
 if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
   fail(
-    `daemon URL ${daemonUrl} uses unsupported protocol ${parsed.protocol} (expected http: or https:); ` +
+    `daemon URL ${redactUrl(daemonUrl)} uses unsupported protocol ${parsed.protocol} (expected http: or https:); ` +
       "mcp-server-stdio only supports http: and https: protocols. " +
       "Use https:// or a loopback http:// address."
   );
@@ -72,7 +86,7 @@ const allowCleartextHttp = envOrEmpty("REMNIC_MCP_ALLOW_CLEARTEXT_HTTP") === "1"
 if (parsed.protocol === "http:" && !isLoopbackHostname(parsed.hostname)) {
   if (!allowCleartextHttp) {
     fail(
-      `daemon URL ${daemonUrl} uses plain http:// to a non-loopback host (${parsed.hostname}); ` +
+      `daemon URL ${redactUrl(daemonUrl)} uses plain http:// to a non-loopback host (${parsed.hostname}); ` +
         "mcp-server-stdio will refuse to start because the bearer token would travel cleartext, " +
         "leaving the remember/recall MCP tools dead after an otherwise green install. " +
         "Use https:// or a loopback address (http://localhost / http://127.0.0.x), " +
@@ -80,7 +94,7 @@ if (parsed.protocol === "http:" && !isLoopbackHostname(parsed.hostname)) {
     );
   }
   process.stderr.write(
-    `remnic-agy install-preflight: WARNING: daemon URL ${daemonUrl} uses plain http:// to a non-loopback host (${parsed.hostname}); ` +
+    `remnic-agy install-preflight: WARNING: daemon URL ${redactUrl(daemonUrl)} uses plain http:// to a non-loopback host (${parsed.hostname}); ` +
       "the bearer token travels cleartext because REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 is set.\n"
   );
 }
