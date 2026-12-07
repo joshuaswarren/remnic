@@ -12,12 +12,15 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { parseConfig } from "@remnic/core/config";
 import { buildEntityRecallSection } from "@remnic/core/entity-retrieval";
 import { StorageManager } from "@remnic/core/storage";
 import type { PluginConfig } from "@remnic/core/types";
 import {
+  dropEntityMentionIndexCache,
+  persistedMentionIndexCachedFilesForTest,
+  readPersistedEntityMentionIndex,
   setPersistedMentionIndexReadObserverForTest,
   settleEntityMentionIndex,
 } from "../packages/remnic-core/src/entity-mention-index-cache.js";
@@ -149,5 +152,64 @@ test("the persisted mention index stays JSON.stringify(index, null, 2) plus a ne
     assert.equal(raw, JSON.stringify(parsed, null, 2) + "\n");
   } finally {
     await removeHarness(memoryDir, workspaceDir);
+  }
+});
+
+test("an index invalidated during its load does not short-circuit the recall (#3752 review)", async () => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-3752-recheck");
+  const originalReadAllEntityFiles = storage.readAllEntityFiles.bind(storage);
+  try {
+    await seed(storage);
+    await recall(config, storage, QUERY);
+    await settleEntityMentionIndex();
+    let invalidated = false;
+    setPersistedMentionIndexReadObserverForTest(() => {
+      if (invalidated) return;
+      invalidated = true;
+      dropEntityMentionIndexCache();
+    });
+    let entityScans = 0;
+    storage.readAllEntityFiles = async (...args) => {
+      entityScans += 1;
+      return originalReadAllEntityFiles(...args);
+    };
+
+    // Names no entity, so a usable persisted index would answer "absent" without a scan.
+    await recall(config, storage, "what should I pack for the weekend");
+
+    assert.equal(invalidated, true, "the persisted index load should have started");
+    assert.ok(entityScans > 0, "an index invalidated mid-load was used for the negative shortcut");
+  } finally {
+    storage.readAllEntityFiles = originalReadAllEntityFiles;
+    await removeHarness(memoryDir, workspaceDir);
+  }
+});
+
+test("cached persisted indexes stay bounded across many storage roots (#3752 review)", async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), "remnic-3752-bound-"));
+  const parse = (raw: string): { root: number } | null => JSON.parse(raw);
+  const summarize = () => ({ digest: "d", key: "k" });
+  try {
+    const roots: string[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      const root = path.join(base, `root-${i}`);
+      await mkdir(path.join(root, "state"), { recursive: true });
+      await writeFile(path.join(root, "state", "entity-mention-index.json"), JSON.stringify({ root: i }));
+      roots.push(root);
+    }
+    for (const root of roots) await readPersistedEntityMentionIndex(root, parse, summarize);
+    assert.ok(
+      persistedMentionIndexCachedFilesForTest().length < roots.length,
+      `every root stayed resident: ${persistedMentionIndexCachedFilesForTest().length}`,
+    );
+
+    const counter = countPersistedReads(roots[0]!);
+    const again = await readPersistedEntityMentionIndex(roots[0]!, parse, summarize);
+    assert.equal(again?.index.root, 0);
+    assert.equal(counter.reads(), 1, "the oldest root should have been evicted and re-read");
+  } finally {
+    setPersistedMentionIndexReadObserverForTest(undefined);
+    dropEntityMentionIndexCache();
+    await rm(base, { recursive: true, force: true, maxRetries: 5 });
   }
 });

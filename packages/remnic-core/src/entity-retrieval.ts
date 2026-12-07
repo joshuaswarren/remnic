@@ -347,7 +347,9 @@ async function readCurrentPersistedEntityIndex(
   // Cheap generation gate first: an unreadable index is never worth loading.
   if (!entityMentionPersistedIndexReadable(storage.dir)) return null;
   const index = (await readEntityIndexState(storage, abortSignal))?.index;
-  if (!index || index.entityStatusVersion !== storage.getMemoryStatusVersion()) {
+  // Recheck after the load: a cache clear during the read must not let an
+  // invalidated index answer the negative-mention shortcut.
+  if (!entityMentionPersistedIndexReadable(storage.dir) || !index || index.entityStatusVersion !== storage.getMemoryStatusVersion()) {
     return null;
   }
   return index;

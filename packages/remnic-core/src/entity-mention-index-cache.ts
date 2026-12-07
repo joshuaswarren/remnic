@@ -111,7 +111,7 @@ function dirsInScope(scopeKey: string): string[] {
 }
 
 function persistedMentionIndexFiles(scopeKey: string): string[] {
-  return dirsInScope(scopeKey).map((dir) => path.join(dir, "state", "entity-mention-index.json"));
+  return dirsInScope(scopeKey).map(persistedIndexFile);
 }
 
 function bumpScopeDirs(scopeKey: string): void {
@@ -157,8 +157,25 @@ type PersistedEntry = {
 const persistedByFile = new Map<string, PersistedEntry>();
 const persistedLoads = new Map<string, Promise<PersistedEntry | null>>();
 
+/** Test-only: the persisted index files currently held in memory. */
+export function persistedMentionIndexCachedFilesForTest(): string[] {
+  return [...persistedByFile.keys()];
+}
+
 function persistedIndexFile(dir: string): string {
   return path.join(resolveMentionDir(dir), "state", "entity-mention-index.json");
+}
+
+// Least-recently-used: a long-running process that touches many storage roots
+// keeps at most MAX_SLOTS parsed indexes, the same bound as `slots` (#3752 review).
+function rememberPersisted(file: string, entry: PersistedEntry): void {
+  persistedByFile.delete(file);
+  persistedByFile.set(file, entry);
+  while (persistedByFile.size > MAX_SLOTS) {
+    const oldest = persistedByFile.keys().next().value;
+    if (typeof oldest !== "string") break;
+    persistedByFile.delete(oldest);
+  }
 }
 
 function fileIdentity(st: Stats): PersistedFileIdentity {
@@ -186,7 +203,10 @@ async function loadPersistedEntry<T>(
     // The identity comes from the handle that is read, so it always matches the bytes parsed.
     const identity = fileIdentity(await handle.stat());
     const cached = persistedByFile.get(file);
-    if (cached?.loaded && sameFileIdentity(cached.identity, identity)) return cached;
+    if (cached?.loaded && sameFileIdentity(cached.identity, identity)) {
+      rememberPersisted(file, cached);
+      return cached;
+    }
     notePersistedMentionIndexRead(file);
     const index = parse(await handle.readFile("utf-8"));
     if (!index) {
@@ -195,7 +215,7 @@ async function loadPersistedEntry<T>(
     }
     const { digest, key } = summarize(index);
     const entry: PersistedEntry = { identity, key, loaded: { index, digest } };
-    persistedByFile.set(file, entry);
+    rememberPersisted(file, entry);
     return entry;
   } catch {
     persistedByFile.delete(file);
@@ -255,7 +275,7 @@ export async function writePersistedEntityMentionIndex(
     if (entityMentionCacheGeneration(resolved) !== generation) return;
     // Chunks go straight to the file, so no concatenated copy of the content is built.
     await writeFile(file, render(), "utf-8");
-    persistedByFile.set(file, { identity: fileIdentity(await stat(file)), key });
+    rememberPersisted(file, { identity: fileIdentity(await stat(file)), key });
   });
   persistTailByDir.set(resolved, run.then(() => undefined, () => undefined));
   await run;
@@ -312,6 +332,8 @@ function forgetScope(scopeKey: string, bumpPersisted = false): void {
     slot.again = false;
   }
   if (bumpPersisted) bumpScopeDirs(scopeKey);
+  // An evicted scope releases its parsed persisted indexes along with its slot.
+  for (const file of persistedMentionIndexFiles(scopeKey)) persistedByFile.delete(file);
   slots.delete(scopeKey);
   rebuildsByScope.delete(scopeKey);
 }
