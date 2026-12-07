@@ -43,6 +43,7 @@ import {
 } from "../memory-projection-format.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { commitPreparedFileAtomically } from "./atomic-file.js";
+import { settleProjectionJournal } from "./projection-journal.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 
@@ -1020,6 +1021,8 @@ export async function rebuildMemoryProjection(
 
   let backupPath: string | undefined;
   if (!dryRun) {
+    // Before the scoped reads below: they are readonly and cannot roll a hot journal back.
+    await settleProjectionJournal(outputPath);
     let nextCurrentRows = snapshot.currentRows;
     let nextTimelineRows = snapshot.timelineRows;
     let nextEntityMentionRows = snapshot.entityMentionRows;
