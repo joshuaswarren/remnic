@@ -30,6 +30,7 @@ import {
   type WearableStorageIo,
 } from "./service.js";
 import { ConnectorApiError } from "../http-retry.js";
+import { isAbortError } from "../abort-error.js";
 import { sealedWriteToLegacyArgs } from "../write-envelope.js";
 import { defaultWearablesConfig, defaultWearableSourceSettings } from "./config.js";
 import {
@@ -1765,6 +1766,51 @@ test("sync isolates a failing source and continues with the remaining sources", 
       ["alivesource"],
     );
     assert.deepEqual(summaries[0].days, ["2026-06-10"]);
+  } finally {
+    clearWearableConnectors();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sync rethrows abort errors instead of consuming them as source failures", async () => {
+  const { registerWearableConnector, clearWearableConnectors } = await import("./registry.js");
+  const dir = mkdtempSync(path.join(tmpdir(), "remnic-service-"));
+  try {
+    const aborted = new Error("stop");
+    aborted.name = "AbortError";
+    registerWearableConnector({
+      id: "abortsource",
+      displayName: "Abort Source",
+      factory: () => ({
+        id: "abortsource",
+        displayName: "Abort Source",
+        verifyAuth: async () => {
+          throw aborted;
+        },
+        fetchConversations: async () => {
+          throw aborted;
+        },
+      }),
+    });
+    const storage = makeStorage(dir);
+    const service = new WearablesService({
+      config: {
+        ...defaultWearablesConfig(),
+        enabled: true,
+        digestEnabled: false,
+        sources: {
+          abortsource: { ...defaultWearableSourceSettings(), enabled: true, memoryMode: "off" },
+        },
+      },
+      getStorage: async () => storage,
+      extract: null,
+      searchBackend: null,
+    });
+    // stop() cancellation must surface as an abort, not a provider
+    // failure — the scheduler's stopped guard relies on the rethrow.
+    await assert.rejects(service.sync({ date: "2026-06-10" }), (err: unknown) =>
+      isAbortError(err),
+    );
   } finally {
     clearWearableConnectors();
     rmSync(dir, { recursive: true, force: true });

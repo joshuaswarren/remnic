@@ -11,6 +11,7 @@ import {
   saveCorrectionsFile,
   compileCorrectionRule,
 } from "./corrections.js";
+import { isAbortError } from "../abort-error.js";
 import { describeErrorForOperator, WearablesInputError } from "./errors.js";
 import { inferMemoryStatus } from "../memory-lifecycle-ledger-utils.js";
 import { persistUnderFactDedupWindow } from "../orchestration/fact-dedup-window.js";
@@ -273,6 +274,16 @@ export class WearablesService {
     );
   }
 
+  /**
+   * How many sources a full (no `source` option) sync will attempt. The
+   * auto-sync scheduler compares this against the returned summaries to
+   * detect a partial pass: fewer summaries than enabled sources means
+   * at least one source failed and the deep-pass marker must stay open.
+   */
+  enabledSourceCount(): number {
+    return this.enabledSources().length;
+  }
+
   /** Status for every configured source (and connector availability). */
   async status(): Promise<{
     enabled: boolean;
@@ -438,12 +449,21 @@ export class WearablesService {
         );
       } catch (err) {
         // One provider being down (expired key, vendor API outage) must
-        // not stall every other wearable's sync for the tick.
+        // not stall every other wearable's sync for the tick. stop()
+        // cancellation is shutdown, not a provider failure — rethrow it
+        // so the scheduler's stopped guard sees it and the deep-pass
+        // marker never advances for an aborted tick.
+        if (isAbortError(err)) throw err;
         sourceFailures.push(`${sourceId}: ${describeErrorForOperator(err)}`);
         firstSourceError ??= err;
       }
     }
     if (sourceFailures.length > 0) {
+      const aggregate =
+        `wearables: ${sourceFailures.length}/${targets.length} wearable source(s) failed — ` +
+        sourceFailures.join("; ") +
+        (summaries.length > 0 ? " (continuing with the sources that succeeded)" : "");
+      log.warn(aggregate);
       if (summaries.length === 0) {
         throw (
           firstSourceError ??
@@ -452,9 +472,6 @@ export class WearablesService {
           )
         );
       }
-      log.warn(
-        `wearables: ${sourceFailures.length}/${targets.length} wearable source(s) failed — ${sourceFailures.join("; ")} (continuing with the sources that succeeded)`,
-      );
     }
     // Tail step (issue #1900): a wearable sync changed a day's audio, so fan out
     // the affected days to the injected build hook (wired to the meetings

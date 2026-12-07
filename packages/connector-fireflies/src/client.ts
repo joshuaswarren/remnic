@@ -102,8 +102,9 @@ export class FirefliesApiError extends ConnectorApiError {
   constructor(
     message: string,
     status?: number,
+    detail?: string,
   ) {
-    super(message, status);
+    super(message, status, detail);
     this.name = "FirefliesApiError";
   }
 }
@@ -236,5 +237,13 @@ function graphqlError(first: unknown): FirefliesApiError {
     code === "unauthenticated" ||
     code === "forbidden" ||
     /unauthor|forbidden|invalid.*(token|api key)|expired/i.test(message);
-  return new FirefliesApiError(`Fireflies GraphQL error: ${message}`, authLike ? 401 : undefined);
+  // The vendor's own message text stays in `detail` (never rendered to
+  // operators) — the operator-facing message is authored here so foreign
+  // response bodies never pass through the error surface (wFD review on
+  // PR #3771).
+  return new FirefliesApiError(
+    `Fireflies GraphQL error${code ? ` (${code})` : ""}`,
+    authLike ? 401 : undefined,
+    message,
+  );
 }

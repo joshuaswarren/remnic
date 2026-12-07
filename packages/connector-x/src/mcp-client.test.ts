@@ -127,11 +127,15 @@ test("402-in-tool-result (isError payload) maps to XCreditsDepletedError", async
   await assert.rejects(client.callTool("get_users_bookmarks", {}), XCreditsDepletedError);
 });
 
-test("JSON-RPC error surfaces as XMcpError with detail", async () => {
+test("JSON-RPC error surfaces as XMcpError with vendor text in detail", async () => {
   const { client } = makeClient([{ kind: "rpcError", message: "bad args" }]);
   await assert.rejects(client.callTool("t", {}), (err: unknown) => {
     assert.ok(err instanceof XMcpError);
-    assert.match(err.message, /bad args/);
+    // The operator-facing message is authored; the vendor's own text
+    // rides in `detail`, never in the rendered message.
+    assert.doesNotMatch(err.message, /bad args/);
+    assert.match(err.message, /JSON-RPC error/);
+    assert.equal(err.detail, "-32000: bad args");
     return true;
   });
 });
