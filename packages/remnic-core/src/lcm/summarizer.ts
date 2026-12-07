@@ -128,22 +128,19 @@ export class LcmSummarizer {
 
         const summary = await this.summarizeWithEscalation(combinedText, targetTokens);
 
-        const parentId = generateNodeId();
-        this.dag.insertNode({
-          id: parentId,
-          session_id: sessionId,
-          depth: depth + 1,
-          parent_id: null,
-          summary_text: summary.text,
-          token_count: estimateTokens(summary.text),
-          msg_start: batch[0].msg_start,
-          msg_end: batch[batch.length - 1].msg_end,
-          escalation: summary.escalation,
-        });
-
-        this.dag.setParent(
+        this.dag.insertNode(
+          {
+            id: generateNodeId(),
+            session_id: sessionId,
+            depth: depth + 1,
+            parent_id: null,
+            summary_text: summary.text,
+            token_count: estimateTokens(summary.text),
+            msg_start: batch[0].msg_start,
+            msg_end: batch[batch.length - 1].msg_end,
+            escalation: summary.escalation,
+          },
           batch.map((n) => n.id),
-          parentId,
         );
 
         totalCreated++;
