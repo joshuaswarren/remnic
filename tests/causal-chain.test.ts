@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -479,6 +479,19 @@ test("an index rebuild fails instead of returning an empty index when the edge f
   await writeFile(path.join(chainsDir, "edges"), "not a directory");
 
   await assert.rejects(readChainIndex(chainsDir), { code: "ENOTDIR" });
+});
+
+test("an index rebuild refuses a symlinked edges directory instead of importing its edges", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-chain-symlink-"));
+  const chainsDir = resolveChainsDir(memoryDir);
+  await recordAuthTrajectory(memoryDir);
+  await stitchFollowUp(memoryDir, "traj-new-a", "session-2");
+  const foreignEdges = path.join(memoryDir, "foreign-edges");
+  await rename(path.join(chainsDir, "edges"), foreignEdges);
+  await symlink(foreignEdges, path.join(chainsDir, "edges"));
+  await rm(path.join(chainsDir, "chain-index.json"));
+
+  await assert.rejects(readChainIndex(chainsDir), /symlinked edges directory/);
 });
 
 test("stitchCausalChain skips same-session trajectories", async () => {

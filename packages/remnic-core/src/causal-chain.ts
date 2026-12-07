@@ -6,8 +6,9 @@
  * another session. Persists edges in a graph index for later retrieval.
  */
 
+import type { Stats } from "node:fs";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 import { topicOverlapScore } from "./boxes.js";
 import { type CausalTrajectoryRecord, resolveCausalTrajectoryStoreDir } from "./causal-trajectory.js";
@@ -21,6 +22,7 @@ import {
 import { log } from "./logger.js";
 import { normalizeRecallTokens } from "./recall-tokenization.js";
 import { assertIsoRecordedAt, assertString, isRecord, recordStoreDay } from "./store-contract.js";
+import { isErrnoCode } from "./utils/errno.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -204,8 +206,20 @@ export async function writeChainIndex(chainsDir: string, index: CausalChainIndex
 
 async function rebuildChainIndexFromEdges(chainsDir: string): Promise<CausalChainIndex> {
   const index: CausalChainIndex = { outgoing: {}, incoming: {}, edges: {}, updatedAt: new Date().toISOString() };
+  const edgesDir = path.join(chainsDir, "edges");
+  let edgesStat: Stats;
+  try {
+    edgesStat = await lstat(edgesDir);
+  } catch (error) {
+    if (isErrnoCode(error, "ENOENT")) return index;
+    throw error;
+  }
+  // Rebuild only from this store's own edge files: a symlinked root could import another store's.
+  if (edgesStat.isSymbolicLink()) {
+    throw new Error("refusing to rebuild the causal chain index from a symlinked edges directory");
+  }
   // Strict: an unlistable edge directory must fail, not read as "no edges" and get overwritten.
-  const files = await listJsonFilesStrict(path.join(chainsDir, "edges"), { allowMissingDirectory: true });
+  const files = await listJsonFilesStrict(edgesDir);
   const edges: CausalEdge[] = [];
   for (const file of files) {
     try {
