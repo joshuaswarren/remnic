@@ -1,0 +1,15 @@
+{
+  "pytest": [
+    {
+      "name": "packages/plugin-hermes",
+      "cwd": "packages/plugin-hermes",
+      "include": [
+        "tests/**/test_*.py",
+        "tests/**/*_test.py"
+      ],
+      "exclude": [
+        "**/__pypackages__/**"
+      ]
+    }
+  ]
+}
