@@ -784,8 +784,10 @@ export class AccessObserveWriteSurface {
 
       // 5b. Transcript persistence → the per-session transcript store the
       // hourly summarizer reads (issue #2783). Best-effort: a transcript
-      // failure must not fail the observe.
-      const transcriptPersisted = resolvePresentationCapabilities(this.deps.orchestrator.config).transcript
+      // failure must not fail the observe. The per-turn results feed the
+      // COS-825 oversize gate: an oversized turn skips extraction admission
+      // only when ITS OWN transcript copy is durable on disk.
+      const transcriptDurableByTurn = resolvePresentationCapabilities(this.deps.orchestrator.config).transcript
         ? await timed("transcript", () =>
             this.observeTranscriptPersister.persist(
               this.deps.orchestrator,
@@ -794,7 +796,8 @@ export class AccessObserveWriteSurface {
               request.sessionKey
             )
           )
-        : false;
+        : undefined;
+      const transcriptPersisted = transcriptDurableByTurn?.some((flag) => flag) ?? false;
 
       // 6. Extraction/replay → effective write namespace for STORAGE, ORIGINAL
       //    sessionKey for IDENTITY (provenance + threading).
@@ -859,6 +862,10 @@ export class AccessObserveWriteSurface {
           codingContext: this.deps.orchestrator.getCodingContextForSession(request.sessionKey) ?? undefined,
           abortSignal: observeAbortController.signal,
         };
+        // COS-825: the oversize skip gate consumes the per-turn transcript
+        // durability proven above; omitted when transcripts are off, which
+        // admits every oversized turn unchanged (nothing durable to lean on).
+        if (transcriptDurableByTurn) ingestOptions.transcriptDurableByTurn = transcriptDurableByTurn;
         const clientIdempotencyKey = request.idempotencyKey?.trim();
         if (clientIdempotencyKey) {
           ingestOptions.bufferAdmissionIdempotencyKey = scopeObserveBufferAdmissionIdempotencyKey({

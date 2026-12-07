@@ -20,6 +20,7 @@ import {
 } from "@remnic/core";
 import {
   appendReplayCompletions,
+  type ReplayCompletionEntry,
   parseSkipLogLine,
   recoverSkippedTurns,
   skipLogDirFor,
@@ -184,7 +185,7 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
       return 1;
     }
     let failures = 0;
-    const completedFingerprints: string[] = [];
+    const completedEntries: ReplayCompletionEntry[] = [];
     for (const group of groups.values()) {
       const label = group.namespace ?? "(default)";
       const foreignPin = group.namespace !== undefined && group.namespace !== config.defaultNamespace;
@@ -199,14 +200,27 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
         const ingestOptions: Parameters<Orchestrator["ingestReplayBatch"]>[1] = {
           extractionMode: "immediate",
           archiveLcm: false,
+          // Review major: a failed extraction used to resolve quietly, the
+          // group's records were marked replayed, and the turns were never
+          // extracted. Propagate the failure so the markers only cover
+          // groups whose extraction actually ran.
+          failOnExtractionFailure: true,
         };
         if (group.namespace !== undefined) ingestOptions.writeNamespaceOverride = group.namespace;
         if (group.principal !== undefined) ingestOptions.principalOverride = group.principal;
         await orchestrator.ingestReplayBatch(group.turns, ingestOptions);
         // Persist completion identity in the ledger itself: a retry of the
-        // same day skips these records instead of re-extracting them.
+        // same day skips these records instead of re-extracting them. The
+        // pins ride on each marker so one principal's completion never
+        // clears another principal's identical pending record.
         for (const record of group.records) {
-          if (record.contentFingerprint !== undefined) completedFingerprints.push(record.contentFingerprint);
+          if (record.contentFingerprint !== undefined) {
+            completedEntries.push({
+              fingerprint: record.contentFingerprint,
+              principalOverride: record.principalOverride,
+              writeNamespace: record.writeNamespace,
+            });
+          }
         }
         deps.stdout(`reingested ${group.turns.length} turns into namespace=${label}`);
       } catch (err) {
@@ -214,9 +228,9 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
         deps.stderr(`reingest failed for namespace=${label}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    if (completedFingerprints.length > 0) {
-      await appendReplayCompletions(logPath, completedFingerprints);
-      deps.stdout(`marked ${completedFingerprints.length} records replayed in the ledger`);
+    if (completedEntries.length > 0) {
+      await appendReplayCompletions(logPath, completedEntries);
+      deps.stdout(`marked ${completedEntries.length} records replayed in the ledger`);
     }
     // Unresolved records count as failure in a real replay too: scripts use
     // the exit status to decide whether recovery COMPLETED (codex round 2).

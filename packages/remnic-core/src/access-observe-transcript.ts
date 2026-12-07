@@ -17,9 +17,9 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { lcmSessionKeyForNamespace } from "./coding/coding-namespace.js";
-import type { PluginConfig } from "./types.js";
 import { log } from "./logger.js";
 import type { Orchestrator } from "./orchestrator.js";
+import type { PluginConfig } from "./types.js";
 import type { TranscriptEntry } from "./types.js";
 
 const OBSERVE_TRANSCRIPT_DEDUPE_MAX_ENTRIES = 8192;
@@ -73,15 +73,20 @@ export class ObserveTranscriptPersister {
   /**
    * Append every eligible message of an observe payload to the per-session
    * transcript store. Best-effort: a failing append logs and does not fail
-   * the observe. Returns true when at least one turn was appended.
+   * the observe. Returns one durability result per input message (same
+   * order): `true` when that message's copy is durably in the store — a
+   * successful append, or a duplicate within the retry window whose earlier
+   * append succeeded. The COS-825 oversize gate consumes these per-turn
+   * results; an aggregate boolean cannot tell a durable turn from a failed
+   * append in the same batch (review).
    */
   async persist(
     orchestrator: Orchestrator,
     sessionKey: string,
     messages: ReadonlyArray<{ role: string; content: string }>,
     rawSessionKey?: string
-  ): Promise<boolean> {
-    let persisted = false;
+  ): Promise<boolean[]> {
+    const durable = new Array<boolean>(messages.length).fill(false);
     // TranscriptManager.append silently no-ops for skip-listed channel types
     // (cron by default) — check BEFORE appending so the response's
     // transcriptPersisted stays truthful (review: report skipped appends).
@@ -91,9 +96,9 @@ export class ObserveTranscriptPersister {
     // list would silently not apply to namespaced cron sessions (review r4).
     const { channelType } = orchestrator.transcript.getTranscriptPath(rawSessionKey ?? sessionKey);
     if (orchestrator.config.transcriptSkipChannelTypes.includes(channelType)) {
-      return false;
+      return durable;
     }
-    for (const message of messages) {
+    for (const [messageIndex, message] of messages.entries()) {
       if (message.content.length < OBSERVE_TRANSCRIPT_MIN_CONTENT_CHARS) continue;
       // Fixed-size digest, never the raw content: 8192 retained entries of
       // full turn text is an avoidable heap-exhaustion surface on a daemon
@@ -110,6 +115,10 @@ export class ObserveTranscriptPersister {
       for (let attempt = 0; attempt < 2; attempt++) {
         const seenAt = this.seenFingerprintsAt.get(fingerprint);
         if (seenAt !== undefined && Date.now() - seenAt < OBSERVE_TRANSCRIPT_DEDUPE_TTL_MS) {
+          // Duplicate within the retry window: the earlier append succeeded
+          // (fingerprints are remembered only on success), so the copy is
+          // already durable in the store.
+          durable[messageIndex] = true;
           break; // duplicate within the retry window — skip the message
         }
         const inflight = this.inflightAppends.get(fingerprint);
@@ -131,7 +140,7 @@ export class ObserveTranscriptPersister {
             // must not permanently swallow the turn — the client's retry has
             // to be able to re-append it (review round 2).
             this.remember(fingerprint);
-            persisted = true;
+            durable[messageIndex] = true;
           })
           .catch((err) => {
             // Same policy as the LCM enqueue in the observe path: transcript
@@ -146,7 +155,7 @@ export class ObserveTranscriptPersister {
         break;
       }
     }
-    return persisted;
+    return durable;
   }
 
   private remember(fingerprint: string): void {

@@ -40,6 +40,7 @@ const SkipRecordSchema = z
     principalOverride: z.string().optional(),
     transcriptSessionKey: z.string().optional(),
     contentFingerprint: z.string().optional(),
+    sourceConnector: z.string().optional(),
   })
   // Two ledger line kinds: an oversize skip record (identity fields + where
   // the durable copy lives) and a replay completion marker (fingerprint +
@@ -55,7 +56,7 @@ const SkipRecordSchema = z
         record.transcriptPath !== undefined
       );
     },
-    { message: "line is neither an oversize record nor a replayed marker" },
+    { message: "line is neither an oversize record nor a replayed marker" }
   );
 
 export type ExtractionSkipRecord = z.infer<typeof SkipRecordSchema>;
@@ -100,19 +101,21 @@ export interface RecoveredSkipTurn {
  * silently dropping them, and each recovered turn keeps its record so
  * namespace/principal pins survive filtering.
  */
-export async function recoverSkippedTurns(
-  records: readonly ExtractionSkipRecord[],
-): Promise<{
+export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord[]): Promise<{
   recovered: RecoveredSkipTurn[];
   unresolved: ExtractionSkipRecord[];
   alreadyReplayed: ExtractionSkipRecord[];
 }> {
   const transcriptCache = new Map<string, TranscriptLine[]>();
-  const seenFingerprints = new Set<string>();
-  const replayedFingerprints = new Set(
-    records
-      .filter((r) => r.reason === "replayed" && r.contentFingerprint !== undefined)
-      .map((r) => r.contentFingerprint),
+  // Identity for dedupe and completion markers is fingerprint PLUS pins: two
+  // principals (or namespaces) can send identical content, and one principal's
+  // marker must never clear the other's record (review: content-only keys
+  // silently dropped the second principal's recovery).
+  const recordKey = (r: ExtractionSkipRecord): string =>
+    `${r.contentFingerprint ?? ""}\u0000${r.principalOverride ?? ""}\u0000${r.writeNamespace ?? ""}`;
+  const seenKeys = new Set<string>();
+  const replayedKeys = new Set(
+    records.filter((r) => r.reason === "replayed" && r.contentFingerprint !== undefined).map(recordKey)
   );
   const recovered: RecoveredSkipTurn[] = [];
   const unresolved: ExtractionSkipRecord[] = [];
@@ -124,8 +127,9 @@ export async function recoverSkippedTurns(
       continue;
     }
     // A ledger marker (or an identical record) marked replayed: the retry
-    // must not re-extract the turn.
-    if (record.reason === "replayed" || replayedFingerprints.has(record.contentFingerprint)) {
+    // must not re-extract the turn. Keys carry the pins, so the marker only
+    // clears records from the same principal/namespace.
+    if (record.reason === "replayed" || replayedKeys.has(recordKey(record))) {
       alreadyReplayed.push(record);
       continue;
     }
@@ -134,10 +138,10 @@ export async function recoverSkippedTurns(
       continue;
     }
     // The transcript dedupes identical (session, role, content) appends, so
-    // one line can stand for several logged records — replay it once. The
-    // fingerprint is consumed only on SUCCESS: a record that fails to resolve
-    // must not suppress a genuine twin.
-    if (seenFingerprints.has(record.contentFingerprint)) continue;
+    // one line can stand for several logged records — replay it once per
+    // identity. The key is consumed only on SUCCESS: a record that fails to
+    // resolve must not suppress a genuine twin.
+    if (seenKeys.has(recordKey(record))) continue;
     let lines = transcriptCache.get(record.transcriptPath);
     if (lines === undefined) {
       try {
@@ -167,13 +171,18 @@ export async function recoverSkippedTurns(
         line.sessionKey !== undefined &&
         line.role !== undefined &&
         line.content !== undefined &&
-        observeTranscriptFingerprint(line.sessionKey, line.role, line.content) === record.contentFingerprint,
+        observeTranscriptFingerprint(line.sessionKey, line.role, line.content) === record.contentFingerprint
     );
-    if (match === undefined || match.sessionKey === undefined || match.role === undefined || match.content === undefined) {
+    if (
+      match === undefined ||
+      match.sessionKey === undefined ||
+      match.role === undefined ||
+      match.content === undefined
+    ) {
       unresolved.push(record);
       continue;
     }
-    seenFingerprints.add(record.contentFingerprint);
+    seenKeys.add(recordKey(record));
     // SAFETY: the ledger refine validated oversize records carry these exact
     // identity fields; the assertion only restates that guarantee for TS.
     const identity = record as {
@@ -183,16 +192,21 @@ export async function recoverSkippedTurns(
       charLength: number;
       transcriptPath: string;
     };
+    const turn: ReplayTurn = {
+      source: "openclaw",
+      role: record.role === "user" ? "user" : "assistant",
+      content: match.content,
+      timestamp: identity.timestamp,
+      sessionKey: identity.sessionKey,
+      sourceValidAt: identity.timestamp,
+    };
+    // Connector provenance must survive recovery: classifyExtractionOrigin
+    // and the authority fence key off it, and a dropped connector would
+    // reclassify a connector turn as trusted user content (review P1).
+    if (record.sourceConnector !== undefined) turn.sourceConnector = record.sourceConnector;
     recovered.push({
       record,
-      turn: {
-        source: "openclaw",
-        role: record.role === "user" ? "user" : "assistant",
-        content: match.content,
-        timestamp: identity.timestamp,
-        sessionKey: identity.sessionKey,
-        sourceValidAt: identity.timestamp,
-      },
+      turn,
     });
   }
 
@@ -204,15 +218,40 @@ export function skipLogDirFor(memoryDir: string): string {
   return path.join(memoryDir, "state", "extraction-skipped");
 }
 
-/** Append replay-completion markers to the ledger so retries skip these records. */
+/** One replay completion: the record identity plus the pins it was replayed under. */
+export interface ReplayCompletionEntry {
+  fingerprint: string;
+  principalOverride?: string;
+  writeNamespace?: string;
+}
+
+/** One ledger completion marker line (parsed back by SkipRecordSchema). */
+interface ReplayCompletionMarker {
+  reason: "replayed";
+  contentFingerprint: string;
+  principalOverride?: string;
+  writeNamespace?: string;
+  completedAt: string;
+}
+
 export async function appendReplayCompletions(
   logPath: string,
-  fingerprints: readonly string[],
+  entries: readonly ReplayCompletionEntry[]
 ): Promise<string> {
   const skippedAt = new Date().toISOString();
-  const lines = fingerprints.map((fingerprint) =>
-    JSON.stringify({ reason: "replayed", contentFingerprint: fingerprint, completedAt: skippedAt }),
-  );
+  const lines = entries.map((entry) => {
+    const marker: ReplayCompletionMarker = {
+      reason: "replayed",
+      contentFingerprint: entry.fingerprint,
+      completedAt: skippedAt,
+    };
+    // Pins ride along so a marker only clears records replayed under the
+    // same principal/namespace (review: content-only markers cleared a
+    // second principal's identical pending record).
+    if (entry.principalOverride !== undefined) marker.principalOverride = entry.principalOverride;
+    if (entry.writeNamespace !== undefined) marker.writeNamespace = entry.writeNamespace;
+    return JSON.stringify(marker);
+  });
   if (lines.length === 0) return logPath;
   // One appendFile per completion batch: the markers land whole, and a crash
   // mid-append can only lose a marker (a safe re-extract), never corrupt a

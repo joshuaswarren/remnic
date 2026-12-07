@@ -7,7 +7,7 @@ import type { BoundedAdmissionRefusal } from "../buffer-add-turns-bounded.js";
 import { observeTranscriptFingerprint, observeTranscriptSessionKey } from "../access-observe-transcript.js";
 import { isOversizeTurnSkipped, recordSkippedOversizeTurns, type SkippedOversizeTurn } from "../extraction-oversize-skip.js";
 import { log } from "../logger.js";
-import { resolveNamespaceCapabilities, resolvePresentationCapabilities } from "../capabilities.js";
+import { resolveNamespaceCapabilities } from "../capabilities.js";
 import type { BufferTurn, CodingContext } from "../types.js";
 import type { ResolvedScopeProfilePlan } from "../namespaces/scope-profiles.js";
 import { queueBufferedCaptureScopeGroups } from "./extraction-task-queueing.js";
@@ -23,6 +23,13 @@ export async function ingestReplayBatchBuffered(
     scopeProfileWritePlan?: ResolvedScopeProfilePlan | null;
     codingContext?: CodingContext;
     bufferAdmissionIdempotencyKey?: string;
+    /**
+     * COS-825: per-turn transcript durability proven by the observe surface's
+     * persister, aligned with the request's turn order. An oversized turn
+     * skips admission only when its own entry is `true`; absent or `false`
+     * flags admit the turn — a skip without a durable copy loses content.
+     */
+    transcriptDurableByTurn?: readonly boolean[];
   },
 ): Promise<void> {
   const resolvedWriteTarget =
@@ -46,10 +53,8 @@ export async function ingestReplayBatchBuffered(
   const pinnedBatches = [...bySession].map(([bufferKey, sessionTurns]) => ({ bufferKey, turns: sessionTurns.map(pin) }));
   // COS-825: oversized observe turns stay in the transcript store but skip
   // LLM extraction admission (deterministic sampling may keep a share). The
-  // observe path archives ONLY to the transcript store (archiveLcm:false),
-  // so with transcript persistence off an oversized turn would exist
-  // nowhere — skip stays off and the turn is admitted as before.
-  const transcriptDurablyArchived = resolvePresentationCapabilities(deps.config).transcript;
+  // gate below requires the per-turn transcript durability the observe
+  // surface proves, so a turn with no durable copy is never skipped.
   const batches: { bufferKey: string; turns: BufferTurn[] }[] = [];
   const oversizeSkipped: SkippedOversizeTurn[] = [];
   let oversizeTotal = 0;
@@ -58,7 +63,12 @@ export async function ingestReplayBatchBuffered(
     const kept: BufferTurn[] = [];
     for (let index = 0; index < turns.length; index += 1) {
       const turn = turns[index];
-      if (transcriptDurablyArchived && isOversizeTurnSkipped(deps.config, bufferKey, turn, index)) {
+      // COS-825 (review): skip requires THIS turn's durable transcript copy —
+      // the per-turn result from the observe surface's persister, not a
+      // config capability. Without the proof the turn is admitted as before,
+      // because skipping would strand content the replay log cannot recover.
+      const durablyWritten = options.transcriptDurableByTurn?.[index] === true;
+      if (durablyWritten && isOversizeTurnSkipped(deps.config, bufferKey, turn, index)) {
         const transcriptSessionKey = observeTranscriptSessionKey(bufferKey, resolvedWriteTarget, deps.config);
         const skippedTurn: SkippedOversizeTurn = {
           bufferKey,
@@ -69,6 +79,8 @@ export async function ingestReplayBatchBuffered(
           contentFingerprint: observeTranscriptFingerprint(transcriptSessionKey, turn.role, turn.content),
         };
         if (options.principalOverride !== undefined) skippedTurn.principalOverride = options.principalOverride;
+        // Replay must keep the trusted connector identity (review P1).
+        if (turn.sourceConnector !== undefined) skippedTurn.sourceConnector = turn.sourceConnector;
         oversizeSkipped.push(skippedTurn);
         continue;
       }
@@ -86,7 +98,7 @@ export async function ingestReplayBatchBuffered(
   // aborts the ingest before the key is recorded, so the client retry starts
   // clean; the writer's TTL dedupe keeps same-process retries from
   // double-logging.
-  if (transcriptDurablyArchived && oversizeSkipped.length > 0) {
+  if (oversizeSkipped.length > 0) {
     await recordSkippedOversizeTurns(deps.config.memoryDir, deps.config, oversizeSkipped);
   }
   const outcomes = admissionKey

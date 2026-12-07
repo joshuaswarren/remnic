@@ -9,11 +9,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { observeTranscriptFingerprint } from "./access-observe-transcript.js";
-import {
-  parseSkipLogLine,
-  recoverSkippedTurns,
-  type ExtractionSkipRecord,
-} from "./extraction-skip-replay.js";
+import { type ExtractionSkipRecord, parseSkipLogLine, recoverSkippedTurns } from "./extraction-skip-replay.js";
 
 const TRANSCRIPT_SESSION = "pi:s1";
 
@@ -34,6 +30,21 @@ function record(overrides: Partial<ExtractionSkipRecord> = {}): ExtractionSkipRe
   };
 }
 
+async function writeTranscript(dir: string, content = "hugest"): Promise<string> {
+  const transcriptPath = path.join(dir, "2026-11-19.jsonl");
+  await writeFile(
+    transcriptPath,
+    JSON.stringify({
+      role: "assistant",
+      content,
+      timestamp: "2026-11-19T00:07:31.000Z",
+      sessionKey: TRANSCRIPT_SESSION,
+    }),
+    "utf-8"
+  );
+  return transcriptPath;
+}
+
 test("skip replay: parser accepts a well-formed record and rejects malformed lines", () => {
   const good = parseSkipLogLine(JSON.stringify(record()));
   assert.ok(good !== null);
@@ -51,15 +62,31 @@ test("skip replay: recovers the exact turn content via the transcript fingerprin
     // The persister stamps its own append time and a random turnId; the
     // fingerprint (sessionKey\0role\0content) is the stable identity.
     const lines = [
-      { role: "user", content: "kept turn", timestamp: "2026-11-19T00:00:00.000Z", sessionKey: TRANSCRIPT_SESSION, turnId: "t-kept" },
-      { role: "assistant", content: "hugest", timestamp: "2026-11-19T00:07:31.000Z", sessionKey: TRANSCRIPT_SESSION, turnId: "t-huge" },
-      { role: "assistant", content: "other session", timestamp: "2026-11-19T00:00:00.000Z", sessionKey: "pi:s2", turnId: "t-other" },
+      {
+        role: "user",
+        content: "kept turn",
+        timestamp: "2026-11-19T00:00:00.000Z",
+        sessionKey: TRANSCRIPT_SESSION,
+        turnId: "t-kept",
+      },
+      {
+        role: "assistant",
+        content: "hugest",
+        timestamp: "2026-11-19T00:07:31.000Z",
+        sessionKey: TRANSCRIPT_SESSION,
+        turnId: "t-huge",
+      },
+      {
+        role: "assistant",
+        content: "other session",
+        timestamp: "2026-11-19T00:00:00.000Z",
+        sessionKey: "pi:s2",
+        turnId: "t-other",
+      },
     ];
     await writeFile(transcriptPath, lines.map((line) => JSON.stringify(line)).join("\n"), "utf-8");
 
-    const { recovered, unresolved } = await recoverSkippedTurns([
-      record({ transcriptPath }),
-    ]);
+    const { recovered, unresolved } = await recoverSkippedTurns([record({ transcriptPath })]);
 
     assert.equal(unresolved.length, 0);
     assert.equal(recovered.length, 1);
@@ -80,8 +107,13 @@ test("skip replay: records already marked replayed are skipped on retry", async 
     const transcriptPath = path.join(dir, "2026-11-19.jsonl");
     await writeFile(
       transcriptPath,
-      JSON.stringify({ role: "assistant", content: "hugest", timestamp: "2026-11-19T00:00:00.000Z", sessionKey: TRANSCRIPT_SESSION }),
-      "utf-8",
+      JSON.stringify({
+        role: "assistant",
+        content: "hugest",
+        timestamp: "2026-11-19T00:00:00.000Z",
+        sessionKey: TRANSCRIPT_SESSION,
+      }),
+      "utf-8"
     );
     const fp = observeTranscriptFingerprint(TRANSCRIPT_SESSION, "assistant", "hugest");
     const { recovered, alreadyReplayed, unresolved } = await recoverSkippedTurns([
@@ -105,8 +137,13 @@ test("skip replay: a missing, changed, or fingerprint-less record is reported un
     await mkdir(path.dirname(transcriptPath), { recursive: true });
     await writeFile(
       transcriptPath,
-      JSON.stringify({ role: "assistant", content: "changed length!", timestamp: "2026-11-19T00:00:00.000Z", sessionKey: TRANSCRIPT_SESSION }),
-      "utf-8",
+      JSON.stringify({
+        role: "assistant",
+        content: "changed length!",
+        timestamp: "2026-11-19T00:00:00.000Z",
+        sessionKey: TRANSCRIPT_SESSION,
+      }),
+      "utf-8"
     );
 
     const recovered = await recoverSkippedTurns([
@@ -128,7 +165,12 @@ test("skip replay: a changed line keeps its record unresolved while an identical
     const transcriptPath = path.join(dir, "2026-11-19.jsonl");
     const lines = [
       { role: "assistant", content: "hugest", timestamp: "2026-11-19T00:07:31.000Z", sessionKey: TRANSCRIPT_SESSION },
-      { role: "assistant", content: "edited afterward", timestamp: "2026-11-19T00:08:00.000Z", sessionKey: TRANSCRIPT_SESSION },
+      {
+        role: "assistant",
+        content: "edited afterward",
+        timestamp: "2026-11-19T00:08:00.000Z",
+        sessionKey: TRANSCRIPT_SESSION,
+      },
     ];
     await writeFile(transcriptPath, lines.map((line) => JSON.stringify(line)).join("\n"), "utf-8");
 
@@ -141,7 +183,82 @@ test("skip replay: a changed line keeps its record unresolved while an identical
     ]);
 
     assert.equal(unresolved.length, 0);
-    assert.deepEqual(recovered.map((entry) => entry.turn.content), ["hugest", "edited afterward"]);
+    assert.deepEqual(
+      recovered.map((entry) => entry.turn.content),
+      ["hugest", "edited afterward"]
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("skip replay: identical content from two principals recovers BOTH records", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-skip-replay-"));
+  try {
+    const transcriptPath = await writeTranscript(dir);
+    // Same session/role/content => same fingerprint; only the principal pin
+    // differs. Content-only dedupe silently dropped the second principal's
+    // record, leaving its turn excluded from extraction with no recovery.
+    const { recovered, unresolved } = await recoverSkippedTurns([
+      record({ transcriptPath, principalOverride: "alice" }),
+      record({ transcriptPath, principalOverride: "bob" }),
+    ]);
+    assert.equal(unresolved.length, 0);
+    assert.equal(recovered.length, 2, "each principal's record recovers its own turn");
+    assert.deepEqual(
+      recovered.map((r) => r.record.principalOverride),
+      ["alice", "bob"]
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("skip replay: a pinned completion marker only clears its own principal", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-skip-replay-"));
+  try {
+    const transcriptPath = await writeTranscript(dir);
+    const fingerprint = observeTranscriptFingerprint(TRANSCRIPT_SESSION, "assistant", "hugest");
+    const { recovered, alreadyReplayed } = await recoverSkippedTurns([
+      record({ transcriptPath, principalOverride: "alice" }),
+      record({ transcriptPath, reason: "replayed", contentFingerprint: fingerprint, principalOverride: "alice" }),
+      record({ transcriptPath, principalOverride: "bob" }),
+    ]);
+    // alreadyReplayed holds alice's record AND her marker; bob's identical
+    // record must be recovered, not cleared.
+    assert.deepEqual(
+      alreadyReplayed.map((r) => r.principalOverride),
+      ["alice", "alice"]
+    );
+    assert.equal(recovered.length, 1);
+    assert.equal(recovered[0]?.record.principalOverride, "bob");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("skip replay: an unpinned legacy marker still clears an unpinned record", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-skip-replay-"));
+  try {
+    const transcriptPath = await writeTranscript(dir);
+    const fingerprint = observeTranscriptFingerprint(TRANSCRIPT_SESSION, "assistant", "hugest");
+    const { alreadyReplayed } = await recoverSkippedTurns([
+      record({ transcriptPath }),
+      record({ transcriptPath, reason: "replayed", contentFingerprint: fingerprint }),
+    ]);
+    assert.equal(alreadyReplayed.length, 2, "legacy marker (no pins) keeps clearing legacy records");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("skip replay: recovered turn keeps the connector provenance", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-skip-replay-"));
+  try {
+    const transcriptPath = await writeTranscript(dir);
+    const { recovered, unresolved } = await recoverSkippedTurns([record({ transcriptPath, sourceConnector: "pi" })]);
+    assert.equal(unresolved.length, 0);
+    assert.equal(recovered[0]?.turn.sourceConnector, "pi", "replay must not downgrade connector-origin turns");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

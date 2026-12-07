@@ -281,10 +281,9 @@ export class TurnIngestionCoordinator {
       sessionOwnerPrincipal?: string;
       /**
        * #3251: "immediate" (default) keeps the pre-#3251 forced-queue
-       * semantics. "buffered" is the access `observe` capture mode — turns
-       * are capacity-admitted, scope-pinned, and made durable before this
-       * promise resolves; extraction only queues on the buffer's native
-       * trigger, and abort/deadline/restart leave the capture recoverable.
+       * semantics; "buffered" is the access observe capture mode — durable
+       * before this promise resolves, extraction queues on the buffer's
+       * native trigger, and abort/deadline/restart leave capture recoverable.
        */
       extractionMode?: "immediate" | "buffered";
       /** #3251: invoked per trigger-queued extraction promise (buffered mode). */
@@ -292,11 +291,14 @@ export class TurnIngestionCoordinator {
       /** #3368: durable observe retry — skip buffer add when key already admitted. */
       bufferAdmissionIdempotencyKey?: string;
       /**
-       * #3251: the ALREADY-resolved native coding context for this capture
-       * (buffered mode). Pinned on the durable turns so drains re-resolve
-       * current policy for the SAME project binding.
+       * #3251 (buffered mode): the ALREADY-resolved coding context, pinned on
+       * durable turns so drains re-resolve current policy for the SAME project binding.
        */
       codingContext?: import("../types.js").CodingContext;
+      /** COS-825: per-turn transcript durability; absent flags never skip (review). */
+      transcriptDurableByTurn?: readonly boolean[];
+      /** Replay-only: extraction failures propagate so markers only cover groups whose extraction ran. */
+      failOnExtractionFailure?: boolean;
     } = {},
   ): Promise<void> {
     if (!Array.isArray(turns) || turns.length === 0) return;
@@ -397,6 +399,7 @@ export class TurnIngestionCoordinator {
           skipUserTurnThreshold: true,
           bufferKey,
           extractionDeadlineMs: options.deadlineMs,
+          failOnExtractionFailure: options.failOnExtractionFailure === true,
           abortSignal: options.abortSignal,
           writeNamespaceOverride: options.writeNamespaceOverride,
           principalOverride: options.principalOverride,

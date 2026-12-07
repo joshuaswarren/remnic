@@ -362,7 +362,7 @@ test("buffered ingest oversize skip: oversized turn skips extraction admission, 
     await ingestReplayBatchBuffered(
       deps,
       new Map([["pi:s1", [small, huge]]]),
-      { writeNamespaceOverride: "ns-work" },
+      { writeNamespaceOverride: "ns-work", transcriptDurableByTurn: [true, true] },
     );
 
     assert.deepEqual(
@@ -432,7 +432,7 @@ test("buffered ingest oversize skip: duplicate admission does not double-log ski
     await ingestReplayBatchBuffered(
       deps,
       new Map([["pi:s1", [turn("x".repeat(1000))]]]),
-      { writeNamespaceOverride: "ns-work", bufferAdmissionIdempotencyKey: "key-1" },
+      { writeNamespaceOverride: "ns-work", bufferAdmissionIdempotencyKey: "key-1", transcriptDurableByTurn: [true] },
     );
 
     // The retry appends BEFORE admission discovers the duplicate (the first
@@ -492,5 +492,92 @@ test("buffered ingest oversize skip: sample rate 1 admits oversized turns and lo
 
     assert.deepEqual(seenBatches[0]?.turns.map((t) => t.content.length), [5, 1000]);
     await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, today), "utf-8"), /ENOENT/);
+  });
+});
+
+test("buffered ingest oversize skip: a failed transcript append admits the oversized turn", async () => {
+  await withTempMemoryDir(async (memoryDir) => {
+    const seenBatches: { bufferKey: string; turns: readonly BufferTurn[] }[] = [];
+    const { deps } = depsFor({
+      config: oversizeConfig(memoryDir),
+      buffer: {
+        addTurnsBounded: async (batches) => {
+          seenBatches.push(...batches.map((b) => ({ bufferKey: b.bufferKey, turns: b.turns })));
+          return extractRows(batches);
+        },
+      },
+    });
+
+    // Per-turn persistence result: the oversized turn's transcript append
+    // FAILED, so skipping it would strand content the replay log cannot
+    // recover. Admission must keep it (review: per-turn result, not the
+    // config capability).
+    await ingestReplayBatchBuffered(
+      deps,
+      new Map([["pi:s1", [turn("small"), turn("x".repeat(1000))]]]),
+      { writeNamespaceOverride: "ns-work", transcriptDurableByTurn: [true, false] },
+    );
+
+    assert.deepEqual(
+      seenBatches[0]?.turns.map((t) => t.content.length),
+      [5, 1000],
+      "no durable copy: the oversized turn is admitted as before",
+    );
+    await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, today), "utf-8"), /ENOENT/);
+  });
+});
+
+test("buffered ingest oversize skip: only the durably written oversized turn is skipped", async () => {
+  await withTempMemoryDir(async (memoryDir) => {
+    const seenBatches: { bufferKey: string; turns: readonly BufferTurn[] }[] = [];
+    const { deps } = depsFor({
+      config: oversizeConfig(memoryDir),
+      buffer: {
+        addTurnsBounded: async (batches) => {
+          seenBatches.push(...batches.map((b) => ({ bufferKey: b.bufferKey, turns: b.turns })));
+          return extractRows(batches);
+        },
+      },
+    });
+
+    const durable = { ...turn("x".repeat(1000)), role: "assistant" as const };
+    const failed = { ...turn("y".repeat(1000)), role: "assistant" as const };
+    await ingestReplayBatchBuffered(
+      deps,
+      new Map([["pi:s1", [durable, failed]]]),
+      { writeNamespaceOverride: "ns-work", transcriptDurableByTurn: [true, false] },
+    );
+
+    assert.deepEqual(
+      seenBatches[0]?.turns.map((t) => t.content),
+      [failed.content],
+      "only the turn whose transcript write failed stays in admission",
+    );
+    const raw = await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8");
+    // SAFETY: the writer emits one JSON object per line and never writes turn
+    // text; the cast only types the parsed fields the assertions read.
+    const entries = raw.trim().split("\n").map((line) => JSON.parse(line) as SkipLogEntry);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0]?.charLength, 1000);
+    assert.ok(!("content" in entries[0]), "the log never carries turn text");
+  });
+});
+
+test("buffered ingest oversize skip: the skip record carries the connector provenance", async () => {
+  await withTempMemoryDir(async (memoryDir) => {
+    const { deps } = depsFor({ config: oversizeConfig(memoryDir) });
+
+    const huge = { ...turn("x".repeat(1000)), role: "assistant" as const, sourceConnector: "pi" };
+    await ingestReplayBatchBuffered(
+      deps,
+      new Map([["pi:s1", [huge]]]),
+      { writeNamespaceOverride: "ns-work", transcriptDurableByTurn: [true] },
+    );
+
+    const raw = await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8");
+    // SAFETY: the writer emits exactly one JSON object per line; the cast
+    // types the parsed fields this assertion pins.
+    const entry = JSON.parse(raw.trim()) as SkipLogEntry & { sourceConnector?: string };
+    assert.equal(entry.sourceConnector, "pi", "replay needs the connector to keep its authority class");
   });
 });

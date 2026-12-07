@@ -39,6 +39,8 @@ export interface SkippedOversizeTurn {
   transcriptSessionKey?: string;
   /** sha256 of transcriptSessionKey\0role\0content — the transcript line's dedupe identity. */
   contentFingerprint?: string;
+  /** Trusted source identity from the observe request; replay must keep it. */
+  sourceConnector?: string;
 }
 
 export interface OversizeSkipLogOutcome {
@@ -105,6 +107,7 @@ export interface SkipLogEntry {
   principalOverride?: string;
   transcriptSessionKey?: string;
   contentFingerprint?: string;
+  sourceConnector?: string;
 }
 
 /**
@@ -206,6 +209,7 @@ export function recordSkippedOversizeTurns(
       if (principalOverride !== undefined) entry.principalOverride = principalOverride;
       if (transcriptSessionKey !== undefined) entry.transcriptSessionKey = transcriptSessionKey;
       if (contentFingerprint !== undefined) entry.contentFingerprint = contentFingerprint;
+      if (record.sourceConnector !== undefined) entry.sourceConnector = record.sourceConnector;
       const lines = linesByDate.get(date) ?? [];
       lines.push(JSON.stringify(entry));
       linesByDate.set(date, lines);

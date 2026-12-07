@@ -9,9 +9,9 @@ import path from "node:path";
 import test from "node:test";
 
 import { parseConfig } from "./config.js";
-import { initLogger, resetLogger } from "./logger.js";
 import type { LocalLlmChatCompletionOptions } from "./local-llm-helpers.js";
 import type { LocalLlmClient } from "./local-llm.js";
+import { initLogger, resetLogger } from "./logger.js";
 import { sessionStoragePaths } from "./session-identity.js";
 import { HourlySummarizer } from "./summarizer.js";
 import type { TranscriptEntry } from "./types.js";
@@ -49,22 +49,34 @@ function windowBounds(nowMs: number, intervalHours: number) {
   return { start, end: new Date(start.getTime() + intervalHours * 3_600_000) };
 }
 
+// Review: fixture windows are computed from Date.now() but runHourly() reads
+// the clock again — crossing an hour boundary between the two made these
+// tests flaky against correct production code. Freeze one clock per test and
+// always restore it.
+function freezeClock(atMs: number): () => void {
+  const realNow = Date.now;
+  Date.now = () => atMs;
+  return () => {
+    Date.now = realNow;
+  };
+}
+
 async function stageTranscript(memoryDir: string, sessionKey: string, entries: TranscriptEntry[]): Promise<void> {
   const paths = sessionStoragePaths(sessionKey);
   const transcriptFile = path.join(memoryDir, "transcripts", paths.dir, "2026-12-02.jsonl");
   await mkdir(path.dirname(transcriptFile), { recursive: true });
-  await writeFile(transcriptFile, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n", "utf-8");
+  await writeFile(transcriptFile, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`, "utf-8");
 }
 
 async function withSummarizer(
   memoryDir: string,
-  intervalHours: number | undefined,
+  intervalHours: number | undefined
 ): Promise<{ summarizer: HourlySummarizer; calls: SummaryCall[] }> {
   const calls: SummaryCall[] = [];
   const localLlmStub: Pick<LocalLlmClient, "chatCompletion"> = {
     chatCompletion: async (
       messages: Array<{ role: string; content: string }>,
-      options: LocalLlmChatCompletionOptions,
+      options: LocalLlmChatCompletionOptions
     ) => {
       calls.push({ conversation: String(messages[1]?.content ?? ""), options });
       return { content: '{"bullets":["ok"]}' };
@@ -76,7 +88,7 @@ async function withSummarizer(
     undefined,
     undefined,
     undefined,
-    { localLlm: localLlmStub },
+    { localLlm: localLlmStub }
   );
   return { summarizer, calls };
 }
@@ -94,87 +106,93 @@ const SESSION = "sess-summary-cadence";
 
 test("hourly summary cadence: a 4h interval covers the whole 4h window", async () => {
   quietLogger();
-  await withTempDir(async (memoryDir) => {
-    const { start, end } = windowBounds(Date.now(), 4);
-    const entries: TranscriptEntry[] = [
-      {
-        role: "user",
-        content: "INSIDE-EARLY cadence window entry",
-        timestamp: new Date(start.getTime() + 5 * 60_000).toISOString(),
-        sessionKey: SESSION,
-        turnId: "t1",
-      },
-      {
-        role: "user",
-        content: "INSIDE-LATE cadence window entry",
-        timestamp: new Date(end.getTime() - 5 * 60_000).toISOString(),
-        sessionKey: SESSION,
-        turnId: "t2",
-      },
-      {
-        role: "user",
-        content: "OUTSIDE-EARLY cadence window entry",
-        timestamp: new Date(start.getTime() - 5 * 60_000).toISOString(),
-        sessionKey: SESSION,
-        turnId: "t3",
-      },
-    ];
-    await stageTranscript(memoryDir, SESSION, entries);
+  const restoreClock = freezeClock(Date.now());
+  try {
+    await withTempDir(async (memoryDir) => {
+      const { start, end } = windowBounds(Date.now(), 4);
+      const entries: TranscriptEntry[] = [
+        {
+          role: "user",
+          content: "INSIDE-EARLY cadence window entry",
+          timestamp: new Date(start.getTime() + 5 * 60_000).toISOString(),
+          sessionKey: SESSION,
+          turnId: "t1",
+        },
+        {
+          role: "user",
+          content: "INSIDE-LATE cadence window entry",
+          timestamp: new Date(end.getTime() - 5 * 60_000).toISOString(),
+          sessionKey: SESSION,
+          turnId: "t2",
+        },
+        {
+          role: "user",
+          content: "OUTSIDE-EARLY cadence window entry",
+          timestamp: new Date(start.getTime() - 5 * 60_000).toISOString(),
+          sessionKey: SESSION,
+          turnId: "t3",
+        },
+      ];
+      await stageTranscript(memoryDir, SESSION, entries);
 
-    const { summarizer, calls } = await withSummarizer(memoryDir, 4);
-    const stats = await summarizer.runHourly();
+      const { summarizer, calls } = await withSummarizer(memoryDir, 4);
+      const stats = await summarizer.runHourly();
 
-    assert.equal(stats.summariesWritten, 1, "exactly one summary for the window");
-    assert.equal(calls.length, 1, "one LLM call covering the window");
-    assert.ok(calls[0]?.conversation.includes("INSIDE-EARLY"), "window start coverage");
-    assert.ok(calls[0]?.conversation.includes("INSIDE-LATE"), "window end coverage");
-    assert.ok(!calls[0]?.conversation.includes("OUTSIDE-EARLY"), "pre-window entries excluded");
-    assert.equal(
-      (calls[0]?.conversation.match(/\[user\] /g) ?? []).length,
-      2,
-      "both in-window turns summarized",
-    );
-  });
+      assert.equal(stats.summariesWritten, 1, "exactly one summary for the window");
+      assert.equal(calls.length, 1, "one LLM call covering the window");
+      assert.ok(calls[0]?.conversation.includes("INSIDE-EARLY"), "window start coverage");
+      assert.ok(calls[0]?.conversation.includes("INSIDE-LATE"), "window end coverage");
+      assert.ok(!calls[0]?.conversation.includes("OUTSIDE-EARLY"), "pre-window entries excluded");
+      assert.equal((calls[0]?.conversation.match(/\[user\] /g) ?? []).length, 2, "both in-window turns summarized");
+    });
+  } finally {
+    restoreClock();
+  }
   resetLogger();
 });
 
 test("hourly summary cadence: default interval keeps the trailing-hour window", async () => {
   quietLogger();
-  await withTempDir(async (memoryDir) => {
-    const { start, end } = windowBounds(Date.now(), 4);
-    const entries: TranscriptEntry[] = [
-      {
-        role: "user",
-        content: "INSIDE-LATE cadence window entry",
-        timestamp: new Date(end.getTime() - 5 * 60_000).toISOString(),
-        sessionKey: SESSION,
-        turnId: "t2",
-      },
-      {
-        role: "user",
-        content: "INSIDE-EARLY cadence window entry",
-        timestamp: new Date(start.getTime() + 5 * 60_000).toISOString(),
-        sessionKey: SESSION,
-        turnId: "t1",
-      },
-      {
-        role: "user",
-        content: "OUTSIDE-EARLY cadence window entry",
-        timestamp: new Date(start.getTime() - 5 * 60_000).toISOString(),
-        sessionKey: SESSION,
-        turnId: "t3",
-      },
-    ];
-    await stageTranscript(memoryDir, SESSION, entries);
+  const restoreClock = freezeClock(Date.now());
+  try {
+    await withTempDir(async (memoryDir) => {
+      const { start, end } = windowBounds(Date.now(), 4);
+      const entries: TranscriptEntry[] = [
+        {
+          role: "user",
+          content: "INSIDE-LATE cadence window entry",
+          timestamp: new Date(end.getTime() - 5 * 60_000).toISOString(),
+          sessionKey: SESSION,
+          turnId: "t2",
+        },
+        {
+          role: "user",
+          content: "INSIDE-EARLY cadence window entry",
+          timestamp: new Date(start.getTime() + 5 * 60_000).toISOString(),
+          sessionKey: SESSION,
+          turnId: "t1",
+        },
+        {
+          role: "user",
+          content: "OUTSIDE-EARLY cadence window entry",
+          timestamp: new Date(start.getTime() - 5 * 60_000).toISOString(),
+          sessionKey: SESSION,
+          turnId: "t3",
+        },
+      ];
+      await stageTranscript(memoryDir, SESSION, entries);
 
-    const { summarizer, calls } = await withSummarizer(memoryDir, undefined);
-    const stats = await summarizer.runHourly();
+      const { summarizer, calls } = await withSummarizer(memoryDir, undefined);
+      const stats = await summarizer.runHourly();
 
-    assert.equal(stats.summariesWritten, 1);
-    assert.equal(calls.length, 1);
-    assert.ok(calls[0]?.conversation.includes("INSIDE-LATE"), "recent hour still covered");
-    assert.ok(!calls[0]?.conversation.includes("INSIDE-EARLY"), "older turns stay outside the 1h window");
-    assert.ok(!calls[0]?.conversation.includes("OUTSIDE-EARLY"));
-  });
+      assert.equal(stats.summariesWritten, 1);
+      assert.equal(calls.length, 1);
+      assert.ok(calls[0]?.conversation.includes("INSIDE-LATE"), "recent hour still covered");
+      assert.ok(!calls[0]?.conversation.includes("INSIDE-EARLY"), "older turns stay outside the 1h window");
+      assert.ok(!calls[0]?.conversation.includes("OUTSIDE-EARLY"));
+    });
+  } finally {
+    restoreClock();
+  }
   resetLogger();
 });

@@ -79,6 +79,19 @@ function unitIntervalFrom(cfg: RawConfig, key: "extractionOversizeSampleRate"): 
   return coerced;
 }
 
+/**
+ * Recall lookback for the summaries section. A summary is stamped with its
+ * WINDOW START, which at cadence N sits up to N-1 hours before the run that
+ * writes it; extending the resolved lookback by that skew keeps every fresh
+ * summary recallable for the configured hours after it is WRITTEN. At the
+ * default cadence 1 this is exactly the resolved value (review: cadence 24
+ * hid new summaries from recall entirely).
+ */
+export function summariesRecallLookbackHours(resolvedHours: number, cadenceHours: number | undefined): number {
+  const cadence = cadenceHours !== undefined && Number.isInteger(cadenceHours) && cadenceHours >= 1 ? cadenceHours : 1;
+  return resolvedHours + Math.max(0, cadence - 1);
+}
+
 export function parseExtractionDemandConfig(cfg: RawConfig): ExtractionDemandConfig {
   return {
     hourlySummariesExtendedEnabled: coerceBool(cfg.hourlySummariesExtendedEnabled, "hourlySummariesExtendedEnabled") === true,
