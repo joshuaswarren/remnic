@@ -221,14 +221,17 @@ export function persistRetryStateToMeta(
   // The fingerprint recorded in this call is pinned through capping: capping
   // keeps the newest entries by first-failure time, so an entry whose time
   // predates the others would be the first eviction candidate, and losing it
-  // restarts the bounded retry for that fingerprint.
+  // restarts the bounded retry for that fingerprint. It never outranks a dead
+  // letter, so a namespace already full of dead letters keeps them all.
   const keepWhenFull = (entry: { fingerprint: string; lastFailureClass: ExtractionFailureClass; attempts: number }): boolean =>
-    entry.fingerprint === protectedFingerprint
-    || (entry.lastFailureClass === "local_llm_parse_rejected" && entry.attempts >= parseEmptyMaxAttempts);
+    entry.lastFailureClass === "local_llm_parse_rejected" && entry.attempts >= parseEmptyMaxAttempts;
+  const protectWhenFull = (entry: { fingerprint: string }): boolean =>
+    protectedFingerprint !== undefined && entry.fingerprint === protectedFingerprint;
   const capped = capExtractionRetryStateEntries(
     entries.map((e) => ({ ...e, fingerprint: e.fingerprint })),
     EXTRACTION_RETRY_STATE_MAX_ENTRIES,
     keepWhenFull,
+    protectWhenFull,
   );
   // Preserve terminal entries another coordinator wrote while this run was in
   // flight: dropping them would restart their bounded retries from zero in a
@@ -279,6 +282,7 @@ export function persistRetryStateToMeta(
     merged,
     EXTRACTION_RETRY_STATE_MAX_ENTRIES,
     keepWhenFull,
+    protectWhenFull,
   );
   if (nsMap && capped.length < nsMap.size) {
     const kept = new Set(capped.map((e) => e.fingerprint));
@@ -372,11 +376,18 @@ export function nextExtractionRetryState(
  * Cap the persisted retry-state array to the newest `maxEntries` by
  * firstFailedAt. Guards invalid caps so they cannot turn `slice(-maxEntries)`
  * into an unbounded copy (AGENTS.md rule 17).
+ *
+ * `keepWhenFull` pins the entries that must never be evicted - a dead-lettered
+ * fingerprint, whose entry is what stops its bounded retry. `protectWhenFull`
+ * pins the entry recorded by the caller in this call: it must survive the cap,
+ * but it never outranks a dead letter, so a namespace already full of dead
+ * letters keeps them all.
  */
 export function capExtractionRetryStateEntries<T extends { firstFailedAt: string }>(
   entries: readonly T[],
   maxEntries: number,
   keepWhenFull?: (entry: T) => boolean,
+  protectWhenFull?: (entry: T) => boolean,
 ): T[] {
   if (!Number.isFinite(maxEntries) || !Number.isInteger(maxEntries) || maxEntries <= 0) return [];
   const sorted = [...entries].sort((a, b) => a.firstFailedAt.localeCompare(b.firstFailedAt));
@@ -385,11 +396,14 @@ export function capExtractionRetryStateEntries<T extends { firstFailedAt: string
   // full, pinned entries are kept whole and the oldest unpinned entries go.
   if (!keepWhenFull || sorted.length <= maxEntries) return sorted.slice(-maxEntries);
   const pinned = sorted.filter(keepWhenFull).slice(-maxEntries);
-  const rest = sorted.filter((entry) => !keepWhenFull(entry));
-  const room = Math.max(0, maxEntries - pinned.length);
+  const protectedEntries = protectWhenFull ? sorted.filter((entry) => !keepWhenFull(entry) && protectWhenFull(entry)) : [];
+  const rest = sorted.filter((entry) => !keepWhenFull(entry) && !protectedEntries.includes(entry));
+  let room = Math.max(0, maxEntries - pinned.length);
+  const keptProtected = room > 0 ? protectedEntries.slice(-room) : [];
+  room -= keptProtected.length;
   // rest.slice(-0) is the whole array, not the empty slice - guard the zero.
   const keptRest = room > 0 ? rest.slice(-room) : [];
-  return [...keptRest, ...pinned].sort((a, b) => a.firstFailedAt.localeCompare(b.firstFailedAt));
+  return [...keptRest, ...keptProtected, ...pinned].sort((a, b) => a.firstFailedAt.localeCompare(b.firstFailedAt));
 }
 
 /**

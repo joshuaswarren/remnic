@@ -219,3 +219,35 @@ test("a failure recorded now survives the cap when the mirror is full", () => {
     "the failure recorded in this call survives the mirror pruning",
   );
 });
+
+test("dead letters keep their slots ahead of the failure recorded in the call", () => {
+  // The namespace is already full of dead letters. The entry recorded in this
+  // call must not push a dead letter out: losing a dead letter restarts the
+  // bounded retry it exists to stop.
+  const deadEntries = new Map<string, ExtractionRetryStateEntry>();
+  for (let i = 0; i < 500; i += 1) {
+    deadEntries.set(`D${i}`, {
+      attempts: 3,
+      nextEligibleAtMs: 0,
+      firstFailedAtMs: 1_000 + i,
+      lastFailureClass: PARSE_REJECTED,
+    });
+  }
+  const mirror: RetryMirror = new Map([["default", deadEntries]]);
+  const meta: MetaState = {
+    extractionCount: 0,
+    lastExtractionAt: null,
+    lastConsolidationAt: null,
+    totalMemories: 0,
+    totalEntities: 0,
+    extractionRetryState: [],
+  };
+
+  const recorded = nextExtractionRetryState(undefined, TRANSIENT, 9_000, undefined, BOUNDS);
+  mirror.get("default")?.set("F", recorded);
+
+  persistRetryStateToMeta(mirror, "default", meta, 3, "F");
+
+  const deadKept = meta.extractionRetryState?.filter((e) => e.lastFailureClass === PARSE_REJECTED) ?? [];
+  assert.equal(deadKept.length, 500, "every dead letter keeps its slot");
+});
