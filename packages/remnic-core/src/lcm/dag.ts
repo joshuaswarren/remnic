@@ -17,36 +17,32 @@ export interface SummaryNode {
 export class LcmDag {
   constructor(private readonly db: Database.Database) {}
 
-  /** Insert a new summary node. */
-  insertNode(node: Omit<SummaryNode, "created_at">): void {
+  /** Insert a summary node with its search row, and link `childIds` to it, in one transaction. */
+  insertNode(node: Omit<SummaryNode, "created_at">, childIds: string[] = []): void {
     const now = new Date().toISOString();
-    this.db
-      .prepare(`
-        INSERT INTO lcm_summary_nodes (id, session_id, depth, parent_id, summary_text, token_count, msg_start, msg_end, escalation, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(
-        node.id,
-        node.session_id,
-        node.depth,
-        node.parent_id,
-        node.summary_text,
-        node.token_count,
-        node.msg_start,
-        node.msg_end,
-        node.escalation,
-        now,
-      );
-
-    // Keep FTS in sync
-    const rowid = this.db
-      .prepare("SELECT rowid FROM lcm_summary_nodes WHERE id = ?")
-      .get(node.id) as { rowid: number } | undefined;
-    if (rowid) {
+    this.db.transaction(() => {
+      const { lastInsertRowid } = this.db
+        .prepare(`
+          INSERT INTO lcm_summary_nodes (id, session_id, depth, parent_id, summary_text, token_count, msg_start, msg_end, escalation, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          node.id,
+          node.session_id,
+          node.depth,
+          node.parent_id,
+          node.summary_text,
+          node.token_count,
+          node.msg_start,
+          node.msg_end,
+          node.escalation,
+          now,
+        );
       this.db
         .prepare("INSERT INTO lcm_summaries_fts (rowid, summary_text) VALUES (?, ?)")
-        .run(rowid.rowid, node.summary_text);
-    }
+        .run(lastInsertRowid, node.summary_text);
+      if (childIds.length > 0) this.setParent(childIds, node.id);
+    })();
   }
 
   /** Get leaf nodes (depth=0) for a session without a parent yet, ordered by msg_start. */

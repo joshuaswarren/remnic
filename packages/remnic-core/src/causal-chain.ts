@@ -6,15 +6,23 @@
  * another session. Persists edges in a graph index for later retrieval.
  */
 
+import type { Stats } from "node:fs";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 import { topicOverlapScore } from "./boxes.js";
 import { type CausalTrajectoryRecord, resolveCausalTrajectoryStoreDir } from "./causal-trajectory.js";
-import { listJsonFiles, readJsonFile } from "./json-store.js";
+import {
+  listJsonFiles,
+  listJsonFilesStrict,
+  readJsonFile,
+  withJsonStoreMutationLock,
+  writeJsonFileAtomic,
+} from "./json-store.js";
 import { log } from "./logger.js";
 import { normalizeRecallTokens } from "./recall-tokenization.js";
 import { assertIsoRecordedAt, assertString, isRecord, recordStoreDay } from "./store-contract.js";
+import { isErrnoCode } from "./utils/errno.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -176,22 +184,6 @@ function edgeFilePath(chainsDir: string, edge: CausalEdge): string {
 
 // ─── Chain Index CRUD ────────────────────────────────────────────────────────
 
-const chainMutationQueues = new Map<string, Promise<unknown>>();
-
-function enqueueChainMutation<T>(chainsDir: string, op: () => Promise<T>): Promise<T> {
-  const key = path.resolve(chainsDir);
-  const previous = chainMutationQueues.get(key) ?? Promise.resolve();
-  const run = previous.catch(() => {}).then(op);
-  const settled = run.catch(() => {});
-  chainMutationQueues.set(key, settled);
-  void settled.finally(() => {
-    if (chainMutationQueues.get(key) === settled) {
-      chainMutationQueues.delete(key);
-    }
-  });
-  return run;
-}
-
 export async function readChainIndex(chainsDir: string): Promise<CausalChainIndex> {
   try {
     const raw = JSON.parse(await readFile(chainIndexPath(chainsDir), "utf8"));
@@ -202,20 +194,51 @@ export async function readChainIndex(chainsDir: string): Promise<CausalChainInde
       updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
     };
   } catch {
-    return { outgoing: {}, incoming: {}, edges: {}, updatedAt: new Date().toISOString() };
+    // Missing or torn index: edge files are written before the index, so they hold every edge.
+    return rebuildChainIndexFromEdges(chainsDir);
   }
 }
 
 export async function writeChainIndex(chainsDir: string, index: CausalChainIndex): Promise<void> {
-  await mkdir(chainsDir, { recursive: true });
   index.updatedAt = new Date().toISOString();
-  await writeFile(chainIndexPath(chainsDir), JSON.stringify(index, null, 2), "utf8");
+  await writeJsonFileAtomic(chainIndexPath(chainsDir), index);
+}
+
+async function rebuildChainIndexFromEdges(chainsDir: string): Promise<CausalChainIndex> {
+  const index: CausalChainIndex = { outgoing: {}, incoming: {}, edges: {}, updatedAt: new Date().toISOString() };
+  const edgesDir = path.join(chainsDir, "edges");
+  let edgesStat: Stats;
+  try {
+    edgesStat = await lstat(edgesDir);
+  } catch (error) {
+    if (isErrnoCode(error, "ENOENT")) return index;
+    throw error;
+  }
+  // Rebuild only from this store's own edge files: a symlinked root could import another store's.
+  if (edgesStat.isSymbolicLink()) {
+    throw new Error("refusing to rebuild the causal chain index from a symlinked edges directory");
+  }
+  // Strict: an unlistable edge directory must fail, not read as "no edges" and get overwritten.
+  const files = await listJsonFilesStrict(edgesDir);
+  const edges: CausalEdge[] = [];
+  for (const file of files) {
+    try {
+      edges.push(validateCausalEdge(await readJsonFile(file)));
+    } catch {
+      // A torn edge file from an interrupted write is the one edge that is lost.
+    }
+  }
+  edges.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.edgeId.localeCompare(b.edgeId));
+  for (const edge of edges) addEdgeToIndex(index, edge);
+  if (files.length > 0) {
+    log.warn(`[cmc] chain index unreadable; rebuilt ${edges.length} of ${files.length} edge file(s)`);
+  }
+  return index;
 }
 
 async function persistEdge(chainsDir: string, edge: CausalEdge): Promise<string> {
   const filePath = edgeFilePath(chainsDir, edge);
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, JSON.stringify(edge, null, 2), "utf8");
+  await writeJsonFileAtomic(filePath, edge);
   return filePath;
 }
 
@@ -421,7 +444,7 @@ export async function stitchCausalChain(options: {
 
   if (scored.length === 0) return [];
 
-  return enqueueChainMutation(chainsDir, async () => {
+  return withJsonStoreMutationLock(chainIndexPath(chainsDir), async () => {
     const index = await readChainIndex(chainsDir);
     const newEdges: CausalEdge[] = [];
 

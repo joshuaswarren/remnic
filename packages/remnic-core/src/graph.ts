@@ -14,6 +14,7 @@ import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { GraphEdgeAppendError } from "./graph-append-error.js";
 import { readEdgeConfidence } from "./graph-edge-reinforcement.js";
+import { buildActivationAdjacency } from "./graph-activation-adjacency.js";
 import { emitGraphEvent } from "./graph-events.js";
 import type { GraphConstructionCapabilitySet } from "./capabilities.js";
 import {
@@ -855,23 +856,8 @@ export class GraphIndex {
       const allEdges = await this.loadEdgesCached();
       if (deadlineExpired()) return [];
 
-      // Build adjacency index: from → edges, to → edges (bidirectional for entity/time, directional for causal).
-      // Edges below the confidence floor are pruned at index time so neither
-      // direct activation nor downstream BFS expansion can re-introduce them.
-      const adj = new Map<string, GraphEdge[]>();
-      for (let i = 0; i < allEdges.length; i += 1) {
-        if ((i & 1023) === 0 && deadlineExpired()) return [];
-        const edge = allEdges[i];
-        const conf = readEdgeConfidence(edge);
-        if (conf < floor) continue;
-        if (!adj.has(edge.from)) adj.set(edge.from, []);
-        adj.get(edge.from)!.push(edge);
-        // Entity and time edges are bidirectional
-        if (edge.type !== "causal") {
-          if (!adj.has(edge.to)) adj.set(edge.to, []);
-          adj.get(edge.to)!.push({ ...edge, from: edge.to, to: edge.from });
-        }
-      }
+      const adj = buildActivationAdjacency(allEdges, floor, deadlineExpired);
+      if (!adj) return [];
       const seedSet = new Set(seeds);
       const scores = new Map<string, number>(); // candidate path → accumulated activation score
 

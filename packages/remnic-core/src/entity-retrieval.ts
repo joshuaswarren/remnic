@@ -1,5 +1,5 @@
 import { resolveNamespaceCapabilities } from "./capabilities.js";
-import { readNativeChunks, readEntityIndexStateText } from "./entity-recall-reads.js";
+import { readNativeChunks } from "./entity-recall-reads.js";
 import { renderAuthorityBoundContent } from "./recall-context-composition.js";
 import { createHash } from "node:crypto";
 import { sanitizeMemoryContent } from "./sanitize.js";
@@ -29,8 +29,10 @@ import {
   entityMentionIdentity,
   entityMentionPersistedIndexReadable,
   entityMentionScopeKey,
+  readPersistedEntityMentionIndex,
   resolveEntityMentionIndex,
   writePersistedEntityMentionIndex,
+  type PersistedMentionIndexSummary,
 } from "./entity-mention-index-cache.js";
 const ENTITY_INDEX_VERSION = 3;
 const RECENT_TRANSCRIPT_LOOKBACK_HOURS = 24;
@@ -285,16 +287,7 @@ async function resolveEntityIndexStorages(
   }
   return storages.length > 0 ? storages : [storage];
 }
-function entityIndexStatePath(storage: StorageManager): string {
-  return path.join(storage.dir, "state", "entity-mention-index.json");
-}
-
-async function readEntityIndexState(
-  storage: StorageManager,
-  abortSignal?: AbortSignal,
-): Promise<EntityMentionIndex | null> {
-  const raw = await readEntityIndexStateText(entityIndexStatePath(storage), abortSignal);
-  if (!raw) return null;
+function parseEntityIndex(raw: string): EntityMentionIndex | null {
   try {
     const parsed = JSON.parse(raw) as Partial<EntityMentionIndex>;
     if (parsed.version !== ENTITY_INDEX_VERSION || !Array.isArray(parsed.entities)) return null;
@@ -302,6 +295,39 @@ async function readEntityIndexState(
   } catch {
     return null;
   }
+}
+
+/**
+ * sha256 of `JSON.stringify(entries)`, fed one entry at a time so the
+ * whole-array string (45.4 MiB two-byte on the #3752 host) is never built.
+ */
+function entitiesDigest(entries: readonly EntityMentionIndexEntry[]): string {
+  const hash = createHash("sha256").update("[");
+  entries.forEach((entry, i) => {
+    if (i > 0) hash.update(",");
+    hash.update(JSON.stringify(entry));
+  });
+  return hash.update("]").digest("hex");
+}
+
+/** Everything `writeEntityIndexState` renders, so equal keys mean equal file content. */
+function persistedIndexKey(index: EntityMentionIndex, digest: string): string {
+  return JSON.stringify([index.version, index.updatedAt, index.entityStatusVersion ?? null, digest]);
+}
+
+function summarizeEntityIndex(index: EntityMentionIndex): PersistedMentionIndexSummary {
+  const digest = entitiesDigest(index.entities);
+  return { digest, key: persistedIndexKey(index, digest) };
+}
+
+async function readEntityIndexState(
+  storage: StorageManager,
+  abortSignal?: AbortSignal,
+): Promise<{ index: EntityMentionIndex; digest: string } | null> {
+  checkEntityRecallAbort(abortSignal);
+  const persisted = await readPersistedEntityMentionIndex(storage.dir, parseEntityIndex, summarizeEntityIndex, abortSignal);
+  checkEntityRecallAbort(abortSignal);
+  return persisted;
 }
 async function readCurrentPersistedEntityIndex(
   storage: StorageManager,
@@ -318,8 +344,11 @@ async function readCurrentPersistedEntityIndex(
   ) {
     return null;
   }
-  const index = await readEntityIndexState(storage, abortSignal);
-  checkEntityRecallAbort(abortSignal);
+  // Cheap generation gate first: an unreadable index is never worth loading.
+  if (!entityMentionPersistedIndexReadable(storage.dir)) return null;
+  const index = (await readEntityIndexState(storage, abortSignal))?.index;
+  // Recheck after the load: a cache clear during the read must not let an
+  // invalidated index answer the negative-mention shortcut.
   if (!entityMentionPersistedIndexReadable(storage.dir) || !index || index.entityStatusVersion !== storage.getMemoryStatusVersion()) {
     return null;
   }
@@ -350,9 +379,15 @@ function nativeEntityIndexRevision(chunks: NativeKnowledgeChunk[]): string {
 async function writeEntityIndexState(
   storage: StorageManager,
   index: EntityMentionIndex,
+  digest: string,
   persistGeneration: number,
 ): Promise<void> {
-  await writePersistedEntityMentionIndex(storage.dir, persistGeneration, JSON.stringify(index, null, 2) + "\n");
+  await writePersistedEntityMentionIndex(
+    storage.dir,
+    persistGeneration,
+    persistedIndexKey(index, digest),
+    () => [JSON.stringify(index, null, 2), "\n"],
+  );
 }
 
 function nativePseudoCanonicalId(chunk: NativeKnowledgeChunk): string {
@@ -439,7 +474,7 @@ async function buildEntityMentionIndex(
     storages.length === 1 && path.resolve(storages[0]!.dir) === path.resolve(storage.dir);
   const persistGeneration = entityMentionCacheGeneration(storage.dir);
   const entityStatusVersionBefore = shouldPersistIndex ? storage.getMemoryStatusVersion() : undefined;
-  const [previousIndex, entityFileSets, memorySets, nativeChunks] = await Promise.all([
+  const [previous, entityFileSets, memorySets, nativeChunks] = await Promise.all([
     shouldPersistIndex ? readEntityIndexState(storage, abortSignal) : Promise.resolve(null),
     Promise.all(storages.map((scopedStorage) => scopedStorage.readAllEntityFiles({ abortSignal }))),
     carrySnippets
@@ -552,23 +587,21 @@ async function buildEntityMentionIndex(
   await yieldEntityRecallScan(abortSignal);
   const sortedEntities = [...entities.values()].sort((left, right) => left.name.localeCompare(right.name));
   await yieldEntityRecallScan(abortSignal);
-  const previousEntities = previousIndex ? JSON.stringify(previousIndex.entities) : "";
-  await yieldEntityRecallScan(abortSignal);
-  const nextEntities = JSON.stringify(sortedEntities);
+  const nextDigest = entitiesDigest(sortedEntities);
   const entityStatusVersionAfter = shouldPersistIndex ? storage.getMemoryStatusVersion() : undefined;
   const canPersistIndex = shouldPersistIndex && entityStatusVersionBefore === entityStatusVersionAfter && persistGeneration === entityMentionCacheGeneration(storage.dir);
   const index: EntityMentionIndex = {
     version: ENTITY_INDEX_VERSION,
     updatedAt:
-      previousIndex && previousEntities === nextEntities
-        ? previousIndex.updatedAt
+      previous && previous.digest === nextDigest
+        ? previous.index.updatedAt
         : new Date().toISOString(),
     entityStatusVersion: canPersistIndex ? entityStatusVersionAfter : undefined,
     entities: sortedEntities,
   };
   if (canPersistIndex) {
     checkEntityRecallAbort(abortSignal);
-    await writeEntityIndexState(storage, index, persistGeneration);
+    await writeEntityIndexState(storage, index, nextDigest, persistGeneration);
   }
   if (pendingSnippetReconcile) index.pendingSnippetReconcile = true;
   return index;

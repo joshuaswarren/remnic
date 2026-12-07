@@ -237,6 +237,38 @@ describe("GraphIndex.spreadingActivation", () => {
     }
   });
 
+  it("counts a mirrored entity link once, from both writers' rows", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "engram-sa-mirror-"));
+    try {
+      const gi = new GraphIndex(dir, cfg);
+      // A's write links A→B; B's later write with the same entity links B→A.
+      await appendEdge(dir, { from: "A.md", to: "B.md", type: "entity", weight: 1.0, label: "e", ts: new Date().toISOString() });
+      await appendEdge(dir, { from: "B.md", to: "A.md", type: "entity", weight: 1.0, label: "e", ts: new Date().toISOString() });
+      await appendEdge(dir, { from: "A.md", to: "C.md", type: "entity", weight: 1.0, label: "e", ts: new Date().toISOString() });
+      const results = await gi.spreadingActivation(["A.md"], 1);
+      const b = results.find((r) => r.path === "B.md");
+      const c = results.find((r) => r.path === "C.md");
+      assert.ok(Math.abs((b?.score ?? 0) - 0.7) < 0.001, `expected 0.7 got ${b?.score}`);
+      assert.equal(b?.score, c?.score);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("still sums distinct entity links between the same pair", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "engram-sa-labels-"));
+    try {
+      const gi = new GraphIndex(dir, cfg);
+      await appendEdge(dir, { from: "A.md", to: "B.md", type: "entity", weight: 1.0, label: "e1", ts: new Date().toISOString() });
+      await appendEdge(dir, { from: "B.md", to: "A.md", type: "entity", weight: 1.0, label: "e2", ts: new Date().toISOString() });
+      const results = await gi.spreadingActivation(["A.md"], 1);
+      const b = results.find((r) => r.path === "B.md");
+      assert.ok(Math.abs((b?.score ?? 0) - 1.4) < 0.001, `expected 1.4 got ${b?.score}`);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("returns [] when feature disabled", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "engram-sa-off-"));
     try {
@@ -745,7 +777,8 @@ describe("GraphIndex.spreadingActivation — assembly deadlines", () => {
       let calls = 0;
       Date.now = () => {
         calls += 1;
-        return calls < 7 ? 1_000 : 2_000;
+        // The deadline holds through every BFS poll, including adjacency materialization.
+        return calls < 8 ? 1_000 : 2_000;
       };
 
       const results = await gi.spreadingActivation(["A.md"], 1, {
