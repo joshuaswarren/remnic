@@ -40,32 +40,32 @@ function skipOn(overrides: ConfigOverrides = {}): PluginConfig {
 test("oversize skip: default config never skips (flag off)", () => {
   const config = parseConfig({ memoryDir: "/tmp/remnic-oversize-test" });
   const huge = turn("x".repeat(1000));
-  assert.equal(isOversizeTurnSkipped(config, "pi:s1", huge, 0), false);
+  assert.equal(isOversizeTurnSkipped(config, "pi:s1", huge), false);
 });
 
 test("oversize skip: turns at or under the char cap are kept", () => {
   const config = skipOn();
-  assert.equal(isOversizeTurnSkipped(config, "pi:s1", turn("x".repeat(100)), 0), false);
-  assert.equal(isOversizeTurnSkipped(config, "pi:s1", turn("x".repeat(50)), 0), false);
+  assert.equal(isOversizeTurnSkipped(config, "pi:s1", turn("x".repeat(100))), false);
+  assert.equal(isOversizeTurnSkipped(config, "pi:s1", turn("x".repeat(50))), false);
 });
 
 test("oversize skip: oversized turns skip with sample rate 0", () => {
   const config = skipOn({ extractionOversizeSampleRate: 0 });
-  assert.equal(isOversizeTurnSkipped(config, "pi:s1", turn("x".repeat(101)), 0), true);
+  assert.equal(isOversizeTurnSkipped(config, "pi:s1", turn("x".repeat(101))), true);
 });
 
 test("oversize skip: sample rate 1 keeps every oversized turn", () => {
   const config = skipOn({ extractionOversizeSampleRate: 1 });
-  assert.equal(isOversizeTurnSkipped(config, "pi:s1", turn("x".repeat(101)), 0), false);
-  assert.equal(isOversizeTurnSkipped(config, "pi:s2", turn("y".repeat(200)), 3), false);
+  assert.equal(isOversizeTurnSkipped(config, "pi:s1", turn("x".repeat(101))), false);
+  assert.equal(isOversizeTurnSkipped(config, "pi:s2", turn("y".repeat(200))), false);
 });
 
 test("oversize skip: sampling is deterministic per turn identity", () => {
   const config = skipOn({ extractionOversizeSampleRate: 0.5 });
   const big = turn("x".repeat(1000));
-  const first = isOversizeTurnSkipped(config, "pi:s1", big, 7);
+  const first = isOversizeTurnSkipped(config, "pi:s1", big);
   for (let i = 0; i < 20; i += 1) {
-    assert.equal(isOversizeTurnSkipped(config, "pi:s1", big, 7), first, "same turn must decide the same way every time");
+    assert.equal(isOversizeTurnSkipped(config, "pi:s1", big), first, "same turn must decide the same way every time");
   }
 });
 
@@ -293,4 +293,15 @@ test("oversize skip: the retry window keeps per-principal entries across calls",
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }
+});
+
+test("oversize skip: sampling is stable across observe retries with fresh timestamps", () => {
+  const config = skipOn({ extractionOversizeSampleRate: 0.5 });
+  const t1 = { ...turn("x".repeat(101)), timestamp: "2026-11-19T00:00:00.000Z" };
+  const t2 = { ...turn("x".repeat(101)), timestamp: "2026-11-20T12:34:56.000Z" };
+  assert.equal(
+    isOversizeTurnSkipped(config, "pi:s1", t1),
+    isOversizeTurnSkipped(config, "pi:s1", t2),
+    "a retried payload re-stamps the timestamp; sampling must not flip",
+  );
 });

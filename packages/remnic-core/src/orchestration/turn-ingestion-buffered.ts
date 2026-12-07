@@ -68,7 +68,7 @@ export async function ingestReplayBatchBuffered(
       // config capability. Without the proof the turn is admitted as before,
       // because skipping would strand content the replay log cannot recover.
       const durablyWritten = options.transcriptDurableByTurn?.[index] === true;
-      if (durablyWritten && isOversizeTurnSkipped(deps.config, bufferKey, turn, index)) {
+      if (durablyWritten && isOversizeTurnSkipped(deps.config, bufferKey, turn)) {
         const transcriptSessionKey = observeTranscriptSessionKey(bufferKey, resolvedWriteTarget, deps.config);
         const skippedTurn: SkippedOversizeTurn = {
           bufferKey,

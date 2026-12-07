@@ -207,6 +207,10 @@ export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord
       timestamp: identity.timestamp,
       sessionKey: identity.sessionKey,
       sourceValidAt: identity.timestamp,
+      // Re-authorize against CURRENT policy on re-ingestion: a namespace or
+      // scope-profile grant revoked after capture must refuse here rather
+      // than extract into a revoked destination (review P2).
+      acceptedCapture: true,
     };
     // Connector provenance must survive recovery: classifyExtractionOrigin
     // and the authority fence key off it, and a dropped connector would

@@ -59,11 +59,14 @@ export function sampleUnit(key: string): number {
   return Number(digest.readBigUInt64BE(0) >> 11n) / 2 ** 53;
 }
 
-function samplingIdentity(bufferKey: string, turn: BufferTurn, index: number): string {
+function samplingIdentity(bufferKey: string, turn: BufferTurn): string {
   if (turn.turnFingerprint !== undefined && turn.turnFingerprint.length > 0) {
     return turn.turnFingerprint;
   }
-  return `${bufferKey}:${turn.timestamp}:${turn.role}:${index}`;
+  // Content-stable fallback: a retried observe re-stamps `timestamp`, so the
+  // identity must not derive from it — sampling would flip between retries
+  // and a skipped turn could later admit (review P2).
+  return `${bufferKey}:${turn.role}:${createHash("sha256").update(turn.content).digest("hex")}`;
 }
 
 /** Narrow gate view of PluginConfig — the extraction-demand flags only. */
@@ -77,12 +80,11 @@ export function isOversizeTurnSkipped(
   oversize: OversizeSkipConfig,
   bufferKey: string,
   turn: BufferTurn,
-  index: number,
 ): boolean {
   if (oversize.extractionOversizeSkipEnabled !== true) return false;
   if (turn.content.length <= oversize.extractionOversizeMaxChars) return false;
   const rate = oversize.extractionOversizeSampleRate;
-  if (rate > 0 && sampleUnit(samplingIdentity(bufferKey, turn, index)) < rate) return false;
+  if (rate > 0 && sampleUnit(samplingIdentity(bufferKey, turn)) < rate) return false;
   return true;
 }
 

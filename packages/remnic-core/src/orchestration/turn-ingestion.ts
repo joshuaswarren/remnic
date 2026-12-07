@@ -295,9 +295,7 @@ export class TurnIngestionCoordinator {
        * durable turns so drains re-resolve current policy for the SAME project binding.
        */
       codingContext?: import("../types.js").CodingContext;
-      /** COS-825: per-turn transcript durability; absent flags never skip (review). */
       transcriptDurableByTurn?: readonly boolean[];
-      /** Replay-only: extraction failures propagate so markers only cover groups whose extraction ran. */
       failOnExtractionFailure?: boolean;
     } = {},
   ): Promise<void> {
@@ -326,6 +324,7 @@ export class TurnIngestionCoordinator {
         sourceFormat: turn.sourceFormat,
         sourceConnector: turn.sourceConnector,
         ...(turn.originRole ? { originRole: turn.originRole } : {}),
+        acceptedCapture: turn.acceptedCapture === true || undefined,
       });
       bySession.set(key, list);
     }

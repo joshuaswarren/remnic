@@ -11,6 +11,14 @@ export interface ReplayTurn extends SourceConnectorProvenance {
   content: string;
   timestamp: string;
   sourceValidAt?: string;
+  /**
+   * True when the turn was an accepted capture being re-ingested (COS-825
+   * replay): the immediate path then routes it through the same
+   * current-policy re-authorization accepted captures get, so a namespace
+   * or scope-profile grant revoked after capture refuses instead of
+   * silently extracting (review P2).
+   */
+  acceptedCapture?: boolean;
   externalId?: string;
   metadata?: Record<string, unknown>;
   parts?: import("../message-parts/index.js").LcmMessagePartInput[];
