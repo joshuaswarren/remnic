@@ -1,5 +1,5 @@
-import type { SourceConnectorProvenance } from "../types.js";
 import { parseIsoUtcTimestamp } from "../utils/iso-timestamp.js";
+import type { SourceConnectorProvenance } from "../types.js";
 
 export type ReplaySource = "openclaw" | "claude" | "chatgpt";
 export type ReplayRole = "user" | "assistant";
@@ -18,11 +18,7 @@ export interface ReplayTurn extends SourceConnectorProvenance {
    * (review).
    */
   replayCapture?: boolean;
-  /**
-   * The pinned destination the record was captured under, restored on the
-   * turn so the re-authorization sees (and re-checks) the namespace replay
-   * actually writes to (review).
-   */
+  /** The pinned destination the record was captured under (re-auth input). */
   writeNamespaceOverride?: string;
   /** Capture-time coding context, restored so the scope re-resolve keeps the project identity. */
   codingContext?: import("../types.js").CodingContext;
@@ -151,7 +147,8 @@ export function validateReplayTurn(turn: ReplayTurn, index?: number): ReplayVali
 
   if (
     turn.sourceValidAt !== undefined &&
-    (typeof turn.sourceValidAt !== "string" || parseIsoTimestamp(turn.sourceValidAt) === null)
+    (typeof turn.sourceValidAt !== "string" ||
+      parseIsoTimestamp(turn.sourceValidAt) === null)
   ) {
     issues.push({
       code: "turn.sourceValidAt.invalid",
