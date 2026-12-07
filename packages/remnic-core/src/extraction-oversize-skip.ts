@@ -141,9 +141,12 @@ const loggedFingerprints = new Map<string, number>();
 // entry for the replayer to find (review).
 function loggedWindowKey(
   destinationDir: string,
-  record: Pick<SkippedOversizeTurn, "contentFingerprint" | "principalOverride" | "writeNamespace">
+  record: Pick<
+    SkippedOversizeTurn,
+    "contentFingerprint" | "principalOverride" | "writeNamespace" | "scopeProfileIdentity"
+  >
 ): string {
-  return `${destinationDir}\u0000${record.principalOverride ?? ""}\u0000${record.writeNamespace ?? ""}\u0000${record.contentFingerprint ?? ""}`;
+  return `${destinationDir}\u0000${record.principalOverride ?? ""}\u0000${record.writeNamespace ?? ""}\u0000${record.scopeProfileIdentity?.profileId ?? ""}\u0000${record.contentFingerprint ?? ""}`;
 }
 
 function fingerprintRecentlyLogged(destinationDir: string, record: SkippedOversizeTurn): boolean {
@@ -210,7 +213,7 @@ export function recordSkippedOversizeTurns(
       const batchKey =
         record.contentFingerprint === undefined
           ? `${record.bufferKey}:${record.index}`
-          : `${record.principalOverride ?? ""}\u0000${record.writeNamespace ?? ""}\u0000${record.contentFingerprint}`;
+          : `${record.principalOverride ?? ""}\u0000${record.writeNamespace ?? ""}\u0000${record.scopeProfileIdentity?.profileId ?? ""}\u0000${record.contentFingerprint}`;
       if (batchSeen.has(batchKey)) continue;
       batchSeen.add(batchKey);
       if (fingerprintRecentlyLogged(dir, record)) continue;

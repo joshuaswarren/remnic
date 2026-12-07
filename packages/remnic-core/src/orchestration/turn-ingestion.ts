@@ -402,21 +402,18 @@ export class TurnIngestionCoordinator {
             writeNamespaceOverride: options.writeNamespaceOverride,
             principalOverride: options.principalOverride,
             scopeProfileWritePlan: options.scopeProfileWritePlan,
-            onTaskSettled: (err, result) => {
-              if (err) return reject(err);
-              // Review: a SKIPPED result (claimed_by_buffer_drain etc.) is
-              // not an extraction; when the caller demands failure, settle
-              // as an error so replay does not mark unextracted turns
-              // complete.
-              if (options.failOnExtractionFailure === true && result !== undefined && result.status !== "completed") {
-                return reject(
-                  new Error(
-                    `replay extraction did not complete: ${result.status}${result.reason ? ` (${result.reason})` : ""}`
+            // A SKIPPED result (claimed_by_buffer_drain etc.) is not an
+            // extraction: under failOnExtractionFailure it rejects so replay
+            // never marks unextracted turns complete (review).
+            onTaskSettled: (err, result) =>
+              err || (options.failOnExtractionFailure === true && result !== undefined && result.status !== "completed")
+                ? reject(
+                    err ??
+                      new Error(
+                        `replay extraction did not complete: ${result?.status ?? "unknown"}${result?.reason ? ` (${result.reason})` : ""}`
+                      )
                   )
-                );
-              }
-              resolve();
-            },
+                : resolve(),
           })
           .catch(reject);
       });
