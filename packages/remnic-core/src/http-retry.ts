@@ -39,7 +39,8 @@ export interface RetryingFetchOptions {
   /**
    * Vendor Retry-After parsing (e.g. a body field). A `null`/`undefined`
    * result falls back to the shared Retry-After header parse, then to
-   * exponential backoff. A number (including 0) is used as-is.
+   * exponential backoff. A finite number (including 0) is clamped to
+   * `[0, maxRetryDelayMs]`; a non-finite one counts as no override.
    */
   retryAfterMs?: (response: Response) => number | null | undefined | Promise<number | null | undefined>;
   /** Wraps an exhausted network/timeout failure into the vendor error. */
@@ -175,7 +176,9 @@ export async function retryingFetch(
     if (response.status === 429 || response.status >= 500) {
       lastError = await options.retryableError(response);
       if (attempt < maxRetries) {
-        const override = options.retryAfterMs ? await options.retryAfterMs(response) : undefined;
+        const raw = options.retryAfterMs ? await options.retryAfterMs(response) : undefined;
+        const override =
+          typeof raw === "number" && Number.isFinite(raw) ? Math.min(maxRetryDelayMs, Math.max(0, raw)) : undefined;
         const delay = override ?? retryAfterHeaderMs(response, maxRetryDelayMs) ?? backoffMs(attempt);
         discardResponseBody(response);
         await waitForRetry(delay, options);

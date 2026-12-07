@@ -217,6 +217,33 @@ test("a vendor retryAfterMs override wins over the header; null falls back", asy
   assert.deepEqual(sleeps, [2_000]);
 });
 
+test("a vendor retryAfterMs override is capped and non-finite values fall back", async () => {
+  const overrides = [3_600_000, -5, Number.NaN, Number.POSITIVE_INFINITY];
+  const sleeps: number[] = [];
+  const { fetchImpl } = scriptFetch([
+    () => jsonResponse({}, 503),
+    () => jsonResponse({}, 503),
+    () => jsonResponse({}, 503),
+    () => jsonResponse({}, 503),
+    () => jsonResponse([]),
+  ]);
+  const response = await retryingFetch("https://api.example.invalid", {
+    fetchImpl,
+    maxRetries: 4,
+    maxRetryDelayMs: 5_000,
+    backoffBaseMs: 100,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    retryAfterMs: () => overrides.shift(),
+    networkError: () => new ConnectorApiError("network"),
+    retryableError: (r) => new ConnectorApiError(`responded ${r.status}`, r.status),
+  });
+  assert.equal(response.status, 200);
+  // Huge -> cap, negative -> 0, NaN and Infinity -> exponential backoff (attempts 2 and 3).
+  assert.deepEqual(sleeps, [5_000, 0, 400, 800]);
+});
+
 test("non-retryable statuses are returned to the caller untouched", async () => {
   const { fetchImpl, calls } = scriptFetch([() => jsonResponse({ error: "nope" }, 404)]);
   const response = await retryingFetch("https://api.example.invalid", {
