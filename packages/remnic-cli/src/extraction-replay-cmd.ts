@@ -13,20 +13,16 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { Orchestrator, parseConfig, resolveRemnicConfigRecord } from "@remnic/core";
 import {
-  Orchestrator,
-  parseConfig,
-  resolveRemnicConfigRecord,
-} from "@remnic/core";
-import {
-  appendReplayCompletions,
-  replayRecordKey,
-  type ReplayCompletionEntry,
-  parseSkipLogLine,
-  recoverSkippedTurns,
-  skipLogDirFor,
   type ExtractionSkipRecord,
   type RecoveredSkipTurn,
+  type ReplayCompletionEntry,
+  appendReplayCompletions,
+  parseSkipLogLine,
+  recoverSkippedTurns,
+  replayRecordKey,
+  skipLogDirFor,
 } from "@remnic/core/extraction-skip-replay.js";
 
 export const EXTRACTION_REPLAY_USAGE =
@@ -111,17 +107,14 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
   const allRecords = loadRecords(logPath);
   const readError = allRecords.readError;
   const malformed = allRecords.malformed;
-  // Partition BEFORE --limit: completion markers live anywhere in the ledger,
-  // so a truncated read could drop them and re-extract completed turns.
-  // Keys carry the pins: one principal's marker must not drop another
-  // principal's identical pending record from the pending set.
+  // Keys carry the pins AND the recorded scope-profile id: one
+  // principal's (or one profile's) marker must not drop another's
+  // identical pending record from the pending set.
   const replayed = new Set(
-    allRecords.records
-      .filter((r) => r.reason === "replayed" && r.contentFingerprint !== undefined)
-      .map(replayRecordKey),
+    allRecords.records.filter((r) => r.reason === "replayed" && r.contentFingerprint !== undefined).map(replayRecordKey)
   );
   const pending = allRecords.records.filter(
-    (r) => r.reason === "oversize" && (r.contentFingerprint === undefined || !replayed.has(replayRecordKey(r))),
+    (r) => r.reason === "oversize" && (r.contentFingerprint === undefined || !replayed.has(replayRecordKey(r)))
   );
   const records = pending;
   if (readError !== undefined) {
@@ -131,23 +124,27 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
     return 1;
   }
   if (records.length === 0) {
-    deps.stdout(`no skipped-turn records for ${args.date} at ${logPath}${malformed > 0 ? ` (${malformed} malformed lines ignored)` : ""}`);
+    deps.stdout(
+      `no skipped-turn records for ${args.date} at ${logPath}${malformed > 0 ? ` (${malformed} malformed lines ignored)` : ""}`
+    );
     return 0;
   }
   const selected = args.limit === undefined ? records : records.slice(0, args.limit);
 
   const { recovered, unresolved, alreadyReplayed } = await recoverSkippedTurns(selected);
   deps.stdout(
-    `replay ${args.date}: ${records.length} skipped-turn records, ${recovered.length} recovered from transcripts, ${unresolved.length} unresolved, ${malformed} malformed log lines`,
+    `replay ${args.date}: ${records.length} skipped-turn records, ${recovered.length} recovered from transcripts, ${unresolved.length} unresolved, ${malformed} malformed log lines`
   );
   for (const miss of unresolved) {
     deps.stderr(
-      `unresolved: session=${miss.sessionKey} timestamp=${miss.timestamp} charLength=${miss.charLength} transcript=${miss.transcriptPath}`,
+      `unresolved: session=${miss.sessionKey} timestamp=${miss.timestamp} charLength=${miss.charLength} transcript=${miss.transcriptPath}`
     );
   }
   if (args.dryRun || recovered.length === 0) {
     if (alreadyReplayed.length > 0) {
-      deps.stdout(`${alreadyReplayed.length} record(s) already replayed — nothing to do${unresolved.length > 0 ? `, ${unresolved.length} unresolved` : ""}`);
+      deps.stdout(
+        `${alreadyReplayed.length} record(s) already replayed — nothing to do${unresolved.length > 0 ? `, ${unresolved.length} unresolved` : ""}`
+      );
     }
     return unresolved.length > 0 ? 1 : 0;
   }
@@ -170,7 +167,9 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
       { namespace?: string; principal?: string; records: ExtractionSkipRecord[]; turns: RecoveredSkipTurn["turn"][] }
     >();
     for (const { record, turn } of recovered) {
-      const key = `${record.writeNamespace ?? ""}\u0000${record.principalOverride ?? ""}`;
+      // Profile id joins the key: two profiles sharing a namespace must not
+      // share one re-authorization (each group resolves its own scope plan).
+      const key = `${record.writeNamespace ?? ""}\u0000${record.principalOverride ?? ""}\u0000${record.scopeProfileIdentity?.profileId ?? ""}`;
       const group = groups.get(key) ?? { records: [], turns: [] };
       if (record.writeNamespace !== undefined) group.namespace = record.writeNamespace;
       if (record.principalOverride !== undefined) group.principal = record.principalOverride;
@@ -183,7 +182,7 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
     // extracting nothing. Refuse instead.
     if (config.captureMode === "explicit") {
       deps.stderr(
-        "refusing replay: captureMode=explicit suppresses implicit extraction for re-ingested turns; switch the capture mode before replaying skipped turns",
+        "refusing replay: captureMode=explicit suppresses implicit extraction for re-ingested turns; switch the capture mode before replaying skipped turns"
       );
       return 1;
     }
@@ -195,7 +194,7 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
       if (foreignPin && !namespacesEnabled) {
         failures += 1;
         deps.stderr(
-          `refusing ${group.turns.length} turns pinned to namespace=${group.namespace}: namespaces are disabled in this config; enable them before replay so content keeps its storage routing`,
+          `refusing ${group.turns.length} turns pinned to namespace=${group.namespace}: namespaces are disabled in this config; enable them before replay so content keeps its storage routing`
         );
         continue;
       }

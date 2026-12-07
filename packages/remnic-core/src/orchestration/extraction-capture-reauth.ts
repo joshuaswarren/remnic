@@ -161,6 +161,13 @@ export function reauthorizeCaptureTurns(inputs: CaptureReauthInputs): CaptureRea
           return { kind: "deliver", skipReason: "scope_profile_revoked" };
         }
         effectiveScopePlan = fresh;
+      } else if (acceptedTurn?.scopeProfileIdentity !== undefined) {
+        // Review: a recorded profile that NO LONGER RESOLVES (removed or
+        // renamed) must refuse too — proceeding without a plan would drop
+        // the scope-profile protection entirely.
+        const err = policySkipError("scope_profile_revoked");
+        if (err) return { kind: "deliver", error: err };
+        return { kind: "deliver", skipReason: "scope_profile_revoked" };
       }
     }
   }

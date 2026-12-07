@@ -322,6 +322,7 @@ export class TurnIngestionCoordinator {
         replayCapture: turn.replayCapture === true || undefined,
         codingContext: turn.codingContext,
         scopeProfileIdentity: turn.scopeProfileIdentity,
+        writeNamespaceOverride: turn.writeNamespaceOverride,
       });
       bySession.set(key, list);
     }
@@ -401,7 +402,21 @@ export class TurnIngestionCoordinator {
             writeNamespaceOverride: options.writeNamespaceOverride,
             principalOverride: options.principalOverride,
             scopeProfileWritePlan: options.scopeProfileWritePlan,
-            onTaskSettled: (err) => (err ? reject(err) : resolve()),
+            onTaskSettled: (err, result) => {
+              if (err) return reject(err);
+              // Review: a SKIPPED result (claimed_by_buffer_drain etc.) is
+              // not an extraction; when the caller demands failure, settle
+              // as an error so replay does not mark unextracted turns
+              // complete.
+              if (options.failOnExtractionFailure === true && result !== undefined && result.status !== "completed") {
+                return reject(
+                  new Error(
+                    `replay extraction did not complete: ${result.status}${result.reason ? ` (${result.reason})` : ""}`
+                  )
+                );
+              }
+              resolve();
+            },
           })
           .catch(reject);
       });

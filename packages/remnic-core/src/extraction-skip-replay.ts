@@ -107,15 +107,26 @@ export interface RecoveredSkipTurn {
 }
 
 /**
- * Ledger identity for one record: fingerprint PLUS principal/namespace pins.
- * Dedupe, completion markers and the CLI's pending filter must all use THIS —
- * a content-only key lets one principal's completion drop another principal's
- * identical pending record (review).
+ * Ledger identity for one record: fingerprint PLUS principal/namespace pins
+ * PLUS scope-profile id. Dedupe, completion markers and the CLI's pending
+ * filter must all use THIS — a content-only key lets one principal's
+ * completion drop another principal's identical pending record, and a
+ * pin-only key lets one profile's marker clear another profile's record at
+ * the same namespace (review).
  */
 export function replayRecordKey(
-  r: Pick<ExtractionSkipRecord, "contentFingerprint" | "principalOverride" | "writeNamespace">
+  r: Pick<ExtractionSkipRecord, "contentFingerprint" | "principalOverride" | "writeNamespace" | "scopeProfileIdentity">
 ): string {
-  return `${r.contentFingerprint ?? ""}\u0000${r.principalOverride ?? ""}\u0000${r.writeNamespace ?? ""}`;
+  return `${r.contentFingerprint ?? ""}\u0000${r.principalOverride ?? ""}\u0000${r.writeNamespace ?? ""}\u0000${r.scopeProfileIdentity?.profileId ?? ""}`;
+}
+
+/** One UTC day earlier, for sibling transcript-day lookups. */
+function previousDayPath(transcriptPath: string): string {
+  const m = transcriptPath.match(/(\d{4}-\d{2}-\d{2})\.jsonl$/);
+  if (!m) return transcriptPath;
+  const day = new Date(`${m[1]}T00:00:00Z`);
+  day.setUTCDate(day.getUTCDate() - 1);
+  return transcriptPath.replace(/(\d{4}-\d{2}-\d{2})\.jsonl$/, `${day.toISOString().slice(0, 10)}.jsonl`);
 }
 
 /**
@@ -168,11 +179,17 @@ export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord
     // identity. The key is consumed only on SUCCESS: a record that fails to
     // resolve must not suppress a genuine twin.
     if (seenKeys.has(replayRecordKey(record))) continue;
-    let lines = transcriptCache.get(record.transcriptPath);
-    if (lines === undefined) {
+    // The transcript store rotates by APPEND date and the skip log is
+    // written later, so a record written just after UTC midnight can name
+    // the new day while the line landed in the previous day's file — try
+    // the recorded day first, then the day before (review).
+    const loadLines = async (candidate: string): Promise<TranscriptLine[]> => {
+      const cached = transcriptCache.get(candidate);
+      if (cached !== undefined) return cached;
+      let loaded: TranscriptLine[] = [];
       try {
-        const raw = await readFile(record.transcriptPath, "utf-8");
-        lines = raw
+        const raw = await readFile(candidate, "utf-8");
+        loaded = raw
           .split("\n")
           .filter((line) => line.trim().length > 0)
           .flatMap((line) => {
@@ -188,17 +205,23 @@ export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord
             return parsed.success ? [parsed.data] : [];
           });
       } catch {
-        lines = [];
+        loaded = [];
       }
-      transcriptCache.set(record.transcriptPath, lines);
+      transcriptCache.set(candidate, loaded);
+      return loaded;
+    };
+    let match: TranscriptLine | undefined;
+    for (const candidate of [record.transcriptPath, previousDayPath(record.transcriptPath)]) {
+      const lines = await loadLines(candidate);
+      match = lines.find(
+        (line) =>
+          line.sessionKey !== undefined &&
+          line.role !== undefined &&
+          line.content !== undefined &&
+          observeTranscriptFingerprint(line.sessionKey, line.role, line.content) === record.contentFingerprint
+      );
+      if (match !== undefined) break;
     }
-    const match = lines.find(
-      (line) =>
-        line.sessionKey !== undefined &&
-        line.role !== undefined &&
-        line.content !== undefined &&
-        observeTranscriptFingerprint(line.sessionKey, line.role, line.content) === record.contentFingerprint
-    );
     if (
       match === undefined ||
       match.sessionKey === undefined ||
@@ -231,6 +254,10 @@ export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord
       // would mark an unextracted turn complete — review).
       replayCapture: true,
     };
+    // The replay CLI re-passes this pin as the queue's writeNamespaceOverride;
+    // carrying it on the turn lets the re-authorization see the pinned
+    // destination it must re-check (review).
+    if (record.writeNamespace !== undefined) turn.writeNamespaceOverride = record.writeNamespace;
     // Connector provenance must survive recovery: classifyExtractionOrigin
     // and the authority fence key off it, and a dropped connector would
     // reclassify a connector turn as trusted user content (review P1).

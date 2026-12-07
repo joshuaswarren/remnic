@@ -268,3 +268,41 @@ test("skip replay: recovered turn keeps the connector provenance", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("skip replay: a record written after UTC midnight finds the previous day's transcript file", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-skip-replay-"));
+  try {
+    // Transcript line appended 23:59:59 UTC (writes into the OLD day's file);
+    // the skip log was written just after midnight and names the NEW day.
+    const transcriptPath = path.join(dir, "2026-11-20.jsonl");
+    await writeFile(
+      transcriptPath,
+      JSON.stringify({
+        role: "assistant",
+        content: "hugest",
+        timestamp: "2026-11-19T23:59:59.000Z",
+        sessionKey: TRANSCRIPT_SESSION,
+      }),
+      "utf-8"
+    );
+    const { recovered, unresolved } = await recoverSkippedTurns([
+      record({ transcriptPath: path.join(dir, "2026-11-21.jsonl") }),
+    ]);
+    assert.equal(unresolved.length, 0, "the previous day's file is consulted");
+    assert.equal(recovered.length, 1);
+    assert.equal(recovered[0]?.turn.content, "hugest");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("skip replay: recovered turns carry the pinned namespace for re-authorization", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-skip-replay-"));
+  try {
+    const transcriptPath = await writeTranscript(dir);
+    const { recovered } = await recoverSkippedTurns([record({ transcriptPath, writeNamespace: "ns-work" })]);
+    assert.equal(recovered[0]?.turn.writeNamespaceOverride, "ns-work", "the re-auth must see the pinned destination");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -18,6 +18,12 @@ export interface ReplayTurn extends SourceConnectorProvenance {
    * (review).
    */
   replayCapture?: boolean;
+  /**
+   * The pinned destination the record was captured under, restored on the
+   * turn so the re-authorization sees (and re-checks) the namespace replay
+   * actually writes to (review).
+   */
+  writeNamespaceOverride?: string;
   /** Capture-time coding context, restored so the scope re-resolve keeps the project identity. */
   codingContext?: import("../types.js").CodingContext;
   /** Capture-time scope-profile identity (see BufferTurn.scopeProfileIdentity). */
