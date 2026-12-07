@@ -91,6 +91,16 @@ export interface RecoveredSkipTurn {
 }
 
 /**
+ * Ledger identity for one record: fingerprint PLUS principal/namespace pins.
+ * Dedupe, completion markers and the CLI's pending filter must all use THIS —
+ * a content-only key lets one principal's completion drop another principal's
+ * identical pending record (review).
+ */
+export function replayRecordKey(r: Pick<ExtractionSkipRecord, "contentFingerprint" | "principalOverride" | "writeNamespace">): string {
+  return `${r.contentFingerprint ?? ""}\u0000${r.principalOverride ?? ""}\u0000${r.writeNamespace ?? ""}`;
+}
+
+/**
  * Recover skipped turns by re-reading their transcript files. Matching uses
  * the transcript line's OWN dedupe identity — sha256(sessionKey\0role\0content,
  * the same digest ObserveTranscriptPersister writes) recorded in the skip log
@@ -111,11 +121,9 @@ export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord
   // principals (or namespaces) can send identical content, and one principal's
   // marker must never clear the other's record (review: content-only keys
   // silently dropped the second principal's recovery).
-  const recordKey = (r: ExtractionSkipRecord): string =>
-    `${r.contentFingerprint ?? ""}\u0000${r.principalOverride ?? ""}\u0000${r.writeNamespace ?? ""}`;
   const seenKeys = new Set<string>();
   const replayedKeys = new Set(
-    records.filter((r) => r.reason === "replayed" && r.contentFingerprint !== undefined).map(recordKey)
+    records.filter((r) => r.reason === "replayed" && r.contentFingerprint !== undefined).map(replayRecordKey)
   );
   const recovered: RecoveredSkipTurn[] = [];
   const unresolved: ExtractionSkipRecord[] = [];
@@ -129,7 +137,7 @@ export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord
     // A ledger marker (or an identical record) marked replayed: the retry
     // must not re-extract the turn. Keys carry the pins, so the marker only
     // clears records from the same principal/namespace.
-    if (record.reason === "replayed" || replayedKeys.has(recordKey(record))) {
+    if (record.reason === "replayed" || replayedKeys.has(replayRecordKey(record))) {
       alreadyReplayed.push(record);
       continue;
     }
@@ -141,7 +149,7 @@ export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord
     // one line can stand for several logged records — replay it once per
     // identity. The key is consumed only on SUCCESS: a record that fails to
     // resolve must not suppress a genuine twin.
-    if (seenKeys.has(recordKey(record))) continue;
+    if (seenKeys.has(replayRecordKey(record))) continue;
     let lines = transcriptCache.get(record.transcriptPath);
     if (lines === undefined) {
       try {
@@ -182,7 +190,7 @@ export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord
       unresolved.push(record);
       continue;
     }
-    seenKeys.add(recordKey(record));
+    seenKeys.add(replayRecordKey(record));
     // SAFETY: the ledger refine validated oversize records carry these exact
     // identity fields; the assertion only restates that guarantee for TS.
     const identity = record as {

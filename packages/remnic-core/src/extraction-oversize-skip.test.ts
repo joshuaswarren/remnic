@@ -228,3 +228,69 @@ test("oversize skip: log line omits unset namespace/principal pins", async () =>
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("oversize skip: identical fingerprints with different principals both log in the retry window", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-pins-"));
+  const today = new Date().toISOString().slice(0, 10);
+  try {
+    const config = skipOn();
+    const big = turn("x".repeat(1000));
+    // Same session/role/content => same fingerprint; only the principal pin
+    // differs. The retry window must not suppress the second principal's
+    // record — its turn is still excluded from admission and the replayer
+    // would never find it (review).
+    const outcome = await recordSkippedOversizeTurns(memoryDir, config, [
+      {
+        bufferKey: "pi:s1",
+        turn: big,
+        index: 0,
+        writeNamespace: "ns-work",
+        principalOverride: "alice",
+        transcriptSessionKey: "ns-work:pi:s1",
+        contentFingerprint: "f".repeat(64),
+      },
+      {
+        bufferKey: "pi:s1",
+        turn: big,
+        index: 1,
+        writeNamespace: "ns-work",
+        principalOverride: "bob",
+        transcriptSessionKey: "ns-work:pi:s1",
+        contentFingerprint: "f".repeat(64),
+      },
+    ]);
+    assert.equal(outcome.count, 2, "both principals' records are logged");
+    const raw = await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8");
+    // SAFETY: the writer emits one JSON object per line; the assertion only reads the pin field.
+    const pins = raw.trim().split("\n").map((line) => (JSON.parse(line) as SkipLogEntry).principalOverride);
+    assert.deepEqual(pins, ["alice", "bob"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("oversize skip: the retry window keeps per-principal entries across calls", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oversize-window-"));
+  const today = new Date().toISOString().slice(0, 10);
+  try {
+    const config = skipOn();
+    const big = turn("x".repeat(1000));
+    const record = (principal: string, index: number) => ({
+      bufferKey: "pi:s1",
+      turn: big,
+      index,
+      writeNamespace: "ns-work",
+      principalOverride: principal,
+      transcriptSessionKey: "ns-work:pi:s1",
+      contentFingerprint: "e".repeat(64),
+    });
+    await recordSkippedOversizeTurns(memoryDir, config, [record("alice", 0)]);
+    await recordSkippedOversizeTurns(memoryDir, config, [record("bob", 0)]);
+    const raw = await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8");
+    // SAFETY: the writer emits one JSON object per line; the assertion only reads the pin field.
+    const pins = raw.trim().split("\n").map((line) => (JSON.parse(line) as SkipLogEntry).principalOverride);
+    assert.deepEqual(pins, ["alice", "bob"], "the second call's identical fingerprint must still log");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});

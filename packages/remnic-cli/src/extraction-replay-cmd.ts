@@ -20,6 +20,7 @@ import {
 } from "@remnic/core";
 import {
   appendReplayCompletions,
+  replayRecordKey,
   type ReplayCompletionEntry,
   parseSkipLogLine,
   recoverSkippedTurns,
@@ -112,13 +113,15 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
   const malformed = allRecords.malformed;
   // Partition BEFORE --limit: completion markers live anywhere in the ledger,
   // so a truncated read could drop them and re-extract completed turns.
+  // Keys carry the pins: one principal's marker must not drop another
+  // principal's identical pending record from the pending set.
   const replayed = new Set(
     allRecords.records
       .filter((r) => r.reason === "replayed" && r.contentFingerprint !== undefined)
-      .map((r) => r.contentFingerprint),
+      .map(replayRecordKey),
   );
   const pending = allRecords.records.filter(
-    (r) => r.reason === "oversize" && (r.contentFingerprint === undefined || !replayed.has(r.contentFingerprint)),
+    (r) => r.reason === "oversize" && (r.contentFingerprint === undefined || !replayed.has(replayRecordKey(r))),
   );
   const records = pending;
   if (readError !== undefined) {

@@ -123,11 +123,20 @@ const LOGGED_FINGERPRINT_TTL_MS = 10 * 60 * 1000;
 const LOGGED_FINGERPRINT_MAX = 8192;
 const loggedFingerprints = new Map<string, number>();
 
-function fingerprintRecentlyLogged(destinationDir: string, fingerprint: string | undefined): boolean {
-  if (fingerprint === undefined) return false;
-  const seenAt = loggedFingerprints.get(`${destinationDir}\u0000${fingerprint}`);
+// Retry-window identity is destination + pins + fingerprint: two principals
+// (or namespaces) can send identical content, and suppressing the second
+// principal's record would exclude its turn from extraction with no skip-log
+// entry for the replayer to find (review).
+function loggedWindowKey(destinationDir: string, record: Pick<SkippedOversizeTurn, "contentFingerprint" | "principalOverride" | "writeNamespace">): string {
+  return `${destinationDir}\u0000${record.principalOverride ?? ""}\u0000${record.writeNamespace ?? ""}\u0000${record.contentFingerprint ?? ""}`;
+}
+
+function fingerprintRecentlyLogged(destinationDir: string, record: SkippedOversizeTurn): boolean {
+  if (record.contentFingerprint === undefined) return false;
+  const key = loggedWindowKey(destinationDir, record);
+  const seenAt = loggedFingerprints.get(key);
   if (seenAt !== undefined && Date.now() - seenAt < LOGGED_FINGERPRINT_TTL_MS) return true;
-  if (seenAt !== undefined) loggedFingerprints.delete(`${destinationDir}\u0000${fingerprint}`);
+  if (seenAt !== undefined) loggedFingerprints.delete(key);
   return false;
 }
 
@@ -138,7 +147,7 @@ function rememberLoggedFingerprints(destinationDir: string, records: readonly Sk
       const oldest = loggedFingerprints.keys().next().value;
       if (oldest !== undefined) loggedFingerprints.delete(oldest);
     }
-    loggedFingerprints.set(`${destinationDir}\u0000${record.contentFingerprint}`, Date.now());
+    loggedFingerprints.set(loggedWindowKey(destinationDir, record), Date.now());
   }
 }
 
@@ -183,11 +192,16 @@ export function recordSkippedOversizeTurns(
     const batchSeen = new Set<string>();
     for (const record of skipped) {
       // A batch can carry the same oversized turn twice (client re-POST);
-      // write its record once, keyed by content identity.
-      const batchKey = record.contentFingerprint ?? `${record.bufferKey}:${record.index}`;
+      // write its record once per identity. The key includes the pins: a
+      // mixed-pin batch must never collapse two principals' records into one
+      // (review — same class as the retry-window key).
+      const batchKey =
+        record.contentFingerprint === undefined
+          ? `${record.bufferKey}:${record.index}`
+          : `${record.principalOverride ?? ""}\u0000${record.writeNamespace ?? ""}\u0000${record.contentFingerprint}`;
       if (batchSeen.has(batchKey)) continue;
       batchSeen.add(batchKey);
-      if (fingerprintRecentlyLogged(dir, record.contentFingerprint)) continue;
+      if (fingerprintRecentlyLogged(dir, record)) continue;
       const { bufferKey, turn, index, writeNamespace, principalOverride, transcriptSessionKey, contentFingerprint } = record;
       // The transcript persister rotates files by APPEND date and stamps its
       // own time, so the durable copy of this turn lives in today's file —
