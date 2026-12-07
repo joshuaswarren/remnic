@@ -125,6 +125,9 @@ function previousDayPath(transcriptPath: string): string {
   const m = transcriptPath.match(/(\d{4}-\d{2}-\d{2})\.jsonl$/);
   if (!m) return transcriptPath;
   const day = new Date(`${m[1]}T00:00:00Z`);
+  // A damaged record (e.g. 2026-13-01) must not abort the whole replay:
+  // keep the original path and let normal recovery report it unresolved.
+  if (Number.isNaN(day.getTime())) return transcriptPath;
   day.setUTCDate(day.getUTCDate() - 1);
   return transcriptPath.replace(/(\d{4}-\d{2}-\d{2})\.jsonl$/, `${day.toISOString().slice(0, 10)}.jsonl`);
 }

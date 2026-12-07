@@ -124,13 +124,25 @@ export function reauthorizeCaptureTurns(inputs: CaptureReauthInputs): CaptureRea
         return { kind: "deliver", skipReason: "scope_profile_revoked" };
       }
     }
-    const replayProfileAuthorized = isReplay && effectiveScopePlan !== undefined && effectiveScopePlan !== null;
+    const replayProfileAuthorized =
+      isReplay &&
+      effectiveScopePlan !== undefined &&
+      effectiveScopePlan !== null &&
+      pinnedNamespace !== undefined &&
+      effectiveScopePlan.writeNamespace === pinnedNamespace;
     if (!namespacesOn && pinnedNamespace !== undefined && pinnedNamespace !== deps.config.defaultNamespace) {
       const err = policySkipError("pinned_namespace_unavailable");
       if (err) return { kind: "deliver", error: err };
       return { kind: "deliver", skipReason: "pinned_namespace_unavailable" };
     }
-    if (namespacesOn && pinnedNamespace !== undefined && !effectiveScopePlan && !replayProfileAuthorized) {
+    // A fresh profile plan only waives the ACL check when it writes to the
+    // SAME namespace the capture pinned; otherwise the pinned destination is
+    // still subject to its own grant re-check (review: a plan authorizing a
+    // different namespace must not launder a revoked pin).
+    const planCoversPin =
+      effectiveScopePlan != null &&
+      (isAccepted || (pinnedNamespace !== undefined && effectiveScopePlan.writeNamespace === pinnedNamespace));
+    if (namespacesOn && pinnedNamespace !== undefined && !planCoversPin) {
       const originalContext = acceptedTurn?.codingContext ?? null;
       const overlay = originalContext
         ? resolveCodingNamespaceOverlay(originalContext, deps.config.codingMode, deps.config.defaultNamespace)

@@ -306,3 +306,20 @@ test("skip replay: recovered turns carry the pinned namespace for re-authorizati
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("skip replay: a damaged transcript date reports unresolved instead of aborting", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-skip-replay-"));
+  try {
+    const good = await writeTranscript(dir);
+    const { recovered, unresolved } = await recoverSkippedTurns([
+      record({ transcriptPath: good }),
+      // A malformed month passes the record schema; previousDayPath must not
+      // throw on it — the record stays unresolved like any missing copy.
+      record({ transcriptPath: path.join(dir, "2026-13-01.jsonl"), contentFingerprint: "d".repeat(64) }),
+    ]);
+    assert.equal(recovered.length, 1);
+    assert.equal(unresolved.length, 1, "the damaged record is reported, not fatal");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
