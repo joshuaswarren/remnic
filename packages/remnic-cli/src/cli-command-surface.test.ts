@@ -33,18 +33,25 @@ import { after, before, test } from "node:test";
 
 import { runCli } from "./run-cli.js";
 
-// ── Isolate HOME for the entire file ────────────────────────────────────────
+// ── Isolate HOME and the remote daemon for the entire file ──────────────────
 // The dispatcher runs migrateFromEngram() for every non-migrate command; that
 // reads/writes ~/.engram + ~/.remnic. Point HOME at a temp dir so the one-shot
 // migration is a no-op against empty state and no test touches the developer's
-// real config.
+// real config. A host-level REMNIC_DAEMON_URL (or legacy ENGRAM_DAEMON_URL)
+// switches status and doctor to remote mode, so clear it to pin local mode.
+const DAEMON_URL_ENV = ["REMNIC_DAEMON_URL", "ENGRAM_DAEMON_URL"];
 let tempHome = "";
 let originalHome: string | undefined;
+const originalDaemonUrls = new Map<string, string | undefined>();
 
 before(async () => {
   originalHome = process.env.HOME;
   tempHome = await mkdtemp(path.join(os.tmpdir(), "remnic-surface-"));
   process.env.HOME = tempHome;
+  for (const name of DAEMON_URL_ENV) {
+    originalDaemonUrls.set(name, process.env[name]);
+    delete process.env[name];
+  }
 });
 
 after(async () => {
@@ -52,6 +59,10 @@ after(async () => {
     delete process.env.HOME;
   } else {
     process.env.HOME = originalHome;
+  }
+  for (const [name, value] of originalDaemonUrls) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
   }
   await rm(tempHome, { recursive: true, force: true });
 });
