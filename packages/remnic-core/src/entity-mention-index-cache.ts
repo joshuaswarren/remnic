@@ -171,9 +171,8 @@ function persistedIndexFile(dir: string): string {
 function rememberPersisted(file: string, entry: PersistedEntry): void {
   persistedByFile.delete(file);
   persistedByFile.set(file, entry);
-  while (persistedByFile.size > MAX_SLOTS) {
-    const oldest = persistedByFile.keys().next().value;
-    if (typeof oldest !== "string") break;
+  for (const oldest of persistedByFile.keys()) {
+    if (persistedByFile.size <= MAX_SLOTS) break;
     persistedByFile.delete(oldest);
   }
 }
