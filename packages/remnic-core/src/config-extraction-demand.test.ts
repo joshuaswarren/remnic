@@ -77,4 +77,8 @@ test("summaries recall lookback extends by the cadence skew", () => {
   assert.equal(summariesRecallLookbackHours(24, 4), 27);
   assert.equal(summariesRecallLookbackHours(24, 24), 47);
   assert.equal(summariesRecallLookbackHours(6, 2), 7);
+  // Zero stays disabled at any cadence (review P1).
+  assert.equal(summariesRecallLookbackHours(0, 4), 0);
+  assert.equal(summariesRecallLookbackHours(0, 24), 0);
+  assert.equal(summariesRecallLookbackHours(0, undefined), 0);
 });

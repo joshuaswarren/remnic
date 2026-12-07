@@ -88,6 +88,9 @@ function unitIntervalFrom(cfg: RawConfig, key: "extractionOversizeSampleRate"): 
  * hid new summaries from recall entirely).
  */
 export function summariesRecallLookbackHours(resolvedHours: number, cadenceHours: number | undefined): number {
+  // 0 (or negative) is the documented disable value: cadence must never
+  // revive it (review P1 — zero-value semantics are a compatibility contract).
+  if (resolvedHours <= 0) return resolvedHours;
   const cadence = cadenceHours !== undefined && Number.isInteger(cadenceHours) && cadenceHours >= 1 ? cadenceHours : 1;
   return resolvedHours + Math.max(0, cadence - 1);
 }
