@@ -38,7 +38,10 @@ export function buildActivationAdjacency(
     const kept = undirected.get(key);
     if (!kept || strength > kept.strength) undirected.set(key, { edge, strength });
   }
+  let built = 0;
   for (const { edge } of undirected.values()) {
+    if ((built & 1023) === 0 && deadlineExpired()) return null;
+    built += 1;
     addAdj(edge.from, edge);
     addAdj(edge.to, { ...edge, from: edge.to, to: edge.from });
   }

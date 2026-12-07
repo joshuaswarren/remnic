@@ -777,7 +777,8 @@ describe("GraphIndex.spreadingActivation — assembly deadlines", () => {
       let calls = 0;
       Date.now = () => {
         calls += 1;
-        return calls < 7 ? 1_000 : 2_000;
+        // The deadline holds through every BFS poll, including adjacency materialization.
+        return calls < 8 ? 1_000 : 2_000;
       };
 
       const results = await gi.spreadingActivation(["A.md"], 1, {
