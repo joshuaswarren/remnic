@@ -326,7 +326,7 @@ export function nextExtractionRetryState(
   prev: ExtractionRetryStateEntry | undefined,
   cls: ExtractionFailureClass,
   now: number,
-  persisted: { attempts: number; nextEligibleAt: string; firstFailedAt: string; lastFailureClass: ExtractionFailureClass; permanentAttempts?: number } | undefined,
+  persisted: { attempts: number; permanentAttempts?: number } | undefined,
   bounds: ExtractionRetryBounds,
 ): ExtractionRetryStateEntry {
   const persistedAttempts = persisted?.attempts ?? 0;
@@ -334,8 +334,11 @@ export function nextExtractionRetryState(
   const attempts = Math.max(prev?.attempts ?? 0, persistedAttempts) + 1;
   // Terminal refusals count separately — transient/setup failures must not consume the allowance (#3757).
   const permanentAttempts = Math.max(prev?.permanentAttempts ?? 0, persistedPermanentAttempts) + (cls === "provider_permanent" ? 1 : 0);
-  const persistedFirstFailedAtMs = persisted ? Date.parse(persisted.firstFailedAt) : Number.NaN;
-  const firstFailedAtMs = prev?.firstFailedAtMs ?? (Number.isFinite(persistedFirstFailedAtMs) ? persistedFirstFailedAtMs : now);
+  // The entry recorded in THIS call is stamped with the current time, never with
+  // another coordinator's older first-failure time: capping orders entries by
+  // firstFailedAt, so an inherited timestamp would make this failure the first
+  // eviction candidate and drop it from both stores.
+  const firstFailedAtMs = prev?.firstFailedAtMs ?? now;
   // Past its cap → long-park; the window survives a raised ceiling (#3521).
   const nextEligibleAtMs = extractionFailureLongParks(cls,
       cls === "provider_permanent" ? permanentAttempts : attempts,

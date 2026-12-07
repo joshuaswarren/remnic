@@ -167,3 +167,50 @@ test("the recorded count is one when nothing else recorded the fingerprint", () 
 
   assert.equal(next.attempts, 1, "the first failure counts as one attempt");
 });
+
+test("a failure recorded now survives the cap when the mirror is full", () => {
+  // The mirror holds the maximum number of entries and the persisted state has
+  // an OLDER entry for the fingerprint this call records. Capping orders by
+  // firstFailedAt, so an entry stamped with that older time would be the first
+  // eviction candidate and the failure just recorded would vanish from both
+  // stores.
+  const full: ExtractionRetryStateEntry[] = [];
+  for (let i = 0; i < 500; i += 1) {
+    full.push({
+      attempts: 1,
+      nextEligibleAtMs: 0,
+      firstFailedAtMs: 2_000 + i,
+      lastFailureClass: TRANSIENT,
+    });
+  }
+  const mirror: RetryMirror = new Map([["default", new Map<string, ExtractionRetryStateEntry>(
+    full.map((entry, i) => [`F${i}`, entry]),
+  )]]);
+  const persisted = {
+    fingerprint: "F",
+    attempts: 4,
+    nextEligibleAt: new Date(1_000).toISOString(),
+    firstFailedAt: new Date(1_000).toISOString(),
+    lastFailureClass: TRANSIENT,
+  };
+  const meta: MetaState = {
+    extractionCount: 0,
+    lastExtractionAt: null,
+    lastConsolidationAt: null,
+    totalMemories: 0,
+    totalEntities: 0,
+    extractionRetryState: [persisted],
+  };
+
+  // The coordinator's mirror never saw this fingerprint: it records the failure
+  // now, continuing the persisted count. The failure is transient, so capping
+  // does not pin it - only its first-failure time decides whether it survives.
+  const recorded = nextExtractionRetryState(mirror.get("default")?.get("F"), TRANSIENT, 9_000, persisted, BOUNDS);
+  mirror.get("default")?.set("F", recorded);
+
+  persistRetryStateToMeta(mirror, "default", meta, 3);
+
+  const kept = meta.extractionRetryState?.find((e) => e.fingerprint === "F");
+  assert.ok(kept, "the failure recorded in this call survives the cap");
+  assert.equal(kept?.attempts, 5, "the recorded count still continues from the persisted count");
+});
