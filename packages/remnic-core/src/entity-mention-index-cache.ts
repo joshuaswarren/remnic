@@ -1,5 +1,6 @@
 import path from "node:path";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { mkdir, open, rm, stat, writeFile } from "node:fs/promises";
 import { raceAbort } from "./abort-error.js";
 import { entityMentionEpoch } from "./entity-mention-epoch.js";
 import { log } from "./logger.js";
@@ -70,6 +71,17 @@ const localGenerationByDir = new Map<string, number>();
 const publishedGenerationByDir = new Map<string, number>();
 const persistTailByDir = new Map<string, Promise<void>>();
 
+let persistedReadObserverForTest: ((file: string) => void) | undefined;
+
+/** Test-only: observe every whole-file read of a persisted mention index (#3752). */
+export function setPersistedMentionIndexReadObserverForTest(observer?: (file: string) => void): void {
+  persistedReadObserverForTest = observer;
+}
+
+function notePersistedMentionIndexRead(file: string): void {
+  persistedReadObserverForTest?.(file);
+}
+
 function resolveMentionDir(dir: string): string {
   return path.resolve(dir);
 }
@@ -99,7 +111,7 @@ function dirsInScope(scopeKey: string): string[] {
 }
 
 function persistedMentionIndexFiles(scopeKey: string): string[] {
-  return dirsInScope(scopeKey).map((dir) => path.join(dir, "state", "entity-mention-index.json"));
+  return dirsInScope(scopeKey).map(persistedIndexFile);
 }
 
 function bumpScopeDirs(scopeKey: string): void {
@@ -127,21 +139,142 @@ function publishDirGenerations(captured: Map<string, number>): void {
   }
 }
 
+type PersistedFileIdentity = { size: number; mtimeMs: number; ctimeMs: number; ino: number };
+
+/** `digest` hashes the persisted entities; `key` hashes everything the file renders. */
+export type PersistedMentionIndexSummary = { digest: string; key: string };
+
+type PersistedEntry = {
+  identity: PersistedFileIdentity;
+  key: string;
+  // Absent after this process writes the file: the next reader parses it once.
+  loaded?: { index: unknown; digest: string };
+};
+
+// One parsed copy per persisted index file, reused while the file identity holds.
+// Each whole-file decode of the incident's 30.5 MB file was a 58.2 MiB two-byte
+// string; recalls and rebuilds paid it every time, concurrently (#3752).
+const persistedByFile = new Map<string, PersistedEntry>();
+const persistedLoads = new Map<string, Promise<PersistedEntry | null>>();
+
+/** Test-only: the persisted index files currently held in memory. */
+export function persistedMentionIndexCachedFilesForTest(): string[] {
+  return [...persistedByFile.keys()];
+}
+
+function persistedIndexFile(dir: string): string {
+  return path.join(resolveMentionDir(dir), "state", "entity-mention-index.json");
+}
+
+// Least-recently-used: a long-running process that touches many storage roots
+// keeps at most MAX_SLOTS parsed indexes, the same bound as `slots` (#3752 review).
+function rememberPersisted(file: string, entry: PersistedEntry): void {
+  persistedByFile.delete(file);
+  persistedByFile.set(file, entry);
+  for (const oldest of persistedByFile.keys()) {
+    if (persistedByFile.size <= MAX_SLOTS) break;
+    persistedByFile.delete(oldest);
+  }
+}
+
+function fileIdentity(st: Stats): PersistedFileIdentity {
+  return { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino };
+}
+
+function sameFileIdentity(left: PersistedFileIdentity, right: PersistedFileIdentity): boolean {
+  return left.size === right.size && left.mtimeMs === right.mtimeMs &&
+    left.ctimeMs === right.ctimeMs && left.ino === right.ino;
+}
+
+async function loadPersistedEntry<T>(
+  file: string,
+  parse: (raw: string) => T | null,
+  summarize: (index: T) => PersistedMentionIndexSummary,
+): Promise<PersistedEntry | null> {
+  let handle;
+  try {
+    handle = await open(file, "r");
+  } catch {
+    persistedByFile.delete(file);
+    return null;
+  }
+  try {
+    // The identity comes from the handle that is read, so it always matches the bytes parsed.
+    const identity = fileIdentity(await handle.stat());
+    const cached = persistedByFile.get(file);
+    if (cached?.loaded && sameFileIdentity(cached.identity, identity)) {
+      rememberPersisted(file, cached);
+      return cached;
+    }
+    notePersistedMentionIndexRead(file);
+    const index = parse(await handle.readFile("utf-8"));
+    if (!index) {
+      persistedByFile.delete(file);
+      return null;
+    }
+    const { digest, key } = summarize(index);
+    const entry: PersistedEntry = { identity, key, loaded: { index, digest } };
+    rememberPersisted(file, entry);
+    return entry;
+  } catch {
+    persistedByFile.delete(file);
+    return null;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Read the persisted index for `dir`. Concurrent callers share one load, and an
+ * unchanged file is never decoded again. Treat the returned index as read-only:
+ * every caller shares it. A missing or unreadable file reads as null.
+ */
+export async function readPersistedEntityMentionIndex<T>(
+  dir: string,
+  parse: (raw: string) => T | null,
+  summarize: (index: T) => PersistedMentionIndexSummary,
+  abortSignal?: AbortSignal,
+): Promise<{ index: T; digest: string } | null> {
+  const file = persistedIndexFile(dir);
+  let load = persistedLoads.get(file);
+  if (!load) {
+    const started = loadPersistedEntry(file, parse, summarize);
+    load = started.finally(() => {
+      if (persistedLoads.get(file) === load) persistedLoads.delete(file);
+    });
+    persistedLoads.set(file, load);
+  }
+  const entry = await raceAbort(load, abortSignal, "entity recall aborted");
+  if (!entry?.loaded) return null;
+  // SAFETY: an entry is loaded only through `parse`, and every reader of a
+  // persisted index file passes the same parser, so the stored index is its T.
+  return { index: entry.loaded.index as T, digest: entry.loaded.digest };
+}
+
 export async function writePersistedEntityMentionIndex(
   dir: string,
   generation: number,
-  content: string,
+  key: string,
+  render: () => Iterable<string>,
 ): Promise<void> {
   const resolved = resolveMentionDir(dir);
   const previous = persistTailByDir.get(resolved) ?? Promise.resolve();
   const run = previous.catch(() => undefined).then(async () => {
     if (entityMentionCacheGeneration(resolved) !== generation) return;
-    const file = path.join(resolved, "state", "entity-mention-index.json");
+    const file = persistedIndexFile(resolved);
     await mkdir(path.dirname(file), { recursive: true });
-    const current = await readFile(file, "utf-8").catch(() => "");
-    if (current === content) return;
+    // Unchanged content is detected from the key of the bytes last seen on disk,
+    // with the file identity proving nobody rewrote them since; the file is never
+    // decoded just to compare it (#3752).
+    const known = persistedByFile.get(file);
+    if (known?.key === key) {
+      const current = await stat(file).catch(() => null);
+      if (current && sameFileIdentity(known.identity, fileIdentity(current))) return;
+    }
     if (entityMentionCacheGeneration(resolved) !== generation) return;
-    await writeFile(file, content, "utf-8");
+    // Chunks go straight to the file, so no concatenated copy of the content is built.
+    await writeFile(file, render(), "utf-8");
+    rememberPersisted(file, { identity: fileIdentity(await stat(file)), key });
   });
   persistTailByDir.set(resolved, run.then(() => undefined, () => undefined));
   await run;
@@ -198,6 +331,8 @@ function forgetScope(scopeKey: string, bumpPersisted = false): void {
     slot.again = false;
   }
   if (bumpPersisted) bumpScopeDirs(scopeKey);
+  // An evicted scope releases its parsed persisted indexes along with its slot.
+  for (const file of persistedMentionIndexFiles(scopeKey)) persistedByFile.delete(file);
   slots.delete(scopeKey);
   rebuildsByScope.delete(scopeKey);
 }
@@ -310,6 +445,7 @@ export function entityMentionIndexScopeKeys(): string[] {
 export function dropEntityMentionIndexCache(scopeKey?: string): void {
   if (scopeKey === undefined) {
     clearEpoch += 1;
+    persistedByFile.clear();
     for (const key of [...slots.keys()]) {
       discardPersistedMentionIndex(key);
       forgetScope(key);
