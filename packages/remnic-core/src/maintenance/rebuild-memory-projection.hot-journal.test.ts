@@ -11,6 +11,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promi
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { initLogger } from "../logger.js";
 import {
   getMemoryProjectionPath,
   initializeMemoryProjectionDb,
@@ -144,5 +145,27 @@ test("scoped rebuild after a crashed in-place write keeps the rows outside its s
     await rebuildMemoryProjection({ memoryDir, dryRun: false, updatedAfter: "2026-02-01T00:00:00.000Z" });
 
     assertProjectionIntact(memoryDir, ["fact-old", "fact-recent"]);
+  });
+});
+
+test("rebuild warns and still replaces a projection file it cannot open as a database", async () => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    await mkdir(path.dirname(dbPath), { recursive: true });
+    await writeFile(dbPath, "not a sqlite database\n".repeat(256));
+    await writeFact(memoryDir, "fact-new", "2026-01-02T00:00:00.000Z");
+    const warnings: string[] = [];
+    initLogger({ info() {}, warn: (msg) => warnings.push(msg), error() {}, debug() {} }, false, { timestamps: false });
+    try {
+      await rebuildMemoryProjection({ memoryDir, dryRun: false });
+    } finally {
+      initLogger({ info() {}, warn() {}, error() {}, debug() {} }, false);
+    }
+
+    assert.ok(
+      warnings.some((msg) => msg.includes("could not settle the live journal")),
+      `settle failure is reported: ${JSON.stringify(warnings)}`,
+    );
+    assertProjectionIntact(memoryDir, ["fact-new"]);
   });
 });
