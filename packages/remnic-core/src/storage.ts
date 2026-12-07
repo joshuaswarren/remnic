@@ -1637,7 +1637,7 @@ function parseExtractionRetryStateEntries(raw: unknown): NonNullable<MetaState["
     if (!("firstFailedAt" in entry) || typeof entry.firstFailedAt !== "string") continue;
     if (!("lastFailureClass" in entry)) continue;
     const cls = entry.lastFailureClass;
-    if (cls !== "provider_retryable" && cls !== "parse_empty" && cls !== "output_truncated" && cls !== "auth_config" && cls !== "provider_permanent") continue;
+    if (cls !== "provider_retryable" && cls !== "parse_empty" && cls !== "output_truncated" && cls !== "auth_config" && cls !== "provider_permanent" && cls !== "local_llm_parse_rejected") continue;
     const lastFailureClass: ExtractionFailureClass = cls;
     const pa = "permanentAttempts" in entry ? entry.permanentAttempts : undefined;
     valid.push({

@@ -90,13 +90,13 @@ test("classifyExtractionThrownError: a refusal beside a transient sibling attemp
   assert.equal(classifyExtractionThrownError({ status: 413 }), "provider_permanent");
 });
 
-test("classifyLocalLlmRejected: status-bearing rejections dead-letter, statusless stays parse_empty", () => {
+test("classifyLocalLlmRejected: status-bearing rejections dead-letter, statusless is local_llm_parse_rejected", () => {
   // 400/413/422 refuse THIS input (localRejectionStatus already filtered the set):
   // bounded by the permanent cap, not by the parse_empty long-park.
   assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(400)), "provider_permanent");
   assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(413)), "provider_permanent");
   assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(422)), "provider_permanent");
-  assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(undefined)), "parse_empty");
+  assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(undefined)), "local_llm_parse_rejected");
   assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(400, "length")), "output_truncated");
   // A parameter-refusing 400 is the endpoint setup's problem: retained, never dropped.
   assert.equal(classifyLocalLlmRejected(new LocalLlmRejectedError(400, undefined, true)), "auth_config");
