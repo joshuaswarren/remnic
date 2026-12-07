@@ -1153,3 +1153,71 @@ test("hasDueEntry answers for the next drain: backed-off heads mask fresh same-s
   await outbox.enqueue({ ...entryInput("other session"), sessionKey: "sess-other" });
   assert.equal(await outbox.hasDueEntry(undefined, observeAt), true, "a due session head makes the queue due");
 });
+
+test("a permanently rejected capture persists its backoff: no resend or repeat warning before it is due", async () => {
+  const filePath = tmpOutboxPath("refused-backoff");
+  const outbox = new ObserveOutbox(filePath);
+  await outbox.enqueue({ ...entryInput("rejected"), sessionKey: "sess-rejected" });
+  const baseTime = 1_800_000_000_000;
+  let sends = 0;
+  const warnings: string[] = [];
+  const drainOnce = () =>
+    outbox.drain(
+      async () => {
+        sends += 1;
+        throw new RemnicHttpError(400, "invalid observe payload", "invalid_request");
+      },
+      {
+        jitterRatio: 0,
+        now: () => baseTime,
+        notify: (message, level) => {
+          if (level === "warning") warnings.push(message);
+        },
+      }
+    );
+
+  await drainOnce();
+  assert.equal(sends, 1);
+  const stored = readStoredEntries(filePath)[0];
+  assert.equal(stored.attempts, 1, "the refused attempt is persisted on the entry");
+  assert.equal(Date.parse(stored.nextAttemptAt ?? ""), baseTime + 500, "the refused entry earns the computed backoff");
+  assert.equal(await outbox.hasDueEntry(undefined, () => baseTime), false, "the coalescer no longer sees it as due");
+
+  await drainOnce();
+  assert.equal(sends, 1, "a refused capture is not re-sent on every observe before it is due");
+  assert.equal(
+    warnings.filter((message) => message.includes("permanently rejected")).length,
+    1,
+    "the rejection warning does not repeat on every turn",
+  );
+  assert.equal(await outbox.size(), 1, "the refused capture stays queued");
+});
+
+test("a credential-rejected head backs off and stops blocking other sessions' captures", async () => {
+  const filePath = tmpOutboxPath("blocked-backoff");
+  const outbox = new ObserveOutbox(filePath);
+  await outbox.enqueue({ ...entryInput("foreign principal"), sessionKey: "sess-foreign", principal: "revoked-writer" });
+  await outbox.enqueue({ ...entryInput("healthy"), sessionKey: "sess-healthy" });
+  const baseTime = 1_800_000_000_000;
+  const sent: string[] = [];
+  const drainOnce = () =>
+    outbox.drain(
+      async (entry) => {
+        sent.push(entry.messages[0].content);
+        if (entry.principal === "revoked-writer") throw new RemnicHttpError(403, "principal not allowed");
+      },
+      { jitterRatio: 0, now: () => baseTime }
+    );
+
+  await drainOnce();
+  assert.deepEqual(sent, ["foreign principal"], "a credential rejection still stops this drain");
+  assert.equal(readStoredEntries(filePath)[0].attempts, 1, "the rejected head persists its backoff");
+
+  await drainOnce();
+  assert.deepEqual(
+    sent,
+    ["foreign principal", "healthy"],
+    "the backed-off head steps aside, so other sessions deliver instead of waiting behind it forever",
+  );
+  assert.equal(await outbox.size(), 1, "only the rejected capture remains queued");
+});

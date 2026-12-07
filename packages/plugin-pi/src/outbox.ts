@@ -771,6 +771,24 @@ export class ObserveOutbox {
           await send(entry);
         } catch (err) {
           const failureClass = err instanceof Error ? classifyObserveFailure(err) : "retry-ambiguous";
+          // Every failed send persists its attempt and a capped, jittered delay,
+          // whatever the failure class (COS-825): an entry left due defeats the
+          // drain coalescer and is re-sent, with a fresh warning, on every
+          // successful live observe from every pane — a refused capture as much
+          // as a timed-out one.
+          // parseOutboxEntry normalizes attempts, so a read entry is always a
+          // clean count or never-attempted.
+          const attempts = (entry.attempts ?? 0) + 1;
+          const hint = err instanceof RemnicHttpError ? err.retryAfterMs : undefined;
+          // A zero or negative hint gives no pacing guidance; the computed
+          // backoff must still apply so a failing entry is not retried on
+          // every observe (COS-825).
+          const hinted = hint !== undefined && Number.isFinite(hint) && hint > 0 ? hint : undefined;
+          const exponent = Math.min(attempts - 1, 16);
+          const base = Math.min(hinted ?? backoffBaseMs * 2 ** exponent, maxRetryAfterMs);
+          const jitter = 1 + (Math.random() * 2 - 1) * jitterRatio;
+          const delayMs = Math.min(maxRetryAfterMs, Math.max(0, Math.round(base * jitter)));
+          await this.recordRetryState(entry.id, attempts, new Date(now() + delayMs).toISOString());
           if (failureClass === "permanent") {
             const reason = err instanceof Error ? err.message : String(err);
             const status = err instanceof RemnicHttpError ? `HTTP ${err.status}: ` : "";
@@ -789,24 +807,9 @@ export class ObserveOutbox {
             );
             break;
           }
-          // Retryable: persist the attempt and its capped, jittered delay so no
-          // process resends before the entry is due (COS-825). The session
-          // steps aside; the next due drain retries it.
+          // Retryable: the session steps aside; the next due drain retries it.
           failures += 1;
           this.counters.retried += 1;
-          // parseOutboxEntry normalizes attempts, so a read entry is always a
-          // clean count or never-attempted.
-          const attempts = (entry.attempts ?? 0) + 1;
-          const hint = err instanceof RemnicHttpError ? err.retryAfterMs : undefined;
-          // A zero or negative hint gives no pacing guidance; the computed
-          // backoff must still apply so a failing entry is not retried on
-          // every observe (COS-825).
-          const hinted = hint !== undefined && Number.isFinite(hint) && hint > 0 ? hint : undefined;
-          const exponent = Math.min(attempts - 1, 16);
-          const base = Math.min(hinted ?? backoffBaseMs * 2 ** exponent, maxRetryAfterMs);
-          const jitter = 1 + (Math.random() * 2 - 1) * jitterRatio;
-          const delayMs = Math.min(maxRetryAfterMs, Math.max(0, Math.round(base * jitter)));
-          await this.recordRetryState(entry.id, attempts, new Date(now() + delayMs).toISOString());
           setAsideSessions.add(entry.sessionKey);
           continue;
         }
