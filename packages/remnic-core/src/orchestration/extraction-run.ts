@@ -308,7 +308,7 @@ export class ExtractionRunCoordinator {
     try {
       this.hydrateRetryStateFromMeta(namespace, meta);
       this.applyExtractionFailureToMemory(namespace, fingerprint, cls, now, probeToken, meta.extractionRetryState);
-      persistRetryStateToMeta(this.extractionRetryState, namespace, meta, this.config.extractionParseEmptyMaxAttempts);
+      persistRetryStateToMeta(this.extractionRetryState, namespace, meta, this.config.extractionParseEmptyMaxAttempts, fingerprint);
       // The caller's storage.updateMeta persists this — saving here would write the same file twice.
     } catch (err) {
       // Fail-open: recording failure state must never crash observe/recall.

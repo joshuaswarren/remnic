@@ -205,6 +205,7 @@ export function persistRetryStateToMeta(
   namespace: string,
   meta: MetaState,
   parseEmptyMaxAttempts: number,
+  protectedFingerprint?: string,
 ): void {
   const nsMap = retryState.get(namespace);
   const entries = nsMap
@@ -217,10 +218,17 @@ export function persistRetryStateToMeta(
         permanentAttempts: st.permanentAttempts,
       }))
     : [];
+  // The fingerprint recorded in this call is pinned through capping: capping
+  // keeps the newest entries by first-failure time, so an entry whose time
+  // predates the others would be the first eviction candidate, and losing it
+  // restarts the bounded retry for that fingerprint.
+  const keepWhenFull = (entry: { fingerprint: string; lastFailureClass: ExtractionFailureClass; attempts: number }): boolean =>
+    entry.fingerprint === protectedFingerprint
+    || (entry.lastFailureClass === "local_llm_parse_rejected" && entry.attempts >= parseEmptyMaxAttempts);
   const capped = capExtractionRetryStateEntries(
     entries.map((e) => ({ ...e, fingerprint: e.fingerprint })),
     EXTRACTION_RETRY_STATE_MAX_ENTRIES,
-    (entry) => entry.lastFailureClass === "local_llm_parse_rejected" && entry.attempts >= parseEmptyMaxAttempts,
+    keepWhenFull,
   );
   // Preserve terminal entries another coordinator wrote while this run was in
   // flight: dropping them would restart their bounded retries from zero in a
@@ -270,10 +278,14 @@ export function persistRetryStateToMeta(
   meta.extractionRetryState = capExtractionRetryStateEntries(
     merged,
     EXTRACTION_RETRY_STATE_MAX_ENTRIES,
-    (entry) => entry.lastFailureClass === "local_llm_parse_rejected" && entry.attempts >= parseEmptyMaxAttempts,
+    keepWhenFull,
   );
   if (nsMap && capped.length < nsMap.size) {
     const kept = new Set(capped.map((e) => e.fingerprint));
+    // The fingerprint recorded in this call stays in the mirror even when the
+    // cap did not keep it: the mirror holds this coordinator's live count for
+    // it, and dropping it here would restart the bounded retry.
+    if (protectedFingerprint) kept.add(protectedFingerprint);
     for (const key of Array.from(nsMap.keys())) {
       if (!kept.has(key)) nsMap.delete(key);
     }
@@ -326,7 +338,7 @@ export function nextExtractionRetryState(
   prev: ExtractionRetryStateEntry | undefined,
   cls: ExtractionFailureClass,
   now: number,
-  persisted: { attempts: number; permanentAttempts?: number } | undefined,
+  persisted: { attempts: number; firstFailedAt: string; permanentAttempts?: number } | undefined,
   bounds: ExtractionRetryBounds,
 ): ExtractionRetryStateEntry {
   const persistedAttempts = persisted?.attempts ?? 0;
@@ -334,11 +346,13 @@ export function nextExtractionRetryState(
   const attempts = Math.max(prev?.attempts ?? 0, persistedAttempts) + 1;
   // Terminal refusals count separately — transient/setup failures must not consume the allowance (#3757).
   const permanentAttempts = Math.max(prev?.permanentAttempts ?? 0, persistedPermanentAttempts) + (cls === "provider_permanent" ? 1 : 0);
-  // The entry recorded in THIS call is stamped with the current time, never with
-  // another coordinator's older first-failure time: capping orders entries by
-  // firstFailedAt, so an inherited timestamp would make this failure the first
-  // eviction candidate and drop it from both stores.
-  const firstFailedAtMs = prev?.firstFailedAtMs ?? now;
+  // The first-failure time stays the real one: the mirror's, or the one another
+  // coordinator recorded for this fingerprint. Keeping it truthful is what lets
+  // the cap order entries by when they first failed; the fingerprint recorded
+  // in this call is kept alive by the pin in persistRetryStateToMeta, not by
+  // moving this timestamp forward.
+  const persistedFirstFailedAtMs = persisted ? Date.parse(persisted.firstFailedAt) : Number.NaN;
+  const firstFailedAtMs = prev?.firstFailedAtMs ?? (Number.isFinite(persistedFirstFailedAtMs) ? persistedFirstFailedAtMs : now);
   // Past its cap → long-park; the window survives a raised ceiling (#3521).
   const nextEligibleAtMs = extractionFailureLongParks(cls,
       cls === "provider_permanent" ? permanentAttempts : attempts,

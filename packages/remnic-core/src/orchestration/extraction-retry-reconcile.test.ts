@@ -203,14 +203,19 @@ test("a failure recorded now survives the cap when the mirror is full", () => {
   };
 
   // The coordinator's mirror never saw this fingerprint: it records the failure
-  // now, continuing the persisted count. The failure is transient, so capping
-  // does not pin it - only its first-failure time decides whether it survives.
+  // now, continuing the persisted count. The failure is transient, so the
+  // dead-letter pin does not cover it - only the pin on the fingerprint
+  // recorded in this call keeps it alive through the cap.
   const recorded = nextExtractionRetryState(mirror.get("default")?.get("F"), TRANSIENT, 9_000, persisted, BOUNDS);
   mirror.get("default")?.set("F", recorded);
 
-  persistRetryStateToMeta(mirror, "default", meta, 3);
+  persistRetryStateToMeta(mirror, "default", meta, 3, "F");
 
   const kept = meta.extractionRetryState?.find((e) => e.fingerprint === "F");
   assert.ok(kept, "the failure recorded in this call survives the cap");
   assert.equal(kept?.attempts, 5, "the recorded count still continues from the persisted count");
+  assert.ok(
+    mirror.get("default")?.has("F"),
+    "the failure recorded in this call survives the mirror pruning",
+  );
 });
