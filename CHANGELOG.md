@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Direct consolidation uses the configured output-token budget instead of a fixed 4096, matching the gateway route (#3761).
+
 ## [v10.0.197] — 2026-12-06
 
 ### Fixed
