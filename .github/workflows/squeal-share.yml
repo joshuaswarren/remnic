@@ -45,8 +45,10 @@ jobs:
           if [ -d squeal-parts ] && [ -n "$(ls -A squeal-parts 2>/dev/null)" ]; then
             "$HOME/.local/bin/squeal" ci export --parts squeal-parts/ --out "squeal-results-${GITHUB_SHA::8}.json.gz"
           else
-            echo "no per-file parts recorded for this runner; exporting environment only"
-            "$HOME/.local/bin/squeal" ci export --parts squeal-parts/ --out "squeal-results-${GITHUB_SHA::8}.json.gz" || true
+            # record writes Vitest and node:test parts only; this repo is pytest-only today,
+            # so there is nothing to publish — say so and skip Publish instead of masking it.
+            echo "no per-file parts recorded for this runner; skipping the publish"
           fi
       - name: Publish to refs/squeal
+        if: hashFiles('squeal-results-*.json.gz') != ''
         run: $HOME/.local/bin/squeal ci publish "squeal-results-${GITHUB_SHA::8}.json.gz"
