@@ -11,5 +11,8 @@
         "**/__pypackages__/**"
       ]
     }
-  ]
+  ],
+  "shared": {
+    "ref": "refs/squeal"
+  }
 }
