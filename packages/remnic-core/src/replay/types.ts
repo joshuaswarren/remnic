@@ -1,5 +1,5 @@
-import { parseIsoUtcTimestamp } from "../utils/iso-timestamp.js";
 import type { SourceConnectorProvenance } from "../types.js";
+import { parseIsoUtcTimestamp } from "../utils/iso-timestamp.js";
 
 export type ReplaySource = "openclaw" | "claude" | "chatgpt";
 export type ReplayRole = "user" | "assistant";
@@ -12,13 +12,20 @@ export interface ReplayTurn extends SourceConnectorProvenance {
   timestamp: string;
   sourceValidAt?: string;
   /**
-   * True when the turn was an accepted capture being re-ingested (COS-825
-   * replay): the immediate path then routes it through the same
-   * current-policy re-authorization accepted captures get, so a namespace
-   * or scope-profile grant revoked after capture refuses instead of
-   * silently extracting (review P2).
+   * COS-825 replay marker (see BufferTurn.replayCapture): re-authorize
+   * current policy WITHOUT the live-buffer intersection, whose empty result
+   * would settle as already_drained and mark an unextracted turn complete
+   * (review).
    */
-  acceptedCapture?: boolean;
+  replayCapture?: boolean;
+  /** Capture-time coding context, restored so the scope re-resolve keeps the project identity. */
+  codingContext?: import("../types.js").CodingContext;
+  /** Capture-time scope-profile identity (see BufferTurn.scopeProfileIdentity). */
+  scopeProfileIdentity?: {
+    profileId: string;
+    writeLayer: string;
+    writeNamespace: string;
+  };
   externalId?: string;
   metadata?: Record<string, unknown>;
   parts?: import("../message-parts/index.js").LcmMessagePartInput[];
@@ -138,8 +145,7 @@ export function validateReplayTurn(turn: ReplayTurn, index?: number): ReplayVali
 
   if (
     turn.sourceValidAt !== undefined &&
-    (typeof turn.sourceValidAt !== "string" ||
-      parseIsoTimestamp(turn.sourceValidAt) === null)
+    (typeof turn.sourceValidAt !== "string" || parseIsoTimestamp(turn.sourceValidAt) === null)
   ) {
     issues.push({
       code: "turn.sourceValidAt.invalid",

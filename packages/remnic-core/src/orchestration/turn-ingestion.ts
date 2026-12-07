@@ -18,45 +18,65 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { abortError, isPreemptedExtraction } from "../abort-error.js";
-import { SmartBuffer, type AddTurnOutcome } from "../buffer.js";
+import type { AddTurnOutcome, SmartBuffer } from "../buffer.js";
 import type { ImportTurn } from "../bulk-import/types.js";
-import { resolveNamespaceCapabilities, resolvePipelineProcessingCapabilities, resolveRecallAuxiliaryCapabilities } from "../capabilities.js";
+import {
+  resolveNamespaceCapabilities,
+  resolvePipelineProcessingCapabilities,
+  resolveRecallAuxiliaryCapabilities,
+} from "../capabilities.js";
 import type { CorrectionService } from "../correction/correction-service.js";
 import { type PassiveCaptureConfig, capturePassiveCorrections } from "../correction/passive-capture.js";
 import { detectPassiveCorrections } from "../correction/passive-correction-detector.js";
 import { shouldSkipImplicitExtraction } from "../explicit-capture.js";
-import { StorageManager } from "../index.js";
-import { LcmEngine } from "../lcm/index.js";
+import type { StorageManager } from "../index.js";
+import type { LcmEngine } from "../lcm/index.js";
 import { log } from "../logger.js";
-import { ExtractionQueueCoordinator } from "./extraction-queue-coordinator.js";
-import {
-  ExtractionDeadlineError,
-  ExtractionRunCoordinator,
-  type ExtractionRunResult,
-} from "./extraction-run.js";
 import { stripHandles } from "../recall-handles.js";
 import { type ReplayTurn, normalizeReplaySessionKey } from "../replay/types.js";
-import { SessionObserverState } from "../session-observer-state.js";
+import type { SessionObserverState } from "../session-observer-state.js";
 import { CODEX_THREAD_KEY_PREFIX } from "../thread-key.js";
-import { TranscriptManager } from "../transcript.js";
+import type { TranscriptManager } from "../transcript.js";
 import type { BufferTurn, PluginConfig, SourceConnectorProvenance } from "../types.js";
+import type { ExtractionQueueCoordinator } from "./extraction-queue-coordinator.js";
+import { ExtractionDeadlineError, type ExtractionRunCoordinator, type ExtractionRunResult } from "./extraction-run.js";
 
-import { groupTurnsByExtractionScope, bufferTurnsEqual } from "../buffer-turn-helpers.js";
-import { ingestReplayBatchBuffered } from "./turn-ingestion-buffered.js";
-import { ExtractionDrain } from "./extraction-drain.js";
-import { skipClaimedSession } from "./buffer-drain-gate.js";
-import { createPendingScopeTask, fanOutPendingSettlers, firePendingDurableCommits, PendingScopeRegistry, queueBufferedCaptureScopeGroups, pendingScopeKey, type CaptureScopeGroupQueueOptions, type ExtractionTaskExecutionContext, type PendingScopeTask } from "./extraction-task-queueing.js";
-import { automaticSnapshotSharingEligible, ExtractionSnapshotSharingRegistry, materializeChain, type SnapshotChain } from "./extraction-queue-snapshot-sharing.js";
-import { resolveScopeProfilePlan, type ResolvedScopeProfilePlan, hasExplicitNamespacePolicy } from "../namespaces/scope-profiles.js";
-import { resolveCodingNamespaceOverlay, combineNamespaces } from "../coding/coding-namespace.js";
+import { bufferTurnsEqual, groupTurnsByExtractionScope } from "../buffer-turn-helpers.js";
+import { combineNamespaces, resolveCodingNamespaceOverlay } from "../coding/coding-namespace.js";
 import { canWriteNamespace, defaultNamespaceForPrincipal } from "../namespaces/principal.js";
 import { resolvePrincipal } from "../namespaces/principal.js";
 import {
+  type ResolvedScopeProfilePlan,
+  hasExplicitNamespacePolicy,
+  resolveScopeProfilePlan,
+} from "../namespaces/scope-profiles.js";
+import {
+  type BulkImportBatchIngestResult,
   BulkImportBatchPartialFailureError,
   splitTurnsBySourceValidAt,
   targetSourceValidAtSortMs,
-  type BulkImportBatchIngestResult,
 } from "../orchestrator.js";
+import { skipClaimedSession } from "./buffer-drain-gate.js";
+import { reauthorizeCaptureTurns } from "./extraction-capture-reauth.js";
+import { ExtractionDrain } from "./extraction-drain.js";
+import {
+  ExtractionSnapshotSharingRegistry,
+  type SnapshotChain,
+  automaticSnapshotSharingEligible,
+  materializeChain,
+} from "./extraction-queue-snapshot-sharing.js";
+import {
+  type CaptureScopeGroupQueueOptions,
+  type ExtractionTaskExecutionContext,
+  PendingScopeRegistry,
+  type PendingScopeTask,
+  createPendingScopeTask,
+  fanOutPendingSettlers,
+  firePendingDurableCommits,
+  pendingScopeKey,
+  queueBufferedCaptureScopeGroups,
+} from "./extraction-task-queueing.js";
+import { ingestReplayBatchBuffered } from "./turn-ingestion-buffered.js";
 
 // The class lives in ../buffer-admission.js next to BufferAdmissionRefusedError;
 // re-exported here so existing importers keep their import path.
@@ -93,10 +113,7 @@ export interface TurnIngestionDeps {
       failOnExtractionFailure?: boolean;
       onDurableCommit?: () => void;
       forceExtractionAttempt?: boolean;
-      onTaskSettled?: (
-        error?: unknown,
-        result?: ExtractionRunResult,
-      ) => void;
+      onTaskSettled?: (error?: unknown, result?: ExtractionRunResult) => void;
       bufferKey?: string;
       abortSignal?: AbortSignal;
       preemptable?: boolean;
@@ -109,19 +126,14 @@ export interface TurnIngestionDeps {
        */
       scopeProfileWritePlan?: ResolvedScopeProfilePlan | null;
       principalOverride?: string;
-    },
+    }
   ): Promise<void>;
   resolveMemoryIdOrHandle(ref: string, sessionKey?: string): string;
   /** Max conversation chars the extraction model accepts; absent on legacy hosts (single-run behavior). */
   extractionWindowBudgetChars?(): number;
-  runExtraction(
-    ...args: Parameters<ExtractionRunCoordinator["runExtraction"]>
-  ): Promise<ExtractionRunResult>;
+  runExtraction(...args: Parameters<ExtractionRunCoordinator["runExtraction"]>): Promise<ExtractionRunResult>;
   readonly sessionObserver: SessionObserverState;
-  shouldQueueExtraction(
-    turns: BufferTurn[],
-    options?: { commit?: boolean; bufferKey?: string },
-  ): boolean;
+  shouldQueueExtraction(turns: BufferTurn[], options?: { commit?: boolean; bufferKey?: string }): boolean;
   readonly transcript: TranscriptManager;
 }
 
@@ -144,15 +156,10 @@ export interface TurnIngestionOptions extends SourceConnectorProvenance {
  * `:flush-plan[:chunk]`-shaped `sourceId`, so either marker identifies a
  * recovery turn; ordinary bulk-import turns never carry either.
  */
-function isFlushPlanRecoveryTurn(
-  turn: Pick<BufferTurn, "importProvenance">,
-): boolean {
+function isFlushPlanRecoveryTurn(turn: Pick<BufferTurn, "importProvenance">): boolean {
   const provenance = turn.importProvenance;
   if (provenance?.sourceLabel === "OpenClaw flush plan") return true;
-  return (
-    typeof provenance?.sourceId === "string" &&
-    /:flush-plan(:\d+\/\d+)?$/.test(provenance.sourceId)
-  );
+  return typeof provenance?.sourceId === "string" && /:flush-plan(:\d+\/\d+)?$/.test(provenance.sourceId);
 }
 
 export class TurnIngestionCoordinator {
@@ -174,16 +181,14 @@ export class TurnIngestionCoordinator {
     role: "user" | "assistant",
     content: string,
     sessionKey?: string,
-    options: TurnIngestionOptions = {},
+    options: TurnIngestionOptions = {}
   ): Promise<void> {
     if (role !== "user" && role !== "assistant") {
       log.debug(`processTurn: ignoring unsupported role=${String(role)}`);
       return;
     }
     if (shouldSkipImplicitExtraction(this.deps.config)) {
-      log.debug(
-        "processTurn: skipping implicit extraction because captureMode=explicit",
-      );
+      log.debug("processTurn: skipping implicit extraction because captureMode=explicit");
       return;
     }
 
@@ -199,18 +204,14 @@ export class TurnIngestionCoordinator {
     // or get QMD-indexed (rule 23). Gated on the feature flag: when handles are
     // off none are ever injected, so there is nothing to strip and the buffer
     // stays byte-identical to the pre-#1582 path.
-    const bufferedContent = this.deps.config.recallMemoryHandles
-      ? stripHandles(content)
-      : content;
+    const bufferedContent = this.deps.config.recallMemoryHandles ? stripHandles(content) : content;
     const turn: BufferTurn = {
       role,
       content: bufferedContent,
       timestamp: captureTimestamp,
       // #1578: anchor live-capture turns to wall-clock when bi-temporal is on;
       // replay/import turns carry sourceValidAt explicitly (codex P1).
-      ...(this.deps.config.temporalBiTemporal
-        ? { sourceValidAt: captureTimestamp }
-        : {}),
+      ...(this.deps.config.temporalBiTemporal ? { sourceValidAt: captureTimestamp } : {}),
       sessionKey,
       logicalSessionKey: options.logicalSessionKey ?? bufferKey,
       providerThreadId: options.providerThreadId ?? null,
@@ -232,11 +233,7 @@ export class TurnIngestionCoordinator {
       queueBufferedCaptureScopeGroups(this.deps.queueBufferedExtraction, outcome.extractionTurns, bufferKey, {});
       return;
     }
-    await this.deps.queueBufferedExtraction(
-      outcome.extractionTurns,
-      "trigger_mode",
-      { bufferKey, preemptable: true },
-    );
+    await this.deps.queueBufferedExtraction(outcome.extractionTurns, "trigger_mode", { bufferKey, preemptable: true });
   }
 
   async ingestReplayBatch(
@@ -297,13 +294,11 @@ export class TurnIngestionCoordinator {
       codingContext?: import("../types.js").CodingContext;
       transcriptDurableByTurn?: readonly boolean[];
       failOnExtractionFailure?: boolean;
-    } = {},
+    } = {}
   ): Promise<void> {
     if (!Array.isArray(turns) || turns.length === 0) return;
     if (shouldSkipImplicitExtraction(this.deps.config)) {
-      log.debug(
-        "ingestReplayBatch: skipping implicit extraction because captureMode=explicit",
-      );
+      log.debug("ingestReplayBatch: skipping implicit extraction because captureMode=explicit");
       return;
     }
 
@@ -324,7 +319,9 @@ export class TurnIngestionCoordinator {
         sourceFormat: turn.sourceFormat,
         sourceConnector: turn.sourceConnector,
         ...(turn.originRole ? { originRole: turn.originRole } : {}),
-        acceptedCapture: turn.acceptedCapture === true || undefined,
+        replayCapture: turn.replayCapture === true || undefined,
+        codingContext: turn.codingContext,
+        scopeProfileIdentity: turn.scopeProfileIdentity,
       });
       bySession.set(key, list);
     }
@@ -364,7 +361,7 @@ export class TurnIngestionCoordinator {
             parts: turn.parts,
             rawContent: turn.rawContent,
             sourceFormat: turn.sourceFormat,
-          })),
+          }))
         );
       }
       for (const sessionSlice of splitTurnsBySourceValidAt(sessionTurns)) {
@@ -390,21 +387,23 @@ export class TurnIngestionCoordinator {
     });
     for (const { bufferKey, turns: sessionSlice } of sortedSlices) {
       await new Promise<void>((resolve, reject) => {
-        void this.deps.queueBufferedExtraction(sessionSlice, "trigger_mode", {
-          skipDedupeCheck: true,
-          forceExtractionAttempt: true,
-          clearBufferAfterExtraction: false,
-          skipCharThreshold: true,
-          skipUserTurnThreshold: true,
-          bufferKey,
-          extractionDeadlineMs: options.deadlineMs,
-          failOnExtractionFailure: options.failOnExtractionFailure === true,
-          abortSignal: options.abortSignal,
-          writeNamespaceOverride: options.writeNamespaceOverride,
-          principalOverride: options.principalOverride,
-          scopeProfileWritePlan: options.scopeProfileWritePlan,
-          onTaskSettled: (err) => (err ? reject(err) : resolve()),
-        }).catch(reject);
+        void this.deps
+          .queueBufferedExtraction(sessionSlice, "trigger_mode", {
+            skipDedupeCheck: true,
+            forceExtractionAttempt: true,
+            clearBufferAfterExtraction: false,
+            skipCharThreshold: true,
+            skipUserTurnThreshold: true,
+            bufferKey,
+            extractionDeadlineMs: options.deadlineMs,
+            failOnExtractionFailure: options.failOnExtractionFailure === true,
+            abortSignal: options.abortSignal,
+            writeNamespaceOverride: options.writeNamespaceOverride,
+            principalOverride: options.principalOverride,
+            scopeProfileWritePlan: options.scopeProfileWritePlan,
+            onTaskSettled: (err) => (err ? reject(err) : resolve()),
+          })
+          .catch(reject);
       });
     }
   }
@@ -454,7 +453,7 @@ export class TurnIngestionCoordinator {
       deadlineMs?: number;
       failOnExtractionFailure?: boolean;
       includeSourceValidAtContext?: boolean;
-    } = {},
+    } = {}
   ): Promise<BulkImportBatchIngestResult> {
     if (!Array.isArray(turns) || turns.length === 0) {
       return {
@@ -479,26 +478,24 @@ export class TurnIngestionCoordinator {
     const shouldUseStableBatchKey = turns.some(
       (turn) =>
         turn.persistProcessedFingerprint === true ||
-        (typeof turn.turnFingerprint === "string" &&
-          turn.turnFingerprint.length > 0),
+        (typeof turn.turnFingerprint === "string" && turn.turnFingerprint.length > 0)
     );
     const stableBatchFingerprint = shouldUseStableBatchKey
       ? createHash("sha256")
-        .update(
-          turns
-            .map((turn) =>
-              [
-                turn.role,
-                typeof turn.turnFingerprint === "string" &&
-                turn.turnFingerprint.length > 0
-                  ? turn.turnFingerprint
-                  : turn.content.replace(/\s+/g, " ").trim(),
-              ].join(":"),
-            )
-            .join("\n"),
-        )
-        .digest("hex")
-        .slice(0, 32)
+          .update(
+            turns
+              .map((turn) =>
+                [
+                  turn.role,
+                  typeof turn.turnFingerprint === "string" && turn.turnFingerprint.length > 0
+                    ? turn.turnFingerprint
+                    : turn.content.replace(/\s+/g, " ").trim(),
+                ].join(":")
+              )
+              .join("\n")
+          )
+          .digest("hex")
+          .slice(0, 32)
       : undefined;
     const sessionKey = stableBatchFingerprint
       ? `bulk-import:batch:${stableBatchFingerprint}`
@@ -549,7 +546,7 @@ export class TurnIngestionCoordinator {
           parts: turn.parts,
           rawContent: turn.rawContent,
           sourceFormat: turn.sourceFormat,
-        })),
+        }))
       );
     }
 
@@ -561,9 +558,9 @@ export class TurnIngestionCoordinator {
     let firstRejected: unknown;
     for (const sessionSlice of sessionSlices) {
       try {
-        const result = await new Promise<ExtractionRunResult>(
-          (resolve, reject) => {
-            void this.deps.queueBufferedExtraction(sessionSlice, "trigger_mode", {
+        const result = await new Promise<ExtractionRunResult>((resolve, reject) => {
+          void this.deps
+            .queueBufferedExtraction(sessionSlice, "trigger_mode", {
               skipDedupeCheck: true,
               forceExtractionAttempt: true,
               clearBufferAfterExtraction: false,
@@ -582,15 +579,13 @@ export class TurnIngestionCoordinator {
                         reason: "missing_extraction_result",
                         persistedCount: 0,
                         durableOutputCount: 0,
-                      },
+                      }
                     ),
-            }).catch(reject);
-          },
-        );
+            })
+            .catch(reject);
+        });
         results.push(result);
-        processedTurnCount += sessionSlice.filter(
-          (turn) => turn.extractionContextOnly !== true,
-        ).length;
+        processedTurnCount += sessionSlice.filter((turn) => turn.extractionContextOnly !== true).length;
       } catch (err) {
         firstRejected = err;
         break;
@@ -600,28 +595,19 @@ export class TurnIngestionCoordinator {
     const ingestResult: BulkImportBatchIngestResult = {
       attemptedTurnCount: sessionTurns.length,
       extractionCount: results.length,
-      persistedCount: results.reduce(
-        (sum, result) => sum + result.persistedCount,
-        0,
-      ),
-      durableOutputCount: results.reduce(
-        (sum, result) => sum + result.durableOutputCount,
-        0,
-      ),
+      persistedCount: results.reduce((sum, result) => sum + result.persistedCount, 0),
+      durableOutputCount: results.reduce((sum, result) => sum + result.durableOutputCount, 0),
       skippedCount: results.filter((result) => result.status === "skipped").length,
       failedCount: rejectedCount,
-      postPersistMetadataFailureCount: results.filter(
-        (result) => result.postPersistMetadataFailed === true,
-      ).length,
-      processedTurnCount:
-        rejectedCount === 0 ? sessionTurns.length : processedTurnCount,
+      postPersistMetadataFailureCount: results.filter((result) => result.postPersistMetadataFailed === true).length,
+      processedTurnCount: rejectedCount === 0 ? sessionTurns.length : processedTurnCount,
     };
     if (firstRejected) {
       if (processedTurnCount > 0) {
         throw new BulkImportBatchPartialFailureError(
           "bulk import failed after partial processing",
           ingestResult,
-          firstRejected,
+          firstRejected
         );
       }
       throw firstRejected;
@@ -629,52 +615,37 @@ export class TurnIngestionCoordinator {
     return ingestResult;
   }
 
-  async observeSessionHeartbeat(
-    sessionKey: string,
-    options: { bufferKey?: string } = {},
-  ): Promise<void> {
+  async observeSessionHeartbeat(sessionKey: string, options: { bufferKey?: string } = {}): Promise<void> {
     if (resolvePipelineProcessingCapabilities(this.deps.config).sessionObserver !== true) return;
     if (!sessionKey || sessionKey.length === 0) return;
 
     const bufferKey =
-      typeof options.bufferKey === "string" && options.bufferKey.length > 0
-        ? options.bufferKey
-        : sessionKey;
-    const previous =
-      this.deps.heartbeatObserverChains.get(sessionKey) ?? Promise.resolve();
+      typeof options.bufferKey === "string" && options.bufferKey.length > 0 ? options.bufferKey : sessionKey;
+    const previous = this.deps.heartbeatObserverChains.get(sessionKey) ?? Promise.resolve();
     const next = previous
       .catch(() => undefined)
       .then(async () => {
         const turns = this.deps.buffer.getTurns(bufferKey);
         if (turns.length === 0) return;
         const normalizedSessionKey = normalizeReplaySessionKey(sessionKey);
-        const allowSharedSessionBuffer = bufferKey.startsWith(
-          CODEX_THREAD_KEY_PREFIX,
-        );
+        const allowSharedSessionBuffer = bufferKey.startsWith(CODEX_THREAD_KEY_PREFIX);
         if (
           !allowSharedSessionBuffer &&
-          turns.some(
-            (turn) =>
-              turn.sessionKey &&
-              normalizeReplaySessionKey(turn.sessionKey) !== normalizedSessionKey,
-          )
+          turns.some((turn) => turn.sessionKey && normalizeReplaySessionKey(turn.sessionKey) !== normalizedSessionKey)
         ) {
-          log.debug(
-            `heartbeat observer skipped: mixed-session buffer contents for ${bufferKey}`,
-          );
+          log.debug(`heartbeat observer skipped: mixed-session buffer contents for ${bufferKey}`);
           return;
         }
-        if (!this.deps.shouldQueueExtraction(turns, {
-          commit: false,
-          bufferKey,
-        })) {
-          log.debug(
-            `heartbeat observer skipped: extraction dedupe for ${bufferKey}`,
-          );
+        if (
+          !this.deps.shouldQueueExtraction(turns, {
+            commit: false,
+            bufferKey,
+          })
+        ) {
+          log.debug(`heartbeat observer skipped: extraction dedupe for ${bufferKey}`);
           return;
         }
-        const footprint =
-          await this.deps.transcript.estimateSessionFootprint(sessionKey);
+        const footprint = await this.deps.transcript.estimateSessionFootprint(sessionKey);
         const decision = await this.deps.sessionObserver.observe({
           sessionKey,
           totalBytes: footprint.bytes,
@@ -682,7 +653,7 @@ export class TurnIngestionCoordinator {
         });
         if (!decision.triggered) return;
         log.debug(
-          `heartbeat observer trigger: session=${sessionKey} deltaBytes=${decision.deltaBytes} deltaTokens=${decision.deltaTokens}`,
+          `heartbeat observer trigger: session=${sessionKey} deltaBytes=${decision.deltaBytes} deltaTokens=${decision.deltaTokens}`
         );
         if (turns.some((turn) => turn.acceptedCapture === true)) {
           // #3251: heartbeat triggers must not run mixed accepted scopes
@@ -719,10 +690,7 @@ export class TurnIngestionCoordinator {
       failOnExtractionFailure?: boolean;
       onDurableCommit?: () => void;
       forceExtractionAttempt?: boolean;
-      onTaskSettled?: (
-        error?: unknown,
-        result?: ExtractionRunResult,
-      ) => void;
+      onTaskSettled?: (error?: unknown, result?: ExtractionRunResult) => void;
       bufferKey?: string;
       abortSignal?: AbortSignal;
       /** Automatic buffered work only. Replay and import must not set this. */
@@ -741,16 +709,18 @@ export class TurnIngestionCoordinator {
       scopeProfileWritePlan?: ResolvedScopeProfilePlan | null;
       /** Isolated per-task execution context (claim-backed backlog drain). */
       execution?: ExtractionTaskExecutionContext;
-    } = {},
+    } = {}
   ): Promise<void> {
     const bufferKey = options.bufferKey ?? turnsToExtract[0]?.sessionKey ?? "default";
     // The execution context owns the gate's buffer view: a claim-backed task
     // reads its own claim (never "claimed"), not the live buffer's gate.
-    if (skipClaimedSession(options.execution?.buffer ?? this.deps.buffer, bufferKey, (result) => options.onTaskSettled?.(undefined, result))) return;
     if (
-      !options.skipDedupeCheck &&
-      !this.deps.shouldQueueExtraction(turnsToExtract, { bufferKey })
-    ) {
+      skipClaimedSession(options.execution?.buffer ?? this.deps.buffer, bufferKey, (result) =>
+        options.onTaskSettled?.(undefined, result)
+      )
+    )
+      return;
+    if (!options.skipDedupeCheck && !this.deps.shouldQueueExtraction(turnsToExtract, { bufferKey })) {
       log.debug(`extraction dedupe skip: preserving buffer (${reason})`);
       options.onTaskSettled?.(undefined, {
         status: "skipped",
@@ -762,8 +732,7 @@ export class TurnIngestionCoordinator {
     }
 
     const extractionDeadlineMs =
-      typeof options.extractionDeadlineMs === "number" &&
-      Number.isFinite(options.extractionDeadlineMs)
+      typeof options.extractionDeadlineMs === "number" && Number.isFinite(options.extractionDeadlineMs)
         ? options.extractionDeadlineMs
         : undefined;
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -790,8 +759,7 @@ export class TurnIngestionCoordinator {
         : undefined;
     let pendingScope: PendingScopeTask | undefined;
     // Folded callers still waiting on the pending task's run outcome.
-    const foldedWaiting = (): boolean =>
-      pendingScope !== undefined && pendingScope.settlers.length > 0;
+    const foldedWaiting = (): boolean => pendingScope !== undefined && pendingScope.settlers.length > 0;
     const fanOutFolded = (cause?: unknown, result?: ExtractionRunResult): void => {
       if (pendingScope !== undefined) fanOutPendingSettlers(pendingScope, cause, result);
     };
@@ -838,13 +806,16 @@ export class TurnIngestionCoordinator {
           settleTask(new ExtractionDeadlineError("queue_wait"));
           return;
         }
-        timeout = setTimeout(() => {
-          if (Date.now() >= deadline) {
-            settleTask(new ExtractionDeadlineError("queue_wait"));
-          } else {
-            scheduleQueueWaitTimeout();
-          }
-        }, Math.min(remainingMs, maxTimerDelayMs));
+        timeout = setTimeout(
+          () => {
+            if (Date.now() >= deadline) {
+              settleTask(new ExtractionDeadlineError("queue_wait"));
+            } else {
+              scheduleQueueWaitTimeout();
+            }
+          },
+          Math.min(remainingMs, maxTimerDelayMs)
+        );
       };
       scheduleQueueWaitTimeout();
     }
@@ -853,8 +824,7 @@ export class TurnIngestionCoordinator {
     // #3701: an unstarted same-scope task absorbs this call's window instead
     // of growing the FIFO — turns move into the pending task's set (never
     // dropped, scopes never mix), this caller's settle forwards to the task's.
-    const folded =
-      coalesceKey !== undefined ? this.pendingScopes.pending(coalesceKey) : undefined;
+    const folded = coalesceKey !== undefined ? this.pendingScopes.pending(coalesceKey) : undefined;
     if (folded !== undefined) {
       for (const turn of turnsToExtract) {
         if (folded.covered.addIfAbsent(turn)) folded.extras.push(turn);
@@ -874,223 +844,139 @@ export class TurnIngestionCoordinator {
     // Discriminated source so the task closure never captures the caller's
     // snapshot array when sharing: a textual reference would retain every
     // overlapping copy and defeat the bound.
-    const queuedTurnsSource: { chain: SnapshotChain; extras?: BufferTurn[] } | { direct: BufferTurn[] } =
-      sharingNode ? { chain: sharingNode, extras: pendingScope?.extras } : { direct: turnsToExtract };
-    const accepted = this.deps.extractionQueueCoordinator.enqueue(async (preemptHandle) => {
-      exit.start();
-      // #3701: a started task's window is frozen — later same-scope turns
-      // need a subsequent pass of their own. Ownership-guarded like the
-      // settle path.
-      if (pendingScope !== undefined && coalesceKey !== undefined) {
-        this.pendingScopes.releaseOwned(coalesceKey, pendingScope);
-      }
-      try {
-        // Folded callers' turns ride this entry even when the leader is
-        // gone — the leader's own abort must not kill work it no longer owns.
-        await this.deps.extractionQueueCoordinator.runPreemptable(preemptHandle, preemptable,
-          foldedWaiting() ? undefined : options.abortSignal, async (abortSignal) => {
-      // A leader that already settled leaves the entry to its folded
-      // callers: return only when nobody waits on this run.
-      if (settled && !foldedWaiting()) return;
-      if (
-        !settled &&
-        typeof extractionDeadlineMs === "number" &&
-        extractionDeadlineMs <= Date.now()
-      ) {
-        settleTask(new ExtractionDeadlineError("queue_wait"));
-        if (!foldedWaiting()) return;
-      }
-      clearQueueWaitTimer();
-      // Execution-time claim recheck (review round): the scheduler's
-      // async claim decision may complete while this LIVE task sits queued;
-      // its turns then belong to the claim runner, and extracting the stale
-      // snapshot here would persist duplicate outputs. The enqueue-time gate
-      // plus the key reservation only park the task until the decision
-      // settles. Isolated claim tasks (options.execution) read their own
-      // claim-backed buffer and bypass this gate by construction.
-      if (
-        options.execution === undefined &&
-        skipClaimedSession(this.deps.buffer, bufferKey, (result) => deliverTaskOutcome(undefined, result))
-      ) return;
-      try {
-        // #3251 shared execution boundary for accepted captures (trigger and
-        // flush drains both converge here): re-read the live buffer so a
-        // concurrent drain that already took these turns skips the LLM work,
-        // and re-resolve a pinned plan against CURRENT config — revoke skips
-        // WITHOUT clearing, and the plan is never retargeted.
-        let effectiveTurns =
-          "chain" in queuedTurnsSource
-            ? materializeChain(queuedTurnsSource.chain).concat(queuedTurnsSource.extras ?? [])
-            : queuedTurnsSource.direct;
-        let effectiveScopePlan = options.scopeProfileWritePlan;
-        const executionBuffer = options.execution?.buffer;
-        if (effectiveTurns.some((turn) => turn.acceptedCapture === true)) {
-          const liveTurns = (executionBuffer ?? this.deps.buffer)
-            .getTurns(bufferKey)
-            .filter((live) => effectiveTurns.some((snapshotted) => bufferTurnsEqual(live, snapshotted)));
-          if (liveTurns.length === 0) {
-            deliverTaskOutcome(undefined, {
-              status: "skipped",
-              reason: "already_drained",
-              persistedCount: 0,
-              durableOutputCount: 0,
-            });
-            return;
-          }
-          effectiveTurns = liveTurns;
-          // Pinned-namespace guard (#3251): if namespaces are now DISABLED, a
-          // non-default pinned namespace can no longer be honored as a
-          // separate store — skip + preserve rather than silently flattening
-          // the capture into the default store.
-          const namespacesOn = resolveNamespaceCapabilities(this.deps.config).namespaces === true;
-          const acceptedTurn = effectiveTurns.find((turn) => turn.acceptedCapture === true);
-          const pinnedNamespace = acceptedTurn?.writeNamespaceOverride;
-          // #3251: policy-preserving skips reject when the caller demands
-          // failure (forceflush) so retained cleanup never deletes preserved
-          // captures; background triggers soft-skip and keep the data.
-          const policySkipError = (reason: string): Error | undefined =>
-            options.failOnExtractionFailure === true
-              ? new Error(`accepted capture preserved: ${reason} (${bufferKey})`)
-              : undefined;
-          if (
-            !namespacesOn &&
-            pinnedNamespace !== undefined &&
-            pinnedNamespace !== this.deps.config.defaultNamespace
-          ) {
-            const err = policySkipError("pinned_namespace_unavailable");
-            if (err) { deliverTaskOutcome(err); return; }
-            deliverTaskOutcome(undefined, {
-              status: "skipped",
-              reason: "pinned_namespace_unavailable",
-              persistedCount: 0,
-              durableOutputCount: 0,
-            });
-            return;
-          }
-          // Current-policy write re-auth for pinned namespaces (#3251): the
-          // grant at capture time may have been revoked. Project-derived
-          // namespaces honor native base-inheritance (never blanket
-          // canWriteNamespace on the combined name); explicit-policy and
-          // default pins re-check directly — default may be revoked too.
-          const firstSessionKey = effectiveTurns[0]?.sessionKey ?? "";
-          const principal =
-            options.principalOverride !== undefined && options.principalOverride.length > 0
-              ? options.principalOverride
-              : resolvePrincipal(firstSessionKey, this.deps.config);
-          if (namespacesOn && pinnedNamespace !== undefined && !effectiveScopePlan) {
-            const originalContext = acceptedTurn?.codingContext ?? null;
-            const overlay = originalContext
-              ? resolveCodingNamespaceOverlay(
-                  originalContext,
-                  this.deps.config.codingMode,
-                  this.deps.config.defaultNamespace,
-                )
-              : null;
-            const baseNamespace = defaultNamespaceForPrincipal(principal, this.deps.config);
-            const projectNamespace =
-              overlay && this.deps.config.codingMode
-                ? combineNamespaces(baseNamespace, overlay.namespace)
-                : undefined;
-            const writeAuthorized =
-              projectNamespace === pinnedNamespace
-                ? hasExplicitNamespacePolicy(pinnedNamespace, this.deps.config)
-                  ? canWriteNamespace(principal, pinnedNamespace, this.deps.config)
-                  : canWriteNamespace(principal, baseNamespace, this.deps.config)
-                : canWriteNamespace(principal, pinnedNamespace, this.deps.config);
-            if (!writeAuthorized) {
-              const err = policySkipError("namespace_write_revoked");
-              if (err) { deliverTaskOutcome(err); return; }
-              deliverTaskOutcome(undefined, {
-                status: "skipped",
-                reason: "namespace_write_revoked",
-                persistedCount: 0,
-                durableOutputCount: 0,
-              });
-              return;
+    const queuedTurnsSource: { chain: SnapshotChain; extras?: BufferTurn[] } | { direct: BufferTurn[] } = sharingNode
+      ? { chain: sharingNode, extras: pendingScope?.extras }
+      : { direct: turnsToExtract };
+    const accepted = this.deps.extractionQueueCoordinator.enqueue(
+      async (preemptHandle) => {
+        exit.start();
+        // #3701: a started task's window is frozen — later same-scope turns
+        // need a subsequent pass of their own. Ownership-guarded like the
+        // settle path.
+        if (pendingScope !== undefined && coalesceKey !== undefined) {
+          this.pendingScopes.releaseOwned(coalesceKey, pendingScope);
+        }
+        try {
+          // Folded callers' turns ride this entry even when the leader is
+          // gone — the leader's own abort must not kill work it no longer owns.
+          await this.deps.extractionQueueCoordinator.runPreemptable(
+            preemptHandle,
+            preemptable,
+            foldedWaiting() ? undefined : options.abortSignal,
+            async (abortSignal) => {
+              // A leader that already settled leaves the entry to its folded
+              // callers: return only when nobody waits on this run.
+              if (settled && !foldedWaiting()) return;
+              if (!settled && typeof extractionDeadlineMs === "number" && extractionDeadlineMs <= Date.now()) {
+                settleTask(new ExtractionDeadlineError("queue_wait"));
+                if (!foldedWaiting()) return;
+              }
+              clearQueueWaitTimer();
+              // Execution-time claim recheck (review round): the scheduler's
+              // async claim decision may complete while this LIVE task sits queued;
+              // its turns then belong to the claim runner, and extracting the stale
+              // snapshot here would persist duplicate outputs. The enqueue-time gate
+              // plus the key reservation only park the task until the decision
+              // settles. Isolated claim tasks (options.execution) read their own
+              // claim-backed buffer and bypass this gate by construction.
+              if (
+                options.execution === undefined &&
+                skipClaimedSession(this.deps.buffer, bufferKey, (result) => deliverTaskOutcome(undefined, result))
+              )
+                return;
+              try {
+                // #3251 shared execution boundary for accepted captures (trigger and
+                // flush drains both converge here): re-read the live buffer so a
+                // concurrent drain that already took these turns skips the LLM work,
+                // and re-resolve a pinned plan against CURRENT config — revoke skips
+                // WITHOUT clearing, and the plan is never retargeted.
+                let effectiveTurns =
+                  "chain" in queuedTurnsSource
+                    ? materializeChain(queuedTurnsSource.chain).concat(queuedTurnsSource.extras ?? [])
+                    : queuedTurnsSource.direct;
+                let effectiveScopePlan = options.scopeProfileWritePlan;
+                const executionBuffer = options.execution?.buffer;
+                if (
+                  effectiveTurns.some((turn) => turn.acceptedCapture === true) ||
+                  effectiveTurns.some((turn) => turn.replayCapture === true)
+                ) {
+                  const reauth = reauthorizeCaptureTurns({
+                    config: this.deps.config,
+                    getBufferTurns: (key) => (executionBuffer ?? this.deps.buffer).getTurns(key),
+                    bufferKey,
+                    effectiveTurns,
+                    scopeProfileWritePlan: options.scopeProfileWritePlan,
+                    principalOverride: options.principalOverride,
+                    failOnExtractionFailure: options.failOnExtractionFailure === true,
+                  });
+                  if (reauth.kind === "deliver") {
+                    if (reauth.error) {
+                      deliverTaskOutcome(reauth.error);
+                      return;
+                    }
+                    deliverTaskOutcome(undefined, {
+                      status: "skipped",
+                      reason: reauth.skipReason,
+                      persistedCount: 0,
+                      durableOutputCount: 0,
+                    });
+                    return;
+                  }
+                  effectiveTurns = reauth.effectiveTurns;
+                  effectiveScopePlan = reauth.effectiveScopePlan;
+                }
+                const result = await (options.execution?.drain ?? this.drain).run(
+                  effectiveTurns,
+                  {
+                    clearBufferAfterExtraction: options.clearBufferAfterExtraction ?? true,
+                    clearMatchingTurns: options.clearMatchingTurns === true,
+                    skipCharThreshold: options.skipCharThreshold ?? false,
+                    skipUserTurnThreshold: options.skipUserTurnThreshold ?? false,
+                    // A dead leader's deadline must not bound the folded callers' run.
+                    deadlineMs: settled ? undefined : extractionDeadlineMs,
+                    bufferKey,
+                    // Folded callers' commits fire only after the WHOLE window
+                    // persists — their folded extras land in the tail chunks, so a
+                    // per-chunk commit would report them durable too early.
+                    onDurableCommit: options.onDurableCommit,
+                    onBeforePersist: () => preemptHandle?.disarm(),
+                    abortSignal,
+                    failOnExtractionFailure: options.failOnExtractionFailure === true,
+                    writeNamespaceOverride: options.writeNamespaceOverride,
+                    principalOverride: options.principalOverride,
+                    scopeProfileWritePlan: effectiveScopePlan,
+                    forceExtractionAttempt: options.forceExtractionAttempt === true,
+                  },
+                  preemptable,
+                  preemptHandle
+                );
+                // A completed run committed the WHOLE union window (skipped/failed fire nothing).
+                if (pendingScope !== undefined && result.status === "completed") {
+                  firePendingDurableCommits(pendingScope);
+                }
+                deliverTaskOutcome(undefined, result);
+              } catch (err) {
+                const reason = abortSignal.reason;
+                const settledError = reason instanceof Error && isPreemptedExtraction(reason) ? reason : err;
+                if (deliverTaskOutcome(settledError)) {
+                  throw settledError;
+                }
+              }
             }
-          }
-          if (effectiveScopePlan) {
-            // #3251: re-resolve with the ORIGINAL coding binding (stored
-            // natively on the turn) so project-scoped captures re-authorize
-            // against CURRENT policy without losing their project identity.
-            const originalContext = acceptedTurn?.codingContext ?? null;
-            const codingOverlay = originalContext
-              ? resolveCodingNamespaceOverlay(
-                  originalContext,
-                  this.deps.config.codingMode,
-                  this.deps.config.defaultNamespace,
-                )
-              : null;
-            const fresh = resolveScopeProfilePlan({
-              config: this.deps.config,
-              principal,
-              codingContext: originalContext,
-              codingOverlay,
-            });
-            const identityHolds =
-              fresh !== null &&
-              fresh.profileId === effectiveScopePlan.profileId &&
-              fresh.writeLayer === effectiveScopePlan.writeLayer &&
-              fresh.writeNamespace === effectiveScopePlan.writeNamespace;
-            if (!identityHolds) {
-              const err = policySkipError("scope_profile_revoked");
-              if (err) { deliverTaskOutcome(err); return; }
-              deliverTaskOutcome(undefined, {
-                status: "skipped",
-                reason: "scope_profile_revoked",
-                persistedCount: 0,
-                durableOutputCount: 0,
-              });
-              return;
-            }
-            effectiveScopePlan = fresh;
-          }
+          );
+        } finally {
+          if (sharingNode) this.snapshotSharing.release(sharingNode);
+          exit.report();
         }
-        const result = await (options.execution?.drain ?? this.drain).run(effectiveTurns, {
-          clearBufferAfterExtraction:
-            options.clearBufferAfterExtraction ?? true,
-          clearMatchingTurns: options.clearMatchingTurns === true,
-          skipCharThreshold: options.skipCharThreshold ?? false,
-          skipUserTurnThreshold: options.skipUserTurnThreshold ?? false,
-          // A dead leader's deadline must not bound the folded callers' run.
-          deadlineMs: settled ? undefined : extractionDeadlineMs,
-          bufferKey,
-          // Folded callers' commits fire only after the WHOLE window
-          // persists — their folded extras land in the tail chunks, so a
-          // per-chunk commit would report them durable too early.
-          onDurableCommit: options.onDurableCommit,
-          onBeforePersist: () => preemptHandle?.disarm(),
-          abortSignal,
-          failOnExtractionFailure: options.failOnExtractionFailure === true,
-          writeNamespaceOverride: options.writeNamespaceOverride,
-          principalOverride: options.principalOverride,
-          scopeProfileWritePlan: effectiveScopePlan,
-          forceExtractionAttempt: options.forceExtractionAttempt === true,
-        }, preemptable, preemptHandle);
-        // A completed run committed the WHOLE union window (skipped/failed fire nothing).
-        if (pendingScope !== undefined && result.status === "completed") {
-          firePendingDurableCommits(pendingScope);
-        }
-        deliverTaskOutcome(undefined, result);
-      } catch (err) {
-        const reason = abortSignal.reason;
-        const settledError = reason instanceof Error && isPreemptedExtraction(reason) ? reason : err;
-        if (deliverTaskOutcome(settledError)) {
-          throw settledError;
-        }
+      },
+      {
+        front: options.preemptRunning === true,
+        key: bufferKey,
+        // Claim/drain tasks (options.execution carries the claim-backed buffer)
+        // take the backlog lane: biased to fill all-but-foreground-floor slots.
+        backlog: options.execution !== undefined,
       }
-      });
-      } finally {
-        if (sharingNode) this.snapshotSharing.release(sharingNode);
-        exit.report();
-      }
-    }, {
-      front: options.preemptRunning === true,
-      key: bufferKey,
-      // Claim/drain tasks (options.execution carries the claim-backed buffer)
-      // take the backlog lane: biased to fill all-but-foreground-floor slots.
-      backlog: options.execution !== undefined,
-    });
+    );
     if (!accepted) {
       if (sharingNode) this.snapshotSharing.release(sharingNode);
       const stoppedError = new Error("extraction queue is stopped");
@@ -1126,16 +1012,14 @@ export class TurnIngestionCoordinator {
       bufferKey: string;
       isLiveSession: boolean;
       abortSignal?: AbortSignal;
-    },
+    }
   ): Promise<void> {
     const mode = this.deps.config.correctionCaptureMode;
     if (mode === "off") return;
     if (!resolveRecallAuxiliaryCapabilities(this.deps.config).correction) return;
 
     try {
-      const corrections = detectPassiveCorrections(
-        turns.map((t) => ({ role: t.role, content: t.content })),
-      );
+      const corrections = detectPassiveCorrections(turns.map((t) => ({ role: t.role, content: t.content })));
       if (corrections.length === 0) return;
 
       // Replay/import: force queue-only mode even if config says auto.
@@ -1175,7 +1059,7 @@ export class TurnIngestionCoordinator {
             }
           },
         },
-        this.deps.passiveCorrectionDedup,
+        this.deps.passiveCorrectionDedup
       );
 
       // Accumulate telemetry
@@ -1188,9 +1072,7 @@ export class TurnIngestionCoordinator {
       }
     } catch (err) {
       // Fail-open: passive capture never blocks extraction.
-      log.debug(
-        `passive-correction: capture failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
-      );
+      log.debug(`passive-correction: capture failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 }

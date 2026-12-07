@@ -18,6 +18,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lcmSessionKeyForNamespace } from "./coding/coding-namespace.js";
 import { log } from "./logger.js";
+import { resolvePresentationCapabilities } from "./capabilities.js";
 import type { Orchestrator } from "./orchestrator.js";
 import type { PluginConfig } from "./types.js";
 import type { TranscriptEntry } from "./types.js";
@@ -70,6 +71,28 @@ export interface ObserveTranscriptPersistResult {
   appended: boolean[];
   /** The message's copy is durably in the store (append, or in-window duplicate). */
   durable: boolean[];
+}
+
+/**
+ * The observe surface's step 5b: persist the payload to the per-session
+ * transcript store when transcript presentation is enabled, undefined
+ * otherwise. Best-effort by contract — a failing append logs inside the
+ * persister and must not fail the observe (issue #2783).
+ */
+export async function persistObserveTranscripts(
+  persister: ObserveTranscriptPersister,
+  orchestrator: Orchestrator,
+  sessionKey: string,
+  writeNamespace: string,
+  messages: ReadonlyArray<{ role: string; content: string }>,
+): Promise<ObserveTranscriptPersistResult | undefined> {
+  if (resolvePresentationCapabilities(orchestrator.config).transcript !== true) return undefined;
+  return persister.persist(
+    orchestrator,
+    observeTranscriptSessionKey(sessionKey, writeNamespace, orchestrator.config),
+    messages,
+    sessionKey,
+  );
 }
 
 /** Bounded FIFO of seen fingerprints; insertion order is the eviction order. */

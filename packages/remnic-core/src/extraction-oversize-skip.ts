@@ -22,7 +22,7 @@ import path from "node:path";
 
 import { sessionStoragePaths } from "./session-identity.js";
 import { bufferSessionFileName } from "./storage/buffer-session-files.js";
-import type { BufferTurn, PluginConfig } from "./types.js";
+import type { BufferTurn, CodingContext, PluginConfig } from "./types.js";
 
 /** One admission-excluded oversized turn, with the pins needed for later replay. */
 export interface SkippedOversizeTurn {
@@ -41,6 +41,14 @@ export interface SkippedOversizeTurn {
   contentFingerprint?: string;
   /** Trusted source identity from the observe request; replay must keep it. */
   sourceConnector?: string;
+  /** Capture-time coding context; replay re-resolves scope policy with it. */
+  codingContext?: CodingContext;
+  /** Capture-time scope-profile identity; replay refuses when it no longer holds. */
+  scopeProfileIdentity?: {
+    profileId: string;
+    writeLayer: string;
+    writeNamespace: string;
+  };
 }
 
 export interface OversizeSkipLogOutcome {
@@ -76,11 +84,7 @@ export type OversizeSkipConfig = Pick<
 >;
 
 /** True when this observe turn must skip LLM extraction (oversize + not sampled in). */
-export function isOversizeTurnSkipped(
-  oversize: OversizeSkipConfig,
-  bufferKey: string,
-  turn: BufferTurn,
-): boolean {
+export function isOversizeTurnSkipped(oversize: OversizeSkipConfig, bufferKey: string, turn: BufferTurn): boolean {
   if (oversize.extractionOversizeSkipEnabled !== true) return false;
   if (turn.content.length <= oversize.extractionOversizeMaxChars) return false;
   const rate = oversize.extractionOversizeSampleRate;
@@ -110,6 +114,12 @@ export interface SkipLogEntry {
   transcriptSessionKey?: string;
   contentFingerprint?: string;
   sourceConnector?: string;
+  codingContext?: CodingContext;
+  scopeProfileIdentity?: {
+    profileId: string;
+    writeLayer: string;
+    writeNamespace: string;
+  };
 }
 
 /**
@@ -129,7 +139,10 @@ const loggedFingerprints = new Map<string, number>();
 // (or namespaces) can send identical content, and suppressing the second
 // principal's record would exclude its turn from extraction with no skip-log
 // entry for the replayer to find (review).
-function loggedWindowKey(destinationDir: string, record: Pick<SkippedOversizeTurn, "contentFingerprint" | "principalOverride" | "writeNamespace">): string {
+function loggedWindowKey(
+  destinationDir: string,
+  record: Pick<SkippedOversizeTurn, "contentFingerprint" | "principalOverride" | "writeNamespace">
+): string {
   return `${destinationDir}\u0000${record.principalOverride ?? ""}\u0000${record.writeNamespace ?? ""}\u0000${record.contentFingerprint ?? ""}`;
 }
 
@@ -160,15 +173,12 @@ function rememberLoggedFingerprints(destinationDir: string, records: readonly Sk
  */
 const appendQueues = new Map<string, Promise<unknown>>();
 
-function enqueueAppend(
-  dir: string,
-  task: () => Promise<OversizeSkipLogOutcome>,
-): Promise<OversizeSkipLogOutcome> {
+function enqueueAppend(dir: string, task: () => Promise<OversizeSkipLogOutcome>): Promise<OversizeSkipLogOutcome> {
   const prev = appendQueues.get(dir) ?? Promise.resolve();
   const next = prev.then(task);
   appendQueues.set(
     dir,
-    next.catch(() => undefined),
+    next.catch(() => undefined)
   );
   return next;
 }
@@ -182,7 +192,7 @@ function enqueueAppend(
 export function recordSkippedOversizeTurns(
   memoryDir: string,
   oversize: OversizeSkipConfig,
-  skipped: readonly SkippedOversizeTurn[],
+  skipped: readonly SkippedOversizeTurn[]
 ): Promise<OversizeSkipLogOutcome> {
   const dir = path.join(memoryDir, "state", "extraction-skipped");
   if (skipped.length === 0) return Promise.resolve({ dir, count: 0 });
@@ -204,7 +214,8 @@ export function recordSkippedOversizeTurns(
       if (batchSeen.has(batchKey)) continue;
       batchSeen.add(batchKey);
       if (fingerprintRecentlyLogged(dir, record)) continue;
-      const { bufferKey, turn, index, writeNamespace, principalOverride, transcriptSessionKey, contentFingerprint } = record;
+      const { bufferKey, turn, index, writeNamespace, principalOverride, transcriptSessionKey, contentFingerprint } =
+        record;
       // The transcript persister rotates files by APPEND date and stamps its
       // own time, so the durable copy of this turn lives in today's file —
       // not the capture-timestamp day.
@@ -226,6 +237,8 @@ export function recordSkippedOversizeTurns(
       if (transcriptSessionKey !== undefined) entry.transcriptSessionKey = transcriptSessionKey;
       if (contentFingerprint !== undefined) entry.contentFingerprint = contentFingerprint;
       if (record.sourceConnector !== undefined) entry.sourceConnector = record.sourceConnector;
+      if (record.codingContext !== undefined) entry.codingContext = record.codingContext;
+      if (record.scopeProfileIdentity !== undefined) entry.scopeProfileIdentity = record.scopeProfileIdentity;
       const lines = linesByDate.get(date) ?? [];
       lines.push(JSON.stringify(entry));
       linesByDate.set(date, lines);

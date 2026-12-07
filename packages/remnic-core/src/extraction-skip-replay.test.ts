@@ -96,9 +96,11 @@ test("skip replay: recovers the exact turn content via the transcript fingerprin
     assert.equal(recovered[0]?.record.writeNamespace, undefined);
     // The replayed turn re-enters under the skip log's session identity.
     assert.equal(recovered[0]?.turn.sourceValidAt, "2026-11-19T00:00:00.000Z");
-    // Recovered turns are prior accepted captures: re-ingestion must re-run
-    // the current-policy revocation checks (review P2).
-    assert.equal(recovered[0]?.turn.acceptedCapture, true);
+    // Recovered turns are prior accepted captures being REPLAYED: current
+    // policy re-authorization runs WITHOUT the live-buffer intersection
+    // (the turn was excluded from admission), with the capture-time coding
+    // context and scope-profile identity restored (review).
+    assert.equal(recovered[0]?.turn.replayCapture, true);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

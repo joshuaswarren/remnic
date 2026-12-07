@@ -1,3 +1,4 @@
+import type { AmbientCaptureProvenance, BufferTurnOwner } from "./buffer-turn-helpers.js";
 /**
  * BufferTurn — the durable extraction-buffer turn shape (#3251). Extracted to
  * a sibling module per the size-ratchet rule (AGENTS rule 7); `types.ts`
@@ -5,7 +6,6 @@
  * callers are unchanged.
  */
 import type { SourceConnectorProvenance } from "./types.js";
-import type { AmbientCaptureProvenance, BufferTurnOwner } from "./buffer-turn-helpers.js";
 
 export interface BufferTurn extends SourceConnectorProvenance, BufferTurnOwner, AmbientCaptureProvenance {
   role: "user" | "assistant";
@@ -39,6 +39,25 @@ export interface BufferTurn extends SourceConnectorProvenance, BufferTurnOwner, 
    * cap-pressure eviction.
    */
   acceptedCapture?: boolean;
+  /**
+   * COS-825 replay marker: a recovered skipped turn being re-ingested. Like
+   * acceptedCapture it routes the queue through the current-policy
+   * re-authorization, but WITHOUT the live-buffer intersection — the turn
+   * was deliberately excluded from buffer admission, so the intersection
+   * would come back empty and settle as already_drained (review).
+   */
+  replayCapture?: boolean;
+  /**
+   * Capture-time scope-profile identity (profileId/writeLayer/writeNamespace)
+   * recorded with a replayed turn so the re-authorization can compare it
+   * against a fresh resolution and refuse a revoked profile or layer
+   * (review: layer-writability gate must survive replay).
+   */
+  scopeProfileIdentity?: {
+    profileId: string;
+    writeLayer: string;
+    writeNamespace: string;
+  };
   /**
    * ORIGINAL native coding context at capture time (#3251) — the identity
    * input (projectId/branch/rootPath/defaultBranch) the scope resolver

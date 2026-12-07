@@ -81,6 +81,16 @@ export async function ingestReplayBatchBuffered(
         if (options.principalOverride !== undefined) skippedTurn.principalOverride = options.principalOverride;
         // Replay must keep the trusted connector identity (review P1).
         if (turn.sourceConnector !== undefined) skippedTurn.sourceConnector = turn.sourceConnector;
+        // Capture-time coding context + scope-profile identity: replay
+        // re-resolves scope policy with the original binding and refuses a
+        // revoked profile/layer (review).
+        if (options.codingContext !== undefined) skippedTurn.codingContext = options.codingContext;
+        const plan = options.scopeProfileWritePlan ?? undefined;
+        if (plan) skippedTurn.scopeProfileIdentity = {
+          profileId: plan.profileId,
+          writeLayer: plan.writeLayer,
+          writeNamespace: plan.writeNamespace,
+        };
         oversizeSkipped.push(skippedTurn);
         continue;
       }

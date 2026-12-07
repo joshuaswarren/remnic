@@ -41,6 +41,22 @@ const SkipRecordSchema = z
     transcriptSessionKey: z.string().optional(),
     contentFingerprint: z.string().optional(),
     sourceConnector: z.string().optional(),
+    codingContext: z
+      .object({
+        projectId: z.string(),
+        branch: z.string().nullable(),
+        rootPath: z.string(),
+        defaultBranch: z.string().nullable(),
+        remote: z.boolean().optional(),
+      })
+      .optional(),
+    scopeProfileIdentity: z
+      .object({
+        profileId: z.string(),
+        writeLayer: z.string(),
+        writeNamespace: z.string(),
+      })
+      .optional(),
   })
   // Two ledger line kinds: an oversize skip record (identity fields + where
   // the durable copy lives) and a replay completion marker (fingerprint +
@@ -96,7 +112,9 @@ export interface RecoveredSkipTurn {
  * a content-only key lets one principal's completion drop another principal's
  * identical pending record (review).
  */
-export function replayRecordKey(r: Pick<ExtractionSkipRecord, "contentFingerprint" | "principalOverride" | "writeNamespace">): string {
+export function replayRecordKey(
+  r: Pick<ExtractionSkipRecord, "contentFingerprint" | "principalOverride" | "writeNamespace">
+): string {
   return `${r.contentFingerprint ?? ""}\u0000${r.principalOverride ?? ""}\u0000${r.writeNamespace ?? ""}`;
 }
 
@@ -207,15 +225,21 @@ export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord
       timestamp: identity.timestamp,
       sessionKey: identity.sessionKey,
       sourceValidAt: identity.timestamp,
-      // Re-authorize against CURRENT policy on re-ingestion: a namespace or
-      // scope-profile grant revoked after capture must refuse here rather
-      // than extract into a revoked destination (review P2).
-      acceptedCapture: true,
+      // Re-authorize against CURRENT policy on re-ingestion — WITHOUT the
+      // live-buffer intersection (the turn was deliberately excluded from
+      // admission; an empty intersection settles as already_drained and
+      // would mark an unextracted turn complete — review).
+      replayCapture: true,
     };
     // Connector provenance must survive recovery: classifyExtractionOrigin
     // and the authority fence key off it, and a dropped connector would
     // reclassify a connector turn as trusted user content (review P1).
     if (record.sourceConnector !== undefined) turn.sourceConnector = record.sourceConnector;
+    // Capture-time coding context + scope-profile identity: replay
+    // re-resolves scope policy with the original binding and refuses a
+    // revoked profile or layer (review).
+    if (record.codingContext !== undefined) turn.codingContext = record.codingContext;
+    if (record.scopeProfileIdentity !== undefined) turn.scopeProfileIdentity = record.scopeProfileIdentity;
     recovered.push({
       record,
       turn,

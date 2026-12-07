@@ -40,7 +40,7 @@ function intervalHoursFrom(cfg: RawConfig): number {
   const allowed = ALLOWED_CADENCE_HOURS.find((hour) => hour === coerced);
   if (allowed === undefined) {
     throw new Error(
-      `hourlySummaryIntervalHours must be one of 1, 2, 3, 4, 6, 8, 12 or 24 (the cron hour step must divide the day for a uniform window); got ${JSON.stringify(cfg.hourlySummaryIntervalHours)}`,
+      `hourlySummaryIntervalHours must be one of 1, 2, 3, 4, 6, 8, 12 or 24 (the cron hour step must divide the day for a uniform window); got ${JSON.stringify(cfg.hourlySummaryIntervalHours)}`
     );
   }
   return allowed;
@@ -92,21 +92,26 @@ export function summariesRecallLookbackHours(resolvedHours: number, cadenceHours
   // revive it (review P1 — zero-value semantics are a compatibility contract).
   if (resolvedHours <= 0) return resolvedHours;
   const cadence = cadenceHours !== undefined && Number.isInteger(cadenceHours) && cadenceHours >= 1 ? cadenceHours : 1;
-  return resolvedHours + Math.max(0, cadence - 1);
+  // A summary is stamped with its window START, whose age at write time is
+  // up to the FULL cadence (start is floored to the hour and the run lands
+  // minutes later), so the margin is the whole cadence, not cadence-1
+  // (review: cadence 24 + default recall left a daily hole before each run).
+  return resolvedHours + (cadence > 1 ? cadence : 0);
 }
 
 export function parseExtractionDemandConfig(cfg: RawConfig): ExtractionDemandConfig {
   return {
-    hourlySummariesExtendedEnabled: coerceBool(cfg.hourlySummariesExtendedEnabled, "hourlySummariesExtendedEnabled") === true,
-    hourlySummariesIncludeToolStats: coerceBool(cfg.hourlySummariesIncludeToolStats, "hourlySummariesIncludeToolStats") === true,
-    hourlySummariesIncludeSystemMessages: coerceBool(cfg.hourlySummariesIncludeSystemMessages, "hourlySummariesIncludeSystemMessages") === true,
+    hourlySummariesExtendedEnabled:
+      coerceBool(cfg.hourlySummariesExtendedEnabled, "hourlySummariesExtendedEnabled") === true,
+    hourlySummariesIncludeToolStats:
+      coerceBool(cfg.hourlySummariesIncludeToolStats, "hourlySummariesIncludeToolStats") === true,
+    hourlySummariesIncludeSystemMessages:
+      coerceBool(cfg.hourlySummariesIncludeSystemMessages, "hourlySummariesIncludeSystemMessages") === true,
     hourlySummariesMaxTurnsPerRun: maxTurnsPerRunFrom(cfg),
     hourlySummaryIntervalHours: intervalHoursFrom(cfg),
     extractionOversizeSkipEnabled:
       coerceBool(cfg.extractionOversizeSkipEnabled, "extractionOversizeSkipEnabled") === true,
-    extractionOversizeMaxChars:
-      positiveIntFrom(cfg, "extractionOversizeMaxChars") ?? 6000,
-    extractionOversizeSampleRate:
-      unitIntervalFrom(cfg, "extractionOversizeSampleRate") ?? 0,
+    extractionOversizeMaxChars: positiveIntFrom(cfg, "extractionOversizeMaxChars") ?? 6000,
+    extractionOversizeSampleRate: unitIntervalFrom(cfg, "extractionOversizeSampleRate") ?? 0,
   };
 }
