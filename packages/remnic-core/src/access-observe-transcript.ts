@@ -64,6 +64,14 @@ export function observeTranscriptFingerprint(sessionKey: string, role: string, c
   return createHash("sha256").update(`${sessionKey}\0${role}\0${content}`).digest("hex");
 }
 
+/** Per-message transcript persistence results (see ObserveTranscriptPersister.persist). */
+export interface ObserveTranscriptPersistResult {
+  /** This call performed the append for the message. */
+  appended: boolean[];
+  /** The message's copy is durably in the store (append, or in-window duplicate). */
+  durable: boolean[];
+}
+
 /** Bounded FIFO of seen fingerprints; insertion order is the eviction order. */
 export class ObserveTranscriptPersister {
   private readonly seenFingerprintsAt = new Map<string, number>();
@@ -73,19 +81,23 @@ export class ObserveTranscriptPersister {
   /**
    * Append every eligible message of an observe payload to the per-session
    * transcript store. Best-effort: a failing append logs and does not fail
-   * the observe. Returns one durability result per input message (same
-   * order): `true` when that message's copy is durably in the store — a
-   * successful append, or a duplicate within the retry window whose earlier
-   * append succeeded. The COS-825 oversize gate consumes these per-turn
-   * results; an aggregate boolean cannot tell a durable turn from a failed
-   * append in the same batch (review).
+   * the observe. Returns per-message results in input order:
+   * `appended[i]` — THIS call performed the append for message i (the
+   * response's `transcriptPersisted` aggregates this, preserving the #2783
+   * contract that an overlapping duplicate which appended nothing reports
+   * false); `durable[i]` — message i's copy is durably in the store, either
+   * from this append or from an in-window duplicate whose earlier append
+   * succeeded. The COS-825 oversize skip gate consumes `durable`: an
+   * aggregate boolean cannot tell a durable turn from a failed append in
+   * the same batch (review).
    */
   async persist(
     orchestrator: Orchestrator,
     sessionKey: string,
     messages: ReadonlyArray<{ role: string; content: string }>,
     rawSessionKey?: string
-  ): Promise<boolean[]> {
+  ): Promise<ObserveTranscriptPersistResult> {
+    const appended = new Array<boolean>(messages.length).fill(false);
     const durable = new Array<boolean>(messages.length).fill(false);
     // TranscriptManager.append silently no-ops for skip-listed channel types
     // (cron by default) — check BEFORE appending so the response's
@@ -96,7 +108,7 @@ export class ObserveTranscriptPersister {
     // list would silently not apply to namespaced cron sessions (review r4).
     const { channelType } = orchestrator.transcript.getTranscriptPath(rawSessionKey ?? sessionKey);
     if (orchestrator.config.transcriptSkipChannelTypes.includes(channelType)) {
-      return durable;
+      return { appended, durable };
     }
     for (const [messageIndex, message] of messages.entries()) {
       if (message.content.length < OBSERVE_TRANSCRIPT_MIN_CONTENT_CHARS) continue;
@@ -117,7 +129,7 @@ export class ObserveTranscriptPersister {
         if (seenAt !== undefined && Date.now() - seenAt < OBSERVE_TRANSCRIPT_DEDUPE_TTL_MS) {
           // Duplicate within the retry window: the earlier append succeeded
           // (fingerprints are remembered only on success), so the copy is
-          // already durable in the store.
+          // already durable in the store — but THIS call appended nothing.
           durable[messageIndex] = true;
           break; // duplicate within the retry window — skip the message
         }
@@ -140,6 +152,7 @@ export class ObserveTranscriptPersister {
             // must not permanently swallow the turn — the client's retry has
             // to be able to re-append it (review round 2).
             this.remember(fingerprint);
+            appended[messageIndex] = true;
             durable[messageIndex] = true;
           })
           .catch((err) => {
@@ -155,7 +168,7 @@ export class ObserveTranscriptPersister {
         break;
       }
     }
-    return durable;
+    return { appended, durable };
   }
 
   private remember(fingerprint: string): void {

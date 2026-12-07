@@ -787,7 +787,7 @@ export class AccessObserveWriteSurface {
       // failure must not fail the observe. The per-turn results feed the
       // COS-825 oversize gate: an oversized turn skips extraction admission
       // only when ITS OWN transcript copy is durable on disk.
-      const transcriptDurableByTurn = resolvePresentationCapabilities(this.deps.orchestrator.config).transcript
+      const transcriptPersistResult = resolvePresentationCapabilities(this.deps.orchestrator.config).transcript
         ? await timed("transcript", () =>
             this.observeTranscriptPersister.persist(
               this.deps.orchestrator,
@@ -797,7 +797,11 @@ export class AccessObserveWriteSurface {
             )
           )
         : undefined;
-      const transcriptPersisted = transcriptDurableByTurn?.some((flag) => flag) ?? false;
+      // #2783 contract: the response field reports whether THIS observe
+      // appended transcript lines; an overlapping duplicate that appended
+      // nothing stays false.
+      const transcriptPersisted = transcriptPersistResult?.appended.some((flag) => flag) ?? false;
+      const transcriptDurableByTurn = transcriptPersistResult?.durable;
 
       // 6. Extraction/replay → effective write namespace for STORAGE, ORIGINAL
       //    sessionKey for IDENTITY (provenance + threading).
