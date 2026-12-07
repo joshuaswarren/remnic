@@ -221,6 +221,7 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
               fingerprint: record.contentFingerprint,
               principalOverride: record.principalOverride,
               writeNamespace: record.writeNamespace,
+              scopeProfileIdentity: record.scopeProfileIdentity,
             });
           }
         }

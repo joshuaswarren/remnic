@@ -86,7 +86,51 @@ export function reauthorizeCaptureTurns(inputs: CaptureReauthInputs): CaptureRea
       deps.principalOverride !== undefined && deps.principalOverride.length > 0
         ? deps.principalOverride
         : resolvePrincipal(firstSessionKey, deps.config);
-    if (namespacesOn && pinnedNamespace !== undefined && !effectiveScopePlan) {
+    // COS-825 replay: resolve the scope profile BEFORE the namespace ACLs —
+    // a profile can grant an implicit namespace that no plain ACL backs, so
+    // the fresh resolution (identity-checked against the recorded capture
+    // triple) authorizes the pinned destination instead of
+    // canWriteNamespace (review).
+    if (isReplay) {
+      const originalContext = acceptedTurn?.codingContext ?? null;
+      const codingOverlay = originalContext
+        ? resolveCodingNamespaceOverlay(originalContext, deps.config.codingMode, deps.config.defaultNamespace)
+        : null;
+      const fresh = resolveScopeProfilePlan({
+        config: deps.config,
+        principal,
+        codingContext: originalContext,
+        codingOverlay,
+      });
+      if (fresh) {
+        const recorded = acceptedTurn?.scopeProfileIdentity;
+        const identityHolds =
+          recorded === undefined ||
+          (recorded.profileId === fresh.profileId &&
+            recorded.writeLayer === fresh.writeLayer &&
+            recorded.writeNamespace === fresh.writeNamespace);
+        if (!identityHolds) {
+          const err = policySkipError("scope_profile_revoked");
+          if (err) return { kind: "deliver", error: err };
+          return { kind: "deliver", skipReason: "scope_profile_revoked" };
+        }
+        effectiveScopePlan = fresh;
+      } else if (acceptedTurn?.scopeProfileIdentity !== undefined) {
+        // A recorded profile that NO LONGER RESOLVES (removed or renamed)
+        // must refuse too — proceeding without a plan would drop the
+        // scope-profile protection entirely.
+        const err = policySkipError("scope_profile_revoked");
+        if (err) return { kind: "deliver", error: err };
+        return { kind: "deliver", skipReason: "scope_profile_revoked" };
+      }
+    }
+    const replayProfileAuthorized = isReplay && effectiveScopePlan !== undefined && effectiveScopePlan !== null;
+    if (!namespacesOn && pinnedNamespace !== undefined && pinnedNamespace !== deps.config.defaultNamespace) {
+      const err = policySkipError("pinned_namespace_unavailable");
+      if (err) return { kind: "deliver", error: err };
+      return { kind: "deliver", skipReason: "pinned_namespace_unavailable" };
+    }
+    if (namespacesOn && pinnedNamespace !== undefined && !effectiveScopePlan && !replayProfileAuthorized) {
       const originalContext = acceptedTurn?.codingContext ?? null;
       const overlay = originalContext
         ? resolveCodingNamespaceOverlay(originalContext, deps.config.codingMode, deps.config.defaultNamespace)
@@ -106,7 +150,7 @@ export function reauthorizeCaptureTurns(inputs: CaptureReauthInputs): CaptureRea
         return { kind: "deliver", skipReason: "namespace_write_revoked" };
       }
     }
-    if (effectiveScopePlan) {
+    if (effectiveScopePlan && !isReplay) {
       // #3251: re-resolve with the ORIGINAL coding binding (stored
       // natively on the turn) so project-scoped captures re-authorize
       // against CURRENT policy without losing their project identity.

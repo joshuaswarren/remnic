@@ -286,6 +286,12 @@ export interface ReplayCompletionEntry {
   fingerprint: string;
   principalOverride?: string;
   writeNamespace?: string;
+  /** Recorded scope-profile identity: markers are profile-scoped (review). */
+  scopeProfileIdentity?: {
+    profileId: string;
+    writeLayer: string;
+    writeNamespace: string;
+  };
 }
 
 /** One ledger completion marker line (parsed back by SkipRecordSchema). */
@@ -294,6 +300,11 @@ interface ReplayCompletionMarker {
   contentFingerprint: string;
   principalOverride?: string;
   writeNamespace?: string;
+  scopeProfileIdentity?: {
+    profileId: string;
+    writeLayer: string;
+    writeNamespace: string;
+  };
   completedAt: string;
 }
 
@@ -309,10 +320,11 @@ export async function appendReplayCompletions(
       completedAt: skippedAt,
     };
     // Pins ride along so a marker only clears records replayed under the
-    // same principal/namespace (review: content-only markers cleared a
-    // second principal's identical pending record).
+    // same principal/namespace/PROFILE (review: content-only markers cleared
+    // a second principal's identical pending record).
     if (entry.principalOverride !== undefined) marker.principalOverride = entry.principalOverride;
     if (entry.writeNamespace !== undefined) marker.writeNamespace = entry.writeNamespace;
+    if (entry.scopeProfileIdentity !== undefined) marker.scopeProfileIdentity = entry.scopeProfileIdentity;
     return JSON.stringify(marker);
   });
   if (lines.length === 0) return logPath;
