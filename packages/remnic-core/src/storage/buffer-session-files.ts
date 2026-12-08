@@ -16,6 +16,14 @@ export interface BufferFileIo {
    * `content` before resolving; a whole-file read+concat+write rewrite is
    * acceptable — inbox files stay small between drainer compactions. */
   append(filePath: string, content: string): Promise<void>;
+  /**
+   * Read decoded UTF-8 TEXT CHUNKS in file order without ever building one
+   * string of the whole file (secure-store: decrypts, then decodes slices;
+   * plain store: streams off disk). Optional: readers fall back to `read`,
+   * which cannot exceed V8's ~536 MB string limit — exactly the wall the
+   * runaway drain-claim inboxes hit (wFN 2026-12-08).
+   */
+  readChunks?(filePath: string, onChunk: (chunk: string) => void | Promise<void>): Promise<void>;
 }
 
 type FsError = NodeJS.ErrnoException;

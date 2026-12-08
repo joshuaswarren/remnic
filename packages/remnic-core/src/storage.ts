@@ -121,6 +121,7 @@ import {
   probeEncryptedRegularFileHeader,
   readMaybeEncryptedFileBuffer,
   readMaybeEncryptedFile,
+  readMaybeEncryptedFileChunks,
   writeMaybeEncryptedFile,
 } from "./secure-store/secure-fs.js";
 import {
@@ -2973,20 +2974,18 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         if (!isErrnoCode(err, "ENOENT")) throw err;
       }
       // Plaintext append does not touch the header. isEncryptedFileHeader is now
-      // (size, mtime)-identity-validated (issue #1909 round 10), so a PEER
-      // process that encrypted this file since our last sniff is detected on the
-      // stat above and re-sniffed — we will NOT append raw bytes into an
-      // encrypted body. A residual sub-call TOCTOU (a peer encrypts between this
-      // stat and the appendFile below) is inherent to any check-then-act and is
-      // out of scope; the identity check closes the long-lived stale-cache hole.
+      // (size, mtime)-identity-validated (issue #1909 round 10): a PEER process that
+      // encrypted this file since our last sniff is detected on the stat above and
+      // re-sniffed — we will NOT append raw bytes into an encrypted body. A residual
+      // sub-call TOCTOU (a peer encrypts between the stat and the appendFile) is
+      // inherent to check-then-act; the identity check closes the stale-cache hole.
       await appendFile(filePath, content, "utf-8");
       this.notifyCatalogWriteForPath(filePath);
       return;
     }
 
-    // Encrypted-store branch (issue #1909, known limitation): the sealed format
-    // has no append primitive, so this inherently decrypts + concatenates +
-    // rewrites the whole file. Only the plaintext-path sniff read was wasteful.
+    // Encrypted-store branch (issue #1909, known limitation): the sealed format has no append primitive,
+    // so this inherently decrypts + concatenates + rewrites the whole file. Only the sniff read was wasteful.
     let existing = "";
     try {
       existing = await this.readStorageSecureFile(filePath);
@@ -5507,6 +5506,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       read: (p: string) => this.readStorageSecureFile(p),
       write: (p: string, c: string) => this.writeStorageSecureFile(p, c),
       append: (p: string, c: string) => this.appendStorageSecureFile(p, c),
+      readChunks: (p: string, onChunk: (chunk: string) => void | Promise<void>) => readMaybeEncryptedFileChunks(p, this._secureStoreKey, this.baseDir, onChunk),
     };
     return (this.bufferFiles ??= new BufferSessionFiles(this.stateDir, io));
   }

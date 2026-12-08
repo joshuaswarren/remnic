@@ -33,8 +33,21 @@ interface Remembered {
 }
 
 /** Digests, not identity keys: a key embeds the whole turn text. */
+// Turns are immutable values across the buffer code (mutators go through
+// copyBufferTurn), so a turn object's digest never goes stale in-process and a
+// per-object cache keeps a steady-state hand-in O(new turns), not O(entry).
+const digestCache = new WeakMap<BufferTurn, string>();
+
+function identity(turn: BufferTurn): string {
+  const cached = digestCache.get(turn);
+  if (cached !== undefined) return cached;
+  const digest = createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64");
+  digestCache.set(turn, digest);
+  return digest;
+}
+
 function identities(turns: readonly BufferTurn[]): string[] {
-  return turns.map((turn) => createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64"));
+  return turns.map(identity);
 }
 
 function tally(ids: readonly string[]): Map<string, number> {
@@ -98,5 +111,20 @@ export class HandInMemo {
         if (this.byKey.size > MAX_REMEMBERED_CLAIMS && oldest !== undefined) this.byKey.delete(oldest);
       },
     };
+  }
+
+  /**
+   * Re-point a remembered claim at a new inbox stamp WITHOUT changing its
+   * handed counts: the caller folded the inbox into the claim body under the
+   * claim lock, so the claim still holds everything the counts describe and
+   * the next hand-in stays a delta instead of restarting at the whole entry.
+   * No-op unless the remembered stamp is exactly `from`.
+   */
+  restamp(key: string, from: string | null, to: string | null): void {
+    const remembered = this.byKey.get(key);
+    if (!remembered || remembered.stamp !== from || to === null) return;
+    this.byKey.delete(key);
+    remembered.stamp = to;
+    this.byKey.set(key, remembered);
   }
 }

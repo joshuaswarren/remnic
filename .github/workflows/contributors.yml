@@ -98,9 +98,11 @@ jobs:
             echo "head, and close this pull request only after the replacement merges."
             echo "Issue #3495 governs; #3494 carried #3436 this way."
             echo
-            echo '```'
-            git diff "origin/$BASE...HEAD" -- CONTRIBUTORS.md | head -200
-            echo '```'
+            # No diff is embedded in the body: the registry is full of handles,
+            # mentions fire on body creation/edit/merge, and every text filter
+            # has boundary cases. The compare view shows the same change, and
+            # stays outside any fence so it renders as a link.
+            echo "Change preview: https://github.com/$GH_REPO/compare/$BASE...$BRANCH"
           } > pr-body.md
           NUMBER=$(gh pr list --head "$BRANCH" --state open --json number -q '.[0].number')
           if [ -z "$NUMBER" ]; then

@@ -44,8 +44,12 @@
  */
 
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { lstat, mkdir, open as openFile, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+
+/** Decoded-chunk size for {@link readMaybeEncryptedFileChunks} (1 MiB). */
+const CHUNK_DECODE_BYTES = 1 << 20;
 
 import {
   AUTH_TAG_LENGTH,
@@ -312,6 +316,43 @@ export async function readMaybeEncryptedFile(
   memoryDir?: string
 ): Promise<string> {
   return (await readMaybeEncryptedFileBuffer(filePath, key, memoryDir)).toString("utf8");
+}
+
+/**
+ * Read `filePath` as decoded UTF-8 TEXT CHUNKS (plain: streamed straight off
+ * disk; encrypted: decrypted to a Buffer, then decoded slice by slice), so a
+ * consumer never materializes the whole content as one string. V8 caps string
+ * length at ~536 MB, so any file that big (e.g. a runaway drain-claim inbox)
+ * is unreadable through {@link readMaybeEncryptedFile} forever, even though
+ * its bytes are perfectly addressable. Chunk order preserves file order; the
+ * final chunk flushes any pending multi-byte sequence. Throws the same errors
+ * as {@link readMaybeEncryptedFileBuffer} (ENOENT, locked store, unsafe path).
+ */
+export async function readMaybeEncryptedFileChunks(
+  filePath: string,
+  key: Buffer | null,
+  memoryDir: string | undefined,
+  onChunk: (chunk: string) => void | Promise<void>
+): Promise<void> {
+  if (await probeEncryptedRegularFileHeader(filePath)) {
+    if (key === null) {
+      throw new SecureStoreLockedError(
+        `secure-store is locked — cannot read encrypted file at ${filePath}. Run \`remnic secure-store unlock\` to decrypt.`
+      );
+    }
+    const buf = memoryDir
+      ? await readStoreFileBuffer(filePath, memoryDir)
+      : await readFile(filePath);
+    const plain = decryptFileBodyForPath(buf, key, filePath, memoryDir);
+    const decoder = new TextDecoder("utf-8");
+    for (let offset = 0; offset < plain.length; offset += CHUNK_DECODE_BYTES) {
+      await onChunk(decoder.decode(plain.subarray(offset, offset + CHUNK_DECODE_BYTES), { stream: true }));
+    }
+    await onChunk(decoder.decode());
+    return;
+  }
+  const stream = createReadStream(filePath, { encoding: "utf8", highWaterMark: CHUNK_DECODE_BYTES });
+  for await (const chunk of stream) await onChunk(chunk);
 }
 
 export interface WriteMaybeEncryptedFileOptions {

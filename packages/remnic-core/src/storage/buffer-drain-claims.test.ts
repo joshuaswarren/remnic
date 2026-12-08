@@ -1010,7 +1010,7 @@ test("foldAllInboxes folds every inbox into claim bodies the old format reads", 
     await s.claims.claimFromSessionFile("sess-1", makeLease());
     await s.claims.mergeIntoClaim("sess-1", entry([turn("b", "2026-11-01T00:01:00.000Z")]));
 
-    assert.equal(await s.claims.foldAllInboxes(), 1, "one claim folded");
+    assert.deepEqual(await s.claims.foldAllInboxes(), { folded: 1, failed: [] }, "one claim folded");
     assert.equal(existsSync(inboxFile(s.stateDir, "sess-1")), false, "the inbox is consumed");
 
     // Old-format reader: the plain body file holds every pending turn.
@@ -1019,7 +1019,7 @@ test("foldAllInboxes folds every inbox into claim bodies the old format reads", 
       .parse(JSON.parse(readFileSync(drainFile(s.stateDir, "sess-1"), "utf8")));
     assert.deepEqual(oldView.entry.turns.map((t) => t.content).sort(), ["a", "b"], "the pre-inbox build sees the folded turns");
 
-    assert.equal(await s.claims.foldAllInboxes(), 0, "a second pass finds nothing to fold");
+    assert.deepEqual(await s.claims.foldAllInboxes(), { folded: 0, failed: [] }, "a second pass finds nothing to fold");
     const claim = await s.claims.load("sess-1");
     assert.deepEqual(claim?.entry.turns.map((t) => t.content), ["a", "b"]);
   } finally {
