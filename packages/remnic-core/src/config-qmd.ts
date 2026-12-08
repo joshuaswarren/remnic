@@ -1,5 +1,12 @@
 import { coerceNumber } from "./connectors/coerce.js";
 
+/** QMD daemon call settings on PluginConfig. */
+export interface QmdDaemonConfig {
+  qmdDaemonTimeoutMs: number;
+  /** Opt-in (#3752): answer lex-only when a model-backed daemon query passes the slow mark. */
+  qmdDaemonSlowHybridHedgeEnabled: boolean;
+}
+
 export function parseQmdSupportedVersion(value: unknown): string {
   if (value === undefined || value === null) return "2.8.3";
   if (typeof value !== "string") {

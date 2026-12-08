@@ -4898,6 +4898,11 @@
         "default": 60000,
         "description": "Per-call timeout (ms) for QMD daemon searches. Default 60000; raise to 120000 for very large cold indexes."
       },
+      "qmdDaemonSlowHybridHedgeEnabled": {
+        "type": "boolean",
+        "default": false,
+        "description": "Opt-in (#3752): cancel a model-backed QMD daemon query still running at the 10 s slow mark and answer with the lex-only plan. Off by default; slow hybrid queries are normal on CPU-only models."
+      },
       "qmdDaemonUrl": {
         "type": "string",
         "default": "http://localhost:8181/mcp",
@@ -7983,6 +7988,11 @@
       "label": "QMD Daemon Timeout (ms)",
       "advanced": true,
       "placeholder": "60000"
+    },
+    "qmdDaemonSlowHybridHedgeEnabled": {
+      "label": "QMD Slow Hybrid Hedge",
+      "advanced": true,
+      "help": "Answer lex-only when a vector/HyDE/rerank daemon query passes 10 s (busy GPU). Off by default."
     },
     "qmdIndexName": {
       "label": "QMD Index Name",

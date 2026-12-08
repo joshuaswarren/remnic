@@ -33,6 +33,7 @@ import type { ActionGateConfig } from "./coding/action-gate.js";
 import type { ActiveContextConfigFields } from "./active-context-config.js";
 import type { LocalLlmConfig } from "./local-llm-config.js";
 import type { SecurityConfig, OriginMetadata } from "./security/types.js";
+import type { QmdDaemonConfig } from "./config-qmd.js";
 export type MemorySubject = "user" | "agent";
 export type SubjectGuardMode = "off" | "warn" | "enforce";
 export type ReasoningEffort = "none" | "low" | "medium" | "high";
@@ -712,7 +713,7 @@ export interface PluginConfig
     RecallNavigationSettings,
     RecognitionTierSettings,
     SeedGraduationSettings,
-    LocalLlmConfig, OutcomeBoostConfig, ExtractionDemandConfig {
+    LocalLlmConfig, OutcomeBoostConfig, ExtractionDemandConfig, QmdDaemonConfig {
   openaiApiKey: string | undefined;
   openaiBaseUrl: string | undefined;
   backgroundGeneration?: BackgroundGenerationConfig;
@@ -803,7 +804,6 @@ export interface PluginConfig
   qmdQueryRerankEnabled: boolean;
   qmdSearchStrategy: "hybrid" | "lex-vec" | "lex";
   qmdSubprocessStrategy: "query" | "search";
-  qmdDaemonTimeoutMs: number;
   qmdIndexName?: string;
   qmdForceCpu: boolean;
   qmdGpuBackend?: "auto" | "metal" | "cuda" | "vulkan" | "false";

@@ -78,6 +78,8 @@ export interface QmdClientOptions {
   qmdFallbackPaths?: string[];
   /** Per-call daemon search timeout in ms; default 60000. Issue #1335/#3098. */
   qmdDaemonTimeoutMs?: number;
+  /** Opt-in (#3752): cancel a model-backed daemon query at the slow mark and answer lex-only. */
+  qmdDaemonSlowHybridHedgeEnabled?: boolean;
 }
 
 export type QmdVersionTuple = [number, number, number];
@@ -929,6 +931,7 @@ export class QmdClient implements SearchBackend {
   private readonly qmdFallbackPaths: string[];
   private readonly qmdStrictPath: boolean;
   private readonly daemonTimeoutMs: number;
+  private daemonSlowHybridHedge = false;
   private readonly qmdRuntimeEnv: QmdRuntimeEnv;
   private qmdPathSource: "auto-path" | "auto-fallback" | "configured" = "auto-path";
   private cliVersion: string | null = null;
@@ -1003,6 +1006,7 @@ export class QmdClient implements SearchBackend {
       typeof opts?.qmdDaemonTimeoutMs === "number" && Number.isFinite(opts.qmdDaemonTimeoutMs)
         ? Math.max(1_000, Math.floor(opts.qmdDaemonTimeoutMs))
         : QMD_DAEMON_TIMEOUT_MS;
+    this.daemonSlowHybridHedge = opts?.qmdDaemonSlowHybridHedgeEnabled === true;
     this.qmdRuntimeEnv = this.buildRuntimeEnv(opts);
     if (this.configuredQmdPath) {
       this.qmdPath = this.configuredQmdPath;
@@ -2142,7 +2146,35 @@ export class QmdClient implements SearchBackend {
       }
 
       if (usesModels) watch = this.watchDaemonCall(this.daemonSession);
-      const result = await this.daemonSession.callTool("query", args, this.daemonTimeoutMs, signal);
+      // Opt-in hedge (#3752): a model-backed query still running at the
+      // slow-query mark is cancelled there and answered with the lex-only plan,
+      // so a busy embedding/rerank backend cannot hold recall up to the daemon
+      // timeout. Off by default: a slow hybrid query is normal on CPU-only
+      // models, and BM25-only trade-offs stay opt-in (issue #1335).
+      let hedged = false;
+      const hybridAbort = new AbortController();
+      const hedgeTimer = usesModels && this.daemonSlowHybridHedge
+        ? setTimeout(() => {
+            hedged = true;
+            hybridAbort.abort();
+          }, this.daemonSlowQueryMs)
+        : undefined;
+      let result: unknown;
+      try {
+        result = await this.daemonSession.callTool(
+          "query",
+          args,
+          this.daemonTimeoutMs,
+          signal ? AbortSignal.any([signal, hybridAbort.signal]) : hybridAbort.signal,
+        );
+      } catch (err) {
+        if (!hedged || signal?.aborted) throw err;
+        this.markDaemonCongested(performance.now() - startedAtMs, "slow query");
+        const lex = await this.bm25SearchViaDaemon(query, collection, maxResults, signal, options);
+        return lex === null ? null : { results: lex, degraded: true };
+      } finally {
+        clearTimeout(hedgeTimer);
+      }
       const durationMs = performance.now() - startedAtMs;
 
       if (this.slowLog?.enabled && durationMs >= this.slowLog.thresholdMs) {
@@ -2200,10 +2232,14 @@ export class QmdClient implements SearchBackend {
     try {
       let result: unknown;
       if (v2) {
-        // QMD v2: no `search` tool — use `query` with lex-only sub-query.
-        // No `collections` arg means a global (all-collections) search.
+        // QMD v2: no `search` tool — use `query` with lex-only sub-queries:
+        // the caller's explicit lex entries, else the outer query. No
+        // `collections` arg means a global (all-collections) search.
+        const explicitLex = normalizeStructuredSearches(options?.structuredSearches).filter(
+          ({ type }) => type === "lex",
+        );
         const args: DaemonSearchToolArgs = {
-          searches: [{ type: "lex", query }],
+          searches: explicitLex.length > 0 ? explicitLex : [{ type: "lex", query }],
           limit: maxResults,
         };
         if (collection) {

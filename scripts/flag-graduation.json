@@ -883,6 +883,12 @@
       "addedIn": "10.1.0",
       "issue": 3720,
       "graduationCriterion": "Production observe capture runs the skip for two consecutive weeks with extraction completions/h >= arrivals/h and backlog trending down, remnic extraction replay-skipped recovers >=99% of logged records in a drill, and no open regression issue names the flag."
+    },
+    {
+      "flag": "qmdDaemonSlowHybridHedgeEnabled",
+      "addedIn": "10.1.0",
+      "issue": 3752,
+      "graduationCriterion": "A GPU-backed production host runs the hedge for two weeks with no recall over its client deadline caused by the qmd leg, recall hit quality on the bench smoke suite within noise of the hedge-off baseline, and no open regression issue names the flag."
     }
   ]
 }

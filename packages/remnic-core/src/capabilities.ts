@@ -501,6 +501,7 @@ export interface QmdCapabilitySet {
   readonly qmdExplain: boolean;
   /** `qmdAutoUpgradeEnabled` — QMD auto-upgrade tiers. */
   readonly qmdAutoUpgrade: boolean;
+  readonly qmdDaemonSlowHybridHedge: boolean; // `qmdDaemonSlowHybridHedgeEnabled` (#3752)
 }
 
 /**
@@ -520,14 +521,14 @@ export type QmdConfigProjection = Pick<
   | "qmdIntentHintsEnabled"
   | "qmdExplainEnabled"
   | "qmdAutoUpgradeEnabled"
+  | "qmdDaemonSlowHybridHedgeEnabled"
 >;
 
 /**
  * Resolve the {@link QmdCapabilitySet} from parsed config.
  *
- * Call this ONCE at operation entry and thread the result down. Eleven flags
- * are non-optional booleans (pure pass-through); `qmdColdTierEnabled` is
- * optional and coerced with `=== true` (matching the pre-migration call sites).
+ * Call this ONCE at operation entry and thread the result down. All flags pass
+ * through except optional `qmdColdTierEnabled`, coerced with `=== true`.
  */
 export function resolveQmdCapabilities(config: QmdConfigProjection): QmdCapabilitySet {
   return Object.freeze({
@@ -543,6 +544,7 @@ export function resolveQmdCapabilities(config: QmdConfigProjection): QmdCapabili
     qmdIntentHints: config.qmdIntentHintsEnabled,
     qmdExplain: config.qmdExplainEnabled,
     qmdAutoUpgrade: config.qmdAutoUpgradeEnabled,
+    qmdDaemonSlowHybridHedge: config.qmdDaemonSlowHybridHedgeEnabled,
   });
 }
 

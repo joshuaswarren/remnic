@@ -163,6 +163,7 @@ Remnic automatically prefers the shared MCP session when available and falls bac
 | `qmdSearchStrategy` | `hybrid` | Daemon search plan: `hybrid` (lex+vec+hyde), `lex-vec`, or `lex`. See tuning note below |
 | `qmdSubprocessStrategy` | `query` | CLI fallback command: `query` (LLM expansion + rerank) or `search` (BM25-only) |
 | `qmdDaemonTimeoutMs` | `60000` | Per-call daemon search timeout in ms (1000–120000). Default 60s matches `recallEnrichmentDeadlineMs`. Default `recallOuterTimeoutMs` is 75s and still caps the whole recall; a 120s daemon timeout also needs those two budgets raised. |
+| `qmdDaemonSlowHybridHedgeEnabled` | `false` | Opt-in (alpha). When a daemon query that uses models (vector, HyDE or rerank) is still running at the 10 s slow-query mark, cancel it, open the congestion window, and answer with the lex-only plan. Use it on a GPU host that other workloads share, where a slow hybrid query means a queued backend. Leave it off on CPU-only models, where a slow hybrid query is normal. |
 
 ### Tuning daemon latency on CPU-only models
 

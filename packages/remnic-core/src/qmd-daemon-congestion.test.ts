@@ -48,6 +48,7 @@ type CongestionInternals = {
   daemonCongestionWindowMs: number;
   daemonSession: QmdDaemonSession;
   qmdCapabilities: Record<string, boolean>;
+  daemonSlowHybridHedge: boolean;
 };
 
 interface CapturedCall {
@@ -457,25 +458,84 @@ test("a cancelled slow call clears the marker; the existing slow-cancel window s
   assert.deepEqual(legTypes(calls[2]!), ["lex", "vec", "hyde"]);
 });
 
-test("a daemon call cancelled after the slow mark still opens the window", async () => {
+test("a hybrid query still running at the slow mark is abandoned and answered lex-only (#3752)", async () => {
+  const calls: CapturedCall[] = [];
+  let hybridAborted = false;
+  const { client, internals } = makeClient((name, args, _timeout, signal) => {
+    calls.push({ name, args });
+    if (calls.length > 1) return Promise.resolve(mcpOk([{ path: `lex${calls.length}.md` }]));
+    // A congested backend: the model-backed query never finishes on its own.
+    return new Promise<McpToolResult>((_resolve, reject) => {
+      signal?.addEventListener("abort", () => {
+        hybridAborted = true;
+        reject(new DOMException("aborted", "AbortError"));
+      });
+    });
+  });
+  internals.daemonSlowHybridHedge = true;
+
+  const results = await client.search("stuck hybrid", "memories", 3);
+  assert.equal(hybridAborted, true, "the stuck hybrid call is cancelled at the slow mark");
+  assert.deepEqual(legTypes(calls[0]!), ["lex", "vec", "hyde"]);
+  assert.deepEqual(legTypes(calls[1]!), ["lex"]);
+  assert.equal(calls[1]!.args.rerank, false);
+  assert.deepEqual(results.map((r) => r.path), ["lex2.md"]);
+  assert.ok(daemonCongestionForTest.get(internals.daemonSession) > performance.now() - 1, "window opened");
+
+  await client.search("next query", "memories", 3);
+  assert.deepEqual(legTypes(calls[2]!), ["lex"]);
+});
+
+test("with the hedge off (default), a slow hybrid query still returns its own results", async () => {
+  const calls: CapturedCall[] = [];
+  const { client } = makeClient(async (name, args, _timeout, signal) => {
+    calls.push({ name, args });
+    await sleep(80, undefined, { signal }); // past the 50 ms slow mark; a hedge would abort it
+    return mcpOk([{ path: "hybrid.md" }]);
+  });
+  const results = await client.search("slow but healthy", "memories", 3);
+  assert.deepEqual(results.map((r) => r.path), ["hybrid.md"]);
+  assert.equal(calls.length, 1, "no lex fallback call");
+  assert.deepEqual(legTypes(calls[0]!), ["lex", "vec", "hyde"]);
+});
+
+test("a caller abort during a slow hybrid query still rejects instead of hedging", async () => {
   const calls: CapturedCall[] = [];
   const { client, internals } = makeClient((name, args, _timeout, signal) => {
     calls.push({ name, args });
-    if (calls.length > 1) return Promise.resolve(mcpOk([{ path: "r.md" }]));
     return new Promise<McpToolResult>((_resolve, reject) => {
       signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
     });
   });
+  internals.daemonSlowQueryMs = 10_000;
 
   const ac = new AbortController();
-  const pending = client.search("leg deadline", "memories", 3, undefined, { signal: ac.signal });
-  await sleep(80); // past the 50ms slow mark — a namespace leg deadline lands here
+  const pending = client.search("caller gives up", "memories", 3, undefined, { signal: ac.signal });
+  await sleep(20);
   ac.abort();
   await assert.rejects(pending, (err: Error) => err.name === "AbortError");
-  assert.ok(daemonCongestionForTest.get(internals.daemonSession) > performance.now() - 1);
+  assert.equal(calls.length, 1, "no lex fallback after the caller left");
+});
 
-  await client.search("next query", "memories", 3);
-  assert.deepEqual(legTypes(calls[1]!), ["lex"]);
+test("the hedge's lex-only plan reuses the caller's explicit lex entries", async () => {
+  const calls: CapturedCall[] = [];
+  const { client, internals } = makeClient((name, args, _timeout, signal) => {
+    calls.push({ name, args });
+    if (calls.length > 1) return Promise.resolve(mcpOk([{ path: "lex.md" }]));
+    return new Promise<McpToolResult>((_resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    });
+  });
+  internals.daemonSlowHybridHedge = true;
+
+  await client.search("deployment", "memories", 3, {
+    structuredSearches: [
+      { type: "lex", query: "ZX-417" },
+      { type: "vec", query: "deployment incident" },
+    ],
+  });
+  assert.deepEqual(calls[1]!.args.searches, [{ type: "lex", query: "ZX-417" }]);
+  assert.equal(calls[1]!.args.rerank, false);
 });
 
 test("vector search serves the lex leg while the congestion window is open", async () => {
