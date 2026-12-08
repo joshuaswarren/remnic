@@ -18,6 +18,7 @@ import test from "node:test";
 
 import { preemptedExtractionError } from "./abort-error.js";
 import { PendingObserveExtractionTracker } from "./access-observe-helpers.js";
+import { initLogger, type LoggerBackend } from "./logger.js";
 
 function settle(): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -208,4 +209,21 @@ test("a wait overlapping a preempted rejection returns without throwing", { time
   await Promise.resolve();
   reject(preemptedExtractionError());
   await waiter;
+});
+
+test("two failed extractions tracked on one key each log exactly once", async () => {
+  const errors: string[] = [];
+  const backend: LoggerBackend = { info: () => {}, warn: () => {}, error: (m) => { errors.push(m); }, debug: () => {} };
+  initLogger(backend, true);
+  const tracker = new PendingObserveExtractionTracker();
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  tracker.track("k", first.promise);
+  tracker.track("k", second.promise);
+  first.reject(new Error("first extraction failed X"));
+  second.reject(new Error("second extraction failed Y"));
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  const failures = errors.filter((m) => m.includes("background extraction failed"));
+  assert.deepEqual(failures.map((m) => (m.includes(" X") ? "X" : "Y")).sort(), ["X", "Y"], JSON.stringify(failures));
 });

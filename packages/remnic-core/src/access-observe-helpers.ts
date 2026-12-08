@@ -1,4 +1,5 @@
 import { isPreemptedExtraction } from "./abort-error.js";
+import { log } from "./logger.js";
 
 type PendingObservePreparation = {
   cancelled: boolean;
@@ -130,6 +131,12 @@ export class PendingObserveExtractionTracker {
   }
 
   track(key: string, extraction: Promise<void>): void {
+    // Each tracked extraction logs its own failure exactly once; a force-flush
+    // preemption is the EXPECTED outcome (the queue logs it at debug, #3797).
+    void extraction.catch((err) => {
+      if (err instanceof Error && isPreemptedExtraction(err)) return;
+      log.error(`access-observe background extraction failed: ${err}`);
+    });
     const previous = this.entries.get(key);
     const promise = previous
       ? Promise.allSettled([previous.promise, extraction]).then((results) => {
@@ -143,16 +150,12 @@ export class PendingObserveExtractionTracker {
       : extraction;
     const entry = { promise, running: previous?.running ?? extraction };
     this.entries.set(key, entry);
-    // Any settle (success OR rejection — preemption is just one rejection
-    // kind) ends the pending entry; leaving a settled failure tracked wedged
-    // the key and chained later observes onto a dead promise.
-    void promise
-      .then(() => {
-        if (this.entries.get(key) === entry) this.entries.delete(key);
-      })
-      .catch(() => {
-        if (this.entries.get(key) === entry) this.entries.delete(key);
-      });
+    // Any settle (success OR rejection) ends the pending entry; leaving a settled
+    // failure tracked wedged the key. Failures were already logged per extraction.
+    const cleanup = (): void => {
+      if (this.entries.get(key) === entry) this.entries.delete(key);
+    };
+    void promise.then(cleanup, cleanup);
   }
 
   async wait(
