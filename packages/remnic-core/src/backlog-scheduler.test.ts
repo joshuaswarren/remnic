@@ -32,6 +32,12 @@ import {
 } from "./testing/orchestrator-lite.js";
 import type { DrainLease } from "./storage/buffer-drain-claims.js";
 import type { BufferTurn } from "./types.js";
+import { bufferTurnDigest, type DrainTombstone } from "./buffer-turn-helpers.js";
+
+/** Drain tombstones are identity-digest markers, one per extracted occurrence. */
+function markers(turns: BufferTurn[]): DrainTombstone[] {
+  return turns.map((turn) => ({ g: bufferTurnDigest(turn), n: 1 }));
+}
 
 interface StubState {
   /** Live pending counts per key, as the scheduler's bounded scan sees them. */
@@ -775,7 +781,7 @@ test("a drain tombstones every identical accepted occurrence before live-buffer 
     assert.deepEqual(claimed.entry.turns, [duplicate, duplicate]);
 
     await claims.writeEntry(key, lease.ownerId, { turns: [], lastExtractionAt: null, extractionCount: 0 }, claimed.entry);
-    assert.deepEqual(await claims.drainedTurns(key), { turns: [duplicate, duplicate], retainedTurns: [] });
+    assert.deepEqual(await claims.drainedTurns(key), { turns: markers([duplicate, duplicate]), retainedTurns: [] });
     assert.equal(await claims.ack(key, lease.ownerId), "acked");
 
     assert.notEqual(await buffer.addTurnBounded(key, newer), null);
@@ -878,7 +884,7 @@ test("claim tombstones clear identical active and retained copies on live save",
       extractionCount: 0,
     });
     await claims.writeEntry(key, lease.ownerId, { turns: [], lastExtractionAt: null, extractionCount: 0 }, claimed.entry);
-    assert.deepEqual(await claims.drainedTurns(key), { turns: [source], retainedTurns: [source] });
+    assert.deepEqual(await claims.drainedTurns(key), { turns: markers([source]), retainedTurns: markers([source]) });
     assert.equal(await claims.ack(key, lease.ownerId), "acked");
 
     // A new same-key save consumes the tombstone through BufferSessionFiles.
@@ -930,7 +936,7 @@ test("a lease takeover after the drained snapshot cannot erase newer scoped ingr
       claimed.entry
     );
     const ownerOneSnapshot = await claims.drainedTurnsForOwner(key, "owner-one");
-    assert.deepEqual(ownerOneSnapshot, { turns: [oldTurn], retainedTurns: [] });
+    assert.deepEqual(ownerOneSnapshot, { turns: markers([oldTurn]), retainedTurns: [] });
     assert.ok(ownerOneSnapshot);
 
     // Simulate takeover after the old owner's fenced read but before its
