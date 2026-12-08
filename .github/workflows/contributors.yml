@@ -99,7 +99,13 @@ jobs:
             echo "Issue #3495 governs; #3494 carried #3436 this way."
             echo
             echo '```'
-            git diff "origin/$BASE...HEAD" -- CONTRIBUTORS.md | head -200
+            # Mentions fire on PR creation, on the weekly body edit, and again
+            # when the body lands in a squash-merge commit; the registry is
+            # full of handles, so strip the @ from every handle-shaped token
+            # (an @ preceded by word chars, dots or dashes is an email and stays).
+            git diff "origin/$BASE...HEAD" -- CONTRIBUTORS.md \
+              | sed -E 's/(^|[^[:alnum:]_.@-])@([[:alnum:]-]+)\b/\1\2/g' \
+              | head -200
             echo '```'
           } > pr-body.md
           NUMBER=$(gh pr list --head "$BRANCH" --state open --json number -q '.[0].number')
