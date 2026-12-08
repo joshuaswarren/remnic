@@ -19,6 +19,7 @@ import test from "node:test";
 
 import { BufferDrainClaims, type DrainClaimFile, type DrainLease } from "./buffer-drain-claims.js";
 import { bufferSessionFileName, type BufferFileIo } from "./buffer-session-files.js";
+import { initLogger, resetLogger } from "../logger.js";
 import type { BufferEntryState, BufferTurn } from "../types.js";
 
 interface WallIo {
@@ -57,6 +58,13 @@ function wallIo(wall: WallIo): BufferFileIo & { wall: WallIo } {
   };
 }
 
+/** Constructor deps the tests inject; origin/main ignores unknown keys. */
+interface ClaimsDeps {
+  compactionBytes?: number;
+  bodyBoundBytes?: number;
+  drainBoundBytes?: number;
+}
+
 function turn(content: string): BufferTurn {
   return { role: "user", content, timestamp: "2026-11-01T00:00:00.000Z", sessionKey: "fold-1" };
 }
@@ -74,8 +82,8 @@ interface Harness {
   stateDir: string;
   drainDir: string;
   claim(key: string, seed: BufferEntryState): Promise<void>;
-  handIn(io: BufferFileIo, key: string, seed: BufferEntryState, deps?: { compactionBytes?: number; bodyBoundBytes?: number }): Promise<void>;
-  claimsFor(io: BufferFileIo, deps?: { compactionBytes?: number; bodyBoundBytes?: number }): BufferDrainClaims;
+  handIn(io: BufferFileIo, key: string, seed: BufferEntryState, deps?: ClaimsDeps): Promise<void>;
+  claimsFor(io: BufferFileIo, deps?: ClaimsDeps): BufferDrainClaims;
   inboxPath(key: string): string;
   cleanup(): void;
 }
@@ -83,7 +91,7 @@ interface Harness {
 function setup(): Harness {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-fold-bound-"));
   const drainDir = path.join(stateDir, "buffer", "drain");
-  const forIo = (io: BufferFileIo, deps?: { compactionBytes?: number; bodyBoundBytes?: number }) =>
+  const forIo = (io: BufferFileIo, deps?: ClaimsDeps) =>
     new BufferDrainClaims(stateDir, io, deps ?? {});
   return {
     stateDir,
@@ -161,13 +169,55 @@ test("a fold past the readable body bound is skipped and saves keep succeeding",
   const seed = entry([turn(`seed ${"x".repeat(400)}`)]);
   await s.claim("fold-2", seed);
   const grown = entry([turn(`seed ${"x".repeat(400)}`), turn(`next ${"y".repeat(400)}`)]);
-  await s.handIn(io, "fold-2", grown, deps);
-  await s.handIn(io, "fold-2", grown, deps); // crosses compactionBytes; body+inbox estimate > bound: compaction skipped
-  // The P0 shape: further hand-ins keep succeeding instead of failing forever.
-  for (let i = 0; i < 3; i += 1) await s.handIn(io, "fold-2", grown, deps);
+  // The P0 shape: hand-ins keep succeeding instead of failing forever, the
+  // skip is logged exactly ONCE per claim (not once per observe), and the
+  // too-big inbox stays (never folded into an unreadable body).
+  const warnings: string[] = [];
+  initLogger({ info() {}, warn: (msg) => warnings.push(msg), error() {} });
+  try {
+    await s.handIn(io, "fold-2", grown, deps);
+    await s.handIn(io, "fold-2", grown, deps); // crosses compactionBytes; body+inbox estimate > bound: compaction skipped
+    for (let i = 0; i < 3; i += 1) await s.handIn(io, "fold-2", grown, deps);
+  } finally {
+    resetLogger();
+  }
+  assert.equal(warnings.length, 1, "exactly one skip warning is logged for the claim");
+  assert.match(warnings[0]!, /keeps its .* inbox/);
   assert.ok(exists(s.inboxPath("fold-2")), "the too-big inbox stays (never folded into an unreadable body)");
   const claim = await s.claimsFor(io).load("fold-2");
   assert.deepEqual(identityMultiset(claim), identityMultiset(await s.claimsFor(io).load("fold-2")));
   assert.deepEqual(claim?.entry.turns.map((t) => t.content), [`seed ${"x".repeat(400)}`, `next ${"y".repeat(400)}`]);
+  s.cleanup();
+});
+
+test("an oversized claim still accepts drain progress and ends smaller", async () => {
+  const io = wallIo({ wallChars: 1_000_000, writes: 0, chunkWrites: 0 });
+  const s = setup();
+  const ownerId = "drain-fold";
+  const deps = { drainBoundBytes: 1500 };
+  const a = turn(`stay ${"x".repeat(400)}`);
+  const b = turn(`extract ${"y".repeat(400)}`);
+  const c = turn(`late ${"z".repeat(400)}`);
+  await s.claim("fold-3", entry([a]));
+  await s.handIn(io, "fold-3", entry([a, b]), deps); // inbox ~1.2 KB: under the 8 MB compaction trigger, over the drain bound
+  const before = (await s.claimsFor(io).load("fold-3"))!;
+  const bodyBytesBefore = statSync(path.join(s.drainDir, bufferSessionFileName("fold-3"))).size
+    + (exists(s.inboxPath("fold-3")) ? statSync(s.inboxPath("fold-3")).size : 0);
+  // Drainer progress on the oversized claim: seen = everything, remainder = [a] → b extracted.
+  await s.claimsFor(io, deps).writeEntry("fold-3", ownerId, entry([a]), entry(before.entry.turns));
+  assert.ok(exists(s.inboxPath("fold-3")), "the oversized progress write keeps the inbox");
+  const drained = await s.claimsFor(io).drainedTurnsForOwner("fold-3", ownerId);
+  assert.deepEqual(drained?.turns.map((t) => t.content), [b.content], "the extracted turn is tombstoned");
+  const after = (await s.claimsFor(io).load("fold-3"))!;
+  assert.deepEqual(after.entry.turns.map((t) => t.content), [a.content], "the folded view keeps the remainder and drops the extracted turn");
+  assert.ok(statSync(path.join(s.drainDir, bufferSessionFileName("fold-3"))).size < bodyBytesBefore, "the progress body ends smaller than body+inbox before");
+  // A late arrival during the drain still lands and stays pending; the
+  // extracted turn is not resurrected by the kept inbox's replay.
+  await s.handIn(io, "fold-3", entry([a, b, c]), deps);
+  const withLate = (await s.claimsFor(io).load("fold-3"))!;
+  const lateContents = withLate.entry.turns.map((t) => t.content);
+  assert.ok(lateContents.includes(c.content), "the late arrival lands and stays pending");
+  assert.ok(!lateContents.includes(b.content), "the extracted turn is not resurrected by inbox replay");
+  assert.ok(lateContents.includes(a.content), "the remainder stays pending");
   s.cleanup();
 });

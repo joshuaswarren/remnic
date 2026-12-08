@@ -378,17 +378,39 @@ export async function writeMaybeEncryptedFileChunks(
     return;
   }
   const temp = uniqueAtomicTempPath(filePath, "chunks");
-  const handle = await openFile(temp, "w");
+  // 0o600 like every other store write (writeMaybeEncryptedFile's default): the
+  // content is buffered conversation text and must not fall back to a umask-widened mode.
+  const handle = await openFile(temp, "w", 0o600);
   try {
-    for (const chunk of chunks) await handle.write(chunk, undefined, "utf-8");
+    for (const chunk of chunks) {
+      // A single write() may write fewer bytes than the chunk: always finish
+      // the chunk before advancing (a short write followed by sync+rename
+      // would land truncated JSON and writeClaimBody would then delete the inbox).
+      const data = Buffer.from(chunk, "utf8");
+      let offset = 0;
+      while (offset < data.length) {
+        const { bytesWritten } = await handle.write(data, offset);
+        if (bytesWritten <= 0) throw new Error(`short write to ${temp}`);
+        offset += bytesWritten;
+      }
+    }
     await handle.sync();
     await handle.close();
   } catch (err) {
-    // An aborted chunk stream (e.g. the body-bound refusal) leaves no temp behind.
+    // An aborted chunk stream (e.g. the body-bound refusal) leaks no fd and
+    // leaves no temp behind: close FIRST, then remove.
+    await handle.close().catch(() => {});
     await unlink(temp).catch(() => {});
     throw err;
   }
-  await rename(temp, filePath);
+  try {
+    // Rename only after the handle is closed and the data is synced; a failed
+    // rename removes the temp like every other atomic writer here.
+    await rename(temp, filePath);
+  } catch (err) {
+    await unlink(temp).catch(() => {});
+    throw err;
+  }
 }
 
 export interface WriteMaybeEncryptedFileOptions {
