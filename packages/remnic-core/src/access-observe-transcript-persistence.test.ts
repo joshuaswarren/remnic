@@ -31,7 +31,7 @@ function makeService(
   memoryDir: string,
   transcriptEnabled: boolean,
   transcriptSkipChannelTypes: string[] = []
-): { service: EngramAccessService; orchestrator: StubOrchestrator } {
+): { service: EngramAccessService; orchestrator: Orchestrator } {
   const config = {
     memoryDir,
     transcriptEnabled,
@@ -49,7 +49,7 @@ function makeService(
     _codingContextBySession: new Map<string, CodingContext>(),
   };
   Object.assign(orch as unknown as Record<string, unknown>, stub);
-  return { service: new EngramAccessService(orch), orchestrator: stub };
+  return { service: new EngramAccessService(orch), orchestrator: orch };
 }
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
