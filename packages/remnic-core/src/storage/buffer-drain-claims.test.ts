@@ -7,7 +7,8 @@ import path from "node:path";
 import { z } from "zod";
 import test from "node:test";
 
-import { BufferDrainClaims, type AckOutcome, type DrainLease } from "./buffer-drain-claims.js";
+import { BufferDrainClaims, type AckOutcome, type DrainClaimFile, type DrainLease } from "./buffer-drain-claims.js";
+import { bufferTurnDigest, type DrainTombstone } from "../buffer-turn-helpers.js";
 import { BufferSessionFiles, bufferSessionFileName } from "./buffer-session-files.js";
 import type { DrainClaimTotals } from "./drain-claim-totals.js";
 import { ClaimBufferStorage } from "../orchestration/buffer-drain-runner.js";
@@ -33,6 +34,10 @@ function plainIo() {
   };
 }
 
+
+function markersOf(turns: BufferTurn[]): DrainTombstone[] {
+  return turns.map((turn) => ({ g: bufferTurnDigest(turn), n: 1 }));
+}
 
 function turn(content: string, timestamp = "2026-11-01T00:00:00.000Z") {
   return { role: "user" as const, content, timestamp, sessionKey: "sess-1" };
@@ -209,12 +214,12 @@ test("claim merge and reload preserve duplicate occurrence counts after partial 
     assert.ok(initial);
 
     await s.claims.writeEntry("sess-1", "worker-1", entry([same]), initial.entry);
-    assert.deepEqual(await s.claims.drainedTurns("sess-1"), { turns: [same], retainedTurns: [] });
+    assert.deepEqual(await s.claims.drainedTurns("sess-1"), { turns: markersOf([same]), retainedTurns: [] });
     await s.claims.mergeIntoClaim("sess-1", entry([same, same]));
 
     const reloaded = new BufferDrainClaims(s.stateDir, plainIo());
     assert.deepEqual((await reloaded.load("sess-1"))?.entry.turns, [same]);
-    assert.deepEqual(await reloaded.drainedTurns("sess-1"), { turns: [same], retainedTurns: [] });
+    assert.deepEqual(await reloaded.drainedTurns("sess-1"), { turns: markersOf([same]), retainedTurns: [] });
   } finally {
     s.cleanup();
   }
@@ -275,7 +280,7 @@ test("writeEntry replaces the claim content; ack keeps a tombstone the owner con
     await s.claims.claimFromSessionFile("sess-1", makeLease());
     await s.claims.writeEntry("sess-1", "worker-1", entry([turn("b")]));
     assert.deepEqual((await s.claims.load("sess-1"))?.entry.turns.map((t) => t.content), ["b"]);
-    assert.deepEqual((await s.claims.drainedTurns("sess-1")).turns.map((t) => t.content), ["a"], "extracted turns are recorded");
+    assert.deepEqual((await s.claims.drainedTurns("sess-1")).turns, markersOf([turn("a")]), "extracted turns are recorded");
     assert.equal(await s.claims.ack("sess-1", "not-the-owner"), "busy");
     assert.equal(await s.claims.ack("sess-1", "worker-1"), "not_empty");
     await s.claims.writeEntry("sess-1", "worker-1", entry([]));
@@ -283,7 +288,7 @@ test("writeEntry replaces the claim content; ack keeps a tombstone the owner con
     // The claim file stays as a tombstone: a live owner with a stale copy
     // subtracts the drained turns instead of writing them back.
     assert.equal(s.claims.isClaimed("sess-1"), true);
-    assert.deepEqual((await s.claims.drainedTurns("sess-1")).turns.map((t) => t.content), ["a", "b"]);
+    assert.deepEqual((await s.claims.drainedTurns("sess-1")).turns, markersOf([turn("a"), turn("b")]));
     assert.equal(existsSync(s.claims.leasePathForTest("sess-1")), false, "the lease is released");
     await s.claims.release("sess-1");
     assert.equal(s.claims.isClaimed("sess-1"), false);
@@ -309,7 +314,7 @@ test("a tombstone subtracts only its original list when a stale entry has an ide
       retainedTurns: [same],
     };
     const outcome = await files.save("sess-1", staleLiveEntry);
-    assert.deepEqual(outcome.drainedTurns, { turns: [same], retainedTurns: [] });
+    assert.deepEqual(outcome.drainedTurns, { turns: markersOf([same]), retainedTurns: [] });
     const persisted = JSON.parse(readFileSync(s.sessionFile("sess-1"), "utf8"));
     assert.deepEqual(persisted.turns, [], "the extracted active occurrence is removed");
     assert.deepEqual(persisted.retainedTurns, [same], "an identical retained occurrence is not removed by active provenance");
@@ -571,8 +576,8 @@ test("writeEntry keeps turns merged into the claim after the drainer loaded it",
       "the late-merged turn stays pending instead of being marked drained",
     );
     assert.deepEqual(
-      (claim.drained ?? []).map((t) => t.content),
-      ["t1"],
+      claim.drained ?? [],
+      markersOf([turn("t1")]),
       "only the turn the drainer actually saw is recorded as drained",
     );
   } finally {
@@ -598,7 +603,7 @@ test("mergeIntoClaim does not resurrect turns the drain already extracted", asyn
       ["t2"],
       "the extracted turn never re-enters the pending entry",
     );
-    assert.deepEqual((claim.drained ?? []).map((t) => t.content), ["t1"]);
+    assert.deepEqual(claim.drained ?? [], markersOf([turn("t1")]));
   } finally {
     s.cleanup();
   }
@@ -643,7 +648,7 @@ test("writeEntry rejects progress from a drainer that lost the lease", async () 
       /no longer owned/,
     );
     await s.claims.writeEntry("sess-1", "worker-two", entry([]), loaded.entry);
-    assert.deepEqual((await s.claims.drainedTurns("sess-1")).turns.map((t) => t.content), ["t1"], "the new owner's progress lands");
+    assert.deepEqual((await s.claims.drainedTurns("sess-1")).turns, markersOf([turn("t1")]), "the new owner's progress lands");
   } finally {
     s.cleanup();
   }
@@ -661,8 +666,8 @@ test("a retained turn the drainer extracted is tombstoned, not dropped", async (
     await s.claims.writeEntry("sess-1", "worker-1", entry([]), loaded.entry);
     const claim = await s.claims.load("sess-1");
     assert.ok(claim);
-    assert.deepEqual((claim.drainedRetained ?? []).map((t) => t.content), ["r1"], "the extracted retained copy is recorded");
-    assert.deepEqual((await s.claims.drainedTurns("sess-1")).retainedTurns.map((t) => t.content), ["r1"]);
+    assert.deepEqual(claim.drainedRetained ?? [], markersOf([turn("r1")]), "the extracted retained copy is recorded");
+    assert.deepEqual((await s.claims.drainedTurns("sess-1")).retainedTurns, markersOf([turn("r1")]));
     // A live owner still holding a stale retained copy cannot resurrect it.
     await s.claims.mergeIntoClaim("sess-1", { turns: [], retainedTurns: [turn("r1")], lastExtractionAt: null, extractionCount: 0 });
     const after = await s.claims.load("sess-1");
@@ -688,7 +693,7 @@ test("a turn the drainer retained for retry is not recorded as drained", async (
     await s.claims.writeEntry("sess-1", "worker-1", { turns: [], retainedTurns: [turn("t1")], lastExtractionAt: null, extractionCount: 0 }, loaded.entry);
     const claim = await s.claims.load("sess-1");
     assert.ok(claim);
-    assert.deepEqual((claim.drained ?? []).map((t) => t.content), [], "a retained-for-retry turn stays out of drained");
+    assert.deepEqual(claim.drained ?? [], [], "a retained-for-retry turn stays out of drained");
     assert.deepEqual((claim.entry.retainedTurns ?? []).map((t) => t.content), ["t1"], "the retained copy stays pending in the claim");
   } finally {
     s.cleanup();
@@ -758,7 +763,7 @@ test("a turn that moves to retained and back is still tombstoned in its original
     assert.ok(back);
     await s.claims.writeEntry("sess-1", "worker-1", entry([]), back.entry);
 
-    assert.deepEqual(await s.claims.drainedTurns("sess-1"), { turns: [roundTrip], retainedTurns: [] });
+    assert.deepEqual(await s.claims.drainedTurns("sess-1"), { turns: markersOf([roundTrip]), retainedTurns: [] });
   } finally {
     s.cleanup();
   }
@@ -796,7 +801,7 @@ test("repeated progress writes record each extracted occurrence once", async () 
     await storage.saveBufferSession("sess-1", entry([same]));
     await storage.saveBufferSession("sess-1", entry([]));
 
-    assert.deepEqual(await s.claims.drainedTurns("sess-1"), { turns: [same, same], retainedTurns: [] });
+    assert.deepEqual(await s.claims.drainedTurns("sess-1"), { turns: markersOf([same, same]), retainedTurns: [] });
   } finally {
     s.cleanup();
   }
@@ -928,7 +933,7 @@ test("concurrent appends and a progress write lose nothing and duplicate nothing
     const claim = await s.claims.load("sess-1");
     assert.ok(claim);
     assert.deepEqual(claim.entry.turns.map((t) => t.content).sort(), ["t2", "t3", "t4"], "handed-in turns all survive the interleaving");
-    assert.deepEqual(claim.drained?.map((t) => t.content), ["t1"], "the extracted turn stays tombstoned");
+    assert.deepEqual(claim.drained, markersOf([turn("t1")]), "the extracted turn stays tombstoned");
 
     // A drainer that lost its lease is fenced before it can compact away the
     // merged records.
@@ -947,7 +952,7 @@ test("concurrent appends and a progress write lose nothing and duplicate nothing
     assert.equal(existsSync(inboxFile(s.stateDir, "sess-1")), false, "compaction consumes the inbox after the body write");
     const final = await s.claims.load("sess-1");
     assert.deepEqual(final?.entry.turns, [], "all pending turns are drained");
-    assert.deepEqual(final?.drained?.map((t) => t.content).sort(), ["t1", "t2", "t3", "t4"]);
+    assert.deepEqual(final?.drained?.map((m) => m.g).sort(), markersOf([turn("t1"), turn("t2", "2026-11-01T00:02:00.000Z"), turn("t3", "2026-11-01T00:03:00.000Z"), turn("t4", "2026-11-01T00:04:00.000Z")]).map((m) => m.g).sort());
   } finally {
     s.cleanup();
   }
@@ -1570,5 +1575,22 @@ test("claimTotals attaches a first-ever concurrent poll to the in-flight scan", 
     assert.deepEqual(await b, totals);
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("a claim body written with turn-shaped tombstones (before digest markers) still suppresses its drained turns", async () => {
+  const s = setup();
+  try {
+    s.seedSession("sess-1", entry([turn("a"), turn("b")]));
+    await s.claims.claimFromSessionFile("sess-1", makeLease());
+    const body = JSON.parse(readFileSync(drainFile(s.stateDir, "sess-1"), "utf8"));
+    body.entry = entry([turn("b")]);
+    body.drained = [turn("a")];
+    writeFileSync(drainFile(s.stateDir, "sess-1"), JSON.stringify(body));
+    appendFileSync(inboxFile(s.stateDir, "sess-1"), `\n${JSON.stringify({ id: randomUUID(), key: "sess-1", ...entry([turn("a"), turn("b")]) })}`);
+    assert.deepEqual((await s.claims.drainedTurns("sess-1")).turns, markersOf([turn("a")]), "the legacy tombstone reads as a marker");
+    assert.deepEqual((await s.claims.load("sess-1"))?.entry.turns.map((t) => t.content), ["b"], "the replayed record does not resurrect 'a'");
+  } finally {
+    s.cleanup();
   }
 });

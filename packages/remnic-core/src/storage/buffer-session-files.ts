@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
 import { lstat, readdir, unlink } from "node:fs/promises";
 import path from "node:path";
-import { subtractBufferTurns } from "../buffer-turn-helpers.js";
+import { subtractBufferTurns, subtractBufferTurnsByMarkers } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
 import { SecureStoreDecryptError, SecureStoreLockedError } from "../secure-store/secure-fs.js";
 import type { BufferEntryState, BufferState, BufferTurn } from "../types.js";
@@ -24,6 +24,16 @@ export interface BufferFileIo {
    * runaway drain-claim inboxes hit (wFN 2026-12-08).
    */
   readChunks?(filePath: string, onChunk: (chunk: string) => void | Promise<void>): Promise<void>;
+  /**
+   * Write text chunks in order without ever building one string of the whole
+   * content (secure-store: accumulates BYTES, seals whole-buffer; plain:
+   * temp file + fsync + rename). Optional: writers fall back to `write`,
+   * which cannot exceed V8's ~536 MB string limit — the wall a folded claim
+   * body hit in production (2026-12-08 P0). Writers bound content size
+   * themselves (`boundedClaimBody`), so an aborted stream leaves the old
+   * file in place; implementers must keep that atomicity (temp + rename).
+   */
+  writeChunks?(filePath: string, chunks: Iterable<string>): Promise<void>;
 }
 
 type FsError = NodeJS.ErrnoException;
@@ -229,9 +239,9 @@ export class BufferSessionFiles {
         // the owner's fresh remainder back as a session file (the drained
         // turns are subtracted here too, so a caller that did not subtract
         // them cannot resurrect them) and release the tombstone.
-        const fresh: BufferEntryState = { ...entry, turns: subtractBufferTurns(entry.turns, drained.turns) };
+        const fresh: BufferEntryState = { ...entry, turns: subtractBufferTurnsByMarkers(entry.turns, drained.turns) };
         if (entry.retainedTurns && entry.retainedTurns.length > 0) {
-          fresh.retainedTurns = subtractBufferTurns(entry.retainedTurns, drained.retainedTurns);
+          fresh.retainedTurns = subtractBufferTurnsByMarkers(entry.retainedTurns, drained.retainedTurns);
           if (fresh.retainedTurns.length === 0) delete fresh.retainedTurns;
         }
         await this.assertDirSafe();

@@ -127,7 +127,7 @@ import {
   readMaybeEncryptedFileBuffer,
   readMaybeEncryptedFile,
   readMaybeEncryptedFileChunks,
-  writeMaybeEncryptedFile,
+  writeMaybeEncryptedFile, writeMaybeEncryptedFileChunks,
 } from "./secure-store/secure-fs.js";
 import {
   isConsolidationOperator,
@@ -2991,8 +2991,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       return;
     }
 
-    // Encrypted-store branch (issue #1909, known limitation): the sealed format has no append primitive,
-    // so this inherently decrypts + concatenates + rewrites the whole file. Only the sniff read was wasteful.
+    // Encrypted-store branch (issue #1909, known limitation): appends decrypt + concatenate + rewrite the whole file; only the sniff read was wasteful.
     let existing = "";
     try {
       existing = await this.readStorageSecureFile(filePath);
@@ -5486,6 +5485,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       write: (p: string, c: string) => this.writeStorageSecureFile(p, c),
       append: (p: string, c: string) => this.appendStorageSecureFile(p, c),
       readChunks: (p: string, onChunk: (chunk: string) => void | Promise<void>) => readMaybeEncryptedFileChunks(p, this._secureStoreKey, this.baseDir, onChunk),
+      writeChunks: (p: string, chunks: Iterable<string>) => writeMaybeEncryptedFileChunks(p, chunks, this.resolveWriteKey(), this.baseDir),
     };
     return (this.bufferFiles ??= new BufferSessionFiles(this.stateDir, io));
   }

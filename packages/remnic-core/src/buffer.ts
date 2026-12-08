@@ -12,7 +12,7 @@ import type {
 } from "./types.js";
 import { resolvePresentationCapabilities, resolveNamespaceCapabilities } from "./capabilities.js";
 import { resolvePrincipal } from "./namespaces/principal.js";
-import { scopeProfilePlanIdentity, subtractBufferTurns } from "./buffer-turn-helpers.js";
+import { scopeProfilePlanIdentity, subtractBufferTurns, subtractBufferTurnsByMarkers } from "./buffer-turn-helpers.js";
 import { ExtractionDeadlineError } from "./orchestration/extraction-run.js";
 import type { ExtractionBufferSnapshot } from "./extraction-liveness.js";
 import {
@@ -259,9 +259,9 @@ export class SmartBuffer {
     for (const [key, drained] of drainedTurns) {
       const entry = this.peekEntry(key);
       if (!entry) continue;
-      entry.turns = subtractBufferTurns(entry.turns, drained.turns);
+      entry.turns = subtractBufferTurnsByMarkers(entry.turns, drained.turns);
       if (entry.retainedTurns && entry.retainedTurns.length > 0) {
-        entry.retainedTurns = subtractBufferTurns(entry.retainedTurns, drained.retainedTurns);
+        entry.retainedTurns = subtractBufferTurnsByMarkers(entry.retainedTurns, drained.retainedTurns);
         if (entry.retainedTurns.length === 0) delete entry.retainedTurns;
       }
       if (key === "default") this.state.turns = entry.turns;
