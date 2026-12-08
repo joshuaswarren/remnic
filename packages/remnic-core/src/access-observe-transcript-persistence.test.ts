@@ -27,11 +27,17 @@ interface StubOrchestrator {
   _codingContextBySession: Map<string, CodingContext>;
 }
 
+/** Named contract for the harness: the real service plus its typed stub orchestrator. */
+interface PersistenceHarness {
+  service: EngramAccessService;
+  orchestrator: Orchestrator;
+}
+
 function makeService(
   memoryDir: string,
   transcriptEnabled: boolean,
   transcriptSkipChannelTypes: string[] = []
-): { service: EngramAccessService; orchestrator: Orchestrator } {
+): PersistenceHarness {
   const config = {
     memoryDir,
     transcriptEnabled,
