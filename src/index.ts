@@ -1453,9 +1453,18 @@ const pluginDefinition = {
         }));
       void migrationPromise;
     }
-    // Workaround: Load config from file since gateway may not pass it.
-    // Pass serviceId so shim installs prefer their own entry (#403).
-    const fileConfig = loadPluginConfigFromFile(serviceId);
+    // Prefer the gateway-passed config snapshot; openclaw.json is read only
+    // when the host did not pass an entry (#3612/#3613). api.config carries
+    // the same operator-authored entry the file holds — slot → preferred →
+    // canonical → legacy resolution is shared with the file loader (#403).
+    const gatewayPluginEntry = resolveRemnicOpenClawPluginEntry(
+      api.config,
+      serviceId,
+    );
+    const gatewayEntryConfig = gatewayPluginEntry?.["config"];
+    const fileConfig = isRecordLike(gatewayEntryConfig)
+      ? gatewayEntryConfig
+      : loadPluginConfigFromFile(serviceId);
     const openclawFlushPlanProcessingEnabled = resolveOpenClawFlushPlanProcessingEnabledFromConfig(fileConfig, api.pluginConfig);
     // Capture which keys the runtime layer (api.pluginConfig) explicitly
     // set so the emit-legacy-tools resolvers can distinguish a deliberate
@@ -1507,11 +1516,16 @@ const pluginDefinition = {
     log.debug(
       `init llm routing (modelSource=${cfg.modelSource}, localLlmEnabled=${cfg.localLlmEnabled}${cfg.localLlmFastEnabled ? `, fastLlm=${cfg.localLlmFastModel || "(primary)"}` : ""})`,
     );
-    const fileBackedRawRuntimeConfig = loadRawConfigFromFile();
-    const rawRuntimeConfig =
-      api.config && typeof api.config === "object"
-        ? (api.config as Record<string, unknown>)
-        : fileBackedRawRuntimeConfig;
+    // api.config is the authoritative snapshot when the gateway passed this
+    // plugin's entry (#3612/#3613) — register() does not touch openclaw.json
+    // at all then. A snapshot that resolves no Remnic entry (e.g. a bare
+    // {plugins:{}}) did not carry the operator-authored config, so
+    // openclaw.json still loads as the per-field fallback layer and a
+    // file-backed bundled active-memory declaration keeps suppressing.
+    const gatewayRawRuntimeConfig = isRecordLike(api.config) ? api.config : undefined;
+    const fileBackedRawRuntimeConfig =
+      gatewayPluginEntry !== undefined ? undefined : loadRawConfigFromFile();
+    const rawRuntimeConfig = gatewayRawRuntimeConfig ?? fileBackedRawRuntimeConfig;
     const slotValidationMode = validateSlotSelection({
       pluginId: serviceId,
       runtimeConfig: rawRuntimeConfig,
