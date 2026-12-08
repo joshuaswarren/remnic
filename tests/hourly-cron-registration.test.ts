@@ -376,7 +376,7 @@ test("reconcile migrates an in-family job from the legacy DST tz to the fixed-of
   assert.equal(job.updatedAtMs, 333);
 });
 
-test("reconcile preserves an operator-edited step expr at the default cadence", () => {
+test("reconcile follows the configured cadence even for a non-default installed step", () => {
   const cfg = parseConfig({
     openaiApiKey: "sk-test",
     memoryDir: "/tmp/remnic-hourly-cron-test",
@@ -399,10 +399,11 @@ test("reconcile preserves an operator-edited step expr at the default cadence", 
   });
   const schedule = scheduleOf(job);
 
-  // Only the tz migrates: the operator's step expr is never collapsed to
-  // hourly by startup reconciliation (review).
+  // The step follows the config: preserving a stale */6 step while the
+  // window shrinks to the 1h cadence left 5 of 6 hours unsummarized (wFC
+  // follow-up review). The tz still migrates to the fixed-offset zone.
   assert.equal(changed, true);
-  assert.equal(schedule.expr, "42 */6 * * *");
+  assert.equal(schedule.expr, "42 * * * *");
   assert.equal(schedule.tz, "Etc/GMT+6");
   assert.equal(job.updatedAtMs, 444);
 });

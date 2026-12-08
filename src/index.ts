@@ -460,19 +460,22 @@ export function reconcileHourlySummaryCronRouting(
   // SAFETY: the loader's zod schema only stores string exprs; this guard keeps
   // a hand-edited file from crashing the family regex below.
   const existingExpr = existingSchedule?.expr;
-  // The step group is remembered so the default cadence (1h) PRESERVES an
-  // operator-edited step expr instead of collapsing it to hourly (review:
-  // startup reconciliation silently rewrote 42 */6 * * * to 42 * * * *).
+  // The step ALWAYS follows hourlySummaryIntervalHours: wFC's follow-up
+  // review showed that preserving an operator/legacy step while the window
+  // shrinks to the configured cadence leaves unsummarized hours (a 42 */4
+  // job kept */4 at interval 1 and 3 of 4 hours were never summarized).
+  // hourlySummaryIntervalHours is the authoritative cadence control; the
+  // tz still migrates to the fixed-offset zone for in-family exprs.
   const ownedExpr =
     existingSchedule?.kind === "cron" && existingExpr !== undefined
-      ? /^(\d{1,2}) (\*|\*\/\d{1,3}) \* \* \*$/.exec(existingExpr)
+      ? /^(\d{1,2}) (?:\*|\*\/\d{1,3}) \* \* \*$/.exec(existingExpr)
       : null;
   const desiredExpr =
     ownedExpr === null
       ? undefined
       : cfg.hourlySummaryIntervalHours > 1
         ? `${ownedExpr[1]} */${cfg.hourlySummaryIntervalHours} * * *`
-        : `${ownedExpr[1]} ${ownedExpr[2]} * * *`;
+        : `${ownedExpr[1]} * * * *`;
   // wFC review: a tz difference counts too - an in-family job installed with
   // the legacy America/Chicago tz must be moved to the fixed-offset zone or
   // its DST grid still diverges from the elapsed-hour summary windows.
