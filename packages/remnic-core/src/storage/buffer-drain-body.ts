@@ -221,6 +221,29 @@ export function foldRecords(claim: DrainClaimFile, records: readonly InboxRecord
   return { ...claim, entry };
 }
 
+/**
+ * The progress body of an oversized claim: the drainer remainder minus what its
+ * kept inbox replays on every fold, so inbox-resident content is never copied
+ * into the bounded body. A fold keeps the larger per-identity count of body and
+ * records, so an identity the replay covers in full is left out of the body and
+ * one it covers only partly is kept whole.
+ */
+export function remainderOutsideInbox(claim: DrainClaimFile, records: readonly InboxRecord[]): BufferEntryState {
+  const empty: BufferEntryState = { turns: [], lastExtractionAt: claim.entry.lastExtractionAt, extractionCount: claim.entry.extractionCount };
+  const replay = foldRecords({ ...claim, entry: empty }, records).entry;
+  const outside = (turns: readonly BufferTurn[], replayed: readonly BufferTurn[]): BufferTurn[] => {
+    const covered = turnCounts(replayed);
+    const own = turnCounts(turns);
+    return turns.filter((turn) => {
+      const key = bufferTurnIdentityKey(turn);
+      return (own.get(key) ?? 0) > (covered.get(key) ?? 0);
+    });
+  };
+  const entry: BufferEntryState = { ...claim.entry, turns: outside(claim.entry.turns, replay.turns) };
+  if (claim.entry.retainedTurns) entry.retainedTurns = outside(claim.entry.retainedTurns, replay.retainedTurns ?? []);
+  return entry;
+}
+
 /** What one drainer progress write produces: updated tombstones, cross-list
  * bookkeeping, and the claim's next entry. */
 export interface DrainProgress {

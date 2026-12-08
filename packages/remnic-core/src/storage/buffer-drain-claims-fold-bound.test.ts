@@ -266,3 +266,19 @@ test("an oversized progress write whose body write fails leaves the inbox untouc
   assert.equal(readFileSync(s.inboxPath("fold-4"), "utf8"), inboxBefore, "no inbox record is swept before the body is durable");
   s.cleanup();
 });
+
+test("an oversized claim records progress when its remainder alone is past the drain bound", async () => {
+  const io = wallIo({ wallChars: 1_000_000, writes: 0, chunkWrites: 0 });
+  const s = setup();
+  const deps = { drainBoundBytes: 1500 };
+  const turns = ["a", "b", "c", "d", "e", "f"].map((name) => turn(`${name} ${name.repeat(400)}`));
+  await s.claim("fold-5", entry([turns[0]!]));
+  await s.handIn(io, "fold-5", entry(turns), deps);
+  const before = (await s.claimsFor(io).load("fold-5"))!;
+  const remainder = turns.slice(1);
+  await s.claimsFor(io, deps).writeEntry("fold-5", "drain-fold", entry(remainder), entry(before.entry.turns));
+  const after = (await s.claimsFor(io).load("fold-5"))!;
+  assert.deepEqual(after.entry.turns.map((t) => t.content), remainder.map((t) => t.content), "the remainder survives; the extracted turn is gone");
+  assert.ok(statSync(path.join(s.drainDir, bufferSessionFileName("fold-5"))).size < 1500, "the body holds no inbox-resident content");
+  s.cleanup();
+});

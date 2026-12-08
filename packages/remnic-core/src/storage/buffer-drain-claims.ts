@@ -70,7 +70,7 @@ import path from "node:path";
 import { bufferSessionFileName, type BufferFileIo } from "./buffer-session-files.js";
 import { HandInMemo } from "./buffer-drain-handin-memo.js";
 import { INBOX_LISTING_PARSE_LIMIT, INBOX_SUFFIX, INBOX_UNREADABLE_BYTES, readInboxRecords, type InboxRecord } from "./buffer-drain-inbox.js";
-import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, foldRecords, serializeClaimBody, sweepDrainedRecords } from "./buffer-drain-body.js";
+import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, foldRecords, remainderOutsideInbox, serializeClaimBody, sweepDrainedRecords } from "./buffer-drain-body.js";
 import { readDrainClaimTotals, type DrainClaimTotals } from "./drain-claim-totals.js";
 import { bufferTurnDigest, subtractBufferTurns, type DrainedTurnSets, type DrainTombstone } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
@@ -817,7 +817,10 @@ export class BufferDrainClaims {
         // moved turns is durable, every swept record is covered by it. A kill
         // between the two leaves records that replay with their extracted and
         // moved occurrences suppressed, never a turn with no durable copy.
-        await this.writeClaimBody(key, nextClaim, [], { keepInbox: true, boundBytes: this.drainBoundBytes });
+        // Inbox-resident remainder stays in the kept inbox (it replays on every
+        // fold), so only the remainder outside it is copied into the bounded body.
+        const bodyEntry = remainderOutsideInbox(nextClaim, await this.readInbox(key));
+        await this.writeClaimBody(key, { ...nextClaim, entry: bodyEntry }, [], { keepInbox: true, boundBytes: this.drainBoundBytes });
         await sweepDrainedRecords({
           key,
           io: this.io,
