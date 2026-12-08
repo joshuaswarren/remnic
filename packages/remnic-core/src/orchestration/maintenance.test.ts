@@ -1096,6 +1096,26 @@ test("auto-compaction still rewrites an over-cap ledger whose unique history fit
   }
 });
 
+test("the overflow skip never applies to an absent ledger: the rebuild still creates it (#3752)", async () => {
+  const { memoryDir, ledgerPath } = await seedMemoryDirWithOversizedLedger(64);
+  try {
+    await rm(ledgerPath);
+    const result = await rebuildMemoryLifecycleLedger({
+      memoryDir,
+      dryRun: false,
+      storage: new StorageManager(memoryDir),
+      preserveExistingEvents: true,
+      maxLedgerBytes: 10 * 1024 * 1024,
+      skipRewriteAtOrAboveBytes: 1,
+    });
+    assert.equal(result.rewritten, true);
+    const rows = (await readFile(ledgerPath, "utf-8")).trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(rows.map((r) => r.eventType), ["created", "updated"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
 test("auto-compaction singleflight: two requests racing through the over-cap probe compact once (#2033)", async () => {
   const { memoryDir, ledgerPath } = await seedMemoryDirWithOversizedLedger(4096);
   try {

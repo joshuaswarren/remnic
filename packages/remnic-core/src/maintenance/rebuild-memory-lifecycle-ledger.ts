@@ -393,18 +393,18 @@ export async function rebuildMemoryLifecycleLedger(
       );
     };
     if (!dryRun) {
-      // Probe the at-rest format first: both the overflow skip and the no-op
-      // skip below are valid only when the rewrite would keep that format. An
-      // absent ledger reads as ENOENT (a create is always a real change); any
-      // other probe error propagates rather than masking a needed rewrite.
-      let currentEncrypted = false;
-      let ledgerExists = true;
+      // Read the on-disk size and at-rest format first: both the overflow skip
+      // and the no-op skip below are valid only for an existing ledger whose
+      // format the rewrite would keep. The probe reports an absent file as
+      // plaintext, so existence comes from stat; ENOENT means a create, which
+      // is always a real change. Any other error propagates.
+      let ledgerSize: number | null = null;
       try {
-        currentEncrypted = await probeEncryptedRegularFileHeader(outputPath);
+        ledgerSize = (await stat(outputPath)).size;
       } catch (err) {
         if (!isErrnoCode(err, "ENOENT")) throw err;
-        ledgerExists = false;
       }
+      const currentEncrypted = ledgerSize !== null && await probeEncryptedRegularFileHeader(outputPath);
       // Preserve encryption at rest (#2033). An already-encrypted ledger (or its
       // encrypted backup) MUST be rewritten encrypted even when the
       // `secureStoreEncryptOnWrite` policy is paused — otherwise the compaction
@@ -426,14 +426,14 @@ export async function rebuildMemoryLifecycleLedger(
       // already be under the cap: duplicate or malformed rows can push it over
       // while its valid history fits, and only the rewrite brings it back.
       if (
-        ledgerExists &&
+        ledgerSize !== null &&
         currentEncrypted === replacementEncrypted &&
         options.skipRewriteAtOrAboveBytes !== undefined &&
         options.maxLedgerBytes !== undefined &&
         archivedOverflowRows === undefined &&
         finalBytes !== undefined &&
         finalBytes >= options.skipRewriteAtOrAboveBytes &&
-        (await stat(outputPath)).size < options.maxLedgerBytes
+        ledgerSize < options.maxLedgerBytes
       ) {
         rewritten = false;
         return;
@@ -446,7 +446,7 @@ export async function rebuildMemoryLifecycleLedger(
       // encrypted verbatim backup below, so the current ledger is read at most
       // once.
       let priorRawBuffer: Buffer | null = null;
-      if (ledgerExists) {
+      if (ledgerSize !== null) {
         try {
           priorRawBuffer = await storage.readMemoryLifecycleLedgerRawBufferForCompaction();
         } catch (err) {
