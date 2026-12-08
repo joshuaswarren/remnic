@@ -50,6 +50,10 @@ function parseArgs(argv: readonly string[]): ReplayArgs | null {
       args.date = value;
       index += 1;
     } else if (arg === "--limit" && value) {
+      // Review P1: parseInt silently truncates 3.7/1e3/5junk; require a
+      // plain decimal integer so the replayed batch is exactly what the
+      // operator typed or the command fails with the usage line.
+      if (!/^\d+$/.test(value.trim())) return null;
       const parsed = Number.parseInt(value, 10);
       if (!Number.isInteger(parsed) || parsed <= 0) return null;
       args.limit = parsed;

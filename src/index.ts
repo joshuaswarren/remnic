@@ -4,7 +4,7 @@ import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
 import OpenAI from "openai";
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
-import { parseConfig } from "@remnic/core/config";
+import { HOURLY_SUMMARY_CRON_TZ, parseConfig } from "@remnic/core/config";
 import { initLogger, log } from "@remnic/core/logger";
 import {
   detectSdkCapabilities,
@@ -349,8 +349,6 @@ function resolveHourlySummaryCronRouting(cfg: HourlySummaryCronConfig): {
   return { model, fallbacks };
 }
 
-export const HOURLY_SUMMARY_CRON_TZ = "Etc/GMT+6";
-
 export function buildHourlySummaryCronJob(
   cfg: HourlySummaryCronConfig,
   opts: { jobId: string; minute: number; nowMs: number },
@@ -462,16 +460,19 @@ export function reconcileHourlySummaryCronRouting(
   // SAFETY: the loader's zod schema only stores string exprs; this guard keeps
   // a hand-edited file from crashing the family regex below.
   const existingExpr = existingSchedule?.expr;
+  // The step group is remembered so the default cadence (1h) PRESERVES an
+  // operator-edited step expr instead of collapsing it to hourly (review:
+  // startup reconciliation silently rewrote 42 */6 * * * to 42 * * * *).
   const ownedExpr =
     existingSchedule?.kind === "cron" && existingExpr !== undefined
-      ? /^(\d{1,2}) (?:\*|\*\/\d{1,3}) \* \* \*$/.exec(existingExpr)
+      ? /^(\d{1,2}) (\*|\*\/\d{1,3}) \* \* \*$/.exec(existingExpr)
       : null;
   const desiredExpr =
     ownedExpr === null
       ? undefined
       : cfg.hourlySummaryIntervalHours > 1
         ? `${ownedExpr[1]} */${cfg.hourlySummaryIntervalHours} * * *`
-        : `${ownedExpr[1]} * * * *`;
+        : `${ownedExpr[1]} ${ownedExpr[2]} * * *`;
   // wFC review: a tz difference counts too - an in-family job installed with
   // the legacy America/Chicago tz must be moved to the fixed-offset zone or
   // its DST grid still diverges from the elapsed-hour summary windows.
