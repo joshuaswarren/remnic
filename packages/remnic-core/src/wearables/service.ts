@@ -11,6 +11,7 @@ import {
   saveCorrectionsFile,
   compileCorrectionRule,
 } from "./corrections.js";
+import { isAbortError } from "../abort-error.js";
 import { describeErrorForOperator, WearablesInputError } from "./errors.js";
 import { inferMemoryStatus } from "../memory-lifecycle-ledger-utils.js";
 import { persistUnderFactDedupWindow } from "../orchestration/fact-dedup-window.js";
@@ -273,6 +274,16 @@ export class WearablesService {
     );
   }
 
+  /**
+   * How many sources a full (no `source` option) sync will attempt. The
+   * auto-sync scheduler compares this against the returned summaries to
+   * detect a partial pass: fewer summaries than enabled sources means
+   * at least one source failed and the deep-pass marker must stay open.
+   */
+  enabledSourceCount(): number {
+    return this.enabledSources().length;
+  }
+
   /** Status for every configured source (and connector availability). */
   async status(): Promise<{
     enabled: boolean;
@@ -352,84 +363,115 @@ export class WearablesService {
       : null;
 
     const summaries: WearableSyncSummary[] = [];
+    const sourceFailures: string[] = [];
+    let firstSourceError: unknown;
     for (const [sourceId, settings] of targets) {
       const registration = getWearableConnector(sourceId);
       if (!registration) {
-        throw new WearablesInputError(
-          `wearable source '${sourceId}' is enabled but its connector package is not installed.\n` +
-            `Install it alongside Remnic:\n  npm install ${builtInConnectorPackageSpecifier(sourceId)}`,
+        // Same isolation as a runtime source failure: a missing optional
+        // connector package must not stall every other wearable's tick.
+        sourceFailures.push(
+          `${sourceId}: connector package is not installed — npm install ${builtInConnectorPackageSpecifier(sourceId)}`,
         );
+        continue;
       }
       const connector = registration.factory({
         settings,
         timezone: this.timezone(),
       });
-      const summary = await syncWearableSource(
-        connector,
-        settings,
-        this.deps.config,
-        options,
-        {
-          memoryDir: storage.dir,
-          locationConfig: this.deps.locationConfig,
-          readDayContentHash: async (source, date) => {
-            const raw = await storage.readWearableDayTranscript(source, date);
-            if (raw === null) return null;
-            return parseDayTranscript(raw)?.meta.contentHash ?? null;
-          },
-          writeDayTranscript: (source, date, serialized) =>
-            storage.writeWearableDayTranscript(source, date, serialized),
-          afterWrites: this.deps.reindexSearch,
-          memoryGen,
-          // Cross-device corroboration evidence (smart mode): other
-          // sources' stored transcripts for the same day...
-          readOtherSourceDayBodies: async (date, excludeSource) => {
-            const bodies = new Map<string, string>();
-            const days = await storage.listWearableTranscriptDays();
-            for (const entry of days) {
-              if (entry.date !== date || entry.source === excludeSource) continue;
-              if (bodies.size >= 4) break;
-              const raw = await storage.readWearableDayTranscript(entry.source, entry.date);
-              if (raw === null) continue;
-              bodies.set(entry.source, parseDayTranscript(raw)?.body ?? raw);
-            }
-            return bodies;
-          },
-          // ...and existing memories for the support boost. Status
-          // resolves through the canonical inferMemoryStatus so rows
-          // archived via `archivedAt` (or an archive/ path) without an
-          // explicit status never count. Explicit allow-list: active
-          // rows AND pending_review rows — a borderline fact observed
-          // again on a later day is repetition signal and the support
-          // boost is how it earns promotion. Rejected/quarantined/
-          // superseded/archived/forgotten rows never count (CLAUDE.md
-          // rule 53). Bodies feed token matching with the
-          // "[Attributes: ...]" enrichment suffix stripped — attribute
-          // metadata must never grant corroboration.
-          listSupportMemories: async () => {
-            const memories = await storage.readAllMemories();
-            const support: Array<{ id: string; content: string }> = [];
-            for (const memory of memories) {
-              if (isSupportPassportPrivateMemory(memory)) continue;
-              // WearableStorageIo narrows MemoryFrontmatter for
-              // testability; production hands us the real thing.
-              const status = inferMemoryStatus(
-                memory.frontmatter as MemoryFrontmatter,
-                memory.path,
-              );
-              if (status !== "active" && status !== "pending_review") {
-                continue;
-              }
-              support.push({
-                id: memory.frontmatter.id,
-                content: stripAttributesSuffix(memory.content),
-              });
-            }
-            return support;
-          },
-        },
-      );
-      summaries.push(summary);
+      try {
+        summaries.push(
+          await syncWearableSource(
+            connector,
+            settings,
+            this.deps.config,
+            options,
+            {
+              memoryDir: storage.dir,
+              locationConfig: this.deps.locationConfig,
+              readDayContentHash: async (source, date) => {
+                const raw = await storage.readWearableDayTranscript(source, date);
+                if (raw === null) return null;
+                return parseDayTranscript(raw)?.meta.contentHash ?? null;
+              },
+              writeDayTranscript: (source, date, serialized) =>
+                storage.writeWearableDayTranscript(source, date, serialized),
+              afterWrites: this.deps.reindexSearch,
+              memoryGen,
+              // Cross-device corroboration evidence (smart mode): other
+              // sources' stored transcripts for the same day...
+              readOtherSourceDayBodies: async (date, excludeSource) => {
+                const bodies = new Map<string, string>();
+                const days = await storage.listWearableTranscriptDays();
+                for (const entry of days) {
+                  if (entry.date !== date || entry.source === excludeSource) continue;
+                  if (bodies.size >= 4) break;
+                  const raw = await storage.readWearableDayTranscript(entry.source, date);
+                  if (raw === null) continue;
+                  bodies.set(entry.source, parseDayTranscript(raw)?.body ?? raw);
+                }
+                return bodies;
+              },
+              // ...and existing memories for the support boost. Status
+              // resolves through the canonical inferMemoryStatus so rows
+              // archived via `archivedAt` (or an archive/ path) without an
+              // explicit status never count. Explicit allow-list: active
+              // rows AND pending_review rows — a borderline fact observed
+              // again on a later day is repetition signal and the support
+              // boost is how it earns promotion. Rejected/quarantined/
+              // superseded/archived/forgotten rows never count (CLAUDE.md
+              // rule 53). Bodies feed token matching with the
+              // "[Attributes: ...]" enrichment suffix stripped — attribute
+              // metadata must never grant corroboration.
+              listSupportMemories: async () => {
+                const memories = await storage.readAllMemories();
+                const support: Array<{ id: string; content: string }> = [];
+                for (const memory of memories) {
+                  if (isSupportPassportPrivateMemory(memory)) continue;
+                  // SAFETY: WearableStorageIo narrows MemoryFrontmatter for
+                  // testability; production hands us the real thing.
+                  const status = inferMemoryStatus(
+                    memory.frontmatter as MemoryFrontmatter,
+                    memory.path,
+                  );
+                  if (status !== "active" && status !== "pending_review") {
+                    continue;
+                  }
+                  support.push({
+                    id: memory.frontmatter.id,
+                    content: stripAttributesSuffix(memory.content),
+                  });
+                }
+                return support;
+              },
+            },
+          ),
+        );
+      } catch (err) {
+        // One provider being down (expired key, vendor API outage) must
+        // not stall every other wearable's sync for the tick. stop()
+        // cancellation is shutdown, not a provider failure — rethrow it
+        // so the scheduler's stopped guard sees it and the deep-pass
+        // marker never advances for an aborted tick.
+        if (isAbortError(err)) throw err;
+        sourceFailures.push(`${sourceId}: ${describeErrorForOperator(err)}`);
+        firstSourceError ??= err;
+      }
+    }
+    if (sourceFailures.length > 0) {
+      const aggregate =
+        `wearables: ${sourceFailures.length}/${targets.length} wearable source(s) failed — ` +
+        sourceFailures.join("; ") +
+        (summaries.length > 0 ? " (continuing with the sources that succeeded)" : "");
+      log.warn(aggregate);
+      if (summaries.length === 0) {
+        throw (
+          firstSourceError ??
+          new WearablesInputError(
+            `every enabled wearable source failed: ${sourceFailures.join("; ")}`,
+          )
+        );
+      }
     }
     // Tail step (issue #1900): a wearable sync changed a day's audio, so fan out
     // the affected days to the injected build hook (wired to the meetings

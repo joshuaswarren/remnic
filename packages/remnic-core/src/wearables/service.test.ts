@@ -29,6 +29,8 @@ import {
   WearablesService,
   type WearableStorageIo,
 } from "./service.js";
+import { ConnectorApiError } from "../http-retry.js";
+import { isAbortError } from "../abort-error.js";
 import { sealedWriteToLegacyArgs } from "../write-envelope.js";
 import { defaultWearablesConfig, defaultWearableSourceSettings } from "./config.js";
 import {
@@ -1690,6 +1692,147 @@ test("sync fires onDaysSynced with the synced days so a MANUAL wearables sync tr
     assert.ok(expected.length > 0, "the sync touched at least one day");
     assert.equal(synced.length, 1, "the shared sync path fires the meeting tail-step exactly once");
     assert.deepEqual([...synced[0]!].sort(), expected, "the hook receives the union of synced days");
+  } finally {
+    clearWearableConnectors();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sync isolates a failing source and continues with the remaining sources", async () => {
+  const { registerWearableConnector, clearWearableConnectors } = await import("./registry.js");
+  const dir = mkdtempSync(path.join(tmpdir(), "remnic-service-"));
+  try {
+    registerWearableConnector({
+      id: "deadsource",
+      displayName: "Dead Source",
+      factory: () => ({
+        id: "deadsource",
+        displayName: "Dead Source",
+        verifyAuth: async () => {
+          throw new ConnectorApiError("Dead API responded 503 for /v1/lifelogs", 503);
+        },
+        fetchConversations: async () => {
+          throw new ConnectorApiError("Dead API responded 503 for /v1/lifelogs", 503);
+        },
+      }),
+    });
+    registerWearableConnector({
+      id: "alivesource",
+      displayName: "Alive Source",
+      factory: () => ({
+        id: "alivesource",
+        displayName: "Alive Source",
+        verifyAuth: async () => ({ ok: true }),
+        fetchConversations: async () => ({
+          conversations: [
+            {
+              id: "c1",
+              source: "alivesource",
+              startIso: "2026-06-10T15:00:00.000Z",
+              endIso: "2026-06-10T15:30:00.000Z",
+              segments: [
+                {
+                  speakerKey: "user",
+                  isWearer: true,
+                  text: "We are moving the launch to September twelfth after that vendor call wrapped up.",
+                },
+              ],
+            },
+          ],
+          nextCursor: null,
+        }),
+      }),
+    });
+    const storage = makeStorage(dir);
+    const service = new WearablesService({
+      config: {
+        ...defaultWearablesConfig(),
+        enabled: true,
+        digestEnabled: false,
+        sources: {
+          nosuchpkg: { ...defaultWearableSourceSettings(), enabled: true, memoryMode: "off" },
+          deadsource: { ...defaultWearableSourceSettings(), enabled: true, memoryMode: "off" },
+          alivesource: { ...defaultWearableSourceSettings(), enabled: true, memoryMode: "off" },
+        },
+      },
+      getStorage: async () => storage,
+      extract: null,
+      searchBackend: null,
+    });
+    // Without per-source isolation the dead source aborts the whole tick.
+    const summaries = await service.sync({ date: "2026-06-10" });
+    assert.deepEqual(
+      summaries.map((summary) => summary.source),
+      ["alivesource"],
+    );
+    assert.deepEqual(summaries[0].days, ["2026-06-10"]);
+  } finally {
+    clearWearableConnectors();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sync rethrows abort errors instead of consuming them as source failures", async () => {
+  const { registerWearableConnector, clearWearableConnectors } = await import("./registry.js");
+  const dir = mkdtempSync(path.join(tmpdir(), "remnic-service-"));
+  try {
+    const aborted = new Error("stop");
+    aborted.name = "AbortError";
+    registerWearableConnector({
+      id: "abortsource",
+      displayName: "Abort Source",
+      factory: () => ({
+        id: "abortsource",
+        displayName: "Abort Source",
+        verifyAuth: async () => {
+          throw aborted;
+        },
+        fetchConversations: async () => {
+          throw aborted;
+        },
+      }),
+    });
+    // A healthy source before the abort, so the abort lands after a partial
+    // success (the all-failed branch would rethrow it anyway), and one after
+    // it that must never be fetched.
+    let laterFetched = false;
+    for (const id of ["healthyfirst", "latersource"]) {
+      registerWearableConnector({
+        id,
+        displayName: id,
+        factory: () => ({
+          id,
+          displayName: id,
+          verifyAuth: async () => ({ ok: true }),
+          fetchConversations: async () => {
+            if (id === "latersource") laterFetched = true;
+            return { conversations: [], nextCursor: null };
+          },
+        }),
+      });
+    }
+    const storage = makeStorage(dir);
+    const service = new WearablesService({
+      config: {
+        ...defaultWearablesConfig(),
+        enabled: true,
+        digestEnabled: false,
+        sources: {
+          healthyfirst: { ...defaultWearableSourceSettings(), enabled: true, memoryMode: "off" },
+          abortsource: { ...defaultWearableSourceSettings(), enabled: true, memoryMode: "off" },
+          latersource: { ...defaultWearableSourceSettings(), enabled: true, memoryMode: "off" },
+        },
+      },
+      getStorage: async () => storage,
+      extract: null,
+      searchBackend: null,
+    });
+    // stop() cancellation must surface as an abort, not a provider
+    // failure — the scheduler's stopped guard relies on the rethrow.
+    await assert.rejects(service.sync({ date: "2026-06-10" }), (err: Error) =>
+      isAbortError(err),
+    );
+    assert.equal(laterFetched, false, "sources after the abort are not processed");
   } finally {
     clearWearableConnectors();
     rmSync(dir, { recursive: true, force: true });

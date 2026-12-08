@@ -102,8 +102,9 @@ export class FirefliesApiError extends ConnectorApiError {
   constructor(
     message: string,
     status?: number,
+    detail?: string,
   ) {
-    super(message, status);
+    super(message, status, detail);
     this.name = "FirefliesApiError";
   }
 }
@@ -227,6 +228,17 @@ export class FirefliesClient {
   }
 }
 
+/** GraphQL error codes rendered to operators; any other code stays in `detail` only. A Set, not a
+ *  Record: the lookup key is vendor data, and `"constructor"` must not match a prototype member. */
+const KNOWN_GRAPHQL_CODES = new Set([
+  "unauthenticated",
+  "forbidden",
+  "not_found",
+  "bad_request",
+  "too_many_requests",
+  "internal_server_error",
+]);
+
 function graphqlError(first: unknown): FirefliesApiError {
   const record = isRecord(first) ? first : undefined;
   const message = record && typeof record.message === "string" ? record.message : "unknown GraphQL error";
@@ -236,5 +248,16 @@ function graphqlError(first: unknown): FirefliesApiError {
     code === "unauthenticated" ||
     code === "forbidden" ||
     /unauthor|forbidden|invalid.*(token|api key)|expired/i.test(message);
-  return new FirefliesApiError(`Fireflies GraphQL error: ${message}`, authLike ? 401 : undefined);
+  // The vendor's own message text stays in `detail` (never rendered to
+  // operators) — the operator-facing message is authored here so foreign
+  // response bodies never pass through the error surface (wFD review on
+  // PR #3771).
+  // `extensions.code` is vendor data too: only a known code is rendered, and
+  // an unknown one is kept with the message in `detail`.
+  const known = code !== undefined && KNOWN_GRAPHQL_CODES.has(code);
+  return new FirefliesApiError(
+    `Fireflies GraphQL error${code === undefined ? "" : known ? ` (${code})` : " (unknown code)"}`,
+    authLike ? 401 : undefined,
+    code === undefined || known ? message : `code ${code}: ${message}`,
+  );
 }

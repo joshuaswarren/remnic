@@ -873,6 +873,7 @@ export class OrchestratorInitCoordinator {
             // (wired in workspace-ops), so both this auto-sync path and the
             // manual sync path rebuild affected meetings — no per-adapter fan-out.
             sync: (options) => this.deps.getWearablesService().sync(options),
+            enabledSourceCount: () => this.deps.getWearablesService().enabledSourceCount(),
             log: {
               info: (message) => log.info(message),
               warn: (message) => log.warn(message),

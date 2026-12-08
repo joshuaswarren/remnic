@@ -33,9 +33,10 @@ export const X_MCP_DEFAULT_URL = "https://api.x.com/mcp";
 export class XMcpError extends ConnectorApiError {
   constructor(
     message: string,
-    status?: number
+    status?: number,
+    detail?: string
   ) {
-    super(message, status);
+    super(message, status, detail);
     this.name = "XMcpError";
   }
 }
@@ -306,7 +307,13 @@ export class XMcpClient {
             ? `${String(rpcError.code)}: ${rpcError.message}`
             : "unknown JSON-RPC error";
         if (looksLikeCreditsDepleted(detail)) throw new XCreditsDepletedError();
-        throw new XMcpError(`X MCP tool call failed: ${detail}`);
+        // The vendor's JSON-RPC message text stays in `detail` (never
+        // rendered to operators); the operator-facing message is authored
+        // here so foreign response bodies never pass through (wFD review
+        // on PR #3771).
+        // The JSON-RPC code is vendor data as well: only an integer is rendered.
+        const rpcCode = isXObject(rpcError) && Number.isInteger(rpcError.code) ? String(rpcError.code) : "unknown";
+        throw new XMcpError(`X MCP tool call failed with JSON-RPC error ${rpcCode}`, undefined, detail);
       }
       throw new XMcpError("X MCP response carried no message for this request id");
     }

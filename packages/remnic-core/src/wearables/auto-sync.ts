@@ -17,6 +17,7 @@
 
 import { describeErrorForOperator } from "./errors.js";
 import { dateInTimezone, defaultTimezone } from "./pipeline.js";
+import type { WearableSyncSummary } from "./types.js";
 
 export interface WearablesAutoSyncSettings {
   /** Minutes between ticks. */
@@ -34,7 +35,14 @@ export interface WearablesAutoSyncSettings {
 
 export interface WearablesAutoSyncDeps {
   /** Run a sync across all enabled sources (WearablesService.sync). */
-  sync(options: { days: number; signal?: AbortSignal }): Promise<unknown>;
+  sync(options: { days: number; signal?: AbortSignal }): Promise<WearableSyncSummary[]>;
+  /**
+   * How many enabled sources a full sync attempts right now. A tick
+   * that resolves with fewer summaries than this had at least one
+   * failed source, and the deep-pass marker stays open so the failed
+   * source keeps its deep-window retry on a later tick.
+   */
+  enabledSourceCount: () => number;
   log: { info(message: string): void; warn(message: string): void };
   /** Clock injection for tests. */
   now?: () => Date;
@@ -85,12 +93,16 @@ export function startWearablesAutoSync(
         const today = dateInTimezone(now, settings.timezone ?? defaultTimezone());
         const deep = settings.deepDays > 0 && lastDeepDate !== today;
         const days = deep ? settings.deepDays : settings.days;
-        await deps.sync({ days, signal: abortController.signal });
-        // Mark the deep pass done only AFTER it succeeded — a failed
-        // deep pass retries on the next tick instead of silently
-        // waiting for tomorrow (CLAUDE.md rule 25's "confirm before
-        // consuming the one-shot" shape).
-        if (deep) lastDeepDate = today;
+        const summaries = await deps.sync({ days, signal: abortController.signal });
+        // Mark the deep pass done only AFTER it fully succeeded — a
+        // failed sync retries on the next tick, and a PARTIAL pass (the
+        // service isolates per-source failures) must also keep the deep
+        // window open, or the failed source's retry window would shrink
+        // from deepDays to days and late uploads older than that would
+        // never be fetched (wFD review on PR #3771).
+        if (deep && summaries.length >= deps.enabledSourceCount()) {
+          lastDeepDate = today;
+        }
         deps.log.info(
           `wearables auto-sync: refreshed ${days}-day window${deep ? " (daily deep pass)" : ""}`,
         );

@@ -2,11 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { startWearablesAutoSync } from "./auto-sync.js";
+import type { WearableSyncSummary } from "./types.js";
 
-function makeDeps(overrides: { failTimes?: number } = {}) {
+function makeDeps(
+  overrides: { failTimes?: number; syncedSources?: number; enabledSources?: number } = {},
+) {
   const calls: Array<{ days: number }> = [];
   const warnings: string[] = [];
   let remainingFailures = overrides.failTimes ?? 0;
+  let syncedSources = overrides.syncedSources ?? 2;
+  const enabledSources = overrides.enabledSources ?? 2;
   let nowIso = "2026-06-12T10:00:00.000Z";
   return {
     calls,
@@ -14,15 +19,35 @@ function makeDeps(overrides: { failTimes?: number } = {}) {
     setNow(iso: string) {
       nowIso = iso;
     },
+    setSyncedSources(count: number) {
+      syncedSources = count;
+    },
     deps: {
-      sync: async (options: { days: number }) => {
+      sync: async (options: { days: number }): Promise<WearableSyncSummary[]> => {
         if (remainingFailures > 0) {
           remainingFailures -= 1;
           throw new Error("provider down");
         }
         calls.push(options);
-        return [];
+        return Array.from({ length: syncedSources }, (_, index) => ({
+          source: `source-${index}`,
+          days: [],
+          conversations: 0,
+          segmentsKept: 0,
+          segmentsDropped: 0,
+          redactions: 0,
+          correctionsApplied: 0,
+          transcriptsWritten: [],
+          memoriesCreated: 0,
+          memoriesPromoted: 0,
+          memoriesDemoted: 0,
+          memoriesSkipped: 0,
+          memoriesBlocked: 0,
+          nativeMemoriesImported: 0,
+          warnings: [],
+        }));
       },
+      enabledSourceCount: () => enabledSources,
       log: {
         info: () => {},
         warn: (message: string) => {
@@ -121,6 +146,7 @@ test("overlapping ticks are skipped, not stacked", async () => {
       });
       return [];
     },
+    enabledSourceCount: () => 1,
     log: { info: () => {}, warn: () => {} },
     now: () => new Date("2026-06-12T10:00:00.000Z"),
   });
@@ -159,7 +185,9 @@ test("stop() aborts the in-flight sync and awaits its settlement", async () => {
       }).finally(() => {
         syncSettled = true;
       });
+      return [];
     },
+    enabledSourceCount: () => 1,
     log: {
       info: () => {},
       warn: (message: string) => {
@@ -178,4 +206,37 @@ test("stop() aborts the in-flight sync and awaits its settlement", async () => {
     "an abort raised by shutdown is intentional, never warned",
   );
   await inFlight;
+});
+
+test("a partial deep pass keeps the deep window open until a complete pass", async () => {
+  const { calls, deps, setSyncedSources } = makeDeps({
+    syncedSources: 1,
+    enabledSources: 2,
+  });
+  const handle = startWearablesAutoSync(SETTINGS, deps);
+  try {
+    await handle.tick();
+    await handle.tick();
+    // The partial pass never marks the day done: both ticks stay deep,
+    // so the failed source keeps its deepDays-wide retry window.
+    assert.deepEqual(
+      calls.map((call) => call.days),
+      [7, 7],
+    );
+    setSyncedSources(2);
+    await handle.tick();
+    // Now complete: the deep day is consumed…
+    assert.deepEqual(
+      calls.map((call) => call.days),
+      [7, 7, 7],
+    );
+    await handle.tick();
+    // …and the next same-day tick runs the shallow window again.
+    assert.deepEqual(
+      calls.map((call) => call.days),
+      [7, 7, 7, 2],
+    );
+  } finally {
+    handle.stop();
+  }
 });

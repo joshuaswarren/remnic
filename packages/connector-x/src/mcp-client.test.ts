@@ -13,7 +13,7 @@ interface FetchCall {
 type ToolStep =
   | { kind: "status"; status: number }
   | { kind: "tool"; text: string; isError?: boolean; sse?: boolean }
-  | { kind: "rpcError"; message: string; code?: number };
+  | { kind: "rpcError"; message: string; code?: number | string };
 
 interface Script {
   sessionHeader: string;
@@ -31,6 +31,7 @@ function makeClient(toolScript: ToolStep[], sessionHeader = "sess-42"): { client
   const script: Script = { sessionHeader, toolScript, calls: [], sleeps: [] };
   const client = new XMcpClient({
     tokenProvider: async () => "user-token-not-real",
+    // SAFETY: the stub reads only `init.headers` and `init.body` and answers every call with a Response.
     fetchImpl: (async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       const headers = Object.fromEntries(Object.entries((init?.headers ?? {}) as Record<string, string>));
       const message = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
@@ -65,7 +66,7 @@ function makeClient(toolScript: ToolStep[], sessionHeader = "sess-42"): { client
       }
       if (step.kind === "rpcError") {
         return new Response(
-          JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: step.message } }),
+          JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: step.code ?? -32000, message: step.message } }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
@@ -127,11 +128,25 @@ test("402-in-tool-result (isError payload) maps to XCreditsDepletedError", async
   await assert.rejects(client.callTool("get_users_bookmarks", {}), XCreditsDepletedError);
 });
 
-test("JSON-RPC error surfaces as XMcpError with detail", async () => {
+test("JSON-RPC error surfaces as XMcpError with vendor text in detail", async () => {
   const { client } = makeClient([{ kind: "rpcError", message: "bad args" }]);
   await assert.rejects(client.callTool("t", {}), (err: unknown) => {
     assert.ok(err instanceof XMcpError);
-    assert.match(err.message, /bad args/);
+    // The operator-facing message is authored; the vendor's own text
+    // rides in `detail`, never in the rendered message.
+    assert.doesNotMatch(err.message, /bad args/);
+    assert.match(err.message, /JSON-RPC error/);
+    assert.equal(err.detail, "-32000: bad args");
+    return true;
+  });
+});
+
+test("a non-integer JSON-RPC code is not rendered in the operator-facing message", async () => {
+  const { client } = makeClient([{ kind: "rpcError", message: "request failed", code: "private diagnostic text" }]);
+  await assert.rejects(client.callTool("t", {}), (err: Error) => {
+    assert.ok(err instanceof XMcpError);
+    assert.equal(err.message, "X MCP tool call failed with JSON-RPC error unknown");
+    assert.equal(err.detail, "private diagnostic text: request failed");
     return true;
   });
 });

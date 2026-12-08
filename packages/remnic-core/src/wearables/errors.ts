@@ -5,6 +5,7 @@
  * anything else is a backend fault and bubbles to the 500 handler.
  */
 
+import { ConnectorApiError } from "../http-retry.js";
 import { displayErrorDetail } from "../runtime/better-sqlite.js";
 
 export class WearablesInputError extends Error {
@@ -20,10 +21,14 @@ export class WearablesInputError extends Error {
  * foreign error text never passes through — delegation to the
  * project-standard `displayErrorDetail` exposes only the error class
  * and Node errno code. Wearables' own input errors (authored messages,
- * no foreign text) pass through verbatim.
+ * no foreign text) pass through verbatim, as do connector API errors:
+ * their messages are authored by our connector code (status-code
+ * templates, network wrappers) and are the only signal an operator
+ * gets when a wearable vendor endpoint dies.
  */
 export function describeErrorForOperator(err: unknown): string {
   if (err instanceof WearablesInputError) return err.message;
+  if (err instanceof ConnectorApiError) return `${err.name}: ${err.message}`;
   const detail = displayErrorDetail(err);
   return detail.length > 0 ? detail : "unexpected non-Error failure";
 }
