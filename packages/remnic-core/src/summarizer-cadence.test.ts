@@ -116,6 +116,15 @@ test("floorToHourInTz: sub-minute remainders do not leak into the floored instan
     floorToHourInTz(Date.parse("2026-12-08T10:00:00.000Z"), "Etc/GMT+6"),
     Date.parse("2026-12-08T10:00:00.000Z"),
   );
+  // Non-zero milliseconds must not leak into the floored instant (wFC).
+  assert.equal(
+    floorToHourInTz(Date.parse("2026-12-08T10:05:24.500Z"), "Etc/GMT+6"),
+    Date.parse("2026-12-08T10:00:00.000Z"),
+  );
+  assert.equal(
+    floorToHourInTz(Date.parse("2026-12-08T10:59:59.999Z"), "Etc/GMT+6"),
+    Date.parse("2026-12-08T10:00:00.000Z"),
+  );
 });
 
 test("hourly summary cadence: a 4h interval covers the whole 4h window", async () => {

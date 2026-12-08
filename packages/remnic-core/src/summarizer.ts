@@ -144,7 +144,10 @@ function tzOffsetMinutes(atMs: number, timeZone: string): number {
   // corrupt the offset by the sub-minute remainder (review).
   const hour = value.hour === "24" ? "0" : value.hour;
   const asUtc = Date.UTC(Number(value.year), Number(value.month) - 1, Number(value.day), Number(hour), Number(value.minute), Number(value.second));
-  return (asUtc - atMs) / 60_000;
+  // Round to whole minutes: asUtc carries whole seconds while atMs carries
+  // milliseconds, and the sub-second remainder in a fractional offset would
+  // leak into the floored result (review).
+  return Math.round((asUtc - atMs) / 60_000);
 }
 
 
