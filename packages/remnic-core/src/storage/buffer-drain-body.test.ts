@@ -32,9 +32,10 @@ test("claim body serialization is byte-identical to JSON.stringify", () => {
   assert.equal(Array.from(serializeClaimBody(minimal)).join(""), JSON.stringify({ ...minimal, key: "k2" }));
 });
 
-// wFQ review probes for the oversized-claim sweep (remnic#3795 round 2),
-// converted to tests: a fully drained record must be swept, and one drained
-// occurrence must sweep only the FIRST record holding that turn.
+// Oversized-claim sweep and fold (remnic#3795). Inbox records are snapshots:
+// the fold keeps the largest per-identity count any record holds, so a drained
+// turn stays drained in every record that repeats it, and only a record that
+// holds MORE occurrences than were drained keeps replaying.
 
 function plainIo(dir: string): BufferFileIo {
   return {
@@ -90,13 +91,23 @@ test("sweep removes a record whose turns were all drained", async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("one drained occurrence sweeps only the first of two records holding the same turn", async () => {
+test("one drained occurrence sweeps every snapshot record that holds it once", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "remnic-sweep-dup-"));
   const inboxPath = path.join(dir, "inbox.jsonl");
   writeFileSync(inboxPath, line("r1", [turn("ok")]) + line("r2", [turn("ok")]));
   const result = await sweepDrainedRecords({ key: "k", io: plainIo(dir), inboxPath, drained: markersOf([turn("ok")]), drainedRetained: [] });
-  assert.equal(result.swept, 1, `one drained occurrence must sweep one record, swept ${result.swept}`);
-  assert.deepEqual(inboxIds(inboxPath), ["r2"], "the second record keeps replaying");
+  assert.equal(result.swept, 2, `both snapshots of the drained turn are covered, swept ${result.swept}`);
+  assert.throws(() => statSync(inboxPath), "a fully swept inbox is deleted");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a record holding more occurrences than were drained keeps replaying", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "remnic-sweep-more-"));
+  const inboxPath = path.join(dir, "inbox.jsonl");
+  writeFileSync(inboxPath, line("r1", [turn("ok")]) + line("r2", [turn("ok"), turn("ok")]));
+  const result = await sweepDrainedRecords({ key: "k", io: plainIo(dir), inboxPath, drained: markersOf([turn("ok")]), drainedRetained: [] });
+  assert.equal(result.swept, 1);
+  assert.deepEqual(inboxIds(inboxPath), ["r2"], "the second 'ok' occurrence is still pending");
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -110,9 +121,7 @@ test("sweep keeps records whose turns are only partially drained", async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("fold: a duplicate delivered turn stays pending instead of being silently dropped", () => {
-  // The tombstone covers the FIRST delivered 'b'; the second delivery in a
-  // later record is genuinely undrained content and must stay pending.
+test("fold: a drained turn repeated in a later snapshot stays drained", () => {
   const claim: DrainClaimFile = {
     key: "k",
     entry: { turns: [turn("a")], lastExtractionAt: null, extractionCount: 0 },
@@ -123,5 +132,19 @@ test("fold: a duplicate delivered turn stays pending instead of being silently d
     { id: "r1", entry: { turns: [turn("a"), turn("b")], lastExtractionAt: null, extractionCount: 0 } },
     { id: "r2", entry: { turns: [turn("a"), turn("b"), turn("c")], lastExtractionAt: null, extractionCount: 0 } },
   ]);
-  assert.deepEqual(folded.entry.turns.map((t) => t.content), ["a", "b", "c"], "one 'a' dedupes, the second 'b' stays pending, 'c' lands");
+  assert.deepEqual(folded.entry.turns.map((t) => t.content), ["a", "c"], "'b' was extracted; its repeat in r2 must not resurrect it");
+});
+
+test("fold: a second occurrence beyond the drained count stays pending", () => {
+  const claim: DrainClaimFile = {
+    key: "k",
+    entry: { turns: [], lastExtractionAt: null, extractionCount: 0 },
+    claimedAt: "t",
+    drained: markersOf([turn("b")]),
+  };
+  const folded = foldRecords(claim, [
+    { id: "r1", entry: { turns: [turn("b")], lastExtractionAt: null, extractionCount: 0 } },
+    { id: "r2", entry: { turns: [turn("b"), turn("b")], lastExtractionAt: null, extractionCount: 0 } },
+  ]);
+  assert.deepEqual(folded.entry.turns.map((t) => t.content), ["b"], "one of the two 'b' occurrences is still pending");
 });

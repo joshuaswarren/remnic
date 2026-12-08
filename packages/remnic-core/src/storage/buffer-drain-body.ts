@@ -176,10 +176,11 @@ export function foldRecords(claim: DrainClaimFile, records: readonly InboxRecord
   const activeCounts = turnCounts(turns);
   const retainedCounts = turnCounts(retainedTurns);
   const entry: BufferEntryState = { turns: [], lastExtractionAt: claim.entry.lastExtractionAt, extractionCount: claim.entry.extractionCount };
-  // Occurrence-aware consumption SHARED across records (matches sweepDrainedRecords): one
-  // tombstoned turn suppresses exactly one record occurrence — the first record holding
-  // it — so a duplicate delivered in a later record stays pending and is never silently
-  // dropped by the fold.
+  // Records are SNAPSHOTS, not deltas: the fold keeps, per identity, the largest
+  // occurrence count any record holds, and a delta hand-in carries every occurrence
+  // of each identity whose count grew. So the tombstones apply to EVERY record
+  // independently (consumption restarts per record); sharing them across records
+  // would let a later snapshot that repeats an extracted turn resurrect it.
   const drainedActive = markerCounts(claim.drained);
   const drainedRetainedCounts = markerCounts(claim.drainedRetained);
   // movedTurns tombstone the ORIGINAL-list copy of an unextracted crossed
@@ -188,8 +189,6 @@ export function foldRecords(claim: DrainClaimFile, records: readonly InboxRecord
   for (const [digest, count] of drainedActive) {
     activeAllowance.set(digest, (activeAllowance.get(digest) ?? 0) + count);
   }
-  const consumedActive = new Map<string, number>();
-  const consumedRetained = new Map<string, number>();
   const consume = (turn: BufferTurn, allowance: Map<string, number>, consumed: Map<string, number>): boolean => {
     const digest = bufferTurnDigest(turn);
     if ((consumed.get(digest) ?? 0) < (allowance.get(digest) ?? 0)) {
@@ -199,10 +198,12 @@ export function foldRecords(claim: DrainClaimFile, records: readonly InboxRecord
     return false;
   };
   for (const { entry: incoming } of fresh) {
+    const consumedActive = new Map<string, number>();
+    const consumedRetained = new Map<string, number>();
     const activeIncoming: BufferTurn[] = [];
     const retainedIncoming: BufferTurn[] = [];
     for (const turn of incoming.turns) {
-      if (!consume(turn, drainedActive, consumedActive)) activeIncoming.push(turn);
+      if (!consume(turn, activeAllowance, consumedActive)) activeIncoming.push(turn);
     }
     for (const turn of incoming.retainedTurns ?? []) {
       if (!consume(turn, drainedRetainedCounts, consumedRetained)) retainedIncoming.push(turn);
@@ -386,19 +387,16 @@ export async function sweepDrainedRecords(deps: {
   }
   const drainedCounts = markerCounts(deps.drained);
   const drainedRetainedCounts = markerCounts(deps.drainedRetained);
-  // Occurrence-aware consumption SHARED across records: each drained
-  // occurrence suppresses exactly one record occurrence — the first record
-  // holding it — so a later record with the same turn keeps replaying.
-  // (Per-record fresh counts would let one drained turn sweep every record
-  // holding it, and digest-vs-raw key mismatches would sweep nothing.)
-  // A moved (crossed-list, unextracted) turn also suppresses its record's
-  // ACTIVE copy, matching foldRecords' replay suppression.
+  // Per-record consumption, matching foldRecords: records are snapshots, so a
+  // record contributes nothing to a future fold once every one of its
+  // occurrences is covered by the tombstones, however many other records
+  // repeat the same turns. A moved (crossed-list, unextracted) turn also
+  // suppresses its record's ACTIVE copy, matching foldRecords.
   const activeAllowance = movedDigestCounts(deps.movedTurns);
   for (const [digest, count] of drainedCounts) {
     activeAllowance.set(digest, (activeAllowance.get(digest) ?? 0) + count);
   }
-  const consumed = new Map<string, number>();
-  const consumes = (turn: BufferTurn, counts: Map<string, number>): boolean => {
+  const consumes = (turn: BufferTurn, counts: Map<string, number>, consumed: Map<string, number>): boolean => {
     const digest = bufferTurnDigest(turn);
     if ((consumed.get(digest) ?? 0) < (counts.get(digest) ?? 0)) {
       consumed.set(digest, (consumed.get(digest) ?? 0) + 1);
@@ -410,11 +408,13 @@ export async function sweepDrainedRecords(deps: {
   let swept = 0;
   for (const record of records) {
     const leftover: BufferTurn[] = [];
+    const consumedActive = new Map<string, number>();
+    const consumedRetained = new Map<string, number>();
     for (const turn of record.entry.turns) {
-      if (!consumes(turn, activeAllowance)) leftover.push(turn);
+      if (!consumes(turn, activeAllowance, consumedActive)) leftover.push(turn);
     }
     for (const turn of record.entry.retainedTurns ?? []) {
-      if (!consumes(turn, drainedRetainedCounts)) leftover.push(turn);
+      if (!consumes(turn, drainedRetainedCounts, consumedRetained)) leftover.push(turn);
     }
     if (leftover.length === 0) {
       // Fully drained (or empty): nothing left to replay — swept.
