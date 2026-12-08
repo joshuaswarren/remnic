@@ -5485,7 +5485,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       write: (p: string, c: string) => this.writeStorageSecureFile(p, c),
       append: (p: string, c: string) => this.appendStorageSecureFile(p, c),
       readChunks: (p: string, onChunk: (chunk: string) => void | Promise<void>) => readMaybeEncryptedFileChunks(p, this._secureStoreKey, this.baseDir, onChunk),
-      writeChunks: (p: string, chunks: Iterable<string>) => writeMaybeEncryptedFileChunks(p, chunks, this.resolveWriteKey(), this.baseDir),
+      writeChunks: (p: string, chunks: Iterable<string>) => writeMaybeEncryptedFileChunks(p, chunks, this.resolveWriteKey(), this.baseDir).then(() => this.notifyCatalogWriteForPath(p)),
     };
     return (this.bufferFiles ??= new BufferSessionFiles(this.stateDir, io));
   }
