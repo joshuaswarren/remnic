@@ -102,6 +102,68 @@ function entryFromBody(body: SessionFileBody): { key: string; entry: BufferEntry
   return { key: String(body.key), entry };
 }
 
+/** Coalescing bound for streamed session-file writes: chunks handed to
+ *  `BufferFileIo.writeChunks` stay at or under this size unless one turn's
+ *  own JSON is larger (a turn is necessarily one string). */
+export const SESSION_STREAM_CHUNK_BYTES = 1 << 20;
+
+/**
+ * Serialize a session file body as an iterable of UTF-8 string chunks, one
+ * turn at a time — never one string of the whole entry. A 139k-turn session
+ * is tens of MB, and `JSON.stringify` of it allocates that as ONE string on
+ * every durability barrier (wFN 2026-12-08). Bytes match
+ * `JSON.stringify({ key, ...entry })` for every entry shape the reader
+ * (entryFromBody) consumes: key, turns, lastExtractionAt, extractionCount,
+ * retainedTurns when present. Extra unknown fields an entry may carry are
+ * dropped — entryFromBody ignores them on read.
+ */
+export function* serializeSessionEntryChunks(
+  key: string,
+  entry: BufferEntryState,
+  chunkBytes = SESSION_STREAM_CHUNK_BYTES,
+): Generator<string> {
+  const pending: string[] = [];
+  let pendingBytes = 0;
+  function* enqueueChecked(text: string): Generator<string> {
+    if (pendingBytes > 0 && pendingBytes + Buffer.byteLength(text, "utf8") > chunkBytes) {
+      yield pending.join("");
+      pending.length = 0;
+      pendingBytes = 0;
+    }
+    pending.push(text);
+    pendingBytes += Buffer.byteLength(text, "utf8");
+    if (pendingBytes >= chunkBytes) {
+      yield pending.join("");
+      pending.length = 0;
+      pendingBytes = 0;
+    }
+  }
+  yield* enqueueChecked(`{"key":${JSON.stringify(key)},"turns":[`);
+  let first = true;
+  for (const turn of entry.turns) {
+    yield* enqueueChecked(`${first ? "" : ","}${JSON.stringify(turn)}`);
+    first = false;
+  }
+  yield* enqueueChecked(`]`);
+  if (entry.lastExtractionAt !== undefined) {
+    yield* enqueueChecked(`,"lastExtractionAt":${JSON.stringify(entry.lastExtractionAt)}`);
+  }
+  if (entry.extractionCount !== undefined) {
+    yield* enqueueChecked(`,"extractionCount":${JSON.stringify(entry.extractionCount)}`);
+  }
+  if (Array.isArray(entry.retainedTurns)) {
+    yield* enqueueChecked(`,"retainedTurns":[`);
+    first = true;
+    for (const turn of entry.retainedTurns) {
+      yield* enqueueChecked(`${first ? "" : ","}${JSON.stringify(turn)}`);
+      first = false;
+    }
+    yield* enqueueChecked(`]`);
+  }
+  yield* enqueueChecked(`}`);
+  if (pending.length > 0) yield pending.join("");
+}
+
 /**
  * One file per buffer session under `<stateDir>/buffer/`, so the observe hot
  * path persists only the session that changed. All writes happen under
@@ -223,6 +285,20 @@ export class BufferSessionFiles {
     this.dirVerified = stat !== null;
   }
 
+  /**
+   * Write the session body: streamed chunk by chunk when the io supports it
+   * (never one string of the whole entry), whole-string fallback otherwise.
+   * Atomicity (temp + rename) is the io implementation's contract.
+   */
+  private async writeEntryFile(key: string, entry: BufferEntryState): Promise<void> {
+    await this.assertDirSafe();
+    if (this.io.writeChunks) {
+      await this.io.writeChunks(this.fileFor(key), serializeSessionEntryChunks(key, entry));
+      return;
+    }
+    await this.io.write(this.fileFor(key), JSON.stringify({ key, ...entry }));
+  }
+
   /** Persist ONE session atomically. Compact JSON: machine-read state, and
    * pretty-printing a large buffer costs CPU and bytes on every observe.
    * A drain-claimed session is handed over instead (see class doc). */
@@ -244,16 +320,14 @@ export class BufferSessionFiles {
           fresh.retainedTurns = subtractBufferTurnsByMarkers(entry.retainedTurns, drained.retainedTurns);
           if (fresh.retainedTurns.length === 0) delete fresh.retainedTurns;
         }
-        await this.assertDirSafe();
-        await this.io.write(this.fileFor(key), JSON.stringify({ key, ...fresh }));
+        await this.writeEntryFile(key, fresh);
         await this.claimsStore.release(key);
         return { status: "saved", drainedTurns: drained };
       }
       await this.claimsStore.mergeIntoClaim(key, entry);
       return { status: "handed_over" };
     }
-    await this.assertDirSafe();
-    await this.io.write(this.fileFor(key), JSON.stringify({ key, ...entry }));
+    await this.writeEntryFile(key, entry);
     return { status: "saved" };
   }
 
