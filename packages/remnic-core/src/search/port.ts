@@ -174,8 +174,8 @@ export interface SearchBackend {
   isAvailable(): boolean;
   /**
    * Clear the probed availability flag before a caller drops this backend
-   * (a missing collection swapped for NoopSearchBackend), so code still
-   * holding the old reference stops searching it.
+   * (a missing collection swapped for NoopSearchBackend). It does not disable
+   * the backend's own recovery: QmdClient can still re-probe its daemon.
    */
   markUnavailable?(): void;
   debugStatus(): string;

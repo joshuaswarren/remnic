@@ -448,7 +448,13 @@ export class StartupSearchSyncRunner {
       // any code that captured a reference to the old backend (e.g. a concurrent
       // recall() that read this.host.deps.qmd before the reassignment) would observe
       // isAvailable()===true against a backend with a missing collection.
-      this.host.deps.qmd.markUnavailable?.();
+      const droppedBackend = this.host.deps.qmd;
+      if (droppedBackend.markUnavailable) {
+        droppedBackend.markUnavailable();
+      } else if ("available" in droppedBackend) {
+        // Custom backends written before markUnavailable() keep the old reset.
+        droppedBackend.available = false;
+      }
       this.host.deps.qmd = new NoopSearchBackend();
       log.warn("startupSearchSync: search collection missing; disabling search (fallback retrieval remains enabled)");
       return { state: "missing" };

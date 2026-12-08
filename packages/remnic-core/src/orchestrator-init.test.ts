@@ -2176,6 +2176,26 @@ test("a missing default collection marks the dropped backend unavailable before 
   }
 });
 
+test("a missing default collection still clears a custom backend's available flag without markUnavailable (#3697)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-sync-missing-legacy-"));
+  const orchestrator = new Orchestrator(syncTestConfig(memoryDir, false));
+  // SAFETY: qmd and disposeSearchBackendIfNeeded are private orchestrator
+  // seams the neighbouring startup-sync tests stub the same way.
+  const orch = orchestrator as any;
+  try {
+    const legacyQmd = { ...syncTestQmd({ ensureCollection: async () => "missing" }), available: true };
+    orch.qmd = legacyQmd;
+    orch.disposeSearchBackendIfNeeded = async () => undefined;
+
+    assert.equal(await orchestrator.startupSearchSync(), false);
+    assert.equal(legacyQmd.available, false, "a backend without markUnavailable keeps the direct flag reset");
+    assert.ok(orch.qmd instanceof NoopSearchBackend);
+  } finally {
+    await orchestrator.destroy().catch(() => undefined);
+    await rm(memoryDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
 test("a startup sync detects an update failure the fail-open update swallowed (#3697)", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-sync-silent-fail-"));
   const orchestrator = new Orchestrator(syncTestConfig(memoryDir, false));
