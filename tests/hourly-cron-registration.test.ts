@@ -210,8 +210,11 @@ test("reconcile migrates a stale existing job to the configured task model + fal
   assert.equal(job.model, "openrouter/deepseek/deepseek-v4-flash");
   assert.equal(payload.model, "openrouter/deepseek/deepseek-v4-flash");
   assert.deepEqual(payload.fallbacks, ["zai/glm-4.5-air"]);
-  // Schedule / delivery / message / createdAtMs preserved; updatedAtMs bumped.
-  assert.deepEqual(job.schedule, { kind: "cron", expr: "42 * * * *", tz: "America/Chicago" });
+  // Schedule: in-family expr stepped; tz migrated to the fixed-offset zone
+  // (wFC review: the legacy America/Chicago tz diverged from the elapsed-hour
+  // summary windows across DST). Delivery / message / createdAtMs preserved;
+  // updatedAtMs bumped.
+  assert.deepEqual(job.schedule, { kind: "cron", expr: "42 * * * *", tz: "Etc/GMT+6" });
   assert.deepEqual(job.delivery, { mode: "none" });
   assert.equal(payload.message, "Call the tool `memory_summarize_hourly` with empty params.");
   assert.equal(job.createdAtMs, 111);
@@ -308,7 +311,7 @@ test("reconcile steps an existing auto-registered schedule to the configured int
   assert.equal(changed, true);
   const schedule = scheduleOf(job);
   assert.equal(schedule.expr, "42 */4 * * *");
-  assert.equal(schedule.tz, "America/Chicago", "operator timezone preserved");
+  assert.equal(schedule.tz, "Etc/GMT+6", "tz migrated to the fixed-offset zone");
 });
 
 test("reconcile leaves a foreign customized schedule untouched", () => {
@@ -329,7 +332,7 @@ test("reconcile is a no-op when the schedule already matches the interval", () =
   const cfg = parseConfig({ modelSource: "gateway", hourlySummaryIntervalHours: 4 });
   const existing = staleExistingJob({
     model: undefined,
-    schedule: { kind: "cron", expr: "42 */4 * * *", tz: "America/Chicago" },
+    schedule: { kind: "cron", expr: "42 */4 * * *", tz: "Etc/GMT+6" },
     payload: { kind: "agentTurn", timeoutSeconds: 120, thinking: "off", message: "keep me" },
   });
 
@@ -337,4 +340,38 @@ test("reconcile is a no-op when the schedule already matches the interval", () =
 
   assert.equal(changed, false);
   assert.equal(job, existing);
+});
+
+test("reconcile migrates an in-family job from the legacy DST tz to the fixed-offset zone", () => {
+  const cfg = parseConfig({
+    openaiApiKey: "sk-test",
+    memoryDir: "/tmp/remnic-hourly-cron-test",
+    hourlySummariesEnabled: true,
+    hourlySummaryIntervalHours: 4,
+  });
+  // wFC repro: an existing job installed with the legacy America/Chicago tz
+  // and an in-family expr must be stepped AND moved to the fixed-offset zone;
+  // otherwise the DST wall-clock grid keeps diverging from the elapsed-hour
+  // summary windows.
+  const existing: HourlySummaryCronJob = {
+    id: "engram-hourly-summary",
+    enabled: true,
+    createdAtMs: 111,
+    updatedAtMs: 111,
+    schedule: { kind: "cron", expr: "7 * * * *", tz: "America/Chicago" },
+    sessionTarget: "isolated",
+    wakeMode: "now",
+    payload: { kind: "agentTurn", message: "Call the tool `memory_summarize_hourly` with empty params." },
+    delivery: { mode: "none" },
+  };
+
+  const { changed, job } = reconcileHourlySummaryCronRouting(existing, cfg, {
+    nowMs: 333,
+  });
+  const schedule = scheduleOf(job);
+
+  assert.equal(changed, true);
+  assert.equal(schedule.expr, "7 */4 * * *");
+  assert.equal(schedule.tz, "Etc/GMT+6");
+  assert.equal(job.updatedAtMs, 333);
 });

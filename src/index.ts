@@ -349,6 +349,8 @@ function resolveHourlySummaryCronRouting(cfg: HourlySummaryCronConfig): {
   return { model, fallbacks };
 }
 
+export const HOURLY_SUMMARY_CRON_TZ = "Etc/GMT+6";
+
 export function buildHourlySummaryCronJob(
   cfg: HourlySummaryCronConfig,
   opts: { jobId: string; minute: number; nowMs: number },
@@ -377,7 +379,7 @@ export function buildHourlySummaryCronJob(
         cfg.hourlySummaryIntervalHours > 1
           ? `${opts.minute} */${cfg.hourlySummaryIntervalHours} * * *`
           : `${opts.minute} * * * *`,
-      tz: "Etc/GMT+6",
+      tz: HOURLY_SUMMARY_CRON_TZ,
     },
     sessionTarget: "isolated",
     wakeMode: "now",
@@ -470,7 +472,12 @@ export function reconcileHourlySummaryCronRouting(
       : cfg.hourlySummaryIntervalHours > 1
         ? `${ownedExpr[1]} */${cfg.hourlySummaryIntervalHours} * * *`
         : `${ownedExpr[1]} * * * *`;
-  const scheduleNeedsUpdate = desiredExpr !== undefined && existingExpr !== desiredExpr;
+  // wFC review: a tz difference counts too - an in-family job installed with
+  // the legacy America/Chicago tz must be moved to the fixed-offset zone or
+  // its DST grid still diverges from the elapsed-hour summary windows.
+  const scheduleNeedsUpdate =
+    desiredExpr !== undefined &&
+    (existingExpr !== desiredExpr || existingSchedule?.tz !== HOURLY_SUMMARY_CRON_TZ);
 
   const changed =
     curRoot !== desiredModel ||
@@ -491,7 +498,7 @@ export function reconcileHourlySummaryCronRouting(
     updatedAtMs: opts.nowMs,
   };
   if (scheduleNeedsUpdate && existingSchedule !== undefined) {
-    job.schedule = { ...existingSchedule, expr: desiredExpr };
+    job.schedule = { ...existingSchedule, expr: desiredExpr, tz: HOURLY_SUMMARY_CRON_TZ };
   }
   if (desiredModel === undefined) delete job.model;
   else job.model = desiredModel;
