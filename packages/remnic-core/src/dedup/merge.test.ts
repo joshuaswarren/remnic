@@ -2161,7 +2161,10 @@ test("applySemanticMergeAtPersist: shadow-mode create telemetry carries no fact 
     error: () => {},
     debug: () => {},
   };
-  initLogger(backend, true);
+  // Fixed clock: the token check below scans the timestamped log line, and a
+  // wall-clock ISO prefix can equal a fixture token (INCOMING embeds "09:00",
+  // which flakes during the 09:00 UTC minute — CI run 48023716047).
+  initLogger(backend, true, { clock: () => "2026-01-01T00:00:00.000Z" });
   try {
     const h = await harness({ config: { shadowMode: true } });
     const outcome = await applySemanticMergeAtPersist(h.deps, {
