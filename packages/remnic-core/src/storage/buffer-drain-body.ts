@@ -23,7 +23,7 @@ import { createHash } from "node:crypto";
 
 import { log } from "../logger.js";
 import { isErrnoCode } from "../utils/errno.js";
-import { bufferTurnIdentityKey, subtractBufferTurns } from "../buffer-turn-helpers.js";
+import { bufferTurnIdentityKey } from "../buffer-turn-helpers.js";
 import type { DrainClaimFile } from "./buffer-drain-claims.js";
 import type { InboxRecord } from "./buffer-drain-inbox.js";
 import { readInboxRecords } from "./buffer-drain-inbox.js";
@@ -170,17 +170,41 @@ function takeByIdentity(source: readonly BufferTurn[], identity: string, count: 
  * their already-extracted occurrences drop out via the drained tombstones.
  */
 export function foldRecords(claim: DrainClaimFile, records: readonly InboxRecord[]): DrainClaimFile {
-  const consumed = new Set(claim.foldedRecords);
-  const fresh = records.filter((record) => !consumed.has(record.id));
+  const consumedIds = new Set(claim.foldedRecords);
+  const fresh = records.filter((record) => !consumedIds.has(record.id));
   if (fresh.length === 0) return claim;
   const turns = [...claim.entry.turns];
   const retainedTurns = [...(claim.entry.retainedTurns ?? [])];
   const activeCounts = turnCounts(turns);
   const retainedCounts = turnCounts(retainedTurns);
   const entry: BufferEntryState = { turns: [], lastExtractionAt: claim.entry.lastExtractionAt, extractionCount: claim.entry.extractionCount };
+  // Occurrence-aware consumption SHARED across records (matches sweepDrainedRecords): one
+  // tombstoned turn suppresses exactly one record occurrence — the first record holding
+  // it — so a duplicate delivered in a later record stays pending and is never silently
+  // dropped by the fold.
+  const drainedActive = digestCounts(claim.drained ?? []);
+  const drainedRetainedCounts = digestCounts(claim.drainedRetained ?? []);
+  const consumedActive = new Map<string, number>();
+  const consumedRetained = new Map<string, number>();
+  const consume = (turn: BufferTurn, allowance: Map<string, number>, consumed: Map<string, number>): boolean => {
+    const digest = createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64");
+    if ((consumed.get(digest) ?? 0) < (allowance.get(digest) ?? 0)) {
+      consumed.set(digest, (consumed.get(digest) ?? 0) + 1);
+      return true;
+    }
+    return false;
+  };
   for (const { entry: incoming } of fresh) {
-    appendNewOccurrences(turns, activeCounts, subtractBufferTurns(incoming.turns, claim.drained ?? []));
-    appendNewOccurrences(retainedTurns, retainedCounts, subtractBufferTurns(incoming.retainedTurns ?? [], claim.drainedRetained ?? []));
+    const activeIncoming: BufferTurn[] = [];
+    const retainedIncoming: BufferTurn[] = [];
+    for (const turn of incoming.turns) {
+      if (!consume(turn, drainedActive, consumedActive)) activeIncoming.push(turn);
+    }
+    for (const turn of incoming.retainedTurns ?? []) {
+      if (!consume(turn, drainedRetainedCounts, consumedRetained)) retainedIncoming.push(turn);
+    }
+    appendNewOccurrences(turns, activeCounts, activeIncoming);
+    appendNewOccurrences(retainedTurns, retainedCounts, retainedIncoming);
     const stamps = [entry.lastExtractionAt, incoming.lastExtractionAt].filter(
       (value): value is string => value !== null && value !== undefined,
     );
@@ -356,20 +380,45 @@ export async function sweepDrainedRecords(deps: {
   }
   const drainedCounts = digestCounts(deps.drained);
   const drainedRetainedCounts = digestCounts(deps.drainedRetained);
+  // Occurrence-aware consumption SHARED across records: each drained
+  // occurrence suppresses exactly one record occurrence — the first record
+  // holding it — so a later record with the same turn keeps replaying.
+  // (Per-record fresh counts would let one drained turn sweep every record
+  // holding it, and digest-vs-raw key mismatches would sweep nothing.)
+  const consumed = new Map<string, number>();
+  const consumes = (turn: BufferTurn, counts: Map<string, number>): boolean => {
+    const digest = createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64");
+    if ((consumed.get(digest) ?? 0) < (counts.get(digest) ?? 0)) {
+      consumed.set(digest, (consumed.get(digest) ?? 0) + 1);
+      return true;
+    }
+    return false;
+  };
   const kept: InboxRecord[] = [];
   const remaining = new Map<string, number>();
+  let swept = 0;
   for (const record of records) {
     const leftover: BufferTurn[] = [];
-    appendUnmatched(record.entry.turns, drainedCounts, leftover);
-    appendUnmatched(record.entry.retainedTurns ?? [], drainedRetainedCounts, leftover);
-    if (leftover.length > 0) {
-      kept.push(record);
-      for (const [digest, count] of digestCounts(leftover)) {
-        remaining.set(digest, (remaining.get(digest) ?? 0) + count);
-      }
+    for (const turn of record.entry.turns) {
+      if (!consumes(turn, drainedCounts)) leftover.push(turn);
+    }
+    for (const turn of record.entry.retainedTurns ?? []) {
+      if (!consumes(turn, drainedRetainedCounts)) leftover.push(turn);
+    }
+    if (leftover.length === 0) {
+      // Fully drained (or empty): nothing left to replay — swept.
+      swept += 1;
+      continue;
+    }
+    kept.push(record);
+    // The retained record is rewritten with its FULL original turns (the fold
+    // subtracts tombstones at view time), so the caller must keep tombstones
+    // covering every identity the record holds — not just its leftovers.
+    for (const [digest, count] of digestCounts([...record.entry.turns, ...(record.entry.retainedTurns ?? [])])) {
+      remaining.set(digest, (remaining.get(digest) ?? 0) + count);
     }
   }
-  if (kept.length === records.length) return { remaining, swept: 0, keptCount: kept.length };
+  if (swept === 0) return { remaining, swept: 0, keptCount: kept.length };
   if (!deps.io.writeChunks) {
     // Without a chunked rewrite the sweep cannot shrink the inbox safely, so
     // the caller keeps every tombstone (remaining covers all records).
@@ -377,7 +426,7 @@ export async function sweepDrainedRecords(deps: {
   }
   if (kept.length === 0) {
     await unlink(deps.inboxPath).catch(() => {});
-    return { remaining, swept: records.length, keptCount: 0 };
+    return { remaining, swept, keptCount: 0 };
   }
   // Atomically rewrite the inbox without the fully drained records.
   const rewrite = function* (): Generator<string> {
@@ -386,7 +435,7 @@ export async function sweepDrainedRecords(deps: {
     }
   };
   await deps.io.writeChunks(deps.inboxPath, rewrite());
-  return { remaining, swept: records.length - kept.length, keptCount: kept.length };
+  return { remaining, swept, keptCount: kept.length };
 }
 
 /** Tombstones narrowed to what the retained inbox still replays, plus the

@@ -213,11 +213,26 @@ test("an oversized claim still accepts drain progress and ends smaller", async (
   assert.ok(statSync(path.join(s.drainDir, bufferSessionFileName("fold-3"))).size < bodyBytesBefore, "the progress body ends smaller than body+inbox before");
   // A late arrival during the drain still lands and stays pending; the
   // extracted turn is not resurrected by the kept inbox's replay.
-  await s.handIn(io, "fold-3", entry([a, b, c]), deps);
+  await s.handIn(io, "fold-3", entry([a, c]), deps);
   const withLate = (await s.claimsFor(io).load("fold-3"))!;
   const lateContents = withLate.entry.turns.map((t) => t.content);
   assert.ok(lateContents.includes(c.content), "the late arrival lands and stays pending");
   assert.ok(!lateContents.includes(b.content), "the extracted turn is not resurrected by inbox replay");
   assert.ok(lateContents.includes(a.content), "the remainder stays pending");
+  // Finishing the drain: extracting everything sweeps fully drained records
+  // out of the inbox (codex round-2 P1) and the claim acks clean.
+  const inboxSizeBefore = exists(s.inboxPath("fold-3")) ? statSync(s.inboxPath("fold-3")).size : 0;
+  await s.claimsFor(io, deps).writeEntry("fold-3", ownerId, entry([]), entry(withLate.entry.turns));
+  const inboxSizeAfter = exists(s.inboxPath("fold-3")) ? statSync(s.inboxPath("fold-3")).size : 0;
+  assert.ok(inboxSizeAfter < inboxSizeBefore, `the sweep shrinks the inbox (${inboxSizeBefore} -> ${inboxSizeAfter} B)`);
+  const drainedAll = await s.claimsFor(io).drainedTurnsForOwner("fold-3", ownerId);
+  assert.ok((drainedAll?.turns.length ?? 0) > 0, "the newest extraction marker stays for the finish gate");
+  const pendingAfter = (await s.claimsFor(io).load("fold-3"))!;
+  assert.equal(pendingAfter.entry.turns.length, 0, "nothing stays pending after the sweep — no turn lost or replayed");
+  // A second progress write sweeps the last record: nothing left to replay.
+  await s.claimsFor(io, deps).writeEntry("fold-3", ownerId, entry([]), entry(withLate.entry.turns));
+  assert.ok(!exists(s.inboxPath("fold-3")), "the fully drained records are swept out of the inbox");
+  assert.equal(await s.claimsFor(io).ack("fold-3", ownerId), "acked");
+  assert.equal(await s.claimsFor(io).isDrained("fold-3"), true, "the finish gate fires after the sweep");
   s.cleanup();
 });
