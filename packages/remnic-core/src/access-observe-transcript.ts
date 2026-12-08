@@ -125,12 +125,17 @@ export class ObserveTranscriptPersister {
     // TranscriptManager.append silently no-ops for skip-listed channel types
     // (cron by default) — check BEFORE appending so the response's
     // transcriptPersisted stays truthful (review: report skipped appends).
-    // The channel identity must derive from the RAW session key: the legacy
-    // parser requires the key to start with "agent:", so a namespace-prefixed
-    // transcript identity would always classify as "session" and the skip
-    // list would silently not apply to namespaced cron sessions (review r4).
-    const { channelType } = orchestrator.transcript.getTranscriptPath(rawSessionKey ?? sessionKey);
-    if (orchestrator.config.transcriptSkipChannelTypes.includes(channelType)) {
+    // TWO identities must be checked: the RAW session key (legacy channel
+    // classification) and the namespace-scoped key the append itself uses —
+    // a prefixed key can classify as a skip-listed channel even when the
+    // raw key does not, and treating that no-op as a write would declare a
+    // durability that never happened (review P1).
+    const rawChannelType = orchestrator.transcript.getTranscriptPath(rawSessionKey ?? sessionKey).channelType;
+    const effectiveChannelType = orchestrator.transcript.getTranscriptPath(sessionKey).channelType;
+    if (
+      orchestrator.config.transcriptSkipChannelTypes.includes(rawChannelType) ||
+      orchestrator.config.transcriptSkipChannelTypes.includes(effectiveChannelType)
+    ) {
       return { appended, durable };
     }
     for (const [messageIndex, message] of messages.entries()) {

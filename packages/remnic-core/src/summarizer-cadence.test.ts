@@ -45,8 +45,10 @@ function quietLogger(): void {
 }
 
 function windowBounds(nowMs: number, intervalHours: number) {
-  const start = new Date(nowMs - intervalHours * 3_600_000);
-  start.setMinutes(0, 0, 0);
+  // Mirror production: the window start is floored in the schedule's
+  // fixed-offset zone, not host-local (review — the host floor diverged on
+  // non-whole-hour-offset hosts like Asia/Kathmandu).
+  const start = new Date(floorToHourInTz(nowMs - intervalHours * 3_600_000, "Etc/GMT+6"));
   return { start, end: new Date(start.getTime() + intervalHours * 3_600_000) };
 }
 

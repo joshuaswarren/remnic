@@ -14,6 +14,7 @@ import test from "node:test";
 import { EngramAccessService } from "./access-service.js";
 import { HourlySummarizer } from "./summarizer.js";
 import { Orchestrator } from "./orchestrator.js";
+import { ObserveTranscriptPersister } from "./access-observe-transcript.js";
 import { TranscriptManager } from "./transcript.js";
 import type { CodingContext, PluginConfig } from "./types.js";
 
@@ -248,5 +249,28 @@ test("overlapping identical observes do not double-append the same turn (#2783 r
     const entries = await readAllTranscriptLines(dir);
     assert.equal(entries.length, 1);
     assert.equal(a.transcriptPersisted !== b.transcriptPersisted, true);
+  });
+});
+
+test("a prefixed transcript identity classified as a skip-listed channel reports no durability (review P1)", async () => {
+  await withTempDir(async (dir) => {
+    const { service } = makeService(dir, true, ["session"]);
+    const persister = new ObserveTranscriptPersister();
+    // Raw key classifies as "agent" (not skip-listed); the namespace-prefixed
+    // transcript identity classifies as "session" (skip-listed) — append
+    // would silently no-op, so NO message may be declared durable or appended.
+    const result = await persister.persist(
+      service as unknown as Orchestrator,
+      "ns:agent:dup:s9",
+      [
+        { role: "user", content: "oversized turn on a skip-listed effective channel" },
+        { role: "assistant", content: "second oversized turn on the same channel" },
+      ],
+      "agent:dup:s9",
+    );
+    assert.deepEqual(result.appended, [false, false]);
+    assert.deepEqual(result.durable, [false, false]);
+    const lines = await readAllTranscriptLines(dir);
+    assert.equal(lines.length, 0, "no transcript line may exist for a skip-listed effective channel");
   });
 });
