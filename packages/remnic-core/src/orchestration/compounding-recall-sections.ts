@@ -178,10 +178,19 @@ export async function readConsolidatedPreferences(
     storages.map((storage) => [storage.dir, storage.hotCacheKeyId()]),
     options,
   ]);
-  const statusVersion = storages.map((storage) => storage.getMemoryStatusVersion()).join(",");
+  const statusOf = () => storages.map((storage) => storage.getMemoryStatusVersion()).join(",");
+  let statusVersion = statusOf();
   const entry = preferencesByKey.get(key);
   if (!entry || entry.statusVersion !== statusVersion) {
-    const preferences = await consolidateFrom(storages, options);
+    let preferences = await consolidateFrom(storages, options);
+    const after = statusOf();
+    if (after !== statusVersion) {
+      // A deletion or status change landed during the read: read once more so
+      // this answer reflects it. A change during the second read leaves the
+      // entry keyed to the older version, so the next recall rebuilds again.
+      statusVersion = after;
+      preferences = await consolidateFrom(storages, options);
+    }
     preferencesByKey.set(key, { preferences, loadedAt: Date.now(), statusVersion, refresh: null });
     return preferences;
   }

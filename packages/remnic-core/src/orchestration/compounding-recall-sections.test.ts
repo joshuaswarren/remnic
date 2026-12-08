@@ -112,6 +112,23 @@ test("a deletion or status change rebuilds before answering, so a removed prefer
   assert.equal(store.reads, 2);
 });
 
+test("a deletion that lands during the rebuild read is reflected in the answer and the cache", async () => {
+  const store = fakeStore("/prefs-midread", [memory("The user likes React for dashboards.")]);
+  const read = store.readAllMemories.bind(store);
+  store.readAllMemories = async () => {
+    const corpusAtStart = await read();
+    if (store.reads === 1) {
+      store.corpus = [];
+      store.statusVersion += 1;
+    }
+    return corpusAtStart;
+  };
+  assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
+  assert.equal(store.reads, 2, "the rebuild reads again after the mid-read change");
+  assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
+  assert.equal(store.reads, 2, "the cached answer is keyed to the new version");
+});
+
 test("a different secure-store key identity never receives another key's preferences", async () => {
   const unlocked = fakeStore("/prefs-key", [memory("The user likes React for dashboards.")], "key-a");
   await readConsolidatedPreferences([unlocked], {}, Date.now());
