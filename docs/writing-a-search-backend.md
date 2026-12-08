@@ -50,7 +50,7 @@ interface SearchResult {
 |--------|---------|-------|
 | `probe()` | Test connectivity and initialize | Called on startup. Return `true` if ready, `false` otherwise. |
 | `isAvailable()` | Synchronous availability check | Return cached result from last `probe()`. |
-| `markUnavailable()` | Optional. Clear the cached `probe()` result | Called before Remnic drops the backend because its collection is missing. Without it, Remnic sets an `available` field to `false` if the backend has one. |
+| `markUnavailable()` | Optional. Set the backend's `available` flag to `false` | Called before Remnic drops the backend because its collection is missing. Without it, Remnic sets an `available` field to `false` if the backend has one. Other availability state, such as a QMD daemon connection, is left as is, so `isAvailable()` may still return `true`. |
 | `debugStatus()` | Human-readable status string | Used in `openclaw engram stats` output. |
 
 ### Search
