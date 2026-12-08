@@ -95,11 +95,23 @@ export function setCachedMemories(
   keyId = "",
   ttlMs = 0,
   stats?: HotCacheStatsSnapshot,
+  // COS-825 follow-up: a scan that REUSED records from the previous entry
+  // republishes that entry's loadedAt, so the TTL still measures the oldest
+  // real read of the resident bytes and one real re-read happens per TTL.
+  // A fresh loadedAt here would let an mtime-preserving edit hide forever.
+  loadedAtOverride?: number,
 ): void {
   const map = new Map<string, MemoryFile>();
   for (const m of memories) map.set(m.path, m);
   const now = Date.now();
-  hotCacheByDir.set(baseDir, { memories: map, version, loadedAt: now, keyId, ttlMs, stats });
+  hotCacheByDir.set(baseDir, {
+    memories: map,
+    version,
+    loadedAt: loadedAtOverride ?? now,
+    keyId,
+    ttlMs,
+    stats,
+  });
   // Release abandoned corpora that expired but were never revisited (Codex Medium).
   sweepExpiredHotEntries(now);
 }
@@ -150,11 +162,12 @@ export function updateCacheOnWrite(baseDir: string, memory: MemoryFile, keyId = 
     entry.memories.set(memory.path, memory);
     // COS-825 review: a peer can rewrite the same path between our content
     // write and any stat we take, which would let the snapshot vouch the
-    // peer's bytes for our content on every later validation. Drop the
-    // snapshot instead: the entry keeps serving at its current version, and
-    // the next version churn costs the same full re-read as before this
-    // optimization. Never a false pass.
-    entry.stats = undefined;
+    // peer's bytes for our content on every later validation. Drop ONLY this
+    // path's stamp: validation still fails closed (an unstamped path can never
+    // promote), while every other stamp is still vouched by its original
+    // straddle-free read — so the next full scan can reuse unchanged records
+    // instead of building a second corpus copy.
+    entry.stats?.delete(memory.path);
   }
 }
 

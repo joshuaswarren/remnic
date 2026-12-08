@@ -162,12 +162,19 @@ test("hot cache: validation entry is keyId-scoped and absent without stats", () 
   clearMemoryCache();
 });
 
-test("hot cache: updateCacheOnWrite drops the stat snapshot (never a false pass)", () => {
+test("hot cache: updateCacheOnWrite unvouches only the written path's stamp (never a false pass)", () => {
   const dir = "/tmp/remnic-hot-unit-stats-patch";
   clearMemoryCache();
-  setCachedMemories(dir, [mem("a.md")], 5, "", 0, STATS);
+  const stats = new Map([
+    ["a.md", { mtimeMs: 100, size: 5 }],
+    ["b.md", { mtimeMs: 200, size: 7 }],
+  ]);
+  setCachedMemories(dir, [mem("a.md"), mem("b.md")], 5, "", 0, stats);
   updateCacheOnWrite(dir, mem("a.md", "rewritten"), "");
-  assert.equal(getHotCacheEntry(dir, ""), null, "a patched entry carries no snapshot and cannot validate");
+  const entry = getHotCacheEntry(dir, "");
+  assert.ok(entry, "untouched stamps survive so a later scan can reuse unchanged records");
+  assert.equal(entry.stats.has("a.md"), false, "the written path can no longer be vouched by metadata");
+  assert.deepEqual(entry.stats.get("b.md"), { mtimeMs: 200, size: 7 }, "untouched stamps survive");
   clearMemoryCache();
 });
 
