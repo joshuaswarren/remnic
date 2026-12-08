@@ -20,6 +20,8 @@ import type { SearchDegradation } from "./search/port.js";
 type CorpusLanguageStorage = {
   dir: string;
   readAllMemories: () => Promise<MemoryFile[]>;
+  /** Bounded windowed read; when present the sample reads only what it needs. */
+  readMemoriesWindow?: (options: { maxMemories: number }) => Promise<{ memories: MemoryFile[] }>;
   getCorpusScanVersion: () => string;
 };
 
@@ -160,11 +162,51 @@ const CORPUS_SAMPLE_CAP = 500;
 /** Memoized dominant corpus language per storage dir, keyed by corpus scan version. */
 const corpusLanguageCache = new Map<string, { version: string; language: LanguageHint | undefined }>();
 
+/** One in-flight corpus refresh per dir; a second caller during a refresh reuses it. */
+const corpusLanguageRefreshInFlight = new Map<string, Promise<void>>();
+
+/** Read only what the sample needs when the storage offers a bounded windowed read. */
+async function readCorpusLanguageSample(storage: CorpusLanguageStorage): Promise<MemoryFile[]> {
+  if (storage.readMemoriesWindow) {
+    return (await storage.readMemoriesWindow({ maxMemories: CORPUS_SAMPLE_CAP })).memories;
+  }
+  return storage.readAllMemories();
+}
+
+/**
+ * Re-sample the corpus and update the cache for `version`. Failures are
+ * swallowed (the stale entry stays and a later call retries); the single-flight
+ * slot is always released so a failed refresh never wedges the next one.
+ */
+function refreshCorpusLanguage(storage: CorpusLanguageStorage, version: string): Promise<void> {
+  const existing = corpusLanguageRefreshInFlight.get(storage.dir);
+  if (existing) return existing;
+  const refresh = (async () => {
+    try {
+      const memories = await readCorpusLanguageSample(storage);
+      const language = corpusDominantLanguage(
+        memories.slice(0, CORPUS_SAMPLE_CAP).map((memory: MemoryFile) => memory.frontmatter.language),
+      );
+      if (corpusLanguageCache.size > 8) corpusLanguageCache.clear();
+      corpusLanguageCache.set(storage.dir, { version, language });
+    } catch {
+      // A failed sample keeps the stale entry; the next stale call retries.
+    } finally {
+      // Single-flight guarantees the slot can only hold this refresh here.
+      corpusLanguageRefreshInFlight.delete(storage.dir);
+    }
+  })();
+  corpusLanguageRefreshInFlight.set(storage.dir, refresh);
+  return refresh;
+}
+
 /**
  * Dominant corpus language for a storage manager, sampled from the newest
- * frontmatter `language` hints (capped, memoized on the corpus scan version so
- * recurring recalls pay one pass per corpus generation, not per query).
- * Read failures degrade to `undefined` — never break recall.
+ * frontmatter `language` hints. NEVER blocks recall on a corpus read: a fresh
+ * cache entry answers from the cache; a stale or missing entry answers
+ * immediately (the stale language, or `undefined` = plan skipped) while ONE
+ * single-flight refresh per dir re-samples in the background. Read failures
+ * degrade to `undefined` — never break recall.
  */
 export async function dominantCorpusLanguage(
   storage: CorpusLanguageStorage,
@@ -173,13 +215,8 @@ export async function dominantCorpusLanguage(
     const version = storage.getCorpusScanVersion();
     const cached = corpusLanguageCache.get(storage.dir);
     if (cached?.version === version) return cached.language;
-    const memories = await storage.readAllMemories();
-    const language = corpusDominantLanguage(
-      memories.slice(0, CORPUS_SAMPLE_CAP).map((memory: MemoryFile) => memory.frontmatter.language),
-    );
-    if (corpusLanguageCache.size > 8) corpusLanguageCache.clear();
-    corpusLanguageCache.set(storage.dir, { version, language });
-    return language;
+    void refreshCorpusLanguage(storage, version);
+    return cached?.language;
   } catch {
     return undefined;
   }

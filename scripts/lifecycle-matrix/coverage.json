@@ -113,6 +113,7 @@
     "packages/remnic-core/src/orchestration/recall-internal.ts",
     "packages/remnic-core/src/orchestration/recall-introspection.ts",
     "packages/remnic-core/src/orchestration/recall-profile-storage.ts",
+    "packages/remnic-core/src/orchestration/recall-qmd-phase-waits.ts",
     "packages/remnic-core/src/orchestration/recall-recognition-index.ts",
     "packages/remnic-core/src/orchestration/recall-recognition-search.ts",
     "packages/remnic-core/src/orchestration/recall-rerank-coordinator.ts",
@@ -329,7 +330,8 @@
     "packages/remnic-core/src/orchestration/extraction-task-queueing.ts": "extraction-lifecycle",
     "packages/remnic-core/src/storage/drain-claim-totals.ts": "extraction-lifecycle",
     "packages/remnic-core/src/storage/links-frontmatter.ts": "extraction-lifecycle",
-    "packages/remnic-core/src/storage/buffer-drain-inbox.ts": "extraction-lifecycle"
+    "packages/remnic-core/src/storage/buffer-drain-inbox.ts": "extraction-lifecycle",
+    "packages/remnic-core/src/orchestration/recall-qmd-phase-waits.ts": "recall-budget"
   },
   "grandfathered": [
     "packages/remnic-core/src/lifecycle.ts",
