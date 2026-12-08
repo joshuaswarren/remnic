@@ -2142,7 +2142,35 @@ export class QmdClient implements SearchBackend {
       }
 
       if (usesModels) watch = this.watchDaemonCall(this.daemonSession);
-      const result = await this.daemonSession.callTool("query", args, this.daemonTimeoutMs, signal);
+      // Hedge (#3752): a model-backed query still running at the slow-query
+      // mark is queued behind a busy embedding/rerank backend, and it can hold
+      // recall up to the daemon timeout. Abandon it there and answer with the
+      // lex-only plan, which needs no model. Siblings already degrade from
+      // that mark (shouldDegradeDaemonSearch); this bounds the call itself.
+      let hedged = false;
+      const hybridAbort = new AbortController();
+      const hedgeTimer = usesModels
+        ? setTimeout(() => {
+            hedged = true;
+            hybridAbort.abort();
+          }, this.daemonSlowQueryMs)
+        : undefined;
+      let result: unknown;
+      try {
+        result = await this.daemonSession.callTool(
+          "query",
+          args,
+          this.daemonTimeoutMs,
+          signal ? AbortSignal.any([signal, hybridAbort.signal]) : hybridAbort.signal,
+        );
+      } catch (err) {
+        if (!hedged || signal?.aborted) throw err;
+        this.markDaemonCongested(performance.now() - startedAtMs, "slow query");
+        const lex = await this.bm25SearchViaDaemon(query, collection, maxResults, signal, options);
+        return lex === null ? null : { results: lex, degraded: true };
+      } finally {
+        clearTimeout(hedgeTimer);
+      }
       const durationMs = performance.now() - startedAtMs;
 
       if (this.slowLog?.enabled && durationMs >= this.slowLog.thresholdMs) {
