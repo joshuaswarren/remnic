@@ -1693,6 +1693,7 @@ export function parseConfig(
     qmdSearchStrategy: parseQmdSearchStrategy(cfg.qmdSearchStrategy),
     qmdSubprocessStrategy: parseQmdSubprocessStrategy(cfg.qmdSubprocessStrategy),
     qmdDaemonTimeoutMs: parseQmdDaemonTimeoutMs(cfg.qmdDaemonTimeoutMs),
+    qmdDaemonSlowHybridHedgeEnabled: coerceBooleanLike(cfg.qmdDaemonSlowHybridHedgeEnabled) ?? false,
     qmdIndexName: parseOptionalNonEmptyString(cfg.qmdIndexName),
     qmdForceCpu: coerceBooleanLike(cfg.qmdForceCpu) ?? false,
     qmdGpuBackend: parseQmdGpuBackend(cfg.qmdGpuBackend),

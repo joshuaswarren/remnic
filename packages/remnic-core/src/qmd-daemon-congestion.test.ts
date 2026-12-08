@@ -48,6 +48,7 @@ type CongestionInternals = {
   daemonCongestionWindowMs: number;
   daemonSession: QmdDaemonSession;
   qmdCapabilities: Record<string, boolean>;
+  daemonSlowHybridHedge: boolean;
 };
 
 interface CapturedCall {
@@ -471,6 +472,7 @@ test("a hybrid query still running at the slow mark is abandoned and answered le
       });
     });
   });
+  internals.daemonSlowHybridHedge = true;
 
   const results = await client.search("stuck hybrid", "memories", 3);
   assert.equal(hybridAborted, true, "the stuck hybrid call is cancelled at the slow mark");
@@ -482,6 +484,19 @@ test("a hybrid query still running at the slow mark is abandoned and answered le
 
   await client.search("next query", "memories", 3);
   assert.deepEqual(legTypes(calls[2]!), ["lex"]);
+});
+
+test("with the hedge off (default), a slow hybrid query still returns its own results", async () => {
+  const calls: CapturedCall[] = [];
+  const { client } = makeClient(async (name, args, _timeout, signal) => {
+    calls.push({ name, args });
+    await sleep(80, undefined, { signal }); // past the 50 ms slow mark; a hedge would abort it
+    return mcpOk([{ path: "hybrid.md" }]);
+  });
+  const results = await client.search("slow but healthy", "memories", 3);
+  assert.deepEqual(results.map((r) => r.path), ["hybrid.md"]);
+  assert.equal(calls.length, 1, "no lex fallback call");
+  assert.deepEqual(legTypes(calls[0]!), ["lex", "vec", "hyde"]);
 });
 
 test("a caller abort during a slow hybrid query still rejects instead of hedging", async () => {

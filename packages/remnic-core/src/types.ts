@@ -804,6 +804,8 @@ export interface PluginConfig
   qmdSearchStrategy: "hybrid" | "lex-vec" | "lex";
   qmdSubprocessStrategy: "query" | "search";
   qmdDaemonTimeoutMs: number;
+  /** Opt-in (#3752): answer lex-only when a model-backed daemon query passes the slow mark. */
+  qmdDaemonSlowHybridHedgeEnabled: boolean;
   qmdIndexName?: string;
   qmdForceCpu: boolean;
   qmdGpuBackend?: "auto" | "metal" | "cuda" | "vulkan" | "false";

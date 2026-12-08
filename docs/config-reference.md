@@ -394,6 +394,7 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 | `qmdChunkStrategy` | `auto` | QMD chunk strategy to forward when the installed QMD supports it (`auto` or `regex`) |
 | `qmdCandidateLimit` | `(none)` | Optional QMD candidate limit forwarded to supported QMD query paths |
 | `qmdQueryRerankEnabled` | `true` | Set `false` to ask QMD to skip its built-in rerank step when supported |
+| `qmdDaemonSlowHybridHedgeEnabled` | `false` | Opt-in (alpha, #3752). Cancel a daemon query that uses models and is still running at the 10 s slow-query mark, and answer with the lex-only plan. For GPU hosts that other workloads share; leave off on CPU-only models. See [search backends](search-backends.md). |
 | `qmdIndexName` | `(none)` | Optional QMD named index forwarded as `qmd --index <name> ...` when QMD 2.5+ supports named index selection. Leave unset during upgrades unless existing QMD data is already in that named index; QMD's default data lives in `~/.cache/qmd/index.sqlite`, and changing this can point Remnic at an empty DB. |
 | `qmdForceCpu` | `false` | Set `QMD_FORCE_CPU=1` for QMD child processes to bypass GPU probing |
 | `qmdGpuBackend` | `(none)` | Optional `QMD_LLAMA_GPU` override (`auto`, `metal`, `cuda`, `vulkan`, or `false`) |

@@ -78,6 +78,8 @@ export interface QmdClientOptions {
   qmdFallbackPaths?: string[];
   /** Per-call daemon search timeout in ms; default 60000. Issue #1335/#3098. */
   qmdDaemonTimeoutMs?: number;
+  /** Opt-in (#3752): cancel a model-backed daemon query at the slow mark and answer lex-only. */
+  qmdDaemonSlowHybridHedgeEnabled?: boolean;
 }
 
 export type QmdVersionTuple = [number, number, number];
@@ -929,6 +931,7 @@ export class QmdClient implements SearchBackend {
   private readonly qmdFallbackPaths: string[];
   private readonly qmdStrictPath: boolean;
   private readonly daemonTimeoutMs: number;
+  private daemonSlowHybridHedge = false;
   private readonly qmdRuntimeEnv: QmdRuntimeEnv;
   private qmdPathSource: "auto-path" | "auto-fallback" | "configured" = "auto-path";
   private cliVersion: string | null = null;
@@ -1003,6 +1006,7 @@ export class QmdClient implements SearchBackend {
       typeof opts?.qmdDaemonTimeoutMs === "number" && Number.isFinite(opts.qmdDaemonTimeoutMs)
         ? Math.max(1_000, Math.floor(opts.qmdDaemonTimeoutMs))
         : QMD_DAEMON_TIMEOUT_MS;
+    this.daemonSlowHybridHedge = opts?.qmdDaemonSlowHybridHedgeEnabled === true;
     this.qmdRuntimeEnv = this.buildRuntimeEnv(opts);
     if (this.configuredQmdPath) {
       this.qmdPath = this.configuredQmdPath;
@@ -2142,14 +2146,14 @@ export class QmdClient implements SearchBackend {
       }
 
       if (usesModels) watch = this.watchDaemonCall(this.daemonSession);
-      // Hedge (#3752): a model-backed query still running at the slow-query
-      // mark is queued behind a busy embedding/rerank backend, and it can hold
-      // recall up to the daemon timeout. Abandon it there and answer with the
-      // lex-only plan, which needs no model. Siblings already degrade from
-      // that mark (shouldDegradeDaemonSearch); this bounds the call itself.
+      // Opt-in hedge (#3752): a model-backed query still running at the
+      // slow-query mark is cancelled there and answered with the lex-only plan,
+      // so a busy embedding/rerank backend cannot hold recall up to the daemon
+      // timeout. Off by default: a slow hybrid query is normal on CPU-only
+      // models, and BM25-only trade-offs stay opt-in (issue #1335).
       let hedged = false;
       const hybridAbort = new AbortController();
-      const hedgeTimer = usesModels
+      const hedgeTimer = usesModels && this.daemonSlowHybridHedge
         ? setTimeout(() => {
             hedged = true;
             hybridAbort.abort();
