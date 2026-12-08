@@ -377,7 +377,7 @@ export function buildHourlySummaryCronJob(
         cfg.hourlySummaryIntervalHours > 1
           ? `${opts.minute} */${cfg.hourlySummaryIntervalHours} * * *`
           : `${opts.minute} * * * *`,
-      tz: "America/Chicago",
+      tz: "Etc/GMT+6",
     },
     sessionTarget: "isolated",
     wakeMode: "now",
