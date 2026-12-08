@@ -517,6 +517,27 @@ test("a caller abort during a slow hybrid query still rejects instead of hedging
   assert.equal(calls.length, 1, "no lex fallback after the caller left");
 });
 
+test("the hedge's lex-only plan reuses the caller's explicit lex entries", async () => {
+  const calls: CapturedCall[] = [];
+  const { client, internals } = makeClient((name, args, _timeout, signal) => {
+    calls.push({ name, args });
+    if (calls.length > 1) return Promise.resolve(mcpOk([{ path: "lex.md" }]));
+    return new Promise<McpToolResult>((_resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    });
+  });
+  internals.daemonSlowHybridHedge = true;
+
+  await client.search("deployment", "memories", 3, {
+    structuredSearches: [
+      { type: "lex", query: "ZX-417" },
+      { type: "vec", query: "deployment incident" },
+    ],
+  });
+  assert.deepEqual(calls[1]!.args.searches, [{ type: "lex", query: "ZX-417" }]);
+  assert.equal(calls[1]!.args.rerank, false);
+});
+
 test("vector search serves the lex leg while the congestion window is open", async () => {
   const calls: CapturedCall[] = [];
   const { client, internals } = makeClient(async (name, args) => {

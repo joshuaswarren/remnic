@@ -2232,10 +2232,14 @@ export class QmdClient implements SearchBackend {
     try {
       let result: unknown;
       if (v2) {
-        // QMD v2: no `search` tool — use `query` with lex-only sub-query.
-        // No `collections` arg means a global (all-collections) search.
+        // QMD v2: no `search` tool — use `query` with lex-only sub-queries:
+        // the caller's explicit lex entries, else the outer query. No
+        // `collections` arg means a global (all-collections) search.
+        const explicitLex = normalizeStructuredSearches(options?.structuredSearches).filter(
+          ({ type }) => type === "lex",
+        );
         const args: DaemonSearchToolArgs = {
-          searches: [{ type: "lex", query }],
+          searches: explicitLex.length > 0 ? explicitLex : [{ type: "lex", query }],
           limit: maxResults,
         };
         if (collection) {
