@@ -201,9 +201,12 @@ export async function runBufferDrain(argv: readonly string[], deps: BufferDrainD
 
   if (options.foldInboxes) {
     try {
-      const folded = await storage.bufferDrainClaims().foldAllInboxes();
+      const { folded, failed } = await storage.bufferDrainClaims().foldAllInboxes();
       deps.stdout(`Folded ${folded} claim inbox(es) into their claim files.`);
-      return 0;
+      for (const { inbox, error } of failed) {
+        deps.stderr(`remnic buffer drain: fold skipped ${inbox}: ${error}`);
+      }
+      return failed.length > 0 ? 1 : 0;
     } catch (err) {
       deps.stderr(`remnic buffer drain: fold failed: ${err instanceof Error ? err.message : String(err)}`);
       return 1;

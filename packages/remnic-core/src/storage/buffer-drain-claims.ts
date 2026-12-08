@@ -26,7 +26,13 @@
  *                               `foldedRecords`, and only then deletes the
  *                               inbox, so a kill between the two replays
  *                               nothing. A torn last line is skipped: its
- *                               owner never saw the append succeed.
+ *                               owner never saw the append succeed. A hand-in
+ *                               whose inbox grew past `INBOX_COMPACTION_BYTES`
+ *                               folds it first (same fold, under the lock the
+ *                               hand-in already holds), so the inbox stays
+ *                               bounded and reads stay streamed line by line
+ *                               — never one string (a 749 MB inbox is past
+ *                               V8's string limit and unreadable whole).
  *   s-<sha256(key)>.json.count  cached { pending, drained, oldestTurnAt? }
  *                               turn counts of the body (oldestTurnAt added by
  *                               #3442; absent in older sidecars), valid while
@@ -63,6 +69,7 @@ import path from "node:path";
 
 import { bufferSessionFileName, type BufferFileIo } from "./buffer-session-files.js";
 import { HandInMemo } from "./buffer-drain-handin-memo.js";
+import { INBOX_LISTING_PARSE_LIMIT, INBOX_SUFFIX, INBOX_UNREADABLE_BYTES, readInboxRecords, type InboxRecord } from "./buffer-drain-inbox.js";
 import { readDrainClaimTotals, type DrainClaimTotals } from "./drain-claim-totals.js";
 import { bufferTurnIdentityKey, subtractBufferTurns, type DrainedTurnSets } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
@@ -115,12 +122,6 @@ export interface DrainClaimFile {
    * records that are already in the body; readers skip exactly these ids.
    */
   foldedRecords?: string[];
-}
-
-/** One hand-in appended to the claim's inbox by a live buffer owner. */
-interface InboxRecord {
-  id: string;
-  entry: BufferEntryState;
 }
 
 /** A claim's turn counts, cached beside the body so listings never parse it. */
@@ -350,46 +351,6 @@ function parseBody(raw: string): DrainClaimFile | null {
   return claim;
 }
 
-const inboxRecordSchema = z.object({
-  id: z.string().min(1),
-  turns: z.array(z.unknown()),
-  retainedTurns: z.array(z.unknown()).optional(),
-  lastExtractionAt: z.string().nullable().optional(),
-  extractionCount: z.number().optional(),
-});
-
-/**
- * Parse an inbox file: one JSON record per line. A record that does not parse
- * (a torn tail from a kill mid-append) is skipped: its owner never saw the
- * append succeed and keeps the save pending. Records are newline-PREFIXED, so
- * a torn tail can never fuse with the next record.
- */
-function parseInbox(raw: string): InboxRecord[] {
-  const records: InboxRecord[] = [];
-  for (const line of raw.split("\n")) {
-    if (line.length === 0) continue;
-    let record: z.infer<typeof inboxRecordSchema>;
-    try {
-      record = inboxRecordSchema.parse(JSON.parse(line));
-    } catch {
-      continue;
-    }
-    // SAFETY: the inbox is written only by mergeIntoClaim from a BufferEntryState, same boundary as claim bodies.
-    const turns = record.turns as BufferTurn[];
-    const entry: BufferEntryState = {
-      turns,
-      lastExtractionAt: record.lastExtractionAt ?? null,
-      extractionCount: Number.isFinite(record.extractionCount) ? Number(record.extractionCount) : 0,
-    };
-    if (record.retainedTurns) {
-      // SAFETY: same boundary as the turns above.
-      entry.retainedTurns = record.retainedTurns as BufferTurn[];
-    }
-    records.push({ id: record.id, entry });
-  }
-  return records;
-}
-
 function pendingTurns(entry: BufferEntryState): number {
   return entry.turns.length + (entry.retainedTurns?.length ?? 0);
 }
@@ -446,15 +407,17 @@ function leaseBelongsToProcess(lease: DrainLease | null, ownerId: string): boole
 }
 
 
-/** Hand-in log beside a claim body; `.jsonl`, so claim-directory scans (`.json`) never mistake it for a claim. */
-const INBOX_SUFFIX = ".inbox.jsonl";
 /** Cached turn counts beside a claim body (see `ClaimSummary`). */
 const COUNT_SUFFIX = ".count";
-/** Above this, a listing does not parse an inbox while the body still has pending turns (COS-666i). */
-const INBOX_LISTING_PARSE_LIMIT = 1_048_576;
-/** Node cannot build a string longer than this; an inbox this big can never be read. */
-// shortcut: counts bytes, so a multi-byte-heavy inbox just over this is skipped though readable; fold it by hand then.
-const INBOX_UNREADABLE_BYTES = 0x1fffffe8;
+/**
+ * A hand-in compacts (folds) the inbox into the claim body once it grows past
+ * this, so no inbox can approach V8's string limit again: the fold runs under
+ * the claim lock we already hold, the body rewrite is the same one the
+ * drainer's progress write does, and the next hand-in is a delta again (the
+ * memo is re-stamped). Bounded above by one whole-entry record per daemon
+ * restart plus this; the drainer's fold stays proportional to the bound.
+ */
+const INBOX_COMPACTION_BYTES = 8 * 1_048_576;
 
 /** Claim bodies `listPage` may read per requested entry: bounds one scan's
  *  I/O even when the directory is mostly empty tombstones. */
@@ -470,12 +433,18 @@ export class BufferDrainClaims {
     deps: {
       /** Scan seam for tests; production keeps `readDrainClaimTotals`. */
       readTotals?: (dir: string, opts: { maxClaims?: number }) => Promise<DrainClaimTotals>;
+      /** Inbox size that triggers a hand-in compaction; production keeps `INBOX_COMPACTION_BYTES`. */
+      compactionBytes?: number;
     } = {},
   ) {
     this.readTotals = deps.readTotals ?? readDrainClaimTotals;
+    this.compactionBytes = deps.compactionBytes ?? INBOX_COMPACTION_BYTES;
   }
 
   private readonly handIns = new HandInMemo();
+
+  /** Inbox size that triggers a hand-in compaction (see `INBOX_COMPACTION_BYTES`). */
+  private readonly compactionBytes: number;
 
   /** Last `claimTotals` scan; the /health path polls per request (#3442). */
   private totalsCache: { atMs: number; totals: DrainClaimTotals } | null = null;
@@ -556,14 +525,14 @@ export class BufferDrainClaims {
   }
 
   /**
-   * Every inbox record, oldest first. Only "no inbox" reads as empty: any
-   * other failure (a locked or undecryptable store) propagates, because a
-   * compaction that mistook an unreadable inbox for an empty one would delete
-   * the handed-in turns.
+   * Every inbox record, oldest first, streamed line by line (never one
+   * string). Only "no inbox" reads as empty: any other failure (a locked or
+   * undecryptable store) propagates, because a compaction that mistook an
+   * unreadable inbox for an empty one would delete the handed-in turns.
    */
   private async readInbox(key: string): Promise<InboxRecord[]> {
     try {
-      return parseInbox(await this.io.read(this.inboxFor(key)));
+      return await readInboxRecords(this.io, this.inboxFor(key));
     } catch (err) {
       if (isErrnoCode(err, "ENOENT")) return [];
       throw err;
@@ -785,6 +754,15 @@ export class BufferDrainClaims {
     }
   }
 
+  /** Inbox byte size (0 when absent, -1 when unreadable), for the compaction bound. */
+  private async inboxBytes(key: string): Promise<number> {
+    try {
+      return (await stat(this.inboxFor(key))).size;
+    } catch (err) {
+      return isErrnoCode(err, "ENOENT") ? 0 : -1;
+    }
+  }
+
   /**
    * Hand a live owner's in-memory entry to the claim (the path a buffer owner
    * takes instead of persisting a claimed session): ONE append to the inbox,
@@ -804,6 +782,26 @@ export class BufferDrainClaims {
       // The claim vanished (acked between the isClaimed check and now):
       // nothing to hand over; the drain already owns everything.
       if (!this.isClaimed(key)) return;
+      // An inbox past the bound folds into the body here, inside the claim
+      // lock we already hold: the inbox cannot grow without limit, readers
+      // (the drainer's fold) never parse more than the bound, and no inbox
+      // can reach V8's string limit again (wFN 2026-12-08). The memo is
+      // re-stamped because the body now holds exactly what the inbox held.
+      const stampBefore = await this.handInStamp(key);
+      if (await this.inboxBytes(key) >= this.compactionBytes) {
+        const folded = await this.readFolded(key);
+        if (folded === null) {
+          // Orphan inbox (its claim body is gone): nothing to fold; leave the
+          // file for the re-claim path to clear, like a crash between deletes.
+        } else if (folded.consumed.length > 0) {
+          await this.writeClaimBody(key, folded.claim, folded.consumed);
+        } else {
+          // Only torn/unparsable records: deleting them loses nothing (their
+          // owners keep the saves pending), and it unblocks the bound.
+          await unlink(this.inboxFor(key)).catch(() => {});
+        }
+        this.handIns.restamp(key, stampBefore, await this.handInStamp(key));
+      }
       // Leading newline: a torn tail from a kill mid-append ends at this
       // record's newline instead of fusing into it.
       const plan = this.handIns.plan(key, await this.handInStamp(key), incoming);
@@ -1125,40 +1123,46 @@ export class BufferDrainClaims {
 
   /**
    * Rollback helper: fold every claim's inbox into its body and delete the
-   * inboxes, so a build that predates the inbox (it never reads one) sees every
-   * handed-in turn. Run it with the daemon stopped, BEFORE downgrading; the
-   * same fold is what compaction does, so it is safe to run on a live store.
-   * Returns how many inboxes were folded.
+   * inboxes, so a build that predates the inbox (it never reads an inbox) sees
+   * every handed-in turn. Run it with the daemon stopped, BEFORE downgrading;
+   * the same fold is what compaction does, so it is safe to run on a live
+   * store. One bad claim (busy lock, unreadable inbox) never aborts the run:
+   * its name and error are returned in `failed` while the rest still fold.
    */
-  async foldAllInboxes(): Promise<number> {
+  async foldAllInboxes(): Promise<{ folded: number; failed: { inbox: string; error: string }[] }> {
     let names: string[];
     try {
       names = (await readdir(this.dir)).filter((name) => name.endsWith(INBOX_SUFFIX));
     } catch (err) {
-      if (isErrnoCode(err, "ENOENT")) return 0;
+      if (isErrnoCode(err, "ENOENT")) return { folded: 0, failed: [] };
       throw err;
     }
     let folded = 0;
+    const failed: { inbox: string; error: string }[] = [];
     for (const name of names) {
       const claim = await this.readClaimBodyByName(name.slice(0, -INBOX_SUFFIX.length));
       if (!claim) continue;
-      folded += await withHeldFileLock(
-        this.lockFileFor(claim.key),
-        { staleMs: CLAIM_LOCK_STALE_MS, maxWaitMs: CLAIM_LOCK_MAX_WAIT_MS },
-        async (acquired) => {
-          if (!acquired) throw new Error(`buffer drain claim for ${claim.key} is busy; its inbox was not folded`);
-          const current = await this.readFolded(claim.key);
-          if (!current) return 0;
-          if (current.consumed.length === 0) {
-            await unlink(this.inboxFor(claim.key)).catch(() => {});
-            return 0;
-          }
-          await this.writeClaimBody(claim.key, current.claim, current.consumed);
-          return 1;
-        },
-      );
+      try {
+        folded += await withHeldFileLock(
+          this.lockFileFor(claim.key),
+          { staleMs: CLAIM_LOCK_STALE_MS, maxWaitMs: CLAIM_LOCK_MAX_WAIT_MS },
+          async (acquired) => {
+            if (!acquired) throw new Error(`buffer drain claim for ${claim.key} is busy; its inbox was not folded`);
+            const current = await this.readFolded(claim.key);
+            if (!current) return 0;
+            if (current.consumed.length === 0) {
+              await unlink(this.inboxFor(claim.key)).catch(() => {});
+              return 0;
+            }
+            await this.writeClaimBody(claim.key, current.claim, current.consumed);
+            return 1;
+          },
+        );
+      } catch (err) {
+        failed.push({ inbox: name, error: err instanceof Error ? err.message : String(err) });
+      }
     }
-    return folded;
+    return { folded, failed };
   }
 
   private async readClaimBodyByName(name: string): Promise<DrainClaimFile | null> {
