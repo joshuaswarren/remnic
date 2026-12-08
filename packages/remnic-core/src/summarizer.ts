@@ -138,11 +138,12 @@ function tzOffsetMinutes(atMs: number, timeZone: string): number {
     minute: "2-digit",
     second: "2-digit",
   }).formatToParts(atMs);
-  const get = (type: string): number => {
-    const raw = parts.find((part) => part.type === type)?.value ?? "0";
-    return Number(raw === "24" ? "0" : raw);
-  };
-  const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"));
+  const value = Object.fromEntries(parts.map((part) => [part.type, part.value])) as Record<string, string>;
+  // Only the hour component can be "24" (midnight representation) — a
+  // minute or second of 24 is a real value, and zeroing it here would
+  // corrupt the offset by the sub-minute remainder (review).
+  const hour = value.hour === "24" ? "0" : value.hour;
+  const asUtc = Date.UTC(Number(value.year), Number(value.month) - 1, Number(value.day), Number(hour), Number(value.minute), Number(value.second));
   return (asUtc - atMs) / 60_000;
 }
 

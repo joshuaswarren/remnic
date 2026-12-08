@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { floorToHourInTz } from "./summarizer.js";
 import { parseConfig } from "./config.js";
 import type { LocalLlmChatCompletionOptions } from "./local-llm-helpers.js";
 import type { LocalLlmClient } from "./local-llm.js";
@@ -103,6 +104,19 @@ async function withTempDir(run: (memoryDir: string) => Promise<void>): Promise<v
 }
 
 const SESSION = "sess-summary-cadence";
+
+test("floorToHourInTz: sub-minute remainders do not leak into the floored instant", () => {
+  // codex review: a run at :05:24 must floor to :00:00 — the tz offset math
+  // used to absorb the 24-second remainder and return 10:00:24.
+  assert.equal(
+    floorToHourInTz(Date.parse("2026-12-08T10:05:24.000Z"), "Etc/GMT+6"),
+    Date.parse("2026-12-08T10:00:00.000Z"),
+  );
+  assert.equal(
+    floorToHourInTz(Date.parse("2026-12-08T10:00:00.000Z"), "Etc/GMT+6"),
+    Date.parse("2026-12-08T10:00:00.000Z"),
+  );
+});
 
 test("hourly summary cadence: a 4h interval covers the whole 4h window", async () => {
   quietLogger();
