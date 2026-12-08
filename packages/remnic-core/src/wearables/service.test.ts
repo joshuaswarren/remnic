@@ -1808,7 +1808,7 @@ test("sync rethrows abort errors instead of consuming them as source failures", 
     });
     // stop() cancellation must surface as an abort, not a provider
     // failure — the scheduler's stopped guard relies on the rethrow.
-    await assert.rejects(service.sync({ date: "2026-06-10" }), (err: unknown) =>
+    await assert.rejects(service.sync({ date: "2026-06-10" }), (err: Error) =>
       isAbortError(err),
     );
   } finally {
