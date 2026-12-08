@@ -1400,10 +1400,11 @@ const pluginDefinition = {
     // when the host did not pass an entry (#3612/#3613). api.config carries
     // the same operator-authored entry the file holds — slot → preferred →
     // canonical → legacy resolution is shared with the file loader (#403).
-    const gatewayEntryConfig = resolveRemnicOpenClawPluginEntry(
+    const gatewayPluginEntry = resolveRemnicOpenClawPluginEntry(
       api.config,
       serviceId,
-    )?.["config"];
+    );
+    const gatewayEntryConfig = gatewayPluginEntry?.["config"];
     const fileConfig = isRecordLike(gatewayEntryConfig)
       ? gatewayEntryConfig
       : loadPluginConfigFromFile(serviceId);
@@ -1458,14 +1459,15 @@ const pluginDefinition = {
     log.debug(
       `init llm routing (modelSource=${cfg.modelSource}, localLlmEnabled=${cfg.localLlmEnabled}${cfg.localLlmFastEnabled ? `, fastLlm=${cfg.localLlmFastModel || "(primary)"}` : ""})`,
     );
-    // api.config is the authoritative snapshot when the gateway passed one
-    // (#3612/#3613). openclaw.json still loads as the per-field fallback layer:
-    // a gateway snapshot that carries no entry for a plugin (e.g. the bundled
-    // active-memory check) cannot suppress that plugin's operator-authored
-    // file config, so the check reads the file for the fields the snapshot
-    // omits while the snapshot stays preferred wherever it has a value.
+    // api.config is the authoritative snapshot when the gateway passed this
+    // plugin's entry (#3612/#3613) — register() does not touch openclaw.json
+    // at all then. A snapshot that resolves no Remnic entry (e.g. a bare
+    // {plugins:{}}) did not carry the operator-authored config, so
+    // openclaw.json still loads as the per-field fallback layer and a
+    // file-backed bundled active-memory declaration keeps suppressing.
     const gatewayRawRuntimeConfig = isRecordLike(api.config) ? api.config : undefined;
-    const fileBackedRawRuntimeConfig = loadRawConfigFromFile();
+    const fileBackedRawRuntimeConfig =
+      gatewayPluginEntry !== undefined ? undefined : loadRawConfigFromFile();
     const rawRuntimeConfig = gatewayRawRuntimeConfig ?? fileBackedRawRuntimeConfig;
     const slotValidationMode = validateSlotSelection({
       pluginId: serviceId,
