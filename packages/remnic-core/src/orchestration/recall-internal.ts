@@ -126,7 +126,7 @@ import type { RecallInternalDeps } from "./recall-internal-deps.js";
 import { appendEpisodicContextSection } from "./episodic-context-section.js";
 import { resolveCompositeProfileStorage } from "./recall-profile-storage.js";
 import { fetchQmdMemoryResultsWithRecognitionSwap } from "./recall-recognition-search.js";
-import { createQmdPhaseWaits, logSlowQmdPhaseWaits, type QmdPhaseWaits } from "./recall-qmd-phase-waits.js";
+import { createQmdPhaseWaits, logSlowQmdPhaseWaits, timedQmdPhaseWait, type QmdPhaseWaits } from "./recall-qmd-phase-waits.js";
 
 export class RecallInternalCoordinator {
   private readonly securityCapabilities: SecurityCapabilitySet;
@@ -1900,14 +1900,6 @@ export class RecallInternalCoordinator {
     // Per-await wait times for the slow-phase log (0 = the await never ran).
     const qmdPhaseStartMs = Date.now();
     const qmdPhaseWaits = createQmdPhaseWaits();
-    const qmdTimed = async <T>(key: keyof QmdPhaseWaits, pending: Promise<T>): Promise<T> => {
-      const startMs = Date.now();
-      try {
-        return await pending;
-      } finally {
-        qmdPhaseWaits[key] = Date.now() - startMs;
-      }
-    };
     const qmdPromise = observeEnrichmentPromise(
       (async (): Promise<QmdPhaseResult> => {
         const t0 = Date.now();
@@ -1963,7 +1955,7 @@ export class RecallInternalCoordinator {
         );
         const staleQmdFallback =
           cachedQmd?.source === "stale" ? cachedQmd : null;
-        const queryAwarePrefilter = await qmdTimed("prefilter", queryAwarePrefilterPromise);
+        const queryAwarePrefilter = await timedQmdPhaseWait(qmdPhaseWaits, "prefilter", queryAwarePrefilterPromise);
         const queryAwarePrefilterIsEmpty =
           queryAwarePrefilter.candidatePaths?.size === 0;
         const emptyQueryAwareQmdResult: Exclude<QmdPhaseResult, null> = {
@@ -1988,7 +1980,7 @@ export class RecallInternalCoordinator {
           }
           return cachedQmd.value;
         }
-        const crossScriptPlan = await qmdTimed("crossScript", crossScriptPlanPromise);
+        const crossScriptPlan = await timedQmdPhaseWait(qmdPhaseWaits, "crossScript", crossScriptPlanPromise);
         if (crossScriptPlan?.degradation) {
           backendDegradations.push(crossScriptPlan.degradation);
         }
@@ -2030,7 +2022,7 @@ export class RecallInternalCoordinator {
             return null;
           }
           this.deps.lastQmdReprobeAtMs = now;
-          const reprobed = await qmdTimed("probe", this.deps.qmd.probe());
+          const reprobed = await timedQmdPhaseWait(qmdPhaseWaits, "probe", this.deps.qmd.probe());
           if (!reprobed) {
             if (staleQmdFallback) {
               recordRecallSectionMetric({
@@ -2110,7 +2102,8 @@ export class RecallInternalCoordinator {
 
         try {
           const filteredResults =
-            await qmdTimed(
+            await timedQmdPhaseWait(
+              qmdPhaseWaits,
               "fetch",
               fetchQmdMemoryResultsWithRecognitionSwap(
               this.deps,
@@ -2147,7 +2140,7 @@ export class RecallInternalCoordinator {
           if (caps.parallelRetrieval && specializedAgentPromise) {
             try {
               const [directResults, temporalResults] =
-                await qmdTimed("agents", specializedAgentPromise);
+                await timedQmdPhaseWait(qmdPhaseWaits, "agents", specializedAgentPromise);
               if (filteredResults.length > 0) {
                 const w = this.deps.config.parallelAgentWeights;
                 maxSpecializedScore = Math.max(

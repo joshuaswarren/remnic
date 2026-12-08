@@ -53,7 +53,6 @@ test("same-script query does not degrade", () => {
 // (issue context: a large production store made the per-recall
 // readAllMemories take tens of seconds). A stale cache entry answers
 // immediately while ONE single-flight background refresh re-samples.
-
 // ──────────────────────────────────────────────────────────────────────────
 
 function makeMemoryWithLanguage(language: string | undefined): MemoryFile {
