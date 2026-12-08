@@ -28,7 +28,9 @@ interface FakeStore {
   corpus: MemoryFile[];
   reads: number;
   gate: Promise<void> | null;
+  statusVersion: number;
   hotCacheKeyId(): string;
+  getMemoryStatusVersion(): number;
   readAllMemories(): Promise<MemoryFile[]>;
 }
 
@@ -39,8 +41,12 @@ function fakeStore(dir: string, corpus: MemoryFile[], keyId = ""): FakeStore {
     corpus,
     reads: 0,
     gate: null,
+    statusVersion: 0,
     hotCacheKeyId() {
       return this.keyId;
+    },
+    getMemoryStatusVersion() {
+      return this.statusVersion;
     },
     async readAllMemories() {
       this.reads += 1;
@@ -95,6 +101,15 @@ test("a failed background rebuild keeps the previous preferences and retries on 
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(statements(await readConsolidatedPreferences([store], {}, later)), statements(before));
   assert.equal(store.reads, 3, "the second stale read retries the rebuild");
+});
+
+test("a deletion or status change rebuilds before answering, so a removed preference never comes back", async () => {
+  const store = fakeStore("/prefs-status", [memory("The user likes React for dashboards.")]);
+  assert.equal((await readConsolidatedPreferences([store], {}, Date.now())).length, 1);
+  store.corpus = [];
+  store.statusVersion += 1;
+  assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
+  assert.equal(store.reads, 2);
 });
 
 test("a different secure-store key identity never receives another key's preferences", async () => {

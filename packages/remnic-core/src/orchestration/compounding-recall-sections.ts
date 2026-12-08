@@ -136,11 +136,15 @@ export async function buildIrcPreferencesRecallSection(
 /** Consolidated preferences older than this are rebuilt in the background (#3752). */
 export const PREFERENCE_REFRESH_MS = 5 * 60_000;
 
-type PreferenceStorage = Pick<StorageManager, "dir" | "hotCacheKeyId" | "readAllMemories">;
+type PreferenceStorage = Pick<
+  StorageManager,
+  "dir" | "hotCacheKeyId" | "getMemoryStatusVersion" | "readAllMemories"
+>;
 
 interface PreferenceEntry {
   preferences: ConsolidatedPreference[];
   loadedAt: number;
+  statusVersion: string;
   refresh: Promise<void> | null;
 }
 
@@ -157,10 +161,13 @@ async function consolidateFrom(
 /**
  * Preferences come from the whole corpus but change slowly, and a corpus
  * re-read takes tens of seconds on a large store. Recall waits for the
- * consolidation only the first time; after that it gets the last result at once,
- * and a stale result starts one background rebuild (#3752). The key includes
- * each store's secure-store key identity, so a locked store never receives
- * preferences that another key decrypted.
+ * consolidation only the first time and after a deletion or status change
+ * (the memory-status version moved), so a removed or superseded preference
+ * never reaches a prompt. Otherwise it gets the last result at once, and a
+ * result older than {@link PREFERENCE_REFRESH_MS} starts one background
+ * rebuild for new memories (#3752). The key includes each store's
+ * secure-store key identity, so a locked store never receives preferences
+ * that another key decrypted.
  */
 export async function readConsolidatedPreferences(
   storages: PreferenceStorage[],
@@ -171,10 +178,11 @@ export async function readConsolidatedPreferences(
     storages.map((storage) => [storage.dir, storage.hotCacheKeyId()]),
     options,
   ]);
+  const statusVersion = storages.map((storage) => storage.getMemoryStatusVersion()).join(",");
   const entry = preferencesByKey.get(key);
-  if (!entry) {
+  if (!entry || entry.statusVersion !== statusVersion) {
     const preferences = await consolidateFrom(storages, options);
-    preferencesByKey.set(key, { preferences, loadedAt: Date.now(), refresh: null });
+    preferencesByKey.set(key, { preferences, loadedAt: Date.now(), statusVersion, refresh: null });
     return preferences;
   }
   if (entry.refresh === null && now - entry.loadedAt >= PREFERENCE_REFRESH_MS) {
