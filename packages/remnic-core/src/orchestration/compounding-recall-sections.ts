@@ -138,7 +138,7 @@ export const PREFERENCE_REFRESH_MS = 5 * 60_000;
 
 type PreferenceStorage = Pick<
   StorageManager,
-  "dir" | "hotCacheKeyId" | "getMemoryStatusVersion" | "readAllMemories"
+  "dir" | "hotCacheKeyId" | "isHotCacheEnabled" | "getMemoryStatusVersion" | "readAllMemories"
 >;
 
 interface PreferenceEntry {
@@ -167,13 +167,18 @@ async function consolidateFrom(
  * result older than {@link PREFERENCE_REFRESH_MS} starts one background
  * rebuild for new memories (#3752). The key includes each store's
  * secure-store key identity, so a locked store never receives preferences
- * that another key decrypted.
+ * that another key decrypted. A store with the hot-memories cache turned off
+ * (`hotMemoriesCacheEnabled=false`) keeps the uncached behavior: every recall
+ * reads disk, and nothing is stored.
  */
 export async function readConsolidatedPreferences(
   storages: PreferenceStorage[],
   options: PreferenceConsolidationOptions,
   now: number = Date.now(),
 ): Promise<ConsolidatedPreference[]> {
+  if (storages.some((storage) => !storage.isHotCacheEnabled())) {
+    return consolidateFrom(storages, options);
+  }
   const key = JSON.stringify([
     storages.map((storage) => [storage.dir, storage.hotCacheKeyId()]),
     options,

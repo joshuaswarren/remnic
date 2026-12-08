@@ -29,7 +29,9 @@ interface FakeStore {
   reads: number;
   gate: Promise<void> | null;
   statusVersion: number;
+  hotCache: boolean;
   hotCacheKeyId(): string;
+  isHotCacheEnabled(): boolean;
   getMemoryStatusVersion(): number;
   readAllMemories(): Promise<MemoryFile[]>;
 }
@@ -42,8 +44,12 @@ function fakeStore(dir: string, corpus: MemoryFile[], keyId = ""): FakeStore {
     reads: 0,
     gate: null,
     statusVersion: 0,
+    hotCache: true,
     hotCacheKeyId() {
       return this.keyId;
+    },
+    isHotCacheEnabled() {
+      return this.hotCache;
     },
     getMemoryStatusVersion() {
       return this.statusVersion;
@@ -58,6 +64,20 @@ function fakeStore(dir: string, corpus: MemoryFile[], keyId = ""): FakeStore {
 }
 
 const statements = (prefs: Array<{ statement: string }>): string[] => prefs.map((p) => p.statement);
+
+test("with the hot-memories cache turned off, every recall reads disk and nothing is cached", async () => {
+  const store = fakeStore("/prefs-nocache", [memory("The user likes React for dashboards.")]);
+  store.hotCache = false;
+  assert.equal((await readConsolidatedPreferences([store], {}, Date.now())).length, 1);
+  store.corpus = [];
+  assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
+  assert.equal(store.reads, 2, "each recall reads the corpus");
+
+  store.hotCache = true;
+  store.corpus = [memory("The user likes React for dashboards.")];
+  assert.equal((await readConsolidatedPreferences([store], {}, Date.now())).length, 1);
+  assert.equal(store.reads, 3, "nothing was retained while the cache was off");
+});
 
 test("preferences read the corpus once, then serve the result without another corpus read", async () => {
   const store = fakeStore("/prefs-once", [memory("The user likes React for dashboards.")]);
