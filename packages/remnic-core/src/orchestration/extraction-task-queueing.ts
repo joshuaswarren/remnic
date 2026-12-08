@@ -4,6 +4,7 @@
  * house source-size cap (issue #1995).
  */
 
+import { isPreemptedExtraction } from "../abort-error.js";
 import type { SmartBuffer } from "../buffer.js";
 import { groupTurnsByExtractionScope, scopeProfilePlanIdentity } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
@@ -192,7 +193,11 @@ export function queueBufferedCaptureScopeGroups(
         bufferKey,
         clearMatchingTurns: true,
         preemptable: true,
-      }).catch((err) => log.error(`native trigger extraction failed: ${err}`));
+      }).catch((err) => {
+        // Preemption is expected (queue logs it once at debug), not a failure.
+        if (err instanceof Error && isPreemptedExtraction(err)) return;
+        log.error(`native trigger extraction failed: ${err}`);
+      });
       continue;
     }
     // Accepted groups use ONLY their own pins — no fallback to the
@@ -214,6 +219,11 @@ export function queueBufferedCaptureScopeGroups(
       onTaskSettled: (err) => (err ? reject(err) : resolve()),
     }).catch(reject);
     if (options.onExtractionQueued) options.onExtractionQueued(extraction);
-    else extraction.catch((err) => log.error(`buffered capture extraction failed: ${err}`));
+    else
+      extraction.catch((err) => {
+        // Preemption is expected (queue logs it once at debug), not a failure.
+        if (err instanceof Error && isPreemptedExtraction(err)) return;
+        log.error(`buffered capture extraction failed: ${err}`);
+      });
   }
 }

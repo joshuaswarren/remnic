@@ -1,4 +1,5 @@
 import { isPreemptedExtraction } from "./abort-error.js";
+import { log } from "./logger.js";
 
 type PendingObservePreparation = {
   cancelled: boolean;
@@ -150,8 +151,12 @@ export class PendingObserveExtractionTracker {
       .then(() => {
         if (this.entries.get(key) === entry) this.entries.delete(key);
       })
-      .catch(() => {
+      .catch((err) => {
         if (this.entries.get(key) === entry) this.entries.delete(key);
+        // A force-flush preemption is the EXPECTED outcome (the extraction
+        // queue logs it once at debug), never an error here (#3797).
+        if (err instanceof Error && isPreemptedExtraction(err)) return;
+        log.error(`access-observe background extraction failed: ${err}`);
       });
   }
 

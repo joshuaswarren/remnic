@@ -896,9 +896,8 @@ export class AccessObserveWriteSurface {
         // Track every job immediately, but don't retain cancelled preparation barriers.
         if (!preparationCancelled) {
           ingestOptions.onExtractionQueued = (extraction: Promise<void>) => {
-            extraction.catch((err) => {
-              log.error(`access-observe background extraction failed: ${err}`);
-            });
+            // Rejection logging lives in PendingObserveExtractionTracker.track,
+            // which classifies a force-flush preemption as expected (#3797).
             this.pendingObserveExtractions.track(trackedExtractionKey, extraction);
             extractionQueued = true;
           };
