@@ -311,7 +311,8 @@ export class XMcpClient {
         // rendered to operators); the operator-facing message is authored
         // here so foreign response bodies never pass through (wFD review
         // on PR #3771).
-        const rpcCode = isXObject(rpcError) && rpcError.code !== undefined ? String(rpcError.code) : "unknown";
+        // The JSON-RPC code is vendor data as well: only an integer is rendered.
+        const rpcCode = isXObject(rpcError) && Number.isInteger(rpcError.code) ? String(rpcError.code) : "unknown";
         throw new XMcpError(`X MCP tool call failed with JSON-RPC error ${rpcCode}`, undefined, detail);
       }
       throw new XMcpError("X MCP response carried no message for this request id");

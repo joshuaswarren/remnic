@@ -74,6 +74,26 @@ test("a GraphQL errors array is a backend failure, never an empty result", async
   );
 });
 
+test("only a known GraphQL error code reaches the operator-facing message", async () => {
+  const failWith = (code: string) =>
+    new FirefliesClient({
+      apiKey: "grn_test",
+      // SAFETY: the client only awaits the returned Response.
+      fetchImpl: (async () =>
+        jsonResponse({ errors: [{ message: "vendor text", extensions: { code } }] })) as typeof fetch,
+    }).listTranscripts({ fromDate: "a", toDate: "b" });
+  await assert.rejects(failWith("private diagnostic text"), (err: Error) => {
+    assert.ok(err instanceof FirefliesApiError);
+    assert.equal(err.message, "Fireflies GraphQL error (unknown code)");
+    assert.equal(err.detail, "code private diagnostic text: vendor text");
+    return true;
+  });
+  await assert.rejects(failWith("not_found"), (err: Error) => {
+    assert.equal(err.message, "Fireflies GraphQL error (not_found)");
+    return true;
+  });
+});
+
 test("verifyAuth reports a bad key on HTTP 401", async () => {
   const fetchImpl = (async () => jsonResponse({ errors: ["nope"] }, 401)) as typeof fetch;
   const client = new FirefliesClient({ apiKey: "grn_bad", fetchImpl });

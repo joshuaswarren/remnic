@@ -247,7 +247,8 @@ function parsePlace(value: unknown, context: string): ReittiSignificantPlace | n
   }
   const type = value.type;
   if (type !== null && type !== undefined && !(REITTI_PLACE_TYPES as readonly string[]).includes(type as string)) {
-    throw new ReittiApiError(`Reitti ${context} place.type "${String(type)}" is not a known Reitti place type`, "schema");
+    // The value is vendor data and this message reaches operator sync warnings, so it is not echoed.
+    throw new ReittiApiError(`Reitti ${context} place.type is not a known Reitti place type`, "schema");
   }
   return {
     id: (id ?? null) as ReittiSignificantPlace["id"],

@@ -1792,6 +1792,25 @@ test("sync rethrows abort errors instead of consuming them as source failures", 
         },
       }),
     });
+    // A healthy source before the abort, so the abort lands after a partial
+    // success (the all-failed branch would rethrow it anyway), and one after
+    // it that must never be fetched.
+    let laterFetched = false;
+    for (const id of ["healthyfirst", "latersource"]) {
+      registerWearableConnector({
+        id,
+        displayName: id,
+        factory: () => ({
+          id,
+          displayName: id,
+          verifyAuth: async () => ({ ok: true }),
+          fetchConversations: async () => {
+            if (id === "latersource") laterFetched = true;
+            return { conversations: [], nextCursor: null };
+          },
+        }),
+      });
+    }
     const storage = makeStorage(dir);
     const service = new WearablesService({
       config: {
@@ -1799,7 +1818,9 @@ test("sync rethrows abort errors instead of consuming them as source failures", 
         enabled: true,
         digestEnabled: false,
         sources: {
+          healthyfirst: { ...defaultWearableSourceSettings(), enabled: true, memoryMode: "off" },
           abortsource: { ...defaultWearableSourceSettings(), enabled: true, memoryMode: "off" },
+          latersource: { ...defaultWearableSourceSettings(), enabled: true, memoryMode: "off" },
         },
       },
       getStorage: async () => storage,
@@ -1811,6 +1832,7 @@ test("sync rethrows abort errors instead of consuming them as source failures", 
     await assert.rejects(service.sync({ date: "2026-06-10" }), (err: Error) =>
       isAbortError(err),
     );
+    assert.equal(laterFetched, false, "sources after the abort are not processed");
   } finally {
     clearWearableConnectors();
     rmSync(dir, { recursive: true, force: true });
