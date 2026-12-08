@@ -496,3 +496,16 @@ test("QmdClient.embedFiles() returns false when unavailable", async () => {
   const result = await client.embedFiles(["/mem/a.md"]);
   assert.equal(result, false);
 });
+
+type AvailabilityInternals = {
+  available: boolean | null;
+};
+
+test("QmdClient markUnavailable clears the probed availability flag (#3697)", () => {
+  const client = new QmdClient("memories", 3);
+  // SAFETY: `available` is the private flag probe() sets; the test reads it by name.
+  const internals: AvailabilityInternals = client as never;
+  internals.available = true;
+  client.markUnavailable();
+  assert.equal(internals.available, false);
+});

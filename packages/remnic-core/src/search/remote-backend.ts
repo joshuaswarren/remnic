@@ -53,6 +53,10 @@ export class RemoteSearchBackend implements SearchBackend {
     return this.available;
   }
 
+  markUnavailable(): void {
+    this.available = false;
+  }
+
   debugStatus(): string {
     return `backend=remote available=${this.available} baseUrl=${this.baseUrl}`;
   }

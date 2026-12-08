@@ -1188,6 +1188,9 @@ test("a stale startup-search-sync disposal cannot replace the newer QMD backend"
     probe: async () => true,
     debugStatus: () => "newer-qmd",
     isAvailable: () => true,
+    markUnavailable() {
+      this.available = false;
+    },
     search: async () => [],
   };
 
@@ -1197,6 +1200,9 @@ test("a stale startup-search-sync disposal cannot replace the newer QMD backend"
       probe: async () => true,
       debugStatus: () => "old-qmd",
       isAvailable: () => true,
+      markUnavailable() {
+        this.available = false;
+      },
       search: async () => [],
     };
     (orchestrator as any).passiveCorrectionService = () => ({
@@ -2038,6 +2044,7 @@ interface SyncTestQmd {
   lastUpdateRanAtMs: number | null;
   lastUpdateFailedAtMs: number | null;
   resetUpdateThrottles(): void;
+  markUnavailable?(): void;
 }
 
 function syncTestQmd(overrides: Partial<SyncTestQmd> = {}): SyncTestQmd {
@@ -2135,6 +2142,88 @@ test("a startup sync that skips a namespace names it and counts namespaces, not 
       `the success line counts namespaces; infos: ${JSON.stringify(infos)}`,
     );
     assert.deepEqual(warnings, []);
+  } finally {
+    resetLogger();
+    await orchestrator.destroy().catch(() => undefined);
+    await rm(memoryDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("a missing default collection marks the dropped backend unavailable before the noop swap (#3697)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-sync-missing-"));
+  const orchestrator = new Orchestrator(syncTestConfig(memoryDir, false));
+  // SAFETY: qmd and disposeSearchBackendIfNeeded are private orchestrator
+  // seams the neighbouring startup-sync tests stub the same way.
+  const orch = orchestrator as any;
+  let markUnavailableCalls = 0;
+  let updateCalls = 0;
+  try {
+    const missingQmd = syncTestQmd({
+      ensureCollection: async () => "missing",
+      update: async () => { updateCalls += 1; },
+      markUnavailable: () => { markUnavailableCalls += 1; },
+    });
+    orch.qmd = missingQmd;
+    orch.disposeSearchBackendIfNeeded = async () => undefined;
+
+    assert.equal(await orchestrator.startupSearchSync(), false);
+    assert.equal(markUnavailableCalls, 1, "the dropped backend must be told it is unavailable");
+    assert.ok(orch.qmd instanceof NoopSearchBackend, "the missing backend is replaced by the noop backend");
+    assert.equal(updateCalls, 0, "no corpus update runs against a missing collection");
+  } finally {
+    await orchestrator.destroy().catch(() => undefined);
+    await rm(memoryDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("a missing default collection still clears a custom backend's available flag without markUnavailable (#3697)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-sync-missing-legacy-"));
+  const orchestrator = new Orchestrator(syncTestConfig(memoryDir, false));
+  // SAFETY: qmd and disposeSearchBackendIfNeeded are private orchestrator
+  // seams the neighbouring startup-sync tests stub the same way.
+  const orch = orchestrator as any;
+  try {
+    const legacyQmd = { ...syncTestQmd({ ensureCollection: async () => "missing" }), available: true };
+    orch.qmd = legacyQmd;
+    orch.disposeSearchBackendIfNeeded = async () => undefined;
+
+    assert.equal(await orchestrator.startupSearchSync(), false);
+    assert.equal(legacyQmd.available, false, "a backend without markUnavailable keeps the direct flag reset");
+    assert.ok(orch.qmd instanceof NoopSearchBackend);
+  } finally {
+    await orchestrator.destroy().catch(() => undefined);
+    await rm(memoryDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("a startup sync detects an update failure the fail-open update swallowed (#3697)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-sync-silent-fail-"));
+  const orchestrator = new Orchestrator(syncTestConfig(memoryDir, false));
+  const warnings: string[] = [];
+  initLogger({ info() {}, warn: (msg) => { warnings.push(msg); }, error() {}, debug() {} }, false);
+  const events: string[] = [];
+  try {
+    const qmd = syncTestQmd({
+      lastUpdateFailedAtMs: 1,
+      resetUpdateThrottles: () => {
+        events.push("reset");
+        qmd.lastUpdateFailedAtMs = null;
+      },
+      update: async () => {
+        events.push("update");
+        qmd.lastUpdateFailedAtMs = 2;
+      },
+    });
+    // SAFETY: the stub covers every qmd member startupSearchSync touches;
+    // the field is private so the test injects it through `any`.
+    (orchestrator as any).qmd = qmd;
+
+    assert.equal(await orchestrator.startupSearchSync(), false);
+    assert.deepEqual(events, ["reset", "update"], "throttles are reset before the update runs");
+    assert.ok(
+      warnings.some((msg) => msg.includes("update silently failed")),
+      `the swallowed failure must be reported; warnings: ${JSON.stringify(warnings)}`,
+    );
   } finally {
     resetLogger();
     await orchestrator.destroy().catch(() => undefined);

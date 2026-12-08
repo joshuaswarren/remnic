@@ -104,6 +104,10 @@ export class OramaBackend implements SearchBackend {
     return this.available;
   }
 
+  markUnavailable(): void {
+    this.available = false;
+  }
+
   debugStatus(): string {
     return `backend=orama available=${this.available} dbPath=${this.dbPath}`;
   }

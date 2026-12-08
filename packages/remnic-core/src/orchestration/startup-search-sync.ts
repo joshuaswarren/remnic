@@ -203,17 +203,9 @@ export class StartupSearchSyncRunner {
     // long-running `qmd update` process is killed promptly on shutdown.
     if (resolveQmdCapabilities(this.host.deps.config).qmdMaintenance) {
       try {
-        // SAFETY: guarded by the `in` check — the concrete QMD backend's fail
-        // timestamp is an internal the SearchBackend interface does not declare.
-        const failTsBefore = "lastUpdateFailedAtMs" in this.host.deps.qmd
-          ? (this.host.deps.qmd as any).lastUpdateFailedAtMs as number | null
-          : null;
+        const failTsBefore = this.host.deps.qmd.lastUpdateFailedAtMs ?? null;
         const hasRunTs = "lastUpdateRanAtMs" in this.host.deps.qmd;
-        if ("resetUpdateThrottles" in this.host.deps.qmd) {
-          // SAFETY: guarded by the `in` check — the concrete backend's throttle
-          // reset is an internal the SearchBackend interface does not declare.
-          (this.host.deps.qmd as any).resetUpdateThrottles();
-        }
+        this.host.deps.qmd.resetUpdateThrottles?.();
         log.info("startupSearchSync: updating index to match current disk state");
         const updateAbort = this.host.linkedEpochAbortController(epoch, signal);
         let namespaceUpdate: { backendCount: number; eligibleNamespaces: string[] } | null = null;
@@ -233,16 +225,8 @@ export class StartupSearchSyncRunner {
           log.debug("startupSearchSync: aborted or retired after update");
           return false;
         }
-        // SAFETY: both casts read the concrete backend's update timestamps,
-        // guarded by their `in` checks; SearchBackend does not declare them.
-        const failTsAfter = "lastUpdateFailedAtMs" in this.host.deps.qmd
-          ? (this.host.deps.qmd as any).lastUpdateFailedAtMs as number | null
-          : null;
-        // SAFETY: guarded by hasRunTs (the `in` check before the update) — the
-        // run timestamp is a concrete-backend internal not on SearchBackend.
-        const runTsAfter = hasRunTs
-          ? (this.host.deps.qmd as any).lastUpdateRanAtMs as number | null
-          : null;
+        const failTsAfter = this.host.deps.qmd.lastUpdateFailedAtMs ?? null;
+        const runTsAfter = hasRunTs ? this.host.deps.qmd.lastUpdateRanAtMs : null;
         if (failTsAfter !== null && failTsAfter !== failTsBefore) {
           log.warn("startupSearchSync: update silently failed (detected via fail timestamp)");
           return false;
@@ -464,9 +448,12 @@ export class StartupSearchSyncRunner {
       // any code that captured a reference to the old backend (e.g. a concurrent
       // recall() that read this.host.deps.qmd before the reassignment) would observe
       // isAvailable()===true against a backend with a missing collection.
-      if ("available" in this.host.deps.qmd) {
-        // SAFETY: the concrete backend owns `available`; the SearchBackend interface does not declare it.
-        (this.host.deps.qmd as any).available = false;
+      const droppedBackend = this.host.deps.qmd;
+      if (droppedBackend.markUnavailable) {
+        droppedBackend.markUnavailable();
+      } else if ("available" in droppedBackend) {
+        // Custom backends written before markUnavailable() keep the old reset.
+        droppedBackend.available = false;
       }
       this.host.deps.qmd = new NoopSearchBackend();
       log.warn("startupSearchSync: search collection missing; disabling search (fallback retrieval remains enabled)");
