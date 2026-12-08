@@ -28,6 +28,7 @@ import { searchCausalTrajectories } from "../causal-trajectory.js";
 import { detectLanguageHint, dominantCorpusLanguage, planCrossScript } from "../cross-lingual-recall.js";
 import { buildEntityRecallSection, entityRecentTranscriptLookbackHours, readRecentEntityTranscriptEntries } from "../entity-retrieval.js";
 import { buildEventOrderRecallSection, shouldRecallEventOrderEvidence } from "../event-order-recall.js";
+import { summariesRecallLookbackHours } from "../config-extraction-demand.js";
 import { buildExplicitCueRecallSection } from "../explicit-cue-recall.js";
 import { buildFocusedListRecallSection, shouldRecallFocusedListEvidence } from "../focused-list-recall.js";
 import { type HarmonicRetrievalResult, searchHarmonicRetrieval } from "../harmonic-retrieval.js";
@@ -2462,9 +2463,10 @@ export class RecallInternalCoordinator {
         });
         return null;
       }
-      const summariesLookbackHours =
-        this.deps.getRecallSectionNumber("summaries", "lookbackHours") ??
-        this.deps.config.summaryRecallHours;
+      const summariesLookbackHours = summariesRecallLookbackHours(
+        this.deps.getRecallSectionNumber("summaries", "lookbackHours") ?? this.deps.config.summaryRecallHours,
+        this.deps.config.hourlySummaryIntervalHours,
+      );
       const summariesMaxCount =
         this.deps.getRecallSectionNumber("summaries", "maxCount") ??
         this.deps.config.maxSummaryCount;

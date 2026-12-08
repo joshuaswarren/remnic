@@ -877,6 +877,12 @@
       "addedIn": "<=9.69.55",
       "issue": 3032,
       "graduationCriterion": "UNDECIDED: candidate for removal. No graduation criterion has been articulated for this flag; it must either get one or be deleted with its code."
+    },
+    {
+      "flag": "extractionOversizeSkipEnabled",
+      "addedIn": "10.1.0",
+      "issue": 3720,
+      "graduationCriterion": "Production observe capture runs the skip for two consecutive weeks with extraction completions/h >= arrivals/h and backlog trending down, remnic extraction replay-skipped recovers >=99% of logged records in a drill, and no open regression issue names the flag."
     }
   ]
 }

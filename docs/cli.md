@@ -150,6 +150,7 @@ remnic import --adapter chatgpt --file ./conversations.json --dry-run
 | `remnic bench <action> [benchmark...]` | Run and manage benchmarks (alias: `remnic benchmark`) |
 | `remnic binary <scan\|status\|run\|clean>` | Binary-file lifecycle: `scan`, `status`, `run [--dry-run]`, `clean --force` |
 | `remnic extensions <list\|show\|validate>` | Manage memory extensions |
+| `remnic extraction replay-skipped --date YYYY-MM-DD` | Re-ingest observe turns the oversize skip (`extractionOversizeSkipEnabled`, COS-825) excluded from LLM extraction, recovering content from the transcript store. `--dry-run` reports recoverable/unresolved turns without re-ingesting. |
 
 Common `bench` actions include `list`, `run`, `datasets` (`download`/`status`), `runs`
 (`list`/`show`/`delete`), `compare`, `results`, `baseline` (`save`/`list`), `export`,

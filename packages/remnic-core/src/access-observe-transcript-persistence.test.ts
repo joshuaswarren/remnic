@@ -14,6 +14,7 @@ import test from "node:test";
 import { EngramAccessService } from "./access-service.js";
 import { HourlySummarizer } from "./summarizer.js";
 import { Orchestrator } from "./orchestrator.js";
+import { ObserveTranscriptPersister } from "./access-observe-transcript.js";
 import { TranscriptManager } from "./transcript.js";
 import type { CodingContext, PluginConfig } from "./types.js";
 
@@ -26,11 +27,17 @@ interface StubOrchestrator {
   _codingContextBySession: Map<string, CodingContext>;
 }
 
+/** Named contract for the harness: the real service plus its typed stub orchestrator. */
+interface PersistenceHarness {
+  service: EngramAccessService;
+  orchestrator: Orchestrator;
+}
+
 function makeService(
   memoryDir: string,
   transcriptEnabled: boolean,
   transcriptSkipChannelTypes: string[] = []
-): { service: EngramAccessService; orchestrator: StubOrchestrator } {
+): PersistenceHarness {
   const config = {
     memoryDir,
     transcriptEnabled,
@@ -48,7 +55,7 @@ function makeService(
     _codingContextBySession: new Map<string, CodingContext>(),
   };
   Object.assign(orch as unknown as Record<string, unknown>, stub);
-  return { service: new EngramAccessService(orch), orchestrator: stub };
+  return { service: new EngramAccessService(orch), orchestrator: orch };
 }
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
@@ -248,5 +255,31 @@ test("overlapping identical observes do not double-append the same turn (#2783 r
     const entries = await readAllTranscriptLines(dir);
     assert.equal(entries.length, 1);
     assert.equal(a.transcriptPersisted !== b.transcriptPersisted, true);
+  });
+});
+
+test("a prefixed transcript identity classified as a skip-listed channel reports no durability (review P1)", async () => {
+  await withTempDir(async (dir) => {
+    const { orchestrator } = makeService(dir, true, ["session"]);
+    const persister = new ObserveTranscriptPersister();
+    // SAFETY: the makeService stub is a real Orchestrator prototype instance
+    // carrying config + TranscriptManager - exactly the surface persist()
+    // reads; no other members are touched.
+    // Raw key classifies as "agent" (not skip-listed); the namespace-prefixed
+    // transcript identity classifies as "session" (skip-listed) — append
+    // would silently no-op, so NO message may be declared durable or appended.
+    const result = await persister.persist(
+      orchestrator,
+      "ns:agent:dup:s9",
+      [
+        { role: "user", content: "oversized turn on a skip-listed effective channel" },
+        { role: "assistant", content: "second oversized turn on the same channel" },
+      ],
+      "agent:dup:s9",
+    );
+    assert.deepEqual(result.appended, [false, false]);
+    assert.deepEqual(result.durable, [false, false]);
+    const lines = await readAllTranscriptLines(dir);
+    assert.equal(lines.length, 0, "no transcript line may exist for a skip-listed effective channel");
   });
 });

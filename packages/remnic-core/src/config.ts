@@ -28,6 +28,8 @@ import type {
 } from "./types.js";
 import { parseBackgroundGeneration } from "./background-generation-config.js";
 import { parseSearchBackend } from "./config-search-backend.js";
+import { parseExtractionDemandConfig } from "./config-extraction-demand.js";
+export { HOURLY_SUMMARY_CRON_TZ, summariesRecallLookbackHours } from "./config-extraction-demand.js";
 import { warnDeprecatedCausalImpactWeight } from "./config-deprecations.js";
 import { parseLocalLlmConfig } from "./local-llm-config.js";
 import { parseCorrectionConfig } from "./correction/correction-config.js";
@@ -2379,12 +2381,9 @@ export function parseConfig(
       ) ||
       gatewayTaskModel(explicitModel) ||
       taskModelFallback,
-    // v2.4 Extended hourly summaries (default off)
-    hourlySummariesExtendedEnabled: cfg.hourlySummariesExtendedEnabled === true,
-    hourlySummariesIncludeToolStats: cfg.hourlySummariesIncludeToolStats === true,
-    hourlySummariesIncludeSystemMessages: cfg.hourlySummariesIncludeSystemMessages === true,
-    hourlySummariesMaxTurnsPerRun:
-      typeof cfg.hourlySummariesMaxTurnsPerRun === "number" ? cfg.hourlySummariesMaxTurnsPerRun : 200,
+    // v2.4 Extended hourly summaries + COS-825 extraction demand cut
+    // (config-extraction-demand.ts).
+    ...parseExtractionDemandConfig(cfg),
     // v2.4 Conversation index (default off)
     conversationIndexEnabled: cfg.conversationIndexEnabled === true,
     conversationIndexBackend: cfg.conversationIndexBackend === "faiss" ? "faiss" : "qmd",

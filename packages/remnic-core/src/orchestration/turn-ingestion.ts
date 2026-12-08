@@ -49,6 +49,7 @@ import { createPendingScopeTask, fanOutPendingSettlers, firePendingDurableCommit
 import { automaticSnapshotSharingEligible, ExtractionSnapshotSharingRegistry, materializeChain, type SnapshotChain } from "./extraction-queue-snapshot-sharing.js";
 import { resolveScopeProfilePlan, type ResolvedScopeProfilePlan, hasExplicitNamespacePolicy } from "../namespaces/scope-profiles.js";
 import { resolveCodingNamespaceOverlay, combineNamespaces } from "../coding/coding-namespace.js";
+import { reauthorizeCaptureTurns } from "./extraction-capture-reauth.js";
 import { canWriteNamespace, defaultNamespaceForPrincipal } from "../namespaces/principal.js";
 import { resolvePrincipal } from "../namespaces/principal.js";
 import {
@@ -291,6 +292,8 @@ export class TurnIngestionCoordinator {
       onExtractionQueued?: (extraction: Promise<void>) => void;
       /** #3368: durable observe retry — skip buffer add when key already admitted. */
       bufferAdmissionIdempotencyKey?: string;
+      transcriptDurableByTurn?: readonly boolean[];
+      failOnExtractionFailure?: boolean;
       /**
        * #3251: the ALREADY-resolved native coding context for this capture
        * (buffered mode). Pinned on the durable turns so drains re-resolve
@@ -324,6 +327,10 @@ export class TurnIngestionCoordinator {
         sourceFormat: turn.sourceFormat,
         sourceConnector: turn.sourceConnector,
         ...(turn.originRole ? { originRole: turn.originRole } : {}),
+        replayCapture: turn.replayCapture === true || undefined,
+        codingContext: turn.codingContext,
+        scopeProfileIdentity: turn.scopeProfileIdentity,
+        writeNamespaceOverride: turn.writeNamespaceOverride,
       });
       bySession.set(key, list);
     }
@@ -397,11 +404,24 @@ export class TurnIngestionCoordinator {
           skipUserTurnThreshold: true,
           bufferKey,
           extractionDeadlineMs: options.deadlineMs,
+          failOnExtractionFailure: options.failOnExtractionFailure === true,
           abortSignal: options.abortSignal,
           writeNamespaceOverride: options.writeNamespaceOverride,
           principalOverride: options.principalOverride,
           scopeProfileWritePlan: options.scopeProfileWritePlan,
-          onTaskSettled: (err) => (err ? reject(err) : resolve()),
+          // A SKIPPED result (claimed_by_buffer_drain etc.) is not an
+          // extraction: under failOnExtractionFailure it rejects so replay
+          // never marks unextracted turns complete (review).
+          onTaskSettled: (err, result) =>
+            err ||
+            (options.failOnExtractionFailure === true && result !== undefined && result.status !== "completed")
+              ? reject(
+                  err ??
+                    new Error(
+                      `replay extraction did not complete: ${result?.status ?? "unknown"}${result?.reason ? ` (${result.reason})` : ""}`,
+                    ),
+                )
+              : resolve(),
         }).catch(reject);
       });
     }
@@ -922,127 +942,34 @@ export class TurnIngestionCoordinator {
             : queuedTurnsSource.direct;
         let effectiveScopePlan = options.scopeProfileWritePlan;
         const executionBuffer = options.execution?.buffer;
-        if (effectiveTurns.some((turn) => turn.acceptedCapture === true)) {
-          const liveTurns = (executionBuffer ?? this.deps.buffer)
-            .getTurns(bufferKey)
-            .filter((live) => effectiveTurns.some((snapshotted) => bufferTurnsEqual(live, snapshotted)));
-          if (liveTurns.length === 0) {
+        if (
+          effectiveTurns.some((turn) => turn.acceptedCapture === true) ||
+          effectiveTurns.some((turn) => turn.replayCapture === true)
+        ) {
+          const reauth = reauthorizeCaptureTurns({
+            config: this.deps.config,
+            getBufferTurns: (key) => (executionBuffer ?? this.deps.buffer).getTurns(key),
+            bufferKey,
+            effectiveTurns,
+            scopeProfileWritePlan: options.scopeProfileWritePlan,
+            principalOverride: options.principalOverride,
+            failOnExtractionFailure: options.failOnExtractionFailure === true,
+          });
+          if (reauth.kind === "deliver") {
+            if (reauth.error) {
+              deliverTaskOutcome(reauth.error);
+              return;
+            }
             deliverTaskOutcome(undefined, {
               status: "skipped",
-              reason: "already_drained",
+              reason: reauth.skipReason,
               persistedCount: 0,
               durableOutputCount: 0,
             });
             return;
           }
-          effectiveTurns = liveTurns;
-          // Pinned-namespace guard (#3251): if namespaces are now DISABLED, a
-          // non-default pinned namespace can no longer be honored as a
-          // separate store — skip + preserve rather than silently flattening
-          // the capture into the default store.
-          const namespacesOn = resolveNamespaceCapabilities(this.deps.config).namespaces === true;
-          const acceptedTurn = effectiveTurns.find((turn) => turn.acceptedCapture === true);
-          const pinnedNamespace = acceptedTurn?.writeNamespaceOverride;
-          // #3251: policy-preserving skips reject when the caller demands
-          // failure (forceflush) so retained cleanup never deletes preserved
-          // captures; background triggers soft-skip and keep the data.
-          const policySkipError = (reason: string): Error | undefined =>
-            options.failOnExtractionFailure === true
-              ? new Error(`accepted capture preserved: ${reason} (${bufferKey})`)
-              : undefined;
-          if (
-            !namespacesOn &&
-            pinnedNamespace !== undefined &&
-            pinnedNamespace !== this.deps.config.defaultNamespace
-          ) {
-            const err = policySkipError("pinned_namespace_unavailable");
-            if (err) { deliverTaskOutcome(err); return; }
-            deliverTaskOutcome(undefined, {
-              status: "skipped",
-              reason: "pinned_namespace_unavailable",
-              persistedCount: 0,
-              durableOutputCount: 0,
-            });
-            return;
-          }
-          // Current-policy write re-auth for pinned namespaces (#3251): the
-          // grant at capture time may have been revoked. Project-derived
-          // namespaces honor native base-inheritance (never blanket
-          // canWriteNamespace on the combined name); explicit-policy and
-          // default pins re-check directly — default may be revoked too.
-          const firstSessionKey = effectiveTurns[0]?.sessionKey ?? "";
-          const principal =
-            options.principalOverride !== undefined && options.principalOverride.length > 0
-              ? options.principalOverride
-              : resolvePrincipal(firstSessionKey, this.deps.config);
-          if (namespacesOn && pinnedNamespace !== undefined && !effectiveScopePlan) {
-            const originalContext = acceptedTurn?.codingContext ?? null;
-            const overlay = originalContext
-              ? resolveCodingNamespaceOverlay(
-                  originalContext,
-                  this.deps.config.codingMode,
-                  this.deps.config.defaultNamespace,
-                )
-              : null;
-            const baseNamespace = defaultNamespaceForPrincipal(principal, this.deps.config);
-            const projectNamespace =
-              overlay && this.deps.config.codingMode
-                ? combineNamespaces(baseNamespace, overlay.namespace)
-                : undefined;
-            const writeAuthorized =
-              projectNamespace === pinnedNamespace
-                ? hasExplicitNamespacePolicy(pinnedNamespace, this.deps.config)
-                  ? canWriteNamespace(principal, pinnedNamespace, this.deps.config)
-                  : canWriteNamespace(principal, baseNamespace, this.deps.config)
-                : canWriteNamespace(principal, pinnedNamespace, this.deps.config);
-            if (!writeAuthorized) {
-              const err = policySkipError("namespace_write_revoked");
-              if (err) { deliverTaskOutcome(err); return; }
-              deliverTaskOutcome(undefined, {
-                status: "skipped",
-                reason: "namespace_write_revoked",
-                persistedCount: 0,
-                durableOutputCount: 0,
-              });
-              return;
-            }
-          }
-          if (effectiveScopePlan) {
-            // #3251: re-resolve with the ORIGINAL coding binding (stored
-            // natively on the turn) so project-scoped captures re-authorize
-            // against CURRENT policy without losing their project identity.
-            const originalContext = acceptedTurn?.codingContext ?? null;
-            const codingOverlay = originalContext
-              ? resolveCodingNamespaceOverlay(
-                  originalContext,
-                  this.deps.config.codingMode,
-                  this.deps.config.defaultNamespace,
-                )
-              : null;
-            const fresh = resolveScopeProfilePlan({
-              config: this.deps.config,
-              principal,
-              codingContext: originalContext,
-              codingOverlay,
-            });
-            const identityHolds =
-              fresh !== null &&
-              fresh.profileId === effectiveScopePlan.profileId &&
-              fresh.writeLayer === effectiveScopePlan.writeLayer &&
-              fresh.writeNamespace === effectiveScopePlan.writeNamespace;
-            if (!identityHolds) {
-              const err = policySkipError("scope_profile_revoked");
-              if (err) { deliverTaskOutcome(err); return; }
-              deliverTaskOutcome(undefined, {
-                status: "skipped",
-                reason: "scope_profile_revoked",
-                persistedCount: 0,
-                durableOutputCount: 0,
-              });
-              return;
-            }
-            effectiveScopePlan = fresh;
-          }
+          effectiveTurns = reauth.effectiveTurns;
+          effectiveScopePlan = reauth.effectiveScopePlan;
         }
         const result = await (options.execution?.drain ?? this.drain).run(effectiveTurns, {
           clearBufferAfterExtraction:

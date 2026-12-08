@@ -11,6 +11,23 @@ export interface ReplayTurn extends SourceConnectorProvenance {
   content: string;
   timestamp: string;
   sourceValidAt?: string;
+  /**
+   * COS-825 replay marker (see BufferTurn.replayCapture): re-authorize
+   * current policy WITHOUT the live-buffer intersection, whose empty result
+   * would settle as already_drained and mark an unextracted turn complete
+   * (review).
+   */
+  replayCapture?: boolean;
+  /** The pinned destination the record was captured under (re-auth input). */
+  writeNamespaceOverride?: string;
+  /** Capture-time coding context, restored so the scope re-resolve keeps the project identity. */
+  codingContext?: import("../types.js").CodingContext;
+  /** Capture-time scope-profile identity (see BufferTurn.scopeProfileIdentity). */
+  scopeProfileIdentity?: {
+    profileId: string;
+    writeLayer: string;
+    writeNamespace: string;
+  };
   externalId?: string;
   metadata?: Record<string, unknown>;
   parts?: import("../message-parts/index.js").LcmMessagePartInput[];
