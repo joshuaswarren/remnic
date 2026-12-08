@@ -1902,9 +1902,11 @@ export class RecallInternalCoordinator {
     const qmdPhaseWaits = createQmdPhaseWaits();
     const qmdTimed = async <T>(key: keyof QmdPhaseWaits, pending: Promise<T>): Promise<T> => {
       const startMs = Date.now();
-      const value = await pending;
-      qmdPhaseWaits[key] = Date.now() - startMs;
-      return value;
+      try {
+        return await pending;
+      } finally {
+        qmdPhaseWaits[key] = Date.now() - startMs;
+      }
     };
     const qmdPromise = observeEnrichmentPromise(
       (async (): Promise<QmdPhaseResult> => {
