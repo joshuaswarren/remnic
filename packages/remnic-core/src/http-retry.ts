@@ -14,6 +14,7 @@
  */
 
 import { raceAbort } from "./abort-error.js";
+import { coerceNumber } from "./connectors/coerce.js";
 import { sleepAbortable } from "./utils/sleep.js";
 
 export interface RetryingFetchOptions {
@@ -177,9 +178,11 @@ export async function retryingFetch(
       lastError = await options.retryableError(response);
       if (attempt < maxRetries) {
         const raw = options.retryAfterMs ? await options.retryAfterMs(response) : undefined;
-        const override =
-          typeof raw === "number" && Number.isFinite(raw) ? Math.min(maxRetryDelayMs, Math.max(0, raw)) : undefined;
-        const delay = override ?? retryAfterHeaderMs(response, maxRetryDelayMs) ?? backoffMs(attempt);
+        const parsed = coerceNumber(raw, "vendor retryAfterMs override");
+        const delay =
+          (parsed === undefined ? undefined : Math.min(maxRetryDelayMs, Math.max(0, parsed))) ??
+          retryAfterHeaderMs(response, maxRetryDelayMs) ??
+          backoffMs(attempt);
         discardResponseBody(response);
         await waitForRetry(delay, options);
         continue;
