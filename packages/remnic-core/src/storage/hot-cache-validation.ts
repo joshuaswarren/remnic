@@ -100,6 +100,36 @@ export async function readWithStableStat(
 }
 
 /**
+ * COS-825 follow-up: during a full scan, a record whose file still matches the
+ * stat stamp under which its bytes were originally read (straddle-free, same
+ * proof validation uses) is reused instead of re-read and re-parsed — the
+ * unchanged corpus keeps ONE resident copy across re-scans instead of a second.
+ * Two stats bracket the decision, mirroring readWithStableStat's straddle
+ * discipline. Returns null whenever freshness cannot be proven; the caller
+ * then reads the file normally.
+ */
+export async function reuseUnchangedMemory(
+  fullPath: string,
+  reuse: { memories: ReadonlyMap<string, MemoryFile>; stats: HotCacheStatsSnapshot },
+  snapshot: HotCacheStatsSnapshot,
+): Promise<MemoryFile | null> {
+  const stamp = reuse.stats.get(fullPath);
+  if (!stamp) return null;
+  const cached = reuse.memories.get(fullPath);
+  if (!cached) return null;
+  try {
+    const first = await stat(fullPath);
+    if (first.mtimeMs !== stamp.mtimeMs || first.size !== stamp.size) return null;
+    const second = await stat(fullPath);
+    if (second.mtimeMs !== stamp.mtimeMs || second.size !== stamp.size) return null;
+    snapshot.set(fullPath, { mtimeMs: second.mtimeMs, size: second.size });
+    return cached;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * COS-825: serve readAllMemories from the hot cache; null means the caller
  * must scan disk. The fast path is the version-keyed hit (#1902). On a
  * version mismatch this process's own writes have usually patched the entry

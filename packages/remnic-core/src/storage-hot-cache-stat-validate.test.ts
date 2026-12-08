@@ -55,7 +55,7 @@ test("a peer process version bump promotes the unchanged entry instead of re-rea
   });
 });
 
-test("a write patch drops the stat snapshot, so peer churn costs a full scan (COS-825 review)", async () => {
+test("a write patch unvouches the written path, so peer churn still costs a full scan (COS-825)", async () => {
   await withDir(async (_memoryDir, storage) => {
     await storage.writeMemory("fact", "alpha patch fact", { source: "test" });
     await storage.readAllMemories();
@@ -65,9 +65,10 @@ test("a write patch drops the stat snapshot, so peer churn costs a full scan (CO
     let memories = await storage.readAllMemories();
     assert.equal(hotCacheReadStats.fullScans, scansAfterFirst, "a patched write needs no scan");
     assert.ok(memories.some((memory) => memory.content.includes("charlie patch fact")), "patched content is fresh");
-    // The patch invalidated the snapshot (a peer may have rewritten the same
-    // path between content and stat), so the later peer bump must re-read:
-    // promoting a snapshot the write path cannot vouch for would be a false pass.
+    // The patch unvouches the written path's stamp (a peer may have rewritten
+    // the same path between content and stat), so the later peer bump must
+    // re-read: promoting a corpus the write path cannot fully vouch would be
+    // a false pass. The scan reuses the records the write did not touch.
     bumpMemoryCorpusVersionForDir(storage.dir);
     memories = await storage.readAllMemories();
     assert.equal(hotCacheReadStats.fullScans, scansAfterFirst + 1, "peer churn after a patch re-reads (fail closed)");

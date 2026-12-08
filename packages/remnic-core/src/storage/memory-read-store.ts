@@ -21,6 +21,7 @@ import { isPopulatedUnnamedEntityRecord } from "../utils/malformed-entity-record
 import { isMacOsReplicationJunkBasename } from "../utils/macos-replication-junk.js";
 import { isAbortError } from "../abort-error.js";
 import { checkCorpusReadAbort, type CorpusReadOptions } from "../corpus-read-cancellation.js";
+import { filterWindowPathsByUpdatedAfter, orderWindowPaths } from "./windowed-memory-read.js";
 import { isValidTranscriptDate } from "../wearables/day-store.js";
 import {
   isValidBufferSurpriseEvent,
@@ -46,10 +47,8 @@ export interface MemoryReadStoreDeps {
   ensureDirectories(): Promise<void>;
   readonly entitySchemas: PluginConfig["entitySchemas"] | undefined;
   readonly factsDir: string;
-  filterWindowPathsByUpdatedAfter(filePaths: string[], updatedAfterMs: number): Promise<string[]>;
   getArtifactWriteVersion(): number;
   normalizeMemoryReadBatchSize(batchSize?: number): number;
-  orderWindowPaths(filePaths: string[]): string[];
   parseQuestionFile(
     raw: string,
     filePath: string,
@@ -321,7 +320,7 @@ export class MemoryReadStore {
   } = {}): Promise<{ memories: MemoryFile[]; filePaths: string[] }> {
     const readOptions: CorpusReadOptions = { abortSignal: options.abortSignal };
     const allPaths = await this.deps.collectActiveMemoryPaths(readOptions);
-    const sortedPaths = this.deps.orderWindowPaths(allPaths);
+    const sortedPaths = orderWindowPaths(allPaths, this.deps.correctionsDir);
     const maxMemories =
       typeof options.maxMemories === "number" && Number.isFinite(options.maxMemories)
         ? Math.max(1, Math.floor(options.maxMemories))
@@ -344,7 +343,7 @@ export class MemoryReadStore {
       const batchPaths = sortedPaths.slice(i, i + normalizedBatchSize);
       const candidateBatchPaths = updatedAfterMs === undefined
         ? batchPaths
-        : await this.deps.filterWindowPathsByUpdatedAfter(batchPaths, updatedAfterMs);
+        : await filterWindowPathsByUpdatedAfter(batchPaths, updatedAfterMs, this.deps._secureStoreKey, this.deps.baseDir);
       const remainingSlots = maxMemories === undefined ? undefined : Math.max(0, maxMemories - memories.length);
       const remainingInspectionBudget = maxCandidatePaths === undefined ? undefined : Math.max(0, maxCandidatePaths - selectedPaths.length);
       const { memories: batchMemories, filePaths: parsedCandidatePaths } = remainingSlots === undefined

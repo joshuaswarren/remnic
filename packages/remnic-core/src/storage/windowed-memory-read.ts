@@ -1,6 +1,7 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { throwIfAborted } from "../abort-error.js";
+import { readMaybeEncryptedFile } from "../secure-store/secure-fs.js";
 import { getCachedMemories } from "../memory-cache.js";
 import { readRawMemoryDocument } from "./memory-frontmatter-metadata.js";
 import type { MemoryFile } from "../types.js";
@@ -112,6 +113,86 @@ function orderWindowMemories(memories: MemoryFile[], baseDir: string): MemoryFil
     if (correction) ordered.push(correction);
     const fact = facts[index];
     if (fact) ordered.push(fact);
+  }
+  return ordered;
+}
+
+// ---------------------------------------------------------------------------
+// Window PATH helpers (moved verbatim out of storage.ts — issue #1995 ceiling).
+// ---------------------------------------------------------------------------
+
+/** Newest `updated` (fallback `created`) frontmatter stamp of one memory file; null when unparseable or unreadable. */
+export async function readWindowUpdatedMs(
+  filePath: string,
+  secureStoreKey: Buffer | null,
+  baseDir: string,
+): Promise<number | null> {
+  try {
+    const raw = await readMaybeEncryptedFile(filePath, secureStoreKey, baseDir);
+    const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+    if (!match) return null;
+    const frontmatterBlock = match[1];
+    const rawUpdated =
+      frontmatterBlock.match(/^[ \t]*updated:[ \t]*"?([^"\r\n]*)"?/m)?.[1] ||
+      frontmatterBlock.match(/^[ \t]*created:[ \t]*"?([^"\r\n]*)"?/m)?.[1] ||
+      null;
+    const updatedMs = rawUpdated ? Date.parse(rawUpdated.trim()) : Number.NaN;
+    return Number.isFinite(updatedMs) ? updatedMs : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Keep only paths whose frontmatter stamp (or mtime fallback) is at or after `updatedAfterMs`. */
+export async function filterWindowPathsByUpdatedAfter(
+  filePaths: string[],
+  updatedAfterMs: number,
+  secureStoreKey: Buffer | null,
+  baseDir: string,
+): Promise<string[]> {
+  const results = await Promise.all(
+    filePaths.map(async (filePath) => {
+      const updatedMs = await readWindowUpdatedMs(filePath, secureStoreKey, baseDir);
+      if (updatedMs !== null) {
+        return updatedMs >= updatedAfterMs ? filePath : null;
+      }
+      try {
+        const fileStat = await stat(filePath);
+        return fileStat.mtimeMs >= updatedAfterMs ? filePath : null;
+      } catch {
+        return filePath;
+      }
+    })
+  );
+  return results.filter((filePath): filePath is string => filePath !== null);
+}
+
+/** Interleave corrections-sorted and fact paths newest-first, corrections winning ties (window scan order). */
+export function orderWindowPaths(filePaths: string[], correctionsDir: string): string[] {
+  const correctionPaths: string[] = [];
+  const factPaths: string[] = [];
+
+  for (const filePath of filePaths) {
+    if (filePath === correctionsDir || filePath.startsWith(`${correctionsDir}${path.sep}`)) {
+      correctionPaths.push(filePath);
+    } else {
+      factPaths.push(filePath);
+    }
+  }
+
+  correctionPaths.sort((left, right) => right.localeCompare(left));
+  factPaths.sort((left, right) => right.localeCompare(left));
+
+  if (correctionPaths.length === 0) return factPaths;
+  if (factPaths.length === 0) return correctionPaths;
+
+  const ordered: string[] = [];
+  const maxLength = Math.max(correctionPaths.length, factPaths.length);
+  for (let i = 0; i < maxLength; i += 1) {
+    const correctionPath = correctionPaths[i];
+    if (correctionPath) ordered.push(correctionPath);
+    const factPath = factPaths[i];
+    if (factPath) ordered.push(factPath);
   }
   return ordered;
 }
