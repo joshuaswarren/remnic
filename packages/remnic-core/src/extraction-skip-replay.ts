@@ -6,9 +6,10 @@
  * not its content — transcript storage stays the single durable copy. This
  * module re-pairs log entries with their transcript lines so a replay runner
  * can re-ingest them through the immediate replay path (which bypasses the
- * oversize skip). Recovery matches on sessionKey + timestamp + role +
- * content length — four independent fields, so a wrong line cannot silently
- * match.
+ * oversize skip). Recovery matches on the transcript line's own dedupe
+ * fingerprint — sha256(namespace-scoped sessionKey, role, content) recorded
+ * as `contentFingerprint` — never on timestamps (the persister stamps its
+ * own append time), so a wrong line cannot silently match.
  */
 
 import { appendFile, readFile } from "node:fs/promises";
