@@ -19,12 +19,16 @@
  */
 
 import { unlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
 
 import { log } from "../logger.js";
+import { isErrnoCode } from "../utils/errno.js";
 import { bufferTurnIdentityKey, subtractBufferTurns } from "../buffer-turn-helpers.js";
 import type { DrainClaimFile } from "./buffer-drain-claims.js";
 import type { InboxRecord } from "./buffer-drain-inbox.js";
+import { readInboxRecords } from "./buffer-drain-inbox.js";
 import type { BufferEntryState, BufferTurn } from "../types.js";
+import type { BufferFileIo } from "./buffer-session-files.js";
 
 /** Largest claim body any writer may create: readers read it as one string (`parseBody`), so it must stay well under V8's ~536.87 MB string limit. */
 export const CLAIM_BODY_WRITE_BOUND_BYTES = 256 * 1_048_576;
@@ -289,29 +293,139 @@ export function computeDrainProgress(deps: {
   return { drained, drainedRetained, moved, next };
 }
 
-/**
- * Trim oldest drained history until a prospective progress body fits `bound`.
- * On an oversized claim the drainer must still record progress: extracted
- * turns are durably done, so beyond the bound the OLDEST tombstones are
- * dropped — the only cost is a narrower duplicate-suppression window for very
- * old identities (a redelivered duplicate would be re-extracted, never lost).
- * Returns the claim unchanged when even the pending content alone exceeds the
- * bound; the caller surfaces that as a failed (retryable) drain run.
- */
-export function fitProgressBody(claim: DrainClaimFile, bound: number): DrainClaimFile {
-  const size = (candidate: DrainClaimFile) =>
-    Array.from(serializeClaimBody(candidate)).reduce((total, chunk) => total + chunk.length, 0);
-  let fitted = claim;
-  for (let size0 = size(fitted); size0 > bound; size0 = size(fitted)) {
-    const drained = fitted.drained ?? [];
-    const drainedRetained = fitted.drainedRetained ?? [];
-    if (drained.length === 0 && drainedRetained.length === 0) return fitted;
-    const cutActive = Math.ceil(drained.length / 4);
-    const cutRetained = Math.ceil(drainedRetained.length / 4);
-    if (cutActive === 0 && cutRetained === 0) return fitted;
-    fitted = { ...fitted, drained: drained.slice(cutActive), drainedRetained: drainedRetained.slice(cutRetained) };
+/** Per-identity occurrence counts of the turns' canonical identity digests. */
+function digestCounts(turns: readonly BufferTurn[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const turn of turns) {
+    const digest = createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64");
+    counts.set(digest, (counts.get(digest) ?? 0) + 1);
   }
-  return fitted;
+  return counts;
+}
+
+/** Aggregate per-identity counts across every record (for keep-everything fallbacks). */
+function allRecordCounts(records: readonly InboxRecord[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const record of records) {
+    for (const [digest, count] of digestCounts(record.entry.turns)) {
+      counts.set(digest, (counts.get(digest) ?? 0) + count);
+    }
+    for (const [digest, count] of digestCounts(record.entry.retainedTurns ?? [])) {
+      counts.set(digest, (counts.get(digest) ?? 0) + count);
+    }
+  }
+  return counts;
+}
+
+/**
+ * Drain-side sweep for an oversized claim (codex round-2 P1): tombstones and
+ * retained inbox records must cover the same turns, or a trimmed tombstone
+ * lets its record replay an already-extracted turn. So a progress write past
+ * the drain bound (1) streams the inbox and drops every FULLY drained record
+ * — one whose turns are all covered by the tombstones — rewriting it
+ * atomically through `io.writeChunks`, and (2) returns the per-identity
+ * counts the retained records still need, so the caller keeps exactly those
+ * tombstones. Content never shrinks below what the folded view owes: swept
+ * records were fully extracted, kept records keep their tombstones, and the
+ * caller additionally retains the newest extraction marker (the finish gate
+ * reads `drained > 0`). Crash between the inbox rewrite and the body write
+ * degrades to the ordinary interrupted-progress window: the chunk is
+ * re-extracted, never lost.
+ */
+/** What the sweep found: the replay counts retained records still need, plus sweep counts. */
+export interface SweepResult {
+  remaining: Map<string, number>;
+  swept: number;
+  keptCount: number;
+}
+
+export async function sweepDrainedRecords(deps: {
+  key: string;
+  io: BufferFileIo;
+  inboxPath: string;
+  drained: readonly BufferTurn[];
+  drainedRetained: readonly BufferTurn[];
+}): Promise<SweepResult> {
+  let records: InboxRecord[];
+  try {
+    records = await readInboxRecords(deps.io, deps.inboxPath);
+  } catch (err) {
+    if (isErrnoCode(err, "ENOENT")) return { remaining: new Map(), swept: 0, keptCount: 0 };
+    throw err;
+  }
+  const drainedCounts = digestCounts(deps.drained);
+  const drainedRetainedCounts = digestCounts(deps.drainedRetained);
+  const kept: InboxRecord[] = [];
+  const remaining = new Map<string, number>();
+  for (const record of records) {
+    const leftover: BufferTurn[] = [];
+    appendUnmatched(record.entry.turns, drainedCounts, leftover);
+    appendUnmatched(record.entry.retainedTurns ?? [], drainedRetainedCounts, leftover);
+    if (leftover.length > 0) {
+      kept.push(record);
+      for (const [digest, count] of digestCounts(leftover)) {
+        remaining.set(digest, (remaining.get(digest) ?? 0) + count);
+      }
+    }
+  }
+  if (kept.length === records.length) return { remaining, swept: 0, keptCount: kept.length };
+  if (!deps.io.writeChunks) {
+    // Without a chunked rewrite the sweep cannot shrink the inbox safely, so
+    // the caller keeps every tombstone (remaining covers all records).
+    return { remaining: allRecordCounts(records), swept: 0, keptCount: kept.length };
+  }
+  if (kept.length === 0) {
+    await unlink(deps.inboxPath).catch(() => {});
+    return { remaining, swept: records.length, keptCount: 0 };
+  }
+  // Atomically rewrite the inbox without the fully drained records.
+  const rewrite = function* (): Generator<string> {
+    for (const record of kept) {
+      yield `\n${JSON.stringify({ id: record.id, key: deps.key, ...record.entry })}`;
+    }
+  };
+  await deps.io.writeChunks(deps.inboxPath, rewrite());
+  return { remaining, swept: records.length - kept.length, keptCount: kept.length };
+}
+
+/** Tombstones narrowed to what the retained inbox still replays, plus the
+ * newest extraction marker each list needs for the finish gate. */
+export interface TrimmedTombstones {
+  drained: BufferTurn[];
+  drainedRetained: BufferTurn[];
+}
+
+/**
+ * Keep exactly the tombstones the retained inbox records still need (their
+ * identities, occurrence-aware), always retaining the newest drained entry
+ * of each list — the finish gate reads `drained > 0`, and the newest marker
+ * is the one whose duplicate window matters most.
+ */
+export function trimTombstonesToReplay(deps: {
+  drained: readonly BufferTurn[];
+  drainedRetained: readonly BufferTurn[];
+  remaining: Map<string, number>;
+}): TrimmedTombstones {
+  const keepWithin = (turns: readonly BufferTurn[], counts: Map<string, number>): BufferTurn[] => {
+    const used = new Map<string, number>();
+    const kept: BufferTurn[] = [];
+    for (const turn of turns) {
+      const digest = createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64");
+      const needed = counts.get(digest) ?? 0;
+      const usedCount = used.get(digest) ?? 0;
+      if (usedCount < needed) {
+        used.set(digest, usedCount + 1);
+        kept.push(turn);
+      }
+    }
+    return kept;
+  };
+  const drained = keepWithin(deps.drained, deps.remaining);
+  const drainedRetained = keepWithin(deps.drainedRetained, deps.remaining);
+  // The finish gate (isDrained) requires at least one tombstone.
+  if (deps.drained.length > 0 && drained.length === 0) drained.push(deps.drained[deps.drained.length - 1]!);
+  if (deps.drainedRetained.length > 0 && drainedRetained.length === 0) drainedRetained.push(deps.drainedRetained[deps.drainedRetained.length - 1]!);
+  return { drained, drainedRetained };
 }
 
 /**

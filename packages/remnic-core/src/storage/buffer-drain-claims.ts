@@ -70,7 +70,7 @@ import path from "node:path";
 import { bufferSessionFileName, type BufferFileIo } from "./buffer-session-files.js";
 import { HandInMemo } from "./buffer-drain-handin-memo.js";
 import { INBOX_LISTING_PARSE_LIMIT, INBOX_SUFFIX, INBOX_UNREADABLE_BYTES, readInboxRecords, type InboxRecord } from "./buffer-drain-inbox.js";
-import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, fitProgressBody, foldRecords, serializeClaimBody } from "./buffer-drain-body.js";
+import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, foldRecords, serializeClaimBody, sweepDrainedRecords, trimTombstonesToReplay } from "./buffer-drain-body.js";
 import { readDrainClaimTotals, type DrainClaimTotals } from "./drain-claim-totals.js";
 import { bufferTurnIdentityKey, subtractBufferTurns, type DrainedTurnSets } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
@@ -803,7 +803,19 @@ export class BufferDrainClaims {
         movedTurns: progress.moved.length > 0 ? progress.moved : undefined,
       };
       if (oversized) {
-        await this.writeClaimBody(key, fitProgressBody(nextClaim, this.drainBoundBytes), [], { keepInbox: true, boundBytes: this.drainBoundBytes });
+        // Tombstones and the retained inbox must cover the same turns: sweep
+        // fully drained records out of the inbox, then keep exactly the
+        // tombstones the remaining records still need (plus the newest
+        // extraction marker for the finish gate). No lost or replayed turns.
+        const { remaining } = await sweepDrainedRecords({
+          key,
+          io: this.io,
+          inboxPath: this.inboxFor(key),
+          drained: nextClaim.drained ?? [],
+          drainedRetained: nextClaim.drainedRetained ?? [],
+        });
+        const tombstones = trimTombstonesToReplay({ drained: nextClaim.drained ?? [], drainedRetained: nextClaim.drainedRetained ?? [], remaining });
+        await this.writeClaimBody(key, { ...nextClaim, drained: tombstones.drained, drainedRetained: tombstones.drainedRetained }, [], { keepInbox: true, boundBytes: this.drainBoundBytes });
         return;
       }
       await this.writeClaimBody(key, nextClaim, consumed, { boundBytes: this.drainBoundBytes });
