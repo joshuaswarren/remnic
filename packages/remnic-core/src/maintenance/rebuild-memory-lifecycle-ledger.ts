@@ -430,6 +430,7 @@ export async function rebuildMemoryLifecycleLedger(
         currentEncrypted === replacementEncrypted &&
         options.skipRewriteAtOrAboveBytes !== undefined &&
         options.maxLedgerBytes !== undefined &&
+        !(options.maxLedgerBytes <= 0) &&
         archivedOverflowRows === undefined &&
         finalBytes !== undefined &&
         finalBytes >= options.skipRewriteAtOrAboveBytes &&
