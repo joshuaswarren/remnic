@@ -888,7 +888,11 @@ type DaemonSearchToolArgs = {
 // QmdClient
 // ---------------------------------------------------------------------------
 
-export class QmdClient implements SearchBackend {
+export class QmdClient
+  implements
+    SearchBackend,
+    Required<Pick<SearchBackend, "lastUpdateRanAtMs" | "lastUpdateFailedAtMs" | "resetUpdateThrottles" | "markUnavailable">>
+{
   private available: boolean | null = null;
   private _lastUpdateFailAtMs: number | null = null;
   private lastEmbedFailAtMs: number | null = null;
@@ -1426,6 +1430,10 @@ export class QmdClient implements SearchBackend {
 
   isAvailable(): boolean {
     return this.available === true || this.daemonAvailable;
+  }
+
+  markUnavailable(): void {
+    this.available = false;
   }
 
   /** Debug string for troubleshooting availability issues. */

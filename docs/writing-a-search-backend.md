@@ -50,6 +50,7 @@ interface SearchResult {
 |--------|---------|-------|
 | `probe()` | Test connectivity and initialize | Called on startup. Return `true` if ready, `false` otherwise. |
 | `isAvailable()` | Synchronous availability check | Return cached result from last `probe()`. |
+| `markUnavailable()` | Optional. Clear the cached availability | Called before Remnic drops the backend because its collection is missing. Searches through an old reference should then return `[]`. |
 | `debugStatus()` | Human-readable status string | Used in `openclaw engram stats` output. |
 
 ### Search

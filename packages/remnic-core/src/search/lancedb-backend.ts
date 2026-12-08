@@ -63,6 +63,10 @@ export class LanceDbBackend implements SearchBackend {
     return this.available;
   }
 
+  markUnavailable(): void {
+    this.available = false;
+  }
+
   debugStatus(): string {
     return `backend=lancedb available=${this.available} dbPath=${this.dbPath}`;
   }
