@@ -241,3 +241,28 @@ test("an oversized claim still accepts drain progress and ends smaller", async (
   assert.equal(await s.claimsFor(io).isDrained("fold-3"), true, "the finish gate fires after the sweep");
   s.cleanup();
 });
+
+test("an oversized progress write whose body write fails leaves the inbox untouched", async () => {
+  const io = wallIo({ wallChars: 1_000_000, writes: 0, chunkWrites: 0 });
+  const s = setup();
+  const deps = { drainBoundBytes: 1500 };
+  const a = turn(`moved ${"x".repeat(400)}`);
+  const b = turn(`extract ${"y".repeat(400)}`);
+  await s.claim("fold-4", entry([a]));
+  await s.handIn(io, "fold-4", entry([a, b]), deps);
+  const before = (await s.claimsFor(io).load("fold-4"))!;
+  const inboxBefore = readFileSync(s.inboxPath("fold-4"), "utf8");
+  const failingBody: BufferFileIo = {
+    ...io,
+    writeChunks: async (filePath: string, chunks: Iterable<string>) => {
+      if (!filePath.endsWith(".inbox.jsonl")) throw new Error("simulated body write failure");
+      await io.writeChunks!(filePath, chunks);
+    },
+  };
+  await assert.rejects(
+    s.claimsFor(failingBody, deps).writeEntry("fold-4", "drain-fold", entry([]), entry(before.entry.turns)),
+    /simulated body write failure/,
+  );
+  assert.equal(readFileSync(s.inboxPath("fold-4"), "utf8"), inboxBefore, "no inbox record is swept before the body is durable");
+  s.cleanup();
+});

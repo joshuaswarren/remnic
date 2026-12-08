@@ -1577,3 +1577,20 @@ test("claimTotals attaches a first-ever concurrent poll to the in-flight scan", 
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test("a claim body written with turn-shaped tombstones (before digest markers) still suppresses its drained turns", async () => {
+  const s = setup();
+  try {
+    s.seedSession("sess-1", entry([turn("a"), turn("b")]));
+    await s.claims.claimFromSessionFile("sess-1", makeLease());
+    const body = JSON.parse(readFileSync(drainFile(s.stateDir, "sess-1"), "utf8"));
+    body.entry = entry([turn("b")]);
+    body.drained = [turn("a")];
+    writeFileSync(drainFile(s.stateDir, "sess-1"), JSON.stringify(body));
+    appendFileSync(inboxFile(s.stateDir, "sess-1"), `\n${JSON.stringify({ id: randomUUID(), key: "sess-1", ...entry([turn("a"), turn("b")]) })}`);
+    assert.deepEqual((await s.claims.drainedTurns("sess-1")).turns, markersOf([turn("a")]), "the legacy tombstone reads as a marker");
+    assert.deepEqual((await s.claims.load("sess-1"))?.entry.turns.map((t) => t.content), ["b"], "the replayed record does not resurrect 'a'");
+  } finally {
+    s.cleanup();
+  }
+});

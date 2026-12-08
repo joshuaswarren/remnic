@@ -72,7 +72,7 @@ import { HandInMemo } from "./buffer-drain-handin-memo.js";
 import { INBOX_LISTING_PARSE_LIMIT, INBOX_SUFFIX, INBOX_UNREADABLE_BYTES, readInboxRecords, type InboxRecord } from "./buffer-drain-inbox.js";
 import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, foldRecords, serializeClaimBody, sweepDrainedRecords } from "./buffer-drain-body.js";
 import { readDrainClaimTotals, type DrainClaimTotals } from "./drain-claim-totals.js";
-import { subtractBufferTurns, type DrainedTurnSets, type DrainTombstone } from "../buffer-turn-helpers.js";
+import { bufferTurnDigest, subtractBufferTurns, type DrainedTurnSets, type DrainTombstone } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
 import { isErrnoCode } from "../utils/errno.js";
 import { withHeldFileLock } from "../utils/serialize-mutations.js";
@@ -237,12 +237,12 @@ function parseBody(raw: string): DrainClaimFile | null {
   };
   if (Array.isArray(body.drained)) {
     // SAFETY: same boundary as the turns above (this module writes the file);
-    // drained entries are identity-digest tombstone markers, not turns.
-    claim.drained = body.drained as DrainTombstone[];
+    // builds before tombstone markers stored full turns here.
+    claim.drained = normalizeTombstones(body.drained as (DrainTombstone | BufferTurn)[]);
   }
   if (Array.isArray(body.drainedRetained)) {
     // SAFETY: same boundary as the turns above (this module writes the file).
-    claim.drainedRetained = body.drainedRetained as DrainTombstone[];
+    claim.drainedRetained = normalizeTombstones(body.drainedRetained as (DrainTombstone | BufferTurn)[]);
   }
   if (Array.isArray(body.movedTurns)) {
     // SAFETY: same boundary as the turns above (this module writes the file).
@@ -250,6 +250,11 @@ function parseBody(raw: string): DrainClaimFile | null {
   }
   if (body.foldedRecords) claim.foldedRecords = body.foldedRecords;
   return claim;
+}
+
+/** Turn-shaped tombstones from builds before digest markers become one marker each. */
+function normalizeTombstones(entries: readonly (DrainTombstone | BufferTurn)[]): DrainTombstone[] {
+  return entries.map((entry) => ("role" in entry ? { g: bufferTurnDigest(entry), n: 1 } : entry));
 }
 
 function pendingTurns(entry: BufferEntryState): number {
@@ -774,8 +779,7 @@ export class BufferDrainClaims {
       // An oversized claim (body + inbox past the DRAIN bound) cannot fold its
       // inbox into a progress write — the fold would not fit and the write
       // would be refused. Record progress against the BODY ONLY (drainer
-      // remainder + tombstones, oldest tombstones trimmed by `fitProgressBody`
-      // if needed) and KEEP the inbox: its records replay on every later fold
+      // remainder + tombstone markers) and KEEP the inbox: its records replay on every later fold
       // with the extracted occurrences subtracted (`foldRecords` drops drained
       // turns), so nothing is lost or resurrected and the drainer still makes
       // progress on the giants. Between the observe bound and the drain bound
@@ -809,10 +813,11 @@ export class BufferDrainClaims {
         movedTurns: progress.moved.length > 0 ? progress.moved : undefined,
       };
       if (oversized) {
-        // Tombstones and the retained inbox must cover the same turns: sweep
-        // fully drained records out of the inbox, then keep exactly the
-        // tombstones the remaining records still need (plus the newest
-        // extraction marker for the finish gate). No lost or replayed turns.
+        // Body first, then sweep: once the body with the new tombstones and
+        // moved turns is durable, every swept record is covered by it. A kill
+        // between the two leaves records that replay with their extracted and
+        // moved occurrences suppressed, never a turn with no durable copy.
+        await this.writeClaimBody(key, nextClaim, [], { keepInbox: true, boundBytes: this.drainBoundBytes });
         await sweepDrainedRecords({
           key,
           io: this.io,
@@ -821,7 +826,6 @@ export class BufferDrainClaims {
           drainedRetained: nextClaim.drainedRetained ?? [],
           movedTurns: nextClaim.movedTurns,
         });
-        await this.writeClaimBody(key, nextClaim, [], { keepInbox: true, boundBytes: this.drainBoundBytes });
         return;
       }
       await this.writeClaimBody(key, nextClaim, consumed, { boundBytes: this.drainBoundBytes });
