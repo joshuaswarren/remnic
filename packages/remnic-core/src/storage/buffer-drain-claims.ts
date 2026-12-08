@@ -821,14 +821,21 @@ export class BufferDrainClaims {
         // fold), so only the remainder outside it is copied into the bounded body.
         const bodyEntry = remainderOutsideInbox(nextClaim, await this.readInbox(key));
         await this.writeClaimBody(key, { ...nextClaim, entry: bodyEntry }, [], { keepInbox: true, boundBytes: this.drainBoundBytes });
-        await sweepDrainedRecords({
-          key,
-          io: this.io,
-          inboxPath: this.inboxFor(key),
-          drained: nextClaim.drained ?? [],
-          drainedRetained: nextClaim.drainedRetained ?? [],
-          movedTurns: nextClaim.movedTurns,
-        });
+        // The progress is committed once the body lands: a failed sweep must not
+        // reject it, or the caller's retry would record the same extraction twice.
+        // The records stay and replay with their occurrences suppressed.
+        try {
+          await sweepDrainedRecords({
+            key,
+            io: this.io,
+            inboxPath: this.inboxFor(key),
+            drained: nextClaim.drained ?? [],
+            drainedRetained: nextClaim.drainedRetained ?? [],
+            movedTurns: nextClaim.movedTurns,
+          });
+        } catch (err) {
+          log.warn(`buffer drain: inbox sweep for ${key} failed after its progress write; records stay: ${err instanceof Error ? err.message : String(err)}`);
+        }
         return;
       }
       await this.writeClaimBody(key, nextClaim, consumed, { boundBytes: this.drainBoundBytes });

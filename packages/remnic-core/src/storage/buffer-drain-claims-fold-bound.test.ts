@@ -282,3 +282,25 @@ test("an oversized claim records progress when its remainder alone is past the d
   assert.ok(statSync(path.join(s.drainDir, bufferSessionFileName("fold-5"))).size < 1500, "the body holds no inbox-resident content");
   s.cleanup();
 });
+
+test("a failed inbox sweep after an oversized progress write does not reject the committed progress", async () => {
+  const io = wallIo({ wallChars: 1_000_000, writes: 0, chunkWrites: 0 });
+  const s = setup();
+  const deps = { drainBoundBytes: 1500 };
+  const [a, b, c] = ["a", "b", "c"].map((name) => turn(`${name} ${name.repeat(400)}`));
+  await s.claim("fold-6", entry([a!]));
+  await s.handIn(io, "fold-6", entry([a!, b!]), deps);
+  await s.handIn(io, "fold-6", entry([a!, b!, c!]), deps);
+  const before = (await s.claimsFor(io).load("fold-6"))!;
+  const failingSweep: BufferFileIo = {
+    ...io,
+    writeChunks: async (filePath: string, chunks: Iterable<string>) => {
+      if (filePath.endsWith(".inbox.jsonl")) throw new Error("simulated sweep failure");
+      await io.writeChunks!(filePath, chunks);
+    },
+  };
+  await s.claimsFor(failingSweep, deps).writeEntry("fold-6", "drain-fold", entry([c!]), entry(before.entry.turns));
+  const after = (await s.claimsFor(io).load("fold-6"))!;
+  assert.deepEqual(after.entry.turns.map((t) => t.content), [c!.content], "the committed progress stands and nothing resurrects");
+  s.cleanup();
+});
