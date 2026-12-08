@@ -178,6 +178,12 @@ function extractKeywords(text: string): string[] {
 
 // ─── Consolidator ────────────────────────────────────────────────────────────
 
+export interface PreferenceConsolidationOptions {
+  maxPreferences?: number;
+  includeCorrections?: boolean;
+  minConfidence?: number;
+}
+
 /**
  * Consolidate preference and correction memories into explicit preference statements.
  *
@@ -187,11 +193,7 @@ function extractKeywords(text: string): string[] {
  */
 export function consolidatePreferences(
   memories: MemoryFile[],
-  opts?: {
-    maxPreferences?: number;
-    includeCorrections?: boolean;
-    minConfidence?: number;
-  },
+  opts?: PreferenceConsolidationOptions,
 ): PreferenceConsolidationResult {
   const maxPreferences = opts?.maxPreferences ?? 20;
   const includeCorrections = opts?.includeCorrections ?? true;

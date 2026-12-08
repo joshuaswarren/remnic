@@ -7,7 +7,10 @@ import {
   augmentWithCausalPreferences,
   buildQueryAwarePreferenceSection,
   consolidatePreferences,
+  type ConsolidatedPreference,
+  type PreferenceConsolidationOptions,
 } from "../compounding/preference-consolidator.js";
+import { log } from "../logger.js";
 import { createRecallSectionMetricRecorder } from "../recall-qos.js";
 import type { StorageManager } from "../storage.js";
 import type { RecallInternalDeps } from "./recall-internal-deps.js";
@@ -100,14 +103,11 @@ export async function buildIrcPreferencesRecallSection(
     });
     return null;
   }
-  const memoryGroups = await Promise.all(
-    profileStorages.map((storage) => storage.readAllMemories()),
-  );
-  let preferences = consolidatePreferences(memoryGroups.flat(), {
+  let preferences = await readConsolidatedPreferences(profileStorages, {
     maxPreferences: config.ircMaxPreferences,
     includeCorrections: config.ircIncludeCorrections,
     minConfidence: config.ircMinConfidence,
-  }).preferences;
+  });
   if (resolveConversationContextCapabilities(config).cmcBehaviorLearning) {
     preferences = await augmentWithCausalPreferences(preferences, {
       memoryDir: config.memoryDir,
@@ -131,4 +131,63 @@ export async function buildIrcPreferencesRecallSection(
     success: true,
   });
   return section;
+}
+
+/** Consolidated preferences older than this are rebuilt in the background (#3752). */
+export const PREFERENCE_REFRESH_MS = 5 * 60_000;
+
+type PreferenceStorage = Pick<StorageManager, "dir" | "hotCacheKeyId" | "readAllMemories">;
+
+interface PreferenceEntry {
+  preferences: ConsolidatedPreference[];
+  loadedAt: number;
+  refresh: Promise<void> | null;
+}
+
+const preferencesByKey = new Map<string, PreferenceEntry>();
+
+async function consolidateFrom(
+  storages: PreferenceStorage[],
+  options: PreferenceConsolidationOptions,
+): Promise<ConsolidatedPreference[]> {
+  const memoryGroups = await Promise.all(storages.map((storage) => storage.readAllMemories()));
+  return consolidatePreferences(memoryGroups.flat(), options).preferences;
+}
+
+/**
+ * Preferences come from the whole corpus but change slowly, and a corpus
+ * re-read takes tens of seconds on a large store. Recall waits for the
+ * consolidation only the first time; after that it gets the last result at once,
+ * and a stale result starts one background rebuild (#3752). The key includes
+ * each store's secure-store key identity, so a locked store never receives
+ * preferences that another key decrypted.
+ */
+export async function readConsolidatedPreferences(
+  storages: PreferenceStorage[],
+  options: PreferenceConsolidationOptions,
+  now: number = Date.now(),
+): Promise<ConsolidatedPreference[]> {
+  const key = JSON.stringify([
+    storages.map((storage) => [storage.dir, storage.hotCacheKeyId()]),
+    options,
+  ]);
+  const entry = preferencesByKey.get(key);
+  if (!entry) {
+    const preferences = await consolidateFrom(storages, options);
+    preferencesByKey.set(key, { preferences, loadedAt: Date.now(), refresh: null });
+    return preferences;
+  }
+  if (entry.refresh === null && now - entry.loadedAt >= PREFERENCE_REFRESH_MS) {
+    entry.refresh = (async () => {
+      try {
+        entry.preferences = await consolidateFrom(storages, options);
+        entry.loadedAt = Date.now();
+      } catch (err) {
+        log.debug(`preferences refresh failed (previous result kept): ${err}`);
+      } finally {
+        entry.refresh = null;
+      }
+    })();
+  }
+  return entry.preferences;
 }
