@@ -375,3 +375,34 @@ test("reconcile migrates an in-family job from the legacy DST tz to the fixed-of
   assert.equal(schedule.tz, "Etc/GMT+6");
   assert.equal(job.updatedAtMs, 333);
 });
+
+test("reconcile preserves an operator-edited step expr at the default cadence", () => {
+  const cfg = parseConfig({
+    openaiApiKey: "sk-test",
+    memoryDir: "/tmp/remnic-hourly-cron-test",
+    hourlySummariesEnabled: true,
+  });
+  const existing: HourlySummaryCronJob = {
+    id: "engram-hourly-summary",
+    enabled: true,
+    createdAtMs: 111,
+    updatedAtMs: 111,
+    schedule: { kind: "cron", expr: "42 */6 * * *", tz: "America/Chicago" },
+    sessionTarget: "isolated",
+    wakeMode: "now",
+    payload: { kind: "agentTurn", message: "Call the tool `memory_summarize_hourly` with empty params." },
+    delivery: { mode: "none" },
+  };
+
+  const { changed, job } = reconcileHourlySummaryCronRouting(existing, cfg, {
+    nowMs: 444,
+  });
+  const schedule = scheduleOf(job);
+
+  // Only the tz migrates: the operator's step expr is never collapsed to
+  // hourly by startup reconciliation (review).
+  assert.equal(changed, true);
+  assert.equal(schedule.expr, "42 */6 * * *");
+  assert.equal(schedule.tz, "Etc/GMT+6");
+  assert.equal(job.updatedAtMs, 444);
+});

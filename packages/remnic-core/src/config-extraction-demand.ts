@@ -87,6 +87,9 @@ function unitIntervalFrom(cfg: RawConfig, key: "extractionOversizeSampleRate"): 
  * default cadence 1 this is exactly the resolved value (review: cadence 24
  * hid new summaries from recall entirely).
  */
+/** The fixed-offset zone the auto-registered hourly-summary cron runs on (no DST; see the wFC review on PR #3720). */
+export const HOURLY_SUMMARY_CRON_TZ = "Etc/GMT+6";
+
 export function summariesRecallLookbackHours(resolvedHours: number, cadenceHours: number | undefined): number {
   // 0 (or negative) is the documented disable value: cadence must never
   // revive it (review P1 — zero-value semantics are a compatibility contract).

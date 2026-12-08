@@ -29,6 +29,7 @@ import type {
 import { parseBackgroundGeneration } from "./background-generation-config.js";
 import { parseSearchBackend } from "./config-search-backend.js";
 import { parseExtractionDemandConfig } from "./config-extraction-demand.js";
+export { HOURLY_SUMMARY_CRON_TZ, summariesRecallLookbackHours } from "./config-extraction-demand.js";
 import { warnDeprecatedCausalImpactWeight } from "./config-deprecations.js";
 import { parseLocalLlmConfig } from "./local-llm-config.js";
 import { parseCorrectionConfig } from "./correction/correction-config.js";

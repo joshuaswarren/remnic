@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { HOURLY_SUMMARY_CRON_TZ } from "./config-extraction-demand.js";
 import { log } from "./logger.js";
 import { LocalLlmClient } from "./local-llm.js";
 import { FallbackLlmClient, fallbackLlmRuntimeContextFromConfig, gatewayTaskChainOptions } from "./fallback-llm.js";
@@ -111,6 +112,40 @@ export type HourlySummarizerLlmClients = {
   localLlm?: Pick<LocalLlmClient, "chatCompletion">;
   fallbackLlm?: Pick<FallbackLlmClient, "parseWithSchema">;
 };
+
+
+/**
+ * Floor an instant to the hour IN a named timezone (fixed-offset zones are
+ * exact; whole-hour zones make this a plain hour floor shifted by the zone's
+ * current offset). Used by the hourly summarizer so window boundaries follow
+ * the schedule's zone instead of the host's (review).
+ */
+export function floorToHourInTz(atMs: number, timeZone: string): number {
+  const offsetMinutes = tzOffsetMinutes(atMs, timeZone);
+  const shifted = atMs + offsetMinutes * 60_000;
+  const flooredShifted = Math.floor(shifted / 3_600_000) * 3_600_000;
+  return flooredShifted - offsetMinutes * 60_000;
+}
+
+function tzOffsetMinutes(atMs: number, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(atMs);
+  const get = (type: string): number => {
+    const raw = parts.find((part) => part.type === type)?.value ?? "0";
+    return Number(raw === "24" ? "0" : raw);
+  };
+  const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"));
+  return (asUtc - atMs) / 60_000;
+}
+
 
 export class HourlySummarizer {
   private summariesDir: string;
@@ -819,8 +854,11 @@ Respond with valid JSON matching this schema:
       // than producing an Invalid Date.
       const now = new Date();
       const intervalMs = this.summaryWindowMs;
-      const hourStart = new Date(now.getTime() - intervalMs);
-      hourStart.setMinutes(0, 0, 0);
+      // Floor in the SCHEDULE's fixed-offset zone, not host-local: the cron
+      // grid is Etc/GMT+6 (uniform in UTC), so host-local flooring on a DST
+      // host let a repeated local hour overlap windows and gap the next one
+      // (review).
+      const hourStart = new Date(floorToHourInTz(now.getTime() - intervalMs, HOURLY_SUMMARY_CRON_TZ));
       const hourEnd = new Date(hourStart.getTime() + intervalMs);
 
       // Get entries for this session in the target hour
