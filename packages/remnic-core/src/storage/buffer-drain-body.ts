@@ -43,9 +43,10 @@ export const DRAIN_BODY_WRITE_BOUND_BYTES = 500 * 1_048_576;
 /**
  * Serialize a claim body as chunks that concatenate to the exact
  * `JSON.stringify({ ...claim, key, foldedRecords })` shape. Per-turn and
- * per-array serialization keeps every piece small; string length is bytes or
- * less (JSON.stringify leaves non-ASCII raw), so a char count is a safe
- * conservative size bound.
+ * per-array serialization keeps every piece small. Size accounting is done
+ * in UTF-8 bytes downstream (`boundedClaimBody` via `Buffer.byteLength`) —
+ * `String.length` is UTF-16 code units, which is neither a byte count nor an
+ * upper bound for it.
  */
 export function* serializeClaimBody(claim: DrainClaimFile, foldedRecords?: string[]): Generator<string> {
   yield `{"key":${JSON.stringify(claim.key)},"entry":{"turns":[`;
