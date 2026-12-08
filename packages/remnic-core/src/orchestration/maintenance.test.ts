@@ -1011,6 +1011,111 @@ test("auto-compaction is a no-op when the ledger is below the threshold", async 
   }
 });
 
+test("auto-compaction leaves a valid over-trigger ledger untouched when no row overflows the cap (#3752)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-autocompact-nooverflow-"));
+  try {
+    const ledgerPath = path.join(memoryDir, "state", "memory-lifecycle-ledger.jsonl");
+    await mkdir(path.dirname(ledgerPath), { recursive: true });
+    // Valid append-only rows, appended out of canonical order the way a live
+    // ledger grows. A rewrite would only re-sort them: it drops nothing and the
+    // result stays over the 1 KiB trigger, so every interval would rewrite the
+    // whole ledger and archive another full copy.
+    const rows = Array.from({ length: 40 }, (_unused, i) => ({
+      eventId: `nooverflow-${String(39 - i).padStart(3, "0")}`,
+      memoryId: `mem-${String(39 - i).padStart(3, "0")}`,
+      eventType: "explicit_capture_accepted",
+      timestamp: new Date(Date.UTC(2026, 2, 8) + i * 1000).toISOString(),
+      actor: "explicit-capture",
+      ruleVersion: "memory-lifecycle-ledger.v1",
+    }));
+    await writeFile(ledgerPath, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`, "utf-8");
+    const before = await readFile(ledgerPath);
+    assert.ok(before.length > 1024, "fixture ledger is over the trigger");
+
+    const scheduler = buildCompactionScheduler(
+      fixtureConfig({
+        memoryDir,
+        memoryLifecycleLedgerCompactBytes: 1024,
+        memoryLifecycleLedgerCompactMinIntervalMs: 60 * 60 * 1000,
+      }),
+    );
+    try {
+      await scheduler.maybeCompactMemoryLifecycleLedger();
+      assert.ok(scheduler.lastLifecycleCompactionAtMs > 0, "the skipped pass still arms the throttle");
+    } finally {
+      await scheduler.dispose();
+    }
+    assert.deepEqual(await readFile(ledgerPath), before, "ledger left byte-for-byte");
+    await assert.rejects(
+      readdir(path.join(memoryDir, "archive", "memory-lifecycle-ledger")),
+      { code: "ENOENT" },
+      "no backup copy archived",
+    );
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("auto-compaction still rewrites an over-cap ledger whose unique history fits between trigger and cap (#3752)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-autocompact-overcap-dups-"));
+  try {
+    const ledgerPath = path.join(memoryDir, "state", "memory-lifecycle-ledger.jsonl");
+    await mkdir(path.dirname(ledgerPath), { recursive: true });
+    const rows = Array.from({ length: 40 }, (_unused, i) => JSON.stringify({
+      eventId: `overcap-${String(i).padStart(3, "0")}`,
+      memoryId: `mem-${String(i).padStart(3, "0")}`,
+      eventType: "explicit_capture_accepted",
+      timestamp: new Date(Date.UTC(2026, 2, 8) + i * 1000).toISOString(),
+      actor: "explicit-capture",
+      ruleVersion: "memory-lifecycle-ledger.v1",
+    }));
+    // Every row twice: the file is over the cap, its unique history is not.
+    await writeFile(ledgerPath, `${[...rows, ...rows].join("\n")}\n`, "utf-8");
+    const uniqueBytes = Buffer.byteLength(`${rows.join("\n")}\n`);
+    const cap = Math.floor(uniqueBytes * 1.5);
+    assert.ok((await stat(ledgerPath)).size >= cap, "fixture ledger is over the cap");
+
+    const scheduler = buildCompactionScheduler(
+      fixtureConfig({
+        memoryDir,
+        memoryLifecycleLedgerCompactBytes: 1024,
+        memoryLifecycleLedgerCompactMinIntervalMs: 60 * 60 * 1000,
+      }),
+    );
+    scheduler.lifecycleLedgerMaxBytes = cap;
+    try {
+      await scheduler.maybeCompactMemoryLifecycleLedger();
+    } finally {
+      await scheduler.dispose();
+    }
+    const after = await readFile(ledgerPath, "utf-8");
+    assert.ok(Buffer.byteLength(after) < cap, "rewrite brought the ledger under the cap");
+    assert.equal(after.trim().split("\n").length, rows.length, "duplicates dropped, unique history kept");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("the overflow skip never applies to an absent ledger: the rebuild still creates it (#3752)", async () => {
+  const { memoryDir, ledgerPath } = await seedMemoryDirWithOversizedLedger(64);
+  try {
+    await rm(ledgerPath);
+    const result = await rebuildMemoryLifecycleLedger({
+      memoryDir,
+      dryRun: false,
+      storage: new StorageManager(memoryDir),
+      preserveExistingEvents: true,
+      maxLedgerBytes: 10 * 1024 * 1024,
+      skipRewriteAtOrAboveBytes: 1,
+    });
+    assert.equal(result.rewritten, true);
+    const rows = (await readFile(ledgerPath, "utf-8")).trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(rows.map((r) => r.eventType), ["created", "updated"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
 test("auto-compaction singleflight: two requests racing through the over-cap probe compact once (#2033)", async () => {
   const { memoryDir, ledgerPath } = await seedMemoryDirWithOversizedLedger(4096);
   try {
@@ -1207,7 +1312,10 @@ test("auto-compaction re-encrypts an ENCRYPTED ledger's backup for the archive p
     // are path-bound to the SOURCE via AAD, so a byte copy to the archive path
     // would not decrypt there — the exact orphaning the fix prevents.
     const legacyIds = Array.from({ length: 80 }, (_, i) => `evt-legacy-${i}`);
-    const plaintextLedger = legacyIds
+    // Every row is written twice: the rebuild drops the duplicates, so the
+    // compacted ledger lands under the trigger and the rewrite really runs
+    // (a rewrite that stayed over the trigger is skipped, #3752).
+    const plaintextLedger = [...legacyIds, ...legacyIds]
       .map((id) => JSON.stringify({
         schemaVersion: 1, eventId: id, memoryId: "m-legacy", eventType: "note",
         timestamp: "2026-03-08T00:00:00.000Z", actor: "t", ruleVersion: "1",
@@ -1222,7 +1330,7 @@ test("auto-compaction re-encrypts an ENCRYPTED ledger's backup for the archive p
     const scheduler = buildCompactionSchedulerWithStorage(
       fixtureConfig({
         memoryDir,
-        memoryLifecycleLedgerCompactBytes: 1024,
+        memoryLifecycleLedgerCompactBytes: Math.floor(Buffer.byteLength(plaintextLedger) * 0.75),
         memoryLifecycleLedgerCompactMinIntervalMs: 60 * 60 * 1000,
       }),
       () => storage,
@@ -1249,7 +1357,7 @@ test("auto-compaction re-encrypts an ENCRYPTED ledger's backup for the archive p
       .sort();
     assert.deepEqual(
       decryptedIds,
-      [...legacyIds].sort(),
+      [...legacyIds, ...legacyIds].sort(),
       "backup preserves exactly the prior ledger's events, decryptable at the archive path",
     );
     // A byte-for-byte copy would carry the SOURCE path's AAD and fail here.
