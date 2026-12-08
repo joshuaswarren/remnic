@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import test from "node:test";
 
 import { type DrainClaimFile } from "./buffer-drain-claims.js";
 import { foldRecords, serializeClaimBody, sweepDrainedRecords } from "./buffer-drain-body.js";
+import { bufferTurnIdentityKey, type DrainTombstone } from "../buffer-turn-helpers.js";
 import type { BufferFileIo } from "./buffer-session-files.js";
 import type { BufferTurn } from "../types.js";
 
@@ -18,8 +20,8 @@ test("claim body serialization is byte-identical to JSON.stringify", () => {
     key: "k",
     entry: { turns: [turn("a"), turn("b")], retainedTurns: [turn("r")], lastExtractionAt: "2026-12-08T00:00:00.000Z", extractionCount: 3 },
     claimedAt: "2026-12-08T01:00:00.000Z",
-    drained: [turn("d")],
-    drainedRetained: [turn("dr")],
+    drained: markersOf([turn("d")]),
+    drainedRetained: markersOf([turn("dr")]),
     movedTurns: [turn("m")],
   };
   const serialized = Array.from(serializeClaimBody(claim, ["rec-1"])).join("");
@@ -68,11 +70,21 @@ function inboxIds(filePath: string): string[] {
     });
 }
 
+function markersOf(turns: BufferTurn[]): DrainTombstone[] {
+  return turns.map((turn) => ({ g: digestOf(turn), n: 1 }));
+}
+
+// Inlined (not bufferTurnDigest) so the probes also RUN against older heads
+// that lack the helper and fail on the sweep behavior itself.
+function digestOf(turn: BufferTurn): string {
+  return createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64");
+}
+
 test("sweep removes a record whose turns were all drained", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "remnic-sweep-"));
   const inboxPath = path.join(dir, "inbox.jsonl");
   writeFileSync(inboxPath, line("r1", [turn("alpha")]));
-  const result = await sweepDrainedRecords({ key: "k", io: plainIo(dir), inboxPath, drained: [turn("alpha")], drainedRetained: [] });
+  const result = await sweepDrainedRecords({ key: "k", io: plainIo(dir), inboxPath, drained: markersOf([turn("alpha")]), drainedRetained: [] });
   assert.equal(result.swept, 1, `swept ${result.swept}, kept ${result.keptCount}`);
   assert.throws(() => statSync(inboxPath), "a fully swept inbox is deleted");
   rmSync(dir, { recursive: true, force: true });
@@ -82,7 +94,7 @@ test("one drained occurrence sweeps only the first of two records holding the sa
   const dir = mkdtempSync(path.join(os.tmpdir(), "remnic-sweep-dup-"));
   const inboxPath = path.join(dir, "inbox.jsonl");
   writeFileSync(inboxPath, line("r1", [turn("ok")]) + line("r2", [turn("ok")]));
-  const result = await sweepDrainedRecords({ key: "k", io: plainIo(dir), inboxPath, drained: [turn("ok")], drainedRetained: [] });
+  const result = await sweepDrainedRecords({ key: "k", io: plainIo(dir), inboxPath, drained: markersOf([turn("ok")]), drainedRetained: [] });
   assert.equal(result.swept, 1, `one drained occurrence must sweep one record, swept ${result.swept}`);
   assert.deepEqual(inboxIds(inboxPath), ["r2"], "the second record keeps replaying");
   rmSync(dir, { recursive: true, force: true });
@@ -92,12 +104,9 @@ test("sweep keeps records whose turns are only partially drained", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "remnic-sweep-part-"));
   const inboxPath = path.join(dir, "inbox.jsonl");
   writeFileSync(inboxPath, line("r1", [turn("a"), turn("b")]));
-  const result = await sweepDrainedRecords({ key: "k", io: plainIo(dir), inboxPath, drained: [turn("b")], drainedRetained: [] });
+  const result = await sweepDrainedRecords({ key: "k", io: plainIo(dir), inboxPath, drained: markersOf([turn("b")]), drainedRetained: [] });
   assert.equal(result.swept, 0, "a partially drained record stays");
   assert.deepEqual(inboxIds(inboxPath), ["r1"]);
-  // The retained record replays with its FULL turns, so its tombstones must
-  // cover every identity the record holds — the extracted one included.
-  assert.equal(result.remaining.size, 2, "tombstone coverage spans every identity the retained record holds");
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -108,7 +117,7 @@ test("fold: a duplicate delivered turn stays pending instead of being silently d
     key: "k",
     entry: { turns: [turn("a")], lastExtractionAt: null, extractionCount: 0 },
     claimedAt: "t",
-    drained: [turn("b")],
+    drained: markersOf([turn("b")]),
   };
   const folded = foldRecords(claim, [
     { id: "r1", entry: { turns: [turn("a"), turn("b")], lastExtractionAt: null, extractionCount: 0 } },

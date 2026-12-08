@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { BufferEntryState, BufferState, BufferTurn, PluginConfig, SignalLevel } from "./types.js";
 import type { BufferEvictionHooks } from "./buffer-eviction.js";
 import type { TriggerDecision } from "./buffer-types.js";
@@ -13,8 +14,44 @@ export const EVICTION_HOOKS: BufferEvictionHooks = {
 
 /** Extracted identities retain whether they came from active or retained turns. */
 export interface DrainedTurnSets {
-  turns: BufferTurn[];
-  retainedTurns: BufferTurn[];
+  turns: DrainTombstone[];
+  retainedTurns: DrainTombstone[];
+}
+
+/**
+ * One extracted occurrence, stored by identity digest instead of the full
+ * turn: tombstone history for a drain claim must stay far below the readable
+ * body bound even for claims with hundreds of MB of turns, while still
+ * suppressing every extracted identity on replay and reconciliation.
+ * `g` is `bufferTurnDigest(turn)`; `n` the extracted occurrence count.
+ */
+export interface DrainTombstone {
+  g: string;
+  n: number;
+}
+
+/** Stable digest of a turn's canonical identity (bufferTurnsEqual ⟺ same digest). */
+export function bufferTurnDigest(turn: BufferTurn): string {
+  return createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64");
+}
+
+/** Remove the turns the tombstone markers cover (occurrence-aware; equivalent to subtractBufferTurns over the marked turns). */
+export function subtractBufferTurnsByMarkers(turns: readonly BufferTurn[], markers: readonly DrainTombstone[]): BufferTurn[] {
+  if (markers.length === 0) return [...turns];
+  const counts = new Map<string, number>();
+  for (const marker of markers) counts.set(marker.g, (counts.get(marker.g) ?? 0) + marker.n);
+  const used = new Map<string, number>();
+  const kept: BufferTurn[] = [];
+  for (const turn of turns) {
+    const digest = bufferTurnDigest(turn);
+    const usedCount = used.get(digest) ?? 0;
+    if (usedCount < (counts.get(digest) ?? 0)) {
+      used.set(digest, usedCount + 1);
+      continue;
+    }
+    kept.push(turn);
+  }
+  return kept;
 }
 
 export interface BufferTurnOwner {

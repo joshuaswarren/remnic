@@ -70,9 +70,9 @@ import path from "node:path";
 import { bufferSessionFileName, type BufferFileIo } from "./buffer-session-files.js";
 import { HandInMemo } from "./buffer-drain-handin-memo.js";
 import { INBOX_LISTING_PARSE_LIMIT, INBOX_SUFFIX, INBOX_UNREADABLE_BYTES, readInboxRecords, type InboxRecord } from "./buffer-drain-inbox.js";
-import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, foldRecords, serializeClaimBody, sweepDrainedRecords, trimTombstonesToReplay } from "./buffer-drain-body.js";
+import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, foldRecords, serializeClaimBody, sweepDrainedRecords } from "./buffer-drain-body.js";
 import { readDrainClaimTotals, type DrainClaimTotals } from "./drain-claim-totals.js";
-import { bufferTurnIdentityKey, subtractBufferTurns, type DrainedTurnSets } from "../buffer-turn-helpers.js";
+import { subtractBufferTurns, type DrainedTurnSets, type DrainTombstone } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
 import { isErrnoCode } from "../utils/errno.js";
 import { withHeldFileLock } from "../utils/serialize-mutations.js";
@@ -102,14 +102,16 @@ export interface DrainClaimFile {
   entry: BufferEntryState;
   claimedAt: string;
   /**
-   * Turns the drain already extracted. Non-empty means the session was
-   * drained and the claim is a TOMBSTONE: a live buffer owner subtracts
-   * these from its (possibly stale) copy instead of writing them back, so
-   * drained turns can never be resurrected.
+   * Turns the drain already extracted, as identity-digest markers. Non-empty
+   * means the session was drained and the claim is a TOMBSTONE: a live
+   * buffer owner subtracts these from its (possibly stale) copy instead of
+   * writing them back, so drained turns can never be resurrected. Markers
+   * (digest + count) keep tombstone history far below the readable body
+   * bound even for claims with hundreds of MB of turns.
    */
-  drained?: BufferTurn[];
+  drained?: DrainTombstone[];
   /** Same tombstone for turns the drain extracted from `retainedTurns`. */
-  drainedRetained?: BufferTurn[];
+  drainedRetained?: DrainTombstone[];
   /**
    * Pending turns whose only copy sits in the other list than the one they
    * were claimed into (active to retained or back). When such a turn is
@@ -234,12 +236,13 @@ function parseBody(raw: string): DrainClaimFile | null {
     claimedAt: body.claimedAt ?? new Date().toISOString(),
   };
   if (Array.isArray(body.drained)) {
-    // SAFETY: same boundary as the turns above (this module writes the file).
-    claim.drained = body.drained as BufferTurn[];
+    // SAFETY: same boundary as the turns above (this module writes the file);
+    // drained entries are identity-digest tombstone markers, not turns.
+    claim.drained = body.drained as DrainTombstone[];
   }
   if (Array.isArray(body.drainedRetained)) {
     // SAFETY: same boundary as the turns above (this module writes the file).
-    claim.drainedRetained = body.drainedRetained as BufferTurn[];
+    claim.drainedRetained = body.drainedRetained as DrainTombstone[];
   }
   if (Array.isArray(body.movedTurns)) {
     // SAFETY: same boundary as the turns above (this module writes the file).
@@ -792,8 +795,11 @@ export class BufferDrainClaims {
         drained: claim.drained ?? [],
         drainedRetained: claim.drainedRetained ?? [],
         movedTurns: claim.movedTurns,
-        lateTurns: folded ? subtractBufferTurns(claim.entry.turns, seenTurns) : [],
-        lateRetained: folded ? subtractBufferTurns(claim.entry.retainedTurns ?? [], seenRetained) : [],
+        // Late turns exist in BOTH paths: the folded view carries them in the
+        // folded claim, and a body that has already compacted hand-ins carries
+        // them in claim.entry — dropping them here would lose those turns.
+        lateTurns: subtractBufferTurns(claim.entry.turns, seenTurns),
+        lateRetained: subtractBufferTurns(claim.entry.retainedTurns ?? [], seenRetained),
       });
       const nextClaim: DrainClaimFile = {
         ...claim,
@@ -807,15 +813,15 @@ export class BufferDrainClaims {
         // fully drained records out of the inbox, then keep exactly the
         // tombstones the remaining records still need (plus the newest
         // extraction marker for the finish gate). No lost or replayed turns.
-        const { remaining } = await sweepDrainedRecords({
+        await sweepDrainedRecords({
           key,
           io: this.io,
           inboxPath: this.inboxFor(key),
           drained: nextClaim.drained ?? [],
           drainedRetained: nextClaim.drainedRetained ?? [],
+          movedTurns: nextClaim.movedTurns,
         });
-        const tombstones = trimTombstonesToReplay({ drained: nextClaim.drained ?? [], drainedRetained: nextClaim.drainedRetained ?? [], remaining });
-        await this.writeClaimBody(key, { ...nextClaim, drained: tombstones.drained, drainedRetained: tombstones.drainedRetained }, [], { keepInbox: true, boundBytes: this.drainBoundBytes });
+        await this.writeClaimBody(key, nextClaim, [], { keepInbox: true, boundBytes: this.drainBoundBytes });
         return;
       }
       await this.writeClaimBody(key, nextClaim, consumed, { boundBytes: this.drainBoundBytes });

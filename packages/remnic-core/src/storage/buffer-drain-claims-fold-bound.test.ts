@@ -20,6 +20,11 @@ import test from "node:test";
 import { BufferDrainClaims, type DrainClaimFile, type DrainLease } from "./buffer-drain-claims.js";
 import { bufferSessionFileName, type BufferFileIo } from "./buffer-session-files.js";
 import { initLogger, resetLogger } from "../logger.js";
+import { bufferTurnDigest, type DrainTombstone } from "../buffer-turn-helpers.js";
+
+function markersOf(turns: BufferTurn[]): DrainTombstone[] {
+  return turns.map((turn) => ({ g: bufferTurnDigest(turn), n: 1 }));
+}
 import type { BufferEntryState, BufferTurn } from "../types.js";
 
 interface WallIo {
@@ -207,7 +212,7 @@ test("an oversized claim still accepts drain progress and ends smaller", async (
   await s.claimsFor(io, deps).writeEntry("fold-3", ownerId, entry([a]), entry(before.entry.turns));
   assert.ok(exists(s.inboxPath("fold-3")), "the oversized progress write keeps the inbox");
   const drained = await s.claimsFor(io).drainedTurnsForOwner("fold-3", ownerId);
-  assert.deepEqual(drained?.turns.map((t) => t.content), [b.content], "the extracted turn is tombstoned");
+  assert.deepEqual(drained?.turns, markersOf([b]), "the extracted turn is tombstoned");
   const after = (await s.claimsFor(io).load("fold-3"))!;
   assert.deepEqual(after.entry.turns.map((t) => t.content), [a.content], "the folded view keeps the remainder and drops the extracted turn");
   assert.ok(statSync(path.join(s.drainDir, bufferSessionFileName("fold-3"))).size < bodyBytesBefore, "the progress body ends smaller than body+inbox before");

@@ -19,11 +19,9 @@
  */
 
 import { unlink } from "node:fs/promises";
-import { createHash } from "node:crypto";
-
 import { log } from "../logger.js";
 import { isErrnoCode } from "../utils/errno.js";
-import { bufferTurnIdentityKey } from "../buffer-turn-helpers.js";
+import { bufferTurnDigest, bufferTurnIdentityKey, type DrainTombstone } from "../buffer-turn-helpers.js";
 import type { DrainClaimFile } from "./buffer-drain-claims.js";
 import type { InboxRecord } from "./buffer-drain-inbox.js";
 import { readInboxRecords } from "./buffer-drain-inbox.js";
@@ -182,12 +180,18 @@ export function foldRecords(claim: DrainClaimFile, records: readonly InboxRecord
   // tombstoned turn suppresses exactly one record occurrence — the first record holding
   // it — so a duplicate delivered in a later record stays pending and is never silently
   // dropped by the fold.
-  const drainedActive = digestCounts(claim.drained ?? []);
-  const drainedRetainedCounts = digestCounts(claim.drainedRetained ?? []);
+  const drainedActive = markerCounts(claim.drained);
+  const drainedRetainedCounts = markerCounts(claim.drainedRetained);
+  // movedTurns tombstone the ORIGINAL-list copy of an unextracted crossed
+  // turn: a replayed record's ACTIVE occurrence of such a turn suppresses too.
+  const activeAllowance = movedDigestCounts(claim.movedTurns);
+  for (const [digest, count] of drainedActive) {
+    activeAllowance.set(digest, (activeAllowance.get(digest) ?? 0) + count);
+  }
   const consumedActive = new Map<string, number>();
   const consumedRetained = new Map<string, number>();
   const consume = (turn: BufferTurn, allowance: Map<string, number>, consumed: Map<string, number>): boolean => {
-    const digest = createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64");
+    const digest = bufferTurnDigest(turn);
     if ((consumed.get(digest) ?? 0) < (allowance.get(digest) ?? 0)) {
       consumed.set(digest, (consumed.get(digest) ?? 0) + 1);
       return true;
@@ -219,8 +223,8 @@ export function foldRecords(claim: DrainClaimFile, records: readonly InboxRecord
 /** What one drainer progress write produces: updated tombstones, cross-list
  * bookkeeping, and the claim's next entry. */
 export interface DrainProgress {
-  drained: BufferTurn[];
-  drainedRetained: BufferTurn[];
+  drained: DrainTombstone[];
+  drainedRetained: DrainTombstone[];
   moved: BufferTurn[];
   next: BufferEntryState;
 }
@@ -234,9 +238,9 @@ export function computeDrainProgress(deps: {
   seenTurns: readonly BufferTurn[];
   seenRetained: readonly BufferTurn[];
   entry: BufferEntryState;
-  /** The claim's tombstones so far; extracted turns are APPENDED to these. */
-  drained: readonly BufferTurn[];
-  drainedRetained: readonly BufferTurn[];
+  /** The claim's tombstones so far; newly extracted turns are APPENDED as markers. */
+  drained: readonly DrainTombstone[];
+  drainedRetained: readonly DrainTombstone[];
   movedTurns: readonly BufferTurn[] | undefined;
   lateTurns: readonly BufferTurn[];
   lateRetained: readonly BufferTurn[];
@@ -296,13 +300,14 @@ export function computeDrainProgress(deps: {
   appendUnmatched(seenTurns, matchedActiveCounts, extractedActive);
   const extractedRetained: BufferTurn[] = [];
   appendUnmatched(seenRetained, matchedRetainedCounts, extractedRetained);
-  const drained = [...deps.drained, ...extractedActive];
-  const drainedRetained = [...deps.drainedRetained, ...extractedRetained];
+  const toMarker = (turn: BufferTurn): DrainTombstone => ({ g: bufferTurnDigest(turn), n: 1 });
+  const drained = [...deps.drained, ...extractedActive.map(toMarker)];
+  const drainedRetained = [...deps.drainedRetained, ...extractedRetained.map(toMarker)];
   for (const turn of extractedActive) {
-    if (removeOneByIdentity(moved, bufferTurnIdentityKey(turn))) drainedRetained.push(turn);
+    if (removeOneByIdentity(moved, bufferTurnIdentityKey(turn))) drainedRetained.push(toMarker(turn));
   }
   for (const turn of extractedRetained) {
-    if (removeOneByIdentity(moved, bufferTurnIdentityKey(turn))) drained.push(turn);
+    if (removeOneByIdentity(moved, bufferTurnIdentityKey(turn))) drained.push(toMarker(turn));
   }
   // Source occurrences of an ambiguous identity are restored BEFORE late
   // arrivals are appended, so a late equal turn cannot stand in for them.
@@ -318,13 +323,20 @@ export function computeDrainProgress(deps: {
   return { drained, drainedRetained, moved, next };
 }
 
-/** Per-identity occurrence counts of the turns' canonical identity digests. */
-function digestCounts(turns: readonly BufferTurn[]): Map<string, number> {
+/** Per-identity occurrence counts of FULL turns (moved crosses active->retained while its record replays). */
+function movedDigestCounts(turns: readonly BufferTurn[] | undefined): Map<string, number> {
   const counts = new Map<string, number>();
-  for (const turn of turns) {
-    const digest = createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64");
+  for (const turn of turns ?? []) {
+    const digest = bufferTurnDigest(turn);
     counts.set(digest, (counts.get(digest) ?? 0) + 1);
   }
+  return counts;
+}
+
+/** Per-identity occurrence counts of tombstone markers. */
+function markerCounts(markers: readonly DrainTombstone[] | undefined): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const marker of markers ?? []) counts.set(marker.g, (counts.get(marker.g) ?? 0) + marker.n);
   return counts;
 }
 
@@ -332,34 +344,27 @@ function digestCounts(turns: readonly BufferTurn[]): Map<string, number> {
 function allRecordCounts(records: readonly InboxRecord[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const record of records) {
-    for (const [digest, count] of digestCounts(record.entry.turns)) {
-      counts.set(digest, (counts.get(digest) ?? 0) + count);
-    }
-    for (const [digest, count] of digestCounts(record.entry.retainedTurns ?? [])) {
-      counts.set(digest, (counts.get(digest) ?? 0) + count);
+    for (const turn of [...record.entry.turns, ...(record.entry.retainedTurns ?? [])]) {
+      const digest = bufferTurnDigest(turn);
+      counts.set(digest, (counts.get(digest) ?? 0) + 1);
     }
   }
   return counts;
 }
 
 /**
- * Drain-side sweep for an oversized claim (codex round-2 P1): tombstones and
- * retained inbox records must cover the same turns, or a trimmed tombstone
- * lets its record replay an already-extracted turn. So a progress write past
- * the drain bound (1) streams the inbox and drops every FULLY drained record
- * — one whose turns are all covered by the tombstones — rewriting it
- * atomically through `io.writeChunks`, and (2) returns the per-identity
- * counts the retained records still need, so the caller keeps exactly those
- * tombstones. Content never shrinks below what the folded view owes: swept
- * records were fully extracted, kept records keep their tombstones, and the
- * caller additionally retains the newest extraction marker (the finish gate
- * reads `drained > 0`). Crash between the inbox rewrite and the body write
- * degrades to the ordinary interrupted-progress window: the chunk is
- * re-extracted, never lost.
+ * Drain-side sweep for an oversized claim (codex round-2 P1): the retained
+ * inbox replays with the tombstones subtracted, so records whose turns are
+ * ALL covered by the post-progress tombstones contribute nothing to any
+ * future fold and are removed (atomically, through `io.writeChunks`).
+ * Tombstones themselves are compact digest markers and are never trimmed, so
+ * the progress body shrinks monotonically and no extracted turn can
+ * resurrect. Crash between the inbox rewrite and the body write degrades to
+ * the ordinary interrupted-progress window: the chunk is re-extracted,
+ * never lost.
  */
-/** What the sweep found: the replay counts retained records still need, plus sweep counts. */
+/** What the sweep did: how many records were fully drained (removed) and how many keep replaying. */
 export interface SweepResult {
-  remaining: Map<string, number>;
   swept: number;
   keptCount: number;
 }
@@ -368,26 +373,33 @@ export async function sweepDrainedRecords(deps: {
   key: string;
   io: BufferFileIo;
   inboxPath: string;
-  drained: readonly BufferTurn[];
-  drainedRetained: readonly BufferTurn[];
+  drained: readonly DrainTombstone[];
+  drainedRetained: readonly DrainTombstone[];
+  movedTurns?: readonly BufferTurn[];
 }): Promise<SweepResult> {
   let records: InboxRecord[];
   try {
     records = await readInboxRecords(deps.io, deps.inboxPath);
   } catch (err) {
-    if (isErrnoCode(err, "ENOENT")) return { remaining: new Map(), swept: 0, keptCount: 0 };
+    if (isErrnoCode(err, "ENOENT")) return { swept: 0, keptCount: 0 };
     throw err;
   }
-  const drainedCounts = digestCounts(deps.drained);
-  const drainedRetainedCounts = digestCounts(deps.drainedRetained);
+  const drainedCounts = markerCounts(deps.drained);
+  const drainedRetainedCounts = markerCounts(deps.drainedRetained);
   // Occurrence-aware consumption SHARED across records: each drained
   // occurrence suppresses exactly one record occurrence — the first record
   // holding it — so a later record with the same turn keeps replaying.
   // (Per-record fresh counts would let one drained turn sweep every record
   // holding it, and digest-vs-raw key mismatches would sweep nothing.)
+  // A moved (crossed-list, unextracted) turn also suppresses its record's
+  // ACTIVE copy, matching foldRecords' replay suppression.
+  const activeAllowance = movedDigestCounts(deps.movedTurns);
+  for (const [digest, count] of drainedCounts) {
+    activeAllowance.set(digest, (activeAllowance.get(digest) ?? 0) + count);
+  }
   const consumed = new Map<string, number>();
   const consumes = (turn: BufferTurn, counts: Map<string, number>): boolean => {
-    const digest = createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64");
+    const digest = bufferTurnDigest(turn);
     if ((consumed.get(digest) ?? 0) < (counts.get(digest) ?? 0)) {
       consumed.set(digest, (consumed.get(digest) ?? 0) + 1);
       return true;
@@ -395,12 +407,11 @@ export async function sweepDrainedRecords(deps: {
     return false;
   };
   const kept: InboxRecord[] = [];
-  const remaining = new Map<string, number>();
   let swept = 0;
   for (const record of records) {
     const leftover: BufferTurn[] = [];
     for (const turn of record.entry.turns) {
-      if (!consumes(turn, drainedCounts)) leftover.push(turn);
+      if (!consumes(turn, activeAllowance)) leftover.push(turn);
     }
     for (const turn of record.entry.retainedTurns ?? []) {
       if (!consumes(turn, drainedRetainedCounts)) leftover.push(turn);
@@ -411,22 +422,15 @@ export async function sweepDrainedRecords(deps: {
       continue;
     }
     kept.push(record);
-    // The retained record is rewritten with its FULL original turns (the fold
-    // subtracts tombstones at view time), so the caller must keep tombstones
-    // covering every identity the record holds — not just its leftovers.
-    for (const [digest, count] of digestCounts([...record.entry.turns, ...(record.entry.retainedTurns ?? [])])) {
-      remaining.set(digest, (remaining.get(digest) ?? 0) + count);
-    }
   }
-  if (swept === 0) return { remaining, swept: 0, keptCount: kept.length };
+  if (swept === 0) return { swept: 0, keptCount: kept.length };
   if (!deps.io.writeChunks) {
-    // Without a chunked rewrite the sweep cannot shrink the inbox safely, so
-    // the caller keeps every tombstone (remaining covers all records).
-    return { remaining: allRecordCounts(records), swept: 0, keptCount: kept.length };
+    // Without a chunked rewrite the sweep cannot shrink the inbox safely.
+    return { swept: 0, keptCount: kept.length };
   }
   if (kept.length === 0) {
     await unlink(deps.inboxPath).catch(() => {});
-    return { remaining, swept, keptCount: 0 };
+    return { swept, keptCount: 0 };
   }
   // Atomically rewrite the inbox without the fully drained records.
   const rewrite = function* (): Generator<string> {
@@ -435,47 +439,7 @@ export async function sweepDrainedRecords(deps: {
     }
   };
   await deps.io.writeChunks(deps.inboxPath, rewrite());
-  return { remaining, swept, keptCount: kept.length };
-}
-
-/** Tombstones narrowed to what the retained inbox still replays, plus the
- * newest extraction marker each list needs for the finish gate. */
-export interface TrimmedTombstones {
-  drained: BufferTurn[];
-  drainedRetained: BufferTurn[];
-}
-
-/**
- * Keep exactly the tombstones the retained inbox records still need (their
- * identities, occurrence-aware), always retaining the newest drained entry
- * of each list — the finish gate reads `drained > 0`, and the newest marker
- * is the one whose duplicate window matters most.
- */
-export function trimTombstonesToReplay(deps: {
-  drained: readonly BufferTurn[];
-  drainedRetained: readonly BufferTurn[];
-  remaining: Map<string, number>;
-}): TrimmedTombstones {
-  const keepWithin = (turns: readonly BufferTurn[], counts: Map<string, number>): BufferTurn[] => {
-    const used = new Map<string, number>();
-    const kept: BufferTurn[] = [];
-    for (const turn of turns) {
-      const digest = createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64");
-      const needed = counts.get(digest) ?? 0;
-      const usedCount = used.get(digest) ?? 0;
-      if (usedCount < needed) {
-        used.set(digest, usedCount + 1);
-        kept.push(turn);
-      }
-    }
-    return kept;
-  };
-  const drained = keepWithin(deps.drained, deps.remaining);
-  const drainedRetained = keepWithin(deps.drainedRetained, deps.remaining);
-  // The finish gate (isDrained) requires at least one tombstone.
-  if (deps.drained.length > 0 && drained.length === 0) drained.push(deps.drained[deps.drained.length - 1]!);
-  if (deps.drainedRetained.length > 0 && drainedRetained.length === 0) drainedRetained.push(deps.drainedRetained[deps.drainedRetained.length - 1]!);
-  return { drained, drainedRetained };
+  return { swept, keptCount: kept.length };
 }
 
 /**
