@@ -263,7 +263,7 @@ test("a prefixed transcript identity classified as a skip-listed channel reports
     // transcript identity classifies as "session" (skip-listed) — append
     // would silently no-op, so NO message may be declared durable or appended.
     const result = await persister.persist(
-      orchestrator as unknown as Orchestrator,
+      orchestrator,
       "ns:agent:dup:s9",
       [
         { role: "user", content: "oversized turn on a skip-listed effective channel" },
