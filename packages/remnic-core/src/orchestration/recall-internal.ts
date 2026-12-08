@@ -79,7 +79,7 @@ import { createEnrichmentAbortHandle, observeEnrichmentPromise, type DeferredEnr
 import { findUnresolvedEntityRefs } from "../reconstruct.js";
 import { rerankLocalOrNoop, reorderByRankedKeys } from "../rerank.js";
 import { buildResponseGuidanceRecallSection, shouldRecallResponseGuidance } from "../response-guidance-recall.js";
-import { type ParallelSearchResult, mergeWithAgentResults, runDirectAgent, runTemporalAgent, shouldRunAgent } from "../retrieval-agents.js";
+import { type ParallelSearchResult, mergeDedupedAgentGroups, mergeWithAgentResults, runDirectAgent, runTemporalAgent, shouldRunAgent } from "../retrieval-agents.js";
 import { resolveScopePlan } from "../scopes/scope-plan.js";
 import type { SearchDegradation } from "../search/port.js";
 import { type VerifiedSemanticRuleResult, compareVerifiedSemanticRuleResults, searchVerifiedSemanticRules } from "../semantic-rule-verifier.js";
@@ -126,6 +126,7 @@ import type { RecallInternalDeps } from "./recall-internal-deps.js";
 import { appendEpisodicContextSection } from "./episodic-context-section.js";
 import { resolveCompositeProfileStorage } from "./recall-profile-storage.js";
 import { fetchQmdMemoryResultsWithRecognitionSwap } from "./recall-recognition-search.js";
+import { createQmdPhaseWaits, logSlowQmdPhaseWaits, type QmdPhaseWaits } from "./recall-qmd-phase-waits.js";
 
 export class RecallInternalCoordinator {
   private readonly securityCapabilities: SecurityCapabilitySet;
@@ -1896,6 +1897,15 @@ export class RecallInternalCoordinator {
       });
     })().catch(() => null);
     const qmdEnrichmentAbort = enrichmentAbort();
+    // Per-await wait times for the slow-phase log (0 = the await never ran).
+    const qmdPhaseStartMs = Date.now();
+    const qmdPhaseWaits = createQmdPhaseWaits();
+    const qmdTimed = async <T>(key: keyof QmdPhaseWaits, pending: Promise<T>): Promise<T> => {
+      const startMs = Date.now();
+      const value = await pending;
+      qmdPhaseWaits[key] = Date.now() - startMs;
+      return value;
+    };
     const qmdPromise = observeEnrichmentPromise(
       (async (): Promise<QmdPhaseResult> => {
         const t0 = Date.now();
@@ -1951,7 +1961,7 @@ export class RecallInternalCoordinator {
         );
         const staleQmdFallback =
           cachedQmd?.source === "stale" ? cachedQmd : null;
-        const queryAwarePrefilter = await queryAwarePrefilterPromise;
+        const queryAwarePrefilter = await qmdTimed("prefilter", queryAwarePrefilterPromise);
         const queryAwarePrefilterIsEmpty =
           queryAwarePrefilter.candidatePaths?.size === 0;
         const emptyQueryAwareQmdResult: Exclude<QmdPhaseResult, null> = {
@@ -1976,7 +1986,7 @@ export class RecallInternalCoordinator {
           }
           return cachedQmd.value;
         }
-        const crossScriptPlan = await crossScriptPlanPromise;
+        const crossScriptPlan = await qmdTimed("crossScript", crossScriptPlanPromise);
         if (crossScriptPlan?.degradation) {
           backendDegradations.push(crossScriptPlan.degradation);
         }
@@ -2018,7 +2028,7 @@ export class RecallInternalCoordinator {
             return null;
           }
           this.deps.lastQmdReprobeAtMs = now;
-          const reprobed = await this.deps.qmd.probe();
+          const reprobed = await qmdTimed("probe", this.deps.qmd.probe());
           if (!reprobed) {
             if (staleQmdFallback) {
               recordRecallSectionMetric({
@@ -2075,19 +2085,7 @@ export class RecallInternalCoordinator {
                           return [] as ParallelSearchResult[];
                         }),
                       ),
-                    ).then((groups) => {
-                      const merged: ParallelSearchResult[] = [];
-                      const seen = new Set<string>();
-                      for (const result of groups.flat()) {
-                        const key = `${(result as any).namespace ?? ""}\0${(result as any).path ?? JSON.stringify(result)}`;
-                        if (seen.has(key)) continue;
-                        seen.add(key);
-                        merged.push(result);
-                      }
-                      return merged
-                        .sort((a, b) => b.score - a.score)
-                        .slice(0, maxPerAgent);
-                    })
+                    ).then((groups) => mergeDedupedAgentGroups(groups, maxPerAgent))
                   : Promise.resolve([] as ParallelSearchResult[]),
                 shouldRunAgent("temporal", retrievalQuery, 0)
                   ? Promise.all(
@@ -2103,26 +2101,16 @@ export class RecallInternalCoordinator {
                           return [] as ParallelSearchResult[];
                         }),
                       ),
-                    ).then((groups) => {
-                      const merged: ParallelSearchResult[] = [];
-                      const seen = new Set<string>();
-                      for (const result of groups.flat()) {
-                        const key = `${(result as any).namespace ?? ""}\0${(result as any).path ?? JSON.stringify(result)}`;
-                        if (seen.has(key)) continue;
-                        seen.add(key);
-                        merged.push(result);
-                      }
-                      return merged
-                        .sort((a, b) => b.score - a.score)
-                        .slice(0, maxPerAgent);
-                    })
+                    ).then((groups) => mergeDedupedAgentGroups(groups, maxPerAgent))
                   : Promise.resolve([] as ParallelSearchResult[]),
               ])
             : null;
 
         try {
           const filteredResults =
-            await fetchQmdMemoryResultsWithRecognitionSwap(
+            await qmdTimed(
+              "fetch",
+              fetchQmdMemoryResultsWithRecognitionSwap(
               this.deps,
               retrievalQuery,
               qmdFetchLimit,
@@ -2145,7 +2133,8 @@ export class RecallInternalCoordinator {
                   });
                 },
               },
-            );
+            )
+          );
 
           const preAugmentTopScore =
             filteredResults.length > 0
@@ -2156,7 +2145,7 @@ export class RecallInternalCoordinator {
           if (caps.parallelRetrieval && specializedAgentPromise) {
             try {
               const [directResults, temporalResults] =
-                await specializedAgentPromise;
+                await qmdTimed("agents", specializedAgentPromise);
               if (filteredResults.length > 0) {
                 const w = this.deps.config.parallelAgentWeights;
                 maxSpecializedScore = Math.max(
@@ -2252,7 +2241,10 @@ export class RecallInternalCoordinator {
           );
           return null;
         })
-        .finally(() => qmdEnrichmentAbort.dispose()),
+        .finally(() => {
+          logSlowQmdPhaseWaits(traceId, qmdPhaseStartMs, qmdPhaseWaits);
+          qmdEnrichmentAbort.dispose();
+        }),
       () => {
         // The enrichment budget abandoned the hot QMD phase mid-flight
         // (#1536, codex round-7 on #1544): QmdClient treats this abort as

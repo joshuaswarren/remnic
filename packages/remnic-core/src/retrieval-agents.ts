@@ -530,6 +530,26 @@ export async function mergeWithAgentResults(
   return populateEmptySnippets(merged, memoryDir);
 }
 
+/**
+ * Flatten per-agent result groups into one deduplicated (namespace, path)
+ * score-ranked list capped at `maxPerAgent` — the shared shape of the direct
+ * and temporal agent pipelines in recall's qmd phase.
+ */
+export function mergeDedupedAgentGroups(
+  groups: ParallelSearchResult[][],
+  maxPerAgent: number,
+): ParallelSearchResult[] {
+  const merged: ParallelSearchResult[] = [];
+  const seen = new Set<string>();
+  for (const result of groups.flat()) {
+    const key = `${result.namespace ?? ""}\0${result.path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(result);
+  }
+  return merged.sort((a, b) => b.score - a.score).slice(0, maxPerAgent);
+}
+
 // ─── Augmentation helper (used by tests; orchestrator uses inline logic) ─────
 //
 // NOTE: This function passes the same `memoryDir` to both direct and temporal
