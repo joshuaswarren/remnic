@@ -70,6 +70,7 @@ import path from "node:path";
 import { bufferSessionFileName, type BufferFileIo } from "./buffer-session-files.js";
 import { HandInMemo } from "./buffer-drain-handin-memo.js";
 import { INBOX_LISTING_PARSE_LIMIT, INBOX_SUFFIX, INBOX_UNREADABLE_BYTES, readInboxRecords, type InboxRecord } from "./buffer-drain-inbox.js";
+import { CLAIM_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, serializeClaimBody } from "./buffer-drain-body.js";
 import { readDrainClaimTotals, type DrainClaimTotals } from "./drain-claim-totals.js";
 import { bufferTurnIdentityKey, subtractBufferTurns, type DrainedTurnSets } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
@@ -435,16 +436,25 @@ export class BufferDrainClaims {
       readTotals?: (dir: string, opts: { maxClaims?: number }) => Promise<DrainClaimTotals>;
       /** Inbox size that triggers a hand-in compaction; production keeps `INBOX_COMPACTION_BYTES`. */
       compactionBytes?: number;
+      /** Largest claim body any writer may create; production keeps `CLAIM_BODY_WRITE_BOUND_BYTES`. */
+      bodyBoundBytes?: number;
     } = {},
   ) {
     this.readTotals = deps.readTotals ?? readDrainClaimTotals;
     this.compactionBytes = deps.compactionBytes ?? INBOX_COMPACTION_BYTES;
+    this.bodyBoundBytes = deps.bodyBoundBytes ?? CLAIM_BODY_WRITE_BOUND_BYTES;
   }
 
   private readonly handIns = new HandInMemo();
 
   /** Inbox size that triggers a hand-in compaction (see `INBOX_COMPACTION_BYTES`). */
   private readonly compactionBytes: number;
+
+  /** Largest claim body any writer may create (see `CLAIM_BODY_WRITE_BOUND_BYTES`). */
+  private readonly bodyBoundBytes: number;
+
+  /** Claims whose skipped compaction this process already warned about (log-once). */
+  private readonly compactionWarned = new Set<string>();
 
   /** Last `claimTotals` scan; the /health path polls per request (#3442). */
   private totalsCache: { atMs: number; totals: DrainClaimTotals } | null = null;
@@ -568,7 +578,12 @@ export class BufferDrainClaims {
     await mkdir(this.dir, { recursive: true });
     const bodyPath = this.fileFor(key);
     const foldedRecords = consumed.length > 0 ? [...consumed] : undefined;
-    await this.io.write(bodyPath, JSON.stringify({ ...claim, key, foldedRecords }));
+    // Chunks, never one string: a folded body past V8's string limit must be
+    // writable (and `boundedClaimBody` refuses past the readable bound, so a
+    // body a `parseBody` reader could not re-read is never created).
+    const chunks = () => boundedClaimBody(serializeClaimBody(claim, foldedRecords), this.bodyBoundBytes, key);
+    if (this.io.writeChunks) await this.io.writeChunks(bodyPath, chunks());
+    else await this.io.write(bodyPath, Array.from(chunks()).join(""));
     await stat(bodyPath).then((identity) => this.writeSummary(bodyPath, claim, identity), () => {});
     await unlink(this.inboxFor(key)).catch(() => {});
   }
@@ -754,15 +769,6 @@ export class BufferDrainClaims {
     }
   }
 
-  /** Inbox byte size (0 when absent, -1 when unreadable), for the compaction bound. */
-  private async inboxBytes(key: string): Promise<number> {
-    try {
-      return (await stat(this.inboxFor(key))).size;
-    } catch (err) {
-      return isErrnoCode(err, "ENOENT") ? 0 : -1;
-    }
-  }
-
   /**
    * Hand a live owner's in-memory entry to the claim (the path a buffer owner
    * takes instead of persisting a claimed session): ONE append to the inbox,
@@ -783,24 +789,39 @@ export class BufferDrainClaims {
       // nothing to hand over; the drain already owns everything.
       if (!this.isClaimed(key)) return;
       // An inbox past the bound folds into the body here, inside the claim
-      // lock we already hold: the inbox cannot grow without limit, readers
-      // (the drainer's fold) never parse more than the bound, and no inbox
-      // can reach V8's string limit again (wFN 2026-12-08). The memo is
-      // re-stamped because the body now holds exactly what the inbox held.
+      // lock we already hold — but a fold that will not fit under the
+      // readable body bound (P0 2026-12-08: a 755 MB inbox folded into a
+      // body past V8's string limit failed every save forever) or any other
+      // compaction failure NEVER fails the hand-in: the inbox keeps the
+      // turns either way.
       const stampBefore = await this.handInStamp(key);
-      if (await this.inboxBytes(key) >= this.compactionBytes) {
-        const folded = await this.readFolded(key);
-        if (folded === null) {
-          // Orphan inbox (its claim body is gone): nothing to fold; leave the
-          // file for the re-claim path to clear, like a crash between deletes.
-        } else if (folded.consumed.length > 0) {
-          await this.writeClaimBody(key, folded.claim, folded.consumed);
-        } else {
-          // Only torn/unparsable records: deleting them loses nothing (their
-          // owners keep the saves pending), and it unblocks the bound.
-          await unlink(this.inboxFor(key)).catch(() => {});
+      try {
+        await compactPastBound({
+          key,
+          inboxPath: this.inboxFor(key),
+          bodyPath: this.fileFor(key),
+          bodyBoundBytes: this.bodyBoundBytes,
+          compactionBytes: this.compactionBytes,
+          stampBefore,
+          warned: this.compactionWarned,
+          readFolded: () => this.readFolded(key),
+          writeClaimBody: (claim, consumed) => this.writeClaimBody(key, claim, consumed),
+          restamp: (from, to) => this.handIns.restamp(key, from, to),
+          readStamp: () => this.handInStamp(key),
+          statSize: async (filePath) => {
+            try {
+              return (await stat(filePath)).size;
+            } catch (err) {
+              return isErrnoCode(err, "ENOENT") ? 0 : -1;
+            }
+          },
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!this.compactionWarned.has(key)) {
+          this.compactionWarned.add(key);
+          log.warn(`buffer drain: inbox compaction skipped for ${key} (the hand-in proceeds): ${message}`);
         }
-        this.handIns.restamp(key, stampBefore, await this.handInStamp(key));
       }
       // Leading newline: a torn tail from a kill mid-append ends at this
       // record's newline instead of fusing into it.

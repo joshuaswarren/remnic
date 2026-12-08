@@ -355,6 +355,42 @@ export async function readMaybeEncryptedFileChunks(
   for await (const chunk of stream) await onChunk(chunk);
 }
 
+/**
+ * Write text CHUNKS in order to `filePath` without ever building one string:
+ * the whole point is content that must not exist as a single string (V8 caps
+ * strings at ~536.87 MB; a bigger claim body was unwritable and unreadable —
+ * 2026-12-08 P0). Encrypted stores have no streaming cipher, so the chunks
+ * are accumulated as BYTES and sealed by the whole-buffer writer; plain
+ * stores are written chunk by chunk to a temp file, fsynced, renamed —
+ * the same atomic temp+rename contract as {@link writeMaybeEncryptedFile}.
+ */
+export async function writeMaybeEncryptedFileChunks(
+  filePath: string,
+  chunks: Iterable<string>,
+  key: Buffer | null,
+  memoryDir?: string
+): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  if (key !== null) {
+    const parts: Buffer[] = [];
+    for (const chunk of chunks) parts.push(Buffer.from(chunk, "utf8"));
+    await writeMaybeEncryptedFile(filePath, Buffer.concat(parts), key, {}, memoryDir);
+    return;
+  }
+  const temp = uniqueAtomicTempPath(filePath, "chunks");
+  const handle = await openFile(temp, "w");
+  try {
+    for (const chunk of chunks) await handle.write(chunk, undefined, "utf-8");
+    await handle.sync();
+    await handle.close();
+  } catch (err) {
+    // An aborted chunk stream (e.g. the body-bound refusal) leaves no temp behind.
+    await unlink(temp).catch(() => {});
+    throw err;
+  }
+  await rename(temp, filePath);
+}
+
 export interface WriteMaybeEncryptedFileOptions {
   /**
    * File mode bits. Default 0o600 (owner read/write only).
