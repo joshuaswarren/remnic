@@ -1088,6 +1088,9 @@ export class MaintenanceScheduler {
         // encrypted) is strictly below the read/decrypt cap; overflow lands in
         // the verbatim backup (#2033 findings 2+4).
         maxLedgerBytes: plaintextBudget,
+        // A rewrite that drops no overflow row and stays over the trigger only
+        // re-sorts and re-archives the whole ledger every interval (#3752).
+        skipRewriteAtOrAboveBytes: effectiveThreshold,
       });
       // Verify the rewritten ledger is actually bounded. A compaction that left
       // the ledger at/over the read/decrypt cap is ineffective (the ledger would
