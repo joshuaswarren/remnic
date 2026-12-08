@@ -121,6 +121,32 @@ function orderWindowMemories(memories: MemoryFile[], baseDir: string): MemoryFil
 // Window PATH helpers (moved verbatim out of storage.ts — issue #1995 ceiling).
 // ---------------------------------------------------------------------------
 
+/**
+ * Frontmatter block of `raw` — identical to the lazy
+ * `/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/` capture, as a linear scan: the
+ * shortest body ending at the first `\n---` terminator that is followed by a
+ * newline or EOF, with a `\r` directly before the terminator left out of the
+ * block. Written as a loop because the lazy any-quantifier shape is flagged
+ * by the ReDoS gate (issue #2439) and this block is bounded by the file.
+ */
+function frontmatterBlockOf(raw: string): string | null {
+  const open = /^---\r?\n/.exec(raw);
+  if (!open) return null;
+  const bodyStart = open[0].length;
+  let idx = raw.indexOf("\n---", bodyStart);
+  while (idx !== -1) {
+    const after = idx + 4;
+    const closed =
+      after === raw.length || raw[after] === "\n" || (raw[after] === "\r" && raw[after + 1] === "\n");
+    if (closed) {
+      const bodyEnd = raw[idx - 1] === "\r" ? idx - 1 : idx;
+      return raw.slice(bodyStart, bodyEnd);
+    }
+    idx = raw.indexOf("\n---", idx + 1);
+  }
+  return null;
+}
+
 /** Newest `updated` (fallback `created`) frontmatter stamp of one memory file; null when unparseable or unreadable. */
 export async function readWindowUpdatedMs(
   filePath: string,
@@ -129,9 +155,8 @@ export async function readWindowUpdatedMs(
 ): Promise<number | null> {
   try {
     const raw = await readMaybeEncryptedFile(filePath, secureStoreKey, baseDir);
-    const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-    if (!match) return null;
-    const frontmatterBlock = match[1];
+    const frontmatterBlock = frontmatterBlockOf(raw);
+    if (!frontmatterBlock) return null;
     const rawUpdated =
       frontmatterBlock.match(/^[ \t]*updated:[ \t]*"?([^"\r\n]*)"?/m)?.[1] ||
       frontmatterBlock.match(/^[ \t]*created:[ \t]*"?([^"\r\n]*)"?/m)?.[1] ||

@@ -88,7 +88,11 @@ import {
   type HotCacheStatsSnapshot,
 } from "./memory-cache.js";
 import {
-  publishCorpusAfterScan, readWithStableStat, reuseUnchangedMemory, serveHotMemoriesValidated,
+  publishCorpusAfterScan,
+  readWithStableStat,
+  reuseUnchangedMemory,
+  serveHotMemoriesValidated,
+  type HotCacheReuseSource,
 } from "./storage/hot-cache-validation.js";
 import {
   attachInFlightReader,
@@ -4394,14 +4398,32 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       const snapshot: HotCacheStatsSnapshot | undefined = this.isHotCacheEnabled() ? new Map() : undefined;
       // COS-825 follow-up: seed the scan with the previous stamped entry so
       // unchanged files reuse their already-parsed records instead of a second
-      // full copy. Only entries with a stat snapshot can vouch a record.
-      const reuse = snapshot ? getHotCacheEntry(this.baseDir, keyId) : null;
+      // full copy. Only entries with a stat snapshot can vouch a record — and
+      // an entry past its TTL NEVER feeds reuse: the TTL is the recovery bound
+      // for edits that preserve size and mtime, so an expired entry forces the
+      // full re-parse (getHotCacheEntry does not age-check; the version
+      // mismatch exits getVersionedCacheEntry before its TTL eviction).
+      const previous = snapshot ? getHotCacheEntry(this.baseDir, keyId) : null;
+      const ttlMs = this.hotCacheTtlMs();
+      const reuse: HotCacheReuseSource | null =
+        previous && (ttlMs <= 0 || Date.now() - previous.loadedAt <= ttlMs)
+          ? { memories: previous.memories, stats: previous.stats, loadedAt: previous.loadedAt, reused: 0 }
+          : null;
       const memories = await this._readAllMemoriesFromDisk(
         { abortSignal: scan.scanSignal },
         snapshot,
         reuse ?? undefined,
       );
-      await publishCorpusAfterScan(this, memories, version, keyId, snapshot);
+      // Reused records keep the previous entry's loadedAt so one real re-read
+      // still happens per TTL; a scan that reused nothing is a full real read.
+      await publishCorpusAfterScan(
+        this,
+        memories,
+        version,
+        keyId,
+        snapshot,
+        reuse && reuse.reused > 0 ? reuse.loadedAt : undefined,
+      );
       return memories;
     })();
     scan.arm(readPromise);
@@ -4723,7 +4745,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     batchSize?: number,
     options?: CorpusReadOptions,
     snapshot?: HotCacheStatsSnapshot,
-    reuse?: { memories: ReadonlyMap<string, MemoryFile>; stats: HotCacheStatsSnapshot },
+    reuse?: HotCacheReuseSource,
   ): Promise<MemoryFile[]> {
     if (filePaths.length === 0) return [];
 
@@ -4817,7 +4839,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   private async _readAllMemoriesFromDisk(
     options?: CorpusReadOptions,
     snapshot?: HotCacheStatsSnapshot,
-    reuse?: { memories: ReadonlyMap<string, MemoryFile>; stats: HotCacheStatsSnapshot },
+    reuse?: HotCacheReuseSource,
   ): Promise<MemoryFile[]> {
     const filePaths = await this.collectActiveMemoryPaths(options);
     return this.readParsedMemoriesFromPaths(filePaths, 50, options, snapshot, reuse);

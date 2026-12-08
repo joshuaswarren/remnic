@@ -95,11 +95,23 @@ export function setCachedMemories(
   keyId = "",
   ttlMs = 0,
   stats?: HotCacheStatsSnapshot,
+  // COS-825 follow-up: a scan that REUSED records from the previous entry
+  // republishes that entry's loadedAt, so the TTL still measures the oldest
+  // real read of the resident bytes and one real re-read happens per TTL.
+  // A fresh loadedAt here would let an mtime-preserving edit hide forever.
+  loadedAtOverride?: number,
 ): void {
   const map = new Map<string, MemoryFile>();
   for (const m of memories) map.set(m.path, m);
   const now = Date.now();
-  hotCacheByDir.set(baseDir, { memories: map, version, loadedAt: now, keyId, ttlMs, stats });
+  hotCacheByDir.set(baseDir, {
+    memories: map,
+    version,
+    loadedAt: loadedAtOverride ?? now,
+    keyId,
+    ttlMs,
+    stats,
+  });
   // Release abandoned corpora that expired but were never revisited (Codex Medium).
   sweepExpiredHotEntries(now);
 }
