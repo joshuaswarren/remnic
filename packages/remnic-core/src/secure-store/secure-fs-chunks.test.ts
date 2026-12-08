@@ -25,16 +25,19 @@ function* chunksThenBoom(chunks: string[]): Generator<string> {
 test("a refused chunked write closes its handle and leaves no temp", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "remnic-chunks-"));
   const target = path.join(dir, "body.json");
-  assert.ok(existsSync("/proc/self/fd"), "fd-leak detection needs /proc/self/fd (Linux)");
-  const before = openFdCount();
+  // fd counting needs /proc/self/fd, which exists only on Linux.
+  const trackFds = process.platform === "linux" && existsSync("/proc/self/fd");
+  const before = trackFds ? openFdCount() : 0;
   for (let i = 0; i < 20; i += 1) {
     await assert.rejects(
       () => writeMaybeEncryptedFileChunks(target, chunksThenBoom(["a", "b", "c"]), null),
       /body-bound refusal/,
     );
   }
-  assert.equal(openFdCount(), before, "20 refused writes must not leak file handles");
-  assert.ok(!existsSync(`${target}.tmp-chunks`), "no temp file is left behind");
+  if (trackFds) assert.equal(openFdCount(), before, "20 refused writes must not leak file handles");
+  // The writer's temp names start with the target plus ".chunks-" (uniqueAtomicTempPath).
+  const leftovers = readdirSync(dir).filter((name) => name.startsWith("body.json.chunks-"));
+  assert.deepEqual(leftovers, [], "no temp file is left behind");
   assert.ok(!existsSync(target), "a refused write never creates the target");
   rmSync(dir, { recursive: true, force: true });
 });
@@ -48,7 +51,10 @@ test("a successful chunked write lands owner-only even under a permissive umask"
   } finally {
     process.umask(previousUmask);
   }
-  assert.equal(statSync(target).mode & 0o777, 0o600, "the final file must be 0600 with umask 000");
+  // Windows reports writable files as 0o666 regardless of the POSIX mode bits.
+  if (process.platform !== "win32") {
+    assert.equal(statSync(target).mode & 0o777, 0o600, "the final file must be 0600 with umask 000");
+  }
   assert.equal(readFileSync(target, "utf8"), "onetwothree");
   rmSync(dir, { recursive: true, force: true });
 });
