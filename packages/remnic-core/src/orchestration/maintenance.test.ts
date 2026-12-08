@@ -1056,6 +1056,46 @@ test("auto-compaction leaves a valid over-trigger ledger untouched when no row o
   }
 });
 
+test("auto-compaction still rewrites an over-cap ledger whose unique history fits between trigger and cap (#3752)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-autocompact-overcap-dups-"));
+  try {
+    const ledgerPath = path.join(memoryDir, "state", "memory-lifecycle-ledger.jsonl");
+    await mkdir(path.dirname(ledgerPath), { recursive: true });
+    const rows = Array.from({ length: 40 }, (_unused, i) => JSON.stringify({
+      eventId: `overcap-${String(i).padStart(3, "0")}`,
+      memoryId: `mem-${String(i).padStart(3, "0")}`,
+      eventType: "explicit_capture_accepted",
+      timestamp: new Date(Date.UTC(2026, 2, 8) + i * 1000).toISOString(),
+      actor: "explicit-capture",
+      ruleVersion: "memory-lifecycle-ledger.v1",
+    }));
+    // Every row twice: the file is over the cap, its unique history is not.
+    await writeFile(ledgerPath, `${[...rows, ...rows].join("\n")}\n`, "utf-8");
+    const uniqueBytes = Buffer.byteLength(`${rows.join("\n")}\n`);
+    const cap = Math.floor(uniqueBytes * 1.5);
+    assert.ok((await stat(ledgerPath)).size >= cap, "fixture ledger is over the cap");
+
+    const scheduler = buildCompactionScheduler(
+      fixtureConfig({
+        memoryDir,
+        memoryLifecycleLedgerCompactBytes: 1024,
+        memoryLifecycleLedgerCompactMinIntervalMs: 60 * 60 * 1000,
+      }),
+    );
+    scheduler.lifecycleLedgerMaxBytes = cap;
+    try {
+      await scheduler.maybeCompactMemoryLifecycleLedger();
+    } finally {
+      await scheduler.dispose();
+    }
+    const after = await readFile(ledgerPath, "utf-8");
+    assert.ok(Buffer.byteLength(after) < cap, "rewrite brought the ledger under the cap");
+    assert.equal(after.trim().split("\n").length, rows.length, "duplicates dropped, unique history kept");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
 test("auto-compaction singleflight: two requests racing through the over-cap probe compact once (#2033)", async () => {
   const { memoryDir, ledgerPath } = await seedMemoryDirWithOversizedLedger(4096);
   try {

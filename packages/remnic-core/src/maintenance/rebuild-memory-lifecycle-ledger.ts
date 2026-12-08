@@ -422,14 +422,18 @@ export async function rebuildMemoryLifecycleLedger(
       // leaves the ledger over the caller's trigger frees nothing. It only
       // re-sorts appended rows, so it would rewrite and re-archive the whole
       // ledger on every maintenance interval. Decide before serializing so the
-      // whole-ledger string is never built for it.
+      // whole-ledger string is never built for it. The on-disk ledger must
+      // already be under the cap: duplicate or malformed rows can push it over
+      // while its valid history fits, and only the rewrite brings it back.
       if (
         ledgerExists &&
         currentEncrypted === replacementEncrypted &&
         options.skipRewriteAtOrAboveBytes !== undefined &&
+        options.maxLedgerBytes !== undefined &&
         archivedOverflowRows === undefined &&
         finalBytes !== undefined &&
-        finalBytes >= options.skipRewriteAtOrAboveBytes
+        finalBytes >= options.skipRewriteAtOrAboveBytes &&
+        (await stat(outputPath)).size < options.maxLedgerBytes
       ) {
         rewritten = false;
         return;
