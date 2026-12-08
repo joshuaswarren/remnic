@@ -718,7 +718,7 @@ test("resolveNamespaceCapabilities: result is frozen", () => {
 // resolved at the parse boundary), so the projection is pure passthrough.
 // ---------------------------------------------------------------------------
 
-const QMD_FIELD_TO_FLAG: Record<keyof QmdCapabilitySet, string> = {
+const QMD_FIELD_TO_FLAG = {
   qmd: "qmdEnabled",
   qmdTierMigration: "qmdTierMigrationEnabled",
   qmdTierAutoBackfill: "qmdTierAutoBackfillEnabled",
@@ -731,7 +731,8 @@ const QMD_FIELD_TO_FLAG: Record<keyof QmdCapabilitySet, string> = {
   qmdIntentHints: "qmdIntentHintsEnabled",
   qmdExplain: "qmdExplainEnabled",
   qmdAutoUpgrade: "qmdAutoUpgradeEnabled",
-};
+  qmdDaemonSlowHybridHedge: "qmdDaemonSlowHybridHedgeEnabled",
+} satisfies Record<keyof QmdCapabilitySet, string>;
 
 const QMD_FIELDS = Object.keys(QMD_FIELD_TO_FLAG) as Array<keyof QmdCapabilitySet>;
 

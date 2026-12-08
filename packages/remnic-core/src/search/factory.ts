@@ -114,7 +114,7 @@ function qmdOptions(config: PluginConfig): QmdClientOptions {
     qmdSearchStrategy: config.qmdSearchStrategy,
     qmdSubprocessStrategy: config.qmdSubprocessStrategy,
     qmdDaemonTimeoutMs: config.qmdDaemonTimeoutMs,
-    qmdDaemonSlowHybridHedgeEnabled: config.qmdDaemonSlowHybridHedgeEnabled,
+    qmdDaemonSlowHybridHedgeEnabled: resolveQmdCapabilities(config).qmdDaemonSlowHybridHedge,
   };
 }
 
