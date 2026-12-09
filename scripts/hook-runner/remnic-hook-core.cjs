@@ -191,6 +191,12 @@ function run(config) {
   // `( … ) & disown`.
   const OBSERVE_WORKER = "__observe-worker__";
 
+  // Per-POST body budget for /engram/v1/observe (#10689). The daemon's
+  // readJsonBody rejects bodies past server.maxBodyBytes (default 128 KiB)
+  // with 413; batch well under it and leave room for the JSON envelope.
+  const OBSERVE_MAX_BODY_BYTES = 96 * 1024;
+  const OBSERVE_ENVELOPE_BYTES = 512;
+
   // Detached worker that retries the SessionEnd tail drain after lock
   // contention. The foreground session-end hook gives up after ~5s so the
   // host is never blocked; this worker waits longer for a still-running
@@ -1246,18 +1252,48 @@ function run(config) {
         `observing ${newMessages.length} new messages (cursor ${lastCount}->${messages.length}) ` +
           `project=${projectName} tool=${toolName}`,
       );
-      const res = await httpPost(
-        "/engram/v1/observe",
-        token,
-        { sessionKey: sessionId, messages: newMessages },
-        120000,
-      );
-      if (res.ok) {
-        log(`observe OK for ${sessionId}`);
-        writeCursor(cursorFile, messages.length, log);
-      } else {
-        log(`observe failed (http=${res.status}) — cursor not advanced`);
+      // Post the delta in byte-bounded batches. The daemon rejects bodies
+      // past its maxBodyBytes (default 128 KiB) with 413 — before batching,
+      // one oversized delta left the cursor un-advanced, so every later post
+      // was strictly larger and the session wedged permanently (#10689).
+      let posted = 0;
+      while (posted < newMessages.length) {
+        const batch = [];
+        let bodyBytes = OBSERVE_ENVELOPE_BYTES;
+        while (posted < newMessages.length) {
+          const msg = newMessages[posted];
+          const msgBytes = Buffer.byteLength(JSON.stringify(msg));
+          if (OBSERVE_ENVELOPE_BYTES + msgBytes > OBSERVE_MAX_BODY_BYTES) {
+            // A single message that alone exceeds the cap can never post —
+            // count it as handled instead of wedging the cursor forever.
+            log(
+              `dropping oversized message at index ${lastCount + posted} ` +
+                `(${msgBytes} bytes > ${OBSERVE_MAX_BODY_BYTES} cap)`,
+            );
+            posted++;
+            continue;
+          }
+          if (batch.length > 0 && bodyBytes + msgBytes > OBSERVE_MAX_BODY_BYTES) break;
+          bodyBytes += msgBytes + 1; // +1 for the array separator
+          batch.push(msg);
+          posted++;
+        }
+        if (batch.length === 0) continue;
+        const res = await httpPost(
+          "/engram/v1/observe",
+          token,
+          { sessionKey: sessionId, messages: batch },
+          120000,
+        );
+        if (!res.ok) {
+          log(`observe failed (http=${res.status}) — cursor not advanced`);
+          return;
+        }
+        // Advance after EVERY accepted batch so a mid-sequence failure keeps
+        // the remainder for the next run instead of re-posting the prefix.
+        writeCursor(cursorFile, lastCount + posted, log);
       }
+      log(`observe OK for ${sessionId}`);
     } finally {
       releaseLock(lockFile);
     }

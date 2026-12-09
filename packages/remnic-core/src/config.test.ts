@@ -3162,6 +3162,19 @@ test("parseConfig: extractionQueueConcurrency defaults to bounded-parallel 2 and
   }
 });
 
+test("parseConfig: extractionQueueMaxDepth defaults to 256 and validates as a positive integer (#10689)", () => {
+  assert.equal(parseConfig({}).extractionQueueMaxDepth, 256);
+  assert.equal(parseConfig({ extractionQueueMaxDepth: 1 }).extractionQueueMaxDepth, 1);
+  assert.equal(parseConfig({ extractionQueueMaxDepth: 4096 }).extractionQueueMaxDepth, 4096);
+  for (const invalid of [0, -1, 1.5, "many"]) {
+    assert.throws(
+      () => parseConfig({ extractionQueueMaxDepth: invalid }),
+      /extractionQueueMaxDepth must be a positive integer/,
+      `expected rejection for ${JSON.stringify(invalid)}`,
+    );
+  }
+});
+
 test("parseConfig harmonicGraphCacheTtlMs defaults and validates (COS-825)", () => {
   assert.equal(parseConfig({}).harmonicGraphCacheTtlMs, 300_000);
   assert.equal(parseConfig({ harmonicGraphCacheTtlMs: 5_000 }).harmonicGraphCacheTtlMs, 5_000);

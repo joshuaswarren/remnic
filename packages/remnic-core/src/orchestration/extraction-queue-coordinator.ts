@@ -123,9 +123,23 @@ export class ExtractionQueueCoordinator {
   private static readonly FOREGROUND_FLOOR = 1;
   /** Resolves the processor's park while a new task arrives mid-drain. */
   private wake?: () => void;
+  /**
+   * Max entries the FIFO may hold before new non-front tasks are refused
+   * (config `extractionQueueMaxDepth`, #10689). Concurrency bounds workers,
+   * not depth: when arrivals outpace the drain rate (a slow LLM) every
+   * waiting entry's closure keeps its turn payload alive, so an unbounded
+   * FIFO is an unbounded heap. Refusing the enqueue settles the caller
+   * through the same path as a stopped queue — the observe's transcript/LCM
+   * writes are already durable and only the extraction is shed.
+   */
+  private readonly maxQueueDepth: number;
+  /** Diagnostics: drops since construction + last warn time (rate-limited). */
+  private fullDrops = 0;
+  private lastFullWarnMs = 0;
 
-  constructor(concurrency = 2) {
+  constructor(concurrency = 2, maxQueueDepth = 256) {
     this.concurrency = Number.isInteger(concurrency) && concurrency >= 1 ? concurrency : 1;
+    this.maxQueueDepth = Number.isInteger(maxQueueDepth) && maxQueueDepth >= 1 ? maxQueueDepth : 256;
   }
 
   /** Current queue depth (idle-wait + test seam). */
@@ -151,6 +165,21 @@ export class ExtractionQueueCoordinator {
    */
   enqueue(task: ExtractionQueueTask, options?: ExtractionQueueEnqueueOptions): boolean {
     if (!this.accepting) return false;
+    // Depth bound (#10689): refuse non-front tasks past the cap. Front tasks
+    // (fail-closed flushes, preemptions) always admit — they are the work
+    // that drains the queue, so shedding them would deadlock the bound.
+    if (!options?.front && this.queue.length >= this.maxQueueDepth) {
+      this.fullDrops += 1;
+      const now = Date.now();
+      if (now - this.lastFullWarnMs >= 60_000) {
+        this.lastFullWarnMs = now;
+        log.warn(
+          `extraction queue full (${this.queue.length}/${this.maxQueueDepth}) — ` +
+            `refusing new task; ${this.fullDrops} total drops`,
+        );
+      }
+      return false;
+    }
     const key = options?.key;
     const entry: QueueEntry = { run: task, key, backlog: options?.backlog, front: options?.front };
     if (options?.front) {

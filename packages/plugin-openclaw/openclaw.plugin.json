@@ -691,6 +691,12 @@
         "minimum": 1,
         "description": "Concurrent background extraction tasks on the daemon queue (tasks sharing a buffer/session key never run concurrently)."
       },
+      "extractionQueueMaxDepth": {
+        "type": "integer",
+        "default": 256,
+        "minimum": 1,
+        "description": "Max tasks the extraction queue may hold before new non-front enqueues are refused (#10689); concurrency bounds workers, this bounds depth. Refused tasks settle like a stopped queue — only extraction is shed."
+      },
       "bufferSaveDebounceMs": {
         "type": "integer",
         "default": 3000,

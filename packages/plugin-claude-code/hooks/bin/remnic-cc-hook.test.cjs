@@ -1019,3 +1019,38 @@ test("health probe uses the same bearer as the operation it gates", async () => 
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("post-tool-observe: a single oversized message is dropped, not wedged (#10689)", async () => {
+  // One message alone past the daemon's body cap can never be accepted;
+  // the worker logs the drop, posts the rest, and advances the cursor past it.
+  const home = mkHome();
+  const { server, port, calls } = await startServer((req, res) => res.writeHead(200).end("{}"));
+  try {
+    const tpath = transcript(home, [
+      { role: "user", content: "small one" },
+      { role: "assistant", content: "y".repeat(120 * 1024) },
+      { role: "user", content: "small two" },
+    ]);
+    const { json } = await runHook(
+      "post-tool-observe",
+      { session_id: "sOversize", transcript_path: tpath },
+      { port, home },
+    );
+    assert.equal(json.continue, true);
+    const cursor = () =>
+      fs.existsSync(cursorPath(home, "sOversize"))
+        ? Number(fs.readFileSync(cursorPath(home, "sOversize"), "utf8"))
+        : 0;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && cursor() < 3) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const observes = calls.filter((c) => c.url === "/engram/v1/observe");
+    const posted = observes.reduce((n, c) => n + (c.body?.messages?.length ?? 0), 0);
+    assert.equal(posted, 2, "the oversized message is dropped; the small ones post");
+    assert.equal(cursor(), 3, "cursor advances past the dropped message");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

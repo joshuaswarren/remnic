@@ -1018,7 +1018,10 @@ export class TurnIngestionCoordinator {
     });
     if (!accepted) {
       if (sharingNode) this.snapshotSharing.release(sharingNode);
-      const stoppedError = new Error("extraction queue is stopped");
+      // Refused either because the queue is stopped or past its depth bound
+      // (#10689) — the coordinator logs the full-queue case; settle the same
+      // either way since no entry will run this work.
+      const stoppedError = new Error("extraction queue refused task (stopped or full)");
       settleTask(stoppedError);
       // No entry exists to extract the union — settle folded callers now.
       if (pendingScope !== undefined && coalesceKey !== undefined) {
