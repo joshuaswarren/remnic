@@ -607,6 +607,9 @@ function run(config) {
   // both into the observed content so tool activity reaches memory, not
   // just prose. System steps are skipped (they are prompt scaffolding).
   const ATIF_MESSAGE_CAP = 8000;
+  // Per-observe batch cap: keeps a backlogged cursor under the daemon's body
+  // size limit (a 413 used to fail whole and retry the same body forever).
+  const OBSERVE_MAX_MESSAGES = 64;
   const ATIF_TOOL_CALL_ARG_CAP = 500;
   const ATIF_TOOL_RESULT_CAP = 2000;
   // JSON.parse only yields plain objects, arrays, and primitives, so
@@ -1187,17 +1190,37 @@ function run(config) {
         `observing ${newMessages.length} new messages (cursor ${lastCount}->${messages.length}) ` +
           `project=${projectName} tool=${toolName}`,
       );
-      const res = await httpPost(
-        "/engram/v1/observe",
-        token,
-        { sessionKey: sessionId, messages: newMessages },
-        120000,
-      );
-      if (res.ok) {
-        log(`observe OK for ${sessionId}`);
-        writeCursor(cursorFile, messages.length, log);
+      // Chunked observe: a payload over the daemon's body cap (413
+      // request_body_too_large) used to fail whole and retry the same
+      // oversized body forever, freezing the cursor. Post at most
+      // OBSERVE_MAX_MESSAGES per call and advance the cursor per accepted
+      // batch, so any tail shrinks until it fits.
+      let posted = 0;
+      let failed = null;
+      while (posted < newMessages.length) {
+        const batch = newMessages.slice(posted, posted + OBSERVE_MAX_MESSAGES);
+        const res = await httpPost(
+          "/engram/v1/observe",
+          token,
+          { sessionKey: sessionId, messages: batch },
+          120000,
+        );
+        if (res.ok) {
+          posted += batch.length;
+          writeCursor(cursorFile, lastCount + posted, log);
+        } else {
+          failed = res;
+          break;
+        }
+      }
+      if (failed === null) {
+        log(`observe OK for ${sessionId} (${newMessages.length} messages)`);
+      } else if (posted > 0) {
+        log(
+          `observe partial (http=${failed.status}) — ${posted}/${newMessages.length} accepted, cursor advanced to ${lastCount + posted}`,
+        );
       } else {
-        log(`observe failed (http=${res.status}) — cursor not advanced`);
+        log(`observe failed (http=${failed.status}) — cursor not advanced`);
       }
     } finally {
       releaseLock(lockFile);
