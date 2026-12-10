@@ -191,11 +191,28 @@ function run(config) {
   // `( … ) & disown`.
   const OBSERVE_WORKER = "__observe-worker__";
 
+  const envInt = (name, fallback) => {
+    const raw = process.env[name];
+    const n = raw != null && raw !== "" ? Number.parseInt(raw, 10) : fallback;
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+
   // Per-POST body budget for /engram/v1/observe (#10689). The daemon's
   // readJsonBody rejects bodies past server.maxBodyBytes (default 128 KiB)
   // with 413; batch well under it and leave room for the JSON envelope.
   const OBSERVE_MAX_BODY_BYTES = 96 * 1024;
-  const OBSERVE_ENVELOPE_BYTES = 512;
+  // The daemon's default maxBodyBytes: a message past the batching target but
+  // under this hard cap still posts in a request of its own; only a message
+  // that cannot fit a request by itself is dropped.
+  const OBSERVE_HARD_BODY_BYTES = 128 * 1024;
+  // One aggregate budget for the whole batch drain (the pre-batching bound
+  // was a single ≤120s POST). Per-batch timeouts clip to what remains so the
+  // session lock is released inside the SessionEnd handoff window.
+  const OBSERVE_DRAIN_BUDGET_MS = envInt("REMNIC_OBSERVE_DRAIN_BUDGET_MS", 110000);
+  // Rate-limited (429) drains hand off to a detached retry that waits OUTSIDE
+  // the session lock, then reacquires and resumes from the saved cursor.
+  const OBSERVE_RATE_LIMIT_DELAY_MS = envInt("REMNIC_OBSERVE_RATE_LIMIT_DELAY_MS", 30000);
+  const OBSERVE_RETRY_MAX = envInt("REMNIC_OBSERVE_RETRY_MAX", 2);
 
   // Detached worker that retries the SessionEnd tail drain after lock
   // contention. The foreground session-end hook gives up after ~5s so the
@@ -882,6 +899,30 @@ function run(config) {
     }
   }
 
+  // A failed rename leaves the on-disk cursor behind the daemon's accepted
+  // progress; retry a transient failure once, then stop rather than send
+  // more batches while progress cannot be recorded (the next worker would
+  // re-post the accepted prefix).
+  function checkpointCursor(cursorFile, value, log) {
+    if (writeCursor(cursorFile, value, log)) return true;
+    sleepSync(50);
+    if (writeCursor(cursorFile, value, log)) return true;
+    log(`cursor checkpoint failed at ${value} — stopping observe drain`);
+    return false;
+  }
+
+  // Envelope bytes of the exact request body httpPost serializes for
+  // /engram/v1/observe — including the namespace it prepends — so the batch
+  // budget measures the wire body, not just the messages array (the server
+  // trims the namespace only AFTER reading the body).
+  function observeEnvelopeBytes(sessionId) {
+    const ns = process.env.REMNIC_NAMESPACE || process.env.ENGRAM_NAMESPACE;
+    const body = ns
+      ? { namespace: ns, sessionKey: sessionId, messages: [] }
+      : { sessionKey: sessionId, messages: [] };
+    return Buffer.byteLength(JSON.stringify(body));
+  }
+
   function removeCursor(cursorFile, log) {
     if (!cursorSafe(cursorFile)) {
       log(`refusing unsafe cursor file ${cursorFile}`);
@@ -972,11 +1013,19 @@ function run(config) {
     for (let i = 0; i < attempts; i++) {
       try {
         fs.mkdirSync(lockFile);
-        return true;
       } catch {
         if (i === 0) reapStaleLock(lockFile);
         sleepSync(100);
+        continue;
       }
+      // Ownership sidecar: a worker whose lock was reaped and retaken must
+      // not remove a successor's lock or checkpoint under it.
+      try {
+        fs.writeFileSync(`${lockFile}.owner`, `${process.pid}\n`, { mode: 0o600 });
+      } catch {
+        /* best effort */
+      }
+      return true;
     }
     return false;
   }
@@ -986,7 +1035,34 @@ function run(config) {
       const info = fs.lstatSync(lockFile);
       if (info.isSymbolicLink() || !info.isDirectory() || !ownedByUs(info)) return;
       if (Date.now() - info.mtimeMs < 10 * 60 * 1000) return;
+      fs.rmSync(`${lockFile}.owner`, { force: true });
       fs.rmSync(lockFile, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+
+  // True while this process still owns the lock: the owner sidecar carries
+  // our pid, or the dir is gone entirely (reaped, never retaken — nothing
+  // else holds it). A dir another worker retook has THEIR sidecar → false.
+  function ownsLock(lockFile) {
+    try {
+      return fs.readFileSync(`${lockFile}.owner`, "utf8").trim() === String(process.pid);
+    } catch {
+      try {
+        return !fs.existsSync(lockFile);
+      } catch {
+        return true;
+      }
+    }
+  }
+
+  // Renew the lock's mtime during a long drain so the 10-minute stale-lock
+  // reaper cannot hand a live lock to a second worker.
+  function refreshLock(lockFile) {
+    try {
+      const now = new Date();
+      fs.utimesSync(lockFile, now, now);
     } catch {
       /* best effort */
     }
@@ -994,6 +1070,8 @@ function run(config) {
 
   function releaseLock(lockFile) {
     try {
+      if (!ownsLock(lockFile)) return;
+      fs.rmSync(`${lockFile}.owner`, { force: true });
       fs.rmdirSync(lockFile);
     } catch {
       /* best effort */
@@ -1257,45 +1335,119 @@ function run(config) {
       // one oversized delta left the cursor un-advanced, so every later post
       // was strictly larger and the session wedged permanently (#10689).
       let posted = 0;
+      // One aggregate budget for the whole drain (the pre-batching bound was
+      // a single ≤120s POST): per-batch timeouts clip to what remains so the
+      // lock is released inside the SessionEnd handoff window even when a
+      // delta needs several batches.
+      const drainDeadline = Date.now() + OBSERVE_DRAIN_BUDGET_MS;
+      // Budget is measured on the exact serialized request — namespace
+      // included — not on the messages array alone.
+      const envelopeBytes = observeEnvelopeBytes(sessionId);
+      const retryAttempt = envInt("REMNIC_OBSERVE_RETRY", 0);
       while (posted < newMessages.length) {
-        const batch = [];
-        let bodyBytes = OBSERVE_ENVELOPE_BYTES;
-        while (posted < newMessages.length) {
-          const msg = newMessages[posted];
-          const msgBytes = Buffer.byteLength(JSON.stringify(msg));
-          if (OBSERVE_ENVELOPE_BYTES + msgBytes > OBSERVE_MAX_BODY_BYTES) {
-            // A single message that alone exceeds the cap can never post —
-            // count it as handled instead of wedging the cursor forever.
-            log(
-              `dropping oversized message at index ${lastCount + posted} ` +
-                `(${msgBytes} bytes > ${OBSERVE_MAX_BODY_BYTES} cap)`,
-            );
-            posted++;
-            continue;
-          }
-          if (batch.length > 0 && bodyBytes + msgBytes > OBSERVE_MAX_BODY_BYTES) break;
-          bodyBytes += msgBytes + 1; // +1 for the array separator
-          batch.push(msg);
+        const first = newMessages[posted];
+        const firstBytes = Buffer.byteLength(JSON.stringify(first));
+        if (envelopeBytes + firstBytes > OBSERVE_HARD_BODY_BYTES) {
+          // Cannot fit any request by itself — drop it and checkpoint, so a
+          // delta made only of dropped messages still advances the cursor.
+          log(
+            `dropping oversized message at index ${lastCount + posted} ` +
+              `(${firstBytes} bytes > ${OBSERVE_HARD_BODY_BYTES} solo cap)`,
+          );
           posted++;
+          if (!ownsLock(lockFile) || !checkpointCursor(cursorFile, lastCount + posted, log)) {
+            return;
+          }
+          continue;
         }
-        if (batch.length === 0) continue;
+        const batch = [];
+        let batchBytes = envelopeBytes;
+        if (envelopeBytes + firstBytes > OBSERVE_MAX_BODY_BYTES) {
+          // Past the batching target but under the daemon's body cap — send
+          // it in a request of its own rather than dropping archival data.
+          batch.push(first);
+          batchBytes += firstBytes;
+          posted++;
+        } else {
+          while (posted < newMessages.length) {
+            const msg = newMessages[posted];
+            const msgBytes = Buffer.byteLength(JSON.stringify(msg));
+            if (envelopeBytes + msgBytes > OBSERVE_MAX_BODY_BYTES) break;
+            if (batchBytes + msgBytes + (batch.length > 0 ? 1 : 0) > OBSERVE_MAX_BODY_BYTES) break;
+            batchBytes += msgBytes + (batch.length > 0 ? 1 : 0);
+            batch.push(msg);
+            posted++;
+          }
+        }
+        const remaining = drainDeadline - Date.now();
+        if (remaining <= 0) {
+          log(
+            `observe drain budget spent — ${newMessages.length - posted + batch.length} ` +
+              `messages left at cursor ${lastCount + posted - batch.length}`,
+          );
+          return;
+        }
+        // Keep the lock fresh across the drain so the stale-lock reaper
+        // cannot hand a live lock to a second worker.
+        refreshLock(lockFile);
         const res = await httpPost(
           "/engram/v1/observe",
           token,
           { sessionKey: sessionId, messages: batch },
-          120000,
+          Math.min(120000, remaining),
         );
         if (!res.ok) {
+          if (res.status === 429 && retryAttempt < OBSERVE_RETRY_MAX) {
+            // A batch split can consume the caller's last write slot
+            // mid-delta. Persist progress, then hand the rest to a detached
+            // retry that waits OUTSIDE this lock and resumes from the
+            // cursor — otherwise the tail stays unsent until some later
+            // hook event happens to run.
+            checkpointCursor(cursorFile, lastCount + posted - batch.length, log);
+            spawnObserveRetry(input, token, log, retryAttempt + 1);
+          }
           log(`observe failed (http=${res.status}) — cursor not advanced`);
           return;
         }
         // Advance after EVERY accepted batch so a mid-sequence failure keeps
         // the remainder for the next run instead of re-posting the prefix.
-        writeCursor(cursorFile, lastCount + posted, log);
+        if (!ownsLock(lockFile) || !checkpointCursor(cursorFile, lastCount + posted, log)) {
+          return;
+        }
       }
       log(`observe OK for ${sessionId}`);
     } finally {
       releaseLock(lockFile);
+    }
+  }
+
+  // Continue a rate-limited drain from the saved cursor in a detached copy.
+  // The delay runs before the retry touches the session lock, so waiting
+  // for the write-quota window never extends this worker's lock hold.
+  function spawnObserveRetry(input, token, log, attempt) {
+    try {
+      const child = spawn(process.execPath, [ENTRY_FILE, OBSERVE_WORKER], {
+        detached: true,
+        stdio: ["pipe", "ignore", "ignore"],
+        env: {
+          ...process.env,
+          REMNIC_HOOK_TOKEN: token,
+          REMNIC_OBSERVE_RETRY: String(attempt),
+          REMNIC_OBSERVE_DELAY_MS: String(OBSERVE_RATE_LIMIT_DELAY_MS),
+        },
+      });
+      child.on("error", (e) => log(`observe retry spawn error: ${e && e.message}`));
+      child.stdin.on("error", () => {
+        /* ignore EPIPE */
+      });
+      child.stdin.end(JSON.stringify(input));
+      child.unref();
+      log(
+        `scheduled observe retry ${attempt}/${OBSERVE_RETRY_MAX} ` +
+          `in ${OBSERVE_RATE_LIMIT_DELAY_MS}ms`,
+      );
+    } catch (err) {
+      log(`failed to spawn observe retry: ${err && err.message}`);
     }
   }
 
@@ -1667,7 +1819,13 @@ function run(config) {
         const raw = readStdin();
         const input = normalizeHookInput(parseInput(raw));
         const token = process.env.REMNIC_HOOK_TOKEN || resolveToken();
-        if (token) await observeWorker(input, token, log);
+        if (token) {
+          // Retry respawns carry a delay so a rate-limited drain waits for
+          // the quota window OUTSIDE the session lock it is about to take.
+          const delayMs = Math.min(envInt("REMNIC_OBSERVE_DELAY_MS", 0), 5 * 60 * 1000);
+          if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+          await observeWorker(input, token, log);
+        }
       } catch (err) {
         log(`observe worker error: ${err && err.message}`);
       }

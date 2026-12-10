@@ -1020,6 +1020,49 @@ test("health probe uses the same bearer as the operation it gates", async () => 
   }
 });
 
+test("post-tool-observe: a message past the batch target still posts solo (#3799)", async () => {
+  // 120 KiB exceeds the 96 KiB batching target but fits the daemon's
+  // 128 KiB body cap alone — it goes in its own request, not the drop bin.
+  const home = mkHome();
+  const { server, port, calls } = await startServer((req, res) => res.writeHead(200).end("{}"));
+  try {
+    const big = "y".repeat(120 * 1024);
+    const tpath = transcript(home, [
+      { role: "user", content: "small one" },
+      { role: "assistant", content: big },
+      { role: "user", content: "small two" },
+    ]);
+    const { json } = await runHook(
+      "post-tool-observe",
+      { session_id: "sSoloOversize", transcript_path: tpath },
+      { port, home },
+    );
+    assert.equal(json.continue, true);
+    const cursor = () =>
+      fs.existsSync(cursorPath(home, "sSoloOversize"))
+        ? Number(fs.readFileSync(cursorPath(home, "sSoloOversize"), "utf8"))
+        : 0;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && cursor() < 3) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const observes = calls.filter((c) => c.url === "/engram/v1/observe");
+    const posted = observes.reduce((n, c) => n + (c.body?.messages?.length ?? 0), 0);
+    assert.equal(posted, 3, "all three messages post");
+    const solo = observes.find((c) =>
+      (c.body?.messages ?? []).some(
+        (m) => Buffer.byteLength(JSON.stringify(m)) > 96 * 1024,
+      ),
+    );
+    assert.ok(solo, "the over-target message gets its own request");
+    assert.equal(solo.body.messages.length, 1);
+    assert.equal(cursor(), 3, "cursor advances past the solo message");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("post-tool-observe: a single oversized message is dropped, not wedged (#10689)", async () => {
   // One message alone past the daemon's body cap can never be accepted;
   // the worker logs the drop, posts the rest, and advances the cursor past it.
@@ -1028,7 +1071,7 @@ test("post-tool-observe: a single oversized message is dropped, not wedged (#106
   try {
     const tpath = transcript(home, [
       { role: "user", content: "small one" },
-      { role: "assistant", content: "y".repeat(120 * 1024) },
+      { role: "assistant", content: "y".repeat(160 * 1024) },
       { role: "user", content: "small two" },
     ]);
     const { json } = await runHook(
@@ -1049,6 +1092,91 @@ test("post-tool-observe: a single oversized message is dropped, not wedged (#106
     const posted = observes.reduce((n, c) => n + (c.body?.messages?.length ?? 0), 0);
     assert.equal(posted, 2, "the oversized message is dropped; the small ones post");
     assert.equal(cursor(), 3, "cursor advances past the dropped message");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("post-tool-observe: a drop-only delta still checkpoints the cursor (#3799)", async () => {
+  // When every unread message is over the solo cap the worker posts nothing,
+  // but the cursor must still advance — a later worker must not re-read and
+  // re-log the same drops.
+  const home = mkHome();
+  const { server, port, calls } = await startServer((req, res) => res.writeHead(200).end("{}"));
+  try {
+    const tpath = transcript(home, [
+      { role: "assistant", content: "x".repeat(140 * 1024) },
+      { role: "assistant", content: "z".repeat(150 * 1024) },
+    ]);
+    const { json } = await runHook(
+      "post-tool-observe",
+      { session_id: "sDropOnly", transcript_path: tpath },
+      { port, home },
+    );
+    assert.equal(json.continue, true);
+    const cursor = () =>
+      fs.existsSync(cursorPath(home, "sDropOnly"))
+        ? Number(fs.readFileSync(cursorPath(home, "sDropOnly"), "utf8"))
+        : 0;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && cursor() < 2) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const observes = calls.filter((c) => c.url === "/engram/v1/observe");
+    assert.equal(observes.length, 0, "nothing postable — no observe calls");
+    assert.equal(cursor(), 2, "cursor advances past both dropped messages");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("post-tool-observe: a 429 resumes from the checkpoint via a detached retry (#3799)", async () => {
+  // First batch drains, the daemon rate-limits the second, and the worker
+  // exits — the detached retry (delayed outside the lock) finishes the tail
+  // without waiting for another hook event.
+  const home = mkHome();
+  let observeCalls = 0;
+  const { server, port, calls } = await startServer((req, res) => {
+    observeCalls += 1;
+    if (observeCalls === 2) {
+      res.writeHead(429).end("{}");
+      return;
+    }
+    res.writeHead(200).end("{}");
+  });
+  try {
+    // Three ~60 KiB messages: batch 1 posts msg1 (+ partial), the split
+    // second batch earns the 429, the retry posts what remains.
+    const tpath = transcript(home, [
+      { role: "user", content: "a".repeat(60 * 1024) },
+      { role: "assistant", content: "b".repeat(60 * 1024) },
+      { role: "user", content: "c".repeat(60 * 1024) },
+    ]);
+    const { json } = await runHook(
+      "post-tool-observe",
+      { session_id: "sRateLimited", transcript_path: tpath },
+      {
+        port,
+        home,
+        env: { extra: { REMNIC_OBSERVE_RATE_LIMIT_DELAY_MS: "250" } },
+      },
+    );
+    assert.equal(json.continue, true);
+    const cursor = () =>
+      fs.existsSync(cursorPath(home, "sRateLimited"))
+        ? Number(fs.readFileSync(cursorPath(home, "sRateLimited"), "utf8"))
+        : 0;
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline && cursor() < 3) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal(cursor(), 3, "the detached retry finishes the tail");
+    const observes = calls.filter((c) => c.url === "/engram/v1/observe");
+    const posted = observes.reduce((n, c) => n + (c.body?.messages?.length ?? 0), 0);
+    assert.equal(posted, 4, "one batch is posted twice (pre- and post-429)");
+    assert.ok(observeCalls >= 3, "429 then a successful retry");
   } finally {
     server.close();
     fs.rmSync(home, { recursive: true, force: true });
