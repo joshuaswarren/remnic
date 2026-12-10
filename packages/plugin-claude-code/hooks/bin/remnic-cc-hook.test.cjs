@@ -88,6 +88,14 @@ function runHook(event, input, { port, home, env = {} } = {}) {
         // Clear the body-cap pin so a developer shell cannot flip the worker
         // between learn-and-try and trust-the-pin modes mid-suite.
         REMNIC_OBSERVE_SERVER_MAX_BODY_BYTES: "",
+        // Deterministic observe drain + retry settings — an inherited
+        // RETRY_MAX=0 would wedge the 429 fixture, and inherited
+        // delay/budget values would shift every timing-sensitive test.
+        REMNIC_OBSERVE_RETRY: "0",
+        REMNIC_OBSERVE_RETRY_MAX: "2",
+        REMNIC_OBSERVE_DELAY_MS: "0",
+        REMNIC_OBSERVE_RATE_LIMIT_DELAY_MS: "30000",
+        REMNIC_OBSERVE_DRAIN_BUDGET_MS: "110000",
         ...env.extra,
       },
       stdio: ["pipe", "pipe", "pipe"],
@@ -1238,11 +1246,15 @@ test("post-tool-observe: a 429 resumes from the checkpoint via a detached retry 
   // without waiting for another hook event.
   const home = mkHome();
   let observeCalls = 0;
+  let quotaOpensAt = 0;
   const { server, port, calls } = await startServer((req, res) => {
     observeCalls += 1;
-    if (observeCalls === 2) {
-      // Same wire shape as the daemon's write_rate_limited: the retry delay
-      // comes from the server's declared window, not the client default.
+    // Same wire shape as the daemon's write_rate_limited: the retry delay
+    // comes from the server's declared window. The mock enforces it — a
+    // retry that arrives early, or only after the client fallback, cannot
+    // slip the same assertions as the correct implementation.
+    if (observeCalls === 2 || (quotaOpensAt > 0 && Date.now() < quotaOpensAt)) {
+      quotaOpensAt = Date.now() + 250;
       res
         .writeHead(429)
         .end('{"error":"write_rate_limited","details":{"retryAfterMs":250}}');
@@ -1264,7 +1276,11 @@ test("post-tool-observe: a 429 resumes from the checkpoint via a detached retry 
       {
         port,
         home,
-        env: { extra: { REMNIC_OBSERVE_RATE_LIMIT_DELAY_MS: "250" } },
+        // The fallback is deliberately far from the server hint: an
+        // implementation that ignores retryAfterMs waits 60s and misses
+        // the poll deadline, and one that ignores both retries inside the
+        // quota window and keeps getting 429s.
+        env: { extra: { REMNIC_OBSERVE_RATE_LIMIT_DELAY_MS: "60000" } },
       },
     );
     assert.equal(json.continue, true);

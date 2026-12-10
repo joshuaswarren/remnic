@@ -3906,18 +3906,16 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   protected ensureWriteRateLimitAvailable(req?: IncomingMessage): void {
     if (!req) {
       if (!this.writeLimiter.hasCapacity()) {
-        throw new HttpError(429, "write_rate_limited", "write_rate_limited", {
-          retryAfterMs: this.writeRateLimitRetryAfterMs(req),
-        });
+        throw new HttpError(429, "write_rate_limited", "write_rate_limited",
+          this.writeRateLimitDetails(req));
       }
       return;
     }
     if (this.pendingWriteQuotas.has(req)) return;
     const reservation = this.writeLimiter.reserve(this.principalForRateLimit(req));
     if (!reservation) {
-      throw new HttpError(429, "write_rate_limited", "write_rate_limited", {
-        retryAfterMs: this.writeRateLimitRetryAfterMs(req),
-      });
+      throw new HttpError(429, "write_rate_limited", "write_rate_limited",
+        this.writeRateLimitDetails(req));
     }
     this.pendingWriteQuotas.set(req, reservation);
   }
@@ -3927,10 +3925,19 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
    * reset, floored at 1s so sub-second leftovers still read as a delay.
    * Observe-batch retries sleep this long OUTSIDE the session lock, so an
    * honest window beats a fixed guess when quotas are configured wide.
+   * Undefined when only in-flight reservations block the bucket — no
+   * committed expiry exists to report, so the client keeps its fallback.
    */
-  private writeRateLimitRetryAfterMs(req?: IncomingMessage): number {
+  private writeRateLimitRetryAfterMs(req?: IncomingMessage): number | undefined {
     const principal = req ? this.principalForRateLimit(req) : undefined;
-    return Math.max(1000, this.writeLimiter.msUntilCapacity(principal));
+    const ms = this.writeLimiter.msUntilCapacity(principal);
+    return ms === undefined ? undefined : Math.max(1000, ms);
+  }
+
+  /** Error details for a refused write; absent when no reset can be reported. */
+  private writeRateLimitDetails(req?: IncomingMessage): { retryAfterMs: number } | undefined {
+    const retryAfterMs = this.writeRateLimitRetryAfterMs(req);
+    return retryAfterMs === undefined ? undefined : { retryAfterMs };
   }
 
   /** Commit a counted write at the durable boundary; consumes the request's reservation. */
@@ -3955,9 +3962,8 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   protected reserveWriteRateLimitSlot(req?: IncomingMessage): WriteRateLimitReservation {
     const reservation = this.writeLimiter.reserve(this.principalForRateLimit(req));
     if (!reservation) {
-      throw new HttpError(429, "write_rate_limited", "write_rate_limited", {
-        retryAfterMs: this.writeRateLimitRetryAfterMs(req),
-      });
+      throw new HttpError(429, "write_rate_limited", "write_rate_limited",
+        this.writeRateLimitDetails(req));
     }
     return reservation;
   }

@@ -1033,7 +1033,16 @@ function run(config) {
       try {
         fs.writeFileSync(`${lockFile}.owner`, `${process.pid}\n`, { mode: 0o600 });
       } catch {
-        fs.rmSync(lockFile, { recursive: true, force: true });
+        // Roll back the dir we just made. If the rollback itself fails the
+        // leftover dir would EEXIST every later attempt — report failure now
+        // so callers take their acquisition-failed path instead of spinning
+        // out the whole retry budget on a dir nobody can take.
+        try {
+          fs.rmSync(lockFile, { recursive: true, force: true });
+        } catch (rollbackErr) {
+          log(`observe lock rollback failed: ${rollbackErr && rollbackErr.message}`);
+          return false;
+        }
         sleepSync(100);
         continue;
       }
@@ -1363,8 +1372,20 @@ function run(config) {
       // the rejected body, so the loop converges instead of re-POSTing a
       // body that can never fit.
       let fitLimit = OBSERVE_BODY_LIMIT_PINNED ? OBSERVE_HARD_BODY_BYTES : Number.MAX_SAFE_INTEGER;
-      let batchTarget = OBSERVE_MAX_BODY_BYTES;
+      // A pinned cap narrows ordinary batches too — otherwise the first
+      // request is sent already knowing the daemon will 413 it.
+      let batchTarget = Math.min(OBSERVE_MAX_BODY_BYTES, fitLimit);
       while (posted < newMessages.length) {
+        // The budget gates every iteration, not just POSTs — a delta full of
+        // oversized messages must not hold the lock writing skip
+        // checkpoints past the deadline while SessionEnd waits.
+        if (drainDeadline - Date.now() <= 0) {
+          log(
+            `observe drain budget spent — ${newMessages.length - posted} ` +
+              `messages left at cursor ${lastCount + posted}`,
+          );
+          return;
+        }
         const first = newMessages[posted];
         const firstBytes = Buffer.byteLength(JSON.stringify(first));
         if (envelopeBytes + firstBytes > fitLimit) {
@@ -1409,8 +1430,14 @@ function run(config) {
           return;
         }
         // Keep the lock fresh across the drain so the stale-lock reaper
-        // cannot hand a live lock to a second worker.
+        // cannot hand a live lock to a second worker — and never POST
+        // without positive ownership: refreshing only bumps the mtime, it
+        // does not prove the dir is still ours after a reap.
         refreshLock(lockFile);
+        if (!ownsLock(lockFile)) {
+          log(`observe lost the session lock mid-drain — leaving cursor ${lastCount + posted - batch.length} for the holder`);
+          return;
+        }
         const res = await httpPost(
           "/engram/v1/observe",
           token,
