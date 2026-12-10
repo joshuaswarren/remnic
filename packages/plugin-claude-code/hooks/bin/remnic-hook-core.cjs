@@ -1460,7 +1460,7 @@ function run(config) {
     try {
       const parsed = JSON.parse(res.body || "");
       const ms = parsed && parsed.details && parsed.details.retryAfterMs;
-      if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) {
+      if (Number.isFinite(ms) && ms > 0) {
         return Math.min(ms, 5 * 60 * 1000);
       }
     } catch {
