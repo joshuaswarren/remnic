@@ -765,9 +765,12 @@ export class TurnIngestionCoordinator {
     // The execution context owns the gate's buffer view: a claim-backed task
     // reads its own claim (never "claimed"), not the live buffer's gate.
     if (skipClaimedSession(options.execution?.buffer ?? this.deps.buffer, bufferKey, (result) => options.onTaskSettled?.(undefined, result))) return;
+    // Peek only: the fingerprint commits after the queue accepts the task,
+    // so a refused enqueue leaves no marker and a later heartbeat with the
+    // same turns can retry once capacity returns.
     if (
       !options.skipDedupeCheck &&
-      !this.deps.shouldQueueExtraction(turnsToExtract, { bufferKey })
+      !this.deps.shouldQueueExtraction(turnsToExtract, { bufferKey, commit: false })
     ) {
       log.debug(`extraction dedupe skip: preserving buffer (${reason})`);
       options.onTaskSettled?.(undefined, {
@@ -879,6 +882,12 @@ export class TurnIngestionCoordinator {
       }
       folded.settlers.push(settleTask);
       if (options.onDurableCommit) folded.durableCommits.push(options.onDurableCommit);
+      // The fold commits this window to the pending task, so it counts as
+      // accepted work: commit the fingerprint the peek above deferred, or a
+      // later heartbeat could re-enqueue the same window.
+      if (!options.skipDedupeCheck) {
+        this.deps.shouldQueueExtraction(turnsToExtract, { bufferKey });
+      }
       return;
     }
     if (coalesceKey !== undefined) {
@@ -1018,7 +1027,10 @@ export class TurnIngestionCoordinator {
     });
     if (!accepted) {
       if (sharingNode) this.snapshotSharing.release(sharingNode);
-      const stoppedError = new Error("extraction queue is stopped");
+      // Refused either because the queue is stopped or past its depth bound
+      // (#10689) — the coordinator logs the full-queue case; settle the same
+      // either way since no entry will run this work.
+      const stoppedError = new Error("extraction queue refused task (stopped or full)");
       settleTask(stoppedError);
       // No entry exists to extract the union — settle folded callers now.
       if (pendingScope !== undefined && coalesceKey !== undefined) {
@@ -1029,6 +1041,11 @@ export class TurnIngestionCoordinator {
       return;
     }
 
+    // Commit the dedupe fingerprint only for accepted work. The check above
+    // ran with commit:false so a refusal leaves no marker behind.
+    if (!options.skipDedupeCheck) {
+      this.deps.shouldQueueExtraction(turnsToExtract, { bufferKey });
+    }
     log.debug(`queued extraction from ${reason}`);
   }
 

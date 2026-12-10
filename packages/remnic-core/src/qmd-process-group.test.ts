@@ -123,3 +123,43 @@ test(
     }
   },
 );
+
+test(
+  "stdout overflow rejects instead of resolving a truncated stream; stderr keeps a bounded tail",
+  { skip: isPosix ? false : "requires POSIX sh/dd" },
+  async () => {
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "remnic-qmd-cap-"));
+    try {
+      // >8 MiB of stdout must reject with stdoutCapExceeded: search callers
+      // JSON.parse the stream, so returning a truncated head would silently
+      // corrupt results (#10689 review).
+      const flood = path.join(dir, "flood-stdout");
+      await fs.promises.writeFile(
+        flood,
+        "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=9 2>/dev/null | tr '\\0' 'x'\n",
+        { mode: 0o755 },
+      );
+      await assert.rejects(
+        runCommandWithTimeoutForTest(flood, [], { timeoutMs: 30_000, label: "qmd flood" }),
+        (err: Error & { stdoutCapExceeded?: boolean }) => err.stdoutCapExceeded === true,
+      );
+
+      // stderr is diagnostic chatter: bounded to a 1 MiB tail while a clean
+      // exit still resolves with full stdout.
+      const noisy = path.join(dir, "noisy-stderr");
+      await fs.promises.writeFile(
+        noisy,
+        "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=3 2>/dev/null | tr '\\0' 'e' >&2\necho ok\n",
+        { mode: 0o755 },
+      );
+      const { stdout, stderr } = await runCommandWithTimeoutForTest(noisy, [], {
+        timeoutMs: 30_000,
+        label: "qmd noisy",
+      });
+      assert.equal(stdout, "ok\n");
+      assert.equal(stderr.length, 1024 * 1024);
+    } finally {
+      await fs.promises.rm(dir, { recursive: true, force: true });
+    }
+  },
+);

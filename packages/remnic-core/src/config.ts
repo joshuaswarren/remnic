@@ -1595,12 +1595,13 @@ export function parseConfig(
     bufferMaxTurns:
       typeof cfg.bufferMaxTurns === "number" ? cfg.bufferMaxTurns : 5,
     bufferMaxSessions: parsePositiveInteger(cfg.bufferMaxSessions, "bufferMaxSessions") ?? 1000,
-    // Per-session retained-turn cap (#3415 bound). Far above the extraction
-    // trigger, so healthy sessions never touch it; a full session refuses live
-    // capture (retryable) instead of growing without bound during an outage.
+    // Per-session retained-turn cap (#3415 bound): far above the extraction
+    // trigger; a full session refuses live capture instead of growing unbounded.
     bufferMaxTurnsPerSession: parsePositiveInteger(cfg.bufferMaxTurnsPerSession, "bufferMaxTurnsPerSession") ?? FALLBACK_MAX_TURNS_PER_SESSION,
     extractionQueueConcurrency:
       parsePositiveInteger(cfg.extractionQueueConcurrency, "extractionQueueConcurrency") ?? 2,
+    extractionQueueMaxDepth:
+      parsePositiveInteger(cfg.extractionQueueMaxDepth, "extractionQueueMaxDepth") ?? 256,
     bufferMaxMinutes:
       typeof cfg.bufferMaxMinutes === "number" ? cfg.bufferMaxMinutes : 15,
     // Surprise-gated buffer flush (issue #563, D-MEM). See types.ts for

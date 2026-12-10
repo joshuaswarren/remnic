@@ -817,3 +817,48 @@ test("hook proceeds with a warning when the cleartext opt-in is set", { skip: !l
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("post-tool-observe: batches a large transcript delta under the daemon body cap (#10689)", async () => {
+  // A ~5000-message transcript wedge: one >128 KiB body earned a 413, the
+  // cursor never advanced, and the next post was strictly larger. The
+  // worker now splits the delta into bounded batches and advances per batch.
+  const home = mkHome();
+  const sessionId = "batch-session-1";
+  // 24 messages × ~6 KiB each ≈ 150 KiB — must split into ≥2 posts under
+  // the runner's 96 KiB batch budget.
+  const steps = [];
+  for (let n = 0; n < 24; n++) {
+    steps.push({ step_id: n + 1, timestamp: "t", source: n % 2 ? "agent" : "user", message: `msg ${n} ` + "x".repeat(6000) });
+  }
+  const transcript = atifTranscript(home, sessionId, steps);
+  const { server, port, calls } = await startServer(okServer());
+  try {
+    const { json } = await runHook(
+      "post-tool-observe",
+      { session_id: sessionId, tool_name: "edit", prompt_id: "p1", transcriptPath: transcript },
+      { port, home },
+    );
+    assert.equal(json.continue, true);
+    const cursor = () =>
+      fs.existsSync(cursorPath(home, sessionId)) ? Number(fs.readFileSync(cursorPath(home, sessionId), "utf8")) : 0;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && cursor() < 24) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const observes = calls.filter((c) => c.url === "/engram/v1/observe");
+    assert.ok(observes.length >= 2, `expected >=2 observe batches, got ${observes.length}`);
+    const posted = observes.reduce((n, c) => n + c.body.messages.length, 0);
+    assert.equal(posted, 24, "all new messages posted across batches");
+    for (const c of observes) {
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(c.body)) < 128 * 1024,
+        "each batch under the daemon 128 KiB body cap",
+      );
+    }
+    assert.equal(cursor(), 24, "cursor advanced to the full count");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+

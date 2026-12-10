@@ -584,8 +584,17 @@ function runCommandWithTimeout(
     }
 
     let stdout = "";
+    let stdoutBytes = 0;
     let stderr = "";
     let settled = false;
+    // Bound captured output (#10689): `update`/`embed` children can emit
+    // unbounded progress chatter inside the timeout window, and unbounded
+    // string accumulation is a heap-growth vector. stderr keeps a diagnostic
+    // TAIL — errors surface at the end of the stream. stdout is structured
+    // for callers (search results reach JSON.parse), so a truncated stream
+    // must never resolve: overflow kills the child and rejects.
+    const STDERR_CAP = 1024 * 1024;
+    const STDOUT_CAP = 8 * 1024 * 1024;
 
     const timer = setTimeout(() => {
       settled = true;
@@ -613,10 +622,25 @@ function runCommandWithTimeout(
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
     child.stdout.on("data", (data: Buffer) => {
+      if (settled) return;
+      stdoutBytes += data.length;
+      if (stdoutBytes > STDOUT_CAP) {
+        settled = true;
+        clearTimeout(timer);
+        cleanup();
+        killBoundedChild(child);
+        reject(
+          Object.assign(new Error(`${label} exceeded ${STDOUT_CAP} bytes of stdout`), {
+            stdoutCapExceeded: true as const,
+          })
+        );
+        return;
+      }
       stdout += data.toString();
     });
     child.stderr.on("data", (data: Buffer) => {
-      stderr += data.toString();
+      const next = stderr + data.toString();
+      stderr = next.length > STDERR_CAP ? next.slice(next.length - STDERR_CAP) : next;
     });
     child.on("error", (err) => {
       if (settled) return;

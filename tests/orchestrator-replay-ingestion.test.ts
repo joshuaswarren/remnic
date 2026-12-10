@@ -99,7 +99,7 @@ test("queueBufferedExtraction settles task callbacks on dedupe skip", () => {
 
   assert.match(
     source,
-    /if \(\s*!options\.skipDedupeCheck\s*&&\s*!this\.deps\.shouldQueueExtraction\(turnsToExtract,\s*\{\s*bufferKey\s*\}\)\s*\) \{[\s\S]*options\.onTaskSettled\?\.\(undefined,\s*\{[\s\S]*reason:\s*"dedupe"[\s\S]*\}\);[\s\S]*return;/m,
+    /if \(\s{0,8}!options\.skipDedupeCheck\s{0,8}&&\s{0,8}!this\.deps\.shouldQueueExtraction\(turnsToExtract,\s{0,8}\{\s{0,8}bufferKey(?:\s{0,8},\s{0,8}commit:\s{0,8}(?:true|false))?\s{0,8}\}\)\s{0,8}\) \{[\s\S]{0,4096}options\.onTaskSettled\?\.\(undefined,\s{0,8}\{[\s\S]{0,4096}reason:\s{0,8}"dedupe"[\s\S]{0,4096}\}\);[\s\S]{0,4096}return;/m,
     "dedupe skip path should settle any task callback to avoid hanging replay promises"
   );
 });

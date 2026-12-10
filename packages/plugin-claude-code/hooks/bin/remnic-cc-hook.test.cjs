@@ -85,6 +85,17 @@ function runHook(event, input, { port, home, env = {} } = {}) {
         // override it via env.extra (which spreads last).
         REMNIC_DAEMON_URL: "",
         ENGRAM_DAEMON_URL: "",
+        // Clear the body-cap pin so a developer shell cannot flip the worker
+        // between learn-and-try and trust-the-pin modes mid-suite.
+        REMNIC_OBSERVE_SERVER_MAX_BODY_BYTES: "",
+        // Deterministic observe drain + retry settings — an inherited
+        // RETRY_MAX=0 would wedge the 429 fixture, and inherited
+        // delay/budget values would shift every timing-sensitive test.
+        REMNIC_OBSERVE_RETRY: "0",
+        REMNIC_OBSERVE_RETRY_MAX: "2",
+        REMNIC_OBSERVE_DELAY_MS: "0",
+        REMNIC_OBSERVE_RATE_LIMIT_DELAY_MS: "30000",
+        REMNIC_OBSERVE_DRAIN_BUDGET_MS: "110000",
         ...env.extra,
       },
       stdio: ["pipe", "pipe", "pipe"],
@@ -1014,6 +1025,278 @@ test("health probe uses the same bearer as the operation it gates", async () => 
     );
     assert.equal(seen.health, "Bearer test-token");
     assert.equal(seen.recall, seen.health);
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("post-tool-observe: a message past the batch target still posts solo (#3799)", async () => {
+  // 120 KiB exceeds the 96 KiB batching target but fits the daemon's
+  // 128 KiB body cap alone — it goes in its own request, not the drop bin.
+  const home = mkHome();
+  const { server, port, calls } = await startServer((req, res) => res.writeHead(200).end("{}"));
+  try {
+    const big = "y".repeat(120 * 1024);
+    const tpath = transcript(home, [
+      { role: "user", content: "small one" },
+      { role: "assistant", content: big },
+      { role: "user", content: "small two" },
+    ]);
+    const { json } = await runHook(
+      "post-tool-observe",
+      { session_id: "sSoloOversize", transcript_path: tpath },
+      { port, home },
+    );
+    assert.equal(json.continue, true);
+    const cursor = () =>
+      fs.existsSync(cursorPath(home, "sSoloOversize"))
+        ? Number(fs.readFileSync(cursorPath(home, "sSoloOversize"), "utf8"))
+        : 0;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && cursor() < 3) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const observes = calls.filter((c) => c.url === "/engram/v1/observe");
+    const posted = observes.reduce((n, c) => n + (c.body?.messages?.length ?? 0), 0);
+    assert.equal(posted, 3, "all three messages post");
+    const solo = observes.find((c) =>
+      (c.body?.messages ?? []).some(
+        (m) => Buffer.byteLength(JSON.stringify(m)) > 96 * 1024,
+      ),
+    );
+    assert.ok(solo, "the over-target message gets its own request");
+    assert.equal(solo.body.messages.length, 1);
+    assert.equal(cursor(), 3, "cursor advances past the solo message");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("post-tool-observe: a single oversized message is dropped, not wedged (#10689)", async () => {
+  // One message alone past the daemon's body cap can never be accepted;
+  // the worker logs the drop, posts the rest, and advances the cursor past it.
+  // The cap is pinned at the 128 KiB default so the drop is taken without a
+  // doomed solo POST (the learn path has its own tests below).
+  const home = mkHome();
+  const { server, port, calls } = await startServer((req, res) => res.writeHead(200).end("{}"));
+  try {
+    const tpath = transcript(home, [
+      { role: "user", content: "small one" },
+      { role: "assistant", content: "y".repeat(160 * 1024) },
+      { role: "user", content: "small two" },
+    ]);
+    const { json } = await runHook(
+      "post-tool-observe",
+      { session_id: "sOversize", transcript_path: tpath },
+      { port, home, env: { extra: { REMNIC_OBSERVE_SERVER_MAX_BODY_BYTES: "131072" } } },
+    );
+    assert.equal(json.continue, true);
+    const cursor = () =>
+      fs.existsSync(cursorPath(home, "sOversize"))
+        ? Number(fs.readFileSync(cursorPath(home, "sOversize"), "utf8"))
+        : 0;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && cursor() < 3) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const observes = calls.filter((c) => c.url === "/engram/v1/observe");
+    const posted = observes.reduce((n, c) => n + (c.body?.messages?.length ?? 0), 0);
+    assert.equal(posted, 2, "the oversized message is dropped; the small ones post");
+    assert.equal(cursor(), 3, "cursor advances past the dropped message");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("post-tool-observe: a drop-only delta still checkpoints the cursor (#3799)", async () => {
+  // When every unread message is over the solo cap the worker posts nothing,
+  // but the cursor must still advance — a later worker must not re-read and
+  // re-log the same drops. Cap pinned so the drops need no doomed solos.
+  const home = mkHome();
+  const { server, port, calls } = await startServer((req, res) => res.writeHead(200).end("{}"));
+  try {
+    const tpath = transcript(home, [
+      { role: "assistant", content: "x".repeat(140 * 1024) },
+      { role: "assistant", content: "z".repeat(150 * 1024) },
+    ]);
+    const { json } = await runHook(
+      "post-tool-observe",
+      { session_id: "sDropOnly", transcript_path: tpath },
+      { port, home, env: { extra: { REMNIC_OBSERVE_SERVER_MAX_BODY_BYTES: "131072" } } },
+    );
+    assert.equal(json.continue, true);
+    const cursor = () =>
+      fs.existsSync(cursorPath(home, "sDropOnly"))
+        ? Number(fs.readFileSync(cursorPath(home, "sDropOnly"), "utf8"))
+        : 0;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && cursor() < 2) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const observes = calls.filter((c) => c.url === "/engram/v1/observe");
+    assert.equal(observes.length, 0, "nothing postable — no observe calls");
+    assert.equal(cursor(), 2, "cursor advances past both dropped messages");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("post-tool-observe: an unpinned cap tries an oversized message solo (#3799)", async () => {
+  // With no pinned limit the worker cannot know server.maxBodyBytes — a
+  // message over the 128 KiB default still earns one solo request, and a
+  // daemon configured wider accepts it instead of losing the observation.
+  const home = mkHome();
+  const { server, port, calls } = await startServer((req, res) => res.writeHead(200).end("{}"));
+  try {
+    const tpath = transcript(home, [
+      { role: "user", content: "small one" },
+      { role: "assistant", content: "y".repeat(160 * 1024) },
+      { role: "user", content: "small two" },
+    ]);
+    const { json } = await runHook(
+      "post-tool-observe",
+      { session_id: "sWideDaemon", transcript_path: tpath },
+      { port, home },
+    );
+    assert.equal(json.continue, true);
+    const cursor = () =>
+      fs.existsSync(cursorPath(home, "sWideDaemon"))
+        ? Number(fs.readFileSync(cursorPath(home, "sWideDaemon"), "utf8"))
+        : 0;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && cursor() < 3) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const observes = calls.filter((c) => c.url === "/engram/v1/observe");
+    const posted = observes.reduce((n, c) => n + (c.body?.messages?.length ?? 0), 0);
+    assert.equal(posted, 3, "the wider daemon accepts the oversized solo");
+    const solo = observes.find((c) =>
+      (c.body?.messages ?? []).some(
+        (m) => Buffer.byteLength(JSON.stringify(m)) > 128 * 1024,
+      ),
+    );
+    assert.ok(solo, "the over-default message got its own request");
+    assert.equal(solo.body.messages.length, 1);
+    assert.equal(cursor(), 3, "cursor advances past the delivered solo");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("post-tool-observe: a 413 teaches the worker the daemon's real cap (#3799)", async () => {
+  // The mock daemon caps bodies at 64 KiB — under the 96 KiB batch target.
+  // The first batch 413s, the worker learns the ceiling, rebuilds smaller,
+  // and a message that cannot fit even solo drops without a second POST.
+  const home = mkHome();
+  const acceptedBodies = [];
+  let rejected = 0;
+  const { server, port, calls } = await startServer((req, res, parsed) => {
+    if (Number(req.headers["content-length"] || 0) > 64 * 1024) {
+      rejected += 1;
+      res.writeHead(413).end("{}");
+      return;
+    }
+    acceptedBodies.push(parsed);
+    res.writeHead(200).end("{}");
+  });
+  try {
+    const tpath = transcript(home, [
+      { role: "user", content: "a".repeat(40 * 1024) },
+      { role: "user", content: "b".repeat(40 * 1024) },
+      { role: "assistant", content: "y".repeat(100 * 1024) },
+      { role: "user", content: "c".repeat(40 * 1024) },
+    ]);
+    const { json } = await runHook(
+      "post-tool-observe",
+      { session_id: "sNarrowDaemon", transcript_path: tpath },
+      { port, home },
+    );
+    assert.equal(json.continue, true);
+    const cursor = () =>
+      fs.existsSync(cursorPath(home, "sNarrowDaemon"))
+        ? Number(fs.readFileSync(cursorPath(home, "sNarrowDaemon"), "utf8"))
+        : 0;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && cursor() < 4) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const observes = calls.filter((c) => c.url === "/engram/v1/observe");
+    const posted = acceptedBodies.reduce(
+      (n, b) => n + (b?.messages?.length ?? 0),
+      0,
+    );
+    assert.ok(rejected >= 1, "at least one batch 413d before the rebuild");
+    assert.ok(observes.length > 0);
+    assert.equal(posted, 3, "the fitting messages post under the learned cap");
+    assert.equal(cursor(), 4, "cursor advances past the dropped oversized message");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("post-tool-observe: a 429 resumes from the checkpoint via a detached retry (#3799)", async () => {
+  // First batch drains, the daemon rate-limits the second, and the worker
+  // exits — the detached retry (delayed outside the lock) finishes the tail
+  // without waiting for another hook event.
+  const home = mkHome();
+  let observeCalls = 0;
+  let quotaOpensAt = 0;
+  const { server, port, calls } = await startServer((req, res) => {
+    observeCalls += 1;
+    // Same wire shape as the daemon's write_rate_limited: the retry delay
+    // comes from the server's declared window. The mock enforces it — a
+    // retry that arrives early, or only after the client fallback, cannot
+    // slip the same assertions as the correct implementation.
+    if (observeCalls === 2 || (quotaOpensAt > 0 && Date.now() < quotaOpensAt)) {
+      quotaOpensAt = Date.now() + 250;
+      res
+        .writeHead(429)
+        .end('{"error":"write_rate_limited","details":{"retryAfterMs":250}}');
+      return;
+    }
+    res.writeHead(200).end("{}");
+  });
+  try {
+    // Three ~60 KiB messages: batch 1 posts msg1 (+ partial), the split
+    // second batch earns the 429, the retry posts what remains.
+    const tpath = transcript(home, [
+      { role: "user", content: "a".repeat(60 * 1024) },
+      { role: "assistant", content: "b".repeat(60 * 1024) },
+      { role: "user", content: "c".repeat(60 * 1024) },
+    ]);
+    const { json } = await runHook(
+      "post-tool-observe",
+      { session_id: "sRateLimited", transcript_path: tpath },
+      {
+        port,
+        home,
+        // The fallback is deliberately far from the server hint: an
+        // implementation that ignores retryAfterMs waits 60s and misses
+        // the poll deadline, and one that ignores both retries inside the
+        // quota window and keeps getting 429s.
+        env: { extra: { REMNIC_OBSERVE_RATE_LIMIT_DELAY_MS: "60000" } },
+      },
+    );
+    assert.equal(json.continue, true);
+    const cursor = () =>
+      fs.existsSync(cursorPath(home, "sRateLimited"))
+        ? Number(fs.readFileSync(cursorPath(home, "sRateLimited"), "utf8"))
+        : 0;
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline && cursor() < 3) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal(cursor(), 3, "the detached retry finishes the tail");
+    const observes = calls.filter((c) => c.url === "/engram/v1/observe");
+    const posted = observes.reduce((n, c) => n + (c.body?.messages?.length ?? 0), 0);
+    assert.equal(posted, 4, "one batch is posted twice (pre- and post-429)");
+    assert.ok(observeCalls >= 3, "429 then a successful retry");
   } finally {
     server.close();
     fs.rmSync(home, { recursive: true, force: true });

@@ -87,6 +87,25 @@ export class WriteRateLimiter {
     return total;
   }
 
+  /**
+   * Milliseconds until the principal's bucket next has capacity; 0 when a
+   * write may proceed now, undefined when capacity is blocked only by
+   * in-flight reservations and no committed expiry exists to report.
+   * Returned to clients as a 429 retry hint — in-flight writes can settle
+   * at any moment, so reporting the full window would stall retries past
+   * the real opening.
+   */
+  msUntilCapacity(principal?: string): number | undefined {
+    const now = Date.now();
+    this.sweep(now);
+    const key = this.key(principal);
+    const slots = this.buckets.get(key);
+    if ((slots?.length ?? 0) + (this.inFlight.get(key) ?? 0) < this.maxRequests) return 0;
+    const oldest = slots?.[0]?.recordedAt;
+    if (oldest === undefined) return undefined;
+    return Math.max(0, oldest + this.windowMs - now);
+  }
+
   /** True if a write may proceed for the principal. Logs (sampled) when not. */
   hasCapacity(principal?: string): boolean {
     this.sweep(Date.now());

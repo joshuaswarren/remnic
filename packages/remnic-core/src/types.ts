@@ -728,12 +728,12 @@ export interface PluginConfig
   bufferMaxMinutes: number;
   /** Background extraction concurrency; defaults to 2. Same-buffer tasks never overlap. Applies at daemon start. */
   extractionQueueConcurrency: number;
+  /** Max queued extraction tasks before non-front enqueues are refused (#10689); concurrency bounds workers, this bounds depth. */
+  extractionQueueMaxDepth: number;
   /**
    * Debounce window (ms) for persisting the smart buffer to `state/buffer.json`
-   * (issue #1909). Steady-state buffering coalesces the whole-state serialize
-   * onto a trailing-edge timer instead of rewriting on every turn; extraction
-   * trigger/clear and shutdown still force an immediate flush. Default 3000.
-   * `0` restores the legacy save-every-turn behavior exactly.
+   * (issue #1909); trailing-edge coalescing, with an immediate flush on
+   * trigger/clear/shutdown. Default 3000. `0` = legacy save-every-turn.
    */
   bufferSaveDebounceMs: number;
   /**

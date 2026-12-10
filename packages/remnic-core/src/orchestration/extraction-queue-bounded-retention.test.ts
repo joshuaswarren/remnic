@@ -67,14 +67,22 @@ interface BufferOverrides {
   namespacePolicies?: unknown[];
 }
 
-function makeHarness(bufferMaxTurns = 1, configOverrides: BufferOverrides = {}, runExtractionHook?: (turns: readonly BufferTurn[]) => void): Harness {
+function makeHarness(
+  bufferMaxTurns = 1,
+  configOverrides: BufferOverrides = {},
+  runExtractionHook?: (turns: readonly BufferTurn[]) => void,
+  opts: {
+    queueDepth?: number;
+    shouldQueueExtraction?: TurnIngestionDeps["shouldQueueExtraction"];
+  } = {},
+): Harness {
   const memoryDir = mkdtempSync(join(tmpdir(), "remnic-queue-retention-"));
   const storage = new FakeStorage({ turns: [], lastExtractionAt: null, extractionCount: 0 });
   const buffer = new SmartBuffer(
     parseConfig({ triggerMode: "every_n", bufferMaxTurns, bufferSaveDebounceMs: 0, memoryDir }),
     storage,
   );
-  const queue = new ExtractionQueueCoordinator(1);
+  const queue = new ExtractionQueueCoordinator(1, opts.queueDepth);
   const received: BufferTurn[][] = [];
   const { promise: gate, resolve: openGate } = Promise.withResolvers<void>();
   let coordinatorRef: TurnIngestionCoordinator | undefined;
@@ -126,7 +134,7 @@ function makeHarness(bufferMaxTurns = 1, configOverrides: BufferOverrides = {}, 
       };
     },
     sessionObserver: new SessionObserverState({ memoryDir, debounceMs: 0, bands: [] }),
-    shouldQueueExtraction: () => true,
+    shouldQueueExtraction: opts.shouldQueueExtraction ?? (() => true),
     transcript: new TranscriptManager(config),
   };
   const coordinator = new TurnIngestionCoordinator(deps);
@@ -758,4 +766,46 @@ test("10,000-deep queued chain materializes without stack overflow", async () =>
   assert.equal(materialized[depth - 1]?.content, `deep ${depth}`);
   turns.push(makeTurn(`deep ${depth + 1}`));
   assert.ok(last && chainPrefixEquivalent(last, turns), "prefix equivalence at depth");
+});
+
+test("a queue-depth refusal leaves no dedupe fingerprint behind (#3799)", async () => {
+  // shouldQueueExtraction peeks with commit:false; the fingerprint commits
+  // only after the queue accepts the task. A full queue refusing the
+  // enqueue must not record it — otherwise a heartbeat replaying the same
+  // turns dedupe-skips the very work the queue just shed.
+  const committed = new Set<string>();
+  const fingerprint = (turns: readonly BufferTurn[]) =>
+    turns.map((turn) => turn.content).join("|");
+  const shouldQueueExtraction: TurnIngestionDeps["shouldQueueExtraction"] = (
+    turns,
+    options = {},
+  ) => {
+    const key = fingerprint(turns);
+    if (committed.has(key)) return false;
+    if (options.commit !== false) committed.add(key);
+    return true;
+  };
+  const h = makeHarness(1, {}, undefined, { queueDepth: 1, shouldQueueExtraction });
+
+  // Distinct sessions: no same-scope folding — each trigger enqueues for real.
+  await h.coordinator.processTurn("user", "first", "sess-a"); // runs, blocked on the gate
+  await h.coordinator.processTurn("user", "second", "sess-b"); // queued at cap
+  assert.equal(h.queue.length, 1);
+
+  await h.coordinator.processTurn("user", "third", "sess-c"); // refused at the cap
+  const refusedTurns = [makeTurn("third")];
+  refusedTurns.forEach((turn) => (turn.sessionKey = "sess-c"));
+  assert.equal(
+    shouldQueueExtraction(refusedTurns, { bufferKey: "sess-c" }),
+    true,
+    "the refused task's fingerprint must not be committed",
+  );
+
+  await h.release();
+  // Once capacity returns, the same turns re-qualify and enqueue.
+  await h.coordinator.processTurn("user", "fourth", "sess-c");
+  assert.ok(
+    h.received.some((turns) => turns.some((turn) => turn.sessionKey === "sess-c")),
+    "session c's turns extract after the drain",
+  );
 });
