@@ -21,12 +21,14 @@ const AUTH_TOKEN = "observe-413-transport-token";
 
 test("observe drain: a fitting batch after a mid-body 413 still reaches the daemon", async () => {
   const observed: { sessionKey?: string; messages: { content: string }[] }[] = [];
-  const service = {
+  // SAFETY: the worker's request reaches only service.observe; every other
+  // service member is unreachable in this test.
+  const service = Object.assign({} as EngramAccessService, {
     observe: async (request: { sessionKey?: string; messages: { content: string }[] }) => {
       observed.push(request);
       return {};
     },
-  } as unknown as EngramAccessService;
+  });
   const server = new EngramAccessHttpServer({
     service,
     host: "127.0.0.1",
