@@ -3394,6 +3394,14 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     res.statusCode = status;
     res.setHeader("content-type", "application/json; charset=utf-8");
     res.setHeader("content-length", String(Buffer.byteLength(body)));
+    // An early answer (a 413/400 thrown before the body was fully read)
+    // leaves request bytes on the wire — the connection cannot carry a next
+    // request, so say so: a keep-alive client must not hand this socket to
+    // its next call or that call dies unread.
+    if (res.req?.complete === false) {
+      res.setHeader("connection", "close");
+      res.shouldKeepAlive = false;
+    }
     const cid = currentCorrelationId();
     if (cid) {
       res.setHeader("x-request-id", cid);

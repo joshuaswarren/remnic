@@ -488,6 +488,13 @@ function run(config) {
           port: DAEMON_URL.port || (DAEMON_URL.protocol === "https:" ? 443 : 80),
           path: DAEMON_BASE_PATH + urlPath,
           method: "POST",
+          // Never pool this socket: a daemon that rejects a body mid-read
+          // (413) answers early and must close the connection, and the
+          // keep-alive agent can hand that dying socket to the very next
+          // batch POST — which then fails without a response and wedges the
+          // drain on its saved cursor. One connection per post keeps a
+          // rejected batch from poisoning its successor.
+          agent: false,
           headers: {
             Authorization: `Bearer ${token}`,
             "Content-Type": "application/json",
@@ -546,6 +553,9 @@ function run(config) {
           port: DAEMON_URL.port || (DAEMON_URL.protocol === "https:" ? 443 : 80),
           path: DAEMON_BASE_PATH + path,
           method: "GET",
+          // Same unpooled transport as httpPost: a pooled socket the daemon
+          // closed after an early rejection would fail this probe closed.
+          agent: false,
           headers,
         },
         (res) => {
