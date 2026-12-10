@@ -87,6 +87,23 @@ export class WriteRateLimiter {
     return total;
   }
 
+  /**
+   * Milliseconds until the principal's bucket next has capacity; 0 when a
+   * write may proceed now. Returned to clients as a 429 retry hint — the
+   * oldest committed slot's expiry bounds the real wait, and a window with
+   * only in-flight reservations falls back to the full window length.
+   */
+  msUntilCapacity(principal?: string): number {
+    const now = Date.now();
+    this.sweep(now);
+    const key = this.key(principal);
+    const slots = this.buckets.get(key);
+    if ((slots?.length ?? 0) + (this.inFlight.get(key) ?? 0) < this.maxRequests) return 0;
+    const oldest = slots?.[0]?.recordedAt;
+    if (oldest === undefined) return this.windowMs;
+    return Math.max(0, oldest + this.windowMs - now);
+  }
+
   /** True if a write may proceed for the principal. Logs (sampled) when not. */
   hasCapacity(principal?: string): boolean {
     this.sweep(Date.now());

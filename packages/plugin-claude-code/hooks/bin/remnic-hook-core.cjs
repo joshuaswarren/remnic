@@ -201,10 +201,18 @@ function run(config) {
   // readJsonBody rejects bodies past server.maxBodyBytes (default 128 KiB)
   // with 413; batch well under it and leave room for the JSON envelope.
   const OBSERVE_MAX_BODY_BYTES = 96 * 1024;
-  // The daemon's default maxBodyBytes: a message past the batching target but
-  // under this hard cap still posts in a request of its own; only a message
-  // that cannot fit a request by itself is dropped.
-  const OBSERVE_HARD_BODY_BYTES = 128 * 1024;
+  // The daemon's readJsonBody cap is server-configured (server.maxBodyBytes,
+  // default 128 KiB). REMNIC_OBSERVE_SERVER_MAX_BODY_BYTES pins the real
+  // limit; when it is unset the worker LEARNS the cap from 413 responses and
+  // tries each oversized message solo once before dropping it, so a daemon
+  // configured wider than the default still receives the archival data.
+  const OBSERVE_HARD_BODY_BYTES = envInt("REMNIC_OBSERVE_SERVER_MAX_BODY_BYTES", 128 * 1024);
+  const _obsHardRaw = process.env.REMNIC_OBSERVE_SERVER_MAX_BODY_BYTES;
+  const OBSERVE_BODY_LIMIT_PINNED =
+    _obsHardRaw != null &&
+    _obsHardRaw !== "" &&
+    Number.isFinite(Number.parseInt(_obsHardRaw, 10)) &&
+    Number.parseInt(_obsHardRaw, 10) > 0;
   // One aggregate budget for the whole batch drain (the pre-batching bound
   // was a single ≤120s POST). Per-batch timeouts clip to what remains so the
   // session lock is released inside the SessionEnd handoff window.
@@ -1019,11 +1027,15 @@ function run(config) {
         continue;
       }
       // Ownership sidecar: a worker whose lock was reaped and retaken must
-      // not remove a successor's lock or checkpoint under it.
+      // not remove a successor's lock or checkpoint under it. The write is
+      // part of acquisition — without it ownsLock() reports "not owned" and
+      // releaseLock() leaks the dir until the stale reaper frees it.
       try {
         fs.writeFileSync(`${lockFile}.owner`, `${process.pid}\n`, { mode: 0o600 });
       } catch {
-        /* best effort */
+        fs.rmSync(lockFile, { recursive: true, force: true });
+        sleepSync(100);
+        continue;
       }
       return true;
     }
@@ -1344,15 +1356,23 @@ function run(config) {
       // included — not on the messages array alone.
       const envelopeBytes = observeEnvelopeBytes(sessionId);
       const retryAttempt = envInt("REMNIC_OBSERVE_RETRY", 0);
+      // Largest body the daemon is known to accept. A pinned limit is
+      // trusted outright; an unpinned one stays unbounded so an oversized
+      // message earns a solo attempt — the real server.maxBodyBytes may
+      // exceed the 128 KiB default. Every 413 tightens both values below
+      // the rejected body, so the loop converges instead of re-POSTing a
+      // body that can never fit.
+      let fitLimit = OBSERVE_BODY_LIMIT_PINNED ? OBSERVE_HARD_BODY_BYTES : Number.MAX_SAFE_INTEGER;
+      let batchTarget = OBSERVE_MAX_BODY_BYTES;
       while (posted < newMessages.length) {
         const first = newMessages[posted];
         const firstBytes = Buffer.byteLength(JSON.stringify(first));
-        if (envelopeBytes + firstBytes > OBSERVE_HARD_BODY_BYTES) {
+        if (envelopeBytes + firstBytes > fitLimit) {
           // Cannot fit any request by itself — drop it and checkpoint, so a
           // delta made only of dropped messages still advances the cursor.
           log(
             `dropping oversized message at index ${lastCount + posted} ` +
-              `(${firstBytes} bytes > ${OBSERVE_HARD_BODY_BYTES} solo cap)`,
+              `(${firstBytes} bytes > ${fitLimit} solo cap)`,
           );
           posted++;
           if (!ownsLock(lockFile) || !checkpointCursor(cursorFile, lastCount + posted, log)) {
@@ -1362,9 +1382,10 @@ function run(config) {
         }
         const batch = [];
         let batchBytes = envelopeBytes;
-        if (envelopeBytes + firstBytes > OBSERVE_MAX_BODY_BYTES) {
-          // Past the batching target but under the daemon's body cap — send
-          // it in a request of its own rather than dropping archival data.
+        if (envelopeBytes + firstBytes > batchTarget) {
+          // Past the batching target but not yet proven too large for the
+          // daemon — send it in a request of its own rather than dropping
+          // archival data. A 413 below moves it to the drop path.
           batch.push(first);
           batchBytes += firstBytes;
           posted++;
@@ -1372,8 +1393,8 @@ function run(config) {
           while (posted < newMessages.length) {
             const msg = newMessages[posted];
             const msgBytes = Buffer.byteLength(JSON.stringify(msg));
-            if (envelopeBytes + msgBytes > OBSERVE_MAX_BODY_BYTES) break;
-            if (batchBytes + msgBytes + (batch.length > 0 ? 1 : 0) > OBSERVE_MAX_BODY_BYTES) break;
+            if (envelopeBytes + msgBytes > batchTarget) break;
+            if (batchBytes + msgBytes + (batch.length > 0 ? 1 : 0) > batchTarget) break;
             batchBytes += msgBytes + (batch.length > 0 ? 1 : 0);
             batch.push(msg);
             posted++;
@@ -1397,14 +1418,24 @@ function run(config) {
           Math.min(120000, remaining),
         );
         if (!res.ok) {
+          if (res.status === 413) {
+            // The daemon's real body cap sits under this request — learn it
+            // and rebuild smaller. A solo requeue fails the fitLimit check
+            // above and drops without a second doomed POST.
+            fitLimit = Math.min(fitLimit, batchBytes - 1);
+            batchTarget = Math.min(batchTarget, Math.max(envelopeBytes + 1, fitLimit));
+            posted -= batch.length;
+            log(`observe batch ${batchBytes} bytes too large (http=413) — retrying under ${fitLimit}`);
+            continue;
+          }
           if (res.status === 429 && retryAttempt < OBSERVE_RETRY_MAX) {
             // A batch split can consume the caller's last write slot
-            // mid-delta. Persist progress, then hand the rest to a detached
-            // retry that waits OUTSIDE this lock and resumes from the
-            // cursor — otherwise the tail stays unsent until some later
-            // hook event happens to run.
-            checkpointCursor(cursorFile, lastCount + posted - batch.length, log);
-            spawnObserveRetry(input, token, log, retryAttempt + 1);
+            // mid-delta. Hand the rest to a detached retry that waits
+            // OUTSIDE this lock and resumes from the on-disk cursor — no
+            // cursor write here: every accepted batch already checkpointed,
+            // and a stale write could overwrite a successor worker's
+            // progress if this lock was reaped mid-wait.
+            spawnObserveRetry(input, token, log, retryAttempt + 1, observeRetryDelayMs(res));
           }
           log(`observe failed (http=${res.status}) — cursor not advanced`);
           return;
@@ -1421,10 +1452,27 @@ function run(config) {
     }
   }
 
+  // Delay for a rate-limited retry: the daemon's declared wait when it
+  // supplies one (write_rate_limited carries details.retryAfterMs — the
+  // quota window's real reset), the configured default when an older daemon
+  // does not. Capped like every other retry delay.
+  function observeRetryDelayMs(res) {
+    try {
+      const parsed = JSON.parse(res.body || "");
+      const ms = parsed && parsed.details && parsed.details.retryAfterMs;
+      if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) {
+        return Math.min(ms, 5 * 60 * 1000);
+      }
+    } catch {
+      /* fall through to the configured default */
+    }
+    return OBSERVE_RATE_LIMIT_DELAY_MS;
+  }
+
   // Continue a rate-limited drain from the saved cursor in a detached copy.
   // The delay runs before the retry touches the session lock, so waiting
   // for the write-quota window never extends this worker's lock hold.
-  function spawnObserveRetry(input, token, log, attempt) {
+  function spawnObserveRetry(input, token, log, attempt, delayMs = OBSERVE_RATE_LIMIT_DELAY_MS) {
     try {
       const child = spawn(process.execPath, [ENTRY_FILE, OBSERVE_WORKER], {
         detached: true,
@@ -1433,7 +1481,7 @@ function run(config) {
           ...process.env,
           REMNIC_HOOK_TOKEN: token,
           REMNIC_OBSERVE_RETRY: String(attempt),
-          REMNIC_OBSERVE_DELAY_MS: String(OBSERVE_RATE_LIMIT_DELAY_MS),
+          REMNIC_OBSERVE_DELAY_MS: String(delayMs),
         },
       });
       child.on("error", (e) => log(`observe retry spawn error: ${e && e.message}`));
@@ -1444,7 +1492,7 @@ function run(config) {
       child.unref();
       log(
         `scheduled observe retry ${attempt}/${OBSERVE_RETRY_MAX} ` +
-          `in ${OBSERVE_RATE_LIMIT_DELAY_MS}ms`,
+          `in ${delayMs}ms`,
       );
     } catch (err) {
       log(`failed to spawn observe retry: ${err && err.message}`);

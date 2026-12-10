@@ -3906,16 +3906,31 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   protected ensureWriteRateLimitAvailable(req?: IncomingMessage): void {
     if (!req) {
       if (!this.writeLimiter.hasCapacity()) {
-        throw new HttpError(429, "write_rate_limited", "write_rate_limited");
+        throw new HttpError(429, "write_rate_limited", "write_rate_limited", {
+          retryAfterMs: this.writeRateLimitRetryAfterMs(req),
+        });
       }
       return;
     }
     if (this.pendingWriteQuotas.has(req)) return;
     const reservation = this.writeLimiter.reserve(this.principalForRateLimit(req));
     if (!reservation) {
-      throw new HttpError(429, "write_rate_limited", "write_rate_limited");
+      throw new HttpError(429, "write_rate_limited", "write_rate_limited", {
+        retryAfterMs: this.writeRateLimitRetryAfterMs(req),
+      });
     }
     this.pendingWriteQuotas.set(req, reservation);
+  }
+
+  /**
+   * Client-facing wait hint for a refused write: the limiter's real
+   * reset, floored at 1s so sub-second leftovers still read as a delay.
+   * Observe-batch retries sleep this long OUTSIDE the session lock, so an
+   * honest window beats a fixed guess when quotas are configured wide.
+   */
+  private writeRateLimitRetryAfterMs(req?: IncomingMessage): number {
+    const principal = req ? this.principalForRateLimit(req) : undefined;
+    return Math.max(1000, this.writeLimiter.msUntilCapacity(principal));
   }
 
   /** Commit a counted write at the durable boundary; consumes the request's reservation. */
@@ -3940,7 +3955,9 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   protected reserveWriteRateLimitSlot(req?: IncomingMessage): WriteRateLimitReservation {
     const reservation = this.writeLimiter.reserve(this.principalForRateLimit(req));
     if (!reservation) {
-      throw new HttpError(429, "write_rate_limited", "write_rate_limited");
+      throw new HttpError(429, "write_rate_limited", "write_rate_limited", {
+        retryAfterMs: this.writeRateLimitRetryAfterMs(req),
+      });
     }
     return reservation;
   }

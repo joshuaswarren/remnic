@@ -882,6 +882,12 @@ export class TurnIngestionCoordinator {
       }
       folded.settlers.push(settleTask);
       if (options.onDurableCommit) folded.durableCommits.push(options.onDurableCommit);
+      // The fold commits this window to the pending task, so it counts as
+      // accepted work: commit the fingerprint the peek above deferred, or a
+      // later heartbeat could re-enqueue the same window.
+      if (!options.skipDedupeCheck) {
+        this.deps.shouldQueueExtraction(turnsToExtract, { bufferKey });
+      }
       return;
     }
     if (coalesceKey !== undefined) {
