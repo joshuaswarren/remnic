@@ -1420,10 +1420,15 @@ function run(config) {
         if (!res.ok) {
           if (res.status === 413) {
             // The daemon's real body cap sits under this request — learn it
-            // and rebuild smaller. A solo requeue fails the fitLimit check
+            // and rebuild geometrically smaller. A linear shrink (one message
+            // per 413) spends the whole drain budget rediscovering a much
+            // narrower cap; a solo requeue still fails the fitLimit check
             // above and drops without a second doomed POST.
             fitLimit = Math.min(fitLimit, batchBytes - 1);
-            batchTarget = Math.min(batchTarget, Math.max(envelopeBytes + 1, fitLimit));
+            batchTarget = Math.min(
+              batchTarget,
+              Math.max(envelopeBytes + 1, Math.floor(batchBytes / 2)),
+            );
             posted -= batch.length;
             log(`observe batch ${batchBytes} bytes too large (http=413) — retrying under ${fitLimit}`);
             continue;
