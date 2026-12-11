@@ -435,6 +435,8 @@ export class OfflineSyncManifestStreamCache {
       files: ReconcileManifestFile[];
     }
   >();
+  /** Bumped on every invalidate() so walks that overlapped a write never publish. */
+  private readonly generations = new Map<string, number>();
 
   async serve(
     namespace: string,
@@ -451,26 +453,35 @@ export class OfflineSyncManifestStreamCache {
       }
     }
 
+    const generation = this.generation(namespace);
     const response = await build();
     const { files: streamFiles, ...body } = response;
-    return { ...body, files: this.tee(cacheKey, body, streamFiles) };
+    return { ...body, files: this.tee(cacheKey, namespace, generation, body, streamFiles) };
   }
 
   /** Drop every memoized manifest for a namespace after a write mutates its files. */
   invalidate(namespace: string): void {
+    this.generations.set(namespace, this.generation(namespace) + 1);
     for (const key of [...this.cache.keys()]) {
       if (key.startsWith(`${namespace}\n`)) this.cache.delete(key);
     }
+  }
+
+  private generation(namespace: string): number {
+    return this.generations.get(namespace) ?? 0;
   }
 
   /**
    * Stream records through lazily (callers rely on first-byte-soon behavior)
    * while accumulating them for the cache. The entry is written ONLY when
    * the source iterator completes — an aborted or failed pull never
-   * publishes a partial manifest.
+   * publishes a partial manifest, and a manifest whose walk overlapped a
+   * write (generation bump) is dropped instead of cached.
    */
   private async *tee(
     cacheKey: string,
+    namespace: string,
+    generation: number,
     body: OfflineSyncManifestStreamBody,
     files: AsyncIterable<ReconcileManifestFile>
   ): AsyncIterable<ReconcileManifestFile> {
@@ -484,7 +495,9 @@ export class OfflineSyncManifestStreamCache {
       }
       yield record;
     }
-    if (!overflowed) this.remember(cacheKey, body, seen);
+    if (!overflowed && this.generation(namespace) === generation) {
+      this.remember(cacheKey, body, seen);
+    }
   }
 
   private remember(
