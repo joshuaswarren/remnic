@@ -74,6 +74,7 @@ function makeRawExcerptProbe(options: {
   /** snapshot.memoryIds → getMemoryById fixtures (recall results path). */
   memories?: ReadonlyMap<string, MemoryFile>;
   /** Rows the LCM stub's `searchContextFull` returns. */
+  retrievedIds?: string[];
   excerptRows?: Array<{
     id: number;
     turn_index: number;
@@ -114,7 +115,7 @@ function makeRawExcerptProbe(options: {
       .update("what database are we using?")
       .digest("hex"),
     queryLen: 5,
-    memoryIds: [...(options.memories?.keys() ?? [])],
+    memoryIds: options.retrievedIds ?? [...(options.memories?.keys() ?? [])],
     namespace: options.snapshotNamespace,
     recallNamespaces: [options.snapshotNamespace],
     includedMemories: [],
@@ -761,4 +762,24 @@ test("#3547: abort during x-ray decoration reads throws AbortError instead of co
     (err: Error) => err.name === "AbortError",
     "a cancel that lands during result decoration must abort the pipeline",
   );
+});
+
+test("structured recall count and IDs describe only records the response resolved", async () => {
+  const resolved = attributionMemory("resolved-canary", "");
+  const probe = makeRawExcerptProbe({
+    config: {},
+    snapshotNamespace: "default",
+    sessionKey: SESSION_KEY,
+    retrievedIds: ["resolved-canary", "removed-canary"],
+    memories: new Map([["resolved-canary", resolved]]),
+  });
+  const { response } = await probeCast<ExecuteRecallInternals>(probe.service).executeRecall({
+    query: "what database are we using?",
+    sessionKey: SESSION_KEY,
+    authenticatedPrincipal: "pi-geek",
+  });
+
+  assert.deepEqual(response.results.map(({ id }) => id), ["resolved-canary"]);
+  assert.equal(response.count, response.results.length);
+  assert.deepEqual(response.memoryIds, ["resolved-canary"]);
 });
