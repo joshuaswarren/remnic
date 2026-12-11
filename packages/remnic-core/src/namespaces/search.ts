@@ -331,6 +331,40 @@ export class NamespaceSearchRouter {
     );
   }
 
+  /**
+   * Re-run the collection ensure for a namespace whose cached record settled
+   * `unknown` (issue #3800): the re-warm uses the cached backend instance in
+   * place — no backend re-creation, no cache eviction for other namespaces —
+   * and updates the cached record's `available` and `collectionState` from the
+   * fresh ensure result. Namespaces with no cached record fall through to
+   * `ensureNamespaceCollection`.
+   */
+  async rewarmNamespaceCollection(
+    namespace: string,
+    execution?: SearchExecutionOptions,
+  ): Promise<"present" | "missing" | "unknown" | "skipped"> {
+    const key = this.namespaceKey(namespace);
+    const cached = await this.cache.get(key);
+    if (!cached) {
+      return this.ensureNamespaceCollection(namespace, execution);
+    }
+    let state: CollectionState;
+    try {
+      state = await cached.backend.ensureCollection(
+        cached.memoryDir,
+        cached.collection,
+        { signal: execution?.signal },
+      );
+    } catch {
+      return "unknown";
+    }
+    if (state === "present" || state === "missing") {
+      cached.available = state === "present";
+    }
+    cached.collectionState = state;
+    return state;
+  }
+
   async ensureNamespaceCollection(
     namespace: string,
     execution?: SearchExecutionOptions,

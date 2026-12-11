@@ -576,20 +576,25 @@ export class OrchestratorInitCoordinator {
                   if (!this.isCurrentStartupEpoch(epoch)) return "skipped";
                   const epochAbort = this.linkedEpochAbortController(epoch);
                   try {
-                    return await qmdStartupCollectionCheckWithTimeout(
-                      namespaceCapabilities
-                        ? this.deps.namespaceSearchRouter.ensureNamespaceCollection(
-                            namespace,
-                            { signal: epochAbort.controller.signal },
-                          )
-                        : this.deps.qmd.ensureCollection(
+                    // The router's cached record may settle `unknown` from the
+                    // failed startup check; rewarmNamespaceCollection re-runs
+                    // the backend ensure on the cached instance in place
+                    // (issue #3800 review: ensureNamespaceCollection would
+                    // return the cached state without probing the backend).
+                    return namespaceCapabilities
+                      ? this.deps.namespaceSearchRouter.rewarmNamespaceCollection(
+                          namespace,
+                          { signal: epochAbort.controller.signal },
+                        )
+                      : await qmdStartupCollectionCheckWithTimeout(
+                          this.deps.qmd.ensureCollection(
                             this.deps.config.memoryDir,
                             this.deps.config.qmdCollection,
                             { signal: epochAbort.controller.signal },
                           ),
-                      epochAbort.controller,
-                      namespace,
-                    );
+                          epochAbort.controller,
+                          namespace,
+                        );
                   } finally {
                     epochAbort.dispose();
                   }

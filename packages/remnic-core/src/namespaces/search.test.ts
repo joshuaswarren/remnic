@@ -48,7 +48,7 @@ class FakeBackend implements SearchBackend {
   constructor(
     private readonly globalUpdate: boolean,
     private readonly results: QmdSearchResult[] = [],
-    private readonly collectionStates: {
+    readonly collectionStates: {
       check?: CollectionState;
       ensure?: CollectionState;
     } = {},
@@ -1927,4 +1927,45 @@ test("a backend without a status capability retains legitimate readiness and its
   } finally {
     await router.dispose();
   }
+});
+
+test("rewarmNamespaceCollection re-ensures on the cached backend and updates its record", async () => {
+  const backend = new FakeBackend(false, [], { ensure: "unknown" });
+  const router = new NamespaceSearchRouter(
+    config(),
+    { storageFor: async (namespace: string) => ({ dir: `/tmp/remnic/${namespace}` }) },
+    () => backend,
+  );
+
+  assert.equal(await router.ensureNamespaceCollection("main"), "unknown");
+  assert.equal(backend.ensureCollections.length, 1);
+  backend.collectionStates.ensure = "present";
+  assert.equal(await router.rewarmNamespaceCollection("main"), "present");
+  assert.equal(
+    backend.ensureCollections.length,
+    2,
+    "the re-warm re-runs the backend ensure",
+  );
+  assert.equal(
+    await router.ensureNamespaceCollection("main"),
+    "present",
+    "the cached record must carry the refreshed state without another backend call",
+  );
+  assert.equal(
+    backend.ensureCollections.length,
+    2,
+    "the refreshed cached record serves without another backend ensure",
+  );
+});
+
+test("rewarmNamespaceCollection falls back to ensure when no record is cached", async () => {
+  const backend = new FakeBackend(false);
+  const router = new NamespaceSearchRouter(
+    config(),
+    { storageFor: async (namespace: string) => ({ dir: `/tmp/remnic/${namespace}` }) },
+    () => backend,
+  );
+
+  assert.equal(await router.rewarmNamespaceCollection("main"), "present");
+  assert.equal(backend.ensureCollections.length, 1);
 });
