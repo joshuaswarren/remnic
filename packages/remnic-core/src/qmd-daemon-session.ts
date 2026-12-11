@@ -61,6 +61,11 @@ function isTimeoutMessage(message: string): boolean {
   return message.toLowerCase().includes("timed out");
 }
 
+// Bound on one incomplete stdout line, matching the subprocess STDOUT_CAP in
+// qmd.ts. Larger JSON-RPC frames would pin the event loop on quadratic string
+// growth, so the session resets and callers degrade to the subprocess path.
+const QMD_SESSION_STDOUT_CAP_BYTES = 8 * 1024 * 1024;
+
 /**
  * One `qmd mcp` child and its JSON-RPC session.
  *
@@ -339,11 +344,11 @@ export class QmdDaemonSession {
 
   private handleStdoutData(data: Buffer | string): void {
     this.buffer += data.toString();
+    let consumed = 0;
     let newlineIdx: number;
-    // Re-evaluated on every pass so a blank line cannot leave a stale index.
-    while ((newlineIdx = this.buffer.indexOf("\n")) !== -1) {
-      const line = this.buffer.slice(0, newlineIdx).trim();
-      this.buffer = this.buffer.slice(newlineIdx + 1);
+    while ((newlineIdx = this.buffer.indexOf("\n", consumed)) !== -1) {
+      const line = this.buffer.slice(consumed, newlineIdx).trim();
+      consumed = newlineIdx + 1;
       if (!line) continue;
       try {
         const msg = JSON.parse(line) as Record<string, unknown>;
@@ -351,6 +356,13 @@ export class QmdDaemonSession {
       } catch {
         log.debug(`QMD mcp: unparseable stdout: ${sanitizeForLog(line, 200)}`);
       }
+    }
+    if (consumed > 0) this.buffer = this.buffer.slice(consumed);
+    if (this.buffer.length > QMD_SESSION_STDOUT_CAP_BYTES) {
+      log.warn(
+        `QMD mcp: incomplete stdout line exceeded ${QMD_SESSION_STDOUT_CAP_BYTES} bytes; resetting session`
+      );
+      this.cleanup({ killChild: true });
     }
   }
 

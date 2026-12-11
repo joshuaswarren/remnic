@@ -406,3 +406,26 @@ test("blank stdout lines are skipped and later replies still parse", async () =>
   assert.deepEqual(reply.structuredContent?.results, []);
   await session.close();
 });
+
+test("an unbounded stdout line resets the session instead of pinning the loop", async () => {
+  const lines: string[] = [];
+  let child: { stdout: EventEmitter; killed: boolean } | undefined;
+  const session = new QmdDaemonSession("qmd", {}, undefined, () => {
+    const created = createScriptedChild(scriptedQueryServer(lines));
+    const internals: unknown = created;
+    // SAFETY: createScriptedChild always returns an EventEmitter-backed child
+    // whose stdout is an EventEmitter; CommandChildProcess just hides `emit`.
+    child = internals as { stdout: EventEmitter; killed: boolean };
+    return created;
+  });
+  assert.equal(await session.start(), true);
+  const call = session.callTool("query", { query: "giant" }, 30_000);
+  const megabyte = Buffer.alloc(1024 * 1024, 0x78);
+  for (let i = 0; i < 9; i++) child?.stdout.emit("data", megabyte);
+  await assert.rejects(call, (err: Error) => err.message.includes("terminated"));
+  assert.equal(child?.killed, true);
+  await assert.rejects(
+    session.callTool("query", { query: "next" }, 30_000),
+    (err: Error) => err.message.includes("not running")
+  );
+});
