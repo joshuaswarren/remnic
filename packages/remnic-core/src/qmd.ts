@@ -205,6 +205,7 @@ type QmdGlobalState = {
   lastAutoUpgradeCheckByTargetMs: Record<string, number>;
   lastAutoUpgradeStatusByTarget: Record<string, string>;
   indexMutationInFlight: number;
+  indexMutationStartListeners: Set<() => void>;
 };
 
 type QmdRuntimeEnv = Record<string, string | undefined>;
@@ -228,12 +229,14 @@ function getGlobalQmdState(): QmdGlobalState {
       lastAutoUpgradeCheckByTargetMs: {},
       lastAutoUpgradeStatusByTarget: {},
       indexMutationInFlight: 0,
+      indexMutationStartListeners: new Set(),
     } satisfies QmdGlobalState;
   }
   const state = g[QMD_GLOBAL_STATE_KEY] as QmdGlobalState;
   state.lastAutoUpgradeCheckByTargetMs ??= {};
   state.lastAutoUpgradeStatusByTarget ??= {};
   state.indexMutationInFlight ??= 0;
+  state.indexMutationStartListeners ??= new Set();
   return state;
 }
 
@@ -249,13 +252,11 @@ function getGlobalQmdState(): QmdGlobalState {
  * of parking on the full daemon timeout while a caller's recall budget
  * expires.
  */
-const QMD_INDEX_MUTATION_START_LISTENERS = new Set<() => void>();
-
 function qmdIndexMutationStarted(): void {
   const state = getGlobalQmdState();
   state.indexMutationInFlight += 1;
   if (state.indexMutationInFlight !== 1) return;
-  for (const fn of [...QMD_INDEX_MUTATION_START_LISTENERS]) {
+  for (const fn of [...state.indexMutationStartListeners]) {
     try {
       fn();
     } catch {
@@ -289,9 +290,10 @@ export const qmdIndexMutationForTest = {
  * search settles.
  */
 function onQmdIndexMutationStart(fn: () => void): () => void {
-  QMD_INDEX_MUTATION_START_LISTENERS.add(fn);
+  const listeners = getGlobalQmdState().indexMutationStartListeners;
+  listeners.add(fn);
   return () => {
-    QMD_INDEX_MUTATION_START_LISTENERS.delete(fn);
+    listeners.delete(fn);
   };
 }
 
@@ -590,9 +592,37 @@ function runQmd(
   }, signal);
 }
 
+const QMD_READ_ONLY_COLLECTION_SUBCOMMANDS = new Set(["list", "show", "info", "status", "ls"]);
+
 function isLikelyWriteCommand(args: string[]): boolean {
   const cmd = getQmdCommandName(args);
-  return cmd === "update" || cmd === "embed" || cmd === "cleanup" || cmd === "collection";
+  if (cmd === "update" || cmd === "embed" || cmd === "cleanup") return true;
+  if (cmd !== "collection") return false;
+  // `collection` is a subcommand family: `list`/`show` only read the index,
+  // while `add`/`remove`/`exclude`/etc. mutate it.
+  const sub = getQmdCollectionSubcommand(args);
+  return sub === null || !QMD_READ_ONLY_COLLECTION_SUBCOMMANDS.has(sub);
+}
+
+function getQmdCollectionSubcommand(args: string[]): string | null {
+  const name = getQmdCommandName(args);
+  if (name !== "collection") return null;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (arg === "--index") {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--index=")) continue;
+    if (arg === name) {
+      for (let j = i + 1; j < args.length; j += 1) {
+        const next = args[j] ?? "";
+        if (!next.startsWith("-")) return next;
+      }
+      return null;
+    }
+  }
+  return null;
 }
 
 export function getQmdCommandName(args: string[]): string {
