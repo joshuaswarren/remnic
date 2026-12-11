@@ -56,6 +56,8 @@ export class ExtractionDeadlineError extends Error {
  *  post-construction (buffer, extraction, storageRouter, threading). */
 export interface ExtractionRunCoordinatorDeps {
   config: PluginConfig;
+  /** Plugin-instance scope for the extraction-LLM health record (AGENTS: scope singletons per plugin ID). */
+  llmScope?: string;
   getBuffer: () => SmartBuffer;
   getExtraction: () => Pick<ExtractionEngine, "extract">;
   getStorageRouter: () => Pick<NamespaceStorageRouter, "storageFor">;
@@ -918,13 +920,14 @@ export class ExtractionRunCoordinator {
     // Issue #3140: surface extraction-LLM outages on /health and as an
     // ERROR-level deduplicated event; a later success clears the failure.
     if (extractionFailure) {
-      recordExtractionLlmFailure(extractionFailure);
-      emitExtractionLlmFailureError(extractionFailure, result.extractionFailureClass);
+      const llmScope = this.deps.llmScope;
+      recordExtractionLlmFailure(extractionFailure, Date.now(), llmScope);
+      emitExtractionLlmFailureError(extractionFailure, result.extractionFailureClass, Date.now(), llmScope);
     } else if (result.extractionSkippedReason !== undefined) {
       // Prefiltered batch: no LLM was contacted, so we cannot confirm or deny
       // reachability. Do not clear the outage state.
     } else {
-      recordExtractionLlmSuccess();
+      recordExtractionLlmSuccess(this.deps.llmScope);
     }
     let recordedRetryFailure = false;
     let deadLetteredWindow = false;

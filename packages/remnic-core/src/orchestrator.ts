@@ -654,6 +654,10 @@ export class Orchestrator {
   private readonly extraction: ExtractionEngine;
   private drainExtraction: ExtractionEngine | undefined;
   readonly config: PluginConfig;
+  /** Host-stamped plugin-instance identity; scopes per-instance singletons
+   * such as the extraction-LLM health record when canonical + legacy plugin
+   * IDs coexist in one process. */
+  readonly serviceId?: string;
   readonly profiler: ProfilingCollector;
   private readonly threading: ThreadingManager;
   /** v8.2: Per-namespace multi-graph memory indexes (entity/time/causal edges) */
@@ -781,6 +785,7 @@ export class Orchestrator {
   private extractionRunDeps(getBuffer: () => SmartBuffer): ExtractionRunCoordinatorDeps {
     return {
       config: this.config,
+      llmScope: this.serviceId,
       getBuffer,
       providerBreaker: this.providerBreaker,
       getExtraction: () => this.extraction,
@@ -1470,8 +1475,9 @@ export class Orchestrator {
     return this.persistenceIndexCoordinator.saveContentHashIndexes();
   }
 
-  constructor(config: PluginConfig) {
+  constructor(config: PluginConfig, serviceId?: string) {
     this.config = config;
+    this.serviceId = serviceId;
     // Thread the hot-memories cache escape hatch (issue #1902) to the storage
     // layer BEFORE any StorageManager is constructed below, so every instance
     // — including the ephemeral ones recall sub-stages build over the same dir

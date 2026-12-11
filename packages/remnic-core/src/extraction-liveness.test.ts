@@ -4,6 +4,10 @@ import test from "node:test";
 import { SmartBuffer } from "./buffer.js";
 import { parseConfig } from "./config.js";
 import {
+  recordExtractionLlmFailure,
+  resetExtractionLlmHealthForTests,
+} from "./extraction-llm-health.js";
+import {
   ExtractionLivenessWarnThrottle,
   evaluateExtractionLiveness,
   parseExtractionLivenessConfig,
@@ -770,4 +774,56 @@ test("evaluate: the disabled gate suppresses claimed-backlog degradation", () =>
   assert.equal(status.degraded, false);
   assert.equal(status.claimedPendingTurnCount, 9);
   assert.equal(status.oldestClaimedAgeBasis, "turn");
+});
+
+test("renderExtractionLivenessStats: scopes the provider outage to the owning plugin instance", async () => {
+  resetExtractionLlmHealthForTests();
+  try {
+    const freshWatermark = {
+      lastExtractionAt: new Date(NOW - 1).toISOString(),
+      readFailed: false,
+      rootStats: { extractionCount: 3, lastConsolidationAt: null },
+    };
+    const snapshotSource = {
+      getBufferSnapshot: async (): Promise<ExtractionBufferSnapshot> => ({
+        bufferedSessionCount: 1,
+        pendingTurnCount: 2,
+        oldestTurnTimestamp: new Date(NOW - 1).toISOString(),
+      }),
+    };
+    const makeOrchestrator = (serviceId: string) => ({
+      config: { extractionLiveness: { enabled: true, staleWindowMs: WINDOW } },
+      serviceId,
+      buffer: snapshotSource,
+    });
+
+    // The failing instance's outage must not leak into the sibling instance's stats.
+    recordExtractionLlmFailure("gateway returned no models", NOW - 2, "openclaw-engram");
+    const healthyLines = await renderExtractionLivenessStats(
+      makeOrchestrator("openclaw-remnic"),
+      freshWatermark,
+      NOW,
+    );
+    assert.ok(
+      healthyLines.some((line) => line === "Extraction liveness: ok"),
+      "sibling instance stays ok while the other plugin's extractor is down",
+    );
+
+    // The owning instance's stats carry the same outage health/doctor report.
+    const degradedLines = await renderExtractionLivenessStats(
+      makeOrchestrator("openclaw-engram"),
+      freshWatermark,
+      NOW,
+    );
+    assert.ok(
+      degradedLines.some((l) => l.startsWith("Extraction liveness: DEGRADED")),
+      "stats reports degraded for the failing instance instead of a healthy-looking verdict",
+    );
+    assert.ok(
+      degradedLines.some((l) => l.includes("gateway returned no models")),
+      "stats names the provider failure reason",
+    );
+  } finally {
+    resetExtractionLlmHealthForTests();
+  }
 });

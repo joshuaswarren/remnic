@@ -168,6 +168,8 @@ export interface ExtractionLivenessStatus {
 interface ExtractionLivenessOrchestratorLike {
   config: Pick<PluginConfig, "extractionLiveness">;
   buffer?: ExtractionBufferSource;
+  /** Plugin-instance scope for the extraction-LLM record (shared scope when absent). */
+  serviceId?: string;
 }
 
 /**
@@ -373,6 +375,8 @@ export async function gatherExtractionLivenessStatus(input: {
   buffer: ExtractionBufferSource | undefined;
   nowMs: number;
   claims?: DrainClaimTotals | null;
+  /** Plugin-instance scope for the extraction-LLM record (defaults to the shared scope when absent). */
+  llmScope?: string;
 }): Promise<ExtractionLivenessStatus> {
   const { config, buffer, nowMs } = input;
   const watermarkRead = await coerceExtractionWatermark(input.watermark);
@@ -388,7 +392,7 @@ export async function gatherExtractionLivenessStatus(input: {
     claims: input.claims,
     // #3442: the claimed-backlog reason names the last failure while the
     // extractor is unreachable, matching the /health llm block.
-    llmFailureReason: getExtractionLlmHealth().lastFailureReason,
+    llmFailureReason: getExtractionLlmHealth(input.llmScope).lastFailureReason,
   });
 }
 
@@ -475,11 +479,12 @@ export async function computeExtractionLivenessStatus(
     buffer: orchestrator.buffer,
     nowMs,
     claims,
+    llmScope: orchestrator.serviceId,
   });
   throttle?.maybeWarn(status, config.staleWindowMs, nowMs);
   // Extraction-LLM availability (#3140): a silent no_models / LLM-unreachable
   // outage must be visible on /health (and doctor/stats) without debug logs.
-  return { ...status, ...getExtractionLlmHealth() };
+  return { ...status, ...getExtractionLlmHealth(orchestrator.serviceId) };
 }
 
 /**
@@ -491,6 +496,7 @@ export async function summarizeExtractionLiveness(
   watermark: ExtractionWatermarkOrStorage,
   buffer?: ExtractionBufferSource,
   nowMs: number = Date.now(),
+  llmScope?: string,
 ): Promise<OperatorDoctorCheck> {
   const livenessConfig = resolveExtractionLivenessConfig(config.extractionLiveness);
   const status = await gatherExtractionLivenessStatus({
@@ -498,6 +504,7 @@ export async function summarizeExtractionLiveness(
     watermark,
     buffer,
     nowMs,
+    llmScope,
   });
   const scopeNote = ` Watermark scope: ${status.watermarkScope}.`;
   const summary =
@@ -538,6 +545,9 @@ export async function renderExtractionLivenessStats(
     metaReadFailed: watermark.readFailed,
     metaReadError: watermark.readError,
     watermarkPending: watermark.pending,
+    // Same outage signal health/doctor use: stats must not print "ok" while
+    // the extractor is unreachable for this instance.
+    llmFailureReason: getExtractionLlmHealth(orchestrator.serviceId).lastFailureReason,
   });
   const oldestAge =
     status.oldestBufferedTurnAgeMs !== null ? formatAgeMs(status.oldestBufferedTurnAgeMs) : "n/a";
