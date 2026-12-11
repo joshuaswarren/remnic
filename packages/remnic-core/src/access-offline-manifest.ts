@@ -487,7 +487,14 @@ export class OfflineSyncManifestStreamCache {
   ): AsyncIterable<ReconcileManifestFile> {
     const seen: ReconcileManifestFile[] = [];
     let overflowed = false;
+    let failedIdentityRead = false;
     for await (const record of files) {
+      // A thrown identity read yields a bare record (no memory, no
+      // normalizerVersion stamp); caching it would hide the retryable
+      // failure for the rest of the TTL.
+      if (record.memory === undefined && record.normalizerVersion === undefined) {
+        failedIdentityRead = true;
+      }
       if (!overflowed) {
         if (seen.length < OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_PER_ENTRY) {
           seen.push(record);
@@ -498,7 +505,7 @@ export class OfflineSyncManifestStreamCache {
       }
       yield record;
     }
-    if (!overflowed && this.generation(namespace) === generation) {
+    if (!overflowed && !failedIdentityRead && this.generation(namespace) === generation) {
       this.remember(cacheKey, body, seen);
     }
   }
