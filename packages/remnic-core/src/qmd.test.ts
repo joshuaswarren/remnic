@@ -707,6 +707,59 @@ test("QmdClient aborts an in-flight model-backed search when an index mutation s
   assert.deepEqual(tools, ["query", "search"]);
 });
 
+test("QmdClient aborts an in-flight standalone vsearch on mutation start and degrades to lex", async () => {
+  const { qmdIndexMutationForTest } = await import("./qmd.js");
+  const client = new QmdClient("test-collection", 10, {
+    qmdPath: path.join(os.tmpdir(), `remnic-vsearch-qmd-${process.pid}-${Date.now()}`, "qmd"),
+    qmdFallbackPaths: [],
+    qmdDaemonTimeoutMs: 60_000,
+  });
+  // SAFETY: the test drives the daemon path without a real QMD process;
+  // `available`/`daemonAvailable` are the only private fields it needs.
+  (client as any).available = true;
+  // SAFETY: same fixture as above — marks the fake daemon session healthy.
+  (client as any).daemonAvailable = true;
+
+  const tools: string[] = [];
+  // SAFETY: a stdio daemon session answers exactly these members; the fake
+  // supplies all three so no real MCP transport exists in the test.
+  (client as any).daemonSession = {
+    isActive: () => true,
+    isLoading: () => false,
+    callTool: (name: string, _args: FakeDaemonCallToolArgs, _timeoutMs: number, signal?: AbortSignal) => {
+      tools.push(name);
+      if (name === "vsearch") {
+        // The standalone vector call stalls behind the store lock; only the
+        // mutation-start abort releases it — as an AbortError, which must
+        // not be misread as caller cancellation.
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+          );
+        });
+      }
+      return {
+        structuredContent: {
+          results: [{ docid: "doc-1", file: "doc-1.md", snippet: "hit", score: 1 }],
+        },
+      };
+    },
+  };
+
+  const searchP = client.vectorSearch("in-flight vsearch", "test-collection", 10);
+  await new Promise((r) => setTimeout(r, 10));
+  qmdIndexMutationForTest.started();
+  try {
+    const results = await searchP;
+    assert.equal(results.length, 1);
+  } finally {
+    qmdIndexMutationForTest.ended();
+  }
+  // The stalled `vsearch` aborted on the 0 -> 1 transition and the call
+  // answered through the lex-only `search` fallback instead of throwing.
+  assert.deepEqual(tools, ["vsearch", "search"]);
+});
+
 test("QmdClient subprocess search fast-fails while an index mutation is in flight", async () => {
   const { qmdIndexMutationForTest } = await import("./qmd.js");
   const client = new QmdClient("test-collection", 10, {

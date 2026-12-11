@@ -2298,14 +2298,16 @@ export class QmdClient
       return results;
     } catch (err) {
       const durationMs = performance.now() - startedAtMs;
-      if (isCallerCancellation(err, signal)) {
-        log.debug(`QMD daemon bm25 aborted/cancelled after ${durationMs}ms`);
-        throw isAbortError(err) ? err : abortError("QMD daemon bm25 aborted");
-      }
-      if (mutationAbort.signal.aborted) {
+      if (mutationAbort.signal.aborted && !signal?.aborted) {
+        // Checked before isCallerCancellation: our own mutation abort also
+        // surfaces as an AbortError and must take the degrade path.
         this.markDaemonCongested(durationMs, "timeout");
         log.debug(`QMD daemon bm25 aborted for index mutation after ${durationMs}ms, falling back to subprocess`);
         return null;
+      }
+      if (isCallerCancellation(err, signal)) {
+        log.debug(`QMD daemon bm25 aborted/cancelled after ${durationMs}ms`);
+        throw isAbortError(err) ? err : abortError("QMD daemon bm25 aborted");
       }
       if (isDaemonTimeoutError(err)) {
         log.debug(`QMD daemon bm25 timed out after ${durationMs}ms, falling back to subprocess`);
@@ -2376,17 +2378,19 @@ export class QmdClient
       return results;
     } catch (err) {
       const durationMs = performance.now() - startedAtMs;
+      if (mutationAbort.signal.aborted && !signal?.aborted) {
+        // Checked before isCallerCancellation: our own mutation abort also
+        // surfaces as an AbortError and must take the lex degrade path.
+        this.markDaemonCongested(durationMs, "timeout");
+        log.debug(`QMD daemon vsearch aborted for index mutation after ${durationMs}ms, falling back to lex`);
+        return this.bm25SearchViaDaemon(query, collection, maxResults, signal);
+      }
       if (isCallerCancellation(err, signal)) {
         if (durationMs >= this.daemonSlowQueryMs) {
           this.markDaemonCongested(durationMs, "slow query");
         }
         log.debug(`QMD daemon vsearch aborted/cancelled after ${durationMs}ms`);
         throw isAbortError(err) ? err : abortError("QMD daemon vsearch aborted");
-      }
-      if (mutationAbort.signal.aborted) {
-        this.markDaemonCongested(durationMs, "timeout");
-        log.debug(`QMD daemon vsearch aborted for index mutation after ${durationMs}ms, falling back to lex`);
-        return this.bm25SearchViaDaemon(query, collection, maxResults, signal);
       }
       if (isDaemonTimeoutError(err)) {
         this.markDaemonCongested(durationMs, "timeout");
