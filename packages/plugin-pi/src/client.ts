@@ -144,16 +144,28 @@ function isRecallDeadlineTool(name: string): boolean {
   return name.replace(/^(?:remnic|engram)[._]/, "") === "recall";
 }
 
+/** Epoch-ms floor separating the two `deadlineMs` readings: at or above it
+ * the value is an absolute timestamp, below it a relative budget from now —
+ * the daemon applies the same convention in resolveClientDeadlineAtMs
+ * (force-flush, issue #3140). */
+const CLIENT_DEADLINE_EPOCH_FLOOR_MS = 1e11;
+
 /** A caller-supplied `deadlineMs` tighter than the client budget wins; a
  * looser (or invalid/missing) one is capped at the client deadline (#3499 —
  * the client's socket closes at its own timeout, so a later deadline would
- * only waste daemon work nobody is waiting for). */
-function capRecallDeadlineMs(callerDeadlineMs: unknown, clientDeadlineMs: number): number {
-  return typeof callerDeadlineMs === "number" &&
-    Number.isFinite(callerDeadlineMs) &&
-    callerDeadlineMs > 0
-    ? Math.min(callerDeadlineMs, clientDeadlineMs)
-    : clientDeadlineMs;
+ * only waste daemon work nobody is waiting for). Relative budgets are
+ * normalized to absolute before comparing, like the daemon does. */
+function capRecallDeadlineMs(callerDeadlineMs: unknown, clientDeadlineMs: number, now = Date.now()): number {
+  if (
+    typeof callerDeadlineMs !== "number" ||
+    !Number.isFinite(callerDeadlineMs) ||
+    callerDeadlineMs < 0
+  ) {
+    return clientDeadlineMs;
+  }
+  const callerAbsolute =
+    callerDeadlineMs > CLIENT_DEADLINE_EPOCH_FLOOR_MS ? callerDeadlineMs : now + callerDeadlineMs;
+  return Math.min(callerAbsolute, clientDeadlineMs);
 }
 
 export class RemnicClient {

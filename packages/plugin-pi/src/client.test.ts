@@ -1035,6 +1035,8 @@ test("mcpTool keeps a tighter caller deadlineMs and caps a looser one at the cli
   await client.mcpTool("remnic.recall", { query: "q", deadlineMs: tighter });
   await client.mcpTool("remnic.recall", { query: "q", deadlineMs: looser });
   await client.mcpTool("remnic.recall", { query: "q", deadlineMs: "soon" });
+  await client.mcpTool("remnic.recall", { query: "q", deadlineMs: 10_000 });
+  await client.mcpTool("remnic.recall", { query: "q", deadlineMs: 120_000 });
 
   assert.equal(
     bodies[0].params?.arguments?.deadlineMs,
@@ -1054,5 +1056,15 @@ test("mcpTool keeps a tighter caller deadlineMs and caps a looser one at the cli
   assert.ok(
     invalidDeadlineMs > before && invalidDeadlineMs < before + 60_000,
     `a non-numeric deadlineMs must be replaced by the client deadline (got ${String(invalidDeadlineMs)})`,
+  );
+  const relativeTighterMs = Number(bodies[3].params?.arguments?.deadlineMs);
+  assert.ok(
+    relativeTighterMs >= before + 9_000 && relativeTighterMs < before + 11_000,
+    `a relative caller budget below the epoch floor normalizes to now+budget (got ${String(relativeTighterMs)})`,
+  );
+  const relativeLooserMs = Number(bodies[4].params?.arguments?.deadlineMs);
+  assert.ok(
+    relativeLooserMs > before && relativeLooserMs < before + 60_000,
+    `a relative caller budget looser than the client budget is capped at the client deadline (got ${String(relativeLooserMs)})`,
   );
 });
