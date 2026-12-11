@@ -421,7 +421,9 @@ async function* replayManifestFiles(
  * Bounds: a manifest is cached only while fresh (TTL) and only while the
  * cache stays under the entry/record ceilings — an oversized namespace
  * simply isn't cached. Keys include namespace + includeTranscripts so
- * differently-scoped pulls never share a manifest.
+ * differently-scoped pulls never share a manifest. Writes through the
+ * offline-sync apply paths drop the namespace's entries so a pull never
+ * replays a manifest that predates a peer edit.
  */
 export class OfflineSyncManifestStreamCache {
   private readonly cache = new Map<
@@ -454,6 +456,13 @@ export class OfflineSyncManifestStreamCache {
     return { ...body, files: this.tee(cacheKey, body, streamFiles) };
   }
 
+  /** Drop every memoized manifest for a namespace after a write mutates its files. */
+  invalidate(namespace: string): void {
+    for (const key of [...this.cache.keys()]) {
+      if (key.startsWith(`${namespace}\n`)) this.cache.delete(key);
+    }
+  }
+
   /**
    * Stream records through lazily (callers rely on first-byte-soon behavior)
    * while accumulating them for the cache. The entry is written ONLY when
@@ -466,11 +475,16 @@ export class OfflineSyncManifestStreamCache {
     files: AsyncIterable<ReconcileManifestFile>
   ): AsyncIterable<ReconcileManifestFile> {
     const seen: ReconcileManifestFile[] = [];
+    let overflowed = false;
     for await (const record of files) {
-      seen.push(record);
+      if (seen.length < OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_PER_ENTRY) {
+        seen.push(record);
+      } else {
+        overflowed = true;
+      }
       yield record;
     }
-    this.remember(cacheKey, body, seen);
+    if (!overflowed) this.remember(cacheKey, body, seen);
   }
 
   private remember(

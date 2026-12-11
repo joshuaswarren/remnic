@@ -5603,6 +5603,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     try {
       const result = await withCaptureWriteLockBackoff(storage, resolveConvergeCaptureWriteLockBackoff(this.orchestrator.config.converge),
         () => applySupportPassportOfflineSyncFileContent(storage, options));
+      this.offlineSyncManifestCache.invalidate(resolvedNamespace);
       return {
         namespace: resolvedNamespace,
         ...result,
@@ -5640,6 +5641,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       )
     );
     await this.orchestrator.refreshNamespacesAfterConvergence(resolvedNamespaces);
+    for (const namespace of resolvedNamespaces) this.offlineSyncManifestCache.invalidate(namespace);
     return {
       namespaces: resolvedNamespaces,
       refreshed: true,
@@ -5652,6 +5654,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     try {
       const result = await withCaptureWriteLockBackoff(storage, resolveConvergeCaptureWriteLockBackoff(this.orchestrator.config.converge),
         () => applySupportPassportOfflineSyncChangeset(storage, options));
+      this.offlineSyncManifestCache.invalidate(resolvedNamespace);
       return {
         namespace: resolvedNamespace,
         ...result,
