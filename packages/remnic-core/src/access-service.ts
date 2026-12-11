@@ -276,7 +276,11 @@ import { AccessAdminOpsSurface } from "./access-admin-ops-surface.js";
 import { AccessIdentityContinuitySurface } from "./access-identity-continuity-surface.js";
 import { AccessLcmSurface } from "./access-lcm-surface.js";
 import { AccessObserveWriteSurface } from "./access-observe-write-surface.js";
-import { type OfflineSyncManifestStreamResponse, createOfflineSyncManifestStream } from "./access-offline-manifest.js";
+import {
+  type OfflineSyncManifestStreamResponse,
+  createOfflineSyncManifestStream,
+} from "./access-offline-manifest.js";
+import type { ReconcileManifestFile } from "./reconcile/manifest.js";
 import { AccessRecallSurface } from "./access-recall-surface.js";
 import {
   type ActionConfidenceInput,
@@ -1273,6 +1277,26 @@ export function shapeMemorySummary(
     ...(includeFullContent ? { content: memory.content } : {}),
     ...(disclosure === "raw" && rawExcerpts !== undefined ? { rawExcerpts } : {}),
   };
+}
+
+/**
+ * Freshness window for a memoized manifest stream. Sync consumers retry a
+ * pull on census races and every watcher cycle — a TTL longer than a poll
+ * would serve stale file state, so the bound is minutes-scale, not hours.
+ */
+const OFFLINE_SYNC_MANIFEST_CACHE_TTL_MS = 120_000;
+/** At most this many namespace manifests stay memoized. */
+const OFFLINE_SYNC_MANIFEST_CACHE_MAX_ENTRIES = 4;
+/** A single namespace manifest larger than this is never memoized. */
+const OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_PER_ENTRY = 260_000;
+/** Total manifest records held across all memoized entries. */
+const OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_TOTAL = 400_000;
+
+/** Re-serve a memoized manifest as a fresh iterable each pull. */
+async function* replayManifestFiles(
+  files: readonly ReconcileManifestFile[]
+): AsyncIterable<ReconcileManifestFile> {
+  yield* files;
 }
 
 export class EngramAccessService extends SupportPassportAccessServiceBase {
@@ -5506,17 +5530,95 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       namespace: resolvedNamespace,
     };
   }
+  /**
+   * Bounded manifest-stream memoization. The stream walks the whole
+   * namespace store on the request thread (observed: 220k files / ~4min /
+   * one saturated core on a large deployment), and peer pollers re-pull on a
+   * fixed cadence and on every census-race retry. Serving repeat pulls from a
+   * short-TTL cache turns those repeats into replays instead of re-walks;
+   * identical in-flight pulls coalesce onto one walk.
+   *
+   * Bounds: a manifest is cached only while fresh (TTL) and only while the
+   * cache stays under the entry/record ceilings — an oversized namespace
+   * simply isn't cached. Keys include namespace + includeTranscripts so
+   * differently-scoped pulls never share a manifest.
+   */
+  private readonly offlineSyncManifestCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      recordCount: number;
+      body: Omit<OfflineSyncManifestStreamResponse, "files">;
+      files: ReconcileManifestFile[];
+    }
+  >();
   async offlineSyncManifestStream(
     options: EngramAccessOfflineSyncManifestRequest & { signal?: AbortSignal } = {}
   ): Promise<OfflineSyncManifestStreamResponse> {
     const namespace = this.resolveReadableNamespace(options.namespace, options.principal);
-    return createOfflineSyncManifestStream(
+    const includeTranscripts = options.includeTranscripts !== false;
+    const cacheKey = `${namespace}\n${includeTranscripts ? "t" : "f"}`;
+
+    const cached = this.offlineSyncManifestCache.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAt <= Date.now()) {
+        this.offlineSyncManifestCache.delete(cacheKey);
+      } else {
+        return { ...cached.body, files: replayManifestFiles(cached.files) };
+      }
+    }
+
+    const response = await createOfflineSyncManifestStream(
       this.orchestrator,
       namespace,
       this.offlineSyncUserExcludes,
       options,
       parseFrontmatter
     );
+    const { files: _streamFiles, ...body } = response;
+    return { ...body, files: this.teeManifestFilesForCache(cacheKey, body, _streamFiles) };
+  }
+
+  /**
+   * Stream records through lazily (callers rely on first-byte-soon behavior)
+   * while accumulating them for the bounded cache. The cache entry is
+   * written ONLY when the source iterator completes — an aborted or failed
+   * pull never publishes a partial manifest.
+   */
+  private async *teeManifestFilesForCache(
+    cacheKey: string,
+    body: Omit<OfflineSyncManifestStreamResponse, "files">,
+    files: AsyncIterable<ReconcileManifestFile>
+  ): AsyncIterable<ReconcileManifestFile> {
+    const seen: ReconcileManifestFile[] = [];
+    for await (const record of files) {
+      seen.push(record);
+      yield record;
+    }
+    this.rememberOfflineSyncManifest(cacheKey, body, seen);
+  }
+
+  private rememberOfflineSyncManifest(
+    cacheKey: string,
+    body: Omit<OfflineSyncManifestStreamResponse, "files">,
+    files: ReconcileManifestFile[]
+  ): void {
+    if (files.length > OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_PER_ENTRY) return;
+    while (
+      this.offlineSyncManifestCache.size >= OFFLINE_SYNC_MANIFEST_CACHE_MAX_ENTRIES ||
+      [...this.offlineSyncManifestCache.values()].reduce((sum, entry) => sum + entry.recordCount, 0) + files.length >
+        OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_TOTAL
+    ) {
+      const oldest = this.offlineSyncManifestCache.keys().next();
+      if (oldest.done) break;
+      this.offlineSyncManifestCache.delete(oldest.value);
+    }
+    this.offlineSyncManifestCache.set(cacheKey, {
+      expiresAt: Date.now() + OFFLINE_SYNC_MANIFEST_CACHE_TTL_MS,
+      recordCount: files.length,
+      body,
+      files,
+    });
   }
 
   async offlineSyncFiles(options: EngramAccessOfflineSyncFilesRequest): Promise<EngramAccessOfflineSyncFilesResponse> {

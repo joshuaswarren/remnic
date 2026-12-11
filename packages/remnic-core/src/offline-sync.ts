@@ -45,6 +45,7 @@ import {
   type OfflineSyncChangesetGeneration,
 } from "./offline-sync-changeset-generations.js";
 import { withEmbeddingGenerationLock, withEmbeddingGenerationLockIter } from "./embedding-generation-lock.js";
+import { yieldToEventLoop } from "./recall-qos.js";
 import {
   isCanonicalRuntimeStatePath,
   shouldDeleteAbsentIncomingOfflineRuntimeFile,
@@ -285,6 +286,14 @@ interface OfflineSyncFileRecordOptions {
 }
 
 const OFFLINE_SYNC_FAST_BASE_CTIME_TOLERANCE_MS = 1;
+
+/**
+ * Census enumeration yields to the event loop every this-many entries.
+ * Matches the artifact/corpus scan cadence (256): per-entry work is a stat +
+ * exclusion checks (~1ms), so a burst is bounded at roughly a quarter second
+ * and recall/observe requests interleave between bursts.
+ */
+const OFFLINE_SYNC_ENUM_YIELD_EVERY = 256;
 const EXCLUDED_FILE_NAMES = new Set([
   ".sync-state.json",
 ]);
@@ -907,11 +916,25 @@ export async function* iterateOfflineSyncSnapshotFileRecords(options: {
         })).omittedPaths
       : undefined);
 
+  // One uninterrupted pass over a large store (100k+ files observed in the
+  // field, ~1ms of per-entry work on the request thread) holds the event loop
+  // for minutes and starves every other caller: HTTP recalls miss their
+  // deadlines, the lag reporter goes quiet, and poll-based timers skip. The
+  // per-entry awaits alone do not help — fs completions requeue the walk ahead
+  // of pending work every turn. Yield into the check phase every N entries so
+  // recall/observe interleave; the census is order-independent either way.
+  let sinceYield = 0;
   async function* walk(dirAbs: string, includeContent = options.includeContent === true): AsyncIterable<OfflineSyncFileRecord> {
     throwIfOfflineSyncAborted(options.signal);
     let entries = await readdir(dirAbs, { withFileTypes: true });
     entries = entries.sort((left, right) => left.name.localeCompare(right.name));
     for (const entry of entries) {
+      if (sinceYield >= OFFLINE_SYNC_ENUM_YIELD_EVERY) {
+        sinceYield = 0;
+        await yieldToEventLoop();
+        throwIfOfflineSyncAborted(options.signal);
+      }
+      sinceYield += 1;
       const abs = path.join(dirAbs, entry.name);
       const relPosix = path.relative(root.abs, abs).split(path.sep).join("/");
       if (
