@@ -308,7 +308,7 @@ export function evaluateExtractionLiveness(input: {
     } else if (providerFailedWithBacklog) {
       degradedReason =
         `extraction LLM unavailable with work pending: ${input.llmFailureReason}` +
-        (claimsInboxPending > 0 ? ` (${claimsInboxPending} claimed turn(s) in the hand-in inbox)` : "");
+        (claimsInboxPending > 0 ? ` (${claimsInboxPending} claim(s) with hand-in inbox turns)` : "");
     } else {
       const watermark = hasWatermark
         ? `last succeeded ${formatAgeMs(nowMs - lastMs)} ago`
