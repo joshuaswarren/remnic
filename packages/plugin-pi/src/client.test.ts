@@ -1014,3 +1014,45 @@ test("mcpTool publishes deadlineMs in arguments for recall tools but not xray or
     "store retries keep their full timeout per attempt — no shared recall deadline",
   );
 });
+
+test("mcpTool keeps a tighter caller deadlineMs and caps a looser one at the client budget (#3499)", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const bodies: McpCallSpy[] = [];
+  globalThis.fetch = async (_input, init) => {
+    // SAFETY: same spy contract as the test above — only
+    // params.name/params.arguments.deadlineMs are read and every read is asserted.
+    bodies.push(JSON.parse(String(init?.body ?? "{}")) as McpCallSpy);
+    return new Response(JSON.stringify({ result: { ok: true } }), { status: 200 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const client = new RemnicClient({ ...baseConfig(), requestTimeoutMs: 60_000 });
+  const before = Date.now();
+  const tighter = before + 10_000;
+  const looser = before + 120_000;
+  await client.mcpTool("remnic.recall", { query: "q", deadlineMs: tighter });
+  await client.mcpTool("remnic.recall", { query: "q", deadlineMs: looser });
+  await client.mcpTool("remnic.recall", { query: "q", deadlineMs: "soon" });
+
+  assert.equal(
+    bodies[0].params?.arguments?.deadlineMs,
+    tighter,
+    "a tighter caller-supplied deadlineMs must survive — the client stops waiting sooner anyway",
+  );
+  const cappedDeadlineMs = Number(bodies[1].params?.arguments?.deadlineMs);
+  assert.ok(
+    Number.isFinite(cappedDeadlineMs),
+    "a looser caller deadlineMs must still publish a deadline",
+  );
+  assert.ok(
+    cappedDeadlineMs > before && cappedDeadlineMs < before + 60_000 && cappedDeadlineMs < looser,
+    `looser caller deadlineMs must be capped at the client budget (got ${String(cappedDeadlineMs)})`,
+  );
+  const invalidDeadlineMs = Number(bodies[2].params?.arguments?.deadlineMs);
+  assert.ok(
+    invalidDeadlineMs > before && invalidDeadlineMs < before + 60_000,
+    `a non-numeric deadlineMs must be replaced by the client deadline (got ${String(invalidDeadlineMs)})`,
+  );
+});

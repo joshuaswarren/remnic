@@ -144,6 +144,18 @@ function isRecallDeadlineTool(name: string): boolean {
   return name.replace(/^(?:remnic|engram)[._]/, "") === "recall";
 }
 
+/** A caller-supplied `deadlineMs` tighter than the client budget wins; a
+ * looser (or invalid/missing) one is capped at the client deadline (#3499 —
+ * the client's socket closes at its own timeout, so a later deadline would
+ * only waste daemon work nobody is waiting for). */
+function capRecallDeadlineMs(callerDeadlineMs: unknown, clientDeadlineMs: number): number {
+  return typeof callerDeadlineMs === "number" &&
+    Number.isFinite(callerDeadlineMs) &&
+    callerDeadlineMs > 0
+    ? Math.min(callerDeadlineMs, clientDeadlineMs)
+    : clientDeadlineMs;
+}
+
 export class RemnicClient {
   private requestId = 0;
   private versionCheckStarted = false;
@@ -493,7 +505,7 @@ export class RemnicClient {
       // Publish the request budget so the daemon degrades inside it.
       const budgetMs = options.timeoutMs ?? this.config.requestTimeoutMs;
       const deadlineMs = publishableRecallDeadlineMs(budgetMs);
-      if (deadlineMs !== undefined) callArgs = { ...args, deadlineMs };
+      if (deadlineMs !== undefined) callArgs = { ...args, deadlineMs: capRecallDeadlineMs(args.deadlineMs, deadlineMs) };
     }
     return this.mcpRequest("tools/call", {
       name,
