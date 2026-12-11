@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Recall honors the QMD `lex-vec` strategy when the primary search returns fewer results than requested.
+
 ## [v10.0.200] — 2026-12-07
 
 ### Fixed
