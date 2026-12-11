@@ -165,3 +165,34 @@ test("rewarmUnknownQmdCollections with no unknown namespaces makes no ensure cal
   assert.equal(calls, 0);
   assert.deepEqual(results, []);
 });
+
+test("rewarmUnknownQmdCollections aborts an in-flight ensure on the per-check timeout", async () => {
+  const original = process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS;
+  const originalLegacy = process.env.ENGRAM_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS;
+  try {
+    process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = "1000";
+    delete process.env.ENGRAM_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS;
+    const { rewarmUnknownQmdCollections } = await import("./startup-collection-checks.js");
+    let seenSignal: AbortSignal | undefined;
+    const results = await rewarmUnknownQmdCollections(["generalist-a"], (_namespace, checkSignal) => {
+      seenSignal = checkSignal;
+      const keepAlive = setInterval(() => undefined, 250);
+      return new Promise((_resolve, reject) => {
+        checkSignal.addEventListener("abort", () => {
+          clearInterval(keepAlive);
+          reject(new Error("aborted"));
+        }, { once: true });
+      });
+    });
+    assert.equal(
+      seenSignal?.aborted,
+      true,
+      "the per-check timeout must reach the in-flight ensure's signal",
+    );
+    assert.deepEqual(results, [{ namespace: "generalist-a", state: "unknown" }]);
+  } finally {
+    if (original !== undefined) process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = original;
+    else delete process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS;
+    if (originalLegacy !== undefined) process.env.ENGRAM_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = originalLegacy;
+  }
+});

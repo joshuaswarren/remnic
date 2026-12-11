@@ -348,6 +348,7 @@ export class NamespaceSearchRouter {
     if (!cached) {
       return this.ensureNamespaceCollection(namespace, execution);
     }
+    if (cached.disposed) return "skipped";
     let state: CollectionState;
     try {
       state = await cached.backend.ensureCollection(

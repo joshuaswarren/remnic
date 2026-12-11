@@ -94,14 +94,17 @@ export async function qmdStartupCollectionChecksWithTimeout(
  */
 export async function rewarmUnknownQmdCollections(
   namespaces: readonly string[],
-  ensure: (namespace: string) => Promise<SearchCollectionState>,
+  ensure: (
+    namespace: string,
+    checkSignal: AbortSignal,
+  ) => Promise<SearchCollectionState>,
 ): Promise<QmdStartupCollectionCheckResult[]> {
   const results: QmdStartupCollectionCheckResult[] = [];
   for (const namespace of namespaces) {
     try {
       const controller = new AbortController();
       const state = await qmdStartupCollectionCheckWithTimeout(
-        ensure(namespace),
+        ensure(namespace, controller.signal),
         controller,
         namespace,
       );

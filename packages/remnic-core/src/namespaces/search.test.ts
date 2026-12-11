@@ -1969,3 +1969,26 @@ test("rewarmNamespaceCollection falls back to ensure when no record is cached", 
   assert.equal(await router.rewarmNamespaceCollection("main"), "present");
   assert.equal(backend.ensureCollections.length, 1);
 });
+
+test("rewarmNamespaceCollection skips a disposed record without re-ensuring", async () => {
+  const backend = new FakeBackend(false, [], { ensure: "unknown" });
+  const router = new NamespaceSearchRouter(
+    config(),
+    { storageFor: async (namespace: string) => ({ dir: `/tmp/remnic/${namespace}` }) },
+    () => backend,
+  );
+
+  assert.equal(await router.ensureNamespaceCollection("main"), "unknown");
+  assert.equal(backend.ensureCollections.length, 1);
+  await router.disableSearchBackends();
+  assert.equal(
+    await router.rewarmNamespaceCollection("main"),
+    "skipped",
+    "a record the runtime disposed must not be resurrected by the re-warm",
+  );
+  assert.equal(
+    backend.ensureCollections.length,
+    1,
+    "the disposed record's backend must not see another ensure call",
+  );
+});

@@ -563,18 +563,24 @@ export class OrchestratorInitCoordinator {
             // once the gate is open, so restarts never leave a cold/empty recall
             // window. Fail-open search already serves; this only completes the
             // state on the same client, so there is no backend-swap race.
-            const unknownNamespaces = states
-              .filter((entry) => entry.state === "unknown")
-              .map((entry) => entry.namespace);
+            const unknownNamespaces =
+              defaultState === "missing"
+                ? []
+                : states
+                    .filter((entry) => entry.state === "unknown")
+                    .map((entry) => entry.namespace);
             if (unknownNamespaces.length > 0) {
               log.warn(
                 `QMD startup collection check left ${unknownNamespaces.length} namespace(s) unknown; re-warming in the background: ${unknownNamespaces.join(", ")}`,
               );
               void rewarmUnknownQmdCollections(
                 unknownNamespaces,
-                async (namespace) => {
+                async (namespace, checkSignal) => {
                   if (!this.isCurrentStartupEpoch(epoch)) return "skipped";
-                  const epochAbort = this.linkedEpochAbortController(epoch);
+                  const epochAbort = this.linkedEpochAbortController(
+                    epoch,
+                    checkSignal,
+                  );
                   try {
                     // The router's cached record may settle `unknown` from the
                     // failed startup check; rewarmNamespaceCollection re-runs
