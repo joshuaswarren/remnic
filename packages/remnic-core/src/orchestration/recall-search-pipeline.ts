@@ -451,6 +451,12 @@ export class RecallSearchPipelineCoordinator {
         if (debugSearchOptions?.intent) {
           lastHybridTopUpSkippedReason = "intent_hint_active";
         } else if (this.deps.config.qmdSearchStrategy === "lex" || this.deps.config.qmdSearchStrategy === "lex-vec") {
+          // "lex" is BM25-only end-to-end (gotcha #39 / issue #1335): a hybrid
+          // top-up runs vectorSearch (see QmdClient.hybridSearch), which would
+          // reintroduce the vector path the operator opted out of. "lex-vec"
+          // already runs its lex+vec legs inside one QMD plan via
+          // buildDefaultStructuredSearches, so a separate hybrid pass is
+          // redundant rather than harmful — skipped for the same reason.
           lastHybridTopUpSkippedReason = this.deps.config.qmdSearchStrategy === "lex" ? "lex_strategy" : "lex_vec_strategy";
         } else {
           let hybridResults = options.collection

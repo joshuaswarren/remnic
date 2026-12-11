@@ -21,20 +21,31 @@ for (const strategy of ["lex", "lex-vec", "hybrid"] as const) {
   for (const namespaced of [false, true]) {
     const route = namespaced ? "namespace fan-out" : "flat collection";
     test(`an underfilled ${route} honors the ${strategy} QMD strategy`, async () => {
-      let hybridCalls = 0;
+      const searchCalls: unknown[][] = [];
+      const hybridCalls: unknown[][] = [];
+      const fanoutCalls: Array<{
+        query: string;
+        namespaces: string[] | undefined;
+        maxResults: number | undefined;
+        mode: "search" | "hybrid" | "bm25" | "vector" | undefined;
+      }> = [];
       const qmd = new QmdClient("synthetic", 4);
-      qmd.search = async () => [hit];
-      qmd.hybridSearch = async () => {
-        hybridCalls += 1;
+      // §21: doubles keep the production signatures and pin forwarded args.
+      qmd.search = async (query, collection, maxResults, options, execution) => {
+        searchCalls.push([query, collection, maxResults, options, execution]);
+        return [hit];
+      };
+      qmd.hybridSearch = async (query, collection, maxResults, execution) => {
+        hybridCalls.push([query, collection, maxResults, execution]);
         return [];
       };
       const deps: Partial<RecallSearchPipelineDeps> = {
         config: parseConfig({ memoryDir: "synthetic-memory-root", qmdSearchStrategy: strategy, searchBackend: "qmd" }),
         namespaceFromPath: () => "default",
         qmd,
-        searchAcrossNamespaces: async ({ mode }) => {
+        searchAcrossNamespaces: async ({ query, namespaces, maxResults, mode }) => {
+          fanoutCalls.push({ query, namespaces, maxResults, mode });
           if (mode === "hybrid") {
-            hybridCalls += 1;
             return [];
           }
           return [hit];
@@ -58,7 +69,29 @@ for (const strategy of ["lex", "lex-vec", "hybrid"] as const) {
       });
 
       assert.deepEqual(results.map(({ docid }) => docid), [hit.docid]);
-      assert.equal(hybridCalls, strategy === "hybrid" ? 1 : 0);
+      const flat = !namespaced;
+      assert.deepEqual(
+        searchCalls.map(([query, collection, maxResults]) => [query, collection, maxResults]),
+        flat ? [["synthetic canary", "synthetic", 4]] : [],
+        "the flat-collection primary leg forwards query, collection and limit to qmd.search",
+      );
+      assert.deepEqual(
+        hybridCalls.map(([query, collection, maxResults]) => [query, collection, maxResults]),
+        flat && strategy === "hybrid" ? [["synthetic canary", "synthetic", 4]] : [],
+        "the flat-collection hybrid top-up forwards the same args to qmd.hybridSearch",
+      );
+      assert.deepEqual(
+        fanoutCalls,
+        flat
+          ? []
+          : [
+              { query: "synthetic canary", namespaces: ["default"], maxResults: 4, mode: "search" },
+              ...(strategy === "hybrid"
+                ? [{ query: "synthetic canary", namespaces: ["default"], maxResults: 4, mode: "hybrid" }]
+                : []),
+            ],
+        "the namespaced fan-out runs a second hybrid leg only under the hybrid strategy",
+      );
     });
   }
 }
