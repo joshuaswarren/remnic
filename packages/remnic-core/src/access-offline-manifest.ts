@@ -389,3 +389,110 @@ export async function createOfflineSyncManifestStream(
     })(),
   };
 }
+
+/**
+ * Freshness window for a memoized manifest stream. Sync consumers retry a
+ * pull on census races and every watcher cycle — a TTL longer than a poll
+ * would serve stale file state, so the bound is minutes-scale, not hours.
+ */
+const OFFLINE_SYNC_MANIFEST_CACHE_TTL_MS = 120_000;
+/** At most this many namespace manifests stay memoized. */
+const OFFLINE_SYNC_MANIFEST_CACHE_MAX_ENTRIES = 4;
+/** A single namespace manifest larger than this is never memoized. */
+const OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_PER_ENTRY = 260_000;
+/** Total manifest records held across all memoized entries. */
+const OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_TOTAL = 400_000;
+
+type OfflineSyncManifestStreamBody = Omit<OfflineSyncManifestStreamResponse, "files">;
+
+/** Re-serve a memoized manifest as a fresh iterable each pull. */
+async function* replayManifestFiles(
+  files: readonly ReconcileManifestFile[]
+): AsyncIterable<ReconcileManifestFile> {
+  yield* files;
+}
+
+/**
+ * Bounded memoization for manifest streams. Root-resolving namespaces walk
+ * the whole memory store per pull (observed ~220K records, minutes of event
+ * loop time); a peer poller that re-pulls the same namespace inside the TTL
+ * is served from memory instead of re-walking the store.
+ *
+ * Bounds: a manifest is cached only while fresh (TTL) and only while the
+ * cache stays under the entry/record ceilings — an oversized namespace
+ * simply isn't cached. Keys include namespace + includeTranscripts so
+ * differently-scoped pulls never share a manifest.
+ */
+export class OfflineSyncManifestStreamCache {
+  private readonly cache = new Map<
+    string,
+    {
+      expiresAt: number;
+      recordCount: number;
+      body: OfflineSyncManifestStreamBody;
+      files: ReconcileManifestFile[];
+    }
+  >();
+
+  async serve(
+    namespace: string,
+    includeTranscripts: boolean,
+    build: () => Promise<OfflineSyncManifestStreamResponse>
+  ): Promise<OfflineSyncManifestStreamResponse> {
+    const cacheKey = `${namespace}\n${includeTranscripts ? "t" : "f"}`;
+    const cached = this.cache.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAt <= Date.now()) {
+        this.cache.delete(cacheKey);
+      } else {
+        return { ...cached.body, files: replayManifestFiles(cached.files) };
+      }
+    }
+
+    const response = await build();
+    const { files: streamFiles, ...body } = response;
+    return { ...body, files: this.tee(cacheKey, body, streamFiles) };
+  }
+
+  /**
+   * Stream records through lazily (callers rely on first-byte-soon behavior)
+   * while accumulating them for the cache. The entry is written ONLY when
+   * the source iterator completes — an aborted or failed pull never
+   * publishes a partial manifest.
+   */
+  private async *tee(
+    cacheKey: string,
+    body: OfflineSyncManifestStreamBody,
+    files: AsyncIterable<ReconcileManifestFile>
+  ): AsyncIterable<ReconcileManifestFile> {
+    const seen: ReconcileManifestFile[] = [];
+    for await (const record of files) {
+      seen.push(record);
+      yield record;
+    }
+    this.remember(cacheKey, body, seen);
+  }
+
+  private remember(
+    cacheKey: string,
+    body: OfflineSyncManifestStreamBody,
+    files: ReconcileManifestFile[]
+  ): void {
+    if (files.length > OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_PER_ENTRY) return;
+    while (
+      this.cache.size >= OFFLINE_SYNC_MANIFEST_CACHE_MAX_ENTRIES ||
+      [...this.cache.values()].reduce((sum, entry) => sum + entry.recordCount, 0) + files.length >
+        OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_TOTAL
+    ) {
+      const oldest = this.cache.keys().next();
+      if (oldest.done) break;
+      this.cache.delete(oldest.value);
+    }
+    this.cache.set(cacheKey, {
+      expiresAt: Date.now() + OFFLINE_SYNC_MANIFEST_CACHE_TTL_MS,
+      recordCount: files.length,
+      body,
+      files,
+    });
+  }
+}
