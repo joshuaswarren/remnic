@@ -328,7 +328,10 @@ export async function raceRecallAbort<T>(
 /** Maximum age (ms) before a compaction-reset signal file is considered stale and removed. */
 export const COMPACTION_SIGNAL_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
 
-export const DEFAULT_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = 10_000;
+// Loaded-store boots (backlog drain resuming, ledger rebuild, cold caches) routinely
+// exceed 10s per collection check; 30s lets the gate open on warm states in those
+// boots while the post-gate re-warm pass still covers anything slower.
+export const DEFAULT_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = 30_000;
 
 export type DaySummaryGatherOptions = {
   timeZone?: string;

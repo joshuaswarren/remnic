@@ -1,6 +1,7 @@
 import { log } from "../logger.js";
 import {
   qmdStartupCollectionCheckTimeoutMs,
+  qmdStartupCollectionCheckWithTimeout,
   type SearchCollectionState,
 } from "./orchestrator-helpers.js";
 
@@ -82,4 +83,35 @@ export async function qmdStartupCollectionChecksWithTimeout(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/**
+ * Post-gate re-warm: re-run ensureCollection for the namespaces whose startup
+ * check timed out to `unknown`, so a restart never leaves a cold/empty recall
+ * window (issue #3800). Runs after the init gate opened, sequentially, each
+ * check bounded by the same budget; a failing ensure stays `unknown`
+ * (fail-open) and never blocks the remaining namespaces.
+ */
+export async function rewarmUnknownQmdCollections(
+  namespaces: readonly string[],
+  ensure: (namespace: string) => Promise<SearchCollectionState>,
+): Promise<QmdStartupCollectionCheckResult[]> {
+  const results: QmdStartupCollectionCheckResult[] = [];
+  for (const namespace of namespaces) {
+    try {
+      const controller = new AbortController();
+      const state = await qmdStartupCollectionCheckWithTimeout(
+        ensure(namespace),
+        controller,
+        namespace,
+      );
+      results.push({ namespace, state });
+    } catch (err) {
+      log.warn(
+        `QMD post-gate re-warm for ${namespace} failed; keeping search enabled fail-open: ${err}`,
+      );
+      results.push({ namespace, state: "unknown" });
+    }
+  }
+  return results;
 }

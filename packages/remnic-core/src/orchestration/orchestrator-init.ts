@@ -55,6 +55,7 @@ import {
   defaultWorkspaceDir,
   qmdStartupCollectionCheckWithTimeout,
   qmdStartupCollectionChecksWithTimeout,
+  rewarmUnknownQmdCollections,
 } from "../orchestrator.js";
 
 export interface OrchestratorInitDeps {
@@ -556,6 +557,60 @@ export class OrchestratorInitCoordinator {
                   `Search collection missing for namespace '${entry.namespace}'; namespace retrieval will fail open to non-search paths`,
                 );
               }
+            }
+            // Issue #3800: namespaces still `unknown` after the batch (the check
+            // exceeded the budget on a loaded boot) re-ensure in the background
+            // once the gate is open, so restarts never leave a cold/empty recall
+            // window. Fail-open search already serves; this only completes the
+            // state on the same client, so there is no backend-swap race.
+            const unknownNamespaces = states
+              .filter((entry) => entry.state === "unknown")
+              .map((entry) => entry.namespace);
+            if (unknownNamespaces.length > 0) {
+              log.warn(
+                `QMD startup collection check left ${unknownNamespaces.length} namespace(s) unknown; re-warming in the background: ${unknownNamespaces.join(", ")}`,
+              );
+              void rewarmUnknownQmdCollections(
+                unknownNamespaces,
+                async (namespace) => {
+                  if (!this.isCurrentStartupEpoch(epoch)) return "skipped";
+                  const epochAbort = this.linkedEpochAbortController(epoch);
+                  try {
+                    return await qmdStartupCollectionCheckWithTimeout(
+                      namespaceCapabilities
+                        ? this.deps.namespaceSearchRouter.ensureNamespaceCollection(
+                            namespace,
+                            { signal: epochAbort.controller.signal },
+                          )
+                        : this.deps.qmd.ensureCollection(
+                            this.deps.config.memoryDir,
+                            this.deps.config.qmdCollection,
+                            { signal: epochAbort.controller.signal },
+                          ),
+                      epochAbort.controller,
+                      namespace,
+                    );
+                  } finally {
+                    epochAbort.dispose();
+                  }
+                },
+              )
+                .then((results) => {
+                  for (const entry of results) {
+                    if (entry.state === "present") {
+                      log.info(
+                        `QMD collection re-warm completed for '${entry.namespace}'; search fully warmed after the cold start`,
+                      );
+                    } else {
+                      log.warn(
+                        `QMD collection re-warm for '${entry.namespace}' settled ${entry.state}; recall continues fail-open`,
+                      );
+                    }
+                  }
+                })
+                .catch((err) => {
+                  log.warn(`QMD post-gate re-warm pass failed (non-fatal): ${err}`);
+                });
             }
             }
           }
