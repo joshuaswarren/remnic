@@ -24,6 +24,17 @@ import {
 } from "./qmd-preflight.js";
 import { EMPTY_QMD_STATUS, type QmdStatusReport, embedQmdFiles, fetchQmdStatus } from "./qmd-status.js";
 import { parseOperationalHealth, qmdHealthResponseSchema, UNKNOWN_OPERATIONAL_HEALTH } from "./qmd-health-metadata.js";
+import {
+  getGlobalQmdState,
+  getQmdCommandName,
+  type QmdGlobalState,
+  isLikelyWriteCommand,
+  onQmdIndexMutationStart,
+  QMD_CONTENDED_SEARCH_TIMEOUT_MS,
+  qmdIndexMutationEnded,
+  qmdIndexMutationInFlight,
+  qmdIndexMutationStarted,
+} from "./qmd-index-mutation.js";
 import { type CommandChildProcess, launchProcess } from "./runtime/child-process.js";
 import { mergeEnv } from "./runtime/env.js";
 import {
@@ -156,6 +167,7 @@ export interface QmdDoctorReport {
 }
 
 export { parseQmdStatusOutput } from "./qmd-status.js";
+export { getQmdCommandName, qmdIndexMutationForTest } from "./qmd-index-mutation.js";
 export type { QmdStatusReport } from "./qmd-status.js";
 
 const QMD_TIMEOUT_MS = 30_000;
@@ -176,7 +188,6 @@ const QMD_EMBED_BACKOFF_MS = 60 * 60 * 1000; // 60m
 // (typically ~20s) cannot afford the full daemon timeout in that window, so
 // contended searches get this smaller budget and degrade through the existing
 // timeout path instead of timing out the whole request.
-const QMD_CONTENDED_SEARCH_TIMEOUT_MS = 3_000;
 const QMD_CLI_WARN_THROTTLE_MS = 15 * 60 * 1000; // 15m
 const QMD_PACKAGE_NAME = "@tobilu/qmd";
 const QMD_AUTO_UPGRADE_TIMEOUT_MS = 120_000;
@@ -187,115 +198,11 @@ const QMD_FALLBACK_PATHS = [
   "/usr/local/bin/qmd",
   "/opt/homebrew/bin/qmd",
 ];
-const QMD_GLOBAL_STATE_KEY = "__openclawEngramQmdGlobalState";
 
-type QmdGlobalState = {
-  warnedGlobalUpdateBehavior: boolean;
-  lastGlobalUpdateRunAtMs: number | null;
-  lastGlobalUpdateFailAtMs: number | null;
-  lastGlobalEmbedRunAtMs: number | null;
-  lastGlobalEmbedFailAtMs: number | null;
-  lastCliWarnAtMs: number | null;
-  lastUpdateByCollectionMs: Record<string, number>;
-  lastUpdateFailByCollectionMs: Record<string, number>;
-  lastEmbedByCollectionMs: Record<string, number>;
-  lastEmbedFailByCollectionMs: Record<string, number>;
-  lastAutoUpgradeCheckAtMs: number | null;
-  lastAutoUpgradeStatus: string | null;
-  lastAutoUpgradeCheckByTargetMs: Record<string, number>;
-  lastAutoUpgradeStatusByTarget: Record<string, string>;
-  indexMutationInFlight: number;
-  indexMutationStartListeners: Set<() => void>;
-};
 
 type QmdRuntimeEnv = Record<string, string | undefined>;
 
-function getGlobalQmdState(): QmdGlobalState {
-  const g = globalThis as any;
-  if (!g[QMD_GLOBAL_STATE_KEY]) {
-    g[QMD_GLOBAL_STATE_KEY] = {
-      warnedGlobalUpdateBehavior: false,
-      lastGlobalUpdateRunAtMs: null,
-      lastGlobalUpdateFailAtMs: null,
-      lastGlobalEmbedRunAtMs: null,
-      lastGlobalEmbedFailAtMs: null,
-      lastCliWarnAtMs: null,
-      lastUpdateByCollectionMs: {},
-      lastUpdateFailByCollectionMs: {},
-      lastEmbedByCollectionMs: {},
-      lastEmbedFailByCollectionMs: {},
-      lastAutoUpgradeCheckAtMs: null,
-      lastAutoUpgradeStatus: null,
-      lastAutoUpgradeCheckByTargetMs: {},
-      lastAutoUpgradeStatusByTarget: {},
-      indexMutationInFlight: 0,
-      indexMutationStartListeners: new Set(),
-    } satisfies QmdGlobalState;
-  }
-  const state = g[QMD_GLOBAL_STATE_KEY] as QmdGlobalState;
-  state.lastAutoUpgradeCheckByTargetMs ??= {};
-  state.lastAutoUpgradeStatusByTarget ??= {};
-  state.indexMutationInFlight ??= 0;
-  state.indexMutationStartListeners ??= new Set();
-  return state;
-}
 
-/**
- * Index-mutating QMD subprocesses (`update`, `embed`, `cleanup`, `collection`)
- * hold locks inside QMD's own index store; while one runs, daemon searches on
- * ANY collection stall for seconds (measured ~7s/query during a single global
- * update). `qmd update` and `qmd embed` both refresh globally across
- * collections in current CLI versions, so the in-flight counter is global,
- * not per-collection. The counter is bracketed inside QMD_MUTEX (see
- * `runQmd`) so it reflects real store contention — never queue time — and
- * search paths read it to degrade to the lex-only plan and fail fast instead
- * of parking on the full daemon timeout while a caller's recall budget
- * expires.
- */
-function qmdIndexMutationStarted(): void {
-  const state = getGlobalQmdState();
-  state.indexMutationInFlight += 1;
-  if (state.indexMutationInFlight !== 1) return;
-  for (const fn of [...state.indexMutationStartListeners]) {
-    try {
-      fn();
-    } catch {
-      // A listener must never break or delay the mutation itself.
-    }
-  }
-}
-
-function qmdIndexMutationEnded(): void {
-  const state = getGlobalQmdState();
-  state.indexMutationInFlight = Math.max(0, state.indexMutationInFlight - 1);
-}
-
-function qmdIndexMutationInFlight(): boolean {
-  return getGlobalQmdState().indexMutationInFlight > 0;
-}
-
-// Test-only seam: unit tests bracket a mutation window without spawning a real
-// `qmd update` subprocess (which would need a live index).
-export const qmdIndexMutationForTest = {
-  started: qmdIndexMutationStarted,
-  ended: qmdIndexMutationEnded,
-  inFlight: qmdIndexMutationInFlight,
-};
-
-/**
- * Fires when the first index-mutating subprocess starts (counter 0 -> 1).
- * In-flight model-backed searches register an abort here so a call dispatched
- * just before the mutation does not stall behind the store lock for the rest
- * of its caller's recall budget. Returns the unsubscribe; call it when the
- * search settles.
- */
-function onQmdIndexMutationStart(fn: () => void): () => void {
-  const listeners = getGlobalQmdState().indexMutationStartListeners;
-  listeners.add(fn);
-  return () => {
-    listeners.delete(fn);
-  };
-}
 
 function errorMessage(err: unknown): string {
   if (typeof err === "string") return err;
@@ -592,56 +499,8 @@ function runQmd(
   }, signal);
 }
 
-const QMD_READ_ONLY_COLLECTION_SUBCOMMANDS = new Set(["list", "show", "info", "status", "ls"]);
 
-function isLikelyWriteCommand(args: string[]): boolean {
-  const cmd = getQmdCommandName(args);
-  if (cmd === "update" || cmd === "embed" || cmd === "cleanup") return true;
-  if (cmd !== "collection") return false;
-  // `collection` is a subcommand family: `list`/`show` only read the index,
-  // while `add`/`remove`/`exclude`/etc. mutate it.
-  const sub = getQmdCollectionSubcommand(args);
-  return sub === null || !QMD_READ_ONLY_COLLECTION_SUBCOMMANDS.has(sub);
-}
 
-function getQmdCollectionSubcommand(args: string[]): string | null {
-  const name = getQmdCommandName(args);
-  if (name !== "collection") return null;
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i] ?? "";
-    if (arg === "--index") {
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--index=")) continue;
-    if (arg === name) {
-      for (let j = i + 1; j < args.length; j += 1) {
-        const next = args[j] ?? "";
-        if (!next.startsWith("-")) return next;
-      }
-      return null;
-    }
-  }
-  return null;
-}
-
-export function getQmdCommandName(args: string[]): string {
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i] ?? "";
-    if (arg === "--index") {
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--index=")) {
-      continue;
-    }
-    if (arg.startsWith("-")) {
-      continue;
-    }
-    return arg;
-  }
-  return "";
-}
 
 function runQmdOnce(
   args: string[],
