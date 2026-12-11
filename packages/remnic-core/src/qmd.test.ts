@@ -591,3 +591,194 @@ test("parseConfig rejects invalid qmd version and integer config values", () => 
     /qmdGpuBackend must be one of/,
   );
 });
+
+type FakeDaemonCallToolArgs = Parameters<import("./qmd-daemon-session.js").QmdDaemonSession["callTool"]>[1];
+
+test("QmdClient clamps daemon search timeout while an index mutation is in flight", async () => {
+  const { qmdIndexMutationForTest } = await import("./qmd.js");
+  const client = new QmdClient("test-collection", 10, {
+    qmdPath: path.join(os.tmpdir(), `remnic-contended-qmd-${process.pid}-${Date.now()}`, "qmd"),
+    qmdFallbackPaths: [],
+    qmdDaemonTimeoutMs: 60_000,
+  });
+  // SAFETY: the test drives the daemon path without a real QMD process;
+  // `available`/`daemonAvailable` are the only private fields the assertion needs.
+  (client as any).available = true;
+  // SAFETY: same fixture as above — marks the fake daemon session healthy.
+  (client as any).daemonAvailable = true;
+
+  const timeouts: number[] = [];
+  const tools: string[] = [];
+  // SAFETY: a stdio daemon session answers exactly these members; the fake
+  // supplies all three so no real MCP transport exists in the test.
+  (client as any).daemonSession = {
+    isActive: () => true,
+    isLoading: () => false,
+    callTool: async (name: string, _args: FakeDaemonCallToolArgs, timeoutMs: number) => {
+      tools.push(name);
+      timeouts.push(timeoutMs);
+      return {
+        structuredContent: {
+          results: [{ docid: "doc-1", file: "doc-1.md", snippet: "hit", score: 1 }],
+        },
+      };
+    },
+  };
+
+  const runId = `${process.pid}-${Date.now()}`;
+  await client.search(`uncontended ${runId}`);
+  assert.deepEqual(timeouts, [60_000]);
+
+  // While the update subprocess is in flight, a search issued from inside the
+  // same event loop must get the smaller contended budget, not the full 60s.
+  // SAFETY: runQmdCommand only wraps spawn; the stub brackets the mutation
+  // window exactly where runQmd marks it inside QMD_MUTEX.
+  (client as any).runQmdCommand = async () => {
+    // Bracket a mutation window the way runQmd does inside QMD_MUTEX.
+    qmdIndexMutationForTest.started();
+    try {
+      await client.search(`contended ${runId}`);
+    } finally {
+      qmdIndexMutationForTest.ended();
+    }
+    return { stdout: "", stderr: "" };
+  };
+  await client.updateCollectionStrict("test-collection");
+  assert.deepEqual(timeouts, [60_000, 3_000]);
+  // The contended search also degraded to the lex-only plan (`search`), not
+  // the model-backed `query` tool — index mutations serialize the embed legs.
+  assert.deepEqual(tools, ["query", "search"]);
+
+  // Once the mutation finishes, searches get the full daemon timeout again.
+  await client.search(`post-update ${runId}`);
+  assert.deepEqual(timeouts, [60_000, 3_000, 60_000]);
+  assert.deepEqual(tools, ["query", "search", "query"]);
+});
+
+test("QmdClient aborts an in-flight model-backed search when an index mutation starts", async () => {
+  const { qmdIndexMutationForTest } = await import("./qmd.js");
+  const client = new QmdClient("test-collection", 10, {
+    qmdPath: path.join(os.tmpdir(), `remnic-inflight-qmd-${process.pid}-${Date.now()}`, "qmd"),
+    qmdFallbackPaths: [],
+    qmdDaemonTimeoutMs: 60_000,
+  });
+  // SAFETY: the test drives the daemon path without a real QMD process;
+  // `available`/`daemonAvailable` are the only private fields it needs.
+  (client as any).available = true;
+  // SAFETY: same fixture as above — marks the fake daemon session healthy.
+  (client as any).daemonAvailable = true;
+
+  const tools: string[] = [];
+  // SAFETY: a stdio daemon session answers exactly these members; the fake
+  // supplies all three so no real MCP transport exists in the test.
+  (client as any).daemonSession = {
+    isActive: () => true,
+    isLoading: () => false,
+    callTool: (name: string, _args: FakeDaemonCallToolArgs, _timeoutMs: number, signal?: AbortSignal) => {
+      tools.push(name);
+      if (name === "query") {
+        // The model-backed query stalls behind the store lock; only the
+        // mutation-start abort releases it.
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+          );
+        });
+      }
+      return {
+        structuredContent: {
+          results: [{ docid: "doc-1", file: "doc-1.md", snippet: "hit", score: 1 }],
+        },
+      };
+    },
+  };
+
+  const searchP = client.search("in-flight query");
+  await new Promise((r) => setTimeout(r, 10));
+  qmdIndexMutationForTest.started();
+  try {
+    const results = await searchP;
+    assert.equal(results.length, 1);
+  } finally {
+    qmdIndexMutationForTest.ended();
+  }
+  // The stalled `query` aborted on the 0 -> 1 transition and the call
+  // answered through the lex-only `search` fallback.
+  assert.deepEqual(tools, ["query", "search"]);
+});
+
+test("QmdClient aborts an in-flight standalone vsearch on mutation start and degrades to lex", async () => {
+  const { qmdIndexMutationForTest } = await import("./qmd.js");
+  const client = new QmdClient("test-collection", 10, {
+    qmdPath: path.join(os.tmpdir(), `remnic-vsearch-qmd-${process.pid}-${Date.now()}`, "qmd"),
+    qmdFallbackPaths: [],
+    qmdDaemonTimeoutMs: 60_000,
+  });
+  // SAFETY: the test drives the daemon path without a real QMD process;
+  // `available`/`daemonAvailable` are the only private fields it needs.
+  (client as any).available = true;
+  // SAFETY: same fixture as above — marks the fake daemon session healthy.
+  (client as any).daemonAvailable = true;
+
+  const tools: string[] = [];
+  // SAFETY: a stdio daemon session answers exactly these members; the fake
+  // supplies all three so no real MCP transport exists in the test.
+  (client as any).daemonSession = {
+    isActive: () => true,
+    isLoading: () => false,
+    callTool: (name: string, _args: FakeDaemonCallToolArgs, _timeoutMs: number, signal?: AbortSignal) => {
+      tools.push(name);
+      if (name === "vsearch") {
+        // The standalone vector call stalls behind the store lock; only the
+        // mutation-start abort releases it — as an AbortError, which must
+        // not be misread as caller cancellation.
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+          );
+        });
+      }
+      return {
+        structuredContent: {
+          results: [{ docid: "doc-1", file: "doc-1.md", snippet: "hit", score: 1 }],
+        },
+      };
+    },
+  };
+
+  const searchP = client.vectorSearch("in-flight vsearch", "test-collection", 10);
+  await new Promise((r) => setTimeout(r, 10));
+  qmdIndexMutationForTest.started();
+  try {
+    const results = await searchP;
+    assert.equal(results.length, 1);
+  } finally {
+    qmdIndexMutationForTest.ended();
+  }
+  // The stalled `vsearch` aborted on the 0 -> 1 transition and the call
+  // answered through the lex-only `search` fallback instead of throwing.
+  assert.deepEqual(tools, ["vsearch", "search"]);
+});
+
+test("QmdClient subprocess search fast-fails while an index mutation is in flight", async () => {
+  const { qmdIndexMutationForTest } = await import("./qmd.js");
+  const client = new QmdClient("test-collection", 10, {
+    qmdPath: path.join(os.tmpdir(), `remnic-subproc-qmd-${process.pid}-${Date.now()}`, "qmd"),
+    qmdFallbackPaths: [],
+  });
+  // SAFETY: the test drives the subprocess path without a real QMD binary;
+  // `available` is the only private field the assertion needs.
+  (client as any).available = true;
+
+  const degradations: { code: string }[] = [];
+  qmdIndexMutationForTest.started();
+  try {
+    const results = await client.search("subprocess during mutation", undefined, undefined, undefined, {
+      onDegradation: (d) => degradations.push(d),
+    });
+    assert.deepEqual(results, []);
+  } finally {
+    qmdIndexMutationForTest.ended();
+  }
+  assert.equal(degradations[0]?.code, "backend_unavailable");
+});
