@@ -389,3 +389,147 @@ export async function createOfflineSyncManifestStream(
     })(),
   };
 }
+
+/**
+ * Freshness window for a memoized manifest stream. Sync consumers retry a
+ * pull on census races and every watcher cycle — a TTL longer than a poll
+ * would serve stale file state, so the bound is minutes-scale, not hours.
+ */
+const OFFLINE_SYNC_MANIFEST_CACHE_TTL_MS = 120_000;
+/** At most this many namespace manifests stay memoized. */
+const OFFLINE_SYNC_MANIFEST_CACHE_MAX_ENTRIES = 4;
+/** A single namespace manifest larger than this is never memoized. */
+const OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_PER_ENTRY = 260_000;
+/** Total manifest records held across all memoized entries. */
+const OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_TOTAL = 400_000;
+
+type OfflineSyncManifestStreamBody = Omit<OfflineSyncManifestStreamResponse, "files">;
+
+/** Re-serve a memoized manifest as a fresh iterable each pull. */
+async function* replayManifestFiles(
+  files: readonly ReconcileManifestFile[]
+): AsyncIterable<ReconcileManifestFile> {
+  yield* files;
+}
+
+/**
+ * Bounded memoization for manifest streams. Root-resolving namespaces walk
+ * the whole memory store per pull (observed ~220K records, minutes of event
+ * loop time); a peer poller that re-pulls the same namespace inside the TTL
+ * is served from memory instead of re-walking the store.
+ *
+ * Bounds: a manifest is cached only while fresh (TTL) and only while the
+ * cache stays under the entry/record ceilings — an oversized namespace
+ * simply isn't cached. Keys include namespace + includeTranscripts so
+ * differently-scoped pulls never share a manifest. Writes through the
+ * offline-sync apply paths drop the namespace's entries so a pull never
+ * replays a manifest that predates a peer edit.
+ */
+export class OfflineSyncManifestStreamCache {
+  private readonly cache = new Map<
+    string,
+    {
+      expiresAt: number;
+      recordCount: number;
+      body: OfflineSyncManifestStreamBody;
+      files: ReconcileManifestFile[];
+    }
+  >();
+  /** Bumped on every invalidate() so walks that overlapped a write never publish. */
+  private readonly generations = new Map<string, number>();
+
+  async serve(
+    namespace: string,
+    includeTranscripts: boolean,
+    build: () => Promise<OfflineSyncManifestStreamResponse>
+  ): Promise<OfflineSyncManifestStreamResponse> {
+    const cacheKey = `${namespace}\n${includeTranscripts ? "t" : "f"}`;
+    const cached = this.cache.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAt <= Date.now()) {
+        this.cache.delete(cacheKey);
+      } else {
+        return { ...cached.body, files: replayManifestFiles(cached.files) };
+      }
+    }
+
+    const generation = this.generation(namespace);
+    const response = await build();
+    const { files: streamFiles, ...body } = response;
+    return { ...body, files: this.tee(cacheKey, namespace, generation, body, streamFiles) };
+  }
+
+  /** Drop every memoized manifest for a namespace after a write mutates its files. */
+  invalidate(namespace: string): void {
+    this.generations.set(namespace, this.generation(namespace) + 1);
+    for (const key of [...this.cache.keys()]) {
+      if (key.startsWith(`${namespace}\n`)) this.cache.delete(key);
+    }
+  }
+
+  private generation(namespace: string): number {
+    return this.generations.get(namespace) ?? 0;
+  }
+
+  /**
+   * Stream records through lazily (callers rely on first-byte-soon behavior)
+   * while accumulating them for the cache. The entry is written ONLY when
+   * the source iterator completes — an aborted or failed pull never
+   * publishes a partial manifest, and a manifest whose walk overlapped a
+   * write (generation bump) is dropped instead of cached.
+   */
+  private async *tee(
+    cacheKey: string,
+    namespace: string,
+    generation: number,
+    body: OfflineSyncManifestStreamBody,
+    files: AsyncIterable<ReconcileManifestFile>
+  ): AsyncIterable<ReconcileManifestFile> {
+    const seen: ReconcileManifestFile[] = [];
+    let overflowed = false;
+    let failedIdentityRead = false;
+    for await (const record of files) {
+      // A thrown identity read yields a bare record (no memory, no
+      // normalizerVersion stamp); caching it would hide the retryable
+      // failure for the rest of the TTL.
+      if (record.memory === undefined && record.normalizerVersion === undefined) {
+        failedIdentityRead = true;
+      }
+      if (!overflowed) {
+        if (seen.length < OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_PER_ENTRY) {
+          seen.push(record);
+        } else {
+          seen.length = 0;
+          overflowed = true;
+        }
+      }
+      yield record;
+    }
+    if (!overflowed && !failedIdentityRead && this.generation(namespace) === generation) {
+      this.remember(cacheKey, body, seen);
+    }
+  }
+
+  private remember(
+    cacheKey: string,
+    body: OfflineSyncManifestStreamBody,
+    files: ReconcileManifestFile[]
+  ): void {
+    if (files.length > OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_PER_ENTRY) return;
+    while (
+      this.cache.size >= OFFLINE_SYNC_MANIFEST_CACHE_MAX_ENTRIES ||
+      [...this.cache.values()].reduce((sum, entry) => sum + entry.recordCount, 0) + files.length >
+        OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_TOTAL
+    ) {
+      const oldest = this.cache.keys().next();
+      if (oldest.done) break;
+      this.cache.delete(oldest.value);
+    }
+    this.cache.set(cacheKey, {
+      expiresAt: Date.now() + OFFLINE_SYNC_MANIFEST_CACHE_TTL_MS,
+      recordCount: files.length,
+      body,
+      files,
+    });
+  }
+}

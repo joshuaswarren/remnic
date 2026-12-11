@@ -276,7 +276,11 @@ import { AccessAdminOpsSurface } from "./access-admin-ops-surface.js";
 import { AccessIdentityContinuitySurface } from "./access-identity-continuity-surface.js";
 import { AccessLcmSurface } from "./access-lcm-surface.js";
 import { AccessObserveWriteSurface } from "./access-observe-write-surface.js";
-import { type OfflineSyncManifestStreamResponse, createOfflineSyncManifestStream } from "./access-offline-manifest.js";
+import {
+  type OfflineSyncManifestStreamResponse,
+  OfflineSyncManifestStreamCache,
+  createOfflineSyncManifestStream,
+} from "./access-offline-manifest.js";
 import { AccessRecallSurface } from "./access-recall-surface.js";
 import {
   type ActionConfidenceInput,
@@ -5506,16 +5510,21 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       namespace: resolvedNamespace,
     };
   }
+  /** Repeat manifest pulls inside the TTL replay a memoized stream instead of re-walking the store. */
+  private readonly offlineSyncManifestCache = new OfflineSyncManifestStreamCache();
+
   async offlineSyncManifestStream(
     options: EngramAccessOfflineSyncManifestRequest & { signal?: AbortSignal } = {}
   ): Promise<OfflineSyncManifestStreamResponse> {
     const namespace = this.resolveReadableNamespace(options.namespace, options.principal);
-    return createOfflineSyncManifestStream(
-      this.orchestrator,
-      namespace,
-      this.offlineSyncUserExcludes,
-      options,
-      parseFrontmatter
+    return this.offlineSyncManifestCache.serve(namespace, options.includeTranscripts !== false, () =>
+      createOfflineSyncManifestStream(
+        this.orchestrator,
+        namespace,
+        this.offlineSyncUserExcludes,
+        options,
+        parseFrontmatter
+      )
     );
   }
 
@@ -5594,6 +5603,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     try {
       const result = await withCaptureWriteLockBackoff(storage, resolveConvergeCaptureWriteLockBackoff(this.orchestrator.config.converge),
         () => applySupportPassportOfflineSyncFileContent(storage, options));
+      this.offlineSyncManifestCache.invalidate(resolvedNamespace);
       return {
         namespace: resolvedNamespace,
         ...result,
@@ -5631,6 +5641,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       )
     );
     await this.orchestrator.refreshNamespacesAfterConvergence(resolvedNamespaces);
+    for (const namespace of resolvedNamespaces) this.offlineSyncManifestCache.invalidate(namespace);
     return {
       namespaces: resolvedNamespaces,
       refreshed: true,
@@ -5643,6 +5654,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     try {
       const result = await withCaptureWriteLockBackoff(storage, resolveConvergeCaptureWriteLockBackoff(this.orchestrator.config.converge),
         () => applySupportPassportOfflineSyncChangeset(storage, options));
+      this.offlineSyncManifestCache.invalidate(resolvedNamespace);
       return {
         namespace: resolvedNamespace,
         ...result,
