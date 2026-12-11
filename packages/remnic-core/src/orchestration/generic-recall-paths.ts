@@ -263,6 +263,21 @@ function collectionSpellings(
   return spellings;
 }
 
+function isProfileProjectionPath(
+  filePath: string,
+  policy: GenericRecallPathPolicy,
+  source: GenericRecallPathSource,
+): boolean {
+  return collectionSpellings(filePath, policy, source).some((candidate) => {
+    const relative = policy.memoryDir && path.isAbsolute(candidate)
+      ? path.relative(policy.memoryDir, candidate)
+      : candidate;
+    const parts = relative.replace(/\\/g, "/").split("/");
+    return relative === "profile.md" ||
+      (parts.length === 3 && parts[0] === "namespaces" && parts[2] === "profile.md");
+  });
+}
+
 export function isGenericRecallExcludedPath(
   filePath: string,
   policy: GenericRecallPathPolicy = {},
@@ -271,6 +286,7 @@ export function isGenericRecallExcludedPath(
   return (
     isSearchExcludedPath(filePath, policy, source) ||
     isTopLevelArchivePath(filePath, policy, source) ||
+    isProfileProjectionPath(filePath, policy, source) ||
     OKF_RESERVED_BASENAMES[path.basename(filePath)] === true ||
     // Derived per-directory sidecars (#2977): recall-excluded like OKF index
     // files, still searchable. Basename-only, the same accepted tradeoff.
