@@ -349,6 +349,14 @@ export class NamespaceSearchRouter {
       return this.ensureNamespaceCollection(namespace, execution);
     }
     if (cached.disposed) return "skipped";
+    if (!cached.available) {
+      // A failed startup probe lands available=false and checkCollection
+      // early-returns "unknown" without ever running `collection list`, so
+      // the ensure alone can never recover the record. Re-probe first; a
+      // still-down backend stays unknown instead of settling permanently.
+      const probed = await cached.backend.probe(execution).catch(() => false);
+      if (!probed) return "unknown";
+    }
     let state: CollectionState;
     try {
       state = await cached.backend.ensureCollection(

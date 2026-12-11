@@ -1992,3 +1992,54 @@ test("rewarmNamespaceCollection skips a disposed record without re-ensuring", as
     "the disposed record's backend must not see another ensure call",
   );
 });
+
+test("rewarmNamespaceCollection re-probes an unavailable backend before ensuring", async () => {
+  const backend = new FakeBackend(false, [], { ensure: "present" });
+  backend.available = false;
+  const router = new NamespaceSearchRouter(
+    config(),
+    { storageFor: async (namespace: string) => ({ dir: `/tmp/remnic/${namespace}` }) },
+    () => backend,
+  );
+
+  assert.equal(await router.ensureNamespaceCollection("main"), "unknown");
+  assert.equal(backend.probeCalls, 1);
+  assert.equal(
+    backend.ensureCollections.length,
+    0,
+    "a failed startup probe never reaches the collection ensure",
+  );
+
+  backend.available = true;
+  assert.equal(await router.rewarmNamespaceCollection("main"), "present");
+  assert.equal(
+    backend.probeCalls,
+    2,
+    "the re-warm re-probes a backend whose startup probe failed",
+  );
+  assert.equal(
+    backend.ensureCollections.length,
+    1,
+    "a healed backend reaches the collection ensure",
+  );
+  assert.equal(await router.ensureNamespaceCollection("main"), "present");
+});
+
+test("rewarmNamespaceCollection stays unknown while the re-probe still fails", async () => {
+  const backend = new FakeBackend(false, [], { ensure: "present" });
+  backend.available = false;
+  const router = new NamespaceSearchRouter(
+    config(),
+    { storageFor: async (namespace: string) => ({ dir: `/tmp/remnic/${namespace}` }) },
+    () => backend,
+  );
+
+  assert.equal(await router.ensureNamespaceCollection("main"), "unknown");
+  assert.equal(await router.rewarmNamespaceCollection("main"), "unknown");
+  assert.equal(backend.probeCalls, 2);
+  assert.equal(
+    backend.ensureCollections.length,
+    0,
+    "a still-down backend must not reach the collection ensure",
+  );
+});
