@@ -251,6 +251,28 @@ export async function readPersistedEntityMentionIndex<T>(
   return { index: entry.loaded.index as T, digest: entry.loaded.digest };
 }
 
+/**
+ * A warm slot just served this scope: its index is what the persisted file
+ * already renders (equal keys mean equal file content), so let it answer the
+ * next persisted load without a parse. The write path deliberately leaves
+ * `loaded` absent — every written file must be parsed once — but a slot that
+ * already passed its freshness check is that parse, one recall earlier (#3529).
+ */
+export function noteWarmPersistedMentionIndex<T>(
+  dir: string,
+  summarize: () => PersistedMentionIndexSummary,
+  index: T,
+): void {
+  const file = persistedIndexFile(dir);
+  const cached = persistedByFile.get(file);
+  if (!cached || cached.loaded) return;
+  // The summary walks every entity (~45 MB of JSON + sha256 on the #3752
+  // host); pay it only when an un-parsed entry can actually be filled.
+  const summary = summarize();
+  if (cached.key !== summary.key) return;
+  rememberPersisted(file, { ...cached, loaded: { index, digest: summary.digest } });
+}
+
 export async function writePersistedEntityMentionIndex(
   dir: string,
   generation: number,
@@ -470,6 +492,28 @@ export async function settleEntityMentionIndex(scopeKey?: string): Promise<void>
     if (pending.length === 0) return;
     await Promise.all(pending);
   }
+}
+
+/**
+ * The index a fully current slot would serve without any I/O (issue #3529).
+ * Used by the recall path to run its fast absence check on the warm index
+ * instead of rereading the persisted index file. The gate is stricter than
+ * `resolveEntityMentionIndex`'s serve rule on purpose: resolve serves a
+ * mention-epoch-drifted slot while arming its background reconciliation,
+ * but a peek that served the same stale slot would bypass resolve entirely
+ * and the rebuild would never be scheduled. Any identity drift — mutation
+ * or mention epoch — must fall through to the resolver.
+ */
+export function peekWarmEntityMentionIndex<T>(
+  scopeKey: string,
+  currentIdentity: () => EntityMentionIdentity,
+): T | undefined {
+  const existing = slots.get(scopeKey);
+  if (!existing) return undefined;
+  if (!sameIdentity(existing.identity, currentIdentity())) return undefined;
+  // SAFETY: the slot stores whatever index T this scope's resolver built;
+  // sameIdentity above established the slot belongs to this scope's caller.
+  return existing.index as T;
 }
 
 export async function resolveEntityMentionIndex<T>(options: {
