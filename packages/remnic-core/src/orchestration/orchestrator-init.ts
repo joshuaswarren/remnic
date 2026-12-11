@@ -582,7 +582,7 @@ export class OrchestratorInitCoordinator {
                     // (issue #3800 review: ensureNamespaceCollection would
                     // return the cached state without probing the backend).
                     return namespaceCapabilities
-                      ? this.deps.namespaceSearchRouter.rewarmNamespaceCollection(
+                      ? await this.deps.namespaceSearchRouter.rewarmNamespaceCollection(
                           namespace,
                           { signal: epochAbort.controller.signal },
                         )
