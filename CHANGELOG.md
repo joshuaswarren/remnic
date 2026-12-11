@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v10.0.221] — 2026-12-11
+
 ### Fixed
 
 - Extraction health reports degradation immediately when the last provider call failed and work is still pending.
