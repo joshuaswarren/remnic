@@ -3410,7 +3410,7 @@
     "@sinclair/typebox": "^0.34.0",
     "apache-arrow": "^18.1.0",
     "better-sqlite3": "^12.6.2",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^7.1.1",
     "meilisearch": "^0.46.0",
     "node-gyp": "^12.3.0",
     "openai": "^6.0.0",
