@@ -174,6 +174,10 @@ test("an index invalidated during its load does not short-circuit the recall (#3
       return originalReadAllEntityFiles(...args);
     };
 
+    // Move the mention epoch so no warm slot can serve the absence check and
+    // the recall takes the persisted-load path under test (#3529).
+    await storage.writeMemory("fact", "The tide tables arrive every Tuesday.", {});
+
     // Names no entity, so a usable persisted index would answer "absent" without a scan.
     await recall(config, storage, "what should I pack for the weekend");
 

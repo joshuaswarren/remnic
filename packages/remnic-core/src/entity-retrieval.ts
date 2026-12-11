@@ -29,6 +29,7 @@ import {
   entityMentionIdentity,
   entityMentionPersistedIndexReadable,
   entityMentionScopeKey,
+  noteWarmPersistedMentionIndex,
   peekWarmEntityMentionIndex,
   readPersistedEntityMentionIndex,
   resolveEntityMentionIndex,
@@ -1060,6 +1061,9 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
   const warmIndex = earlyMode
     ? undefined
     : peekWarmEntityMentionIndex<EntityMentionIndex>(scopeKey, () => entityMentionIdentity(indexStorages));
+  if (warmIndex) {
+    noteWarmPersistedMentionIndex(options.storage.dir, () => summarizeEntityIndex(warmIndex), warmIndex);
+  }
   const persistedIndex = earlyMode || warmIndex
     ? null
     : await readCurrentPersistedEntityIndex(

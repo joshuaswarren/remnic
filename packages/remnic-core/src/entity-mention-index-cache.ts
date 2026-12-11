@@ -251,6 +251,28 @@ export async function readPersistedEntityMentionIndex<T>(
   return { index: entry.loaded.index as T, digest: entry.loaded.digest };
 }
 
+/**
+ * A warm slot just served this scope: its index is what the persisted file
+ * already renders (equal keys mean equal file content), so let it answer the
+ * next persisted load without a parse. The write path deliberately leaves
+ * `loaded` absent — every written file must be parsed once — but a slot that
+ * already passed its freshness check is that parse, one recall earlier (#3529).
+ */
+export function noteWarmPersistedMentionIndex<T>(
+  dir: string,
+  summarize: () => PersistedMentionIndexSummary,
+  index: T,
+): void {
+  const file = persistedIndexFile(dir);
+  const cached = persistedByFile.get(file);
+  if (!cached || cached.loaded) return;
+  // The summary walks every entity (~45 MB of JSON + sha256 on the #3752
+  // host); pay it only when an un-parsed entry can actually be filled.
+  const summary = summarize();
+  if (cached.key !== summary.key) return;
+  rememberPersisted(file, { ...cached, loaded: { index, digest: summary.digest } });
+}
+
 export async function writePersistedEntityMentionIndex(
   dir: string,
   generation: number,
