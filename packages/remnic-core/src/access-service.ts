@@ -49,7 +49,7 @@ import {
   defaultNamespaceAtFlatRoot,
   memorySearchThroughScope,
   mergeMemorySearchDefaultFallback,
-  resolveMemorySearchDefaultFallback,
+  resolveAllSearchNamespaces, resolveMemorySearchDefaultFallback,
 } from "./access-memory-search-fanout.js";
 import { buildArchitectureCard, createArchitectureCardSummariser } from "./coding/architecture-card.js";
 import {
@@ -4784,32 +4784,26 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   }
 
   async memorySearch(request: {
-    query: string;
+    query: string; scope?: "all";
     namespace?: string;
     maxResults?: number;
     collection?: string;
     mode?: "search" | "hybrid" | "bm25" | "vector";
     principal?: string;
-  }): Promise<{ query: string; results: Array<{ path: string; score: number; snippet: string }>; count: number }> {
+  }): Promise<{ query: string; results: Array<{ path: string; score: number; snippet: string }>; count: number; scope?: "all"; inventoryComplete?: boolean }> {
     const { qmd, config } = this.orchestrator;
     return memorySearchThroughScope(
       {
         namespacesEnabled: resolveNamespaceCapabilities(config).namespaces,
         memoryCollections: [config.qmdCollection, config.qmdColdCollection ?? "openclaw-engram-cold"],
-        // `0` is preserved, never coerced: a zero limit is a runtime
-        // compatibility guarantee (AGENTS.md guardrail 4), and it means the
-        // same thing here as an explicit `maxResults: 0` from the caller - an
-        // empty result with no backend call. Anything non-numeric falls back
-        // to the documented default.
+        authorizeAllNamespaces: (principal) => resolveAllSearchNamespaces(
+          config, this.orchestrator.namespaceCatalog, principal, this.resolveAllReadableConfiguredNamespaces(principal),
+        ),
         defaultBudget: typeof config.qmdMaxResults === "number" ? config.qmdMaxResults : 10,
-        // Search-specific: artifacts and the other dedicated surfaces stay
-        // out, but ARCHIVED memories remain findable - explicit search is one
-        // of the surfaces the lifecycle reserves them for.
+        // Preserve the explicit-search lifecycle policy, including archive visibility.
         isExcluded: (memoryPath) =>
           isSearchExcludedPath(
             memoryPath,
-            // The caller's own collection disambiguates a prefix that is also
-            // a memory category name (`collection: "facts"`).
             { ...config, requestedCollection: request.collection?.trim() || undefined },
             "qmd"
           ),
