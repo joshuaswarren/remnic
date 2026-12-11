@@ -48,7 +48,7 @@ class FakeBackend implements SearchBackend {
   constructor(
     private readonly globalUpdate: boolean,
     private readonly results: QmdSearchResult[] = [],
-    private readonly collectionStates: {
+    readonly collectionStates: {
       check?: CollectionState;
       ensure?: CollectionState;
     } = {},
@@ -1927,4 +1927,119 @@ test("a backend without a status capability retains legitimate readiness and its
   } finally {
     await router.dispose();
   }
+});
+
+test("rewarmNamespaceCollection re-ensures on the cached backend and updates its record", async () => {
+  const backend = new FakeBackend(false, [], { ensure: "unknown" });
+  const router = new NamespaceSearchRouter(
+    config(),
+    { storageFor: async (namespace: string) => ({ dir: `/tmp/remnic/${namespace}` }) },
+    () => backend,
+  );
+
+  assert.equal(await router.ensureNamespaceCollection("main"), "unknown");
+  assert.equal(backend.ensureCollections.length, 1);
+  backend.collectionStates.ensure = "present";
+  assert.equal(await router.rewarmNamespaceCollection("main"), "present");
+  assert.equal(
+    backend.ensureCollections.length,
+    2,
+    "the re-warm re-runs the backend ensure",
+  );
+  assert.equal(
+    await router.ensureNamespaceCollection("main"),
+    "present",
+    "the cached record must carry the refreshed state without another backend call",
+  );
+  assert.equal(
+    backend.ensureCollections.length,
+    2,
+    "the refreshed cached record serves without another backend ensure",
+  );
+});
+
+test("rewarmNamespaceCollection falls back to ensure when no record is cached", async () => {
+  const backend = new FakeBackend(false);
+  const router = new NamespaceSearchRouter(
+    config(),
+    { storageFor: async (namespace: string) => ({ dir: `/tmp/remnic/${namespace}` }) },
+    () => backend,
+  );
+
+  assert.equal(await router.rewarmNamespaceCollection("main"), "present");
+  assert.equal(backend.ensureCollections.length, 1);
+});
+
+test("rewarmNamespaceCollection skips a disposed record without re-ensuring", async () => {
+  const backend = new FakeBackend(false, [], { ensure: "unknown" });
+  const router = new NamespaceSearchRouter(
+    config(),
+    { storageFor: async (namespace: string) => ({ dir: `/tmp/remnic/${namespace}` }) },
+    () => backend,
+  );
+
+  assert.equal(await router.ensureNamespaceCollection("main"), "unknown");
+  assert.equal(backend.ensureCollections.length, 1);
+  await router.disableSearchBackends();
+  assert.equal(
+    await router.rewarmNamespaceCollection("main"),
+    "skipped",
+    "a record the runtime disposed must not be resurrected by the re-warm",
+  );
+  assert.equal(
+    backend.ensureCollections.length,
+    1,
+    "the disposed record's backend must not see another ensure call",
+  );
+});
+
+test("rewarmNamespaceCollection re-probes an unavailable backend before ensuring", async () => {
+  const backend = new FakeBackend(false, [], { ensure: "present" });
+  backend.available = false;
+  const router = new NamespaceSearchRouter(
+    config(),
+    { storageFor: async (namespace: string) => ({ dir: `/tmp/remnic/${namespace}` }) },
+    () => backend,
+  );
+
+  assert.equal(await router.ensureNamespaceCollection("main"), "unknown");
+  assert.equal(backend.probeCalls, 1);
+  assert.equal(
+    backend.ensureCollections.length,
+    0,
+    "a failed startup probe never reaches the collection ensure",
+  );
+
+  backend.available = true;
+  assert.equal(await router.rewarmNamespaceCollection("main"), "present");
+  assert.equal(
+    backend.probeCalls,
+    2,
+    "the re-warm re-probes a backend whose startup probe failed",
+  );
+  assert.equal(
+    backend.ensureCollections.length,
+    1,
+    "a healed backend reaches the collection ensure",
+  );
+  assert.equal(await router.ensureNamespaceCollection("main"), "present");
+});
+
+test("rewarmNamespaceCollection stays unknown while the re-probe still fails", async () => {
+  const backend = new FakeBackend(false, [], { ensure: "present" });
+  backend.available = false;
+  const router = new NamespaceSearchRouter(
+    config(),
+    { storageFor: async (namespace: string) => ({ dir: `/tmp/remnic/${namespace}` }) },
+    () => backend,
+  );
+
+  assert.equal(await router.ensureNamespaceCollection("main"), "unknown");
+  assert.equal(await router.rewarmNamespaceCollection("main"), "unknown");
+  assert.equal(backend.probeCalls, 2);
+  assert.equal(
+    backend.ensureCollections.length,
+    0,
+    "a still-down backend must not reach the collection ensure",
+  );
 });

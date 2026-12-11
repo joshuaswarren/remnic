@@ -67,19 +67,21 @@ for (const explicitCollection of [false, true]) {
       const hit = (docid: string, p: string, score: number): QmdSearchResult => ({
         docid, path: p, score, snippet: RAW_CHUNK, line: 23, transport: "daemon",
       });
+      // lex-vec runs its lex+vec legs inside one QMD plan, so the vec-side
+      // candidate arrives through the primary search, not a hybrid top-up.
       const primary = [
         hit("qmd-shared", `${cfg.qmdCollection}/${relative(shared.path)}`, 1.01),
         hit("qmd-only", `qmd://${cfg.qmdCollection}/${relative(qmdOnly.path)}`, 0.9),
         hit("stale", `${cfg.qmdCollection}/facts/stale.md`, 0.5),
+        hit("hybrid", `${cfg.qmdCollection}/${relative(hybridOnly.path)}`, 0.8),
       ];
-      const hybrid = [hit("hybrid", `${cfg.qmdCollection}/${relative(hybridOnly.path)}`, 0.8)];
       const calls: unknown[][] = [];
       const controller = new AbortController();
       const onDegradation = () => {};
       const searchOptions = { explain: true, candidateLimit: 96, rerank: false };
       orchestrator.qmd = {
         search: async (...args: unknown[]) => { calls.push(["search", ...args]); return primary; },
-        hybridSearch: async (...args: unknown[]) => { calls.push(["hybrid", ...args]); return hybrid; },
+        hybridSearch: async () => { throw new Error("lex-vec must not run a separate hybrid top-up"); },
       };
       const seedPaths = new Set<string>([shared.path, nativeOnly.path]);
       const results = await orchestrator.fetchQmdMemoryResultsWithArtifactTopUp("Recall regression", 8, 12, {
@@ -96,8 +98,7 @@ for (const explicitCollection of [false, true]) {
       const collection = explicitCollection ? cfg.qmdCollection : undefined;
       assert.deepEqual(calls, [
         ["search", "Recall regression", collection, 12, searchOptions, execution],
-        ["hybrid", "Recall regression", collection, 12, execution],
-      ], "both sources, collection selection, candidate headroom, search hints and cancellation are unchanged");
+      ], "lex-vec issues one QMD plan; collection selection, candidate headroom, search hints and cancellation are unchanged");
       assert.deepEqual([...seedPaths].sort(), [shared.path, nativeOnly.path].sort());
       assert.deepEqual(results.map((r: QmdSearchResult) => r.path).sort(),
         [...memories.map((m) => m.path), path.join(memoryDir, "facts/stale.md")].sort(),

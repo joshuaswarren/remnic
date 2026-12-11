@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -19,11 +19,32 @@ async function makeTempCodexHome(): Promise<string> {
   return await mkdtemp(path.join(os.tmpdir(), "remnic-codex-ext-"));
 }
 
+const savedEnv = new Map<string, string | undefined>();
+after(() => {
+  for (const [key, value] of savedEnv) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
 async function makeTempRemnicConfigHome(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-config-"));
-  // Redirect XDG_CONFIG_HOME so connectors registry lives in a temp dir.
-  process.env.XDG_CONFIG_HOME = dir;
-  return dir;
+  const root = await mkdtemp(path.join(os.tmpdir(), "remnic-config-"));
+  const xdg = path.join(root, "xdg");
+  const home = path.join(root, "home");
+  await mkdir(xdg, { recursive: true });
+  await mkdir(home, { recursive: true });
+  // Redirect XDG_CONFIG_HOME so the connectors registry lives in a temp dir,
+  // and HOME/USERPROFILE so installConnector's token writes land under a temp
+  // home — never the real ~/.remnic/tokens.json (issue #3802 class).
+  for (const [key, value] of [
+    ["XDG_CONFIG_HOME", xdg],
+    ["HOME", home],
+    ["USERPROFILE", home],
+  ] as const) {
+    if (!savedEnv.has(key)) savedEnv.set(key, process.env[key]);
+    process.env[key] = value;
+  }
+  return root;
 }
 
 test("resolveCodexHome honors explicit override, then $CODEX_HOME, then ~/.codex", () => {
@@ -162,7 +183,7 @@ test("removeCodexMemoryExtension only removes the remnic folder", async () => {
 
 test("installConnector(codex-cli) installs the memory extension to the given codexHome", async () => {
   const codexHome = await makeTempCodexHome();
-  const xdg = await makeTempRemnicConfigHome();
+  const sandbox = await makeTempRemnicConfigHome();
   try {
     const result = installConnector({
       connectorId: "codex-cli",
@@ -182,15 +203,22 @@ test("installConnector(codex-cli) installs the memory extension to the given cod
       `expected instructions at ${instructionsPath}`,
     );
     assert.match(result.message, /memory extension/);
+
+    // The codex-cli bearer token must land under the sandboxed home — never
+    // the real ~/.remnic/tokens.json.
+    assert.ok(
+      fs.existsSync(path.join(sandbox, "home", ".remnic", "tokens.json")),
+      "codex-cli token must be written under the sandboxed home",
+    );
   } finally {
     await rm(codexHome, { recursive: true, force: true });
-    await rm(xdg, { recursive: true, force: true });
+    await rm(sandbox, { recursive: true, force: true });
   }
 });
 
 test("installConnector(codex-cli) with installExtension=false skips extension install", async () => {
   const codexHome = await makeTempCodexHome();
-  const xdg = await makeTempRemnicConfigHome();
+  const sandbox = await makeTempRemnicConfigHome();
   try {
     const result = installConnector({
       connectorId: "codex-cli",
@@ -207,13 +235,13 @@ test("installConnector(codex-cli) with installExtension=false skips extension in
     assert.match(result.message, /skipped/);
   } finally {
     await rm(codexHome, { recursive: true, force: true });
-    await rm(xdg, { recursive: true, force: true });
+    await rm(sandbox, { recursive: true, force: true });
   }
 });
 
 test("removeConnector(codex-cli) removes only the remnic extension folder", async () => {
   const codexHome = await makeTempCodexHome();
-  const xdg = await makeTempRemnicConfigHome();
+  const sandbox = await makeTempRemnicConfigHome();
   try {
     installConnector({
       connectorId: "codex-cli",
@@ -234,7 +262,7 @@ test("removeConnector(codex-cli) removes only the remnic extension folder", asyn
     assert.ok(fs.existsSync(path.join(neighbor, "note.md")));
   } finally {
     await rm(codexHome, { recursive: true, force: true });
-    await rm(xdg, { recursive: true, force: true });
+    await rm(sandbox, { recursive: true, force: true });
   }
 });
 
@@ -413,8 +441,8 @@ test("bundled codex payload matches the canonical plugin-codex source file set",
 
 test("installConnector(codex-cli) rolls back extension when config write fails", async () => {
   const codexHome = await makeTempCodexHome();
-  // Use a temp XDG_CONFIG_HOME so the config dir is predictable.
-  const xdg = await makeTempRemnicConfigHome();
+  // Use a temp sandbox so the config dir and token store are predictable.
+  const sandbox = await makeTempRemnicConfigHome();
 
   // Derive the connectors dir from the same helper the code uses (issue #1518:
   // the canonical path is now remnic/.remnic-connectors, with engram as a
@@ -445,7 +473,7 @@ test("installConnector(codex-cli) rolls back extension when config write fails",
     );
   } finally {
     await rm(codexHome, { recursive: true, force: true });
-    await rm(xdg, { recursive: true, force: true });
+    await rm(sandbox, { recursive: true, force: true });
   }
 });
 
@@ -453,7 +481,7 @@ test("installConnector(codex-cli) rolls back extension when config write fails",
 
 test("removeConnector(codex-cli) with malformed config leaves config and extension untouched", async () => {
   const codexHome = await makeTempCodexHome();
-  const xdg = await makeTempRemnicConfigHome();
+  const sandbox = await makeTempRemnicConfigHome();
 
   try {
     // Install normally first so the extension directory exists.
@@ -498,6 +526,6 @@ test("removeConnector(codex-cli) with malformed config leaves config and extensi
     assert.equal(result.reason, "config-parse-failed");
   } finally {
     await rm(codexHome, { recursive: true, force: true });
-    await rm(xdg, { recursive: true, force: true });
+    await rm(sandbox, { recursive: true, force: true });
   }
 });
