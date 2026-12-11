@@ -31,7 +31,7 @@ import test from "node:test";
 import { EngramAccessService } from "./access-service.js";
 import type { EngramAccessRecallRequest } from "./access-service.js";
 import { CrossNamespaceBudget } from "./cross-namespace-budget.js";
-import { Orchestrator } from "./orchestrator.js";
+import { Orchestrator, type RecallInvocationOptions } from "./orchestrator.js";
 import type { LastRecallSnapshot } from "./recall-state.js";
 import {
   combineNamespaces,
@@ -152,10 +152,8 @@ function makeRawExcerptProbe(options: {
     async getStorage() {
       return { ...storage, getMemoryCorpusVersion: () => 0 };
     },
-    lastRecall: new Map<string, LastRecallSnapshot>([
-      [options.sessionKey, snapshot],
-    ]),
-    async recall() {
+    async recall(_query: string, _sessionKey?: string, invocation?: RecallInvocationOptions) {
+      invocation?.onSnapshot?.(snapshot);
       return "";
     },
     async recallWithXrayCapture() {
