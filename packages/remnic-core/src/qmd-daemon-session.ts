@@ -63,7 +63,8 @@ function isTimeoutMessage(message: string): boolean {
 
 // Bound on one incomplete stdout line, matching the subprocess STDOUT_CAP in
 // qmd.ts. Larger JSON-RPC frames would pin the event loop on quadratic string
-// growth, so the session resets and callers degrade to the subprocess path.
+// growth, so the session resets: in-flight calls reject and searches return
+// degraded empty results without running the subprocess path.
 const QMD_SESSION_STDOUT_CAP_BYTES = 8 * 1024 * 1024;
 
 /**
