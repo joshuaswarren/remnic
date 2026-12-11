@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 - Extraction health reports degradation immediately when the last provider call failed and work is still pending.
 - Recall honors the QMD `lex-vec` strategy when the primary search returns fewer results than requested.
+- Gateway consolidation sends the JSON response shape and records why gateway output could not be used.
 
 ## [v10.0.200] — 2026-12-07
 
