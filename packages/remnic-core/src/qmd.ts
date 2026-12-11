@@ -29,8 +29,8 @@ import {
   getQmdCommandName,
   type QmdGlobalState,
   isLikelyWriteCommand,
-  onQmdIndexMutationStart,
   QMD_CONTENDED_SEARCH_TIMEOUT_MS,
+  qmdIndexMutationAbort,
   qmdIndexMutationEnded,
   qmdIndexMutationInFlight,
   qmdIndexMutationStarted,
@@ -2168,12 +2168,10 @@ export class QmdClient
       let hedged = false;
       const hybridAbort = new AbortController();
       // A model-backed query dispatched just before an index mutation stalls
-      // behind the store lock for the rest of its caller budget — abort it on
-      // the 0 -> 1 mutation transition and answer with the lex-only plan,
-      // mirroring the opt-in slow-query hedge above.
-      const mutationAbort = new AbortController();
-      const removeMutationListener = usesModels
-        ? onQmdIndexMutationStart(() => mutationAbort.abort())
+      // behind the store lock — abort on the 0 -> 1 transition and answer with
+      // the lex-only plan, mirroring the opt-in slow-query hedge above.
+      const mutation = usesModels
+        ? qmdIndexMutationAbort(signal, hybridAbort.signal)
         : undefined;
       const hedgeTimer = usesModels && this.daemonSlowHybridHedge
         ? setTimeout(() => {
@@ -2187,18 +2185,17 @@ export class QmdClient
           "query",
           args,
           this.searchDaemonTimeoutMs(),
-          signal
-            ? AbortSignal.any([signal, hybridAbort.signal, mutationAbort.signal])
-            : AbortSignal.any([hybridAbort.signal, mutationAbort.signal]),
+          mutation?.signal ??
+            (signal ? AbortSignal.any([signal, hybridAbort.signal]) : hybridAbort.signal),
         );
       } catch (err) {
-        if ((!hedged && !mutationAbort.signal.aborted) || signal?.aborted) throw err;
+        if ((!hedged && !mutation?.aborted()) || signal?.aborted) throw err;
         this.markDaemonCongested(performance.now() - startedAtMs, "slow query");
         const lex = await this.bm25SearchViaDaemon(query, collection, maxResults, signal, options);
         return lex === null ? null : { results: lex, degraded: true };
       } finally {
         clearTimeout(hedgeTimer);
-        removeMutationListener?.();
+        mutation?.dispose();
       }
       const durationMs = performance.now() - startedAtMs;
 
@@ -2254,14 +2251,9 @@ export class QmdClient
 
     const startedAtMs = performance.now();
     const v2 = this.isQmdV2();
-    // Lex daemon calls also park behind an in-flight index mutation's store
-    // lock — abort on the 0 -> 1 transition so callers take the subprocess
-    // fast-fail path instead of burning their recall budget.
-    const mutationAbort = new AbortController();
-    const removeMutationListener = onQmdIndexMutationStart(() => mutationAbort.abort());
-    const callSignal = signal
-      ? AbortSignal.any([signal, mutationAbort.signal])
-      : mutationAbort.signal;
+    // Lex daemon calls also park behind an in-flight mutation's store lock —
+    // abort on the 0 -> 1 transition so callers take the subprocess fast-fail.
+    const mutation = qmdIndexMutationAbort(signal);
     try {
       let result: unknown;
       if (v2) {
@@ -2282,14 +2274,14 @@ export class QmdClient
         // dedicated bm25 alike. Forward supported options, then force it off.
         this.addResolvedSearchOptionsToMcpArgs(args, options);
         args.rerank = false;
-        result = await this.daemonSession.callTool("query", args, this.searchDaemonTimeoutMs(), callSignal);
+        result = await this.daemonSession.callTool("query", args, this.searchDaemonTimeoutMs(), mutation.signal);
       } else {
         // QMD v1: dedicated `search` tool for BM25
         const args: DaemonSearchToolArgs = { query, limit: maxResults };
         if (collection) {
           args.collection = collection;
         }
-        result = await this.daemonSession.callTool("search", args, this.searchDaemonTimeoutMs(), callSignal);
+        result = await this.daemonSession.callTool("search", args, this.searchDaemonTimeoutMs(), mutation.signal);
       }
       const durationMs = performance.now() - startedAtMs;
       const results = parseMcpSearchResult(result);
@@ -2298,7 +2290,7 @@ export class QmdClient
       return results;
     } catch (err) {
       const durationMs = performance.now() - startedAtMs;
-      if (mutationAbort.signal.aborted && !signal?.aborted) {
+      if (mutation.aborted()) {
         // Checked before isCallerCancellation: our own mutation abort also
         // surfaces as an AbortError and must take the degrade path.
         this.markDaemonCongested(durationMs, "timeout");
@@ -2316,7 +2308,7 @@ export class QmdClient
       this.handleDaemonTransientError("bm25", err, durationMs);
       return null;
     } finally {
-      removeMutationListener();
+      mutation.dispose();
     }
   }
 
@@ -2336,15 +2328,9 @@ export class QmdClient
     const startedAtMs = performance.now();
     const v2 = this.isQmdV2();
     const watch = this.watchDaemonCall(this.daemonSession);
-    // A standalone vector call dispatched just before an index mutation
-    // stalls behind the store lock for the rest of its caller budget —
-    // abort on the 0 -> 1 transition and answer with the lex-only plan,
-    // matching the hybrid `query` path above.
-    const mutationAbort = new AbortController();
-    const removeMutationListener = onQmdIndexMutationStart(() => mutationAbort.abort());
-    const callSignal = signal
-      ? AbortSignal.any([signal, mutationAbort.signal])
-      : mutationAbort.signal;
+    // A standalone vector call stalls behind an in-flight mutation's store
+    // lock — abort on the 0 -> 1 transition and answer with the lex-only plan.
+    const mutation = qmdIndexMutationAbort(signal);
     try {
       let result: unknown;
       if (v2) {
@@ -2357,7 +2343,7 @@ export class QmdClient
             limit: maxResults,
           },
           this.searchDaemonTimeoutMs(),
-          callSignal
+          mutation.signal
         );
       } else {
         // QMD v1: dedicated `vsearch` tool for vector search
@@ -2365,7 +2351,7 @@ export class QmdClient
           "vsearch",
           { query, limit: maxResults, collection },
           this.searchDaemonTimeoutMs(),
-          callSignal
+          mutation.signal
         );
       }
       const durationMs = performance.now() - startedAtMs;
@@ -2378,7 +2364,7 @@ export class QmdClient
       return results;
     } catch (err) {
       const durationMs = performance.now() - startedAtMs;
-      if (mutationAbort.signal.aborted && !signal?.aborted) {
+      if (mutation.aborted()) {
         // Checked before isCallerCancellation: our own mutation abort also
         // surfaces as an AbortError and must take the lex degrade path.
         this.markDaemonCongested(durationMs, "timeout");
@@ -2400,7 +2386,7 @@ export class QmdClient
       this.handleDaemonTransientError("vsearch", err, durationMs);
       return null;
     } finally {
-      removeMutationListener();
+      mutation.dispose();
       watch.settle();
     }
   }

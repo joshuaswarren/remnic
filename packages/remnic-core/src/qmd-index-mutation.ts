@@ -171,3 +171,27 @@ export function getQmdCommandName(args: string[]): string {
   }
   return "";
 }
+
+/**
+ * Bracket a daemon search call with a mutation-start abort: the returned
+ * `signal` aborts on the 0 -> 1 mutation transition or when any passed caller
+ * signal fires; `aborted()` is true only when the mutation — not a caller
+ * signal — caused the abort (callers check it before isCallerCancellation,
+ * which matches ANY AbortError); `dispose()` unregisters the listener.
+ */
+export type QmdIndexMutationAbort = {
+  signal: AbortSignal;
+  aborted: () => boolean;
+  dispose: () => void;
+};
+
+export function qmdIndexMutationAbort(...callers: (AbortSignal | undefined)[]): QmdIndexMutationAbort {
+  const controller = new AbortController();
+  const dispose = onQmdIndexMutationStart(() => controller.abort());
+  const callerSignals = callers.filter((s): s is AbortSignal => s !== undefined);
+  return {
+    signal: AbortSignal.any([...callerSignals, controller.signal]),
+    aborted: () => controller.signal.aborted && !callerSignals.some((s) => s.aborted),
+    dispose,
+  };
+}
