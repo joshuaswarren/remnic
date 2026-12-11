@@ -171,6 +171,12 @@ const QMD_DAEMON_SLOW_QUERY_MS = 10_000;
 const QMD_DAEMON_CONGESTION_WINDOW_MS = 60_000;
 const QMD_UPDATE_BACKOFF_MS = 15 * 60 * 1000; // 15m
 const QMD_EMBED_BACKOFF_MS = 60 * 60 * 1000; // 60m
+// While a `qmd update`/`embed` subprocess mutates the index, even lex-only
+// daemon searches can stall on the store lock. A caller's recall HTTP timeout
+// (typically ~20s) cannot afford the full daemon timeout in that window, so
+// contended searches get this smaller budget and degrade through the existing
+// timeout path instead of timing out the whole request.
+const QMD_CONTENDED_SEARCH_TIMEOUT_MS = 3_000;
 const QMD_CLI_WARN_THROTTLE_MS = 15 * 60 * 1000; // 15m
 const QMD_PACKAGE_NAME = "@tobilu/qmd";
 const QMD_AUTO_UPGRADE_TIMEOUT_MS = 120_000;
@@ -198,6 +204,7 @@ type QmdGlobalState = {
   lastAutoUpgradeStatus: string | null;
   lastAutoUpgradeCheckByTargetMs: Record<string, number>;
   lastAutoUpgradeStatusByTarget: Record<string, string>;
+  indexMutationInFlight: number;
 };
 
 type QmdRuntimeEnv = Record<string, string | undefined>;
@@ -220,12 +227,37 @@ function getGlobalQmdState(): QmdGlobalState {
       lastAutoUpgradeStatus: null,
       lastAutoUpgradeCheckByTargetMs: {},
       lastAutoUpgradeStatusByTarget: {},
+      indexMutationInFlight: 0,
     } satisfies QmdGlobalState;
   }
   const state = g[QMD_GLOBAL_STATE_KEY] as QmdGlobalState;
   state.lastAutoUpgradeCheckByTargetMs ??= {};
   state.lastAutoUpgradeStatusByTarget ??= {};
+  state.indexMutationInFlight ??= 0;
   return state;
+}
+
+/**
+ * Index-mutating QMD subprocesses (`update`, `embed`) hold locks inside QMD's
+ * own index store; while one runs, daemon searches on ANY collection stall for
+ * seconds (measured ~7s/query during a single global update). `qmd update` and
+ * `qmd embed` both refresh globally across collections in current CLI versions,
+ * so the in-flight counter is global, not per-collection. Search paths read it
+ * to degrade to the lex-only plan and fail fast instead of parking on the full
+ * daemon timeout while a caller's recall budget expires.
+ */
+async function withQmdIndexMutation<T>(fn: () => Promise<T>): Promise<T> {
+  const state = getGlobalQmdState();
+  state.indexMutationInFlight += 1;
+  try {
+    return await fn();
+  } finally {
+    state.indexMutationInFlight = Math.max(0, state.indexMutationInFlight - 1);
+  }
+}
+
+function qmdIndexMutationInFlight(): boolean {
+  return getGlobalQmdState().indexMutationInFlight > 0;
 }
 
 function errorMessage(err: unknown): string {
@@ -982,6 +1014,10 @@ export class QmdClient
   /** Consecutive transient daemon failures before invalidating the session. */
   private daemonTransientFailures = 0;
   private shouldDegradeDaemonSearch(): boolean {
+    // An in-flight `qmd update`/`embed` subprocess holds index locks that
+    // serialize the embedding/vector legs — run the cheap lex-only plan so a
+    // recall stays fast through update churn (hourly summary / write bursts).
+    if (qmdIndexMutationInFlight()) return true;
     const session = this.daemonSession;
     if (!session) return false;
     const now = performance.now();
@@ -989,6 +1025,19 @@ export class QmdClient
     return (DAEMON_INFLIGHT_CALLS.get(session) ?? []).some(
       (call) => now - call.since >= this.daemonSlowQueryMs,
     );
+  }
+
+  /**
+   * Daemon call budget for search-shaped requests. While an index-mutating
+   * `qmd update`/`embed` subprocess is in flight, even lex-only calls can
+   * stall on the store lock — clamp to a small budget in that window and let
+   * the existing timeout path degrade instead of consuming a caller's recall
+   * budget.
+   */
+  private searchDaemonTimeoutMs(): number {
+    return qmdIndexMutationInFlight()
+      ? Math.min(this.daemonTimeoutMs, QMD_CONTENDED_SEARCH_TIMEOUT_MS)
+      : this.daemonTimeoutMs;
   }
 
   private daemonSlowQueryMs = QMD_DAEMON_SLOW_QUERY_MS;
@@ -2196,7 +2245,7 @@ export class QmdClient
         result = await this.daemonSession.callTool(
           "query",
           args,
-          this.daemonTimeoutMs,
+          this.searchDaemonTimeoutMs(),
           signal ? AbortSignal.any([signal, hybridAbort.signal]) : hybridAbort.signal,
         );
       } catch (err) {
@@ -2281,14 +2330,14 @@ export class QmdClient
         // dedicated bm25 alike. Forward supported options, then force it off.
         this.addResolvedSearchOptionsToMcpArgs(args, options);
         args.rerank = false;
-        result = await this.daemonSession.callTool("query", args, this.daemonTimeoutMs, signal);
+        result = await this.daemonSession.callTool("query", args, this.searchDaemonTimeoutMs(), signal);
       } else {
         // QMD v1: dedicated `search` tool for BM25
         const args: DaemonSearchToolArgs = { query, limit: maxResults };
         if (collection) {
           args.collection = collection;
         }
-        result = await this.daemonSession.callTool("search", args, this.daemonTimeoutMs, signal);
+        result = await this.daemonSession.callTool("search", args, this.searchDaemonTimeoutMs(), signal);
       }
       const durationMs = performance.now() - startedAtMs;
       const results = parseMcpSearchResult(result);
@@ -2337,7 +2386,7 @@ export class QmdClient
             collections: [collection],
             limit: maxResults,
           },
-          this.daemonTimeoutMs,
+          this.searchDaemonTimeoutMs(),
           signal
         );
       } else {
@@ -2345,7 +2394,7 @@ export class QmdClient
         result = await this.daemonSession.callTool(
           "vsearch",
           { query, limit: maxResults, collection },
-          this.daemonTimeoutMs,
+          this.searchDaemonTimeoutMs(),
           signal
         );
       }
@@ -2672,7 +2721,9 @@ export class QmdClient
         );
       }
       const startedAtMs = Date.now();
-      await this.runQmdCommand(["update", "-c", name], this.updateTimeoutMs, signal);
+      await withQmdIndexMutation(() =>
+        this.runQmdCommand(["update", "-c", name], this.updateTimeoutMs, signal)
+      );
       const durationMs = Date.now() - startedAtMs;
       if (this.slowLog?.enabled && durationMs >= this.slowLog.thresholdMs) {
         log.warn(`SLOW QMD update: durationMs=${durationMs}`);
@@ -2737,7 +2788,7 @@ export class QmdClient
       return false;
     }
     const result = await embedQmdFiles(
-      (args, timeoutMs) => this.runQmdCommand(args, timeoutMs),
+      (args, timeoutMs) => withQmdIndexMutation(() => this.runQmdCommand(args, timeoutMs)),
       this.collection,
       filePaths,
       300_000,
@@ -2799,7 +2850,7 @@ export class QmdClient
     }
     try {
       const startedAtMs = Date.now();
-      await this.runQmdCommand(this.buildEmbedArgs(name), 300_000);
+      await withQmdIndexMutation(() => this.runQmdCommand(this.buildEmbedArgs(name), 300_000));
       const durationMs = Date.now() - startedAtMs;
       if (this.slowLog?.enabled && durationMs >= this.slowLog.thresholdMs) {
         log.warn(`SLOW QMD embed: durationMs=${durationMs}`);
@@ -2818,7 +2869,7 @@ export class QmdClient
       if (isVectorDimensionMismatchError(err)) {
         try {
           log.warn(`QMD embed for collection ${name} hit a vector dimension mismatch; retrying with force re-embed`);
-          await this.runQmdCommand(this.buildEmbedArgs(name, true), 300_000);
+          await withQmdIndexMutation(() => this.runQmdCommand(this.buildEmbedArgs(name, true), 300_000));
           const recoveredAt = Date.now();
           if (options.perCollectionThrottle) {
             globalState.lastEmbedByCollectionMs[name] = recoveredAt;

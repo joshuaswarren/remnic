@@ -591,3 +591,50 @@ test("parseConfig rejects invalid qmd version and integer config values", () => 
     /qmdGpuBackend must be one of/,
   );
 });
+
+test("QmdClient clamps daemon search timeout while an index mutation is in flight", async () => {
+  const client = new QmdClient("test-collection", 10, {
+    qmdPath: path.join(os.tmpdir(), `remnic-contended-qmd-${process.pid}-${Date.now()}`, "qmd"),
+    qmdFallbackPaths: [],
+    qmdDaemonTimeoutMs: 60_000,
+  });
+  (client as any).available = true;
+  (client as any).daemonAvailable = true;
+
+  const timeouts: number[] = [];
+  const tools: string[] = [];
+  (client as any).daemonSession = {
+    isActive: () => true,
+    isLoading: () => false,
+    callTool: async (name: string, _args: unknown, timeoutMs: number) => {
+      tools.push(name);
+      timeouts.push(timeoutMs);
+      return {
+        structuredContent: {
+          results: [{ docid: "doc-1", file: "doc-1.md", snippet: "hit", score: 1 }],
+        },
+      };
+    },
+  };
+
+  const runId = `${process.pid}-${Date.now()}`;
+  await client.search(`uncontended ${runId}`);
+  assert.deepEqual(timeouts, [60_000]);
+
+  // While the update subprocess is in flight, a search issued from inside the
+  // same event loop must get the smaller contended budget, not the full 60s.
+  (client as any).runQmdCommand = async () => {
+    await client.search(`contended ${runId}`);
+    return { stdout: "", stderr: "" };
+  };
+  await client.updateCollectionStrict("test-collection");
+  assert.deepEqual(timeouts, [60_000, 3_000]);
+  // The contended search also degraded to the lex-only plan (`search`), not
+  // the model-backed `query` tool — index mutations serialize the embed legs.
+  assert.deepEqual(tools, ["query", "search"]);
+
+  // Once the mutation finishes, searches get the full daemon timeout again.
+  await client.search(`post-update ${runId}`);
+  assert.deepEqual(timeouts, [60_000, 3_000, 60_000]);
+  assert.deepEqual(tools, ["query", "search", "query"]);
+});
