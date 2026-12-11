@@ -87,6 +87,7 @@ export class QmdDaemonSession {
   private processIdentity: object | null = null;
   private healthMetadataCapability: HealthMetadataCapability | null = null;
   private buffer = "";
+  private bufferBytes = 0;
   private startPromise: Promise<boolean> | null = null;
   private pendingRequests = new Map<number, PendingRequest>();
   private readonly qmdPath: string;
@@ -343,7 +344,9 @@ export class QmdDaemonSession {
   }
 
   private handleStdoutData(data: Buffer | string): void {
-    this.buffer += data.toString();
+    const appended = data.toString();
+    this.buffer += appended;
+    this.bufferBytes += Buffer.byteLength(appended);
     let consumed = 0;
     let newlineIdx: number;
     while ((newlineIdx = this.buffer.indexOf("\n", consumed)) !== -1) {
@@ -357,8 +360,11 @@ export class QmdDaemonSession {
         log.debug(`QMD mcp: unparseable stdout: ${sanitizeForLog(line, 200)}`);
       }
     }
-    if (consumed > 0) this.buffer = this.buffer.slice(consumed);
-    if (this.buffer.length > QMD_SESSION_STDOUT_CAP_BYTES) {
+    if (consumed > 0) {
+      this.buffer = this.buffer.slice(consumed);
+      this.bufferBytes = Buffer.byteLength(this.buffer);
+    }
+    if (this.bufferBytes > QMD_SESSION_STDOUT_CAP_BYTES) {
       log.warn(
         `QMD mcp: incomplete stdout line exceeded ${QMD_SESSION_STDOUT_CAP_BYTES} bytes; resetting session`
       );
@@ -407,5 +413,6 @@ export class QmdDaemonSession {
     this.processIdentity = null;
     this.healthMetadataCapability = null;
     this.buffer = "";
+    this.bufferBytes = 0;
   }
 }
