@@ -20,7 +20,7 @@ import type { ObjectiveStateSearchResult } from "../objective-state.js";
 import type { IntentDebugSnapshot, QmdRecallSnapshot, QueryAwarePrefilter } from "../orchestrator.js";
 import type { CorpusReadOptions } from "../corpus-read-cancellation.js";
 import type { ProfilingCollector } from "../profiling.js";
-import type { GraphRecallExpandedEntry, IncludedMemory, LastRecallBudgetSummary, LastRecallStore, RecallHandleHistoryStore } from "../recall-state.js";
+import type { GraphRecallExpandedEntry, LastRecallBudgetSummary, LastRecallStore, RecallHandleHistoryStore } from "../recall-state.js";
 import type { RecallXraySnapshot } from "../recall-xray.js";
 import type { RerankCache } from "../rerank.js";
 import type { SearchBackend, SearchDegradation, SearchQueryOptions } from "../search/port.js";
@@ -38,7 +38,7 @@ import type { WorkProductLedgerSearchResult } from "../work-product-ledger.js";
 import type { GraphRecallExpansionOptions, GraphRecallExpansionResult, GraphRecallRankedResult, GraphRecallShadowComparison } from "./graph-recall-coordinator.js";
 import type { RecallRerankCoordinator, RecallResultPartitionSink } from "./recall-rerank-coordinator.js";
 import type { ArtifactRecallOptions } from "./recall-search-prefilter.js";
-import type { RecallSectionAppendOptions, RecallSectionBuckets } from "./recall-section-coordinator.js";
+import type { RecallSectionAppendOptions, RecallSectionAssembly, RecallSectionBuckets } from "./recall-section-coordinator.js";
 
 export interface RecallInternalDeps {
   readonly _recallWorkspaceOverrides: Map<string, string>;
@@ -108,18 +108,7 @@ export interface RecallInternalDeps {
   assembleRecallSections(
     sectionBuckets: RecallSectionBuckets,
     budgetOverride?: number,
-  ): {
-    sections: string[];
-    includedIds: string[];
-    omittedIds: string[];
-    truncated: boolean;
-    finalChars: number;
-    includedMemories: IncludedMemory[];
-    includedMemoryIds: string[];
-    includedMemoryPaths: string[];
-    includedMemoryNamespaces: Array<string | undefined>;
-    omittedMemoryIds: string[];
-  };
+  ): RecallSectionAssembly;
   boostSearchResults(
     results: QmdSearchResult[],
     _recallNamespaces: string[],

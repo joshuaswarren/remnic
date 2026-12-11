@@ -24,7 +24,7 @@ import type { IdentityInjectionMode, PluginConfig, QmdSearchResult, RecallPlanMo
 import { stateViewPacketActive } from "../recall-state-view-anchors.js";
 import { resultStateViewKey, stateViewPacketKeys } from "../recall-state-view.js";
 import { applyRecallStateViews } from "../recall-state-view-wire.js";
-import { composeRecallContext, type RecallContextComposition } from "../recall-context-composition.js";
+import { composeRecallContext } from "../recall-context-composition.js";
 import { clientDeadlineTimerMs, resolveClientDeadlineAtMs } from "../recall-qos.js";
 import {
   memoriesToStandingEntries,
@@ -234,13 +234,13 @@ export class RecallEntryCoordinator {
         : undefined,
       onContextComposition:
         shouldReadStandingBlock
-          ? (composition: RecallContextComposition) =>
+          ? (composition, renderedMemories) =>
               innerObserver?.({
                 ...composition,
                 context: standingText.length > 0
                   ? prefixStandingMemoryBlock(composition.context ?? "", standingText, standingBudget)
                   : composition.context,
-              })
+              }, renderedMemories)
           : innerObserver,
     };
     // Forward the RESOLVED absolute deadline: a relative deadlineMs re-read
