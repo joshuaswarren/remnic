@@ -159,10 +159,9 @@ interface ConversationIndexLike {
 }
 export interface OperatorToolkitOrchestrator extends ConversationIndexLike {
   config: PluginConfig;
-  serviceId?: string;
   storage: StorageManager;
   qmd: QmdRuntimeLike;
-  buffer?: ExtractionBufferSource;
+  buffer?: ExtractionBufferSource; serviceId?: string;
   getStorage?(namespace: string): Promise<StorageManager>;
 }
 
