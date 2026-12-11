@@ -406,3 +406,47 @@ test("blank stdout lines are skipped and later replies still parse", async () =>
   assert.deepEqual(reply.structuredContent?.results, []);
   await session.close();
 });
+
+test("an unbounded stdout line resets the session instead of pinning the loop", async () => {
+  const lines: string[] = [];
+  let child: { stdout: EventEmitter; killed: boolean } | undefined;
+  const session = new QmdDaemonSession("qmd", {}, undefined, () => {
+    const created = createScriptedChild(scriptedQueryServer(lines));
+    const internals: unknown = created;
+    // SAFETY: createScriptedChild always returns an EventEmitter-backed child
+    // whose stdout is an EventEmitter; CommandChildProcess just hides `emit`.
+    child = internals as { stdout: EventEmitter; killed: boolean };
+    return created;
+  });
+  assert.equal(await session.start(), true);
+  const call = session.callTool("query", { query: "giant" }, 30_000);
+  const megabyte = Buffer.alloc(1024 * 1024, 0x78);
+  for (let i = 0; i < 9; i++) child?.stdout.emit("data", megabyte);
+  await assert.rejects(call, (err: Error) => err.message.includes("terminated"));
+  assert.equal(child?.killed, true);
+  await assert.rejects(
+    session.callTool("query", { query: "next" }, 30_000),
+    (err: Error) => err.message.includes("not running")
+  );
+});
+
+test("the stdout cap counts UTF-8 bytes, not code units", async () => {
+  const lines: string[] = [];
+  let child: { stdout: EventEmitter; killed: boolean } | undefined;
+  const session = new QmdDaemonSession("qmd", {}, undefined, () => {
+    const created = createScriptedChild(scriptedQueryServer(lines));
+    const internals: unknown = created;
+    // SAFETY: createScriptedChild always returns an EventEmitter-backed child
+    // whose stdout is an EventEmitter; CommandChildProcess just hides `emit`.
+    child = internals as { stdout: EventEmitter; killed: boolean };
+    return created;
+  });
+  assert.equal(await session.start(), true);
+  const call = session.callTool("query", { query: "wide" }, 30_000);
+  // U+4E2D is one UTF-16 code unit but 3 UTF-8 bytes: this tail is
+  // 3,000,000 code units yet 9,000,000 bytes, so only a byte cap trips.
+  const wide = Buffer.from("中".repeat(3_000_000));
+  child?.stdout.emit("data", wide);
+  await assert.rejects(call, (err: Error) => err.message.includes("terminated"));
+  assert.equal(child?.killed, true);
+});
