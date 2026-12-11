@@ -32,6 +32,8 @@ export type QmdGlobalState = {
 };
 
 export function getGlobalQmdState(): QmdGlobalState {
+  // SAFETY: globalThis is the deliberate cross-module registry for process-wide
+  // QMD state; the key is unique to this package and the value is shaped below.
   const g = globalThis as any;
   if (!g[QMD_GLOBAL_STATE_KEY]) {
     g[QMD_GLOBAL_STATE_KEY] = {
@@ -53,6 +55,7 @@ export function getGlobalQmdState(): QmdGlobalState {
       indexMutationStartListeners: new Set(),
     } satisfies QmdGlobalState;
   }
+  // SAFETY: the value at this key is only ever the object initialized above.
   const state = g[QMD_GLOBAL_STATE_KEY] as QmdGlobalState;
   state.lastAutoUpgradeCheckByTargetMs ??= {};
   state.lastAutoUpgradeStatusByTarget ??= {};
