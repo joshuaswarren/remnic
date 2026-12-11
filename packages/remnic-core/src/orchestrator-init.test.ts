@@ -2230,3 +2230,100 @@ test("a startup sync detects an update failure the fail-open update swallowed (#
     await rm(memoryDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   }
 });
+
+test("post-gate rewarm keeps the epoch abort linked while the ensure is in flight", async () => {
+  const originalTimeout = process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS;
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-rewarm-epoch-abort-"));
+  const orchestrator = new Orchestrator(
+    parseConfig({
+      memoryDir,
+      workspaceDir: path.join(memoryDir, "workspace"),
+      qmdEnabled: true,
+      namespacesEnabled: true,
+      namespaceCatalogEnabled: false,
+      defaultNamespace: "default",
+      sharedNamespace: "shared",
+      namespacePolicies: [],
+      embeddingFallbackEnabled: false,
+      identityContinuityEnabled: false,
+      transcriptEnabled: false,
+      hourlySummariesEnabled: false,
+      compoundingEnabled: false,
+      knowledgeIndexEnabled: false,
+    }),
+  );
+  const enabledQmd = {
+    probe: async () => true,
+    debugStatus: () => "synthetic-qmd",
+    isAvailable: () => true,
+    search: async () => [],
+  };
+  let releaseRewarm: (() => void) | undefined;
+  const rewarmFlight = new Promise<void>((resolve) => {
+    releaseRewarm = resolve;
+  });
+  let markRewarmCalled: (() => void) | undefined;
+  const rewarmCalled = new Promise<void>((resolve) => {
+    markRewarmCalled = resolve;
+  });
+  let rewarmSignal: AbortSignal | undefined;
+  let rewarmNamespace: string | undefined;
+
+  try {
+    process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = "1000";
+    // SAFETY: private orchestrator seam; the stub stands in for the real QMD client.
+    (orchestrator as any).qmd = enabledQmd;
+    // SAFETY: private orchestrator seam; the stub fixes namespace discovery to the default set.
+    (orchestrator as any).maintenanceNamespaces = () => Promise.resolve(["default"]);
+    // SAFETY: private orchestrator seam; the stub clears the router's collection cache.
+    (orchestrator as any).namespaceSearchRouter.clearCache = () => undefined;
+    // SAFETY: namespaceSearchRouter is a private orchestrator seam; the stub hangs
+    // so the startup batch settles `unknown` and the post-gate rewarm path runs.
+    (orchestrator as any).namespaceSearchRouter.ensureNamespaceCollection = async () =>
+      new Promise(() => undefined);
+    // SAFETY: same private seam; the stub returns the router's
+    // NamespaceUpdateResult shape (backendCount, eligibleNamespaces).
+    (orchestrator as any).namespaceSearchRouter.updateNamespacesDetailed = async (namespaces: string[]) => ({
+      backendCount: namespaces.length,
+      eligibleNamespaces: [...namespaces],
+    });
+    // SAFETY: same private seam; captures the epoch-linked signal and holds the
+    // re-ensure in flight so the test can abort the startup epoch mid-flight.
+    (orchestrator as any).namespaceSearchRouter.rewarmNamespaceCollection = (
+      namespace: string,
+      execution?: { signal?: AbortSignal },
+    ) => {
+      rewarmNamespace = namespace;
+      rewarmSignal = execution?.signal;
+      markRewarmCalled?.();
+      return rewarmFlight;
+    };
+
+    const initialized = await withTestDeadline(
+      orchestrator.initialize().then(() => "settled" as const),
+    );
+    assert.equal(initialized, "settled", "the timed-out startup check must not block initialize");
+    await withTestDeadline(rewarmCalled);
+    assert.equal(rewarmNamespace, "default");
+    assert.equal(rewarmSignal?.aborted, false);
+
+    // destroy() synchronously aborts the startup epoch controller. If the
+    // rewarm callback returned the router promise without awaiting it, the
+    // finally block already ran epochAbort.dispose() and unlinked the epoch
+    // signal — the in-flight ensure would observe nothing.
+    const destroyPromise = orchestrator.destroy().catch(() => undefined);
+    assert.equal(
+      rewarmSignal?.aborted,
+      true,
+      "an epoch abort during an in-flight rewarm ensure must reach its signal",
+    );
+    releaseRewarm?.();
+    await destroyPromise;
+  } finally {
+    releaseRewarm?.();
+    if (originalTimeout === undefined) delete process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS;
+    else process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = originalTimeout;
+    await orchestrator.destroy().catch(() => undefined);
+    await rm(memoryDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});

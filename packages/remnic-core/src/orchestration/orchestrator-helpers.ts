@@ -328,7 +328,7 @@ export async function raceRecallAbort<T>(
 /** Maximum age (ms) before a compaction-reset signal file is considered stale and removed. */
 export const COMPACTION_SIGNAL_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
 
-export const DEFAULT_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = 10_000;
+export const DEFAULT_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = 30_000;
 
 export type DaySummaryGatherOptions = {
   timeZone?: string;
