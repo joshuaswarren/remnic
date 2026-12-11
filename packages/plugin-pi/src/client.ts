@@ -155,9 +155,9 @@ const CLIENT_DEADLINE_EPOCH_FLOOR_MS = 1e11;
  * the client's socket closes at its own timeout, so a later deadline would
  * only waste daemon work nobody is waiting for). Relative budgets are
  * normalized to absolute before comparing, like the daemon does. */
-function capRecallDeadlineMs(callerDeadlineMs: unknown, clientDeadlineMs: number, now = Date.now()): number {
+function capRecallDeadlineMs(callerDeadlineMs: number | undefined, clientDeadlineMs: number, now = Date.now()): number {
   if (
-    typeof callerDeadlineMs !== "number" ||
+    callerDeadlineMs === undefined ||
     !Number.isFinite(callerDeadlineMs) ||
     callerDeadlineMs < 0
   ) {
@@ -517,7 +517,13 @@ export class RemnicClient {
       // Publish the request budget so the daemon degrades inside it.
       const budgetMs = options.timeoutMs ?? this.config.requestTimeoutMs;
       const deadlineMs = publishableRecallDeadlineMs(budgetMs);
-      if (deadlineMs !== undefined) callArgs = { ...args, deadlineMs: capRecallDeadlineMs(args.deadlineMs, deadlineMs) };
+      if (deadlineMs !== undefined) {
+        // SAFETY: tool arguments arrive as untyped decoded JSON; a non-numeric
+        // or non-finite deadlineMs fails the cap helper's finite check and
+        // falls back to the client deadline.
+        const callerDeadlineMs = args.deadlineMs as number | undefined;
+        callArgs = { ...args, deadlineMs: capRecallDeadlineMs(callerDeadlineMs, deadlineMs) };
+      }
     }
     return this.mcpRequest("tools/call", {
       name,
