@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 - Extraction health reports degradation immediately when the last provider call failed and work is still pending.
 - Recall honors the QMD `lex-vec` strategy when the primary search returns fewer results than requested.
+- QMD version and collection probes can finish while another subprocess search is running.
 
 ## [v10.0.200] — 2026-12-07
 
