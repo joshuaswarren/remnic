@@ -291,11 +291,7 @@ export class RecallInternalCoordinator {
       graphExpandedIntentEnabled: caps.graphExpandedIntent,
       prompt,
     };
-    // Issue #1547 — let the heuristic decide no_recall BEFORE the planner/non-planner fork so it fires with planner on OR off.
     const requestedMode: RecallPlanMode | undefined = options.mode ?? (planRecallMode(prompt) === "no_recall" ? "no_recall" : undefined);
-    // planner entirely — the decision is overridden anyway. Otherwise consult
-    // the LLM planner when opted in (issue #1367 / Option C); it falls back to
-    // the heuristic on disable / shadow / timeout / error.
     const recallDecision =
       requestedMode !== undefined
         ? resolveRecallModeDecision(recallModeDecisionOptions)
@@ -322,7 +318,10 @@ export class RecallInternalCoordinator {
       );
     }
     this.deps.profiler.endSpan("planning", profileTraceId);
-    const recallMode: RecallPlanMode = requestedMode ?? recallDecision.effectiveMode;
+    const plannedMode = requestedMode ?? recallDecision.effectiveMode;
+    const minimumFallback = options.ensureMinimumRetrieval === true && options.mode !== "no_recall"
+      && plannedMode === "no_recall" && retrievalQuery.trim().length > 0;
+    const recallMode: RecallPlanMode = minimumFallback ? "minimal" : plannedMode;
     const queryIntent = inferIntentFromText(retrievalQuery);
     const qmdSearchOptions = this.deps.buildConfiguredQmdSearchOptions(retrievalQuery, options.searchOptions);
     timings.recallPlan = recallMode;
@@ -5223,7 +5222,7 @@ export class RecallInternalCoordinator {
           plannerMode: recallMode,
           requestedMode,
           source: recallSource,
-          fallbackUsed: recallSource !== "none" && recallSource !== "hot_qmd",
+          fallbackUsed: minimumFallback || (recallSource !== "none" && recallSource !== "hot_qmd"),
           sourcesUsed,
           budgetsApplied,
           latencyMs: Date.now() - recallStart,

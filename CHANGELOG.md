@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added an opt-in minimum retrieval mode for explicit automatic access recalls.
+
 ## [v10.0.200] — 2026-12-07
 
 ### Fixed
