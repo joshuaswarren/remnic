@@ -101,3 +101,24 @@ test("dedup: the first failure of a reason logs at ERROR level, repeats are supp
     resetExtractionLlmHealthForTests();
   }
 });
+
+test("tracker: records are scoped per plugin instance — one instance's outage does not degrade another", () => {
+  resetExtractionLlmHealthForTests();
+  try {
+    recordExtractionLlmFailure("no_models", 1_000, "openclaw-remnic");
+    assert.equal(getExtractionLlmHealth("openclaw-remnic").llmReachable, false);
+    // The sibling plugin instance (and any unscoped reader) stays reachable.
+    assert.equal(getExtractionLlmHealth("openclaw-engram").llmReachable, true);
+    assert.equal(getExtractionLlmHealth("openclaw-engram").lastFailureReason, null);
+    assert.equal(getExtractionLlmHealth().llmReachable, true);
+
+    // Recovery clears only the failing instance's record.
+    recordExtractionLlmSuccess("openclaw-remnic");
+    assert.equal(getExtractionLlmHealth("openclaw-remnic").llmReachable, true);
+    recordExtractionLlmFailure("local_llm_unavailable", 2_000, "openclaw-engram");
+    assert.equal(getExtractionLlmHealth("openclaw-engram").lastFailureReason, "local_llm_unavailable");
+    assert.equal(getExtractionLlmHealth("openclaw-remnic").llmReachable, true);
+  } finally {
+    resetExtractionLlmHealthForTests();
+  }
+});

@@ -1608,7 +1608,7 @@ const pluginDefinition = {
     const existing = (globalThis as any)[keys.ORCHESTRATOR] as
       | Orchestrator
       | undefined;
-    const orchestrator = existing?.recall ? existing : new Orchestrator(cfg);
+    const orchestrator = existing?.recall ? existing : new Orchestrator(cfg, serviceId);
     const isFirstRegistration = !(globalThis as any)[keys.REGISTERED_GUARD];
     (globalThis as any)[keys.REGISTERED_GUARD] = true;
     const unregisterExistingHostEmbeddingProvider = () => {

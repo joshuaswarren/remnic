@@ -161,7 +161,7 @@ export interface OperatorToolkitOrchestrator extends ConversationIndexLike {
   config: PluginConfig;
   storage: StorageManager;
   qmd: QmdRuntimeLike;
-  buffer?: ExtractionBufferSource;
+  buffer?: ExtractionBufferSource; serviceId?: string;
   getStorage?(namespace: string): Promise<StorageManager>;
 }
 
@@ -1501,7 +1501,7 @@ export async function runOperatorDoctor(options: OperatorDoctorOptions): Promise
   checks.push(await summarizeTierDistribution(options.orchestrator.storage));
   checks.push(await summarizeDreamsPhases(config, storage, meta));
   const extractionWatermark = await readAggregateExtractionWatermark({ config, rootStorage: storage, rootMeta: meta, storageForNamespace: (ns, rootDir) => options.orchestrator.getStorage?.(ns) ?? new StorageManager(rootDir) });
-  checks.push(await summarizeExtractionLiveness(config, extractionWatermark, options.orchestrator.buffer));
+  checks.push(await summarizeExtractionLiveness(config, extractionWatermark, options.orchestrator.buffer, Date.now(), options.orchestrator.serviceId));
   checks.push(...(await summarizeCorpusAndReplica(config, (d) => new StorageManager(d), options.resolveSecretRef)));
   // Security mitigation status (issue #565).
   // Reports whether the cross-namespace budget and anomaly detection
