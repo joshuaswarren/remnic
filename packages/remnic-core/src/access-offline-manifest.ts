@@ -488,10 +488,13 @@ export class OfflineSyncManifestStreamCache {
     const seen: ReconcileManifestFile[] = [];
     let overflowed = false;
     for await (const record of files) {
-      if (seen.length < OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_PER_ENTRY) {
-        seen.push(record);
-      } else {
-        overflowed = true;
+      if (!overflowed) {
+        if (seen.length < OFFLINE_SYNC_MANIFEST_CACHE_MAX_RECORDS_PER_ENTRY) {
+          seen.push(record);
+        } else {
+          seen.length = 0;
+          overflowed = true;
+        }
       }
       yield record;
     }
