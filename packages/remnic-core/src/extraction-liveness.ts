@@ -19,7 +19,7 @@
  * the verdict never diverges across code paths.
  */
 import { coerceBool, coerceNumber } from "./connectors/coerce.js";
-import { getExtractionLlmHealth } from "./extraction-llm-health.js";
+import { getExtractionLlmHealth, type ExtractionLlmHealth } from "./extraction-llm-health.js";
 import { log } from "./logger.js";
 import type { OperatorDoctorCheck } from "./operator-doctor-types.js";
 import type { DrainClaimTotals } from "./storage/drain-claim-totals.js";
@@ -284,9 +284,11 @@ export function evaluateExtractionLiveness(input: {
   const readFailed = snapshot.readFailed === true;
   const claims = input.claims ?? null;
   const claimsPending = claims?.claimedPendingTurns ?? 0;
+  const claimsInboxPending = claims?.claimsPendingInbox ?? 0;
   const claimsOldestAge = ageMsFrom(claims?.oldestClaimedTurnAt ?? null, nowMs);
   const claimedStale = claimsPending > 0 && claimsOldestAge !== null && claimsOldestAge >= config.staleWindowMs;
-  const providerFailedWithBacklog = Boolean(input.llmFailureReason) && (hasBacklog || claimsPending > 0);
+  const providerFailedWithBacklog =
+    Boolean(input.llmFailureReason) && (hasBacklog || claimsPending > 0 || claimsInboxPending > 0);
   const degraded = config.enabled && (
     metaReadFailed || readFailed || claimedStale || providerFailedWithBacklog || (!watermarkPending && hasBacklog && stale)
   );
@@ -304,7 +306,9 @@ export function evaluateExtractionLiveness(input: {
         (claims?.truncated === true ? " (scan truncated)" : "") +
         (input.llmFailureReason ? `; extraction LLM unavailable: ${input.llmFailureReason}` : "");
     } else if (providerFailedWithBacklog) {
-      degradedReason = `extraction LLM unavailable with work pending: ${input.llmFailureReason}`;
+      degradedReason =
+        `extraction LLM unavailable with work pending: ${input.llmFailureReason}` +
+        (claimsInboxPending > 0 ? ` (${claimsInboxPending} claimed turn(s) in the hand-in inbox)` : "");
     } else {
       const watermark = hasWatermark
         ? `last succeeded ${formatAgeMs(nowMs - lastMs)} ago`
@@ -377,6 +381,8 @@ export async function gatherExtractionLivenessStatus(input: {
   claims?: DrainClaimTotals | null;
   /** Plugin-instance scope for the extraction-LLM record (defaults to the shared scope when absent). */
   llmScope?: string;
+  /** Pre-read health snapshot; callers that spread the same record into the result pass it so the verdict and the llm fields cannot diverge mid-read. */
+  llmHealth?: ExtractionLlmHealth;
 }): Promise<ExtractionLivenessStatus> {
   const { config, buffer, nowMs } = input;
   const watermarkRead = await coerceExtractionWatermark(input.watermark);
@@ -392,7 +398,7 @@ export async function gatherExtractionLivenessStatus(input: {
     claims: input.claims,
     // #3442: the claimed-backlog reason names the last failure while the
     // extractor is unreachable, matching the /health llm block.
-    llmFailureReason: getExtractionLlmHealth(input.llmScope).lastFailureReason,
+    llmFailureReason: (input.llmHealth ?? getExtractionLlmHealth(input.llmScope)).lastFailureReason,
   });
 }
 
@@ -473,6 +479,7 @@ export async function computeExtractionLivenessStatus(
       log.debug(`extraction liveness: claimed drain totals unavailable: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  const llmHealth = getExtractionLlmHealth(orchestrator.serviceId);
   const status = await gatherExtractionLivenessStatus({
     config,
     watermark,
@@ -480,11 +487,12 @@ export async function computeExtractionLivenessStatus(
     nowMs,
     claims,
     llmScope: orchestrator.serviceId,
+    llmHealth,
   });
   throttle?.maybeWarn(status, config.staleWindowMs, nowMs);
   // Extraction-LLM availability (#3140): a silent no_models / LLM-unreachable
   // outage must be visible on /health (and doctor/stats) without debug logs.
-  return { ...status, ...getExtractionLlmHealth(orchestrator.serviceId) };
+  return { ...status, ...llmHealth };
 }
 
 /**
