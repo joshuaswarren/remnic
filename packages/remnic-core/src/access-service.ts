@@ -528,7 +528,7 @@ export interface EngramAccessMemoryRecord {
 }
 
 export interface EngramAccessMemorySummary {
-  id: string;
+  id: string; namespace?: string;
   path: string;
   category: string;
   status: string;

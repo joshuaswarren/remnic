@@ -74,6 +74,7 @@ function makeRawExcerptProbe(options: {
   /** snapshot.memoryIds → getMemoryById fixtures (recall results path). */
   memories?: ReadonlyMap<string, MemoryFile>;
   /** Rows the LCM stub's `searchContextFull` returns. */
+  includedMemories?: LastRecallSnapshot["includedMemories"];
   excerptRows?: Array<{
     id: number;
     turn_index: number;
@@ -117,14 +118,14 @@ function makeRawExcerptProbe(options: {
     memoryIds: [...(options.memories?.keys() ?? [])],
     namespace: options.snapshotNamespace,
     recallNamespaces: [options.snapshotNamespace],
-    includedMemories: [],
+    includedMemories: options.includedMemories ?? [],
   };
 
   const storage = probeCast<StorageManager>({
     dir: "/synthetic/remnic-raw-excerpt-read-gate/store",
     async readMemoryByPath(path: string) {
       options.onMemoryRead?.(path);
-      return options.memoryFixture ?? null;
+      return options.memoryFixture ?? [...(options.memories?.values() ?? [])].find((memory) => memory.path === path) ?? null;
     },
     async getMemoryById(id: string) {
       return options.memories?.get(id) ?? null;
@@ -761,4 +762,27 @@ test("#3547: abort during x-ray decoration reads throws AbortError instead of co
     (err: Error) => err.name === "AbortError",
     "a cancel that lands during result decoration must abort the pipeline",
   );
+});
+
+test("structured recall identifies the stores that resolved results across namespaces", async () => {
+  const dir = "/synthetic/remnic-raw-excerpt-read-gate/store";
+  const orchard = { ...attributionMemory("orchard-canary", ""), path: `${dir}/orchard-canary.md` };
+  const signal = { ...attributionMemory("signal-canary", ""), path: `${dir}/signal-canary.md` };
+  const probe = makeRawExcerptProbe({
+    config: {},
+    snapshotNamespace: "default",
+    sessionKey: SESSION_KEY,
+    includedMemories: [
+      { id: orchard.frontmatter.id, path: orchard.path, namespace: "orchard" },
+      { id: signal.frontmatter.id, path: signal.path, namespace: "signal" },
+    ],
+    memories: new Map([[orchard.frontmatter.id, orchard], [signal.frontmatter.id, signal]]),
+  });
+  const { response } = await probeCast<ExecuteRecallInternals>(probe.service).executeRecall({
+    query: "what database are we using?",
+    sessionKey: SESSION_KEY,
+    authenticatedPrincipal: "pi-geek",
+  });
+
+  assert.deepEqual(response.results.map((result) => result.namespace), ["orchard", "signal"]);
 });
