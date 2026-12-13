@@ -11,6 +11,7 @@
 import { createHash } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
+import { z } from "zod";
 
 import type { SealedWriteExtras } from "./storage.js";
 import type { MemoryCategory, ProvenanceSource } from "./types.js";
@@ -206,8 +207,8 @@ async function resolveInsideDir(rootDir: string, ...segments: string[]): Promise
   try {
     realCandidate = await realpath(candidate);
   } catch (err) {
-    // A missing file is the caller's ordinary error; anything else (ELOOP on a
-    // dangling symlink chain, EACCES) must fail closed rather than be followed.
+    // SAFETY: NodeFS rejects with ErrnoException, which always carries `code`;
+    // only ENOENT is ordinary here (ELOOP/EACCES must fail closed).
     if ((err as NodeJS.ErrnoException).code === "ENOENT") throw err;
     throw new Error(`Refusing unreadable path inside ledger store: ${candidate}`);
   }
@@ -285,41 +286,92 @@ export function rustScraplingDedupKey(commit: RustScraplingLedgerCommit): string
 /**
  * Load all watched targets from `<storeDir>/targets.json`.
  */
+// Schema for a semantic snapshot object (RustScrapling v0.2.0 `objects/`).
+const SnapshotSchema = z.object({
+  schema_version: z.number(),
+  title: z.string().nullable().optional(),
+  headings: z.array(
+    z.object({
+      level: z.number(),
+      id: z.string().optional(),
+      title: z.string(),
+    }),
+  ).optional(),
+  blocks: z.array(
+    z.object({
+      section_id: z.string().nullable().optional(),
+      section_title: z.string().nullable().optional(),
+      text: z.string(),
+      block_hash: z.string().optional(),
+    }),
+  ).optional(),
+  tables: z.array(
+    z.object({
+      caption: z.string().nullable().optional(),
+      headers: z.array(z.string()).optional(),
+      rows: z.array(z.array(z.string())).optional(),
+    }),
+  ).optional(),
+});
+
+// Schema for one commit-log record: the boundary decode requires the fields
+// the verifier reads (rev, commit_hash); the remaining RustScrapling v0.2.0
+// fields are typed so the decoded record is the named domain type.
+const CommitRecordSchema = z.object({
+  schema_version: z.number().default(1),
+  rev: z.number().int().min(1),
+  target: z.string(),
+  url: z.string(),
+  final_url: z.string(),
+  parent_hash: z.string().nullable().default(null),
+  content_hash: z.string(),
+  raw_html_hash: z.string().default(""),
+  commit_hash: z.string(),
+  fetched_at_unix_ms: z.number(),
+  fetched_at_iso: z.string(),
+  http_status: z.number().default(200),
+  fetch_tier: z.string().default("http"),
+  selector: z.string().nullable().default(null),
+  section: z.string().nullable().default(null),
+  selector_status: z.string().default("none"),
+  healed: z.boolean().default(false),
+  heal_score: z.number().nullable().default(null),
+  heal_confidence: z.number().nullable().default(null),
+  relocated_dom_path: z.string().nullable().default(null),
+  // The commit hash covers the whole serialized record, so unknown fields
+  // (v0.2.0 carries `summary`) must survive the decode unchanged.
+  summary: z.object({
+    headings: z.number(),
+    blocks: z.number(),
+    tables: z.number(),
+  }).passthrough().optional(),
+}).passthrough();
+
+// Schema for one targets.json entry: the I/O boundary decode for the
+// manifest, so callers consume the named domain type, not unknown fields.
+const TargetEntrySchema = z.object({
+  name: z.string().min(1),
+  url: z.string(),
+  selector: z.string().nullable().default(null),
+  section: z.string().nullable().default(null),
+  created_at_unix_ms: z.number(),
+  updated_at_unix_ms: z.number(),
+  head_rev: z.number().int().min(0),
+  head_commit_hash: z.string().nullable(),
+  head_content_hash: z.string().nullable().default(null),
+  adaptive_fingerprint: z.string().nullable().default(null),
+});
+
 export async function readRustScraplingTargets(
   storeDir: string,
 ): Promise<RustScraplingLedgerTarget[]> {
   const targetsPath = await resolveInsideDir(storeDir, "targets.json");
   const raw = await readFile(targetsPath, "utf8");
-  const parsed: unknown = JSON.parse(raw);
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    !Array.isArray((parsed as { targets?: unknown }).targets)
-  ) {
-    throw new Error(`Malformed RustScrapling targets.json at ${targetsPath}`);
-  }
-  const entries: unknown[] = (parsed as { targets: unknown[] }).targets;
-  for (let i = 0; i < entries.length; i++) {
-    const entry: unknown = entries[i];
-    const where = `targets.json target index ${i}`;
-    if (typeof entry !== "object" || entry === null) {
-      throw new Error(`Malformed RustScrapling ${where}: not an object`);
-    }
-    const record = entry as Record<string, unknown>;
-    if (typeof record.name !== "string" || record.name.length === 0) {
-      throw new Error(`Malformed RustScrapling ${where}: "name" must be a non-empty string`);
-    }
-    if (typeof record.url !== "string") {
-      throw new Error(`Malformed RustScrapling ${where} ("${record.name}"): "url" must be a string`);
-    }
-    if (
-      typeof record.head_rev !== "number" ||
-      (typeof record.head_commit_hash !== "string" && record.head_commit_hash !== null)
-    ) {
-      throw new Error(`Malformed RustScrapling ${where} ("${record.name}"): head fields must be numeric/string|null`);
-    }
-  }
-  return entries as RustScraplingLedgerTarget[];
+  const ManifestSchema = z.object({
+    targets: z.array(TargetEntrySchema),
+  });
+  const parsed = ManifestSchema.parse(JSON.parse(raw));
+  return parsed.targets;
 }
 
 /**
@@ -338,6 +390,8 @@ export async function readRustScraplingCommitLog(
     logPath = await resolveInsideDir(storeDir, "logs", `${targetName}.jsonl`);
     raw = await readFile(logPath, "utf8");
   } catch (err) {
+    // SAFETY: NodeFS rejects with ErrnoException (always carries `code`);
+    // ENOENT means a target with no commits yet, an ordinary empty result.
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       return [];
     }
@@ -355,17 +409,8 @@ export async function readRustScraplingCommitLog(
         `Commit log line ${index + 1} for "${targetName}" is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-    if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      typeof (parsed as { rev?: unknown }).rev !== "number" ||
-      typeof (parsed as { commit_hash?: unknown }).commit_hash !== "string"
-    ) {
-      throw new Error(
-        `Commit log line ${index + 1} for "${targetName}" is not a RustScrapling commit record (needs numeric rev and string commit_hash)`,
-      );
-    }
-    commits.push(parsed as RustScraplingLedgerCommit);
+    const record = CommitRecordSchema.parse(parsed);
+    commits.push(record);
   }
   return commits;
 }
@@ -393,7 +438,9 @@ export async function readRustScraplingSnapshot(
       );
     }
   }
-  return JSON.parse(rawBytes.toString("utf8")) as RustScraplingLedgerSnapshot;
+  // SAFETY: the object bytes were hash-verified against the log's
+  // content_hash above; the shape itself is decoded by the schema.
+  return SnapshotSchema.parse(JSON.parse(rawBytes.toString("utf8")));
 }
 
 /**
@@ -601,6 +648,11 @@ export function formatRustScraplingSnapshotContent(
  * Build the sealed `writeSealedMemory` payload (`envelope` + `extras`) for a
  * single RustScrapling ledger commit and snapshot.
  */
+export interface RustScraplingMemoryWrite {
+  envelope: SealedMemoryEnvelope;
+  extras: SealedWriteExtras;
+}
+
 export function buildRustScraplingMemoryWrite(
   commit: RustScraplingLedgerCommit,
   snapshot: RustScraplingLedgerSnapshot,
@@ -612,10 +664,7 @@ export function buildRustScraplingMemoryWrite(
     verified?: boolean;
     maxBodyChars?: number;
   } = {},
-): {
-  envelope: SealedMemoryEnvelope;
-  extras: SealedWriteExtras;
-} {
+): RustScraplingMemoryWrite {
   const category: MemoryCategory = options.category ?? "fact";
   const verified = options.verified ?? true;
   const maxBodyChars = options.maxBodyChars ?? DEFAULT_RUSTSCRAPLING_MAX_BODY_CHARS;
@@ -642,28 +691,26 @@ export function buildRustScraplingMemoryWrite(
     ...(options.tags ?? []),
   ]);
 
-  const structuredAttributes: Record<string, string> = {
-    source_url: commit.url,
-    final_url: commit.final_url,
-    content_hash: commit.content_hash,
-    commit_hash: commit.commit_hash,
-    raw_html_hash: commit.raw_html_hash,
-    captured_at: ledgerCapturedAt(commit),
-    ledger_target: commit.target,
-    ledger_rev: String(commit.rev),
-    fetch_tier: commit.fetch_tier,
-    http_status: String(commit.http_status),
-  };
-  if (commit.parent_hash) {
-    structuredAttributes.parent_hash = commit.parent_hash;
-  }
-  if (commit.selector) {
-    structuredAttributes.selector = commit.selector;
-  }
-  if (commit.section) {
-    structuredAttributes.section = commit.section;
-  }
-
+  // Structured attributes: optional provenance fields are omitted outright
+  // (filter before composition) so the envelope's validator never sees
+  // undefined values, and the inferred record carries only string values.
+  const structuredAttributes = Object.fromEntries(
+    Object.entries({
+      source_url: commit.url,
+      final_url: commit.final_url,
+      content_hash: commit.content_hash,
+      commit_hash: commit.commit_hash,
+      raw_html_hash: commit.raw_html_hash,
+      captured_at: ledgerCapturedAt(commit),
+      ledger_target: commit.target,
+      ledger_rev: String(commit.rev),
+      fetch_tier: commit.fetch_tier,
+      http_status: String(commit.http_status),
+      parent_hash: commit.parent_hash,
+      selector: commit.selector,
+      section: commit.section,
+    }).filter((pair): pair is [string, string] => pair[1] !== undefined && pair[1] !== null),
+  );
   const writeCtx: WriteContext = {
     source: RUSTSCRAPLING_LEDGER_CONNECTOR,
   };
@@ -836,9 +883,12 @@ export async function ingestRustScraplingLedger(
       const dedupKey =
         rustScraplingDedupKey(commit) + (verify ? "" : ":unverified");
       let alreadyInStorage = false;
-      if (category === "fact" && typeof storage.hasFactContentHash === "function") {
+      // The storage seam declares hasFactContentHash as an optional method;
+      // `in` checks presence, which is the contract being tested here.
+      const hasFact = storage.hasFactContentHash;
+      if (category === "fact" && "hasFactContentHash" in storage && hasFact) {
         try {
-          alreadyInStorage = await storage.hasFactContentHash(dedupKey);
+          alreadyInStorage = await hasFact.call(storage, dedupKey);
         } catch (err) {
           result.errors.push({
             target: target.name,

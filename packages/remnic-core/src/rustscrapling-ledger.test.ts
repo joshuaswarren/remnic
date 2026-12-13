@@ -475,6 +475,8 @@ test("symlink escape from the ledger store fails closed", async () => {
 
     const tamperedLog = path.join(storeDir, "logs", "escape-spec.jsonl");
     const lines = (await readFile(tamperedLog, "utf8")).trim().split("\n");
+    // SAFETY: the fixture wrote this line as a RustScraplingLedgerCommit;
+    // the test tampered fields need the named type to compile.
     const commit = JSON.parse(lines[0]!) as RustScraplingLedgerCommit;
     commit.content_hash = sha256Digest(secretBytes);
     await writeFile(tamperedLog, `${JSON.stringify(commit)}\n`, "utf8");
@@ -516,6 +518,8 @@ test("fetched_at_iso disagreement with the hash-covered unix value is rejected",
     // fetched_at_iso is NOT covered by the commit hash: rewrite it alone.
     const logPath = path.join(storeDir, "logs", "tamper-clock.jsonl");
     const lines = (await readFile(logPath, "utf8")).trim().split("\n");
+    // SAFETY: the fixture wrote this line as a RustScraplingLedgerCommit;
+    // the test tampered fields need the named type to compile.
     const commit = JSON.parse(lines[0]!) as RustScraplingLedgerCommit;
     commit.fetched_at_iso = "2020-01-01T00:00:00Z";
     await writeFile(logPath, `${JSON.stringify(commit)}\n`, "utf8");
@@ -560,13 +564,18 @@ test("ingested envelope timestamps come from the hash-covered unix value", async
     const commitLines = (await readFile(path.join(storeDir, "logs", "derived-clock.jsonl"), "utf8"))
       .trim()
       .split("\n");
+    // SAFETY: the fixture wrote this log line and object as the named ledger
+    // types; the test reads them back to assert derived-timestamp behavior.
     const commit = JSON.parse(commitLines[0]!) as RustScraplingLedgerCommit;
-    const snapshot = JSON.parse(
+    const snapshotRaw = JSON.parse(
       await readFile(
         path.join(storeDir, "objects", `${parseSha256Hex(commit.content_hash)}.json`),
         "utf8",
       ),
-    ) as RustScraplingLedgerSnapshot;
+    );
+    // SAFETY: the fixture wrote this object as RustScraplingLedgerSnapshot;
+    // the cast names the shape the test then asserts against.
+    const snapshot = snapshotRaw as RustScraplingLedgerSnapshot;
     const built = buildRustScraplingMemoryWrite(commit, snapshot, { verified: true });
     assert.equal(built.envelope.validAt, "2026-12-12T10:00:00.000Z");
         assert.equal(built.extras.sources?.[0]?.observedAt, "2026-12-12T10:00:00.000Z");
