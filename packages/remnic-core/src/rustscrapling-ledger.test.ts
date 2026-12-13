@@ -620,3 +620,69 @@ test("truncated log is refused against the targets.json manifest head", async ()
     await rm(storeDir, { recursive: true, force: true });
   }
 });
+
+test("whole-second ISO text against an ms-bearing unix value still verifies", async () => {
+  const storeDir = await createFixtureStore([
+    {
+      target: "second-precision",
+      url: "http://127.0.0.1:34242/spec",
+      commits: [
+        {
+          // The RustScrapling v0.2.0 vector form: ISO has whole-second
+          // precision while the hash-covered unix value carries milliseconds.
+          fetchedAtIso: "2026-12-13T01:42:02Z",
+          fetchedAtUnixMs: 1797126122321,
+          snapshot: { schema_version: 1, title: "Precision", blocks: [] },
+        },
+      ],
+    },
+  ]);
+  try {
+    const verification = await verifyRustScraplingLedgerTarget(storeDir, "second-precision");
+    assert.equal(verification.verified, true);
+    const ingest = await ingestRustScraplingLedger(new StorageManager(path.join(storeDir, "storage")), {
+      storeDir,
+      targets: ["second-precision"],
+      dryRun: true,
+    });
+    assert.equal(ingest.errors.length, 0);
+    assert.equal(ingest.ingested.length, 1);
+    // persisted timestamps still derive from the hash-covered ms value
+    assert.equal(ingest.ingested[0]?.capturedAt, "2026-12-13T01:42:02.321Z");
+  } finally {
+    await rm(storeDir, { recursive: true, force: true });
+  }
+});
+
+test("whole-second ISO text against an ms-bearing unix value still verifies", async () => {
+  const storeDir = await createFixtureStore([
+    {
+      target: "second-precision",
+      url: "http://127.0.0.1:34242/spec",
+      commits: [
+        {
+          // The RustScrapling v0.2.0 vector form: ISO has whole-second
+          // precision while the hash-covered unix value carries milliseconds.
+          fetchedAtIso: "2026-12-13T01:42:02Z",
+          fetchedAtUnixMs: 1797126122321,
+          snapshot: { schema_version: 1, title: "Precision", blocks: [] },
+        },
+      ],
+    },
+  ]);
+  try {
+    const verification = await verifyRustScraplingLedgerTarget(storeDir, "second-precision");
+    assert.equal(verification.verified, true);
+    const ingest = await ingestRustScraplingLedger(new StorageManager(path.join(storeDir, "storage")), {
+      storeDir,
+      targets: ["second-precision"],
+      dryRun: true,
+    });
+    assert.equal(ingest.errors.length, 0);
+    assert.equal(ingest.ingested.length, 1);
+    // persisted timestamps still derive from the hash-covered ms value
+    assert.equal(ingest.ingested[0]?.capturedAt, "2026-12-13T01:42:02.321Z");
+  } finally {
+    await rm(storeDir, { recursive: true, force: true });
+  }
+});

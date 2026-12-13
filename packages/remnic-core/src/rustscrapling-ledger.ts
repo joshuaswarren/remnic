@@ -111,7 +111,7 @@ export interface RustScraplingLedgerStorageAdapter {
   writeSealedMemory(
     envelope: SealedMemoryEnvelope,
     extras?: SealedWriteExtras,
-  ): Promise<{ id: string }>;
+  ): Promise<{ id: string; tombstoneBlocked?: boolean; duplicateOf?: string }>;
   hasFactContentHash?(content: string): Promise<boolean>;
 }
 
@@ -234,7 +234,11 @@ function deriveLedgerTimestampMs(commit: RustScraplingLedgerCommit): number {
     );
   }
   const parsed = Date.parse(commit.fetched_at_iso);
-  if (!Number.isFinite(parsed) || parsed !== ms) {
+  // The producer may write whole-second ISO text for an ms-bearing Unix value
+  // (the RustScrapling v0.2.0 vector pairs 1797126122321 with ...T01:42:02Z),
+  // so second-precision agreement is accepted; anything else is disagreement.
+  const secondPrecision = Math.floor(ms / 1000) * 1000;
+  if (!Number.isFinite(parsed) || (parsed !== ms && parsed !== secondPrecision)) {
     throw new Error(
       `Commit "${commit.target}" r${commit.rev} fetched_at_iso (${commit.fetched_at_iso}) does not match hash-covered fetched_at_unix_ms (${ms})`,
     );
@@ -294,7 +298,28 @@ export async function readRustScraplingTargets(
   ) {
     throw new Error(`Malformed RustScrapling targets.json at ${targetsPath}`);
   }
-  return (parsed as { targets: RustScraplingLedgerTarget[] }).targets;
+  const entries: unknown[] = (parsed as { targets: unknown[] }).targets;
+  for (let i = 0; i < entries.length; i++) {
+    const entry: unknown = entries[i];
+    const where = `targets.json target index ${i}`;
+    if (typeof entry !== "object" || entry === null) {
+      throw new Error(`Malformed RustScrapling ${where}: not an object`);
+    }
+    const record = entry as Record<string, unknown>;
+    if (typeof record.name !== "string" || record.name.length === 0) {
+      throw new Error(`Malformed RustScrapling ${where}: "name" must be a non-empty string`);
+    }
+    if (typeof record.url !== "string") {
+      throw new Error(`Malformed RustScrapling ${where} ("${record.name}"): "url" must be a string`);
+    }
+    if (
+      typeof record.head_rev !== "number" ||
+      (typeof record.head_commit_hash !== "string" && record.head_commit_hash !== null)
+    ) {
+      throw new Error(`Malformed RustScrapling ${where} ("${record.name}"): head fields must be numeric/string|null`);
+    }
+  }
+  return entries as RustScraplingLedgerTarget[];
 }
 
 /**
@@ -319,10 +344,28 @@ export async function readRustScraplingCommitLog(
     throw err;
   }
   const commits: RustScraplingLedgerCommit[] = [];
-  for (const line of raw.split("\n")) {
+  for (const [index, line] of raw.split("\n").entries()) {
     const trimmed = line.trim();
     if (trimmed.length === 0) continue;
-    commits.push(JSON.parse(trimmed) as RustScraplingLedgerCommit);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      throw new Error(
+        `Commit log line ${index + 1} for "${targetName}" is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      typeof (parsed as { rev?: unknown }).rev !== "number" ||
+      typeof (parsed as { commit_hash?: unknown }).commit_hash !== "string"
+    ) {
+      throw new Error(
+        `Commit log line ${index + 1} for "${targetName}" is not a RustScrapling commit record (needs numeric rev and string commit_hash)`,
+      );
+    }
+    commits.push(parsed as RustScraplingLedgerCommit);
   }
   return commits;
 }
@@ -424,9 +467,12 @@ export async function verifyRustScraplingLedgerTarget(
     // fetched_at_iso is NOT covered by the commit hash; only the Unix value is.
     // Flag disagreement so tampered ISO text cannot slip through verification.
     const parsedIso = Date.parse(commit.fetched_at_iso);
+    const secondPrecisionMs =
+      Math.floor(commit.fetched_at_unix_ms / 1000) * 1000;
     if (
       !Number.isFinite(parsedIso) ||
-      parsedIso !== commit.fetched_at_unix_ms
+      (parsedIso !== commit.fetched_at_unix_ms &&
+        parsedIso !== secondPrecisionMs)
     ) {
       issues.push(
         `Commit rev=${commit.rev} fetched_at_iso (${commit.fetched_at_iso}) does not match hash-covered fetched_at_unix_ms (${commit.fetched_at_unix_ms})`,
@@ -534,11 +580,11 @@ export function formatRustScraplingSnapshotContent(
       lines.push(`### ${table.caption.trim()}`, "");
     }
     if (headers.length > 0) {
-      lines.push(`| ${headers.join(" | ")} |`);
+      lines.push(`| ${headers.map((h) => h.replace(/\|/g, "\\|")).join(" | ")} |`);
       lines.push(`| ${headers.map(() => "---").join(" | ")} |`);
     }
     for (const row of rows) {
-      lines.push(`| ${row.join(" | ")} |`);
+      lines.push(`| ${row.map((c) => c.replace(/\|/g, "\\|")).join(" | ")} |`);
     }
   }
 
@@ -567,6 +613,9 @@ export function buildRustScraplingMemoryWrite(
   const category: MemoryCategory = options.category ?? "fact";
   const verified = options.verified ?? true;
   const maxBodyChars = options.maxBodyChars ?? DEFAULT_RUSTSCRAPLING_MAX_BODY_CHARS;
+  if (!Number.isFinite(maxBodyChars) || maxBodyChars < 1) {
+    throw new Error(`maxBodyChars must be a finite number >= 1, got ${String(options.maxBodyChars)}`);
+  }
   const content = formatRustScraplingSnapshotContent(commit, snapshot, maxBodyChars);
   const firstQuoteRaw =
     snapshot.blocks?.find((b) => b.text.trim().length > 0)?.text.trim() ??
@@ -705,14 +754,9 @@ export async function ingestRustScraplingLedger(
       }
     }
 
-    if (commits.length === 0) {
-      result.skipped.push({ target: target.name, reason: "no commits recorded yet" });
-      continue;
-    }
-
-    // The manifest advertises the log head; a log that lost its final revision
-    // (truncation, partial compaction) must fail closed even though the
-    // remaining prefix verifies internally.
+    // The manifest check comes BEFORE the empty-log skip: a manifest that
+    // advertises a head over a deleted/emptied log is a truncated log, not a
+    // target with nothing to do.
     if (target.head_commit_hash !== null) {
       const logHead = commits[commits.length - 1]!;
       if (
@@ -727,6 +771,17 @@ export async function ingestRustScraplingLedger(
         });
         continue;
       }
+    } else if (commits.length === 0) {
+      result.skipped.push({ target: target.name, reason: "no commits recorded yet" });
+      continue;
+    } else if (target.head_commit_hash === null) {
+      result.errors.push({
+        target: target.name,
+        issues: [
+          `targets.json manifest advertises no head for "${target.name}" but the log holds ${commits.length} commit(s); refusing a stale manifest`,
+        ],
+      });
+      continue;
     }
 
     const toIngest = mode === "all" ? commits : [commits[commits.length - 1]!];
@@ -741,11 +796,25 @@ export async function ingestRustScraplingLedger(
         });
         continue;
       }
-      const dedupKey = rustScraplingDedupKey(commit);
-      const alreadyInStorage =
-        category === "fact" && typeof storage.hasFactContentHash === "function"
-          ? await storage.hasFactContentHash(dedupKey)
-          : false;
+      // An unverified write carries a distinct dedup key so a later verified
+      // run re-ingests the revision instead of skipping on the unverified
+      // row's key (the later run verifies the LEDGER, not the stored fact).
+      const dedupKey =
+        rustScraplingDedupKey(commit) + (verify ? "" : ":unverified");
+      let alreadyInStorage = false;
+      if (category === "fact" && typeof storage.hasFactContentHash === "function") {
+        try {
+          alreadyInStorage = await storage.hasFactContentHash(dedupKey);
+        } catch (err) {
+          result.errors.push({
+            target: target.name,
+            issues: [
+              `rev ${commit.rev}: dedup lookup failed (${err instanceof Error ? err.message : String(err)}); stopping this revision only`,
+            ],
+          });
+          continue;
+        }
+      }
       if (seenInRun.has(dedupKey) || alreadyInStorage) {
         result.ingested.push({
           target: target.name,
@@ -775,14 +844,25 @@ export async function ingestRustScraplingLedger(
         continue;
       }
 
-      const planned = buildRustScraplingMemoryWrite(commit, snapshot, {
-        category,
-        confidence: options.confidence,
-        tags: options.tags,
-        entityRef: options.entityRef,
-        verified: verify,
-        maxBodyChars: options.maxBodyChars,
-      });
+      let planned: ReturnType<typeof buildRustScraplingMemoryWrite>;
+      try {
+        planned = buildRustScraplingMemoryWrite(commit, snapshot, {
+          category,
+          confidence: options.confidence,
+          tags: options.tags,
+          entityRef: options.entityRef,
+          verified: verify,
+          maxBodyChars: options.maxBodyChars,
+        });
+      } catch (err) {
+        result.errors.push({
+          target: target.name,
+          issues: [
+            `rev ${commit.rev}: write preparation failed (${err instanceof Error ? err.message : String(err)})`,
+          ],
+        });
+        continue;
+      }
 
       if (options.dryRun) {
         seenInRun.add(dedupKey);
@@ -799,11 +879,32 @@ export async function ingestRustScraplingLedger(
         continue;
       }
 
-      const written = await storage.writeSealedMemory(
-        planned.envelope,
-        planned.extras,
-      );
+      let written;
+      try {
+        written = await storage.writeSealedMemory(
+          planned.envelope,
+          planned.extras,
+        );
+      } catch (err) {
+        // The write either failed before persistence or the outcome is
+        // uncertain; either way this revision is reported as failed, never
+        // silently swallowed, and the run continues with later revisions.
+        result.errors.push({
+          target: target.name,
+          issues: [
+            `rev ${commit.rev}: storage write failed (${err instanceof Error ? err.message : String(err)}); the revision's outcome is uncertain if the failure happened after persistence`,
+          ],
+        });
+        continue;
+      }
       seenInRun.add(dedupKey);
+      if (written.tombstoneBlocked) {
+        result.skipped.push({
+          target: target.name,
+          reason: `rev ${commit.rev} tombstone-blocked (pending review${written.duplicateOf ? `, coalesced with ${written.duplicateOf}` : ""})`,
+        });
+        continue;
+      }
       result.ingested.push({
         target: target.name,
         rev: commit.rev,
