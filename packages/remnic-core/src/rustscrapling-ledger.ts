@@ -469,7 +469,9 @@ export async function verifyRustScraplingLedgerTarget(
     const parsedIso = Date.parse(commit.fetched_at_iso);
     const secondPrecisionMs =
       Math.floor(commit.fetched_at_unix_ms / 1000) * 1000;
+    const integralMs = Number.isInteger(commit.fetched_at_unix_ms);
     if (
+      !integralMs ||
       !Number.isFinite(parsedIso) ||
       (parsedIso !== commit.fetched_at_unix_ms &&
         parsedIso !== secondPrecisionMs)
@@ -580,11 +582,15 @@ export function formatRustScraplingSnapshotContent(
       lines.push(`### ${table.caption.trim()}`, "");
     }
     if (headers.length > 0) {
-      lines.push(`| ${headers.map((h) => h.replace(/\|/g, "\\|")).join(" | ")} |`);
+      lines.push(
+        `| ${headers.map((h) => h.replace(/[\\|]/g, (m) => (m === "\\" ? "\\\\" : "\\|"))).join(" | ")} |`,
+      );
       lines.push(`| ${headers.map(() => "---").join(" | ")} |`);
     }
     for (const row of rows) {
-      lines.push(`| ${row.map((c) => c.replace(/\|/g, "\\|")).join(" | ")} |`);
+      lines.push(
+        `| ${row.map((c) => c.replace(/[\\|]/g, (m) => (m === "\\" ? "\\\\" : "\\|"))).join(" | ")} |`,
+      );
     }
   }
 
@@ -681,7 +687,8 @@ export function buildRustScraplingMemoryWrite(
     observedAt: ledgerCapturedAt(commit),
     provenance: verified ? "verified" : "unverified",
     sources: [sourceSpan],
-    contentHashSource: rustScraplingDedupKey(commit),
+    contentHashSource:
+      rustScraplingDedupKey(commit) + (verified ? "" : ":unverified"),
   };
 
   return { envelope, extras };
@@ -736,9 +743,27 @@ export async function ingestRustScraplingLedger(
   for (const target of selectedTargets) {
     let commits: RustScraplingLedgerCommit[];
     if (verify) {
-      const verification = await verifyRustScraplingLedgerTarget(options.storeDir, target.name);
+      let verification: { verified: boolean; issues: string[]; commits?: RustScraplingLedgerCommit[] };
+      try {
+        verification = await verifyRustScraplingLedgerTarget(options.storeDir, target.name);
+      } catch (err) {
+        result.errors.push({
+          target: target.name,
+          issues: [
+            `verification threw for ${target.name}: ${err instanceof Error ? err.message : String(err)}`,
+          ],
+        });
+        continue;
+      }
       if (!verification.verified) {
         result.errors.push({ target: target.name, issues: verification.issues });
+        continue;
+      }
+      if (!verification.commits) {
+        result.errors.push({
+          target: target.name,
+          issues: ["verified target returned no commit list"],
+        });
         continue;
       }
       commits = verification.commits;
@@ -873,6 +898,14 @@ export async function ingestRustScraplingLedger(
         continue;
       }
 
+      if (planned.envelope.salvageNotes.length > 0) {
+        result.errors.push({
+          target: target.name,
+          issues: [
+            `rev ${commit.rev}: envelope salvage dropped fields during composition: ${planned.envelope.salvageNotes.join("; ")}`,
+          ],
+        });
+      }
       if (options.dryRun) {
         seenInRun.add(dedupKey);
         result.ingested.push({

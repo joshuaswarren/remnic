@@ -11,6 +11,8 @@ import {
   formatRustScraplingSnapshotContent,
   ingestRustScraplingLedger,
   parseSha256Hex,
+  readRustScraplingCommitLog,
+  readRustScraplingSnapshot,
   sha256Digest,
   verifyRustScraplingLedgerTarget,
   type RustScraplingLedgerCommit,
@@ -722,6 +724,102 @@ test("manifest-advertised head over an empty log records an error instead of thr
     assert.equal(ingest.ingested.length, 0);
     assert.equal(ingest.errors.length, 1);
     assert.match(ingest.errors[0]?.issues[0] ?? "", /log is empty/);
+  } finally {
+    await rm(storeDir, { recursive: true, force: true });
+  }
+});
+
+test("fractional unix milliseconds are rejected during verification", async () => {
+  const storeDir = await createFixtureStore([
+    {
+      target: "fractional-ms",
+      url: "http://127.0.0.1:34239/spec",
+      commits: [
+        {
+          fetchedAtIso: "2026-12-13T01:42:02.3215Z",
+          fetchedAtUnixMs: 1797126122321.5,
+          snapshot: { schema_version: 1, title: "Fractional", blocks: [] },
+        },
+      ],
+    },
+  ]);
+  try {
+    const verification = await verifyRustScraplingLedgerTarget(storeDir, "fractional-ms");
+    assert.equal(verification.verified, false);
+    assert.ok(verification.issues.some((i) => /fetched_at_iso/.test(i)));
+  } finally {
+    await rm(storeDir, { recursive: true, force: true });
+  }
+});
+
+test("unverified writes index the suffixed dedup key so a verified rerun re-ingests", async () => {
+  const storeDir = await createFixtureStore([
+    {
+      target: "dedup-key-spec",
+      url: "http://127.0.0.1:34240/spec",
+      commits: [
+        {
+          fetchedAtIso: "2026-12-13T01:42:02.321Z",
+          fetchedAtUnixMs: 1797126122321,
+          snapshot: { schema_version: 1, title: "Dedup", blocks: [] },
+        },
+      ],
+    },
+  ]);
+  try {
+    const storage = new StorageManager(path.join(storeDir, "storage"));
+    const unverified = await ingestRustScraplingLedger(storage, {
+      storeDir,
+      targets: ["dedup-key-spec"],
+      verify: false,
+      dryRun: true,
+    });
+    assert.equal(unverified.ingested.length, 1);
+    assert.equal(unverified.ingested[0]?.skippedDuplicate, false);
+    const commits = await readRustScraplingCommitLog(storeDir, "dedup-key-spec");
+    const log = { commit: commits[commits.length - 1]! };
+    const snapshot = await readRustScraplingSnapshot(storeDir, log.commit.content_hash, false);
+    const built = buildRustScraplingMemoryWrite(log.commit, snapshot, {
+      verified: false,
+      maxBodyChars: 200,
+    });
+    assert.ok(built.extras.contentHashSource?.endsWith(":unverified"));
+    const vSnapshot = await readRustScraplingSnapshot(storeDir, log.commit.content_hash, true);
+    const verifiedBuild = buildRustScraplingMemoryWrite(log.commit, vSnapshot, {
+      verified: true,
+      maxBodyChars: 200,
+    });
+    assert.ok(!verifiedBuild.extras.contentHashSource?.endsWith(":unverified"));
+  } finally {
+    await rm(storeDir, { recursive: true, force: true });
+  }
+});
+
+test("envelope salvage notes surface as ingestion errors instead of silent partial writes", async () => {
+  const storeDir = await createFixtureStore([
+    {
+      target: "salvage-spec",
+      url: `http://127.0.0.1:34241/${"x".repeat(1200)}`,
+      commits: [
+        {
+          fetchedAtIso: "2026-12-13T01:42:02.321Z",
+          fetchedAtUnixMs: 1797126122321,
+          snapshot: { schema_version: 1, title: "Salvage", blocks: [] },
+        },
+      ],
+    },
+  ]);
+  try {
+    const ingest = await ingestRustScraplingLedger(new StorageManager(path.join(storeDir, "storage")), {
+      storeDir,
+      targets: ["salvage-spec"],
+      dryRun: true,
+    });
+    if (ingest.ingested.length > 0 && ingest.ingested[0]?.skippedDuplicate) return;
+    assert.ok(
+      ingest.errors.some((e) => e.issues.some((i) => /salvage/.test(i))),
+      "expected a salvage note to surface for an over-long source URL",
+    );
   } finally {
     await rm(storeDir, { recursive: true, force: true });
   }
