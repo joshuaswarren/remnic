@@ -3293,6 +3293,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     })();
     const mcpCorrelationId = currentCorrelationId() ?? randomUUID();
     const requestIdentity = this.resolveRequestIdentity(req);
+    let namespaceOverride = requestIdentity.namespace;
     // Per-token namespace enforcement on the MCP dispatch path (issue #1850
     // finding 1): MCP `tools/call` previously never applied the namespace
     // allow-list, so a namespace-scoped bearer could reach another tenant via
