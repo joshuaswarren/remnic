@@ -39,10 +39,11 @@ function staticPassphraseReader(...sequence: string[]) {
 }
 
 function recallOptionsWithoutComposition(options: unknown): Record<string, unknown> {
-  const { onContextComposition, onRecallPlanResolved, ...rest } =
+  const { onContextComposition, onRecallPlanResolved, onSnapshot, ...rest } =
     options as Record<string, unknown>;
   assert.equal(typeof onContextComposition, "function");
   assert.equal(typeof onRecallPlanResolved, "function");
+  assert.equal(typeof onSnapshot, "function");
   return rest;
 }
 
@@ -1250,8 +1251,9 @@ test("access service recall forwards overrides and returns explainable metadata"
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async (_query: string, _sessionKey?: string, options?: unknown) => {
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: unknown) => void }) => {
         capturedOptions = options;
+        options?.onSnapshot?.(snapshot);
         return "ctx";
       },
       lastRecall: { get: () => snapshot, getMostRecent: () => snapshot },
@@ -1352,7 +1354,10 @@ test("access service recall carries per-section timings from the snapshot", asyn
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async () => "ctx",
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: unknown) => void }) => {
+        options?.onSnapshot?.(snapshot);
+        return "ctx";
+      },
       lastRecall: { get: () => snapshot, getMostRecent: () => snapshot },
       getStorage: async () => storage,
       recallIntrospection: {
@@ -1382,7 +1387,24 @@ test("access service recall reports the effective snapshot namespace in response
     let intentNamespace = "";
     let graphNamespace = "";
     // SAFETY: partial service double; recall() touches only the deps stubbed below.
-    const service = new EngramAccessService({
+        const snapshot = {
+      sessionKey: "user:alpha:job",
+      namespace: "team-alpha",
+      memoryIds: [],
+      resultPaths: [],
+      plannerMode: "minimal",
+      fallbackUsed: false,
+      sourcesUsed: ["memories"],
+      // See the snapshot gate note above — recorded inside this request.
+      recordedAt: new Date(Date.now() + 60_000).toISOString(),
+      queryHash: createHash("sha256")
+        .update("What is in my namespace?")
+        .digest("hex"),
+      traceId: "trace-effective-ns",
+      budgetsApplied: undefined,
+      latencyMs: 12,
+    };
+const service = new EngramAccessService({
       config: {
         memoryDir,
         namespacesEnabled: true,
@@ -1400,25 +1422,12 @@ test("access service recall reports the effective snapshot namespace in response
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async () => "ctx",
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: unknown) => void }) => {
+        options?.onSnapshot?.(snapshot);
+        return "ctx";
+      },
       lastRecall: {
-        get: () => ({
-          sessionKey: "user:alpha:job",
-          namespace: "team-alpha",
-          memoryIds: [],
-          resultPaths: [],
-          plannerMode: "minimal",
-          fallbackUsed: false,
-          sourcesUsed: ["memories"],
-          // See the snapshot gate note above — recorded inside this request.
-          recordedAt: new Date(Date.now() + 60_000).toISOString(),
-          queryHash: createHash("sha256")
-            .update("What is in my namespace?")
-            .digest("hex"),
-          traceId: "trace-effective-ns",
-          budgetsApplied: undefined,
-          latencyMs: 12,
-        }),
+        get: () => snapshot,
         getMostRecent: () => null,
       },
       getStorage: async () => storage,
@@ -1505,7 +1514,10 @@ test("access service serializes result paths from the snapshot namespace", async
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async () => "ctx",
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: unknown) => void }) => {
+        options?.onSnapshot?.(snapshot);
+        return "ctx";
+      },
       lastRecall: { get: () => snapshot, getMostRecent: () => snapshot },
       getStorage: async (namespace?: string) => (namespace === "project-x" ? namespaceStorage : globalStorage),
       recallIntrospection: {
@@ -1567,7 +1579,10 @@ test("access service recall count stays aligned with snapshot memory ids when so
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async () => "ctx",
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: unknown) => void }) => {
+        options?.onSnapshot?.(snapshot);
+        return "ctx";
+      },
       lastRecall: { get: () => snapshot, getMostRecent: () => snapshot },
       getStorage: async () => storage,
       recallIntrospection: {
@@ -5340,7 +5355,10 @@ test("recall debug snapshot relativizes absolute internal paths (#2077)", async 
         searchBackend: "qmd",
         qmdEnabled: true,
       },
-      recall: async () => "ctx",
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: unknown) => void }) => {
+        options?.onSnapshot?.(snapshot);
+        return "ctx";
+      },
       lastRecall: { get: () => snapshot, getMostRecent: () => snapshot },
       getStorage: async () => storage,
       recallIntrospection: {

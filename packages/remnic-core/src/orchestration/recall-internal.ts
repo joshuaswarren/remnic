@@ -579,7 +579,8 @@ export class RecallInternalCoordinator {
       if (sessionKey || options.onSnapshot) {
         this.deps.trackRecallBackgroundWrite(
           this.deps.lastRecall.record({
-            sessionKey: sessionKey ?? "", onSnapshot: options.onSnapshot,
+            sessionKey: sessionKey ?? "",
+            ...(options.onSnapshot ? { onSnapshot: options.onSnapshot } : {}),
             query: prompt,
             memoryIds: [],
             namespace: selfNamespace,
@@ -5214,7 +5215,8 @@ export class RecallInternalCoordinator {
       throwIfRecallAborted(options.abortSignal);
       this.deps.trackRecallBackgroundWrite(
         this.deps.lastRecall.record({
-          sessionKey: sessionKey ?? "", onSnapshot: options.onSnapshot,
+          sessionKey: sessionKey ?? "",
+          ...(options.onSnapshot ? { onSnapshot: options.onSnapshot } : {}),
           query: prompt,
           memoryIds: recalledMemoryIds,
           namespace: selfNamespace,
