@@ -757,6 +757,15 @@ export async function ingestRustScraplingLedger(
     // The manifest check comes BEFORE the empty-log skip: a manifest that
     // advertises a head over a deleted/emptied log is a truncated log, not a
     // target with nothing to do.
+    if (target.head_commit_hash !== null && commits.length === 0) {
+      result.errors.push({
+        target: target.name,
+        issues: [
+          `targets.json manifest advertises head r${target.head_rev} (${target.head_commit_hash}) but the log is empty; refusing truncated or stale log`,
+        ],
+      });
+      continue;
+    }
     if (target.head_commit_hash !== null) {
       const logHead = commits[commits.length - 1]!;
       if (

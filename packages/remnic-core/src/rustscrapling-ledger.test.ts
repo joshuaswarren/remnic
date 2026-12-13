@@ -686,3 +686,43 @@ test("whole-second ISO text against an ms-bearing unix value still verifies", as
     await rm(storeDir, { recursive: true, force: true });
   }
 });
+
+test("manifest-advertised head over an empty log records an error instead of throwing", async () => {
+  const storeDir = await mkdtemp(path.join(os.tmpdir(), "rs-ledger-empty-log-"));
+  try {
+    // Empty JSONL, manifest still advertising a head: truncated log.
+    await mkdir(path.join(storeDir, "logs"), { recursive: true });
+    await writeFile(path.join(storeDir, "logs", "emptied.jsonl"), "", "utf8");
+    await writeFile(
+      path.join(storeDir, "targets.json"),
+      JSON.stringify({
+        schema_version: 1,
+        targets: [
+          {
+            name: "emptied",
+            url: "http://127.0.0.1:34237/emptied",
+            selector: null,
+            section: null,
+            created_at_unix_ms: 1700000000000,
+            updated_at_unix_ms: 1700000000000,
+            head_rev: 3,
+            head_commit_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            head_content_hash: null,
+            adaptive_fingerprint: null,
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const ingest = await ingestRustScraplingLedger(new StorageManager(path.join(storeDir, "storage")), {
+      storeDir,
+      targets: ["emptied"],
+      dryRun: true,
+    });
+    assert.equal(ingest.ingested.length, 0);
+    assert.equal(ingest.errors.length, 1);
+    assert.match(ingest.errors[0]?.issues[0] ?? "", /log is empty/);
+  } finally {
+    await rm(storeDir, { recursive: true, force: true });
+  }
+});
