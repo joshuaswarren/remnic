@@ -15,6 +15,7 @@
 import { z } from "zod";
 
 import { defineOperation } from "./access-boundary.js";
+import type { MemorySearchResult } from "./access-memory-search-fanout.js";
 import { memoryStoreRequestSchema, retainedCategoryAlias, type MemoryStoreRequest } from "./access-schema.js";
 import { EngramAccessInputError } from "./access-service.js";
 import { CorrectionContractError } from "./correction/correction-contract.js";
@@ -119,7 +120,7 @@ export interface MemorySearchInput {
 export interface MemorySearchOutput {
   readonly result: {
     readonly query: string;
-    readonly results: ReadonlyArray<{ path: string; score: number; snippet: string }>;
+    readonly results: ReadonlyArray<MemorySearchResult>;
     readonly count: number;
   };
 }
