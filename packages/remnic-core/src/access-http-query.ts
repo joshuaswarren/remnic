@@ -40,10 +40,9 @@ export function optionalNamespaceKindQueryParam(value: string | null): Namespace
 /** Match MCP dispatch: an explicit argument, even a malformed one, prevents injection. */
 export function genericMcpNamespace(
   header: string | string[],
-  args: unknown,
+  hasArgument: boolean,
   explicit: string | undefined,
 ): string {
-  const hasArgument = Object.hasOwn(args ?? {}, "namespace");
   const target = hasArgument ? explicit : header;
   // Node joins repeated custom headers with commas. Reject ambiguous defaults.
   if (!isValidNamespaceValue(target) || (!hasArgument && target.includes(","))) {

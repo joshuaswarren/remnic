@@ -3318,7 +3318,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           : undefined;
       if (namespaceOverride === undefined && header !== undefined && config &&
         resolveNamespaceCapabilities(config).namespaces) {
-        namespaceOverride = genericMcpNamespace(header, toolArgs, mcpExplicitNamespace);
+        namespaceOverride = genericMcpNamespace(header, Object.hasOwn(toolArgs ?? {}, "namespace"), mcpExplicitNamespace);
       }
       enforceNamespaceAllowList(
         tokenCapabilityStore.getStore(),
