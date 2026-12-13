@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v10.0.226] — 2026-12-13
+
 ### Fixed
 
 - Recall can search the readable namespace when an inferred tag only matches records outside that scope.
