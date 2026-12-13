@@ -165,15 +165,26 @@ export async function buildQueryAwarePrefilter(
     rawTemporal,
     recallNamespaces,
   );
-  const tagCandidates = deps.scopeQueryAwarePaths(
+  const scopedTagCandidates = deps.scopeQueryAwarePaths(
     tagSignals.paths,
     recallNamespaces,
   );
+  // Widen only when namespace scoping removed otherwise eligible inferred
+  // hits. Explicit hashtags and archive-only matches keep their empty set.
+  const ignoredInferredTagMiss =
+    scopedTagCandidates?.size === 0 &&
+    extractTagsFromPrompt(prompt).length === 0 &&
+    tagSignals.paths !== null &&
+    tagSignals.paths.size > 0 &&
+    [...tagSignals.paths].every((candidate) =>
+      !isGenericRecallExcludedPath(candidate, deps.config, "qmd"),
+    );
+  const tagCandidates = ignoredInferredTagMiss ? null : scopedTagCandidates;
   const maxCandidates = deps.config.queryAwareIndexingMaxCandidates;
 
   let candidatePaths: Set<string> | null = null;
   let combination: QueryAwarePrefilter["combination"] = "none";
-  let filteredToFullSearch = false;
+  let filteredToFullSearch = ignoredInferredTagMiss && temporalCandidates === null;
 
   if (
     tagSignals.matchedTags.length > 0 &&
