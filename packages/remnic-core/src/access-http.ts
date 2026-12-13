@@ -28,7 +28,7 @@ import {
   respondOfflineSnapshotStream,
 } from "./access-http-offline-stream.js";
 import { peerManifestRevision } from "./reconcile/manifest.js";
-import { nonEmptyQueryParam, optionalNamespaceKindQueryParam, optionalQueryString, positiveIntQueryParam } from "./access-http-query.js";
+import { genericMcpNamespace, nonEmptyQueryParam, optionalNamespaceKindQueryParam, optionalQueryString, positiveIntQueryParam } from "./access-http-query.js";
 import { CorrectionContractError } from "./correction/correction-contract.js";
 import { respondWearablesErrorGlue } from "./wearables/http-glue.js"; import { respondMeetingsList, respondMeetingsGet, respondMeetingsBuild } from "./meetings/http-glue.js"; import { respondLocationStatus, respondLocationCheck, respondLocationSync, respondLocationBackfill, respondLocationDay } from "./location/http-glue.js"; import { respondStandup } from "./standup/http-glue.js"; import { respondDeepRecall } from "./deep-recall-http-glue.js"; import { maybeRespondRecallNavigation } from "./recall-navigation-http-glue.js"; import { maybeRespondMemoryBrowse } from "./memory-browse-http-glue.js";
 import { EngramMcpServer, MCP_SUPPORTED_PROTOCOL_VERSIONS } from "./access-mcp.js";
@@ -65,7 +65,6 @@ import {
   capabilityAllowsOp,
   enforceNamespaceAllowList,
   isCapabilityRestricted,
-  isValidNamespaceValue,
   tokenCapabilityStore,
   type TokenCapabilities,
 } from "./access-token-capabilities.js";
@@ -3311,19 +3310,15 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       && !(toolName === "remnic.memory_search" && allReadableMemorySearchArgs.safeParse(toolArgs).success)) {
       const config = this.service.configRef;
       const header = req.headers["x-engram-namespace"];
-      const hasArgument = toolArgs !== null && typeof toolArgs === "object" && "namespace" in toolArgs;
-      const explicit = hasArgument
-        ? (toolArgs as Record<string, unknown>).namespace
-        : undefined;
       const mcpExplicitNamespace =
-        typeof explicit === "string" && explicit.length > 0 ? explicit : undefined;
+        toolArgs !== null && typeof toolArgs === "object" && !Array.isArray(toolArgs)
+          && typeof (toolArgs as Record<string, unknown>).namespace === "string"
+          && ((toolArgs as Record<string, unknown>).namespace as string).length > 0
+          ? ((toolArgs as Record<string, unknown>).namespace as string)
+          : undefined;
       if (namespaceOverride === undefined && header !== undefined && config &&
         resolveNamespaceCapabilities(config).namespaces) {
-        const target = hasArgument ? explicit : header;
-        if (!isValidNamespaceValue(target) || (!hasArgument && String(target).includes(","))) {
-          throw new EngramAccessInputError("invalid MCP namespace");
-        }
-        namespaceOverride = target;
+        namespaceOverride = genericMcpNamespace(header, toolArgs, mcpExplicitNamespace);
       }
       enforceNamespaceAllowList(
         tokenCapabilityStore.getStore(),
