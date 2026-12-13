@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Generic HTTP MCP clients can use `X-Engram-Namespace` as a per-request default for namespace-aware tools (#3811).
+
 ## [v10.0.226] — 2026-12-13
 
 ### Fixed

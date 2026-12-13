@@ -65,6 +65,7 @@ import {
   capabilityAllowsOp,
   enforceNamespaceAllowList,
   isCapabilityRestricted,
+  isValidNamespaceValue,
   tokenCapabilityStore,
   type TokenCapabilities,
 } from "./access-token-capabilities.js";
@@ -3298,28 +3299,41 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     // allow-list, so a namespace-scoped bearer could reach another tenant via
     // tool args or the adapter `namespaceOverride`. Run the SAME effective-
     // namespace chokepoint the REST surface runs. The effective namespace is
-    // the explicit tool arg, else the adapter override, else the server
-    // default (op.run with no namespace reaches the default tenant). Only
-    // namespace-scoped tools are gated — namespace-agnostic tools (peer/
-    // wearables) stay ungated, matching the REST surface. Fail closed (403)
-    // BEFORE op.run; no-op for unrestricted tokens.
+    // the explicit tool arg, else the adapter override, else (#3811) the
+    // X-Engram-Namespace header for unrecognized generic HTTP clients, else
+    // the server default (op.run with no namespace reaches the default
+    // tenant). Only namespace-scoped tools are gated - namespace-agnostic
+    // tools (peer/wearables) stay ungated, matching the REST surface. Fail
+    // closed (403) BEFORE op.run; no-op for unrestricted tokens. The header
+    // supplies a per-request default only - never a principal or session -
+    // and is honored only when namespaces are enabled and no adapter matched.
     if (request.method === "tools/call" && this.mcpServer.toolAcceptsNamespace(toolName)
       && !(toolName === "remnic.memory_search" && allReadableMemorySearchArgs.safeParse(toolArgs).success)) {
+      const config = this.service.configRef;
+      const header = req.headers["x-engram-namespace"];
+      const hasArgument = toolArgs !== null && typeof toolArgs === "object" && "namespace" in toolArgs;
+      const explicit = hasArgument
+        ? (toolArgs as Record<string, unknown>).namespace
+        : undefined;
       const mcpExplicitNamespace =
-        toolArgs !== null && typeof toolArgs === "object" && !Array.isArray(toolArgs)
-          && typeof (toolArgs as Record<string, unknown>).namespace === "string"
-          && ((toolArgs as Record<string, unknown>).namespace as string).length > 0
-          ? ((toolArgs as Record<string, unknown>).namespace as string)
-          : undefined;
+        typeof explicit === "string" && explicit.length > 0 ? explicit : undefined;
+      if (namespaceOverride === undefined && header !== undefined && config &&
+        resolveNamespaceCapabilities(config).namespaces) {
+        const target = hasArgument ? explicit : header;
+        if (!isValidNamespaceValue(target) || (!hasArgument && String(target).includes(","))) {
+          throw new EngramAccessInputError("invalid MCP namespace");
+        }
+        namespaceOverride = target;
+      }
       enforceNamespaceAllowList(
         tokenCapabilityStore.getStore(),
-        mcpExplicitNamespace ?? requestIdentity.namespace,
-        this.service.configRef?.defaultNamespace,
+        mcpExplicitNamespace ?? namespaceOverride,
+        config?.defaultNamespace,
       );
     }
     const response = await this.mcpServer.handleRequest(request, {
       principalOverride: requestIdentity.principal,
-      namespaceOverride: requestIdentity.namespace,
+      namespaceOverride,
       sessionKeyOverride: requestIdentity.sessionKey,
       sessionId,
       correlationId: mcpCorrelationId,
