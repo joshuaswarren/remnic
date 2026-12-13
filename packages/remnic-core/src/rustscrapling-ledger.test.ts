@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -250,7 +250,7 @@ test("ingestRustScraplingLedger writes verified provenance into StorageManager a
           },
         },
         {
-          fetchedAtIso: "2026-12-12T15:30:00Z",
+          fetchedAtIso: "2026-12-12T15:30:00.000Z",
           fetchedAtUnixMs: 1797089400000,
           selector: "main.release",
           snapshot: {
@@ -327,7 +327,7 @@ test("ingestRustScraplingLedger writes verified provenance into StorageManager a
     );
     assert.equal(
       written.frontmatter.structuredAttributes?.captured_at,
-      "2026-12-12T15:30:00Z",
+      "2026-12-12T15:30:00.000Z",
     );
     assert.equal(written.frontmatter.structuredAttributes?.ledger_rev, "2");
     assert.ok(written.frontmatter.tags.includes("rustscrapling-ledger"));
@@ -441,4 +441,182 @@ test("formatRustScraplingSnapshotContent respects maxBodyChars and buildRustScra
   });
   assert.equal(built.extras.provenance, "unverified");
   assert.equal(built.envelope.structuredAttributes?.section, "overview");
+});
+
+test("symlink escape from the ledger store fails closed", async () => {
+  const storeDir = await createFixtureStore([
+    {
+      target: "escape-spec",
+      url: "http://127.0.0.1:34238/spec",
+      commits: [
+        {
+          fetchedAtIso: "2026-12-12T10:00:00Z",
+          fetchedAtUnixMs: 1797069600000,
+          snapshot: { schema_version: 1, title: "Escape", blocks: [] },
+        },
+      ],
+    },
+  ]);
+  try {
+    const outside = await mkdtemp(path.join(os.tmpdir(), "remnic-rscr-outside-"));
+    const secret = path.join(outside, "secret.json");
+    const secretBytes = Buffer.from(JSON.stringify({
+      schema_version: 1,
+      title: "Stolen",
+      blocks: [{ section_title: "S", text: "outside the store" }],
+    }), "utf8");
+    await writeFile(secret, secretBytes);
+    const hex = parseSha256Hex(sha256Digest(secretBytes));
+    assert.ok(hex);
+    // Symlink the store's object file at the outside secret.
+    await symlink(secret, path.join(storeDir, "objects", `${hex}.json`));
+
+    const tamperedLog = path.join(storeDir, "logs", "escape-spec.jsonl");
+    const lines = (await readFile(tamperedLog, "utf8")).trim().split("\n");
+    const commit = JSON.parse(lines[0]!) as RustScraplingLedgerCommit;
+    commit.content_hash = sha256Digest(secretBytes);
+    await writeFile(tamperedLog, `${JSON.stringify(commit)}\n`, "utf8");
+
+    const verification = await verifyRustScraplingLedgerTarget(storeDir, "escape-spec");
+    assert.equal(verification.verified, false);
+    assert.ok(
+      verification.issues.some((i) => i.includes("outside ledger store")),
+      `expected symlink refusal, got: ${JSON.stringify(verification.issues)}`,
+    );
+
+    const ingest = await ingestRustScraplingLedger(new StorageManager(path.join(storeDir, "storage")), {
+      storeDir,
+      targets: ["escape-spec"],
+      dryRun: true,
+    });
+    assert.equal(ingest.ingested.filter((e) => !e.skippedDuplicate).length, 0);
+    assert.ok(ingest.errors.length > 0);
+  } finally {
+    await rm(storeDir, { recursive: true, force: true });
+  }
+});
+
+test("fetched_at_iso disagreement with the hash-covered unix value is rejected", async () => {
+  const storeDir = await createFixtureStore([
+    {
+      target: "tamper-clock",
+      url: "http://127.0.0.1:34239/spec",
+      commits: [
+        {
+          fetchedAtIso: "2026-12-12T10:00:00Z",
+          fetchedAtUnixMs: 1797069600000,
+          snapshot: { schema_version: 1, title: "Clock", blocks: [] },
+        },
+      ],
+    },
+  ]);
+  try {
+    // fetched_at_iso is NOT covered by the commit hash: rewrite it alone.
+    const logPath = path.join(storeDir, "logs", "tamper-clock.jsonl");
+    const lines = (await readFile(logPath, "utf8")).trim().split("\n");
+    const commit = JSON.parse(lines[0]!) as RustScraplingLedgerCommit;
+    commit.fetched_at_iso = "2020-01-01T00:00:00Z";
+    await writeFile(logPath, `${JSON.stringify(commit)}\n`, "utf8");
+
+    const verification = await verifyRustScraplingLedgerTarget(storeDir, "tamper-clock");
+    assert.equal(verification.verified, false);
+    assert.ok(
+      verification.issues.some((i) => i.includes("does not match hash-covered fetched_at_unix_ms")),
+      `expected timestamp issue, got: ${JSON.stringify(verification.issues)}`,
+    );
+
+    const ingest = await ingestRustScraplingLedger(new StorageManager(path.join(storeDir, "storage")), {
+      storeDir,
+      targets: ["tamper-clock"],
+      dryRun: true,
+    });
+    assert.equal(ingest.ingested.length, 0);
+    assert.ok(
+      ingest.errors.some((e) => e.issues.some((i) => i.includes("fetched_at_iso"))),
+      `expected timestamp rejection, got: ${JSON.stringify(ingest.errors)}`,
+    );
+  } finally {
+    await rm(storeDir, { recursive: true, force: true });
+  }
+});
+
+test("ingested envelope timestamps come from the hash-covered unix value", async () => {
+  const storeDir = await createFixtureStore([
+    {
+      target: "derived-clock",
+      url: "http://127.0.0.1:34240/spec",
+      commits: [
+        {
+          fetchedAtIso: "2026-12-12T10:00:00Z",
+          fetchedAtUnixMs: 1797069600000,
+          snapshot: { schema_version: 1, title: "Derived", blocks: [] },
+        },
+      ],
+    },
+  ]);
+  try {
+    const commitLines = (await readFile(path.join(storeDir, "logs", "derived-clock.jsonl"), "utf8"))
+      .trim()
+      .split("\n");
+    const commit = JSON.parse(commitLines[0]!) as RustScraplingLedgerCommit;
+    const snapshot = JSON.parse(
+      await readFile(
+        path.join(storeDir, "objects", `${parseSha256Hex(commit.content_hash)}.json`),
+        "utf8",
+      ),
+    ) as RustScraplingLedgerSnapshot;
+    const built = buildRustScraplingMemoryWrite(commit, snapshot, { verified: true });
+    assert.equal(built.envelope.validAt, "2026-12-12T10:00:00.000Z");
+        assert.equal(built.extras.sources?.[0]?.observedAt, "2026-12-12T10:00:00.000Z");
+  } finally {
+    await rm(storeDir, { recursive: true, force: true });
+  }
+});
+
+test("truncated log is refused against the targets.json manifest head", async () => {
+  const storeDir = await createFixtureStore([
+    {
+      target: "truncated-log",
+      url: "http://127.0.0.1:34241/spec",
+      commits: [
+        {
+          fetchedAtIso: "2026-12-12T10:00:00Z",
+          fetchedAtUnixMs: 1797069600000,
+          snapshot: { schema_version: 1, title: "One", blocks: [] },
+        },
+        {
+          fetchedAtIso: "2026-12-12T10:05:00Z",
+          fetchedAtUnixMs: 1797069900000,
+          snapshot: { schema_version: 1, title: "Two", blocks: [] },
+        },
+      ],
+    },
+  ]);
+  try {
+    // Drop the final revision; the manifest still advertises r2 as head.
+    const logPath = path.join(storeDir, "logs", "truncated-log.jsonl");
+    const lines = (await readFile(logPath, "utf8")).trim().split("\n");
+    assert.equal(lines.length, 2);
+    await writeFile(logPath, `${lines[0]}\n`, "utf8");
+
+    // The remaining prefix verifies internally — only the manifest catches it.
+    const verification = await verifyRustScraplingLedgerTarget(storeDir, "truncated-log");
+    assert.equal(verification.verified, true);
+
+    for (const verify of [true, false]) {
+      const ingest = await ingestRustScraplingLedger(new StorageManager(path.join(storeDir, "storage")), {
+        storeDir,
+        targets: ["truncated-log"],
+        mode: "all",
+        verify,
+      });
+      assert.equal(ingest.ingested.length, 0);
+      assert.ok(
+        ingest.errors.some((e) => e.issues.some((i) => i.includes("truncated or stale log"))),
+        `verify=${verify}: expected manifest refusal, got: ${JSON.stringify(ingest.errors)}`,
+      );
+    }
+  } finally {
+    await rm(storeDir, { recursive: true, force: true });
+  }
 });

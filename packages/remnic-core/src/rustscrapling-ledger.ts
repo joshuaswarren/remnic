@@ -9,7 +9,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 
 import type { SealedWriteExtras } from "./storage.js";
@@ -195,14 +195,56 @@ function assertSafeTargetName(targetName: string): void {
   }
 }
 
-function resolveInsideDir(rootDir: string, ...segments: string[]): string {
-  const resolvedRoot = path.resolve(rootDir);
+async function resolveInsideDir(rootDir: string, ...segments: string[]): Promise<string> {
+  const resolvedRoot = await realpath(path.resolve(rootDir));
   const candidate = path.resolve(resolvedRoot, ...segments);
   const rel = path.relative(resolvedRoot, candidate);
   if (rel.startsWith("..") || path.isAbsolute(rel)) {
     throw new Error(`Refusing path outside ledger store: ${candidate}`);
   }
-  return candidate;
+  let realCandidate: string;
+  try {
+    realCandidate = await realpath(candidate);
+  } catch (err) {
+    // A missing file is the caller's ordinary error; anything else (ELOOP on a
+    // dangling symlink chain, EACCES) must fail closed rather than be followed.
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") throw err;
+    throw new Error(`Refusing unreadable path inside ledger store: ${candidate}`);
+  }
+  const realRel = path.relative(resolvedRoot, realCandidate);
+  if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+    throw new Error(
+      `Refusing path outside ledger store via symlink: ${candidate} -> ${realCandidate}`,
+    );
+  }
+  return realCandidate;
+}
+
+/**
+ * Validate the ISO capture timestamp against the hash-covered Unix value and
+ * return the Unix milliseconds. `fetched_at_iso` is attacker-controlled ledger
+ * text and is NOT covered by the commit hash; envelope timestamps must be
+ * derived from the hash-covered value instead.
+ */
+function deriveLedgerTimestampMs(commit: RustScraplingLedgerCommit): number {
+  const ms = commit.fetched_at_unix_ms;
+  if (!Number.isSafeInteger(ms)) {
+    throw new Error(
+      `Commit "${commit.target}" r${commit.rev} has non-integer fetched_at_unix_ms: ${String(ms)}`,
+    );
+  }
+  const parsed = Date.parse(commit.fetched_at_iso);
+  if (!Number.isFinite(parsed) || parsed !== ms) {
+    throw new Error(
+      `Commit "${commit.target}" r${commit.rev} fetched_at_iso (${commit.fetched_at_iso}) does not match hash-covered fetched_at_unix_ms (${ms})`,
+    );
+  }
+  return ms;
+}
+
+/** Provenance ISO timestamp derived from the hash-covered Unix value. */
+function ledgerCapturedAt(commit: RustScraplingLedgerCommit): string {
+  return new Date(deriveLedgerTimestampMs(commit)).toISOString();
 }
 
 /**
@@ -242,7 +284,7 @@ export function rustScraplingDedupKey(commit: RustScraplingLedgerCommit): string
 export async function readRustScraplingTargets(
   storeDir: string,
 ): Promise<RustScraplingLedgerTarget[]> {
-  const targetsPath = resolveInsideDir(storeDir, "targets.json");
+  const targetsPath = await resolveInsideDir(storeDir, "targets.json");
   const raw = await readFile(targetsPath, "utf8");
   const parsed: unknown = JSON.parse(raw);
   if (
@@ -263,9 +305,12 @@ export async function readRustScraplingCommitLog(
   targetName: string,
 ): Promise<RustScraplingLedgerCommit[]> {
   assertSafeTargetName(targetName);
-  const logPath = resolveInsideDir(storeDir, "logs", `${targetName}.jsonl`);
+  let logPath: string;
   let raw: string;
   try {
+    // Missing log = target with no commits yet; the realpath containment check
+    // and the read must share one ENOENT path so absence stays ordinary.
+    logPath = await resolveInsideDir(storeDir, "logs", `${targetName}.jsonl`);
     raw = await readFile(logPath, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
@@ -295,7 +340,7 @@ export async function readRustScraplingSnapshot(
   if (!hex) {
     throw new Error(`Invalid content_hash format: ${JSON.stringify(contentHash)}`);
   }
-  const objectPath = resolveInsideDir(storeDir, "objects", `${hex}.json`);
+  const objectPath = await resolveInsideDir(storeDir, "objects", `${hex}.json`);
   const rawBytes = await readFile(objectPath);
   if (verifyHash) {
     const actual = sha256Digest(rawBytes);
@@ -376,6 +421,17 @@ export async function verifyRustScraplingLedgerTarget(
         `Commit rev=${commit.rev} commit_hash mismatch: stored ${commit.commit_hash}, computed ${recomputedCommitHash}`,
       );
     }
+    // fetched_at_iso is NOT covered by the commit hash; only the Unix value is.
+    // Flag disagreement so tampered ISO text cannot slip through verification.
+    const parsedIso = Date.parse(commit.fetched_at_iso);
+    if (
+      !Number.isFinite(parsedIso) ||
+      parsedIso !== commit.fetched_at_unix_ms
+    ) {
+      issues.push(
+        `Commit rev=${commit.rev} fetched_at_iso (${commit.fetched_at_iso}) does not match hash-covered fetched_at_unix_ms (${commit.fetched_at_unix_ms})`,
+      );
+    }
     const hex = parseSha256Hex(commit.content_hash);
     if (!hex) {
       issues.push(
@@ -383,7 +439,7 @@ export async function verifyRustScraplingLedgerTarget(
       );
     } else {
       try {
-        const objectPath = resolveInsideDir(storeDir, "objects", `${hex}.json`);
+        const objectPath = await resolveInsideDir(storeDir, "objects", `${hex}.json`);
         const rawBytes = await readFile(objectPath);
         const actualHash = sha256Digest(rawBytes);
         if (actualHash !== commit.content_hash) {
@@ -432,7 +488,7 @@ export function formatRustScraplingSnapshotContent(
     `# ${title}`,
     "",
     `- Source URL: ${commit.final_url || commit.url}`,
-    `- Captured At: ${commit.fetched_at_iso}`,
+    `- Captured At: ${ledgerCapturedAt(commit)}`,
     `- Ledger Target: ${commit.target} (rev ${commit.rev})`,
     `- Content SHA-256: ${commit.content_hash}`,
     `- Commit SHA-256: ${commit.commit_hash}`,
@@ -520,7 +576,7 @@ export function buildRustScraplingMemoryWrite(
 
   const sourceSpan: ProvenanceSource = {
     sessionKey: `${RUSTSCRAPLING_LEDGER_CONNECTOR}:${commit.target}:r${commit.rev}`,
-    observedAt: commit.fetched_at_iso,
+    observedAt: ledgerCapturedAt(commit),
     quote,
   };
 
@@ -537,7 +593,7 @@ export function buildRustScraplingMemoryWrite(
     content_hash: commit.content_hash,
     commit_hash: commit.commit_hash,
     raw_html_hash: commit.raw_html_hash,
-    captured_at: commit.fetched_at_iso,
+    captured_at: ledgerCapturedAt(commit),
     ledger_target: commit.target,
     ledger_rev: String(commit.rev),
     fetch_tier: commit.fetch_tier,
@@ -563,7 +619,7 @@ export function buildRustScraplingMemoryWrite(
       confidence: options.confidence ?? 0.85,
       tags: Array.from(tagSet),
       entityRef: options.entityRef,
-      validAt: commit.fetched_at_iso,
+      validAt: ledgerCapturedAt(commit),
       structuredAttributes,
       sourceConnector: RUSTSCRAPLING_LEDGER_CONNECTOR,
       sourceReason: `RustScrapling ledger ${commit.target} rev ${commit.rev}`,
@@ -573,7 +629,7 @@ export function buildRustScraplingMemoryWrite(
   );
 
   const extras: SealedWriteExtras = {
-    observedAt: commit.fetched_at_iso,
+    observedAt: ledgerCapturedAt(commit),
     provenance: verified ? "verified" : "unverified",
     sources: [sourceSpan],
     contentHashSource: rustScraplingDedupKey(commit),
@@ -654,9 +710,37 @@ export async function ingestRustScraplingLedger(
       continue;
     }
 
+    // The manifest advertises the log head; a log that lost its final revision
+    // (truncation, partial compaction) must fail closed even though the
+    // remaining prefix verifies internally.
+    if (target.head_commit_hash !== null) {
+      const logHead = commits[commits.length - 1]!;
+      if (
+        logHead.commit_hash !== target.head_commit_hash ||
+        logHead.rev !== target.head_rev
+      ) {
+        result.errors.push({
+          target: target.name,
+          issues: [
+            `Log head r${logHead.rev} (${logHead.commit_hash}) does not match targets.json manifest head r${target.head_rev} (${target.head_commit_hash}); refusing truncated or stale log`,
+          ],
+        });
+        continue;
+      }
+    }
+
     const toIngest = mode === "all" ? commits : [commits[commits.length - 1]!];
 
     for (const commit of toIngest) {
+      try {
+        deriveLedgerTimestampMs(commit);
+      } catch (err) {
+        result.errors.push({
+          target: target.name,
+          issues: [err instanceof Error ? err.message : String(err)],
+        });
+        continue;
+      }
       const dedupKey = rustScraplingDedupKey(commit);
       const alreadyInStorage =
         category === "fact" && typeof storage.hasFactContentHash === "function"
@@ -670,7 +754,7 @@ export async function ingestRustScraplingLedger(
           finalUrl: commit.final_url,
           contentHash: commit.content_hash,
           commitHash: commit.commit_hash,
-          capturedAt: commit.fetched_at_iso,
+          capturedAt: ledgerCapturedAt(commit),
           skippedDuplicate: true,
         });
         continue;
@@ -709,7 +793,7 @@ export async function ingestRustScraplingLedger(
           finalUrl: commit.final_url,
           contentHash: commit.content_hash,
           commitHash: commit.commit_hash,
-          capturedAt: commit.fetched_at_iso,
+          capturedAt: ledgerCapturedAt(commit),
           skippedDuplicate: false,
         });
         continue;
@@ -727,7 +811,7 @@ export async function ingestRustScraplingLedger(
         finalUrl: commit.final_url,
         contentHash: commit.content_hash,
         commitHash: commit.commit_hash,
-        capturedAt: commit.fetched_at_iso,
+        capturedAt: ledgerCapturedAt(commit),
         memoryId: written.id,
         skippedDuplicate: false,
       });
