@@ -22,6 +22,9 @@ import {
 } from "./write-envelope.js";
 
 export const RUSTSCRAPLING_LEDGER_CONNECTOR = "rustscrapling-ledger";
+// JS Date's representable range; a timestamp outside it RangeErrors on
+// toISOString even though it is a perfectly good safe integer.
+const MAX_DATE_MS = 8_640_000_000_000_000;
 export const DEFAULT_RUSTSCRAPLING_MAX_BODY_CHARS = 8_000;
 const MAX_PROVENANCE_QUOTE_CHARS = 240;
 const SHA256_PREFIX = "sha256:";
@@ -229,9 +232,9 @@ async function resolveInsideDir(rootDir: string, ...segments: string[]): Promise
  */
 function deriveLedgerTimestampMs(commit: RustScraplingLedgerCommit): number {
   const ms = commit.fetched_at_unix_ms;
-  if (!Number.isSafeInteger(ms)) {
+  if (!Number.isSafeInteger(ms) || ms < -MAX_DATE_MS || ms > MAX_DATE_MS) {
     throw new Error(
-      `Commit "${commit.target}" r${commit.rev} has non-integer fetched_at_unix_ms: ${String(ms)}`,
+      `Commit "${commit.target}" r${commit.rev} has out-of-range fetched_at_unix_ms: ${String(ms)}`,
     );
   }
   const parsed = Date.parse(commit.fetched_at_iso);
@@ -525,6 +528,15 @@ export async function verifyRustScraplingLedgerTarget(
     ) {
       issues.push(
         `Commit rev=${commit.rev} fetched_at_iso (${commit.fetched_at_iso}) does not match hash-covered fetched_at_unix_ms (${commit.fetched_at_unix_ms})`,
+      );
+    } else if (
+      commit.fetched_at_unix_ms < -MAX_DATE_MS ||
+      commit.fetched_at_unix_ms > MAX_DATE_MS
+    ) {
+      // Reachable only for integral, ISO-agreeing values: the record is
+      // internally consistent but its timestamp cannot render as a Date.
+      issues.push(
+        `Commit rev=${commit.rev} fetched_at_unix_ms (${commit.fetched_at_unix_ms}) is outside the JS Date range`,
       );
     }
     const hex = parseSha256Hex(commit.content_hash);

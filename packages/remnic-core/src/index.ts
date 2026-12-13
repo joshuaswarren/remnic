@@ -1449,16 +1449,7 @@ export {
 
 export { CODING_GRAPH_ENGINE_VERSION, TIER_1_LANGUAGES } from "./coding/coding-graph-types.js";
 
-export type {
-  CodingGraphEngine,
-  CodingGraphErrorCode,
-  CodingGraphLanguage,
-  CreateCodingGraphEngineOptions,
-  FileIR,
-  ParseFileInput,
-  ParseResult,
-  SymbolIR,
-} from "./coding/coding-graph-types.js";
+export type { CodingGraphEngine, CodingGraphErrorCode, CodingGraphLanguage, CreateCodingGraphEngineOptions, FileIR, ParseFileInput, ParseResult, SymbolIR } from "./coding/coding-graph-types.js";
 export type { ResolvedScopeProfilePlan } from "./namespaces/scope-profiles.js";
 export * from "./maintenance/atomic-file.js";
 

@@ -833,3 +833,77 @@ test("envelope salvage notes surface as ingestion errors instead of silent parti
     await rm(storeDir, { recursive: true, force: true });
   }
 });
+
+test("unix ms one past the JS Date max records an issue instead of RangeErroring", async () => {
+  // wB4's vector: 8640000000000001 pairs with the max-second ISO text under
+  // the whole-second rule, so the ISO agreement check alone would pass and
+  // the crash would surface later as a toISOString RangeError.
+  const storeDir = await createFixtureStore([
+    {
+      target: "date-overflow",
+      url: "http://127.0.0.1:34243/spec",
+      commits: [
+        {
+          fetchedAtIso: new Date(8_640_000_000_000_000).toISOString(),
+          fetchedAtUnixMs: 8_640_000_000_000_001,
+          snapshot: { schema_version: 1, title: "Overflow", blocks: [] },
+        },
+      ],
+    },
+  ]);
+  try {
+    const verification = await verifyRustScraplingLedgerTarget(storeDir, "date-overflow");
+    assert.equal(verification.verified, false);
+    assert.ok(
+      verification.issues.some((i) => /outside the JS Date range/.test(i)),
+      `expected a Date-range issue, got: ${JSON.stringify(verification.issues)}`,
+    );
+    const ingest = await ingestRustScraplingLedger(new StorageManager(path.join(storeDir, "storage")), {
+      storeDir,
+      targets: ["date-overflow"],
+      dryRun: true,
+    });
+    assert.equal(ingest.ingested.length, 0);
+    assert.ok(
+      ingest.errors.some((e) => e.issues.some((i) => /outside the JS Date range/.test(i))),
+      `expected the ingest error, got: ${JSON.stringify(ingest.errors)}`,
+    );
+  } finally {
+    await rm(storeDir, { recursive: true, force: true });
+  }
+});
+
+test("unix ms exactly at the JS Date max verifies but fails write prep with a clear error, not a crash", async () => {
+  const storeDir = await createFixtureStore([
+    {
+      target: "date-boundary",
+      url: "http://127.0.0.1:34244/spec",
+      commits: [
+        {
+          fetchedAtIso: new Date(8_640_000_000_000_000).toISOString(),
+          fetchedAtUnixMs: 8_640_000_000_000_000,
+          snapshot: { schema_version: 1, title: "Boundary", blocks: [] },
+        },
+      ],
+    },
+  ]);
+  try {
+    const verification = await verifyRustScraplingLedgerTarget(storeDir, "date-boundary");
+    assert.equal(verification.verified, true);
+    const ingest = await ingestRustScraplingLedger(new StorageManager(path.join(storeDir, "storage")), {
+      storeDir,
+      targets: ["date-boundary"],
+      dryRun: true,
+    });
+    // The envelope layer refuses the far-future ISO (offset beyond ±14:00),
+    // so the boundary record fails at write prep — recorded, never thrown.
+    assert.equal(ingest.errors.length, 1);
+    assert.ok(
+      ingest.errors.some((e) => e.issues.some((i) => /validAt is not a valid ISO 8601/.test(i))),
+      `expected the write-prep error, got: ${JSON.stringify(ingest.errors)}`,
+    );
+    assert.equal(ingest.ingested.length, 0);
+  } finally {
+    await rm(storeDir, { recursive: true, force: true });
+  }
+});
