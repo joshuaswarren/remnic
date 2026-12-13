@@ -14,13 +14,22 @@ function searchDeps(namespacesEnabled: boolean): ScopedMemorySearchDeps {
     filterPrivate: async (results) => results.filter(({ path }) => path !== "facts/private.md"),
     authorizeFlatCorpus: () => {},
     authorizeNamespaces: async () => ["orchard", "signal"],
-    searchAcrossNamespaces: async () => [
-      { ...hit, namespace: "orchard" },
-      { ...hit, path: "facts/second.md", namespace: "signal" },
-      { ...hit, path: "facts/private.md", namespace: "signal" },
-    ],
-    searchGlobal: async () => [hit],
-    search: async () => [hit],
+    searchAcrossNamespaces: async (params: { query: string; maxResults?: number }) => {
+      assert.equal(params.query, "canary");
+      return [
+        { ...hit, namespace: "orchard" },
+        { ...hit, path: "facts/second.md", namespace: "signal" },
+        { ...hit, path: "facts/private.md", namespace: "signal" },
+      ];
+    },
+    searchGlobal: async (query: string) => {
+      assert.equal(query, "canary");
+      return [hit];
+    },
+    search: async (query: string) => {
+      assert.equal(query, "canary");
+      return [hit];
+    },
   };
 }
 
