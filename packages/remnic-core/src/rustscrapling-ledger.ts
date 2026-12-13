@@ -1,0 +1,738 @@
+/**
+ * RustScrapling (`rscr ledger`) SHA-256 web-provenance ingestion bridge.
+ *
+ * Reads a RustScrapling v0.2+ semantic web-git ledger store (`targets.json`,
+ * `logs/<target>.jsonl`, `objects/<sha256>.json`), cryptographically verifies
+ * SHA-256 content hashes, commit hashes, and parent-chain integrity before
+ * writing verified web snapshots into Remnic storage with full URL, SHA-256
+ * hash, and ISO-8601 capture timestamp provenance.
+ */
+
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+
+import type { SealedWriteExtras } from "./storage.js";
+import type { MemoryCategory, ProvenanceSource } from "./types.js";
+import {
+  composeMemoryEnvelope,
+  type SealedMemoryEnvelope,
+  type WriteContext,
+} from "./write-envelope.js";
+
+export const RUSTSCRAPLING_LEDGER_CONNECTOR = "rustscrapling-ledger";
+export const DEFAULT_RUSTSCRAPLING_MAX_BODY_CHARS = 8_000;
+const MAX_PROVENANCE_QUOTE_CHARS = 240;
+const SHA256_PREFIX = "sha256:";
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SAFE_TARGET_NAME_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+export interface RustScraplingLedgerTarget {
+  name: string;
+  url: string;
+  selector: string | null;
+  section: string | null;
+  created_at_unix_ms: number;
+  updated_at_unix_ms: number;
+  head_rev: number;
+  head_commit_hash: string | null;
+  head_content_hash: string | null;
+  adaptive_fingerprint?: string | null;
+}
+
+export interface RustScraplingLedgerCommitSummary {
+  headings: number;
+  blocks: number;
+  tables: number;
+}
+
+export interface RustScraplingLedgerCommit {
+  schema_version: number;
+  rev: number;
+  target: string;
+  url: string;
+  final_url: string;
+  parent_hash: string | null;
+  content_hash: string;
+  raw_html_hash: string;
+  commit_hash: string;
+  fetched_at_unix_ms: number;
+  fetched_at_iso: string;
+  http_status: number;
+  fetch_tier: string;
+  selector: string | null;
+  section: string | null;
+  selector_status: string;
+  healed: boolean;
+  heal_score?: number | null;
+  heal_confidence?: number | null;
+  relocated_dom_path?: string | null;
+  summary?: RustScraplingLedgerCommitSummary;
+}
+
+export interface RustScraplingLedgerHeading {
+  level: number;
+  id?: string;
+  title: string;
+}
+
+export interface RustScraplingLedgerBlock {
+  section_id?: string | null;
+  section_title?: string | null;
+  text: string;
+  block_hash?: string;
+}
+
+export interface RustScraplingLedgerTable {
+  caption?: string | null;
+  headers?: string[];
+  rows?: string[][];
+}
+
+export interface RustScraplingLedgerSnapshot {
+  schema_version: number;
+  title?: string | null;
+  headings?: RustScraplingLedgerHeading[];
+  blocks?: RustScraplingLedgerBlock[];
+  tables?: RustScraplingLedgerTable[];
+}
+
+export interface RustScraplingLedgerVerificationResult {
+  target: string;
+  verified: boolean;
+  checkedCommits: number;
+  headRev: number;
+  headCommitHash: string | null;
+  issues: string[];
+  commits: RustScraplingLedgerCommit[];
+}
+
+export interface RustScraplingLedgerStorageAdapter {
+  writeSealedMemory(
+    envelope: SealedMemoryEnvelope,
+    extras?: SealedWriteExtras,
+  ): Promise<{ id: string }>;
+  hasFactContentHash?(content: string): Promise<boolean>;
+}
+
+export interface RustScraplingLedgerIngestOptions {
+  /** Root directory of the `rscr ledger` store (`targets.json`, `logs/`, `objects/`). */
+  storeDir: string;
+  /** Optional target names or URLs to ingest. Defaults to all targets in `targets.json`. */
+  targets?: string[];
+  /** Remnic memory category for ingested snapshots. Defaults to `"fact"`. */
+  category?: MemoryCategory;
+  /** Confidence score attached to ingested memories. Defaults to `0.85`. */
+  confidence?: number;
+  /** Additional tags appended alongside `"rustscrapling-ledger"` and `"web-provenance"`. */
+  tags?: string[];
+  /** Optional entity reference attached to written memories. */
+  entityRef?: string;
+  /**
+   * Cryptographically verify SHA-256 content hashes, commit hashes, and parent
+   * chain integrity before ingesting. Defaults to `true` (fail-closed).
+   */
+  verify?: boolean;
+  /** Ingest only the latest commit per target (`"head"`, default) or every commit (`"all"`). */
+  mode?: "head" | "all";
+  /** Maximum characters for the formatted memory body. Defaults to `8000`. */
+  maxBodyChars?: number;
+  /** Verify and compute planned ingestions without writing to storage. */
+  dryRun?: boolean;
+}
+
+export interface RustScraplingLedgerIngestedEntry {
+  target: string;
+  rev: number;
+  url: string;
+  finalUrl: string;
+  contentHash: string;
+  commitHash: string;
+  capturedAt: string;
+  memoryId?: string;
+  skippedDuplicate: boolean;
+}
+
+export interface RustScraplingLedgerSkippedEntry {
+  target: string;
+  rev?: number;
+  reason: string;
+}
+
+export interface RustScraplingLedgerErrorEntry {
+  target: string;
+  issues: string[];
+}
+
+export interface RustScraplingLedgerIngestResult {
+  ingested: RustScraplingLedgerIngestedEntry[];
+  skipped: RustScraplingLedgerSkippedEntry[];
+  errors: RustScraplingLedgerErrorEntry[];
+}
+
+export function sha256Digest(input: Uint8Array | string): string {
+  return `${SHA256_PREFIX}${createHash("sha256").update(input).digest("hex")}`;
+}
+
+/**
+ * Extract the validated 64-char lowercase hex digest from a `sha256:<hex>` string.
+ * Returns `null` for malformed hashes so callers cannot traverse paths.
+ */
+export function parseSha256Hex(digest: string): string | null {
+  if (!digest.startsWith(SHA256_PREFIX)) return null;
+  const hex = digest.slice(SHA256_PREFIX.length);
+  return SHA256_HEX_RE.test(hex) ? hex : null;
+}
+
+function assertSafeTargetName(targetName: string): void {
+  if (
+    !SAFE_TARGET_NAME_RE.test(targetName) ||
+    targetName === "." ||
+    targetName === ".." ||
+    targetName.includes("..")
+  ) {
+    throw new Error(`Invalid RustScrapling ledger target name: ${JSON.stringify(targetName)}`);
+  }
+}
+
+function resolveInsideDir(rootDir: string, ...segments: string[]): string {
+  const resolvedRoot = path.resolve(rootDir);
+  const candidate = path.resolve(resolvedRoot, ...segments);
+  const rel = path.relative(resolvedRoot, candidate);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Refusing path outside ledger store: ${candidate}`);
+  }
+  return candidate;
+}
+
+/**
+ * Compute the exact `sha256:<hex>` commit hash produced by RustScrapling v0.2.0
+ * (`SnapshotCommit::compute_commit_hash`), preserving the canonical 14-field order.
+ */
+export function computeRustScraplingCommitHash(commit: RustScraplingLedgerCommit): string {
+  const payload = {
+    rev: commit.rev,
+    target: commit.target,
+    url: commit.url,
+    final_url: commit.final_url,
+    parent_hash: commit.parent_hash,
+    content_hash: commit.content_hash,
+    raw_html_hash: commit.raw_html_hash,
+    fetched_at_unix_ms: commit.fetched_at_unix_ms,
+    http_status: commit.http_status,
+    fetch_tier: commit.fetch_tier,
+    selector: commit.selector,
+    section: commit.section,
+    selector_status: commit.selector_status,
+    healed: commit.healed,
+  };
+  return sha256Digest(Buffer.from(JSON.stringify(payload), "utf8"));
+}
+
+/**
+ * Deterministic deduplication key for a verified RustScrapling ledger commit.
+ */
+export function rustScraplingDedupKey(commit: RustScraplingLedgerCommit): string {
+  return `${RUSTSCRAPLING_LEDGER_CONNECTOR}:${commit.target}:${commit.commit_hash}`;
+}
+
+/**
+ * Load all watched targets from `<storeDir>/targets.json`.
+ */
+export async function readRustScraplingTargets(
+  storeDir: string,
+): Promise<RustScraplingLedgerTarget[]> {
+  const targetsPath = resolveInsideDir(storeDir, "targets.json");
+  const raw = await readFile(targetsPath, "utf8");
+  const parsed: unknown = JSON.parse(raw);
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    !Array.isArray((parsed as { targets?: unknown }).targets)
+  ) {
+    throw new Error(`Malformed RustScrapling targets.json at ${targetsPath}`);
+  }
+  return (parsed as { targets: RustScraplingLedgerTarget[] }).targets;
+}
+
+/**
+ * Read the JSONL commit log for a single target from `<storeDir>/logs/<target>.jsonl`.
+ */
+export async function readRustScraplingCommitLog(
+  storeDir: string,
+  targetName: string,
+): Promise<RustScraplingLedgerCommit[]> {
+  assertSafeTargetName(targetName);
+  const logPath = resolveInsideDir(storeDir, "logs", `${targetName}.jsonl`);
+  let raw: string;
+  try {
+    raw = await readFile(logPath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return [];
+    }
+    throw err;
+  }
+  const commits: RustScraplingLedgerCommit[] = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    commits.push(JSON.parse(trimmed) as RustScraplingLedgerCommit);
+  }
+  return commits;
+}
+
+/**
+ * Read a semantic snapshot object from `<storeDir>/objects/<hex>.json`,
+ * optionally verifying that its raw bytes hash to `contentHash`.
+ */
+export async function readRustScraplingSnapshot(
+  storeDir: string,
+  contentHash: string,
+  verifyHash = true,
+): Promise<RustScraplingLedgerSnapshot> {
+  const hex = parseSha256Hex(contentHash);
+  if (!hex) {
+    throw new Error(`Invalid content_hash format: ${JSON.stringify(contentHash)}`);
+  }
+  const objectPath = resolveInsideDir(storeDir, "objects", `${hex}.json`);
+  const rawBytes = await readFile(objectPath);
+  if (verifyHash) {
+    const actual = sha256Digest(rawBytes);
+    if (actual !== contentHash) {
+      throw new Error(
+        `SHA-256 content_hash mismatch for ${objectPath}: expected ${contentHash}, got ${actual}`,
+      );
+    }
+  }
+  return JSON.parse(rawBytes.toString("utf8")) as RustScraplingLedgerSnapshot;
+}
+
+/**
+ * Verify every commit in `<storeDir>/logs/<target>.jsonl`:
+ *  1. Sequential revision numbering (`1..N`)
+ *  2. Parent hash chain (`null` for rev 1, `prev.commit_hash` thereafter)
+ *  3. Commit SHA-256 recomputation (`computeRustScraplingCommitHash`)
+ *  4. Presence and SHA-256 integrity of `<storeDir>/objects/<content_hash_hex>.json`
+ */
+export async function verifyRustScraplingLedgerTarget(
+  storeDir: string,
+  targetName: string,
+): Promise<RustScraplingLedgerVerificationResult> {
+  const issues: string[] = [];
+  try {
+    assertSafeTargetName(targetName);
+  } catch (err) {
+    return {
+      target: targetName,
+      verified: false,
+      checkedCommits: 0,
+      headRev: 0,
+      headCommitHash: null,
+      issues: [err instanceof Error ? err.message : String(err)],
+      commits: [],
+    };
+  }
+
+  let commits: RustScraplingLedgerCommit[];
+  try {
+    commits = await readRustScraplingCommitLog(storeDir, targetName);
+  } catch (err) {
+    return {
+      target: targetName,
+      verified: false,
+      checkedCommits: 0,
+      headRev: 0,
+      headCommitHash: null,
+      issues: [
+        `Failed to parse commit log for "${targetName}": ${err instanceof Error ? err.message : String(err)}`,
+      ],
+      commits: [],
+    };
+  }
+
+  let expectedParent: string | null = null;
+  for (let i = 0; i < commits.length; i++) {
+    const commit = commits[i]!;
+    const expectedRev = i + 1;
+    if (commit.rev !== expectedRev) {
+      issues.push(
+        `Commit index ${i} has rev=${commit.rev}, expected rev=${expectedRev}`,
+      );
+    }
+    if (commit.target !== targetName) {
+      issues.push(
+        `Commit rev=${commit.rev} target="${commit.target}" does not match log target "${targetName}"`,
+      );
+    }
+    if (commit.parent_hash !== expectedParent) {
+      issues.push(
+        `Commit rev=${commit.rev} parent_hash=${String(commit.parent_hash)}, expected ${String(expectedParent)}`,
+      );
+    }
+    const recomputedCommitHash = computeRustScraplingCommitHash(commit);
+    if (commit.commit_hash !== recomputedCommitHash) {
+      issues.push(
+        `Commit rev=${commit.rev} commit_hash mismatch: stored ${commit.commit_hash}, computed ${recomputedCommitHash}`,
+      );
+    }
+    const hex = parseSha256Hex(commit.content_hash);
+    if (!hex) {
+      issues.push(
+        `Commit rev=${commit.rev} has invalid content_hash format: ${commit.content_hash}`,
+      );
+    } else {
+      try {
+        const objectPath = resolveInsideDir(storeDir, "objects", `${hex}.json`);
+        const rawBytes = await readFile(objectPath);
+        const actualHash = sha256Digest(rawBytes);
+        if (actualHash !== commit.content_hash) {
+          issues.push(
+            `Commit rev=${commit.rev} content object hash mismatch: expected ${commit.content_hash}, got ${actualHash}`,
+          );
+        }
+      } catch (err) {
+        issues.push(
+          `Commit rev=${commit.rev} missing or unreadable content object for ${commit.content_hash}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    expectedParent = commit.commit_hash;
+  }
+
+  const head = commits[commits.length - 1];
+  return {
+    target: targetName,
+    verified: issues.length === 0,
+    checkedCommits: commits.length,
+    headRev: head?.rev ?? 0,
+    headCommitHash: head?.commit_hash ?? null,
+    issues,
+    commits,
+  };
+}
+
+function truncateText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 1) return text.slice(0, Math.max(0, maxChars));
+  return `${text.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+/**
+ * Format a verified RustScrapling ledger commit and snapshot into a concise
+ * Markdown memory body carrying explicit source URL, SHA-256, and timestamp provenance.
+ */
+export function formatRustScraplingSnapshotContent(
+  commit: RustScraplingLedgerCommit,
+  snapshot: RustScraplingLedgerSnapshot,
+  maxBodyChars = DEFAULT_RUSTSCRAPLING_MAX_BODY_CHARS,
+): string {
+  const title = snapshot.title?.trim() || commit.target;
+  const lines: string[] = [
+    `# ${title}`,
+    "",
+    `- Source URL: ${commit.final_url || commit.url}`,
+    `- Captured At: ${commit.fetched_at_iso}`,
+    `- Ledger Target: ${commit.target} (rev ${commit.rev})`,
+    `- Content SHA-256: ${commit.content_hash}`,
+    `- Commit SHA-256: ${commit.commit_hash}`,
+  ];
+  if (commit.selector) {
+    lines.push(`- Selector: ${commit.selector} (${commit.selector_status})`);
+  }
+  if (commit.section) {
+    lines.push(`- Section: ${commit.section}`);
+  }
+
+  const blocks = snapshot.blocks ?? [];
+  if (blocks.length > 0) {
+    lines.push("");
+    let lastSection = "";
+    for (const block of blocks) {
+      const text = block.text.trim();
+      if (text.length === 0) continue;
+      const section = block.section_title?.trim() ?? "";
+      if (section && section !== lastSection && section !== title) {
+        lines.push(`## ${section}`, "");
+        lastSection = section;
+      }
+      lines.push(text, "");
+    }
+  } else if (snapshot.headings && snapshot.headings.length > 0) {
+    lines.push("");
+    for (const heading of snapshot.headings) {
+      const headingTitle = heading.title.trim();
+      if (headingTitle.length > 0) {
+        lines.push(`- ${headingTitle}`);
+      }
+    }
+  }
+
+  const tables = snapshot.tables ?? [];
+  for (const table of tables) {
+    const headers = table.headers ?? [];
+    const rows = table.rows ?? [];
+    if (headers.length === 0 && rows.length === 0) continue;
+    lines.push("");
+    if (table.caption?.trim()) {
+      lines.push(`### ${table.caption.trim()}`, "");
+    }
+    if (headers.length > 0) {
+      lines.push(`| ${headers.join(" | ")} |`);
+      lines.push(`| ${headers.map(() => "---").join(" | ")} |`);
+    }
+    for (const row of rows) {
+      lines.push(`| ${row.join(" | ")} |`);
+    }
+  }
+
+  return truncateText(lines.join("\n").trim(), maxBodyChars);
+}
+
+/**
+ * Build the sealed `writeSealedMemory` payload (`envelope` + `extras`) for a
+ * single RustScrapling ledger commit and snapshot.
+ */
+export function buildRustScraplingMemoryWrite(
+  commit: RustScraplingLedgerCommit,
+  snapshot: RustScraplingLedgerSnapshot,
+  options: {
+    category?: MemoryCategory;
+    confidence?: number;
+    tags?: string[];
+    entityRef?: string;
+    verified?: boolean;
+    maxBodyChars?: number;
+  } = {},
+): {
+  envelope: SealedMemoryEnvelope;
+  extras: SealedWriteExtras;
+} {
+  const category: MemoryCategory = options.category ?? "fact";
+  const verified = options.verified ?? true;
+  const maxBodyChars = options.maxBodyChars ?? DEFAULT_RUSTSCRAPLING_MAX_BODY_CHARS;
+  const content = formatRustScraplingSnapshotContent(commit, snapshot, maxBodyChars);
+  const firstQuoteRaw =
+    snapshot.blocks?.find((b) => b.text.trim().length > 0)?.text.trim() ??
+    snapshot.title?.trim() ??
+    commit.url;
+  const quote = truncateText(firstQuoteRaw, MAX_PROVENANCE_QUOTE_CHARS);
+
+  const sourceSpan: ProvenanceSource = {
+    sessionKey: `${RUSTSCRAPLING_LEDGER_CONNECTOR}:${commit.target}:r${commit.rev}`,
+    observedAt: commit.fetched_at_iso,
+    quote,
+  };
+
+  const tagSet = new Set<string>([
+    RUSTSCRAPLING_LEDGER_CONNECTOR,
+    "web-provenance",
+    `target:${commit.target}`,
+    ...(options.tags ?? []),
+  ]);
+
+  const structuredAttributes: Record<string, string> = {
+    source_url: commit.url,
+    final_url: commit.final_url,
+    content_hash: commit.content_hash,
+    commit_hash: commit.commit_hash,
+    raw_html_hash: commit.raw_html_hash,
+    captured_at: commit.fetched_at_iso,
+    ledger_target: commit.target,
+    ledger_rev: String(commit.rev),
+    fetch_tier: commit.fetch_tier,
+    http_status: String(commit.http_status),
+  };
+  if (commit.parent_hash) {
+    structuredAttributes.parent_hash = commit.parent_hash;
+  }
+  if (commit.selector) {
+    structuredAttributes.selector = commit.selector;
+  }
+  if (commit.section) {
+    structuredAttributes.section = commit.section;
+  }
+
+  const writeCtx: WriteContext = {
+    source: RUSTSCRAPLING_LEDGER_CONNECTOR,
+  };
+  const envelope = composeMemoryEnvelope(
+    {
+      content,
+      category,
+      confidence: options.confidence ?? 0.85,
+      tags: Array.from(tagSet),
+      entityRef: options.entityRef,
+      validAt: commit.fetched_at_iso,
+      structuredAttributes,
+      sourceConnector: RUSTSCRAPLING_LEDGER_CONNECTOR,
+      sourceReason: `RustScrapling ledger ${commit.target} rev ${commit.rev}`,
+    },
+    writeCtx,
+    { salvage: true },
+  );
+
+  const extras: SealedWriteExtras = {
+    observedAt: commit.fetched_at_iso,
+    provenance: verified ? "verified" : "unverified",
+    sources: [sourceSpan],
+    contentHashSource: rustScraplingDedupKey(commit),
+  };
+
+  return { envelope, extras };
+}
+
+/**
+ * Verify and ingest RustScrapling ledger snapshots into Remnic storage.
+ *
+ * Fail-closed by default (`verify: true`): targets with hash mismatches,
+ * broken parent chains, or missing objects are skipped and reported in `errors`.
+ * Re-running against an already-ingested commit is idempotent when `category`
+ * is `"fact"` (default) and `storage.hasFactContentHash` is available.
+ */
+export async function ingestRustScraplingLedger(
+  storage: RustScraplingLedgerStorageAdapter,
+  options: RustScraplingLedgerIngestOptions,
+): Promise<RustScraplingLedgerIngestResult> {
+  const verify = options.verify ?? true;
+  const mode = options.mode ?? "head";
+  const category = options.category ?? "fact";
+  const allTargets = await readRustScraplingTargets(options.storeDir);
+  const filterSet =
+    options.targets && options.targets.length > 0 ? new Set(options.targets) : null;
+  const selectedTargets = filterSet
+    ? allTargets.filter((t) => filterSet.has(t.name) || filterSet.has(t.url))
+    : allTargets;
+
+  const result: RustScraplingLedgerIngestResult = {
+    ingested: [],
+    skipped: [],
+    errors: [],
+  };
+
+  if (filterSet) {
+    const matched = new Set<string>();
+    for (const t of selectedTargets) {
+      matched.add(t.name);
+      matched.add(t.url);
+    }
+    for (const requested of filterSet) {
+      if (!matched.has(requested)) {
+        result.errors.push({
+          target: requested,
+          issues: [`Target "${requested}" not found in targets.json`],
+        });
+      }
+    }
+  }
+
+  const seenInRun = new Set<string>();
+
+  for (const target of selectedTargets) {
+    let commits: RustScraplingLedgerCommit[];
+    if (verify) {
+      const verification = await verifyRustScraplingLedgerTarget(options.storeDir, target.name);
+      if (!verification.verified) {
+        result.errors.push({ target: target.name, issues: verification.issues });
+        continue;
+      }
+      commits = verification.commits;
+    } else {
+      try {
+        commits = await readRustScraplingCommitLog(options.storeDir, target.name);
+      } catch (err) {
+        result.errors.push({
+          target: target.name,
+          issues: [err instanceof Error ? err.message : String(err)],
+        });
+        continue;
+      }
+    }
+
+    if (commits.length === 0) {
+      result.skipped.push({ target: target.name, reason: "no commits recorded yet" });
+      continue;
+    }
+
+    const toIngest = mode === "all" ? commits : [commits[commits.length - 1]!];
+
+    for (const commit of toIngest) {
+      const dedupKey = rustScraplingDedupKey(commit);
+      const alreadyInStorage =
+        category === "fact" && typeof storage.hasFactContentHash === "function"
+          ? await storage.hasFactContentHash(dedupKey)
+          : false;
+      if (seenInRun.has(dedupKey) || alreadyInStorage) {
+        result.ingested.push({
+          target: target.name,
+          rev: commit.rev,
+          url: commit.url,
+          finalUrl: commit.final_url,
+          contentHash: commit.content_hash,
+          commitHash: commit.commit_hash,
+          capturedAt: commit.fetched_at_iso,
+          skippedDuplicate: true,
+        });
+        continue;
+      }
+
+      let snapshot: RustScraplingLedgerSnapshot;
+      try {
+        snapshot = await readRustScraplingSnapshot(
+          options.storeDir,
+          commit.content_hash,
+          verify,
+        );
+      } catch (err) {
+        result.errors.push({
+          target: target.name,
+          issues: [err instanceof Error ? err.message : String(err)],
+        });
+        continue;
+      }
+
+      const planned = buildRustScraplingMemoryWrite(commit, snapshot, {
+        category,
+        confidence: options.confidence,
+        tags: options.tags,
+        entityRef: options.entityRef,
+        verified: verify,
+        maxBodyChars: options.maxBodyChars,
+      });
+
+      if (options.dryRun) {
+        seenInRun.add(dedupKey);
+        result.ingested.push({
+          target: target.name,
+          rev: commit.rev,
+          url: commit.url,
+          finalUrl: commit.final_url,
+          contentHash: commit.content_hash,
+          commitHash: commit.commit_hash,
+          capturedAt: commit.fetched_at_iso,
+          skippedDuplicate: false,
+        });
+        continue;
+      }
+
+      const written = await storage.writeSealedMemory(
+        planned.envelope,
+        planned.extras,
+      );
+      seenInRun.add(dedupKey);
+      result.ingested.push({
+        target: target.name,
+        rev: commit.rev,
+        url: commit.url,
+        finalUrl: commit.final_url,
+        contentHash: commit.content_hash,
+        commitHash: commit.commit_hash,
+        capturedAt: commit.fetched_at_iso,
+        memoryId: written.id,
+        skippedDuplicate: false,
+      });
+    }
+  }
+
+  return result;
+}
