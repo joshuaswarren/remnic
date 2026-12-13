@@ -1,4 +1,5 @@
 import { sharedContextMcpTools } from "./access-mcp-shared-context-tools.js";
+import { allReadableMemorySearchArgs } from "./access-memory-search-fanout.js";
 import { correctionMcpTools } from "./access-mcp-correction-tools.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -1448,24 +1449,22 @@ export class EngramMcpServer {
       ...EXTERNAL_WIKI_MCP_TOOLS,
       {
         name: "engram.memory_search",
-        description:
-          "Direct semantic search over memory files using the QMD index. Returns matching memories with relevance scores.",
+        description: "Search memory files using the QMD index.",
         inputSchema: {
           type: "object",
           properties: {
             query: { type: "string" },
             namespace: { type: "string" },
             maxResults: { type: "number" },
+            scope: { type: "string", enum: ["all"], description: "Search the readable namespace inventory." },
             collection: {
               type: "string",
-              description:
-                "QMD collection. With namespaces enabled, omitted, base, and 'global' searches stay scoped to readable namespaces; namespace-derived collections require matching namespace access.",
+              description: "QMD collection. Namespace-derived collections require namespace access.",
             },
             mode: {
               type: "string",
               enum: ["search", "hybrid", "bm25", "vector"],
-              description:
-                "Ranking mode; omitted uses the backend default. Not supported with 'collection' on a flat corpus.",
+              description: "Omitted uses the backend default. Incompatible with collection on a flat corpus.",
             },
           },
           required: ["query"],
@@ -2386,6 +2385,7 @@ export class EngramMcpServer {
         }
         if (
           !("namespace" in argumentsObject) &&
+          !(toLegacyToolName(name) === "engram.memory_search" && allReadableMemorySearchArgs.safeParse(argumentsObject).success) &&
           options?.namespaceOverride &&
           this.toolAcceptsArgument(name, "namespace")
         ) {
