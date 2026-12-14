@@ -26,6 +26,7 @@ import { log } from "../logger.js";
 import { entityCacheStats, getCachedEntities, setCachedEntities } from "../memory-cache.js";
 import type { VersionTrigger } from "../page-versioning.js";
 import { SecureStoreDecryptError, SecureStoreLockedError } from "../secure-store/secure-fs.js";
+import { KnowledgeIndexSwr } from "./knowledge-index-swr.js";
 import type {
   EntityActivityEntry,
   EntityFile,
@@ -751,6 +752,13 @@ export class EntityStore {
           if (!entity.name.trim() || !entity.type.trim()) continue;
           entities.push(entity);
         }
+        // Yield the event loop between batches: parsing 100 entities is
+        // synchronous CPU work, and without a yield the full-corpus scan
+        // pins the loop for 15-20 s under load (the jarvis-ml 102 % CPU /
+        // 1201 ms event-lag P0).
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setImmediate(resolve);
+        await promise;
       }
       // A signal that fired during the last batch's await would otherwise publish
       // and return as if uncancelled (issue #2307 review).
@@ -764,94 +772,27 @@ export class EntityStore {
     }
   }
 
-  /**
-   * Build the Knowledge Index: a compact markdown table of top-scored entities.
-   * Respects maxEntities and maxChars limits from config.
-   */
+  /** The in-flight corpus rebuild, or null when the cache is being served as-is. */
+  whenKnowledgeIndexFresh(): Promise<void> | null {
+    return this.knowledgeIndexSwr().whenFresh();
+  }
+
   async buildKnowledgeIndex(
     config: PluginConfig,
     overrides?: { maxEntities?: number; maxChars?: number },
   ): Promise<{ result: string; cached: boolean }> {
-    // The cache holds the SCORED corpus, not a rendered string: limits are
-    // applied on every call, so explicit maxEntities/maxChars (which recall
-    // always passes) reuse the same index instead of bypassing it into a
-    // full entity-corpus reread (issue #3529).
-    let scored: ScoredEntity[];
-    let cached = false;
-    const cache = this.deps.knowledgeIndexCache;
-    // The shared entity mutation revision advances on every peer write
-    // (knowledge-index-peer-write.test.ts): a TTL-fresh cache at a stale
-    // revision would serve a corpus the directory has already outgrown.
-    const liveRevision = this.deps.getEntityMutationVersion();
-    // The corpus under the index is encrypted: the cache entry must also name
-    // the secure-store key it was built under. A lock or relock mid-scan does
-    // not advance the entity revision, so a revision-only stamp would let a
-    // decrypted corpus publish past the lock and serve while locked (#3530).
-    const liveKeyId = this.deps.getEntityCacheSecureStoreKey();
-    if (
-      cache &&
-      cache.revision === liveRevision &&
-      cache.keyId === liveKeyId &&
-      Date.now() - cache.builtAt < this.deps.storageManagerClass.KNOWLEDGE_INDEX_CACHE_TTL_MS
-    ) {
-      scored = cache.scored;
-      cached = true;
-    } else {
-      const entities = await this.deps.readAllEntityFiles();
-      const now = new Date();
-      scored = entities.map((e) => ({
-        name: e.name,
-        type: e.type,
-        score: this.deps.storageManagerClass.scoreEntity(e, now),
-        factCount: e.facts.length,
-        summary: e.synthesis ?? e.summary,
-        topRelationships: e.relationships.slice(0, 3).map((r) => r.target),
-      }));
-      scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.type.localeCompare(b.type));
-      // Publish only when the shared revision held across the corpus read:
-      // a peer write landing mid-scan must not pin a half-seen corpus under
-      // a revision the next call already knows is stale. The secure-store key
-      // must also hold: a lock landing mid-scan leaves the revision untouched
-      // while the just-read plaintext must not persist into a locked cache.
-      if (
-        this.deps.getEntityMutationVersion() === liveRevision &&
-        this.deps.getEntityCacheSecureStoreKey() === liveKeyId
-      ) {
-        this.deps.knowledgeIndexCache = { scored, builtAt: Date.now(), revision: liveRevision, keyId: liveKeyId };
-      }
-    }
-
-    // Sort by score descending, take top N
-    const maxEntities = typeof overrides?.maxEntities === "number"
-      ? Math.max(0, Math.floor(overrides.maxEntities))
-      : config.knowledgeIndexMaxEntities;
-    const topN = scored.slice(0, maxEntities);
-
-    if (topN.length === 0) return { result: "", cached };
-
-    // Build markdown table
-    const header = "## Knowledge Index\n\n| Entity | Type | Summary | Connected to |\n|--------|------|---------|-------------|";
-    const rows: string[] = [];
-    let totalChars = header.length;
-    const maxChars = typeof overrides?.maxChars === "number"
-      ? Math.max(0, Math.floor(overrides.maxChars))
-      : config.knowledgeIndexMaxChars;
-
-    for (const entity of topN) {
-      const summary = entity.summary || `${entity.factCount} facts`;
-      const connected = entity.topRelationships.length > 0
-        ? entity.topRelationships.join(", ")
-        : "—";
-      const row = `| ${entity.name} | ${entity.type} | ${summary} | ${connected} |`;
-
-      if (totalChars + row.length + 1 > maxChars) break;
-      rows.push(row);
-      totalChars += row.length + 1;
-    }
-
-    const result = rows.length === 0 ? "" : `${header}\n${rows.join("\n")}\n`;
-    return { result, cached };
+    return this.knowledgeIndexSwr().build(config, overrides);
   }
+
+  /** Lazy SWR helper over the live deps (selfDeps stays the single wiring point). */
+  private knowledgeIndexSwr(): KnowledgeIndexSwr {
+    if (!this._knowledgeIndexSwr) {
+      this._knowledgeIndexSwr = new KnowledgeIndexSwr(this.deps);
+    }
+    return this._knowledgeIndexSwr;
+  }
+
+  private _knowledgeIndexSwr: KnowledgeIndexSwr | null = null;
 
   /**
    * Merge fragmented entity files that resolve to the same canonical name.
@@ -1161,6 +1102,10 @@ export class EntityStore {
           continue;
         }
         await this.deps.writeStorageSecureFile(canonicalPath, serializeEntityFile(mergedEntity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()));
+        // Clear before the cleanup loop: a later group's write can throw
+        // after this bump, and the stale pre-merge rows must never survive
+        // into the writing manager's next recall (#3529 freshness).
+        this.deps.invalidateKnowledgeIndexCache();
         this.deps.bumpEntityMutationVersion();
 
         // Remove non-canonical files

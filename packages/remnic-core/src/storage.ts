@@ -6452,6 +6452,11 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     this.knowledgeIndexCache = null;
   }
 
+  /** The in-flight knowledge-index corpus rebuild, or null when none is running. */
+  whenKnowledgeIndexFresh(): Promise<void> | null {
+    return this.entityStore.whenKnowledgeIndexFresh();
+  }
+
   // ---------------------------------------------------------------------------
   // Commitment decay
   // ---------------------------------------------------------------------------
