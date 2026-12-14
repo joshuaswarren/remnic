@@ -142,7 +142,9 @@ export class KnowledgeIndexSwr {
   patchWrittenEntity(entity: EntityFile): void {
     const cache = this.deps.knowledgeIndexCache;
     if (!cache || this.deps.getEntityCacheSecureStoreKey() !== cache.keyId) return;
-    const scored = cache.scored.filter((row) => row.name !== entity.name);
+    // Drop only the row for THIS entity: same-name entities of other types
+    // (person-alice.md vs project-alice.md) are distinct rows.
+    const scored = cache.scored.filter((row) => row.name !== entity.name || row.type !== entity.type);
     scored.unshift({
       name: entity.name,
       type: entity.type,

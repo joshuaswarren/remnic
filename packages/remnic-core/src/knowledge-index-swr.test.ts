@@ -100,13 +100,23 @@ test("a same-manager write patches the cached corpus so the next recall is a fre
     const warm = await writer.buildKnowledgeIndex(config, limits);
     assert.match(warm.result, /\bAlice\b/);
     // The mutation upserts the written entity into the cached scored corpus
-    // and re-stamps it at the current revision: the next recall serves the
-    // patch as a TTL-fresh cache hit (no synchronous full-corpus rebuild).
+    // and re-stamps it at the CURRENT revision (the patch runs after the
+    // revision bump): the next recall takes the TTL-FRESH branch, not SWR -
+    // proven by zero corpus reads (a stale serve would kick a background
+    // rebuild and an inline build would read the corpus synchronously).
+    let corpusReads = 0;
+    const realRead = writer.readAllEntityFiles.bind(writer);
+    writer.readAllEntityFiles = async () => {
+      corpusReads += 1;
+      return realRead();
+    };
     await writer.writeEntity("Bob", "person", ["Bob works on the launch."]);
     const patched = await writer.buildKnowledgeIndex(config, limits);
     assert.equal(patched.cached, true, "the patched cache serves as a cache hit");
+    assert.equal(corpusReads, 0, "the patched recall triggers no corpus read (fresh hit, not SWR-stale)");
     assert.match(patched.result, /\bBob\b/, "the just-written entity is visible immediately");
     assert.match(patched.result, /\bAlice\b/, "the pre-write entity survives the patch");
+    assert.equal(await writer.whenKnowledgeIndexFresh(), null, "no background rebuild was kicked");
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }

@@ -167,8 +167,8 @@ export class EntityStore {
           serializeEntityFile(located.entity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()),
         );
         reconcileIfJournalMovedSync(stateDir, idsAtResolve, this.deps.currentHistoricalIds());
-        this.deps.patchKnowledgeIndexCache(located.entity);
         this.deps.bumpEntityMutationVersion();
+        this.deps.patchKnowledgeIndexCache(located.entity);
         return true;
       }
       // The journal kept moving under us. A silent false would DROP the
@@ -375,9 +375,9 @@ export class EntityStore {
 
     await this.deps.snapshotBeforeWrite(filePath, "write");
     await this.deps.writeStorageSecureFile(filePath, serializeEntityFile(entity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()));
-    this.deps.patchKnowledgeIndexCache(entity);
     this.deps.bumpMemoryStatusVersion(); // invalidate entity cache
     this.deps.bumpEntityMutationVersion();
+    this.deps.patchKnowledgeIndexCache(entity);
     log.debug(`wrote entity ${normalized}`);
     return normalized;
   }
@@ -661,9 +661,9 @@ export class EntityStore {
     await this.deps.removeEntitySynthesisQueueEntries([
       ...new Set([name, this.deps.normalizeEntityName(entity.name, entity.type)]),
     ]);
-    this.deps.patchKnowledgeIndexCache(entity);
     this.deps.bumpMemoryStatusVersion(); // invalidate entity cache
     this.deps.bumpEntityMutationVersion();
+    this.deps.patchKnowledgeIndexCache(entity);
   }
 
   /**
