@@ -1530,7 +1530,7 @@ test("access service serializes result paths from the snapshot namespace", async
   }
 });
 
-test("access service recall count stays aligned with snapshot memory ids when some memories cannot be serialized", async () => {
+test("access service recall count describes serialized results when some memories cannot be serialized", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-access-service-recall-count-"));
   try {
     const memoryPath = path.join(memoryDir, "facts/2026-03-08/fact-present.md");
@@ -1581,8 +1581,8 @@ test("access service recall count stays aligned with snapshot memory ids when so
       sessionKey: "sess-count",
     });
 
-    assert.equal(response.count, 2);
-    assert.deepEqual(response.memoryIds, ["fact-present", "fact-missing"]);
+    assert.equal(response.count, 1);
+    assert.deepEqual(response.memoryIds, ["fact-present"]);
     assert.equal(response.results.length, 1);
     assert.equal(response.results[0]?.id, "fact-present");
   } finally {
