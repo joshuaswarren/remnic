@@ -38,6 +38,7 @@ import {
   type EntityMentionIdentity,
   type PersistedMentionIndexSummary,
 } from "./entity-mention-index-cache.js";
+import { z } from "zod";
 const ENTITY_INDEX_VERSION = 3;
 const RECENT_TRANSCRIPT_LOOKBACK_HOURS = 24;
 const INSTRUCTION_LIKE_RE = /\b(always|never|must|should|remember to|do not|don't|process|workflow|template|checklist|instruction)\b/i;
@@ -421,29 +422,32 @@ async function writeEntityIndexState(
  * bytes. Only a matching identity lets a cold process serve the file without
  * rescanning the corpus.
  */
+const persistedMentionIndexMetaSchema = z.object({
+  key: z.string(),
+  scopeKey: z.string(),
+  mentionIdentity: z.object({
+    mentionEpoch: z.string(),
+    entityMutation: z.string(),
+  }),
+});
+
 async function readPersistedMentionIdentity(
   dir: string,
   expectedKey: string,
   expectedScopeKey: string,
 ): Promise<EntityMentionIdentity | null> {
   try {
-    const meta = JSON.parse(await readFile(persistedMentionIndexMetaFile(dir), "utf-8")) as {
-      key?: unknown;
-      scopeKey?: unknown;
-      mentionIdentity?: { mentionEpoch?: unknown; entityMutation?: unknown };
-    } | null;
+    const parsed = persistedMentionIndexMetaSchema.safeParse(
+      JSON.parse(await readFile(persistedMentionIndexMetaFile(dir), "utf-8")),
+    );
     if (
-      meta?.key !== expectedKey ||
-      meta.scopeKey !== expectedScopeKey ||
-      typeof meta.mentionIdentity?.mentionEpoch !== "string" ||
-      typeof meta.mentionIdentity?.entityMutation !== "string"
+      !parsed.success ||
+      parsed.data.key !== expectedKey ||
+      parsed.data.scopeKey !== expectedScopeKey
     ) {
       return null;
     }
-    return {
-      mentionEpoch: meta.mentionIdentity.mentionEpoch,
-      entityMutation: meta.mentionIdentity.entityMutation,
-    };
+    return parsed.data.mentionIdentity;
   } catch {
     return null;
   }
