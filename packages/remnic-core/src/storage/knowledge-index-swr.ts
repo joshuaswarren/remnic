@@ -149,9 +149,15 @@ export class KnowledgeIndexSwr {
     // that case - the SWR branch serves it and the background rebuild
     // converges both the peer write and this one.
     if (cache.revision !== preBumpRevision) return;
-    // Drop only the row for THIS entity: same-name entities of other types
-    // (person-alice.md vs project-alice.md) are distinct rows.
-    const scored = cache.scored.filter((row) => row.name !== entity.name || row.type !== entity.type);
+    // Drop only the rows for THIS entity, case-insensitively: same-name
+    // entities of other types (person-alice.md vs project-alice.md) are
+    // distinct rows, but case-only rewrites resolve to the same file and
+    // must replace the old row, not duplicate it.
+    const nameKey = entity.name.toLowerCase();
+    const typeKey = entity.type.toLowerCase();
+    const scored = cache.scored.filter(
+      (row) => row.name.toLowerCase() !== nameKey || row.type.toLowerCase() !== typeKey,
+    );
     scored.unshift({
       name: entity.name,
       type: entity.type,
@@ -163,7 +169,10 @@ export class KnowledgeIndexSwr {
     scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.type.localeCompare(b.type));
     this.deps.knowledgeIndexCache = {
       scored,
-      builtAt: Date.now(),
+      // Keep the FULL build's age: restarting the TTL on every write would
+      // let a write cadence faster than the TTL starve the background
+      // rebuild forever (CodeRabbit #3818).
+      builtAt: cache.builtAt,
       revision: this.deps.getEntityMutationVersion(),
       keyId: cache.keyId,
     };
