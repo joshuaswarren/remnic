@@ -521,13 +521,21 @@ export class AccessRecallSurface {
       if (namespaced) result.namespace = entry.namespace;
       // Match by frontmatter ID or by resolved path: the snapshot's included
       // ID may be the filename stem while the summary carries the frontmatter
-      // ID (imported records), but both describe the same hydrated file.
-      if (
-        entry.included !== undefined &&
-        (entry.included.id === result.id ||
-          (entry.included.path !== "" && entry.included.path === result.path))
-      )
-        rawContext?.includedByResult?.set(result, entry.included);
+      // ID, and the snapshot path may be relative or collection-prefixed
+      // while the summary carries the resolved candidate. Normalize both
+      // before comparing so the same hydrated file still matches.
+      if (entry.included !== undefined) {
+        const normIncluded = nodePath.posix.normalize(entry.included.path.replace(/\\/g, "/"));
+        const normResolved = nodePath.posix.normalize(
+          nodePath.resolve(entry.baseDir, entry.included.path).replace(/\\/g, "/"),
+        );
+        const normResult = nodePath.posix.normalize(result.path.replace(/\\/g, "/"));
+        if (
+          entry.included.id === result.id ||
+          (entry.included.path !== "" && (normIncluded === normResult || normResolved === normResult))
+        )
+          rawContext?.includedByResult?.set(result, entry.included);
+      }
       results.push(result);
     }
     return results;
