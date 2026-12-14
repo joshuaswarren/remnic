@@ -1282,6 +1282,21 @@ export function shapeMemorySummary(
 export class EngramAccessService extends SupportPassportAccessServiceBase {
   private readonly idempotency: AccessIdempotencyStore;
   private readonly idempotencyLocks = new Map<string, Promise<void>>();
+  /**
+   * Second-level in-memory replay cache for observe (P0 2026-12-14, issue
+   * #3811 follow-up): a runaway client re-sending one idempotencyKey at
+   * hundreds of req/s forced a full idempotency-state reload plus a deep
+   * response clone PER REPLAY (AccessIdempotencyStore.get does
+   * reload({forceRefresh:true}) + JSON.parse(JSON.stringify(response))),
+   * ballooning remnic-server RSS and stalling the event loop. Entries mirror
+   * store entries handleIdempotentWrite just replayed; the TTL bounds
+   * staleness if the store prunes the key first, and the 512-key cap matches
+   * the store's own prune ceiling. Insertion-ordered eviction.
+   */
+  private readonly observeReplayFastPath = new Map<
+    string,
+    { response: EngramAccessObserveResponse; expiresAtMs: number; hits: number }
+  >();
   private readonly recallSemaphores = new Map<string, unknown>();
   private readonly recallInFlight = new Map<string, unknown>();
   private readonly budget: CrossNamespaceBudget;
@@ -4126,6 +4141,26 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     // replay as resolveCodingContextFromOptions returned on the first call.
     // Only computed when a key is present; non-keyed observes skip the work.
     const idempotencyKey = request.idempotencyKey?.trim();
+    // Fast path (P0 2026-12-14): a repeat replay of a key we recently served
+    // returns the cached response WITHOUT the idempotency-state reload, the
+    // fingerprint build, or the coding-context resolution — a runaway client
+    // looping one key at hundreds of req/s otherwise allocates all three per
+    // replay (remnic-server RSS 262MB -> 7GB, jarvis-ml 2026-12-13/14). The
+    // first replay of a key logs access-observe-replay once; fast hits warn
+    // once per key so monitoring still sees the runaway.
+    if (idempotencyKey) {
+      const fast = this.observeReplayFastPath.get(idempotencyKey);
+      if (fast && fast.expiresAtMs > Date.now()) {
+        fast.hits += 1;
+        if (fast.hits === 2) {
+          log.warn(
+            `access-observe-replay fast-path: key ${idempotencyKey} is replaying repeatedly (${fast.hits} hits in its TTL window) — serving cached responses without logging each one (runaway client?)`,
+          );
+        }
+        return { ...fast.response, idempotencyReplay: true };
+      }
+      if (fast) this.observeReplayFastPath.delete(idempotencyKey);
+    }
     let effectiveCodingContext: CodingContext | null | undefined;
     if (idempotencyKey && !(typeof request.namespace === "string" && request.namespace.trim().length > 0)) {
       // Explicit namespace pins the scope (resolveMemoryScopePlan returns early),
@@ -4154,7 +4189,21 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       beforeExecute: hooks?.enforceWriteQuota,
       execute: () => this.runObserve(request),
     });
-    if (response.idempotencyReplay) {
+    if (response.idempotencyReplay && idempotencyKey) {
+      // The store HAD this key — mirror it into the fast path so subsequent
+      // replays skip the reload+clone entirely. 512-key cap (the store's own
+      // prune ceiling), insertion-ordered eviction, 120s TTL (a retry loop
+      // runs far faster than that; staleness beyond the store's own retention
+      // window is bounded and benign for an idempotent key).
+      if (this.observeReplayFastPath.size >= 512) {
+        const oldest = this.observeReplayFastPath.keys().next().value;
+        if (oldest !== undefined) this.observeReplayFastPath.delete(oldest);
+      }
+      this.observeReplayFastPath.set(idempotencyKey, {
+        response,
+        expiresAtMs: Date.now() + 120_000,
+        hits: 1,
+      });
       log.info(`access-observe-replay sessionKey=${request.sessionKey} messages=${request.messages.length}`);
     }
     return response;
