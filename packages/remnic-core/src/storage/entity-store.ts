@@ -712,8 +712,10 @@ export class EntityStore {
 
       // Read all entity files in parallel batches to avoid O(N) sequential I/O.
       // With 3000+ entity files, sequential reads can take 15-20s under load.
-      // Batching at 100 keeps file-descriptor pressure manageable while staying fast.
-      const BATCH_SIZE = 100;
+      // Cold-cache reads are syscall-latency bound, so the batch is wide (the
+      // fd limit is the only cap; 1000 in-flight opens is safe at the fleet's
+      // 524288 soft limit) to keep the disk queue full.
+      const BATCH_SIZE = 1000;
       const entities: EntityFile[] = [];
       // Scan-scoped realpath reuse: resolve root/entities realpaths once for the
       // whole walk instead of the per-file ancestor-lstat + 3 realpaths in
