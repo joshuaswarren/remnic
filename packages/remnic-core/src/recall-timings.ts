@@ -240,3 +240,18 @@ export function lastRecallTimingsFor(
   const record = sessionKey ? store.get(sessionKey) : store.getMostRecent();
   return record != null && record.traceId === traceId ? record.timings : undefined;
 }
+
+/**
+ * Read the fallbackUsed flag the last-recall store kept for the recall that
+ * produced `traceId`. Trace-pinning rejects an interleaved same-session
+ * record, mirroring lastRecallTimingsFor above.
+ */
+export function lastRecallFallbackUsedFor(
+  store: { get(sessionKey: string): { traceId?: string; fallbackUsed?: boolean } | null;
+           getMostRecent(): { traceId?: string; fallbackUsed?: boolean } | null },
+  sessionKey: string | undefined,
+  traceId: string | undefined,
+): boolean {
+  const record = sessionKey ? store.get(sessionKey) : store.getMostRecent();
+  return record != null && record.traceId === traceId && record.fallbackUsed === true;
+}

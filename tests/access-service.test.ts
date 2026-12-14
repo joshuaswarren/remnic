@@ -1076,6 +1076,7 @@ test("access service allows readable namespace overrides outside default recall 
     namespace: "project-y",
     topK: undefined,
     mode: undefined,
+    ensureMinimumRetrieval: false,
   });
 });
 
@@ -1132,6 +1133,7 @@ test("access service recall uses authenticated principal for namespace authoriza
     topK: undefined,
     mode: "full",
     principalOverride: "chatgpt-user",
+    ensureMinimumRetrieval: false,
   });
 });
 
@@ -1298,6 +1300,7 @@ test("access service recall forwards overrides and returns explainable metadata"
       namespace: "global",
       topK: 3,
       mode: "minimal",
+      ensureMinimumRetrieval: false,
     });
     assert.equal(response.namespace, "global");
     assert.equal(response.traceId, "trace-1");

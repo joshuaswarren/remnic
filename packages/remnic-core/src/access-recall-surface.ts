@@ -32,7 +32,7 @@ import { coerceIncludedMemories, type LastRecallSnapshot } from "./recall-state.
 import type { RecallContextComposition } from "./recall-context-composition.js";
 import { type TagMatchMode, applyTagFilter, normalizeTags, parseTagMatch } from "./recall-tag-filter.js";
 import { type RecallXraySnapshot, estimateRecallTokens } from "./recall-xray.js";
-import { lastRecallTimingsFor } from "./recall-timings.js";
+import { lastRecallFallbackUsedFor, lastRecallTimingsFor } from "./recall-timings.js";
 import { SecureStoreLockedError } from "./secure-store/index.js";
 import { StorageManager } from "./index.js";
 import { DEFAULT_RECALL_DISCLOSURE, type MemoryFile, type RecallDisclosure, type RecallPlanMode, isRecallDisclosure } from "./types.js";
@@ -224,17 +224,12 @@ export class AccessRecallSurface {
     const namespace = options.snapshot.namespace
       ? this.deps.resolveNamespace(options.snapshot.namespace)
       : this.deps.orchestrator.config.defaultNamespace;
-    // Read the recorded fallback before any await: the capture's own recall
-    // already wrote its record, and trace-pinning rejects an interleaved
-    // same-session record, mirroring lastRecallTimingsFor below.
-    const recordedFallback = (() => {
-      const record = options.sessionKey
-        ? this.deps.orchestrator.lastRecall.get(options.sessionKey)
-        : this.deps.orchestrator.lastRecall.getMostRecent();
-      return record != null && record.traceId === options.snapshot.traceId
-        ? record.fallbackUsed === true
-        : false;
-    })();
+    // Read before any await: the capture's own recall already wrote its record.
+    const recordedFallback = lastRecallFallbackUsedFor(
+      this.deps.orchestrator.lastRecall,
+      options.sessionKey,
+      options.snapshot.traceId,
+    );
     const sourcesUsed = Array.from(
       new Set(options.snapshot.results.map((result) => result.servedBy)),
     );
@@ -1082,9 +1077,7 @@ export class AccessRecallSurface {
             ? { budgetCharsOverride: budgetOverride }
             : {}),
           mode,
-          ensureMinimumRetrieval:
-            request.mode !== "auto" &&
-            resolveRecallAuxiliaryCapabilities(this.deps.orchestrator.config).explicitMinimum,
+          ensureMinimumRetrieval: request.mode !== "auto" && resolveRecallAuxiliaryCapabilities(this.deps.orchestrator.config).explicitMinimum,
           onRecallPlanResolved: createRecallCorpusVersionCapture(this.deps.orchestrator, request.abortSignal, (versions) => { storageCorpusVersionsAtRecallStart = mergeRecallCorpusVersions(storageCorpusVersionsAtRecallStart, versions); }, true),
           // When the caller supplies an authenticated principal, forward
           // it via the dedicated override channel so orchestrator-side
