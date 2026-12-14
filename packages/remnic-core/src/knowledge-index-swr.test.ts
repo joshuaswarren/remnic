@@ -47,37 +47,46 @@ test("a failed corpus read leaves the stale corpus serving (no wipe on throw)", 
     const config = parseConfig({ openaiApiKey: "sk-test", memoryDir });
     const limits = { maxEntities: 20, maxChars: 4000 };
     const reader = new StorageManager(memoryDir);
+    const writer = new StorageManager(memoryDir);
     await reader.writeEntity("Alice", "person", ["Alice works on the launch."]);
     const warm = await reader.buildKnowledgeIndex(config, limits);
     assert.match(warm.result, /\bAlice\b/);
-    // A corpus read that resolves EMPTY (the host-visible failure shape on a
-    // locked store) must not wipe the scored corpus either.
-    // Invalidate the scored cache (a peer write bumps the shared revision),
-    // then stub the corpus read to EMPTY before the stale serve: the SWR
-    // branch serves the stale Alice corpus first and the background rebuild
-    // publishes the stubbed empty index for the next call.
-    const writer = new StorageManager(memoryDir);
-    await writer.writeEntity("Bob", "person", ["Bob works on the launch."]);
+    // Scenario 1 - a REJECTING corpus read (the store locked, the
+    // directory vanished): the stale corpus must keep serving, the failed
+    // rebuild's rejection must be consumed (no unhandled rejection), the
+    // slot must clear on settle, and later writes must still land a fresh
+    // rebuild with the real reader.
     const real = reader.readAllEntityFiles.bind(reader);
-    reader.readAllEntityFiles = async () => [];
+    reader.readAllEntityFiles = async () => {
+      throw new Error("secure store locked");
+    };
+    await writer.writeEntity("Bob", "person", ["Bob works on the launch."]);
     const stale = await reader.buildKnowledgeIndex(config, limits);
-    assert.match(stale.result, /\bAlice\b/, "the stale corpus serves first");
-    await reader.whenKnowledgeIndexFresh();
-    const empty = await reader.buildKnowledgeIndex(config, limits);
-    assert.equal(empty.result, "", "the refreshed rebuild serves the stubbed empty corpus");
+    assert.match(stale.result, /\bAlice\b/, "the stale corpus survives a rejecting rebuild");
+    assert.doesNotMatch(stale.result, /\bBob\b/, "the stale serve does not include the unbuilt write");
+    await reader.whenKnowledgeIndexFresh()?.catch(() => {});
     reader.readAllEntityFiles = real;
-    // The stubbed empty corpus is the cached truth at the current revision:
-    // a fresh write bumps the revision, so the recovery build serves the
-    // stale-empty serve AND kicks the real rebuild in the background. Await
-    // that rebuild, then the next build serves the restored corpus.
     await writer.writeEntity("Carol", "person", ["Carol works on the launch."]);
     await reader.buildKnowledgeIndex(config, limits);
     await reader.whenKnowledgeIndexFresh();
     const recovered = await reader.buildKnowledgeIndex(config, limits);
     assert.match(recovered.result, /\bAlice\b/, "the next read restores the corpus");
-    assert.match(recovered.result, /\bBob\b/, "the restored read carries the peer write");
-    assert.match(recovered.result, /\bCarol\b/, "the restored read carries the fresh write");
+    assert.match(recovered.result, /\bBob\b/, "the restored read carries the post-failure write");
+    assert.match(recovered.result, /\bCarol\b/, "the restored read carries the write after the failure");
+
+    // Scenario 2 - a corpus read that resolves EMPTY (a legitimate
+    // host-visible shape on a locked store): the SWR serve hands back the
+    // last good corpus first, and the background rebuild publishes the
+    // empty index for the next call.
+    reader.readAllEntityFiles = async () => [];
+    await writer.writeEntity("Dara", "person", ["Dara works on the launch."]);
+    const staleBeforeEmpty = await reader.buildKnowledgeIndex(config, limits);
+    assert.match(staleBeforeEmpty.result, /\bAlice\b/, "the last good corpus serves before the empty rebuild lands");
+    await reader.whenKnowledgeIndexFresh();
+    const empty = await reader.buildKnowledgeIndex(config, limits);
+    assert.equal(empty.result, "", "the refreshed rebuild serves the stubbed empty corpus");
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+

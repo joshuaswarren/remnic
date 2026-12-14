@@ -822,13 +822,15 @@ export class EntityStore {
         // The field stores the finally-chain: its rejection is consumed by the
         // trailing catch so a failed rebuild never surfaces as an unhandled
         // rejection; awaiters read the same chain through
-        // whenKnowledgeIndexFresh() and handle it.
-        const rebuild = this.rebuildKnowledgeIndex(liveRevision, liveKeyId);
-        this.knowledgeIndexRebuild = rebuild
+        // whenKnowledgeIndexFresh() and handle it. The finally callback
+        // compares against the CHAIN (what the field stores), not the inner
+        // rebuild, or the identity mismatch never clears the slot.
+        const chain = this.rebuildKnowledgeIndex(liveRevision, liveKeyId)
           .finally(() => {
-            if (this.knowledgeIndexRebuild === rebuild) this.knowledgeIndexRebuild = null;
+            if (this.knowledgeIndexRebuild === chain) this.knowledgeIndexRebuild = null;
           })
           .catch(() => {});
+        this.knowledgeIndexRebuild = chain;
       }
     } else {
       const entities = await this.deps.readAllEntityFiles();
