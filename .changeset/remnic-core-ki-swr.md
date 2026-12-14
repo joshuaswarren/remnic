@@ -11,4 +11,5 @@ batches so a large corpus scan no longer pins the loop for the whole read.
 Recall-latency impact: the ki stage no longer blocks a recall on a 15-20 s
 full-corpus rebuild after every entity mutation.
 
-Stability: beta
+Stability: stable
+
