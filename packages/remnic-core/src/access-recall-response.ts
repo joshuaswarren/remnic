@@ -223,19 +223,21 @@ export async function assembleRecallResponse(
     // than the orchestrator's native context, but a strict subset
     // safe to inject.
     const admittedIds = new Set(results.map((r) => r.id));
-    // A rejected/absent snapshot serializes to zero results, so `beforeIds` is
-    // empty and nothing in `context` is tag-verified — a nonempty tag filter
-    // must still suppress that unverified memory text (#3514 review). The one
-    // exception is a locked secure store: its early-return context is a
-    // non-memory diagnostic (the unlock instructions), not recall text, so it
-    // survives the filter (#3514 review).
+    // A rejected/absent/empty snapshot serializes to zero results, so
+    // `beforeIds` is empty and nothing in `context` is tag-verified — a
+    // nonempty tag filter must still suppress that unverified memory text
+    // (#3514 review). Sessionless recalls record an empty-but-nonnull
+    // snapshot, which counts the same as absent here. The one exception is a
+    // locked secure store: its early-return context is a non-memory
+    // diagnostic (the unlock instructions), not recall text, so it survives
+    // the filter (#3514 review).
     const secureStoreLocked =
       snapshot === null &&
       resolveRecallAuxiliaryCapabilities(deps.orchestrator.config).secureStore &&
       !deps.orchestrator.storage.isSecureStoreUnlocked();
     const droppedAny =
       beforeIds.some((id) => !admittedIds.has(id)) ||
-      (snapshot === null && !secureStoreLocked && effectiveComposition.context.trim().length > 0);
+      (!secureStoreLocked && results.length === 0 && effectiveComposition.context.trim().length > 0);
     if (droppedAny) {
       const priorDegradation = effectiveComposition.degradation;
       const filteredContext = results
