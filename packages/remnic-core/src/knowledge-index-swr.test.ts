@@ -121,3 +121,28 @@ test("a same-manager write patches the cached corpus so the next recall is a fre
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("an interleaved peer write is not masked by the same-manager patch (R -> peer R+1 -> local R+2)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-ki-swr-mask-"));
+  try {
+    const config = parseConfig({ openaiApiKey: "sk-test", memoryDir });
+    const limits = { maxEntities: 20, maxChars: 4000 };
+    const writer = new StorageManager(memoryDir);
+    const peer = new StorageManager(memoryDir);
+    await writer.writeEntity("Alice", "person", ["Alice works on the launch."]);
+    await writer.buildKnowledgeIndex(config, limits);
+    // Peer write bumps the shared revision without touching this manager's
+    // cache: the cache now lags the shared state by one revision.
+    await peer.writeEntity("Carol", "person", ["Carol works on the launch."]);
+    // The local write must NOT stamp the cache past the peer write.
+    await writer.writeEntity("Bob", "person", ["Bob works on the launch."]);
+    const served = await writer.buildKnowledgeIndex(config, limits);
+    assert.doesNotMatch(served.result, /\bBob\b/, "the interleaved sequence stays stale, not freshly patched");
+    await writer.whenKnowledgeIndexFresh();
+    const converged = await writer.buildKnowledgeIndex(config, limits);
+    assert.match(converged.result, /\bCarol\b/, "the peer write converges via the background rebuild");
+    assert.match(converged.result, /\bBob\b/, "the local write converges too");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});

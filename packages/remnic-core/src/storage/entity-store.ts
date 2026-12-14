@@ -77,7 +77,7 @@ export interface EntityStoreDeps {
   getMemoryStatusVersion(): number;
   invalidateKnowledgeIndexCache(): void;
   /** Incrementally upsert a just-written entity into the cached scored corpus (#3817). */
-  patchKnowledgeIndexCache(entity: EntityFile): void;
+  patchKnowledgeIndexCache(entity: EntityFile, preBumpRevision: number): void;
   knowledgeIndexCache: { scored: ScoredEntity[]; builtAt: number; revision: number; keyId: string } | null;
   okfConformanceEnabled(): boolean;
   normalizeEntityName(raw: string, type: string): string;
@@ -167,8 +167,9 @@ export class EntityStore {
           serializeEntityFile(located.entity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()),
         );
         reconcileIfJournalMovedSync(stateDir, idsAtResolve, this.deps.currentHistoricalIds());
+        const preBumpRevision = this.deps.getEntityMutationVersion();
         this.deps.bumpEntityMutationVersion();
-        this.deps.patchKnowledgeIndexCache(located.entity);
+        this.deps.patchKnowledgeIndexCache(located.entity, preBumpRevision);
         return true;
       }
       // The journal kept moving under us. A silent false would DROP the
@@ -376,8 +377,9 @@ export class EntityStore {
     await this.deps.snapshotBeforeWrite(filePath, "write");
     await this.deps.writeStorageSecureFile(filePath, serializeEntityFile(entity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()));
     this.deps.bumpMemoryStatusVersion(); // invalidate entity cache
+    const preBumpRevision = this.deps.getEntityMutationVersion();
     this.deps.bumpEntityMutationVersion();
-    this.deps.patchKnowledgeIndexCache(entity);
+    this.deps.patchKnowledgeIndexCache(entity, preBumpRevision);
     log.debug(`wrote entity ${normalized}`);
     return normalized;
   }
@@ -662,8 +664,9 @@ export class EntityStore {
       ...new Set([name, this.deps.normalizeEntityName(entity.name, entity.type)]),
     ]);
     this.deps.bumpMemoryStatusVersion(); // invalidate entity cache
+    const preBumpRevision = this.deps.getEntityMutationVersion();
     this.deps.bumpEntityMutationVersion();
-    this.deps.patchKnowledgeIndexCache(entity);
+    this.deps.patchKnowledgeIndexCache(entity, preBumpRevision);
   }
 
   /**
@@ -787,8 +790,8 @@ export class EntityStore {
   }
 
   /** Incrementally upsert a just-written entity into the cached scored corpus (#3817). */
-  patchKnowledgeIndexCache(entity: EntityFile): void {
-    this.knowledgeIndexSwr().patchWrittenEntity(entity);
+  patchKnowledgeIndexCache(entity: EntityFile, preBumpRevision: number): void {
+    this.knowledgeIndexSwr().patchWrittenEntity(entity, preBumpRevision);
   }
 
   /** Lazy SWR helper over the live deps (selfDeps stays the single wiring point). */

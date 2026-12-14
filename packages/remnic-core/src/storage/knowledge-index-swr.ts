@@ -139,9 +139,16 @@ export class KnowledgeIndexSwr {
    * picks the entity up) or on a secure-store key change (never serve a
    * corpus decrypted under a different key, #3530).
    */
-  patchWrittenEntity(entity: EntityFile): void {
+  patchWrittenEntity(entity: EntityFile, preBumpRevision: number): void {
     const cache = this.deps.knowledgeIndexCache;
     if (!cache || this.deps.getEntityCacheSecureStoreKey() !== cache.keyId) return;
+    // Advance only over the cache's own known state: if a peer write bumped
+    // the shared revision between the cache's build and this mutation
+    // (cache.revision !== preBumpRevision), stamping the current revision
+    // would mask the peer write for a full TTL. Leave the cache stale in
+    // that case - the SWR branch serves it and the background rebuild
+    // converges both the peer write and this one.
+    if (cache.revision !== preBumpRevision) return;
     // Drop only the row for THIS entity: same-name entities of other types
     // (person-alice.md vs project-alice.md) are distinct rows.
     const scored = cache.scored.filter((row) => row.name !== entity.name || row.type !== entity.type);

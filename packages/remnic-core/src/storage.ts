@@ -6456,8 +6456,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return this.entityStore.whenKnowledgeIndexFresh();
   }
   /** Incrementally upsert a just-written entity into the cached scored corpus (#3817). */
-  patchKnowledgeIndexCache(entity: EntityFile): void {
-    this.entityStore.patchKnowledgeIndexCache(entity);
+  patchKnowledgeIndexCache(entity: EntityFile, preBumpRevision: number): void {
+    this.entityStore.patchKnowledgeIndexCache(entity, preBumpRevision);
   }
 
   // ---------------------------------------------------------------------------
