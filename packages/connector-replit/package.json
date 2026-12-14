@@ -1,6 +1,6 @@
 {
   "name": "@remnic/replit",
-  "version": "10.0.236",
+  "version": "10.0.237",
   "description": "Remnic MCP connector for Replit Agent — setup instructions for an existing token",
   "type": "module",
   "main": "dist/index.js",
