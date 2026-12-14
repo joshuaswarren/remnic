@@ -519,7 +519,15 @@ export class AccessRecallSurface {
     for (const [index, entry] of pending.entries()) {
       const result = this.deps.serializeMemorySummary(entry.memory, entry.baseDir, disclosure, attributed[index]);
       if (namespaced) result.namespace = entry.namespace;
-      if (entry.included?.id === result.id) rawContext?.includedByResult?.set(result, entry.included);
+      // Match by frontmatter ID or by resolved path: the snapshot's included
+      // ID may be the filename stem while the summary carries the frontmatter
+      // ID (imported records), but both describe the same hydrated file.
+      if (
+        entry.included !== undefined &&
+        (entry.included.id === result.id ||
+          (entry.included.path !== "" && entry.included.path === result.path))
+      )
+        rawContext?.includedByResult?.set(result, entry.included);
       results.push(result);
     }
     return results;
