@@ -497,7 +497,11 @@ async function buildEntityMentionIndex(
       index,
       nextDigest,
       persistGeneration,
-      mentionIdentityBefore,
+      // A carried-snippet build (the entity-drift path) copies snippets from
+      // the previous index, so its content can lag the memory corpus the
+      // stamped identity claims. Only a full memory rescan may stamp a
+      // cold-servable identity; a carried build's sidecar must stay absent.
+      carrySnippets ? undefined : mentionIdentityBefore,
       entityMentionScopeKey(recallNamespaces, storages, nativeEntityIndexRevision(nativeChunks)),
     );
   }

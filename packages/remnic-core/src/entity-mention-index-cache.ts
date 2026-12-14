@@ -46,6 +46,13 @@ export type EntityMentionIdentity = {
 type ScopedStorage = {
   dir: string;
   hotCacheKeyId?(): string;
+  /**
+   * Stable fingerprint of the secure-store key BYTES (issue #1902 across a
+   * restart): `hotCacheKeyId` is a process-local instance id, so two keys
+   * can share its id after a restart — only the fingerprint keeps a keyed
+   * store from serving an index another key wrote.
+   */
+  secureStoreKeyFingerprint?(): string;
   entityAliases?: Readonly<Record<string, string>> | null;
   getEntityMutationVersion?(): number;
 };
@@ -459,7 +466,7 @@ export function entityMentionScopeKey(
       const aliases = Object.entries(storage.entityAliases ?? {}).sort(([left], [right]) =>
         compareStrings(left, right),
       );
-      return `${path.resolve(storage.dir)}\u001d${storage.hotCacheKeyId?.() ?? ""}\u001d${JSON.stringify(aliases)}`;
+      return `${path.resolve(storage.dir)}\u001d${storage.secureStoreKeyFingerprint?.() ?? storage.hotCacheKeyId?.() ?? ""}\u001d${JSON.stringify(aliases)}`;
     })
     .join("\u001f");
   return `${namespaceKey}\u001e${storageKey}\u001e${nativeRevision}`;
@@ -573,9 +580,17 @@ export async function resolveEntityMentionIndex<T>(options: {
   if (!existing) {
     evictSameFamily(options.scopeKey);
     evictOldest(options.scopeKey);
+    // Generations captured before the persisted read: a clear or family
+    // eviction landing mid-read must not let the serve re-publish the files
+    // it just invalidated, same rule as the buildFull path below.
+    const serveCaptured = captureDirGenerations(options.scopeKey);
     const persisted = options.loadServablePersisted?.() ?? null;
-    if (persisted && sameIdentity(persisted.identity, options.currentIdentity())) {
-      publishDirGenerations(captureDirGenerations(options.scopeKey));
+    if (
+      persisted &&
+      sameIdentity(persisted.identity, options.currentIdentity()) &&
+      generationsCurrent(serveCaptured)
+    ) {
+      publishDirGenerations(serveCaptured);
       slots.set(options.scopeKey, {
         scopeKey: options.scopeKey,
         index: persisted.index,

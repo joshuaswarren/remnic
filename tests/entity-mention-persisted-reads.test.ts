@@ -283,3 +283,52 @@ test("a persisted index stale at restart still rebuilds from the corpus", async 
     await removeHarness(memoryDir, workspaceDir);
   }
 });
+
+test("a carried-snippet rebuild never stamps a cold-servable sidecar", async () => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-restart-carried");
+  let releaseMemories: () => void = () => {};
+  try {
+    await seed(storage);
+    await recall(config, storage, QUERY);
+    await settleEntityMentionIndex();
+
+    // Memory corpus drifts, then an entity write bumps the mutation version:
+    // the next warm recall takes the entity-only rebuild path and carries the
+    // previous index's snippets rather than rescanning the corpus, so the
+    // index it publishes cannot claim the post-write mention identity.
+    await storage.writeMemory("fact", "The tide tables arrive every Tuesday.", {});
+    await storage.writeEntity("Fern Relay", "project", ["Fern Relay watches the fog line."]);
+
+    // Hold the corpus reads the armed follow-up full rebuild needs, so the
+    // disk state the carried rebuild published is what a restart would serve.
+    const originalReadAllMemories = storage.readAllMemories.bind(storage);
+    const gate = new Promise<void>((resolve) => {
+      releaseMemories = resolve;
+    });
+    storage.readAllMemories = (...args: Parameters<typeof originalReadAllMemories>) =>
+      gate.then(() => originalReadAllMemories(...args));
+
+    await recall(config, storage, QUERY);
+
+    resetEntityMentionIndexMemoryForTest();
+    releaseMemories();
+    const restartedStorage = new StorageManager(memoryDir, config.entitySchemas);
+
+    let entityScans = 0;
+    const originalReadAllEntityFiles = restartedStorage.readAllEntityFiles.bind(restartedStorage);
+    restartedStorage.readAllEntityFiles = async (...args) => {
+      entityScans += 1;
+      return originalReadAllEntityFiles(...args);
+    };
+
+    const cold = await recall(config, restartedStorage, QUERY);
+    assert.ok(cold !== null, "a rebuilt index should still surface the seeded entity");
+    assert.ok(
+      entityScans > 0,
+      "a carried build's index must not be served to a cold process claiming the current identity",
+    );
+  } finally {
+    releaseMemories();
+    await removeHarness(memoryDir, workspaceDir);
+  }
+});

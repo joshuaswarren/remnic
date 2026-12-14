@@ -173,6 +173,10 @@ export async function readCurrentPersistedEntityIndex(
     persistedIndexKey(state.index, state.digest),
     scopeKey,
   );
+  // The sidecar await reopens the clear-during-load window the index-load
+  // recheck above covers; an invalidated pair must not answer either the
+  // negative-mention shortcut or a cold serve.
+  if (!entityMentionPersistedIndexReadable(storage.dir)) return null;
   return { index: state.index, mentionIdentity };
 }
 
@@ -197,10 +201,17 @@ export async function writeEntityIndexState(
   // or scope-drifted pair can only under-claim — a mismatch at read falls
   // back to a rebuild, never a stale serve.
   if (mentionIdentity && scopeKey && entityMentionCacheGeneration(storage.dir) === persistGeneration) {
-    await writeFile(
-      persistedMentionIndexMetaFile(storage.dir),
-      JSON.stringify({ key, mentionIdentity, scopeKey }),
-      "utf-8",
-    );
+    // The sidecar is only a cold-serve hint — its read side under-claims to a
+    // rebuild — so an unwritable meta file must not fail the build that just
+    // produced a correct index.
+    try {
+      await writeFile(
+        persistedMentionIndexMetaFile(storage.dir),
+        JSON.stringify({ key, mentionIdentity, scopeKey }),
+        "utf-8",
+      );
+    } catch {
+      // Best-effort only; the next successful build rewrites it.
+    }
   }
 }
