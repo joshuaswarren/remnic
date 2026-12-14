@@ -85,7 +85,8 @@ test("generic HTTP MCP defaults are request-local across reads and writes and ne
     ["search", "alpha", "operator"],
     ["store", "gamma", "operator"],
   ]);
-  await call();
+  const headerless = await call();
+  assert.equal(headerless.status, 200);
   assert.equal(calls[4]?.namespace, undefined);
 });
 
