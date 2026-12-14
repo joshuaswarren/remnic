@@ -525,16 +525,20 @@ export class AccessRecallSurface {
       // while the summary carries the resolved candidate. Normalize both
       // before comparing so the same hydrated file still matches.
       if (entry.included !== undefined) {
-        const normIncluded = nodePath.posix.normalize(entry.included.path.replace(/\\/g, "/"));
-        const normResolved = nodePath.posix.normalize(
-          nodePath.resolve(entry.baseDir, entry.included.path).replace(/\\/g, "/"),
-        );
+        // Match by frontmatter ID or by resolved hydration path: the
+        // snapshot's included ID may be the filename stem while the summary
+        // carries the frontmatter ID, and the snapshot path may be
+        // relative or collection-prefixed while hydration probes
+        // facts/<date>/ fallbacks and collection-stripped candidates.
+        // Mirror readResultPath's probing so the same file still matches.
         const normResult = nodePath.posix.normalize(result.path.replace(/\\/g, "/"));
-        if (
-          entry.included.id === result.id ||
-          (entry.included.path !== "" && (normIncluded === normResult || normResolved === normResult))
-        )
-          rawContext?.includedByResult?.set(result, entry.included);
+        const matchesId = entry.included.id === result.id;
+        const matchesPath =
+          entry.included.path !== "" &&
+          qmdResultPathCandidates(entry.baseDir, entry.included.path).some(
+            (candidate) => nodePath.posix.normalize(candidate.replace(/\\/g, "/")) === normResult,
+          );
+        if (matchesId || matchesPath) rawContext?.includedByResult?.set(result, entry.included);
       }
       results.push(result);
     }
