@@ -1146,6 +1146,7 @@ const RECALL_AUX_FIELD_TO_FLAG: Record<keyof RecallAuxiliaryCapabilitySet, strin
   compactionReset: "compactionResetEnabled",
   entityRetrieval: "entityRetrievalEnabled",
   cronRecallPolicy: "cronRecallPolicyEnabled",
+  explicitMinimum: "recallExplicitMinimumEnabled",
 };
 
 const RECALL_AUX_FIELDS = Object.keys(RECALL_AUX_FIELD_TO_FLAG) as Array<keyof RecallAuxiliaryCapabilitySet>;
