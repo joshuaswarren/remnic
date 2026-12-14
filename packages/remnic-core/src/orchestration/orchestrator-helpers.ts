@@ -274,7 +274,7 @@ export interface RecallInvocationOptions {
   deadlineMs?: number;
   /** Caller-known trace ID (issue #3499); replaces the derived snapshot `traceId`. */
   traceId?: string;
-  onContextComposition?: (composition: RecallContextComposition) => void | PromiseLike<void>;
+  onContextComposition?: RecallCompositionObserver;
   onSnapshot?: (snapshot: LastRecallSnapshot) => void;
 }
 

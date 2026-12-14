@@ -41,6 +41,7 @@ export async function assembleRecallResponse(
   request: EngramAccessRecallRequest;
   context: string;
   contextComposition?: RecallContextComposition;
+  renderedMemories?: RenderedRecallMemories;
   snapshot: LastRecallSnapshot | null;
   storageCorpusVersionsAtRecallStart: Array<{ namespace: string; version: number | null }>;
   query: string;
@@ -62,6 +63,7 @@ export async function assembleRecallResponse(
     request,
     context,
     contextComposition,
+    renderedMemories,
     snapshot,
     storageCorpusVersionsAtRecallStart,
     query,
@@ -228,22 +230,25 @@ export async function assembleRecallResponse(
     // than the orchestrator's native context, but a strict subset
     // safe to inject.
     const admittedIds = new Set(results.map((r) => r.id));
-    // A rejected/absent/empty snapshot serializes to zero results, so
-    // `beforeIds` is empty and nothing in `context` is tag-verified — a
-    // nonempty tag filter must still suppress that unverified memory text
-    // (#3514 review). Sessionless recalls record an empty-but-nonnull
-    // snapshot, which counts the same as absent here. The one exception is a
-    // locked secure store: its early-return context is a non-memory
-    // diagnostic (the unlock instructions), not recall text, so it survives
-    // the filter (#3514 review).
+    // A rejected/absent/empty snapshot serializes to zero results, so the
+    // count comparison already covers it and nothing in `context` is
+    // tag-verified - a nonempty tag filter must still suppress that
+    // unverified memory text (#3514 review). Sessionless recalls record an
+    // empty-but-nonnull snapshot, which counts the same as absent here.
+    // The one exception is a locked secure store: its early-return context
+    // is a non-memory diagnostic (the unlock instructions), not recall text,
+    // so it survives the filter (#3514 review).
     const secureStoreLocked =
       snapshot === null &&
       resolveRecallAuxiliaryCapabilities(deps.orchestrator.config).secureStore &&
       !deps.orchestrator.storage.isSecureStoreUnlocked();
+    // Skip the rebuild when rendered rows are available: the filtered path
+    // below preserves citations, while a rebuild would invalidate the row
+    // offsets it relies on.
     const droppedAny =
-      beforeIds.some((id) => !admittedIds.has(id)) ||
+      results.length < beforeCount ||
       (!secureStoreLocked && results.length === 0 && effectiveComposition.context.trim().length > 0);
-    if (droppedAny) {
+    if (droppedAny && !(snapshot && renderedMemories)) {
       const priorDegradation = effectiveComposition.degradation;
       const filteredContext = results
         .map((result) => result.content || result.preview)

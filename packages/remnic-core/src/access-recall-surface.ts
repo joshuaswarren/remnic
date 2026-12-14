@@ -824,12 +824,13 @@ export class AccessRecallSurface {
       asOf = request.asOf;
     }
     let contextComposition: RecallContextComposition | undefined;
+    let renderedMemories: RenderedRecallMemories | undefined;
     let snapshot: LastRecallSnapshot | null = null;
     const recallOptions: RecallInvocationOptions = {
       namespace: namespaceOverride,
       topK,
       mode,
-      onContextComposition: (composition) => { contextComposition = composition; },
+      onContextComposition: (composition, rows) => { contextComposition = composition; renderedMemories = rows; },
       onSnapshot: (value) => { snapshot = value; },
       onRecallPlanResolved: createRecallCorpusVersionCapture(this.deps.orchestrator, request.abortSignal, (versions) => { storageCorpusVersionsAtRecallStart = mergeRecallCorpusVersions(storageCorpusVersionsAtRecallStart, versions); }, true, { deadlineMs: request.deadlineMs }),
       ...(authenticatedPrincipal ? { principalOverride: authenticatedPrincipal } : {}),
@@ -880,7 +881,7 @@ export class AccessRecallSurface {
       const assembled = await assembleRecallResponse(this.deps, {
         request,
         context,
-        contextComposition, snapshot,
+        contextComposition, renderedMemories, snapshot,
         storageCorpusVersionsAtRecallStart,
         query,
         mode,
