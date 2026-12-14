@@ -489,7 +489,7 @@ export class AccessRecallSurface {
               : null,
           );
     const rawExcerpts = rawExcerptsResult ?? undefined;
-    const pending: Array<{ memory: MemoryFile; baseDir: string; namespace: string }> = [];
+    const pending: Array<{ memory: MemoryFile; baseDir: string; namespace: string; included?: IncludedMemory }> = [];
     for (const included of coerceIncludedMemories(snapshot)) {
       const memoryPath = included.path;
       if (!memoryPath) continue;
@@ -499,7 +499,7 @@ export class AccessRecallSurface {
       const resolved = await readResultPath(memoryPath, memoryNamespace);
       if (!resolved) continue;
       seen.add(seenKey);
-      pending.push(resolved);
+      pending.push({ ...resolved, included });
     }
 
     if (pending.length === 0) {
@@ -519,6 +519,7 @@ export class AccessRecallSurface {
     for (const [index, entry] of pending.entries()) {
       const result = this.deps.serializeMemorySummary(entry.memory, entry.baseDir, disclosure, attributed[index]);
       if (namespaced) result.namespace = entry.namespace;
+      if (entry.included?.id === result.id) rawContext?.includedByResult?.set(result, entry.included);
       results.push(result);
     }
     return results;
