@@ -1232,7 +1232,7 @@ test("access service recall forwards overrides and returns explainable metadata"
       },
       latencyMs: 42,
       resultPaths: [memoryPath],
-    };
+    } satisfies LastRecallSnapshot;
 
     // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
     const service = new EngramAccessService({
@@ -1336,7 +1336,7 @@ test("access service recall carries per-section timings from the snapshot", asyn
       sourcesUsed: ["hot_qmd"],
       latencyMs: 4956,
       timings,
-    };
+    } satisfies LastRecallSnapshot;
     // SAFETY: partial service double; recall() touches only the deps stubbed below.
     const service = new EngramAccessService({
       config: {
@@ -1405,7 +1405,8 @@ test("access service recall reports the effective snapshot namespace in response
       traceId: "trace-effective-ns",
       budgetsApplied: undefined,
       latencyMs: 12,
-    };
+      queryLen: 24,
+    } satisfies LastRecallSnapshot;
     // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
     const service = new EngramAccessService({
       config: {
@@ -1498,7 +1499,7 @@ test("access service serializes result paths from the snapshot namespace", async
       },
       latencyMs: 12,
       resultPaths: [namespacedPath],
-    };
+    } satisfies LastRecallSnapshot;
 
     // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
     const service = new EngramAccessService({
@@ -1574,7 +1575,7 @@ test("access service recall count stays aligned with snapshot memory ids when so
       budgetsApplied: undefined,
       latencyMs: 9,
       resultPaths: [memoryPath, path.join(memoryDir, "facts/2026-03-08/fact-missing.md")],
-    };
+    } satisfies LastRecallSnapshot;
 
     // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
     const service = new EngramAccessService({
@@ -5336,6 +5337,8 @@ test("recall debug snapshot relativizes absolute internal paths (#2077)", async 
       sourcesUsed: ["memories"],
       budgetsApplied: {
         appliedTopK: 1,
+        recallBudgetChars: 8000,
+        maxMemoryTokens: 2000,
         includedMemoryPaths: [includedAbs],
         includedMemoryNamespaces: [undefined],
       },
@@ -5349,9 +5352,9 @@ test("recall debug snapshot relativizes absolute internal paths (#2077)", async 
         latencyMs: 3,
         sourceAnchors: [{ path: includedAbs, lineRange: [1, 2] }],
       },
-    };
-    // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
-    const service = new EngramAccessService({
+    } satisfies LastRecallSnapshot;
+    // SAFETY: partial orchestrator double; the exercised recall path touches only the stubbed members below.
+    const orchestratorDouble = {
       config: {
         memoryDir,
         namespacesEnabled: true,
@@ -5375,7 +5378,8 @@ test("recall debug snapshot relativizes absolute internal paths (#2077)", async 
         getLastGraphRecallSnapshot: async () => null,
       },
 
-    } as ConstructorParameters<typeof EngramAccessService>[0]);
+    } as never;
+    const service = new EngramAccessService(orchestratorDouble);
 
     const response = await service.recall({
       query: "hello",

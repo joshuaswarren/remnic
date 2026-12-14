@@ -57,7 +57,7 @@ function buildService(memories: FakeMemory[]) {
     resultPaths: memories.map((m) => m.path),
     sourcesUsed: ["qmd"],
     fallbackUsed: false,
-  };
+  } satisfies LastRecallSnapshot;
   const orchestrator = {
     config: {
       memoryDir: "/tmp/engram",
@@ -84,9 +84,7 @@ function buildService(memories: FakeMemory[]) {
       _sessionKey?: string,
       options?: { onSnapshot?: (value: LastRecallSnapshot) => void },
     ) => {
-      // SAFETY: fixture snapshot carries the fields the response path reads
-      // (memoryIds/resultPaths/namespace); the cast only adapts the literal.
-      options?.onSnapshot?.(snapshot as LastRecallSnapshot);
+      options?.onSnapshot?.(snapshot);
       return "ctx";
     },
     lastRecall: {
