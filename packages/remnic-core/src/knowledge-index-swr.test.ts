@@ -90,3 +90,59 @@ test("a failed corpus read leaves the stale corpus serving (no wipe on throw)", 
   }
 });
 
+test("a same-manager write patches the cached corpus so the next recall is a fresh cache hit", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-ki-swr-patch-"));
+  try {
+    const config = parseConfig({ openaiApiKey: "sk-test", memoryDir });
+    const limits = { maxEntities: 20, maxChars: 4000 };
+    const writer = new StorageManager(memoryDir);
+    await writer.writeEntity("Alice", "person", ["Alice works on the launch."]);
+    const warm = await writer.buildKnowledgeIndex(config, limits);
+    assert.match(warm.result, /\bAlice\b/);
+    // The mutation upserts the written entity into the cached scored corpus
+    // and re-stamps it at the CURRENT revision (the patch runs after the
+    // revision bump): the next recall takes the TTL-FRESH branch, not SWR -
+    // proven by zero corpus reads (a stale serve would kick a background
+    // rebuild and an inline build would read the corpus synchronously).
+    let corpusReads = 0;
+    const realRead = writer.readAllEntityFiles.bind(writer);
+    writer.readAllEntityFiles = async () => {
+      corpusReads += 1;
+      return realRead();
+    };
+    await writer.writeEntity("Bob", "person", ["Bob works on the launch."]);
+    const patched = await writer.buildKnowledgeIndex(config, limits);
+    assert.equal(patched.cached, true, "the patched cache serves as a cache hit");
+    assert.equal(corpusReads, 0, "the patched recall triggers no corpus read (fresh hit, not SWR-stale)");
+    assert.match(patched.result, /\bBob\b/, "the just-written entity is visible immediately");
+    assert.match(patched.result, /\bAlice\b/, "the pre-write entity survives the patch");
+    assert.equal(await writer.whenKnowledgeIndexFresh(), null, "no background rebuild was kicked");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("an interleaved peer write is not masked by the same-manager patch (R -> peer R+1 -> local R+2)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-ki-swr-mask-"));
+  try {
+    const config = parseConfig({ openaiApiKey: "sk-test", memoryDir });
+    const limits = { maxEntities: 20, maxChars: 4000 };
+    const writer = new StorageManager(memoryDir);
+    const peer = new StorageManager(memoryDir);
+    await writer.writeEntity("Alice", "person", ["Alice works on the launch."]);
+    await writer.buildKnowledgeIndex(config, limits);
+    // Peer write bumps the shared revision without touching this manager's
+    // cache: the cache now lags the shared state by one revision.
+    await peer.writeEntity("Carol", "person", ["Carol works on the launch."]);
+    // The local write must NOT stamp the cache past the peer write.
+    await writer.writeEntity("Bob", "person", ["Bob works on the launch."]);
+    const served = await writer.buildKnowledgeIndex(config, limits);
+    assert.doesNotMatch(served.result, /\bBob\b/, "the interleaved sequence stays stale, not freshly patched");
+    await writer.whenKnowledgeIndexFresh();
+    const converged = await writer.buildKnowledgeIndex(config, limits);
+    assert.match(converged.result, /\bCarol\b/, "the peer write converges via the background rebuild");
+    assert.match(converged.result, /\bBob\b/, "the local write converges too");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});

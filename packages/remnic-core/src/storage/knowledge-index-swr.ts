@@ -15,6 +15,7 @@ export interface KnowledgeIndexSwrDeps {
   knowledgeIndexCache: { scored: ScoredEntity[]; builtAt: number; revision: number; keyId: string } | null;
   getEntityMutationVersion(): number;
   getEntityCacheSecureStoreKey(): string;
+  normalizeEntityName(raw: string, type: string): string;
   readAllEntityFiles(): Promise<EntityFile[]>;
 }
 
@@ -127,6 +128,58 @@ export class KnowledgeIndexSwr {
 
     const result = rows.length === 0 ? "" : `${header}\n${rows.join("\n")}\n`;
     return { result, cached };
+  }
+
+  /**
+   * Incrementally patch the written entity into the cached scored corpus
+   * (#3817 deploy finding): a same-manager mutation must be visible on the
+   * next recall (#3529) WITHOUT the 15-20 s inline full-corpus rebuild, so
+   * the mutation upserts its own scored row and re-stamps the cache at the
+   * current revision. Score consistency across the whole corpus converges
+   * on the next background rebuild. No-op on a cold cache (the next build
+   * picks the entity up) or on a secure-store key change (never serve a
+   * corpus decrypted under a different key, #3530).
+   */
+  patchWrittenEntity(entity: EntityFile, preBumpRevision: number): void {
+    const cache = this.deps.knowledgeIndexCache;
+    if (!cache || this.deps.getEntityCacheSecureStoreKey() !== cache.keyId) return;
+    // Advance only over the cache's own known state: if a peer write bumped
+    // the shared revision between the cache's build and this mutation
+    // (cache.revision !== preBumpRevision), stamping the current revision
+    // would mask the peer write for a full TTL. Leave the cache stale in
+    // that case - the SWR branch serves it and the background rebuild
+    // converges both the peer write and this one.
+    if (cache.revision !== preBumpRevision) return;
+    // Drop only the rows for THIS entity, keyed on the canonical entity
+    // identity: stored row names are raw input names (entity-store.ts:372),
+    // so case/punctuation-only rewrites (ALICE, Mary-Jane vs Mary Jane)
+    // resolve to the same file and must replace the old row, while
+    // same-name entities of other types (person-alice vs project-alice)
+    // are distinct rows. The full rebuild converges fuzzy-alias edges.
+    const identityKey = this.deps.normalizeEntityName(entity.name, entity.type).toLowerCase();
+    const scored = cache.scored.filter(
+      (row) =>
+        this.deps.normalizeEntityName(row.name, row.type).toLowerCase() !== identityKey ||
+        row.type.toLowerCase() !== entity.type.toLowerCase(),
+    );
+    scored.unshift({
+      name: entity.name,
+      type: entity.type,
+      score: this.deps.storageManagerClass.scoreEntity(entity, new Date()),
+      factCount: entity.facts.length,
+      summary: entity.synthesis ?? entity.summary,
+      topRelationships: entity.relationships.slice(0, 3).map((r) => r.target),
+    });
+    scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.type.localeCompare(b.type));
+    this.deps.knowledgeIndexCache = {
+      scored,
+      // Keep the FULL build's age: restarting the TTL on every write would
+      // let a write cadence faster than the TTL starve the background
+      // rebuild forever (CodeRabbit #3818).
+      builtAt: cache.builtAt,
+      revision: this.deps.getEntityMutationVersion(),
+      keyId: cache.keyId,
+    };
   }
 
   /** The corpus read + score + publish, guarded by the same revision/key checks as an inline build. */
