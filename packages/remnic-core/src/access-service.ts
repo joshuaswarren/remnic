@@ -15,6 +15,7 @@ import type {
   EngramAccessQmdHealthResponse,
 } from "./access-health-types.js";
 import { AccessIdempotencyStore, hashAccessIdempotencyPayload } from "./access-idempotency.js";
+import { observeReplayFastPathHas, observeReplayFastPathReplay, observeReplayFastPathSeed } from "./access-observe-replay-fast-path.js";
 import { type RecallCoordinatorHost, type RecallExecResult, coordinateRecall } from "./access-recall-concurrency.js";
 import { recordRecallAttempt } from "./recall-attempt-timing.js";
 import { enforceNamespaceAllowList, tokenCapabilityStore } from "./access-token-capabilities.js";
@@ -4135,26 +4136,44 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       // ignored by runObserve cannot change the retry fingerprint.
       effectiveCodingContext = (await this.resolveCodingScopeInputs(request)).codingContext;
     }
+    // Shared builder (issue #1989 PR3): byte-parity with the historical
+    // inline literal is asserted by access-fingerprint-parity.test.ts.
+    const requestFingerprint = buildObserveRequestFingerprint({
+      sessionKey: request.sessionKey,
+      messages: request.messages,
+      namespace: request.namespace,
+      skipExtraction: request.skipExtraction,
+      authenticatedPrincipal: request.authenticatedPrincipal,
+      cwd: request.cwd,
+      projectTag: request.projectTag,
+      effectiveCodingContext: effectiveCodingContext ?? null,
+      sourceConnector: request.sourceConnector,
+    });
+    // Fast path (P0 2026-12-14): a repeat replay of a recently-served key +
+    // identical payload returns the cached response without the idempotency
+    // store reload, deep clone, or locks — a runaway client looping one key
+    // at hundreds of req/s otherwise pays all three per replay (remnic-server
+    // RSS 262MB -> 7GB, jarvis-ml 2026-12-13/14). The stored requestHash makes
+    // the fast path payload-exact: a same-key different-payload request falls
+    // through to the store and hits the #1649 reuse-conflict error.
+    const requestHash = idempotencyKey
+      ? hashAccessIdempotencyPayload({ operation: "observe", request: requestFingerprint })
+      : undefined;
+    if (requestHash !== undefined && observeReplayFastPathHas(idempotencyKey!, requestHash)) {
+      return observeReplayFastPathReplay(idempotencyKey!);
+    }
     const response = await this.handleIdempotentWrite<EngramAccessObserveResponse>({
       operation: "observe",
       idempotencyKey: request.idempotencyKey,
-      // Shared builder (issue #1989 PR3): byte-parity with the historical
-      // inline literal is asserted by access-fingerprint-parity.test.ts.
-      requestFingerprint: buildObserveRequestFingerprint({
-        sessionKey: request.sessionKey,
-        messages: request.messages,
-        namespace: request.namespace,
-        skipExtraction: request.skipExtraction,
-        authenticatedPrincipal: request.authenticatedPrincipal,
-        cwd: request.cwd,
-        projectTag: request.projectTag,
-        effectiveCodingContext: effectiveCodingContext ?? null,
-        sourceConnector: request.sourceConnector,
-      }),
+      requestFingerprint,
       beforeExecute: hooks?.enforceWriteQuota,
       execute: () => this.runObserve(request),
     });
-    if (response.idempotencyReplay) {
+    if (response.idempotencyReplay && requestHash !== undefined) {
+      // The store HAD this key — mirror it into the fast path so subsequent
+      // replays skip the reload+clone entirely (see
+      // access-observe-replay-fast-path.ts for the bounds).
+      observeReplayFastPathSeed(idempotencyKey!, requestHash, response);
       log.info(`access-observe-replay sessionKey=${request.sessionKey} messages=${request.messages.length}`);
     }
     return response;
