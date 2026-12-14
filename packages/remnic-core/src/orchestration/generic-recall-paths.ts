@@ -268,20 +268,22 @@ function isProfileProjectionPath(
   policy: GenericRecallPathPolicy,
   source: GenericRecallPathSource,
 ): boolean {
-  return collectionSpellings(filePath, policy, source).some((candidate) => {
-    const segments = candidate.replace(/\\/g, "/").split("/");
-    // A leading segment naming the hit's own qmd collection is a collection
-    // name, not a directory: never test it as a namespaces/ path, or a
-    // collection named "namespaces" would make every profile.md in it read
-    // as a namespace projection.
-    if (
-      source === "qmd" &&
-      (isQmdCollectionPrefix(segments[0] ?? "", policy.qmdColdCollection, source) ||
-        isQmdCollectionPrefix(segments[0] ?? "", policy.qmdCollection, source) ||
-        isQmdCollectionPrefix(segments[0] ?? "", policy.requestedCollection, source))
-    ) {
-      return false;
-    }
+  const spellings = collectionSpellings(filePath, policy, source);
+  // A qmd hit's qualified (first) spelling leads with its own collection
+  // name, not a directory: never test it as a namespaces/ path, or a
+  // collection named "namespaces" would make every profile.md it holds read
+  // as a namespace projection. Stripped spellings keep their real leading
+  // directories and stay testable.
+  const testable = spellings.filter((candidate, index) => {
+    if (index > 0 || source !== "qmd") return true;
+    const first = candidate.replace(/\\/g, "/").split("/")[0] ?? "";
+    return (
+      !isQmdCollectionPrefix(first, policy.qmdColdCollection, source) &&
+      !isQmdCollectionPrefix(first, policy.qmdCollection, source) &&
+      !isQmdCollectionPrefix(first, policy.requestedCollection, source)
+    );
+  });
+  return testable.some((candidate) => {
     // Resolve relative candidates against the process root before relativizing
     // to the memory root: the walker emits root-prefixed relative paths, so
     // testing them verbatim misreads an ordinary memory as a projection when

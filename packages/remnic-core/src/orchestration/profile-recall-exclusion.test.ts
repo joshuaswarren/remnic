@@ -49,8 +49,19 @@ test("profile projection detection resolves relative roots and qmd collections",
     ),
     false,
   );
-  // Controls: true projections stay excluded in both spellings.
+  // Stripped spellings keep their real leading directories: a hot hit whose
+  // stripped form starts a real namespaces/ path stays excluded even when a
+  // *different* collection is also named "namespaces".
   const root = resolve("synthetic-memory-root");
+  assert.equal(
+    isGenericRecallExcludedPath(
+      "qmd://openclaw-engram/namespaces/orchard/profile.md",
+      { memoryDir: root, qmdCollection: "openclaw-engram", qmdColdCollection: "namespaces" },
+      "qmd",
+    ),
+    true,
+  );
+  // Controls: true projections stay excluded in both spellings.
   assert.equal(
     isGenericRecallExcludedPath(
       resolve(root, "namespaces", "orchard", "profile.md"),
