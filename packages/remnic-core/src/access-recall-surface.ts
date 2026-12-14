@@ -32,7 +32,7 @@ import { coerceIncludedMemories, type LastRecallSnapshot } from "./recall-state.
 import type { RecallContextComposition } from "./recall-context-composition.js";
 import { type TagMatchMode, applyTagFilter, normalizeTags, parseTagMatch } from "./recall-tag-filter.js";
 import { type RecallXraySnapshot, estimateRecallTokens } from "./recall-xray.js";
-import { lastRecallFallbackUsedFor, lastRecallTimingsFor } from "./recall-timings.js";
+import { lastRecallTimingsFor } from "./recall-timings.js";
 import { SecureStoreLockedError } from "./secure-store/index.js";
 import { StorageManager } from "./index.js";
 import { DEFAULT_RECALL_DISCLOSURE, type MemoryFile, type RecallDisclosure, type RecallPlanMode, isRecallDisclosure } from "./types.js";
@@ -224,12 +224,6 @@ export class AccessRecallSurface {
     const namespace = options.snapshot.namespace
       ? this.deps.resolveNamespace(options.snapshot.namespace)
       : this.deps.orchestrator.config.defaultNamespace;
-    // Read before any await: the capture's own recall already wrote its record.
-    const recordedFallback = lastRecallFallbackUsedFor(
-      this.deps.orchestrator.lastRecall,
-      options.sessionKey,
-      options.snapshot.traceId,
-    );
     const sourcesUsed = Array.from(
       new Set(options.snapshot.results.map((result) => result.servedBy)),
     );
@@ -295,7 +289,9 @@ export class AccessRecallSurface {
       recordedAt: snapshotForSerialization.recordedAt,
       traceId: options.snapshot.traceId,
       plannerMode: options.normalizedMode,
-      fallbackUsed: recordedFallback || sourcesUsed.some((source) => source !== "hybrid"),
+      fallbackUsed:
+        options.snapshot.minimumFallback === true ||
+        sourcesUsed.some((source) => source !== "hybrid"),
       sourcesUsed,
       disclosure: options.disclosure,
       budgetsApplied: snapshotForSerialization.budgetsApplied,
@@ -863,6 +859,14 @@ export class AccessRecallSurface {
         : {}),
     };
     if (request.searchOptions) recallOptions.searchOptions = request.searchOptions;
+    // The before_prompt_build hook pins mode "auto" for implicit recalls, so
+    // gate on the raw request mode. Assigned only when opting in, preserving
+    // the exact options shape for default and disabled paths.
+    if (
+      request.mode !== "auto" &&
+      resolveRecallAuxiliaryCapabilities(this.deps.orchestrator.config).explicitMinimum
+    )
+      recallOptions.ensureMinimumRetrieval = true;
     if (request.deadlineMs !== undefined) recallOptions.deadlineMs = request.deadlineMs;
     if (request.traceId !== undefined) recallOptions.traceId = request.traceId;
     const startedAt = Date.now();

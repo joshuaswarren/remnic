@@ -5200,6 +5200,7 @@ export class RecallInternalCoordinator {
           sessionKey,
           namespace: selfNamespace,
           traceId,
+          minimumFallback,
           // Issue #679 completion: record peer-profile injection in the
           // xray snapshot. peerProfileXrayAnnotation is set inside
           // peerProfileRecallPromise when injection actually occurred,
