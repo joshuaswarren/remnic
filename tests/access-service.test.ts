@@ -19,6 +19,7 @@ import {
   SecureStoreLockedError,
   type ScryptParams,
 } from "@remnic/core/secure-store/index";
+import type { LastRecallSnapshot } from "@remnic/core/recall-state";
 import { StorageManager } from "@remnic/core/storage";
 import { recordTrustZoneRecord } from "@remnic/core/trust-zones";
 import { exportCapsule } from "@remnic/core/transfer/capsule-export";
@@ -43,7 +44,7 @@ function recallOptionsWithoutComposition(options: unknown): Record<string, unkno
     options as Record<string, unknown>;
   assert.equal(typeof onContextComposition, "function");
   assert.equal(typeof onRecallPlanResolved, "function");
-  assert.equal(typeof onSnapshot, "function");
+  assert.ok(onSnapshot instanceof Function, "expected the recall double to receive onSnapshot");
   return rest;
 }
 
@@ -1233,6 +1234,7 @@ test("access service recall forwards overrides and returns explainable metadata"
       resultPaths: [memoryPath],
     };
 
+    // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
     const service = new EngramAccessService({
       config: {
         memoryDir,
@@ -1251,7 +1253,7 @@ test("access service recall forwards overrides and returns explainable metadata"
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: unknown) => void }) => {
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: LastRecallSnapshot) => void }) => {
         capturedOptions = options;
         options?.onSnapshot?.(snapshot);
         return "ctx";
@@ -1354,7 +1356,7 @@ test("access service recall carries per-section timings from the snapshot", asyn
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: unknown) => void }) => {
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: LastRecallSnapshot) => void }) => {
         options?.onSnapshot?.(snapshot);
         return "ctx";
       },
@@ -1404,7 +1406,8 @@ test("access service recall reports the effective snapshot namespace in response
       budgetsApplied: undefined,
       latencyMs: 12,
     };
-const service = new EngramAccessService({
+    // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
+    const service = new EngramAccessService({
       config: {
         memoryDir,
         namespacesEnabled: true,
@@ -1422,7 +1425,7 @@ const service = new EngramAccessService({
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: unknown) => void }) => {
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: LastRecallSnapshot) => void }) => {
         options?.onSnapshot?.(snapshot);
         return "ctx";
       },
@@ -1441,6 +1444,7 @@ const service = new EngramAccessService({
         return null;
       },
       },
+
     } as any);
 
     const response = await service.recall({
@@ -1496,6 +1500,7 @@ test("access service serializes result paths from the snapshot namespace", async
       resultPaths: [namespacedPath],
     };
 
+    // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
     const service = new EngramAccessService({
       config: {
         memoryDir,
@@ -1514,7 +1519,7 @@ test("access service serializes result paths from the snapshot namespace", async
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: unknown) => void }) => {
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: LastRecallSnapshot) => void }) => {
         options?.onSnapshot?.(snapshot);
         return "ctx";
       },
@@ -1524,6 +1529,7 @@ test("access service serializes result paths from the snapshot namespace", async
       getLastIntentSnapshot: async () => null,
       getLastGraphRecallSnapshot: async () => null,
       },
+
     } as any);
 
     const response = await service.recall({
@@ -1570,6 +1576,7 @@ test("access service recall count stays aligned with snapshot memory ids when so
       resultPaths: [memoryPath, path.join(memoryDir, "facts/2026-03-08/fact-missing.md")],
     };
 
+    // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
     const service = new EngramAccessService({
       config: {
         memoryDir,
@@ -1579,7 +1586,7 @@ test("access service recall count stays aligned with snapshot memory ids when so
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: unknown) => void }) => {
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: LastRecallSnapshot) => void }) => {
         options?.onSnapshot?.(snapshot);
         return "ctx";
       },
@@ -1589,6 +1596,7 @@ test("access service recall count stays aligned with snapshot memory ids when so
       getLastIntentSnapshot: async () => null,
       getLastGraphRecallSnapshot: async () => null,
       },
+
     } as any);
 
     const response = await service.recall({
@@ -5342,6 +5350,7 @@ test("recall debug snapshot relativizes absolute internal paths (#2077)", async 
         sourceAnchors: [{ path: includedAbs, lineRange: [1, 2] }],
       },
     };
+    // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
     const service = new EngramAccessService({
       config: {
         memoryDir,
@@ -5355,7 +5364,7 @@ test("recall debug snapshot relativizes absolute internal paths (#2077)", async 
         searchBackend: "qmd",
         qmdEnabled: true,
       },
-      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: unknown) => void }) => {
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: LastRecallSnapshot) => void }) => {
         options?.onSnapshot?.(snapshot);
         return "ctx";
       },
@@ -5365,7 +5374,8 @@ test("recall debug snapshot relativizes absolute internal paths (#2077)", async 
         getLastIntentSnapshot: async () => null,
         getLastGraphRecallSnapshot: async () => null,
       },
-    } as unknown as ConstructorParameters<typeof EngramAccessService>[0]);
+
+    } as ConstructorParameters<typeof EngramAccessService>[0]);
 
     const response = await service.recall({
       query: "hello",
