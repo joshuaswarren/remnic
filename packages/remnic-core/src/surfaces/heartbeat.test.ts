@@ -365,7 +365,12 @@ test("heartbeat surface watch catches callback failures instead of leaking unhan
       ].join("\n"),
       "utf8",
     );
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    // The watch debounce plus file-event latency can exceed any fixed sleep on a
+    // loaded runner (#3683), so poll for the warning with a bounded wait.
+    const deadline = Date.now() + 2_000;
+    while (warnings.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
   } finally {
     console.warn = originalWarn;
     stop();
