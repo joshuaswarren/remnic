@@ -23,6 +23,16 @@ test("the knowledge index reflects an entity written by another manager for the 
 
     await writer.writeEntity("Bob", "person", ["Bob works on the launch."]);
     assert.ok(reader.getEntityMutationVersion() > revision, "reader sees the shared entity revision advance");
+
+    // Stale while revalidate (#R91 jarvis-ml P0): the revision bump makes the
+    // warmed cache stale, and the reader serves it immediately instead of
+    // rebuilding the whole corpus on the event loop. The rebuild lands in
+    // the background; the next call after it publishes the peer write.
+    const stale = await reader.buildKnowledgeIndex(config, limits);
+    assert.equal(stale.cached, true, "the stale corpus serves from cache");
+    assert.doesNotMatch(stale.result, /\bBob\b/, "the stale corpus predates the peer write");
+
+    await reader.whenKnowledgeIndexFresh();
     const fresh = await new StorageManager(memoryDir).buildKnowledgeIndex(config, limits);
     assert.match(fresh.result, /\bBob\b/, "a fresh reader confirms the write reached the same directory");
 

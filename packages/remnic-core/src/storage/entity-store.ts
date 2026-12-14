@@ -751,6 +751,13 @@ export class EntityStore {
           if (!entity.name.trim() || !entity.type.trim()) continue;
           entities.push(entity);
         }
+        // Yield the event loop between batches: parsing 100 entities is
+        // synchronous CPU work, and without a yield the full-corpus scan
+        // pins the loop for 15-20 s under load (the jarvis-ml 102 % CPU /
+        // 1201 ms event-lag P0).
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setImmediate(resolve);
+        await promise;
       }
       // A signal that fired during the last batch's await would otherwise publish
       // and return as if uncancelled (issue #2307 review).
@@ -768,6 +775,13 @@ export class EntityStore {
    * Build the Knowledge Index: a compact markdown table of top-scored entities.
    * Respects maxEntities and maxChars limits from config.
    */
+  private knowledgeIndexRebuild: Promise<void> | null = null;
+
+  /** The in-flight corpus rebuild, or null when the cache is being served as-is. */
+  whenKnowledgeIndexFresh(): Promise<void> | null {
+    return this.knowledgeIndexRebuild;
+  }
+
   async buildKnowledgeIndex(
     config: PluginConfig,
     overrides?: { maxEntities?: number; maxChars?: number },
@@ -796,6 +810,26 @@ export class EntityStore {
     ) {
       scored = cache.scored;
       cached = true;
+    } else if (cache) {
+      // Stale while revalidate: a previous corpus (even an outdated one) is
+      // infinitely better to serve than a 15-20 s full-corpus rebuild on the
+      // event loop. Recall latency becomes independent of corpus size; the
+      // rebuild runs in the background and publishes atomically under the
+      // same revision/key guard as an inline build. One rebuild at a time.
+      scored = cache.scored;
+      cached = true;
+      if (!this.knowledgeIndexRebuild) {
+        // The field stores the finally-chain: its rejection is consumed by the
+        // trailing catch so a failed rebuild never surfaces as an unhandled
+        // rejection; awaiters read the same chain through
+        // whenKnowledgeIndexFresh() and handle it.
+        const rebuild = this.rebuildKnowledgeIndex(liveRevision, liveKeyId);
+        this.knowledgeIndexRebuild = rebuild
+          .finally(() => {
+            if (this.knowledgeIndexRebuild === rebuild) this.knowledgeIndexRebuild = null;
+          })
+          .catch(() => {});
+      }
     } else {
       const entities = await this.deps.readAllEntityFiles();
       const now = new Date();
@@ -851,6 +885,30 @@ export class EntityStore {
 
     const result = rows.length === 0 ? "" : `${header}\n${rows.join("\n")}\n`;
     return { result, cached };
+  }
+
+  /** The corpus read + score + publish, guarded by the same revision/key checks as an inline build. */
+  private async rebuildKnowledgeIndex(liveRevision: number, liveKeyId: string): Promise<void> {
+    const entities = await this.deps.readAllEntityFiles();
+    const now = new Date();
+    const scored = entities.map((e) => ({
+      name: e.name,
+      type: e.type,
+      score: this.deps.storageManagerClass.scoreEntity(e, now),
+      factCount: e.facts.length,
+      summary: e.synthesis ?? e.summary,
+      topRelationships: e.relationships.slice(0, 3).map((r) => r.target),
+    }));
+    scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.type.localeCompare(b.type));
+    // Publish only when the shared revision held across the corpus read: a peer
+    // write landing mid-scan must not pin a half-seen corpus, and a lock
+    // landing mid-scan must not persist just-read plaintext (#3530).
+    if (
+      this.deps.getEntityMutationVersion() === liveRevision &&
+      this.deps.getEntityCacheSecureStoreKey() === liveKeyId
+    ) {
+      this.deps.knowledgeIndexCache = { scored, builtAt: Date.now(), revision: liveRevision, keyId: liveKeyId };
+    }
   }
 
   /**
