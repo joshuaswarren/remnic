@@ -165,7 +165,6 @@ export class EntityStore {
           serializeEntityFile(located.entity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()),
         );
         reconcileIfJournalMovedSync(stateDir, idsAtResolve, this.deps.currentHistoricalIds());
-        this.deps.invalidateKnowledgeIndexCache();
         this.deps.bumpEntityMutationVersion();
         return true;
       }
@@ -373,7 +372,6 @@ export class EntityStore {
 
     await this.deps.snapshotBeforeWrite(filePath, "write");
     await this.deps.writeStorageSecureFile(filePath, serializeEntityFile(entity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()));
-    this.deps.invalidateKnowledgeIndexCache();
     this.deps.bumpMemoryStatusVersion(); // invalidate entity cache
     this.deps.bumpEntityMutationVersion();
     log.debug(`wrote entity ${normalized}`);
@@ -659,7 +657,6 @@ export class EntityStore {
     await this.deps.removeEntitySynthesisQueueEntries([
       ...new Set([name, this.deps.normalizeEntityName(entity.name, entity.type)]),
     ]);
-    this.deps.invalidateKnowledgeIndexCache();
     this.deps.bumpMemoryStatusVersion(); // invalidate entity cache
     this.deps.bumpEntityMutationVersion();
   }

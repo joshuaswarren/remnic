@@ -130,16 +130,24 @@ export class KnowledgeIndexSwr {
   }
 
   /** The corpus read + score + publish, guarded by the same revision/key checks as an inline build. */
-  private async rebuild(liveRevision: number, liveKeyId: string): Promise<void> {
+  private async rebuild(liveRevision: number, liveKeyId: string, rekick = true): Promise<void> {
     const scored = this.scoreCorpus(await this.deps.readAllEntityFiles(), new Date());
-    // Publish only when the shared revision held across the corpus read: a peer
-    // write landing mid-scan must not pin a half-seen corpus, and a lock
-    // landing mid-scan must not persist just-read plaintext (#3530).
-    if (
-      this.deps.getEntityMutationVersion() === liveRevision &&
-      this.deps.getEntityCacheSecureStoreKey() === liveKeyId
-    ) {
+    if (this.deps.getEntityCacheSecureStoreKey() !== liveKeyId) {
+      // A lock landing mid-scan must not persist just-read plaintext (#3530):
+      // give up; the next recall kicks a fresh rebuild once unlocked.
+      return;
+    }
+    if (this.deps.getEntityMutationVersion() === liveRevision) {
       this.deps.knowledgeIndexCache = { scored, builtAt: Date.now(), revision: liveRevision, keyId: liveKeyId };
+      return;
+    }
+    // The revision advanced mid-scan (a write burst). One immediate re-scan
+    // with the fresh revision lets the rebuild converge after the burst
+    // instead of waiting for the next recall to kick it (Kilo #3817 round 2).
+    // Bounded to one re-kick: under truly continuous writes each scan still
+    // serves the stale corpus, which is the SWR contract.
+    if (rekick) {
+      await this.rebuild(this.deps.getEntityMutationVersion(), liveKeyId, false);
     }
   }
 
