@@ -21,6 +21,7 @@ import {
   dropEntityMentionIndexCache,
   persistedMentionIndexCachedFilesForTest,
   readPersistedEntityMentionIndex,
+  resetEntityMentionIndexMemoryForTest,
   setPersistedMentionIndexReadObserverForTest,
   settleEntityMentionIndex,
 } from "../packages/remnic-core/src/entity-mention-index-cache.js";
@@ -215,5 +216,119 @@ test("cached persisted indexes stay bounded across many storage roots (#3752 rev
     setPersistedMentionIndexReadObserverForTest(undefined);
     dropEntityMentionIndexCache();
     await rm(base, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("a daemon restart serves a fresh persisted mention index without a corpus rescan", async () => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-restart-serve");
+  try {
+    await seed(storage);
+    const warm = await recall(config, storage, QUERY);
+    assert.ok(warm !== null, "fixture recall should surface the seeded entity");
+    await settleEntityMentionIndex();
+
+    // A process restart clears every in-memory slot and parsed-file entry but
+    // leaves the persisted index and the version sentinel logs on disk. With
+    // no writes since the publish, the persisted index is still current, so
+    // the first recall of the new process must not pay a full corpus scan.
+    resetEntityMentionIndexMemoryForTest();
+    const restartedStorage = new StorageManager(memoryDir, config.entitySchemas);
+
+    let entityScans = 0;
+    let memoryScans = 0;
+    const originalReadAllEntityFiles = restartedStorage.readAllEntityFiles.bind(restartedStorage);
+    const originalReadAllMemories = restartedStorage.readAllMemories.bind(restartedStorage);
+    restartedStorage.readAllEntityFiles = async (...args) => {
+      entityScans += 1;
+      return originalReadAllEntityFiles(...args);
+    };
+    restartedStorage.readAllMemories = async (...args) => {
+      memoryScans += 1;
+      return originalReadAllMemories(...args);
+    };
+
+    const cold = await recall(config, restartedStorage, QUERY);
+    assert.equal(cold, warm, "the persisted index should produce the same section as the in-memory build");
+    assert.equal(entityScans, 0, "first recall after a restart re-scanned every entity file");
+    assert.equal(memoryScans, 0, "first recall after a restart re-scanned the memory corpus");
+  } finally {
+    await removeHarness(memoryDir, workspaceDir);
+  }
+});
+
+test("a persisted index stale at restart still rebuilds from the corpus", async () => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-restart-stale");
+  try {
+    await seed(storage);
+    await recall(config, storage, QUERY);
+    await settleEntityMentionIndex();
+
+    // A write after the publish moves the mention epoch, so the persisted
+    // index no longer matches live identity at the next process start.
+    await storage.writeMemory("fact", "The tide tables arrive every Tuesday.", {});
+    resetEntityMentionIndexMemoryForTest();
+    const restartedStorage = new StorageManager(memoryDir, config.entitySchemas);
+
+    let entityScans = 0;
+    const originalReadAllEntityFiles = restartedStorage.readAllEntityFiles.bind(restartedStorage);
+    restartedStorage.readAllEntityFiles = async (...args) => {
+      entityScans += 1;
+      return originalReadAllEntityFiles(...args);
+    };
+
+    const cold = await recall(config, restartedStorage, QUERY);
+    assert.ok(cold !== null, "a rebuilt index should still surface the seeded entity");
+    assert.ok(entityScans > 0, "a stale persisted index must not be served as current");
+  } finally {
+    await removeHarness(memoryDir, workspaceDir);
+  }
+});
+
+test("a carried-snippet rebuild never stamps a cold-servable sidecar", async () => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-restart-carried");
+  let releaseMemories: () => void = () => {};
+  try {
+    await seed(storage);
+    await recall(config, storage, QUERY);
+    await settleEntityMentionIndex();
+
+    // Memory corpus drifts, then an entity write bumps the mutation version:
+    // the next warm recall takes the entity-only rebuild path and carries the
+    // previous index's snippets rather than rescanning the corpus, so the
+    // index it publishes cannot claim the post-write mention identity.
+    await storage.writeMemory("fact", "The tide tables arrive every Tuesday.", {});
+    await storage.writeEntity("Fern Relay", "project", ["Fern Relay watches the fog line."]);
+
+    // Hold the corpus reads the armed follow-up full rebuild needs, so the
+    // disk state the carried rebuild published is what a restart would serve.
+    const originalReadAllMemories = storage.readAllMemories.bind(storage);
+    const gate = new Promise<void>((resolve) => {
+      releaseMemories = resolve;
+    });
+    storage.readAllMemories = (...args: Parameters<typeof originalReadAllMemories>) =>
+      gate.then(() => originalReadAllMemories(...args));
+
+    await recall(config, storage, QUERY);
+
+    resetEntityMentionIndexMemoryForTest();
+    releaseMemories();
+    const restartedStorage = new StorageManager(memoryDir, config.entitySchemas);
+
+    let entityScans = 0;
+    const originalReadAllEntityFiles = restartedStorage.readAllEntityFiles.bind(restartedStorage);
+    restartedStorage.readAllEntityFiles = async (...args) => {
+      entityScans += 1;
+      return originalReadAllEntityFiles(...args);
+    };
+
+    const cold = await recall(config, restartedStorage, QUERY);
+    assert.ok(cold !== null, "a rebuilt index should still surface the seeded entity");
+    assert.ok(
+      entityScans > 0,
+      "a carried build's index must not be served to a cold process claiming the current identity",
+    );
+  } finally {
+    releaseMemories();
+    await removeHarness(memoryDir, workspaceDir);
   }
 });

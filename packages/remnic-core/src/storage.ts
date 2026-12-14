@@ -2078,6 +2078,19 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
 
   /**
+   * Content-stable counterpart of `hotCacheKeyId()`: a sha256 fingerprint of
+   * the key bytes, so a persisted artifact can tell two keys apart across a
+   * restart — the `secure-store:key:N` id is a process-local sequence that a
+   * different key re-claims in a new process. Plaintext and locked stores
+   * share the "" namespace, same as `hotCacheKeyId()`.
+   */
+  secureStoreKeyFingerprint(): string {
+    return this._secureStoreKey === null
+      ? ""
+      : `secure-store:sha256:${createHash("sha256").update(this._secureStoreKey).digest("hex").slice(0, 24)}`;
+  }
+
+  /**
    * Resolved hot-cache gate for THIS store (issue #1902, Cursor Medium): the
    * per-instance override if one was passed, else the per-dir/process default.
    * Recall sub-stages (verified-recall, semantic-rule) read this to honor the
