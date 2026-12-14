@@ -17,18 +17,20 @@ const TTL_MS = 120_000;
 
 const entries = new Map<
   string,
-  { response: EngramAccessObserveResponse; expiresAtMs: number; hits: number }
+  { requestHash: string; response: EngramAccessObserveResponse; expiresAtMs: number; hits: number }
 >();
 
 /**
- * True when `key` has a live fast entry (a store replay served it inside the
- * TTL). An expired entry is dropped lazily here so the caller falls back to
- * the idempotency store and re-arms a fresh one.
+ * True when `key` has a live fast entry whose requestHash matches (the same
+ * payload the store replayed). An expired or hash-mismatched entry is dropped
+ * lazily here so the caller falls back to the idempotency store — preserving
+ * the #1649 reuse-conflict semantics (a same-key different-payload request
+ * must reach the store and throw, never be served a foreign response).
  */
-export function observeReplayFastPathHas(key: string): boolean {
+export function observeReplayFastPathHas(key: string, requestHash: string): boolean {
   const fast = entries.get(key);
   if (fast === undefined) return false;
-  if (fast.expiresAtMs <= Date.now()) {
+  if (fast.requestHash !== requestHash || fast.expiresAtMs <= Date.now()) {
     entries.delete(key);
     return false;
   }
@@ -56,24 +58,26 @@ export function observeReplayFastPathReplay(key: string): EngramAccessObserveRes
   return { ...fast.response, idempotencyReplay: true };
 }
 
-/** Test seam: read a live fast entry (hits/expiry) without mutating it. */
+/** Test seam: read a live fast entry (hash/hits/expiry) without mutating it. */
 export function observeReplayFastPathEntry(
   key: string,
-): { response: EngramAccessObserveResponse; expiresAtMs: number; hits: number } | undefined {
+): { requestHash: string; response: EngramAccessObserveResponse; expiresAtMs: number; hits: number } | undefined {
   return entries.get(key);
 }
 
 /** Mirror a store replay into the fast path (cap: oldest-inserted evicted;
- *  the 512-key ceiling matches AccessIdempotencyStore.prune). */
+ *  the 512-key ceiling matches AccessIdempotencyStore.prune). The requestHash
+ *  is stored with the entry so replays only serve the identical payload. */
 export function observeReplayFastPathSeed(
   key: string,
+  requestHash: string,
   response: EngramAccessObserveResponse,
 ): void {
   if (entries.size >= MAX_ENTRIES && !entries.has(key)) {
     const oldest = entries.keys().next().value;
     if (oldest !== undefined) entries.delete(oldest);
   }
-  entries.set(key, { response, expiresAtMs: Date.now() + TTL_MS, hits: 1 });
+  entries.set(key, { requestHash, response, expiresAtMs: Date.now() + TTL_MS, hits: 1 });
 }
 
 /** Test seam: restore pristine module state (mirrors

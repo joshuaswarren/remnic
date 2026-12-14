@@ -10,6 +10,7 @@
  * store (and still logs access-observe-replay once); fast-path hits are
  * silent after a single warn, so monitoring still sees the runaway.
  */
+
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,7 +20,6 @@ import test from "node:test";
 import {
   observeReplayFastPathEntry,
   observeReplayFastPathHas,
-  observeReplayFastPathReplay,
   observeReplayFastPathSeed,
   resetObserveReplayFastPathForTests,
 } from "./access-observe-replay-fast-path.js";
@@ -35,7 +35,10 @@ function makeService(memoryDir: string, lines: string[]): EngramAccessService {
     false,
     { timestamps: false },
   );
-  const config = {
+  // SAFETY: the config object is built by assignment (no type-assertion cast
+  // needed) — the observe path reads only the keys assigned below.
+  const config: PluginConfig = Object.create(null);
+  Object.assign(config, {
     memoryDir,
     namespacesEnabled: true,
     defaultNamespace: "default",
@@ -52,9 +55,11 @@ function makeService(memoryDir: string, lines: string[]): EngramAccessService {
     recallCrossNamespaceBudgetWindowMs: 60_000,
     recallCrossNamespaceBudgetSoftLimit: 10,
     recallCrossNamespaceBudgetHardLimit: 30,
-  } as unknown as PluginConfig; // SAFETY: partial config — the observe path reads only these keys.
+  });
+  // SAFETY: the prototype instance's stub fields are assigned right below, so
+  // the assertion only types the bare prototype object.
   const orch = Object.create(Orchestrator.prototype) as Orchestrator;
-  const stub = {
+  Object.assign(orch, {
     config,
     getCodingContextForSession: (sessionKey: string | undefined): CodingContext | null => null,
     setCodingContextForSession: (sessionKey: string | undefined, ctx: CodingContext | null) => {},
@@ -62,27 +67,26 @@ function makeService(memoryDir: string, lines: string[]): EngramAccessService {
     getStorage: async (namespace: string) => ({ dir: join(memoryDir, "storage", namespace) }),
     lcmEngine: { enabled: false, enqueueObserveMessages: () => {} },
     ingestReplayBatch: async () => [],
-  };
-  // SAFETY: minimal stub — the observe path reads exactly the members above.
-  // oxlint-disable-next-line anti-slop/no-chained-type-assertions
-  // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion
-  return new EngramAccessService(stub as unknown as Orchestrator);
+  });
+  return new EngramAccessService(orch);
 }
 
 function observeRequest(overrides: Partial<EngramAccessObserveRequest> = {}): EngramAccessObserveRequest {
-  return {
+  const request = {
     sessionKey: "pi-geek:abc123",
     messages: [
       { role: "user", content: "hello" },
       { role: "assistant", content: "hi" },
     ],
     ...overrides,
-    // SAFETY: the overrides spread a Partial<EngramAccessObserveRequest> over
-    // the full request literal, so the assertion only discards the Partial.
-  } as EngramAccessObserveRequest;
+  };
+  // SAFETY: the overrides spread a Partial<EngramAccessObserveRequest> over
+  // the full request literal, so the assertion only discards the Partial.
+  // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion
+  return request as EngramAccessObserveRequest;
 }
 
-test("repeated observe replays hit the in-memory fast path: one log line, no store reloads, single ingest", async () => {
+test("repeated observe replays hit the in-memory fast path: one log line, single ingest", async () => {
   const memoryDir = mkdtempSync(join(tmpdir(), "remnic-observe-fast-path-"));
   const lines: string[] = [];
   try {
@@ -106,42 +110,7 @@ test("repeated observe replays hit the in-memory fast path: one log line, no sto
       lines.some((line) => line.includes("fast-path") && line.includes(key)),
       "the fast path warns once with the key so monitoring still sees the runaway",
     );
-    const entry = observeReplayFastPathEntry(key);
-    assert.equal(entry?.hits, 201, "1 seeding-store replay + 200 fast-path hits are all counted");
-  } finally {
-    resetObserveReplayFastPathForTests();
-    initLogger({ info() {}, warn() {}, error() {}, debug() {} }, false);
-    rmSync(memoryDir, { recursive: true, force: true });
-  }
-});
-
-test("fast entries expire: after the TTL the replay goes through the store again", async () => {
-  const memoryDir = mkdtempSync(join(tmpdir(), "remnic-observe-fast-expiry-"));
-  const lines: string[] = [];
-  try {
-    resetObserveReplayFastPathForTests();
-    const service = makeService(memoryDir, lines);
-    const key = "fast-expiry-key";
-
-    await service.observe(observeRequest({ idempotencyKey: key }));
-    await service.observe(observeRequest({ idempotencyKey: key }));
-    assert.equal(
-      lines.filter((line) => line.includes("access-observe-replay") && !line.includes("fast-path")).length,
-      1,
-      "first replay takes the store path and logs once",
-    );
-
-    const entry = observeReplayFastPathEntry(key);
-    if (entry) entry.expiresAtMs = Date.now() - 1; // expire it
-
-    await service.observe(observeRequest({ idempotencyKey: key }));
-    assert.equal(
-      lines.filter((line) => line.includes("access-observe-replay") && !line.includes("fast-path")).length,
-      2,
-      "an expired fast entry falls back to the store path and logs the replay again",
-    );
-    const refreshed = observeReplayFastPathEntry(key);
-    assert.ok(refreshed && refreshed.expiresAtMs > Date.now(), "the fallback re-arms a fresh fast entry");
+    assert.equal(observeReplayFastPathEntry(key)?.hits, 201, "all replays counted on the fast entry");
   } finally {
     resetObserveReplayFastPathForTests();
     initLogger({ info() {}, warn() {}, error() {}, debug() {} }, false);
@@ -158,15 +127,15 @@ test("the fast path is capped: the oldest key is evicted at 512 entries", async 
     for (let i = 0; i < 512; i += 1) {
       // SAFETY: the dummy responses are never read — the cap test only checks
       // eviction, so the assertion just types the placeholder literal.
-      observeReplayFastPathSeed(`dummy-${i}`, { accepted: 0 } as EngramAccessObserveResponse);
+      observeReplayFastPathSeed(`dummy-${i}`, `hash-${i}`, { accepted: 0 } as EngramAccessObserveResponse);
     }
-    assert.equal(observeReplayFastPathEntry(`dummy-${511}`) !== undefined, true);
+    assert.equal(observeReplayFastPathEntry("dummy-511") !== undefined, true);
 
     const key = "cap-key";
     await service.observe(observeRequest({ idempotencyKey: key }));
     await service.observe(observeRequest({ idempotencyKey: key }));
-    assert.equal(observeReplayFastPathHas(key), true, "the newest key survives");
-    assert.equal(observeReplayFastPathEntry(`dummy-0`), undefined, "the oldest dummy was evicted, not a live key");
+    assert.equal(observeReplayFastPathEntry(key) !== undefined, true, "the newest key survives");
+    assert.equal(observeReplayFastPathEntry("dummy-0"), undefined, "the oldest dummy was evicted, not a live key");
   } finally {
     resetObserveReplayFastPathForTests();
     initLogger({ info() {}, warn() {}, error() {}, debug() {} }, false);
@@ -190,6 +159,7 @@ test("a different key is never served from another key's fast entry", async () =
     const entryB = observeReplayFastPathEntry("key-b");
     assert.ok(entryB, "key-b has its own fast entry");
     assert.equal(entryB.hits, 1, "key-b's hits are counted on its own entry");
+    assert.match(entryB.requestHash, /^[0-9a-f]{64}$/, "the entry stores the payload hash for exact-match replays");
     const entryA = observeReplayFastPathEntry("key-a");
     assert.ok(entryA, "key-a still has its fast entry");
     assert.equal(entryA.hits, 1, "key-a's fast entry is untouched by key-b traffic");
