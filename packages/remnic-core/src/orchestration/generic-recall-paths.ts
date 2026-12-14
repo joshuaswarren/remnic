@@ -269,9 +269,31 @@ function isProfileProjectionPath(
   source: GenericRecallPathSource,
 ): boolean {
   return collectionSpellings(filePath, policy, source).some((candidate) => {
-    const relative = policy.memoryDir && path.isAbsolute(candidate)
-      ? path.relative(policy.memoryDir, candidate)
-      : candidate;
+    const segments = candidate.replace(/\\/g, "/").split("/");
+    // A leading segment naming the hit's own qmd collection is a collection
+    // name, not a directory: never test it as a namespaces/ path, or a
+    // collection named "namespaces" would make every profile.md in it read
+    // as a namespace projection.
+    if (
+      source === "qmd" &&
+      (isQmdCollectionPrefix(segments[0] ?? "", policy.qmdColdCollection, source) ||
+        isQmdCollectionPrefix(segments[0] ?? "", policy.qmdCollection, source) ||
+        isQmdCollectionPrefix(segments[0] ?? "", policy.requestedCollection, source))
+    ) {
+      return false;
+    }
+    // Resolve relative candidates against the process root before relativizing
+    // to the memory root: the walker emits root-prefixed relative paths, so
+    // testing them verbatim misreads an ordinary memory as a projection when
+    // the memory root itself is relative. Keep the old spelling when it would
+    // escape the root (a root-relative candidate keeps prior behavior).
+    let relative = candidate;
+    if (policy.memoryDir) {
+      const base = path.resolve(policy.memoryDir);
+      const absolute = path.isAbsolute(candidate) ? candidate : path.resolve(candidate);
+      const within = path.relative(base, absolute);
+      relative = within.startsWith("..") ? candidate : within;
+    }
     const parts = relative.replace(/\\/g, "/").split("/");
     return relative === "profile.md" ||
       (parts.length === 3 && parts[0] === "namespaces" && parts[2] === "profile.md");
