@@ -90,3 +90,24 @@ test("a failed corpus read leaves the stale corpus serving (no wipe on throw)", 
   }
 });
 
+test("a same-manager write patches the cached corpus so the next recall is a fresh cache hit", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-ki-swr-patch-"));
+  try {
+    const config = parseConfig({ openaiApiKey: "sk-test", memoryDir });
+    const limits = { maxEntities: 20, maxChars: 4000 };
+    const writer = new StorageManager(memoryDir);
+    await writer.writeEntity("Alice", "person", ["Alice works on the launch."]);
+    const warm = await writer.buildKnowledgeIndex(config, limits);
+    assert.match(warm.result, /\bAlice\b/);
+    // The mutation upserts the written entity into the cached scored corpus
+    // and re-stamps it at the current revision: the next recall serves the
+    // patch as a TTL-fresh cache hit (no synchronous full-corpus rebuild).
+    await writer.writeEntity("Bob", "person", ["Bob works on the launch."]);
+    const patched = await writer.buildKnowledgeIndex(config, limits);
+    assert.equal(patched.cached, true, "the patched cache serves as a cache hit");
+    assert.match(patched.result, /\bBob\b/, "the just-written entity is visible immediately");
+    assert.match(patched.result, /\bAlice\b/, "the pre-write entity survives the patch");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});

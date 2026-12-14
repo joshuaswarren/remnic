@@ -6451,10 +6451,13 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   invalidateKnowledgeIndexCache(): void {
     this.knowledgeIndexCache = null;
   }
-
-  /** The in-flight knowledge-index corpus rebuild, or null when none is running. */
+  /** The in-flight knowledge-index rebuild, or null. */
   whenKnowledgeIndexFresh(): Promise<void> | null {
     return this.entityStore.whenKnowledgeIndexFresh();
+  }
+  /** Incrementally upsert a just-written entity into the cached scored corpus (#3817). */
+  patchKnowledgeIndexCache(entity: EntityFile): void {
+    this.entityStore.patchKnowledgeIndexCache(entity);
   }
 
   // ---------------------------------------------------------------------------

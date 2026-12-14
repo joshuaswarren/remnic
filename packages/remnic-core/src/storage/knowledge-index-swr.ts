@@ -129,6 +129,37 @@ export class KnowledgeIndexSwr {
     return { result, cached };
   }
 
+  /**
+   * Incrementally patch the written entity into the cached scored corpus
+   * (#3817 deploy finding): a same-manager mutation must be visible on the
+   * next recall (#3529) WITHOUT the 15-20 s inline full-corpus rebuild, so
+   * the mutation upserts its own scored row and re-stamps the cache at the
+   * current revision. Score consistency across the whole corpus converges
+   * on the next background rebuild. No-op on a cold cache (the next build
+   * picks the entity up) or on a secure-store key change (never serve a
+   * corpus decrypted under a different key, #3530).
+   */
+  patchWrittenEntity(entity: EntityFile): void {
+    const cache = this.deps.knowledgeIndexCache;
+    if (!cache || this.deps.getEntityCacheSecureStoreKey() !== cache.keyId) return;
+    const scored = cache.scored.filter((row) => row.name !== entity.name);
+    scored.unshift({
+      name: entity.name,
+      type: entity.type,
+      score: this.deps.storageManagerClass.scoreEntity(entity, new Date()),
+      factCount: entity.facts.length,
+      summary: entity.synthesis ?? entity.summary,
+      topRelationships: entity.relationships.slice(0, 3).map((r) => r.target),
+    });
+    scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.type.localeCompare(b.type));
+    this.deps.knowledgeIndexCache = {
+      scored,
+      builtAt: Date.now(),
+      revision: this.deps.getEntityMutationVersion(),
+      keyId: cache.keyId,
+    };
+  }
+
   /** The corpus read + score + publish, guarded by the same revision/key checks as an inline build. */
   private async rebuild(liveRevision: number, liveKeyId: string, rekick = true): Promise<void> {
     const scored = this.scoreCorpus(await this.deps.readAllEntityFiles(), new Date());
