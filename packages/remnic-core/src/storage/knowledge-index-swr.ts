@@ -18,6 +18,16 @@ export interface KnowledgeIndexSwrDeps {
   readAllEntityFiles(): Promise<EntityFile[]>;
 }
 
+/** The caller-supplied limit when finite (explicit 0 keeps a valid 0), else the configured default. */
+function overrideLimit(value: number | undefined, fallback: number): number {
+  return finiteNumber(value) ? Math.max(0, Math.floor(value)) : fallback;
+}
+
+/** Type guard: Number.isFinite narrows to number for TS control flow. */
+function finiteNumber(value: number | undefined): value is number {
+  return Number.isFinite(value);
+}
+
 export class KnowledgeIndexSwr {
   /** The stored finally-chain: one rebuild at a time; see the kick site. */
   private rebuildChain: Promise<void> | null = null;
@@ -92,9 +102,7 @@ export class KnowledgeIndexSwr {
     }
 
     // Sort by score descending, take top N
-    const maxEntities = typeof overrides?.maxEntities === "number"
-      ? Math.max(0, Math.floor(overrides.maxEntities))
-      : config.knowledgeIndexMaxEntities;
+    const maxEntities = overrideLimit(overrides?.maxEntities, config.knowledgeIndexMaxEntities);
     const topN = scored.slice(0, maxEntities);
 
     if (topN.length === 0) return { result: "", cached };
@@ -103,9 +111,7 @@ export class KnowledgeIndexSwr {
     const header = "## Knowledge Index\n\n| Entity | Type | Summary | Connected to |\n|--------|------|---------|-------------|";
     const rows: string[] = [];
     let totalChars = header.length;
-    const maxChars = typeof overrides?.maxChars === "number"
-      ? Math.max(0, Math.floor(overrides.maxChars))
-      : config.knowledgeIndexMaxChars;
+    const maxChars = overrideLimit(overrides?.maxChars, config.knowledgeIndexMaxChars);
 
     for (const entity of topN) {
       const summary = entity.summary || `${entity.factCount} facts`;
