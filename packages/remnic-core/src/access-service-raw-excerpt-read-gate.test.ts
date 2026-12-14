@@ -806,5 +806,6 @@ test("structured recall count and IDs describe only records the response resolve
   });
 
   assert.deepEqual(response.results.map(({ id }) => id), ["resolved-canary"]);
+  assert.deepEqual(response.memoryIds, ["resolved-canary"]);
   assert.equal(response.count, response.results.length);
 });
