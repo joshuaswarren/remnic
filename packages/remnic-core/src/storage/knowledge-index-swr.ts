@@ -15,6 +15,7 @@ export interface KnowledgeIndexSwrDeps {
   knowledgeIndexCache: { scored: ScoredEntity[]; builtAt: number; revision: number; keyId: string } | null;
   getEntityMutationVersion(): number;
   getEntityCacheSecureStoreKey(): string;
+  normalizeEntityName(raw: string, type: string): string;
   readAllEntityFiles(): Promise<EntityFile[]>;
 }
 
@@ -149,14 +150,17 @@ export class KnowledgeIndexSwr {
     // that case - the SWR branch serves it and the background rebuild
     // converges both the peer write and this one.
     if (cache.revision !== preBumpRevision) return;
-    // Drop only the rows for THIS entity, case-insensitively: same-name
-    // entities of other types (person-alice.md vs project-alice.md) are
-    // distinct rows, but case-only rewrites resolve to the same file and
-    // must replace the old row, not duplicate it.
-    const nameKey = entity.name.toLowerCase();
-    const typeKey = entity.type.toLowerCase();
+    // Drop only the rows for THIS entity, keyed on the canonical entity
+    // identity: stored row names are raw input names (entity-store.ts:372),
+    // so case/punctuation-only rewrites (ALICE, Mary-Jane vs Mary Jane)
+    // resolve to the same file and must replace the old row, while
+    // same-name entities of other types (person-alice vs project-alice)
+    // are distinct rows. The full rebuild converges fuzzy-alias edges.
+    const identityKey = this.deps.normalizeEntityName(entity.name, entity.type).toLowerCase();
     const scored = cache.scored.filter(
-      (row) => row.name.toLowerCase() !== nameKey || row.type.toLowerCase() !== typeKey,
+      (row) =>
+        this.deps.normalizeEntityName(row.name, row.type).toLowerCase() !== identityKey ||
+        row.type.toLowerCase() !== entity.type.toLowerCase(),
     );
     scored.unshift({
       name: entity.name,
