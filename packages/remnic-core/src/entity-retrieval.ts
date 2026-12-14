@@ -3,7 +3,6 @@ import { readNativeChunks } from "./entity-recall-reads.js";
 import { renderAuthorityBoundContent } from "./recall-context-composition.js";
 import { createHash } from "node:crypto";
 import { sanitizeMemoryContent } from "./sanitize.js";
-import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { NativeKnowledgeChunk } from "./native-knowledge.js";
 import { compareEntityTimestamps, normalizeEntityName, type StorageManager } from "./storage.js";
@@ -16,7 +15,7 @@ import {
   isStructuralEntityFollowUpQuery,
   type EntityQueryMode,
 } from "./entity-retrieval-i18n.js";
-import { buildOriginStructuredSections, sanitizeOriginatedFacts, type EntityOriginStructuredSection } from "./entity-origin-fields.js";
+import { buildOriginStructuredSections, sanitizeOriginatedFacts } from "./entity-origin-fields.js";
 import {
   checkEntityRecallAbort,
   entityRecallSectionAbsent,
@@ -27,63 +26,26 @@ import { applyCarriedMemorySnippets } from "./entity-mention-carry.js";
 import {
   entityMentionCacheGeneration,
   entityMentionIdentity,
-  entityMentionPersistedIndexReadable,
   entityMentionScopeKey,
   noteWarmPersistedMentionIndex,
   peekWarmEntityMentionIndex,
-  persistedMentionIndexMetaFile,
-  readPersistedEntityMentionIndex,
   resolveEntityMentionIndex,
-  writePersistedEntityMentionIndex,
-  type EntityMentionIdentity,
-  type PersistedMentionIndexSummary,
 } from "./entity-mention-index-cache.js";
-import { z } from "zod";
-const ENTITY_INDEX_VERSION = 3;
+import {
+  ENTITY_INDEX_VERSION,
+  entitiesDigest,
+  readCurrentPersistedEntityIndex,
+  readEntityIndexState,
+  summarizeEntityIndex,
+  writeEntityIndexState,
+  type EntityMentionIndex,
+  type EntityMentionIndexEntry,
+} from "./entity-mention-index-state.js";
 const RECENT_TRANSCRIPT_LOOKBACK_HOURS = 24;
 const INSTRUCTION_LIKE_RE = /\b(always|never|must|should|remember to|do not|don't|process|workflow|template|checklist|instruction)\b/i;
 const METADATA_WRAPPER_RE = /^(source|context|metadata|notes?):/i;
 const BELIEF_LEDGER_SECTION_KEY = "belief_ledger";
 const BELIEF_LEDGER_FACT_RE = /^claim=([^;]+);\s*status=([^;]+);\s*updatedAt=([^;]+);\s*(.+)$/;
-type EntityMentionIndexEntry = {
-  canonicalId: string;
-  name: string;
-  type: string;
-  summary?: string;
-  aliases: string[];
-  facts: string[];
-  timelineFacts: string[];
-  timelineFactOrigins?: Array<string | undefined>;
-  structuredSections: EntityOriginStructuredSection[];
-  timeline: Array<{
-    timestamp: string;
-    text: string;
-    source?: string;
-    sessionKey?: string;
-    principal?: string;
-    origin?: string;
-  }>;
-  relationships: Array<{ target: string; label: string }>;
-  activity: Array<{ date: string; note: string }>;
-  factCount: number;
-  memorySnippets: string[]; memorySnippetOrigins?: Array<string | undefined>;
-  nativeChunks: Array<{
-    chunkId: string;
-    title: string;
-    sourceKind: NativeKnowledgeChunk["sourceKind"];
-    sourcePath: string;
-    snippet: string;
-    derivedDate?: string;
-  }>;
-};
-type EntityMentionIndex = {
-  version: number;
-  updatedAt: string;
-  entityStatusVersion?: number;
-  entities: EntityMentionIndexEntry[];
-  /** In-memory only. A new canonical id had no snippets to carry. */
-  pendingSnippetReconcile?: boolean;
-};
 type EntityCandidate = {
   entry: EntityMentionIndexEntry;
   alias: string;
@@ -292,79 +254,6 @@ async function resolveEntityIndexStorages(
   }
   return storages.length > 0 ? storages : [storage];
 }
-function parseEntityIndex(raw: string): EntityMentionIndex | null {
-  try {
-    const parsed = JSON.parse(raw) as Partial<EntityMentionIndex>;
-    if (parsed.version !== ENTITY_INDEX_VERSION || !Array.isArray(parsed.entities)) return null;
-    return parsed as EntityMentionIndex;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * sha256 of `JSON.stringify(entries)`, fed one entry at a time so the
- * whole-array string (45.4 MiB two-byte on the #3752 host) is never built.
- */
-function entitiesDigest(entries: readonly EntityMentionIndexEntry[]): string {
-  const hash = createHash("sha256").update("[");
-  entries.forEach((entry, i) => {
-    if (i > 0) hash.update(",");
-    hash.update(JSON.stringify(entry));
-  });
-  return hash.update("]").digest("hex");
-}
-
-/** Everything `writeEntityIndexState` renders, so equal keys mean equal file content. */
-function persistedIndexKey(index: EntityMentionIndex, digest: string): string {
-  return JSON.stringify([index.version, index.updatedAt, index.entityStatusVersion ?? null, digest]);
-}
-
-function summarizeEntityIndex(index: EntityMentionIndex): PersistedMentionIndexSummary {
-  const digest = entitiesDigest(index.entities);
-  return { digest, key: persistedIndexKey(index, digest) };
-}
-
-async function readEntityIndexState(
-  storage: StorageManager,
-  abortSignal?: AbortSignal,
-): Promise<{ index: EntityMentionIndex; digest: string } | null> {
-  checkEntityRecallAbort(abortSignal);
-  const persisted = await readPersistedEntityMentionIndex(storage.dir, parseEntityIndex, summarizeEntityIndex, abortSignal);
-  checkEntityRecallAbort(abortSignal);
-  return persisted;
-}
-async function readCurrentPersistedEntityIndex(
-  storage: StorageManager,
-  config: PluginConfig,
-  recallNamespaces: string[] | undefined,
-  namespaceStorage: ((namespace: string) => Promise<StorageManager>) | undefined,
-  scopeKey: string,
-  abortSignal?: AbortSignal,
-): Promise<{ index: EntityMentionIndex; mentionIdentity: EntityMentionIdentity | null } | null> {
-  if (
-    resolveNamespaceCapabilities(config).namespaces &&
-    namespaceStorage &&
-    recallNamespaces &&
-    recallNamespaces.length > 0
-  ) {
-    return null;
-  }
-  // Cheap generation gate first: an unreadable index is never worth loading.
-  if (!entityMentionPersistedIndexReadable(storage.dir)) return null;
-  const state = await readEntityIndexState(storage, abortSignal);
-  // Recheck after the load: a cache clear during the read must not let an
-  // invalidated index answer the negative-mention shortcut.
-  if (!entityMentionPersistedIndexReadable(storage.dir) || !state || state.index.entityStatusVersion !== storage.getMemoryStatusVersion()) {
-    return null;
-  }
-  const mentionIdentity = await readPersistedMentionIdentity(
-    storage.dir,
-    persistedIndexKey(state.index, state.digest),
-    scopeKey,
-  );
-  return { index: state.index, mentionIdentity };
-}
 type CarriedMemorySnippets = Map<string, { memorySnippets: string[]; memorySnippetOrigins?: (string | undefined)[] }>;
 
 function carriedMemorySnippets(index: EntityMentionIndex): CarriedMemorySnippets {
@@ -387,71 +276,6 @@ function nativeEntityIndexRevision(chunks: NativeKnowledgeChunk[]): string {
   return createHash("sha256").update(JSON.stringify(projection)).digest("hex");
 }
 
-async function writeEntityIndexState(
-  storage: StorageManager,
-  index: EntityMentionIndex,
-  digest: string,
-  persistGeneration: number,
-  mentionIdentity: EntityMentionIdentity | undefined,
-  scopeKey: string | undefined,
-): Promise<void> {
-  const key = persistedIndexKey(index, digest);
-  await writePersistedEntityMentionIndex(
-    storage.dir,
-    persistGeneration,
-    key,
-    () => [JSON.stringify(index, null, 2), "\n"],
-  );
-  // The identity sidecar is a cold process's only freshness proof for the
-  // index. Written after the index and bound to its content key AND scope
-  // (alias map, secure-store key, native revision), so a partially published
-  // or scope-drifted pair can only under-claim — a mismatch at read falls
-  // back to a rebuild, never a stale serve.
-  if (mentionIdentity && scopeKey && entityMentionCacheGeneration(storage.dir) === persistGeneration) {
-    await writeFile(
-      persistedMentionIndexMetaFile(storage.dir),
-      JSON.stringify({ key, mentionIdentity, scopeKey }),
-      "utf-8",
-    );
-  }
-}
-
-/**
- * The mention identity a persisted index was built at, or null when the
- * sidecar is absent, unreadable, or does not describe the current index
- * bytes. Only a matching identity lets a cold process serve the file without
- * rescanning the corpus.
- */
-const persistedMentionIndexMetaSchema = z.object({
-  key: z.string(),
-  scopeKey: z.string(),
-  mentionIdentity: z.object({
-    mentionEpoch: z.string(),
-    entityMutation: z.string(),
-  }),
-});
-
-async function readPersistedMentionIdentity(
-  dir: string,
-  expectedKey: string,
-  expectedScopeKey: string,
-): Promise<EntityMentionIdentity | null> {
-  try {
-    const parsed = persistedMentionIndexMetaSchema.safeParse(
-      JSON.parse(await readFile(persistedMentionIndexMetaFile(dir), "utf-8")),
-    );
-    if (
-      !parsed.success ||
-      parsed.data.key !== expectedKey ||
-      parsed.data.scopeKey !== expectedScopeKey
-    ) {
-      return null;
-    }
-    return parsed.data.mentionIdentity;
-  } catch {
-    return null;
-  }
-}
 
 function nativePseudoCanonicalId(chunk: NativeKnowledgeChunk): string {
   return `native:${createHash("sha256").update(chunk.sourcePath).digest("hex").slice(0, 12)}`;
