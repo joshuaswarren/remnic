@@ -276,6 +276,32 @@ export async function assembleRecallResponse(
           : rebuilt;
     }
   }
+  // Reconcile rendered rows against materialized results on every recall,
+  // not just tag-filtered ones: rows whose memory failed to serialize after
+  // retrieval (e.g. deleted between recall and read) must not stay in the
+  // injected context even when no tag filter ran.
+  if (snapshot && renderedMemories) {
+    const admitted = new Set(results.flatMap((result) => {
+      const included = includedByResult.get(result);
+      return included ? [recallMemoryKey(included)] : [];
+    }));
+    effectiveComposition = filterRenderedRecallMemories(
+      effectiveComposition, renderedMemories, admitted, tagsDroppedResults,
+    );
+    // A tag filter that empties the rendered context on a degraded backend
+    // must still surface the missing-memory recovery instead of returning a
+    // silent empty context (mirrors the rebuild path above).
+    if (
+      tagsDroppedResults &&
+      effectiveComposition.degradation?.reason === "backend-unavailable" &&
+      effectiveComposition.context.trim().length === 0
+    ) {
+      effectiveComposition = composeMissingMemoryContext({
+        detail: effectiveComposition.degradation.detail,
+      });
+    }
+  }
+  const effectiveContext = composeRecallContext(effectiveComposition);
   const filteredMemoryIds = results.map((result) => result.id);
   const debug = await deps.buildRecallDebug(
     snapshot,
