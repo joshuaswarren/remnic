@@ -200,8 +200,7 @@
     "packages/remnic-core/src/storage/windowed-memory-read.ts",
     "packages/remnic-core/src/temporal-supersession.ts",
     "packages/remnic-core/src/verified-recall.ts",
-    "src/openclaw-flush-plan-lifecycle.ts",
-    "packages/remnic-core/src/storage/knowledge-index-swr.ts"
+    "src/openclaw-flush-plan-lifecycle.ts"
   ],
   "coverage": {
     "packages/plugin-openclaw/src/delegate-runtime.ts": "openclaw-delegate-runtime",
@@ -335,7 +334,8 @@
     "packages/remnic-core/src/storage/links-frontmatter.ts": "extraction-lifecycle",
     "packages/remnic-core/src/storage/buffer-drain-inbox.ts": "extraction-lifecycle",
     "packages/remnic-core/src/orchestration/recall-qmd-phase-waits.ts": "recall-budget",
-    "packages/remnic-core/src/storage/knowledge-index-swr.ts": "extraction-lifecycle"
+    "packages/remnic-core/src/storage/knowledge-index-swr.ts": "extraction-lifecycle",
+    "packages/remnic-core/src/storage/**": "extraction-lifecycle"
   },
   "grandfathered": [
     "packages/remnic-core/src/lifecycle.ts",
