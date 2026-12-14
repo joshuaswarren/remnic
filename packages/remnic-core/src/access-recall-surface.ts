@@ -289,7 +289,10 @@ export class AccessRecallSurface {
       recordedAt: snapshotForSerialization.recordedAt,
       traceId: options.snapshot.traceId,
       plannerMode: options.normalizedMode,
-      fallbackUsed: sourcesUsed.some((source) => source !== "hybrid"),
+      fallbackUsed:
+        (options.sessionKey
+          ? this.deps.orchestrator.lastRecall.get(options.sessionKey)?.fallbackUsed === true
+          : false) || sourcesUsed.some((source) => source !== "hybrid"),
       sourcesUsed,
       disclosure: options.disclosure,
       budgetsApplied: snapshotForSerialization.budgetsApplied,
@@ -1070,7 +1073,10 @@ export class AccessRecallSurface {
           ...(budgetOverride !== undefined
             ? { budgetCharsOverride: budgetOverride }
             : {}),
-          mode, ensureMinimumRetrieval: resolveRecallAuxiliaryCapabilities(this.deps.orchestrator.config).explicitMinimum,
+          mode,
+          ensureMinimumRetrieval:
+            request.mode !== "auto" &&
+            resolveRecallAuxiliaryCapabilities(this.deps.orchestrator.config).explicitMinimum,
           onRecallPlanResolved: createRecallCorpusVersionCapture(this.deps.orchestrator, request.abortSignal, (versions) => { storageCorpusVersionsAtRecallStart = mergeRecallCorpusVersions(storageCorpusVersionsAtRecallStart, versions); }, true),
           // When the caller supplies an authenticated principal, forward
           // it via the dedicated override channel so orchestrator-side

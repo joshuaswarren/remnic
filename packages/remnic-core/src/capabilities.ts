@@ -949,7 +949,12 @@ export function resolveConsolidationCapabilities(config: ConsolidationConfigProj
 
 // ---------------------------------------------------------------------------
 // RecallAuxiliary capability set (issue #1523 batch 8).
-// Resolve extraction and auxiliary recall gates at operation entry.
+//
+// These flags gate extraction pipeline details and auxiliary recall enrichment across the orchestrator, extraction
+// pipeline, consolidation engine, and related modules. Resolved ONCE per
+// operation entry rather than re-derived from raw config at each read site.
+// All flags are non-optional booleans on PluginConfig (defaults applied at
+// the parse boundary), so the projection is a pure pass-through.
 // ---------------------------------------------------------------------------
 
 /**

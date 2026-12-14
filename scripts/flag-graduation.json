@@ -652,7 +652,7 @@
     },
     {
       "flag": "recallExplicitMinimumEnabled",
-      "addedIn": "10.0.193",
+      "addedIn": "10.0.234",
       "issue": 3734,
       "graduationCriterion": "Explicit short-query tests retain their relevant hits across stable releases without changing implicit recall or deliberate no-recall requests."
     },

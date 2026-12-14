@@ -2030,7 +2030,7 @@ export interface PluginConfig
   behaviorLoopMaxDeltaPerCycle: number;
   behaviorLoopProtectedParams: string[];
   recallPlannerEnabled: boolean;
-  recallExplicitMinimumEnabled?: boolean;
+  recallExplicitMinimumEnabled: boolean;
   /**
    * Opt-in gate for LLM-based recall planning (issue #1367 / Option C). When
    * false (the default) recall mode is decided by the regex heuristic
