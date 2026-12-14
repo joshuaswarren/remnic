@@ -263,6 +263,45 @@ function collectionSpellings(
   return spellings;
 }
 
+function isProfileProjectionPath(
+  filePath: string,
+  policy: GenericRecallPathPolicy,
+  source: GenericRecallPathSource,
+): boolean {
+  const spellings = collectionSpellings(filePath, policy, source);
+  // A qmd hit's qualified (first) spelling leads with its own collection
+  // name, not a directory: never test it as a namespaces/ path, or a
+  // collection named "namespaces" would make every profile.md it holds read
+  // as a namespace projection. Stripped spellings keep their real leading
+  // directories and stay testable.
+  const testable = spellings.filter((candidate, index) => {
+    if (index > 0 || source !== "qmd") return true;
+    const first = candidate.replace(/\\/g, "/").split("/")[0] ?? "";
+    return (
+      !isQmdCollectionPrefix(first, policy.qmdColdCollection, source) &&
+      !isQmdCollectionPrefix(first, policy.qmdCollection, source) &&
+      !isQmdCollectionPrefix(first, policy.requestedCollection, source)
+    );
+  });
+  return testable.some((candidate) => {
+    // Resolve relative candidates against the process root before relativizing
+    // to the memory root: the walker emits root-prefixed relative paths, so
+    // testing them verbatim misreads an ordinary memory as a projection when
+    // the memory root itself is relative. Keep the old spelling when it would
+    // escape the root (a root-relative candidate keeps prior behavior).
+    let relative = candidate;
+    if (policy.memoryDir) {
+      const base = path.resolve(policy.memoryDir);
+      const absolute = path.isAbsolute(candidate) ? candidate : path.resolve(candidate);
+      const within = path.relative(base, absolute);
+      relative = within.startsWith("..") ? candidate : within;
+    }
+    const parts = relative.replace(/\\/g, "/").split("/");
+    return relative === "profile.md" ||
+      (parts.length === 3 && parts[0] === "namespaces" && parts[2] === "profile.md");
+  });
+}
+
 export function isGenericRecallExcludedPath(
   filePath: string,
   policy: GenericRecallPathPolicy = {},
@@ -271,6 +310,7 @@ export function isGenericRecallExcludedPath(
   return (
     isSearchExcludedPath(filePath, policy, source) ||
     isTopLevelArchivePath(filePath, policy, source) ||
+    isProfileProjectionPath(filePath, policy, source) ||
     OKF_RESERVED_BASENAMES[path.basename(filePath)] === true ||
     // Derived per-directory sidecars (#2977): recall-excluded like OKF index
     // files, still searchable. Basename-only, the same accepted tradeoff.
