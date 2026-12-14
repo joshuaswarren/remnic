@@ -73,6 +73,9 @@ function makeRawExcerptProbe(options: {
   xraySnapshot?: RecallXraySnapshot | null;
   /** snapshot.memoryIds → getMemoryById fixtures (recall results path). */
   memories?: ReadonlyMap<string, MemoryFile>;
+  /** Explicit snapshot.memoryIds (defaults to the memories map keys). IDs with
+      no backing memory never materialize, so the response must omit them. */
+  retrievedIds?: string[];
   /** Rows the LCM stub's `searchContextFull` returns. */
   includedMemories?: LastRecallSnapshot["includedMemories"];
   excerptRows?: Array<{
@@ -785,4 +788,23 @@ test("structured recall identifies the stores that resolved results across names
   });
 
   assert.deepEqual(response.results.map((result) => result.namespace), ["orchard", "signal"]);
+});
+
+test("structured recall count and IDs describe only records the response resolved", async () => {
+  const resolved = attributionMemory("resolved-canary", "");
+  const probe = makeRawExcerptProbe({
+    config: {},
+    snapshotNamespace: "default",
+    sessionKey: SESSION_KEY,
+    retrievedIds: ["resolved-canary", "removed-canary"],
+    memories: new Map([["resolved-canary", resolved]]),
+  });
+  const { response } = await probeCast<ExecuteRecallInternals>(probe.service).executeRecall({
+    query: "what database are we using?",
+    sessionKey: SESSION_KEY,
+    authenticatedPrincipal: "pi-geek",
+  });
+
+  assert.deepEqual(response.results.map(({ id }) => id), ["resolved-canary"]);
+  assert.equal(response.count, response.results.length);
 });
