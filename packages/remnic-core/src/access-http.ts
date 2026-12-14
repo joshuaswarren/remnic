@@ -28,7 +28,7 @@ import {
   respondOfflineSnapshotStream,
 } from "./access-http-offline-stream.js";
 import { peerManifestRevision } from "./reconcile/manifest.js";
-import { nonEmptyQueryParam, optionalNamespaceKindQueryParam, optionalQueryString, positiveIntQueryParam } from "./access-http-query.js";
+import { genericMcpNamespace, nonEmptyQueryParam, optionalNamespaceKindQueryParam, optionalQueryString, positiveIntQueryParam } from "./access-http-query.js";
 import { CorrectionContractError } from "./correction/correction-contract.js";
 import { respondWearablesErrorGlue } from "./wearables/http-glue.js"; import { respondMeetingsList, respondMeetingsGet, respondMeetingsBuild } from "./meetings/http-glue.js"; import { respondLocationStatus, respondLocationCheck, respondLocationSync, respondLocationBackfill, respondLocationDay } from "./location/http-glue.js"; import { respondStandup } from "./standup/http-glue.js"; import { respondDeepRecall } from "./deep-recall-http-glue.js"; import { maybeRespondRecallNavigation } from "./recall-navigation-http-glue.js"; import { maybeRespondMemoryBrowse } from "./memory-browse-http-glue.js";
 import { EngramMcpServer, MCP_SUPPORTED_PROTOCOL_VERSIONS } from "./access-mcp.js";
@@ -3293,33 +3293,43 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     })();
     const mcpCorrelationId = currentCorrelationId() ?? randomUUID();
     const requestIdentity = this.resolveRequestIdentity(req);
+    let namespaceOverride = requestIdentity.namespace;
     // Per-token namespace enforcement on the MCP dispatch path (issue #1850
     // finding 1): MCP `tools/call` previously never applied the namespace
     // allow-list, so a namespace-scoped bearer could reach another tenant via
     // tool args or the adapter `namespaceOverride`. Run the SAME effective-
     // namespace chokepoint the REST surface runs. The effective namespace is
-    // the explicit tool arg, else the adapter override, else the server
-    // default (op.run with no namespace reaches the default tenant). Only
-    // namespace-scoped tools are gated — namespace-agnostic tools (peer/
-    // wearables) stay ungated, matching the REST surface. Fail closed (403)
-    // BEFORE op.run; no-op for unrestricted tokens.
+    // the explicit tool arg, else the adapter override, else (#3811) the
+    // X-Engram-Namespace header for unrecognized generic HTTP clients, else
+    // the server default (op.run with no namespace reaches the default
+    // tenant). Only namespace-scoped tools are gated - namespace-agnostic
+    // tools (peer/wearables) stay ungated, matching the REST surface. Fail
+    // closed (403) BEFORE op.run; no-op for unrestricted tokens. The header
+    // supplies a per-request default only - never a principal or session -
+    // and is honored only when namespaces are enabled and no adapter matched.
     if (request.method === "tools/call" && this.mcpServer.toolAcceptsNamespace(toolName)
       && !(toolName === "remnic.memory_search" && allReadableMemorySearchArgs.safeParse(toolArgs).success)) {
+      const config = this.service.configRef;
+      const header = req.headers["x-engram-namespace"];
       const mcpExplicitNamespace =
         toolArgs !== null && typeof toolArgs === "object" && !Array.isArray(toolArgs)
           && typeof (toolArgs as Record<string, unknown>).namespace === "string"
           && ((toolArgs as Record<string, unknown>).namespace as string).length > 0
           ? ((toolArgs as Record<string, unknown>).namespace as string)
           : undefined;
+      if (namespaceOverride === undefined && header !== undefined && config &&
+        resolveNamespaceCapabilities(config).namespaces) {
+        namespaceOverride = genericMcpNamespace(header, Object.hasOwn(toolArgs ?? {}, "namespace"), mcpExplicitNamespace);
+      }
       enforceNamespaceAllowList(
         tokenCapabilityStore.getStore(),
-        mcpExplicitNamespace ?? requestIdentity.namespace,
-        this.service.configRef?.defaultNamespace,
+        mcpExplicitNamespace ?? namespaceOverride,
+        config?.defaultNamespace,
       );
     }
     const response = await this.mcpServer.handleRequest(request, {
       principalOverride: requestIdentity.principal,
-      namespaceOverride: requestIdentity.namespace,
+      namespaceOverride,
       sessionKeyOverride: requestIdentity.sessionKey,
       sessionId,
       correlationId: mcpCorrelationId,
