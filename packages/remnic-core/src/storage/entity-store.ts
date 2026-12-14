@@ -1102,6 +1102,10 @@ export class EntityStore {
           continue;
         }
         await this.deps.writeStorageSecureFile(canonicalPath, serializeEntityFile(mergedEntity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()));
+        // Clear before the cleanup loop: a later group's write can throw
+        // after this bump, and the stale pre-merge rows must never survive
+        // into the writing manager's next recall (#3529 freshness).
+        this.deps.invalidateKnowledgeIndexCache();
         this.deps.bumpEntityMutationVersion();
 
         // Remove non-canonical files
