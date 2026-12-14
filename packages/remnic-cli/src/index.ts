@@ -4715,14 +4715,12 @@ export function summarizeQueryExplainFallbackResults(result: {
   });
 }
 
-export function buildQueryRecallRequest(queryText: string): {
-  query: string;
-  mode: "auto";
-  sessionKey: string;
-} {
+export function buildQueryRecallRequest(queryText: string) {
+  // Omit mode so planning stays automatic: a pinned "auto" is
+  // indistinguishable from implicit hook traffic downstream, which the
+  // explicit-minimum fallback must skip.
   return {
     query: queryText,
-    mode: "auto",
     sessionKey: `remnic-cli:query:${process.pid}`,
   };
 }

@@ -224,6 +224,17 @@ export class AccessRecallSurface {
     const namespace = options.snapshot.namespace
       ? this.deps.resolveNamespace(options.snapshot.namespace)
       : this.deps.orchestrator.config.defaultNamespace;
+    // Read the recorded fallback before any await: the capture's own recall
+    // already wrote its record, and trace-pinning rejects an interleaved
+    // same-session record, mirroring lastRecallTimingsFor below.
+    const recordedFallback = (() => {
+      const record = options.sessionKey
+        ? this.deps.orchestrator.lastRecall.get(options.sessionKey)
+        : this.deps.orchestrator.lastRecall.getMostRecent();
+      return record != null && record.traceId === options.snapshot.traceId
+        ? record.fallbackUsed === true
+        : false;
+    })();
     const sourcesUsed = Array.from(
       new Set(options.snapshot.results.map((result) => result.servedBy)),
     );
@@ -289,10 +300,7 @@ export class AccessRecallSurface {
       recordedAt: snapshotForSerialization.recordedAt,
       traceId: options.snapshot.traceId,
       plannerMode: options.normalizedMode,
-      fallbackUsed:
-        (options.sessionKey
-          ? this.deps.orchestrator.lastRecall.get(options.sessionKey)?.fallbackUsed === true
-          : false) || sourcesUsed.some((source) => source !== "hybrid"),
+      fallbackUsed: recordedFallback || sourcesUsed.some((source) => source !== "hybrid"),
       sourcesUsed,
       disclosure: options.disclosure,
       budgetsApplied: snapshotForSerialization.budgetsApplied,
