@@ -354,7 +354,8 @@ import {
 } from "./transfer/capsule-import.js";
 import { DEFAULT_RECALL_DISCLOSURE, isRecallDisclosure } from "./types.js";
 
-import { EngramAccessInputError, NamespaceNotWritableError } from "./access-errors.js";
+import { EngramAccessExtractionCircuitOpenError,
+  EngramAccessInputError, NamespaceNotWritableError } from "./access-errors.js";
 // Re-exported so existing `import { … } from "./access-service.js"` callers keep
 // working after these classes moved to ./access-errors (issue #1888).
 export { EngramAccessInputError, NamespaceNotWritableError, EngramAccessDeadlineExceededError } from "./access-errors.js";
@@ -4413,6 +4414,19 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   async extractionForceFlush(
     request: EngramAccessExtractionForceFlushRequest
   ): Promise<EngramAccessExtractionForceFlushResponse> {
+    // Extraction circuit-breaker drain-gating (P0 2026-12-14): the buffer-drain
+    // timer force-flushes session-by-session, and each flush sets
+    // forceExtractionAttempt, bypassing the provider breaker gate in
+    // extraction-run (rule 18 — preserved for direct operator flushes while
+    // the breaker is closed or half-open). With the breaker OPEN the provider
+    // is known-dead: fail fast (503 + Retry-After) so the drain defers into
+    // its per-session cooldown instead of stacking 600s LLM attempts that pin
+    // the event loop and starve recall. The buffer is durable and retained.
+    const resilience = this.orchestrator.getExtractionResilienceStatus();
+    if (resilience.breaker.state === "open") {
+      const retryAfterMs = Math.max(1_000, resilience.breaker.openUntilMs - Date.now());
+      throw new EngramAccessExtractionCircuitOpenError(retryAfterMs);
+    }
     return delegateExtractionForceFlush(this.accessObserveWriteSurface, request);
   }
   async lcmCompactionRecord(

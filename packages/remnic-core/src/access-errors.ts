@@ -22,6 +22,20 @@ export class EngramAccessDeadlineExceededError extends Error {}
 /** Invalid caller input (HTTP 400). */
 export class EngramAccessInputError extends Error {}
 
+/** The extraction provider circuit breaker is OPEN (HTTP 503, Retry-After).
+ *  A force-flush arrived while automated extraction is known-broken; the
+ *  buffer is durable and retained — retry after the cooldown instead of
+ *  burning a multi-minute LLM attempt per session (jarvis-ml P0, 2026-12-14). */
+export class EngramAccessExtractionCircuitOpenError extends Error {
+  readonly retryAfterMs: number;
+
+  constructor(retryAfterMs: number) {
+    super(`extraction provider circuit open: retry in ${Math.ceil(retryAfterMs / 1000)}s`);
+    this.name = "EngramAccessExtractionCircuitOpenError";
+    this.retryAfterMs = Math.max(0, Math.ceil(retryAfterMs));
+  }
+}
+
 /**
  * A write rejected by the namespace write-ACL (issue #1888). Subclasses
  * EngramAccessInputError so every existing catch/HTTP-400 mapping still

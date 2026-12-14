@@ -13,7 +13,7 @@ import { resolveNamespaceCapabilities } from "./capabilities.js";
 import { WriteRateLimiter, type WriteRateLimitReservation } from "./write-rate-limiter.js";
 import { abortError, isAbortError } from "./abort-error.js";
 import { BriefingTimeoutError } from "./briefing-deadline.js";
-import { EngramAccessForbiddenError } from "./access-errors.js";
+import { EngramAccessExtractionCircuitOpenError, EngramAccessForbiddenError } from "./access-errors.js";
 import {
   EngramAccessInputError,
   type EngramAccessService,
@@ -433,6 +433,15 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           }
           if (err instanceof EngramAccessForbiddenError) {
             this.respondJson(res, 403, { error: err.message, code: "forbidden" });
+            return;
+          }
+          if (err instanceof EngramAccessExtractionCircuitOpenError) {
+            this.respondJson(res, 503, {
+              error: err.message,
+              code: "extraction_circuit_open",
+              retryAfterMs: err.retryAfterMs,
+            });
+            res.setHeader("retry-after", Math.ceil(err.retryAfterMs / 1000).toString());
             return;
           }
           if (err instanceof CorrectionContractError) {
