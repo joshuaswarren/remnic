@@ -65,7 +65,7 @@ import {
   resolveRecallOuterDeadlineAtMs,
 } from "../recall-qos.js";
 import { buildRecallQueryPolicy } from "../recall-query-policy.js";
-import { type GraphRecallExpandedEntry, type LastRecallSnapshot } from "../recall-state.js";
+import { type GraphRecallExpandedEntry, type LastRecallSnapshot, type LastRecallStore } from "../recall-state.js";
 import {
   type RecallFilterTrace,
   type RecallXrayResult,
@@ -576,12 +576,11 @@ export class RecallInternalCoordinator {
           log.debug(`x-ray capture (no_recall) failed: ${err}`);
         }
       }
-      if (sessionKey) {
-        this.deps.trackRecallBackgroundWrite(
-          this.deps.lastRecall.record({
-            sessionKey,
-            query: prompt,
-            memoryIds: [],
+      if (sessionKey || options.onSnapshot) {
+        const emptyRecallRecord: Parameters<LastRecallStore["record"]>[0] = {
+          sessionKey: sessionKey ?? "",
+          query: prompt,
+          memoryIds: [],
             namespace: selfNamespace,
             traceId,
             plannerMode: recallMode,
@@ -605,7 +604,10 @@ export class RecallInternalCoordinator {
               injectedChars: identityInjectedChars,
               truncated: identityInjectionTruncated,
             },
-          }),
+        };
+        if (options.onSnapshot) emptyRecallRecord.onSnapshot = options.onSnapshot;
+        this.deps.trackRecallBackgroundWrite(
+          this.deps.lastRecall.record(emptyRecallRecord),
           "last recall record",
         );
       }
@@ -5210,13 +5212,12 @@ export class RecallInternalCoordinator {
       }
     }
 
-    if (sessionKey) {
+    if (sessionKey || options.onSnapshot) {
       throwIfRecallAborted(options.abortSignal);
-      this.deps.trackRecallBackgroundWrite(
-        this.deps.lastRecall.record({
-          sessionKey,
-          query: prompt,
-          memoryIds: recalledMemoryIds,
+      const sessionRecallRecord: Parameters<LastRecallStore["record"]>[0] = {
+        sessionKey: sessionKey ?? "",
+        query: prompt,
+        memoryIds: recalledMemoryIds,
           namespace: selfNamespace,
           recallNamespaces,
           traceId,
@@ -5245,12 +5246,15 @@ export class RecallInternalCoordinator {
           // reviews on #1544).
           backendDegradations:
             backendDegradations.length > 0 ? backendDegradations : undefined,
-        }),
+      };
+      if (options.onSnapshot) sessionRecallRecord.onSnapshot = options.onSnapshot;
+      this.deps.trackRecallBackgroundWrite(
+        this.deps.lastRecall.record(sessionRecallRecord),
         "last recall record",
       );
       // Record admitted ids when handles render OR navigation needs authority.
       // Handles-off + navigation-on is the shipped default; skip only when both are off.
-      if (shouldRecordRecallAuthorityHistory(this.deps.config) && recalledMemoryIds.length > 0) {
+      if (sessionKey && shouldRecordRecallAuthorityHistory(this.deps.config) && recalledMemoryIds.length > 0) {
         // Only handle-eligible ids aid resolution; filter out non-memory .md
         // basenames (entity reconstructions) so the resolver never records a
         // citation target that cannot be loaded.
