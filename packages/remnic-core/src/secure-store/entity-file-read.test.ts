@@ -1,8 +1,8 @@
 /**
- * Tests for readStoreFileBuffer's resolved-roots cache: the constant
- * realpath(root)/realpath(entities) are computed once per memoryDir and
- * revalidated by lstat dev/ino, so a replaced entities dir (rename/symlink
- * swap, #3207) invalidates the cache instead of serving a stale realpath.
+ * Tests for readStoreFileBuffer's read-path containment: plain reads through
+ * the entities root, outside-entities passthrough, and refusal of symlinked
+ * or swapped entity dirs (a replaced entities dir, #3207, must never serve
+ * a stale path).
  */
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";

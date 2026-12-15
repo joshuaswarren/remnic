@@ -2,6 +2,6 @@
 "@remnic/core": patch
 ---
 
-Cut cold-start entity corpus scan syscalls: `readStoreFileBuffer` no longer recomputes `realpath(root)`/`realpath(entities)` per file (they are constant per store; now cached per memoryDir and revalidated by a cheap lstat dev/ino check, so a replaced entities dir still invalidates), and the `readAllEntityFiles` read batch is 100 → 1000 to keep the disk queue full (fleet fd soft limit is 524288). strace on a cold 2k-file corpus: readlink calls 108079 → 28127 (−74%), wall under strace 4.48 s → 2.55 s; output digest unchanged at 20k entities. Per-file containment checks (O_NOFOLLOW open, parent-walk, identity stat, per-target realpath) are unchanged.
+Bound the cold entity-scan read batch at 200 (a wider batch can exceed a low process fd limit and drop entries mid-scan), and abort `readAllEntityFiles` on EMFILE/ENFILE so a dropped entity is never cached as a complete scan. Adds read-path containment tests for `readStoreFileBuffer` (outside-entities passthrough, replaced entities dir, symlinked dir and planted symlink targets refused). The per-memoryDir realpath caching originally in this change already shipped via the scan-seeded root cache on main.
 
 Stability: stable
