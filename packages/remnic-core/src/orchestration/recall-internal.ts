@@ -4956,7 +4956,7 @@ export class RecallInternalCoordinator {
     }
     notifyContextComposition(options.onContextComposition, composition, (err) => {
       log.warn("recall: context composition observer failed open", err);
-    }, composition.context === recalledContext ? assembledRecall.renderedMemories : undefined);
+    }, composition.context === recalledContext.trim() ? assembledRecall.renderedMemories : undefined);
     const includedSections = [...assembledRecall.includedIds];
     const omittedSections = [...assembledRecall.omittedIds];
     if (composition.footer && !includedSections.includes("questions")) includedSections.push("questions");
