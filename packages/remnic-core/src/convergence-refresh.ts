@@ -3,6 +3,7 @@ import {
   rebuildMemoryProjection,
 } from "./maintenance/rebuild-memory-projection.js";
 import type { NamespaceSearchRouter } from "./namespaces/search.js";
+import { yieldToEventLoop } from "./recall-qos.js";
 
 type ConvergenceStorage = NonNullable<RebuildMemoryProjectionOptions["storage"]>;
 
@@ -30,7 +31,12 @@ export async function refreshConvergedNamespaces(
     }
   }
 
+  // Yield before each namespace rebuild so a long rebuild never monopolizes
+  // the event loop: the per-namespace projection rebuild materializes tens of
+  // thousands of rows in one synchronous stretch and starved /health + recall
+  // for seconds during converge watch (remnic check 133).
   for (const namespace of targetNamespaces) {
+    await yieldToEventLoop();
     const storage = await getStorage(namespace);
     await rebuildMemoryProjection({
       memoryDir: storage.dir,

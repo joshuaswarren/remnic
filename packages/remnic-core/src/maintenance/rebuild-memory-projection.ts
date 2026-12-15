@@ -8,6 +8,7 @@ import {
 } from "./memory-governance.js";
 import { loadPersistedNativeKnowledgeChunks } from "../native-knowledge.js";
 import { toBackupStamp } from "./backup-stamp.js";
+import { yieldToEventLoop } from "../recall-qos.js";
 import type {
   MemoryFile,
   MemoryLifecycleEvent,
@@ -216,32 +217,38 @@ function toCurrentStateRow(memoryDir: string, memory: MemoryFile): MemoryProject
   };
 }
 
-function buildEntityMentionRows(
+async function buildEntityMentionRows(
   currentRows: MemoryProjectionCurrentState[],
-): ProjectedEntityMentionRow[] {
-  return currentRows.flatMap((row) => {
-    const mentions: ProjectedEntityMentionRow[] = [];
-    if (row.entityRef) {
-      mentions.push({
-        memoryId: row.memoryId,
-        entityRef: row.entityRef,
-        mentionSource: "frontmatter.entityRef",
-        created: row.created,
-        updated: row.updated,
-      });
+): Promise<ProjectedEntityMentionRow[]> {
+  // Chunk + yield so a large corpus never holds the event loop for the whole
+  // flatMap in one turn (remnic check 133: converge rebuild starved recall).
+  const mentions: ProjectedEntityMentionRow[] = [];
+  const CHUNK = 1000;
+  for (let i = 0; i < currentRows.length; i += CHUNK) {
+    if (i > 0) await yieldToEventLoop();
+    for (const row of currentRows.slice(i, i + CHUNK)) {
+      if (row.entityRef) {
+        mentions.push({
+          memoryId: row.memoryId,
+          entityRef: row.entityRef,
+          mentionSource: "frontmatter.entityRef",
+          created: row.created,
+          updated: row.updated,
+        });
+      }
+      for (const tag of row.tags ?? []) {
+        if (!tag.includes(":")) continue;
+        mentions.push({
+          memoryId: row.memoryId,
+          entityRef: tag,
+          mentionSource: "tag",
+          created: row.created,
+          updated: row.updated,
+        });
+      }
     }
-    for (const tag of row.tags ?? []) {
-      if (!tag.includes(":")) continue;
-      mentions.push({
-        memoryId: row.memoryId,
-        entityRef: tag,
-        mentionSource: "tag",
-        created: row.created,
-        updated: row.updated,
-      });
-    }
-    return mentions;
-  });
+  }
+  return mentions;
 }
 
 function buildGovernanceActionRowKey(action: {
@@ -578,6 +585,10 @@ async function loadAuthoritativeProjectionSnapshot(options: {
     signal: options.signal,
   });
   await throwIfProjectionRebuildAborted(options.signal);
+  // The row materializations around this point run in one synchronous stretch
+  // over the whole corpus; yield once so a latency-sensitive request queued
+  // behind it can interleave between the timeline load and the row build.
+  await yieldToEventLoop();
   const scope = normalizeProjectionScope(options);
   const scopedMemories = filterMemoriesForProjectionScope(projectionMemories, scope);
   const scopedMemoryIds = new Set(scopedMemories.map((memory) => memory.frontmatter.id));
@@ -602,7 +613,7 @@ async function loadAuthoritativeProjectionSnapshot(options: {
     preview: normalizeProjectionPreview(row.content),
   })));
   const governance = await loadLatestGovernanceProjection(options.memoryDir);
-  const entityMentionRows = buildEntityMentionRows(currentRows);
+  const entityMentionRows = await buildEntityMentionRows(currentRows);
 
   return {
     allMemories,
