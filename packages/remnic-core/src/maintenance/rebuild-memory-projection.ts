@@ -8,6 +8,7 @@ import {
 } from "./memory-governance.js";
 import { loadPersistedNativeKnowledgeChunks } from "../native-knowledge.js";
 import { toBackupStamp } from "./backup-stamp.js";
+import { yieldToEventLoop } from "../recall-qos.js";
 import type {
   MemoryFile,
   MemoryLifecycleEvent,
@@ -21,6 +22,7 @@ import {
   toMemoryPathRel,
 } from "../memory-lifecycle-ledger-utils.js";
 import { loadProjectionTimeline } from "./projection-timeline.js";
+import { buildEntityMentionRows } from "./entity-mention-rows.js";
 import {
   getMemoryProjectionPath,
   initializeMemoryProjectionDb,
@@ -214,34 +216,6 @@ function toCurrentStateRow(memoryDir: string, memory: MemoryFile): MemoryProject
     preview: Buffer.from(normalizeProjectionPreview(memory.content), "utf8").toString("utf8"),
     privateRecord: isSupportPassportPrivateMemory(memory),
   };
-}
-
-function buildEntityMentionRows(
-  currentRows: MemoryProjectionCurrentState[],
-): ProjectedEntityMentionRow[] {
-  return currentRows.flatMap((row) => {
-    const mentions: ProjectedEntityMentionRow[] = [];
-    if (row.entityRef) {
-      mentions.push({
-        memoryId: row.memoryId,
-        entityRef: row.entityRef,
-        mentionSource: "frontmatter.entityRef",
-        created: row.created,
-        updated: row.updated,
-      });
-    }
-    for (const tag of row.tags ?? []) {
-      if (!tag.includes(":")) continue;
-      mentions.push({
-        memoryId: row.memoryId,
-        entityRef: tag,
-        mentionSource: "tag",
-        created: row.created,
-        updated: row.updated,
-      });
-    }
-    return mentions;
-  });
 }
 
 function buildGovernanceActionRowKey(action: {
@@ -578,6 +552,10 @@ async function loadAuthoritativeProjectionSnapshot(options: {
     signal: options.signal,
   });
   await throwIfProjectionRebuildAborted(options.signal);
+  // The row materializations around this point run in one synchronous stretch
+  // over the whole corpus; yield once so a latency-sensitive request queued
+  // behind it can interleave between the timeline load and the row build.
+  await yieldToEventLoop();
   const scope = normalizeProjectionScope(options);
   const scopedMemories = filterMemoriesForProjectionScope(projectionMemories, scope);
   const scopedMemoryIds = new Set(scopedMemories.map((memory) => memory.frontmatter.id));
@@ -602,7 +580,7 @@ async function loadAuthoritativeProjectionSnapshot(options: {
     preview: normalizeProjectionPreview(row.content),
   })));
   const governance = await loadLatestGovernanceProjection(options.memoryDir);
-  const entityMentionRows = buildEntityMentionRows(currentRows);
+  const entityMentionRows = await buildEntityMentionRows(currentRows);
 
   return {
     allMemories,
