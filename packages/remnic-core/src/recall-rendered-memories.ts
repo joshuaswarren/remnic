@@ -50,9 +50,12 @@ export function filterRenderedRecallMemories(
   }
   if (rows.every(keep)) return composition;
 
-  const original = sections.join(RECALL_CONTEXT_SEPARATOR);
+  const original = sections.join(RECALL_CONTEXT_SEPARATOR).trimEnd();
   // Standing memory can prefix the budgeted sections. Compute the offset
   // from that exact suffix rather than looking for a heading or citation.
+  // composition.context is trim()-normalized, so the suffix it carries is
+  // the join's own trimmed end — a truncated last section appends
+  // "...(trimmed)\n" and would otherwise fall out here unchanged.
   if (!composition.context.endsWith(original)) return composition;
   const parts: string[] = [];
   let cursor = 0;

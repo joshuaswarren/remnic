@@ -7,6 +7,11 @@ import test from "node:test";
 import { EngramAccessService } from "./access-service.js";
 import { parseConfig } from "./config.js";
 import { Orchestrator } from "./orchestrator.js";
+import {
+  filterRenderedRecallMemories,
+  recallMemoryKey,
+  type RenderedRecallMemories,
+} from "./recall-rendered-memories.js";
 
 const QUERY = "solar observatory equipment";
 
@@ -62,4 +67,30 @@ test("recall retains citations only for hydrated, tag-matching memory rows", asy
   assert.match(afterRemoval.context, /\[\d+\].*score: .*\n[^\n]*brass telescope/);
   assert.doesNotMatch(afterRemoval.context, /cobalt awning/);
   assert.equal(afterRemoval.contextComposition?.footer, full.contextComposition?.footer);
+});
+
+test("a truncated last section's trailing whitespace still reconciles rendered rows", () => {
+  const keptRow = "## Memories\n\n[1] brass telescope";
+  const droppedRow = "[2] cobalt awning";
+  const section = `${keptRow}\n\n${droppedRow}\n\n...(trimmed)\n`;
+  const rendered: RenderedRecallMemories = {
+    sections: [section],
+    sectionIndex: 0,
+    rows: [
+      { reference: { id: "m-kept", path: "kept.md" }, start: 0, end: keptRow.length },
+      {
+        reference: { id: "m-dropped", path: "dropped.md" },
+        start: keptRow.length + 2,
+        end: keptRow.length + 2 + droppedRow.length,
+      },
+    ],
+  };
+  // The composition context is trim()-bounded, so it ends "...(trimmed)"
+  // while the assembled join ends "...(trimmed)\n".
+  const composition = { context: section.trim() };
+  const admitted = new Set([recallMemoryKey({ id: "m-kept", path: "kept.md" })]);
+  const filtered = filterRenderedRecallMemories(composition, rendered, admitted, false);
+  assert.ok(filtered.context.includes("brass telescope"));
+  assert.ok(!filtered.context.includes("cobalt awning"));
+  assert.ok(filtered.context.includes("...(trimmed)"));
 });
