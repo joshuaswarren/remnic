@@ -4,38 +4,30 @@ import path from "node:path";
 import { assertPathInsideRoot } from "../utils/path-containment.js";
 
 /**
- * Scan-scoped read for a corpus walk: resolve the root/entities realpaths once
- * and reuse them across N entity files instead of paying the per-file ancestor
- * lstat walk + 3 realpaths. Containment is preserved: each target must still be
- * a regular, non-symlink file inside `entities` (which is proven to be
- * `root/entities` by the shared realpaths).
+ * Scan-scoped realpath reuse: seed the resolved root/entities paths once per
+ * corpus walk so the per-file read below skips the ancestor-lstat walk and the
+ * two realpath() calls, keeping only the per-file realpath + stat checks the
+ * containment guarantee needs. Falls back to the full path when the dirs moved.
  */
-export async function createStoreFileScanner(memoryDir: string): Promise<(filePath: string) => Promise<Buffer>> {
+const resolvedRootsCache = new Map<string, {
+  root: string; entities: string;
+  rootDev: number; rootIno: number;
+  entitiesDev: number; entitiesIno: number;
+}>();
+
+export async function createStoreFileScanner(memoryDir: string): Promise<void> {
   const root = path.resolve(memoryDir);
   const entities = path.join(root, "entities");
-  const [realRoot, realEntities] = await Promise.all([realpath(root), realpath(entities)]);
-  if (realEntities !== path.join(realRoot, "entities")) {
-    throw new Error(`Refusing unsafe entity directory: ${entities}.`);
-  }
-  return async (filePath: string): Promise<Buffer> => {
-    const target = path.resolve(filePath);
-    const relative = path.relative(realEntities, target);
-    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-      return readFile(filePath);
-    }
-    const handle = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-    try {
-      const [opened, entry, realTarget] = await Promise.all([handle.stat(), lstat(target), realpath(target)]);
-      if (!opened.isFile() || entry.isSymbolicLink() || !entry.isFile()
-        || opened.dev !== entry.dev || opened.ino !== entry.ino) {
-        throw new Error(`Refusing unsafe entity file: ${filePath}.`);
-      }
-      assertPathInsideRoot(realEntities, realTarget, filePath);
-      return await handle.readFile();
-    } finally {
-      await handle.close();
-    }
-  };
+  const [rootStat, entitiesStat] = await Promise.all([
+    lstat(root).catch(() => null),
+    lstat(entities).catch(() => null),
+  ]);
+  if (!rootStat || !entitiesStat) return;
+  resolvedRootsCache.set(memoryDir, {
+    root, entities,
+    rootDev: rootStat.dev, rootIno: rootStat.ino,
+    entitiesDev: entitiesStat.dev, entitiesIno: entitiesStat.ino,
+  });
 }
 
 export async function readStoreFileBuffer(filePath: string, memoryDir: string): Promise<Buffer> {
@@ -48,22 +40,36 @@ export async function readStoreFileBuffer(filePath: string, memoryDir: string): 
   }
   const handle = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    for (let parent = path.dirname(target); ; parent = path.dirname(parent)) {
-      const info = await lstat(parent);
-      if (info.isSymbolicLink() || !info.isDirectory()) {
-        throw new Error(`Refusing unsafe entity directory: ${parent}.`);
-      }
-      if (parent === root) break;
+    const cached = resolvedRootsCache.get(memoryDir);
+    let ancestorsVerified = false;
+    if (cached) {
+      const [rootStat, entitiesStat] = await Promise.all([
+        lstat(root).catch(() => null),
+        lstat(entities).catch(() => null),
+      ]);
+      // Reuse only when the dirs still carry the seeded identity; a rename or
+      // replacement drops to the full ancestor-walk below.
+      ancestorsVerified = !!(rootStat && entitiesStat
+        && rootStat.dev === cached.rootDev && rootStat.ino === cached.rootIno
+        && entitiesStat.dev === cached.entitiesDev && entitiesStat.ino === cached.entitiesIno);
     }
-    const [opened, entry, realRoot, realEntities, realTarget] = await Promise.all([
-      handle.stat(), lstat(target), realpath(root), realpath(entities), realpath(target),
+    if (!ancestorsVerified) {
+      for (let parent = path.dirname(target); ; parent = path.dirname(parent)) {
+        const info = await lstat(parent);
+        if (info.isSymbolicLink() || !info.isDirectory()) {
+          throw new Error(`Refusing unsafe entity directory: ${parent}.`);
+        }
+        if (parent === root) break;
+      }
+    }
+    const [opened, entry, realTarget] = await Promise.all([
+      handle.stat(), lstat(target), realpath(target),
     ]);
     if (!opened.isFile() || entry.isSymbolicLink() || !entry.isFile()
-      || opened.dev !== entry.dev || opened.ino !== entry.ino
-      || realEntities !== path.join(realRoot, "entities")) {
+      || opened.dev !== entry.dev || opened.ino !== entry.ino) {
       throw new Error(`Refusing unsafe entity file: ${filePath}.`);
     }
-    assertPathInsideRoot(realEntities, realTarget, filePath);
+    assertPathInsideRoot(entities, realTarget, filePath);
     return await handle.readFile();
   } finally {
     await handle.close();

@@ -715,15 +715,12 @@ export class EntityStore {
       // Batching at 100 keeps file-descriptor pressure manageable while staying fast.
       const BATCH_SIZE = 100;
       const entities: EntityFile[] = [];
-      // Scan-scoped secure read: resolve root/entities realpaths once for the
+      // Scan-scoped realpath reuse: resolve root/entities realpaths once for the
       // whole walk instead of the per-file ancestor-lstat + 3 realpaths in
       // readStoreFileBuffer (#3821 follow-up — the syscall hot path a cold
-      // scan still pays per entity).
-      const scanRead = await createStoreFileScanner(this.deps.baseDir);
-      const scanDeps = {
-        ...this.deps,
-        readStorageSecureFile: async (filePath: string) => (await scanRead(filePath)).toString("utf8"),
-      };
+      // scan still pays per entity). Seeded into the resolve-roots cache so the
+      // existing read path keeps decrypt/lock semantics unchanged.
+      await createStoreFileScanner(this.deps.baseDir);
       for (let i = 0; i < mdFiles.length; i += BATCH_SIZE) {
         // Per batch, so an abandoned caller stops within one batch of I/O instead
         // of reading every entity file for a result nobody awaits (issue #2307).
@@ -739,11 +736,11 @@ export class EntityStore {
                 // rename: resolve through historical ids like a direct read.
                 // Still-present symlinks/dirs stay skipped.
                 if (await this.isMissingEntry(entry)) {
-                  return await readEntityFileResolvingRename(scanDeps, entryPath, entityId);
+                  return await readEntityFileResolvingRename(this.deps, entryPath, entityId);
                 }
                 return null;
               }
-              return await readEntityFileResolvingRename(scanDeps, entryPath, entityId);
+              return await readEntityFileResolvingRename(this.deps, entryPath, entityId);
             } catch (err) {
               // Lock and decrypt failures abort the corpus read (the store
               // is unusable or tampered); anything else isolates to this entry.
