@@ -19,7 +19,11 @@ import { readdir, utimes } from "node:fs/promises";
 import { getMemoryProjectionPath } from "../memory-projection-store.js";
 import { openProjectionReadonly } from "../memory-projection-store.js";
 import { yieldToEventLoopTelemetry } from "../recall-qos.js";
-import { projectionWriteFaultForTests, rebuildMemoryProjection } from "./rebuild-memory-projection.js";
+import {
+  projectionWriteChunkTelemetry,
+  projectionWriteFaultForTests,
+  rebuildMemoryProjection,
+} from "./rebuild-memory-projection.js";
 
 const FACT_COUNT = 4_000;
 const BODY_BYTES = 1024;
@@ -79,6 +83,12 @@ test(
       assert.ok(
         yieldsDuring >= 6,
         `expected the rebuild to yield cooperatively, saw ${yieldsDuring} yields`,
+      );
+      // Pin the write chunking specifically: 4000 rows must land in 4
+      // committed insert transactions (0 on the single-transaction build).
+      assert.ok(
+        projectionWriteChunkTelemetry.chunks >= 4,
+        `expected >=4 committed insert chunks, saw ${projectionWriteChunkTelemetry.chunks}`,
       );
 
       const p99ms = histogram.percentile(99) / 1e6;

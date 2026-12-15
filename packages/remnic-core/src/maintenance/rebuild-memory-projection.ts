@@ -694,6 +694,9 @@ function readProjectedTimelineRows(
 /** Test-only fault seam: the insert chunk at this index throws mid-write. */
 export const projectionWriteFaultForTests = { chunkIndex: -1 };
 
+/** Test + ops: how many snapshot insert chunks have committed. */
+export const projectionWriteChunkTelemetry = { chunks: 0 };
+
 async function writeProjectionDb(
   dbPath: string,
   nowIso: string,
@@ -841,6 +844,7 @@ async function writeProjectionDb(
         db.transaction(() => {
           for (const row of slice) insert(row);
         })();
+        projectionWriteChunkTelemetry.chunks += 1;
         await yieldToEventLoop();
       }
     };
