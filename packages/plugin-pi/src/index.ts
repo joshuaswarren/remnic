@@ -981,14 +981,6 @@ function persistObservedState(pi: PiApi, observedHashes: Set<string>): void {
   });
 }
 
-/**
- * Probe the daemon and return the verdict plus the shared-breaker action the
- * startup chain must apply (under its own currency guard). This runs at
- * session_start regardless of `statusEnabled`: the breaker update is a
- * data-path concern (a down daemon must be marked unreachable so the namespace
- * preflight and every later hook fast-skip instead of each burning a full
- * request budget), independent of whether the status UI is shown.
- */
 function snapshotPiContext(ctx: any, options: PiContextSnapshotOptions = {}): PiContextSnapshot | null {
   const sessionKey = safeSessionKeyFromContext(ctx);
   if (!sessionKey) return null;
