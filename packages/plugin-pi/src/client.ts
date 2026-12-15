@@ -798,11 +798,6 @@ function isAbortError(err: unknown): boolean {
   return err instanceof Error && (err.name === "AbortError" || err.message === "This operation was aborted");
 }
 
-/**
- * Classify connection-level failures that are safe to retry: the request never
- * reached the daemon (or died mid-flight), so a retry is idempotent. Excludes
- * our own AbortController timeouts and HTTP responses (those carry meaning).
- */
 /** True when the error means the daemon was not answerable this turn
  *  (timeouts, exhausted retry budgets, transient socket failures) — the
  *  startup probe and hook fast-skip breakers key off this. */
@@ -823,6 +818,11 @@ export function isDaemonUnreachableError(cause: unknown): boolean {
   return isTransientNetworkError(cause);
 }
 
+/**
+ * Classify connection-level failures that are safe to retry: the request never
+ * reached the daemon (or died mid-flight), so a retry is idempotent. Excludes
+ * our own AbortController timeouts and HTTP responses (those carry meaning).
+ */
 export function isTransientNetworkError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (isAbortError(err)) return false;
