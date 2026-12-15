@@ -672,6 +672,26 @@ function isAbortError(err: unknown): boolean {
  * reached the daemon (or died mid-flight), so a retry is idempotent. Excludes
  * our own AbortController timeouts and HTTP responses (those carry meaning).
  */
+/** True when the error means the daemon was not answerable this turn
+ *  (timeouts, exhausted retry budgets, transient socket failures) — the
+ *  startup probe and hook fast-skip breakers key off this. */
+export function isDaemonUnreachableError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (/Remnic request timed out/.test(err.message)) return true;
+  // Retry-budget exhaustion means transient failures ate the whole per-turn
+  // deadline inside requestWithRetry — the daemon is effectively unreachable
+  // for this turn, so trip the breaker and cool down instead of burning another
+  // full budget on the next hook (codex review). This error only arises from
+  // transient connection failures, never from a semantic HTTP response.
+  if (/Remnic request exceeded the \d+ms budget before retry/.test(err.message)) return true;
+  // Multi-chunk observe throws its own budget-exceeded message when the shared
+  // per-turn deadline is exhausted across chunks; that is also an effectively-
+  // unreachable condition for the turn, so trip the breaker and fast-skip
+  // subsequent turns instead of piling on more doomed chunked observes (cursor).
+  if (/Remnic observe exceeded the per-turn budget of \d+ms/.test(err.message)) return true;
+  return isTransientNetworkError(err);
+}
+
 export function isTransientNetworkError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (isAbortError(err)) return false;
