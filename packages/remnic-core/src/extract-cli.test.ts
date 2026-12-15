@@ -20,6 +20,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { parseConfig } from "./config.js";
 import { type ExtractCliOrchestrator, forceExtractBufferedTurns } from "./extract-cli.js";
 import type { BufferTurn, PluginConfig } from "./types.js";
 
@@ -52,9 +53,7 @@ interface StubKey {
 function stubOrchestrator(
   keys: ReadonlyArray<readonly [string, StubKey]>,
   state: StubState,
-  // SAFETY: the stub exercises only the captureMode read; the full
-  // PluginConfig surface is irrelevant to these units.
-  config: ExtractCliOrchestrator["config"] = { captureMode: "implicit" } as unknown as PluginConfig,
+  config: ExtractCliOrchestrator["config"] = parseConfig({ captureMode: "implicit" }),
 ) {
   const byKey = new Map(keys);
   const counts = new Map(
@@ -172,14 +171,12 @@ test("turns with different scope pins extract as separate groups (coderabbit 366
     writeNamespaceOverride: "client-a",
     principalOverride: "bot-1",
   };
-  // SAFETY: partial config covers exactly what the re-auth boundary reads —
-  // namespaces on and a policy granting bot-1 write on client-a.
-  const nsConfig = {
+  const nsConfig = parseConfig({
     captureMode: "implicit",
     namespacesEnabled: true,
     defaultNamespace: "default",
     namespacePolicies: [{ name: "client-a", readPrincipals: ["bot-1"], writePrincipals: ["bot-1"] }],
-  } as unknown as PluginConfig;
+  });
   const outcome = await forceExtractBufferedTurns(
     stubOrchestrator([["wAY:s1", { turns: [plain, pinned] }]], state, nsConfig),
   );
@@ -203,7 +200,7 @@ test("explicit capture mode retains ordinary groups, drains accepted captures", 
   const ordinary = turn("wAY:s1", "ordinary turn");
   const accepted: BufferTurn = { ...turn("wAY:s1", "accepted capture"), acceptedCapture: true };
   const outcome = await forceExtractBufferedTurns(
-    stubOrchestrator([["wAY:s1", { turns: [ordinary, accepted] }]], state, { captureMode: "explicit" } as unknown as PluginConfig),
+    stubOrchestrator([["wAY:s1", { turns: [ordinary, accepted] }]], state, parseConfig({ captureMode: "explicit" })),
   );
   assert.equal(state.runExtractionCalls.length, 1, "only the accepted group extracts");
   assert.equal(state.runExtractionCalls[0].turns[0], accepted);
@@ -217,14 +214,12 @@ test("explicit capture mode retains ordinary groups, drains accepted captures", 
 
 test("a revoked pinned namespace is refused at call time and retained", async () => {
   const state: StubState = { runExtractionCalls: [] };
-  // SAFETY: partial config covers exactly the fields the re-authorization
-  // boundary reads (namespaces on, no policies, implicit capture).
-  const config = {
+  const config = parseConfig({
     captureMode: "implicit",
     namespacesEnabled: true,
     defaultNamespace: "default",
     namespacePolicies: [],
-  } as unknown as PluginConfig;
+  });
   const outcome = await forceExtractBufferedTurns(
     stubOrchestrator(
       [["wAY:s1", { turns: [{ ...turn("wAY:s1", "pinned"), writeNamespaceOverride: "revoked-ns" }] }]],

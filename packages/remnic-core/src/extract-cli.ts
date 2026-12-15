@@ -91,7 +91,6 @@ export async function forceExtractBufferedTurns(
   for (const key of keys) {
     const keyTurns = orchestrator.buffer.getTurns(key);
     if (keyTurns.length === 0) continue;
-    turns += keyTurns.length;
     // Turns buffered under one key can still carry different durable scope
     // pins (namespace / principal / plan / project binding) — extract each
     // scope group under its own pins, the same grouping the drain runner uses.
@@ -119,11 +118,16 @@ export async function forceExtractBufferedTurns(
         failOnExtractionFailure: false,
       });
       if (reauth.kind === "deliver") {
-        entry.status = reauth.error ? "failed" : "skipped";
-        entry.reason = reauth.skipReason;
-        if (reauth.error) entry.error = String(reauth.error);
+        // Same guard as the run-result arm: an earlier failure outranks a
+        // later group's skip so the entry reports the worst outcome.
+        if (reauth.error || entry.status === "completed") {
+          entry.status = reauth.error ? "failed" : "skipped";
+          entry.reason = reauth.skipReason;
+          if (reauth.error) entry.error = String(reauth.error);
+        }
         continue;
       }
+      turns += group.turns.length;
       try {
         const result = await orchestrator.runExtraction(reauth.effectiveTurns, {
           bufferKey: key,
