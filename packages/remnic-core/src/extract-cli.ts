@@ -13,6 +13,7 @@
  */
 
 import type { BufferEntryCounts } from "./buffer-turn-helpers.js";
+import { type ExtractionScopeGroup, groupTurnsByExtractionScope } from "./buffer-turn-helpers.js";
 import type { BufferTurn } from "./types.js";
 
 /** Narrow structural view of the orchestrator surface the CLI needs. */
@@ -29,8 +30,22 @@ export interface ExtractCliOrchestrator {
       forceExtractionAttempt?: boolean;
       skipCharThreshold?: boolean;
       skipUserTurnThreshold?: boolean;
+      writeNamespaceOverride?: string;
+      principalOverride?: string;
+      scopeProfileWritePlan?: BufferTurn["scopeProfileWritePlan"] | null;
     },
   ): Promise<{ status: string; persistedCount: number; reason?: string }>;
+}
+
+/** The drain's scopeProfileWritePlan rule (buffer-drain-runner.ts): forward a
+ *  pinned plan, pass null for a planless group of accepted captures, and omit
+ *  the option otherwise. */
+function planOptionForGroup(
+  group: ExtractionScopeGroup,
+): { scopeProfileWritePlan?: BufferTurn["scopeProfileWritePlan"] | null } {
+  if (group.scopeProfileWritePlan !== undefined) return { scopeProfileWritePlan: group.scopeProfileWritePlan };
+  if (group.turns.some((turn) => turn.acceptedCapture === true)) return { scopeProfileWritePlan: null };
+  return {};
 }
 
 export interface ForceExtractEntryResult {
@@ -73,24 +88,36 @@ export async function forceExtractBufferedTurns(
     const keyTurns = orchestrator.buffer.getTurns(key);
     if (keyTurns.length === 0) continue;
     turns += keyTurns.length;
-    try {
-      const result = await orchestrator.runExtraction(keyTurns, {
-        bufferKey: key,
-        forceExtractionAttempt: true,
-        skipCharThreshold: true,
-        skipUserTurnThreshold: true,
-      });
-      persistedCount += result.persistedCount;
-      if (result.status === "completed") drained++;
-      entries.push({
-        key,
-        status: result.status,
-        persistedCount: result.persistedCount,
-        reason: result.reason,
-      });
-    } catch (err) {
-      entries.push({ key, status: "failed", persistedCount: 0, error: String(err) });
+    // Turns buffered under one key can still carry different durable scope
+    // pins (namespace / principal / plan / project binding) — extract each
+    // scope group under its own pins, the same grouping the drain runner uses.
+    const entry: ForceExtractEntryResult = { key, status: "completed", persistedCount: 0 };
+    for (const group of groupTurnsByExtractionScope(keyTurns)) {
+      try {
+        const result = await orchestrator.runExtraction(group.turns, {
+          bufferKey: key,
+          forceExtractionAttempt: true,
+          skipCharThreshold: true,
+          skipUserTurnThreshold: true,
+          writeNamespaceOverride: group.writeNamespaceOverride,
+          principalOverride: group.principalOverride,
+          ...planOptionForGroup(group),
+        });
+        persistedCount += result.persistedCount;
+        entry.persistedCount += result.persistedCount;
+        if (result.status !== "completed" && entry.status === "completed") {
+          entry.status = result.status;
+          entry.reason = result.reason;
+        }
+      } catch (err) {
+        // Per-group containment: a throwing group fails the key's entry but
+        // the remaining groups and keys still drain.
+        entry.status = "failed";
+        entry.error = String(err);
+      }
     }
+    if (entry.status === "completed") drained++;
+    entries.push(entry);
   }
   if (entries.length === 0) {
     return { kind: "empty", drained: 0, turns: 0, persistedCount: 0, entries: [], failed: [] };

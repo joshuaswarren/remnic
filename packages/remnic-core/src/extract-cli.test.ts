@@ -92,7 +92,11 @@ test("extract drains a session-keyed buffer entry with bufferKey set (PR 3668 re
   assert.equal(outcome.kind, "run", "a session-keyed entry must not read as empty");
   assert.equal(state.runExtractionCalls.length, 1);
   const call = state.runExtractionCalls[0];
-  assert.equal(call.turns, sessionTurns);
+  assert.deepEqual(
+    call.turns.map((t) => t.sessionKey),
+    ["wAY:s1"],
+  );
+  assert.equal(call.turns[0], sessionTurns[0], "the same turn object flows through the scope group");
   assert.equal(call.options?.bufferKey, "wAY:s1");
   assert.equal(call.options?.forceExtractionAttempt, true);
   assert.equal(call.options?.skipCharThreshold, true);
@@ -147,4 +151,30 @@ test("a thrown extraction is contained per key; later keys still drain", async (
   assert.equal(outcome.failed.length, 1);
   assert.equal(outcome.failed[0].key, "wAY:bad");
   assert.match(String(outcome.failed[0].error), /provider down/);
+});
+
+// ─── 5. Scope-pinned turns extract under their own pins ──────────────────────
+
+test("turns with different scope pins extract as separate groups (coderabbit 3668)", async () => {
+  const state: StubState = { runExtractionCalls: [] };
+  const plain = turn("wAY:s1", "plain turn");
+  const pinned: BufferTurn = {
+    ...turn("wAY:s1", "pinned turn"),
+    writeNamespaceOverride: "client-a",
+    principalOverride: "bot-1",
+  };
+  const outcome = await forceExtractBufferedTurns(
+    stubOrchestrator({ "wAY:s1": { turns: [plain, pinned] } }, state),
+  );
+  assert.equal(outcome.kind, "run");
+  assert.equal(state.runExtractionCalls.length, 2, "each scope group gets its own runExtraction");
+  const byTurns = [...state.runExtractionCalls].sort((a, b) => a.turns.length - b.turns.length);
+  for (const call of state.runExtractionCalls) assert.equal(call.options?.bufferKey, "wAY:s1");
+  const pinnedCall = state.runExtractionCalls.find((c) => c.turns[0] === pinned);
+  assert.equal(pinnedCall?.options?.writeNamespaceOverride, "client-a");
+  assert.equal(pinnedCall?.options?.principalOverride, "bot-1");
+  const plainCall = state.runExtractionCalls.find((c) => c.turns[0] === plain);
+  assert.equal(plainCall?.options?.writeNamespaceOverride, undefined);
+  assert.equal(outcome.drained, 1);
+  assert.equal(outcome.persistedCount, 2);
 });
