@@ -859,14 +859,8 @@ export class AccessRecallSurface {
         : {}),
     };
     if (request.searchOptions) recallOptions.searchOptions = request.searchOptions;
-    // The before_prompt_build hook pins mode "auto" for implicit recalls, so
-    // gate on the raw request mode. Assigned only when opting in, preserving
-    // the exact options shape for default and disabled paths.
-    if (
-      request.mode !== "auto" &&
-      resolveRecallAuxiliaryCapabilities(this.deps.orchestrator.config).explicitMinimum
-    )
-      recallOptions.ensureMinimumRetrieval = true;
+    // Gate on the raw request mode (the hook pins auto for implicit recalls); assigned only when opting in.
+    if (request.mode !== "auto" && resolveRecallAuxiliaryCapabilities(this.deps.orchestrator.config).explicitMinimum) recallOptions.ensureMinimumRetrieval = true;
     if (request.deadlineMs !== undefined) recallOptions.deadlineMs = request.deadlineMs;
     if (request.traceId !== undefined) recallOptions.traceId = request.traceId;
     const startedAt = Date.now();
