@@ -1074,10 +1074,12 @@ export async function rebuildMemoryProjection(
       }
     }
 
-    const tempPath = `${outputPath}.tmp`;
+    // Unique staging path per rebuild: chunked writes yield between
+    // transactions, and two overlapping rebuilds must never share a temp file
+    // or one could publish the other's half-written projection.
+    const tempPath = `${outputPath}.tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     await mkdir(path.dirname(outputPath), { recursive: true });
     await throwIfProjectionRebuildAborted(options.signal);
-    await rm(tempPath, { force: true });
     await writeProjectionDb(
       tempPath,
       now.toISOString(),

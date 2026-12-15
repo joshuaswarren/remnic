@@ -27,7 +27,9 @@ const FIXED_NOW = "2026-06-01T00:00:00.000Z";
 const P99_LAG_BUDGET_MS = 500;
 
 function factId(index: number): string {
-  return `fact-${String(index).padStart(5, "0")}`;
+  // Deterministic but keeps the documented {category}-{timestamp}-{4-char}
+  // shape: fixed epoch ms + a deterministic base36 suffix.
+  return `fact-1767225600000-${((index * 7919) % 46656).toString(36).padStart(4, "0")}`;
 }
 
 async function writeCorpus(memoryDir: string): Promise<void> {
@@ -79,6 +81,8 @@ test(
       const db = openProjectionReadonly(memoryDir);
       assert.ok(db, "projection was not written");
       try {
+        // SAFETY: memory_current is written by rebuildMemoryProjection with an
+        // integer COUNT(*) column; the row always exists after a successful build.
         const count = db.prepare("SELECT COUNT(*) AS n FROM memory_current").get() as { n: number };
         assert.equal(count.n, FACT_COUNT);
       } finally {
