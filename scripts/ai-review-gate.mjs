@@ -20,6 +20,8 @@ const DEPENDABOT_UNAVAILABLE_REVIEWER_ALIASES = new Set([
   "cursor[bot]",
   "cursor-bugbot",
   "cursor",
+  "coderabbitai[bot]",
+  "coderabbitai",
 ]);
 const DEPENDENCY_MANIFEST_BASENAMES = new Set([
   "package.json",
@@ -46,11 +48,20 @@ export function isDependabotManifestOnlyPullRequest({ authorLogin, files = [] } 
     files.every((file) => isDependencyManifestPath(file?.filename ?? file?.path ?? file));
 }
 
+export function hasOnlySkippedCheckRunBlockers(result) {
+  return Array.isArray(result?.blockers) &&
+    result.blockers.length > 0 &&
+    result.blockers.every(
+      (blocker) =>
+        blocker?.kind === "check_run" && normalizeLogin(blocker?.state) === "skipped",
+    );
+}
+
 export function canUseDependabotManifestException({ authorLogin, files, result } = {}) {
   return isDependabotManifestOnlyPullRequest({ authorLogin, files }) &&
     result?.ok === false &&
     Array.isArray(result.blockers) &&
-    result.blockers.length === 0 &&
+    (result.blockers.length === 0 || hasOnlySkippedCheckRunBlockers(result)) &&
     Array.isArray(result.missing) &&
     result.missing.length > 0 &&
     result.missing.every((group) =>
