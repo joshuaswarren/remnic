@@ -42,3 +42,29 @@ test("readEntity refuses entities/evil.md symlink outside the memory dir (C2)", 
     await rm(outside, { recursive: true, force: true });
   }
 });
+
+test("readEntity works when the memory dir path has a symlinked ancestor (w71 #3823)", async () => {
+  const real = await mkdtemp(path.join(os.tmpdir(), "remnic-entity-real-"));
+  const linkParent = await mkdtemp(path.join(os.tmpdir(), "remnic-entity-linkp-"));
+  try {
+    const link = path.join(linkParent, "linkB");
+    await symlink(real, link);
+    const memoryDir = path.join(link, "mem"); // symlinked ancestor in path
+
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories({ waitForEntityMigration: false });
+    const id = await storage.writeEntity("Alice", "person", ["Normal entity inside the store."]);
+
+    // The production read path must not refuse on the unresolved-vs-resolved
+    // mismatch that a symlinked ancestor creates.
+    const alice = await storage.readEntity(id);
+    assert.match(alice, /Normal entity inside the store/);
+
+    const names = await storage.listEntityNames();
+    assert.ok(names.includes(id), "entity listable through symlinked ancestor");
+  } finally {
+    StorageManager.clearAllStaticCaches();
+    await rm(real, { recursive: true, force: true });
+    await rm(linkParent, { recursive: true, force: true });
+  }
+});

@@ -4,13 +4,17 @@ import path from "node:path";
 import { assertPathInsideRoot } from "../utils/path-containment.js";
 
 /**
- * Scan-scoped realpath reuse: seed the resolved root/entities paths once per
- * corpus walk so the per-file read below skips the ancestor-lstat walk and the
- * two realpath() calls, keeping only the per-file realpath + stat checks the
- * containment guarantee needs. Falls back to the full path when the dirs moved.
+ * Realpath reuse for a corpus walk: seed the resolved root/entities realpaths
+ * once so the per-file read below skips the ancestor-lstat walk + 2 realpath()
+ * calls, keeping only the per-file realpath + stat checks containment needs.
+ * The cache is a module-level Map keyed by memoryDir — it is NOT scan-scoped:
+ * every later readStoreFileBuffer for that dir (writes, other reads) reuses
+ * the seeded identity until the dirs' dev/ino change. That is intentional —
+ * the seed is revalidated on each call and drops to the full path on move.
  */
 const resolvedRootsCache = new Map<string, {
-  root: string; entities: string;
+  entities: string; // unresolved `root/entities` (for the relative check)
+  realEntities: string; // realpath(entities) — what assertPathInsideRoot needs
   rootDev: number; rootIno: number;
   entitiesDev: number; entitiesIno: number;
 }>();
@@ -22,9 +26,14 @@ export async function createStoreFileScanner(memoryDir: string): Promise<void> {
     lstat(root).catch(() => null),
     lstat(entities).catch(() => null),
   ]);
-  if (!rootStat || !entitiesStat) return;
+  // Refuse a symlinked root or entities explicitly (not just via the realpath
+  // mismatch downstream): a seeded symlinked dir must never satisfy the
+  // containment realpath.
+  if (!rootStat || !entitiesStat || rootStat.isSymbolicLink() || entitiesStat.isSymbolicLink()) return;
+  const realEntities = await realpath(entities).catch(() => null);
+  if (!realEntities) return;
   resolvedRootsCache.set(memoryDir, {
-    root, entities,
+    entities, realEntities,
     rootDev: rootStat.dev, rootIno: rootStat.ino,
     entitiesDev: entitiesStat.dev, entitiesIno: entitiesStat.ino,
   });
@@ -42,6 +51,7 @@ export async function readStoreFileBuffer(filePath: string, memoryDir: string): 
   try {
     const cached = resolvedRootsCache.get(memoryDir);
     let ancestorsVerified = false;
+    let realEntities: string | null = null;
     if (cached) {
       const [rootStat, entitiesStat] = await Promise.all([
         lstat(root).catch(() => null),
@@ -52,6 +62,7 @@ export async function readStoreFileBuffer(filePath: string, memoryDir: string): 
       ancestorsVerified = !!(rootStat && entitiesStat
         && rootStat.dev === cached.rootDev && rootStat.ino === cached.rootIno
         && entitiesStat.dev === cached.entitiesDev && entitiesStat.ino === cached.entitiesIno);
+      if (ancestorsVerified) realEntities = cached.realEntities;
     }
     if (!ancestorsVerified) {
       for (let parent = path.dirname(target); ; parent = path.dirname(parent)) {
@@ -62,14 +73,15 @@ export async function readStoreFileBuffer(filePath: string, memoryDir: string): 
         if (parent === root) break;
       }
     }
-    const [opened, entry, realTarget] = await Promise.all([
+    const [opened, entry, realTarget, realEntitiesFallback] = await Promise.all([
       handle.stat(), lstat(target), realpath(target),
+      realEntities ? Promise.resolve(realEntities) : realpath(entities),
     ]);
     if (!opened.isFile() || entry.isSymbolicLink() || !entry.isFile()
       || opened.dev !== entry.dev || opened.ino !== entry.ino) {
       throw new Error(`Refusing unsafe entity file: ${filePath}.`);
     }
-    assertPathInsideRoot(entities, realTarget, filePath);
+    assertPathInsideRoot(realEntities ?? realEntitiesFallback, realTarget, filePath);
     return await handle.readFile();
   } finally {
     await handle.close();
