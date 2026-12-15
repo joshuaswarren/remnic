@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 
-import type { RemnicClient } from "./client.js";
+import { isDaemonUnreachableError, RemnicHttpError, type RemnicClient } from "./client.js";
 import type { RemnicPiConfig } from "./config.js";
 import type { PiApi, PiContextSnapshot, DaemonProbeResult, StateEntryData } from "./index.js";
 import type { RecallTimeoutBreaker } from "./recall-timeout-breaker.js";
@@ -26,6 +26,38 @@ export type DaemonHealthVerdict = {
   /** Why the daemon is unreachable when the probe got a real HTTP answer (e.g. credentials rejected). */
   detail?: string;
 };
+
+/**
+ * Pure daemon health probe. A 503 `not_ready` answer is NOT offline
+ * (issue #2215): the daemon responded — it is up and serving recall via
+ * fallback retrieval while startup search warm-up is still running — so it
+ * counts as reachable and renders as "starting" instead of tripping the
+ * breaker or claiming the service is down.
+ */
+export async function probeDaemonHealth(
+  client: RemnicClient,
+  config: RemnicPiConfig,
+): Promise<DaemonHealthVerdict> {
+  try {
+    await client.live({ timeoutMs: config.startupRequestTimeoutMs });
+    return { result: "ready", breaker: "reachable" };
+  } catch (err) {
+    if (err instanceof RemnicHttpError && err.status === 503 && err.code === "not_ready") {
+      return { result: "starting", breaker: "reachable" };
+    }
+    // A real HTTP answer from a live daemon is not "offline": name the actual
+    // rejection (credentials, permissions) so the footer does not send the
+    // operator hunting for a network problem (COS-796: a stale lane token read
+    // as "Remnic offline" on every pane).
+    if (err instanceof RemnicHttpError && (err.status === 401 || err.status === 403)) {
+      return { result: "unreachable", breaker: "none", detail: `daemon rejected credentials (HTTP ${err.status})` };
+    }
+    // Startup just proved the daemon is unreachable, so trip the fast-skip
+    // breaker — otherwise the first live hook spends the full turn budget on a
+    // doomed request before the breaker would trip on its own.
+    return { result: "unreachable", breaker: isDaemonUnreachableError(err) ? "unreachable" : "none" };
+  }
+}
 
 type StartupProbeContext = {
   pi: PiApi;

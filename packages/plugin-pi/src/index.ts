@@ -22,7 +22,7 @@ import {
 import { RecallTimeoutBreaker, isRecallTimeoutError } from "./recall-timeout-breaker.js";
 import { attachCodingContextSync, maybeSyncSessionCodingContext } from "./coding-context.js";
 import { createMcpRegistration } from "./mcp-registration.js";
-import { joinStartupProbe, runStartupProbeChain, settleWithinBudget, type DaemonHealthVerdict } from "./startup-probe.js";
+import { joinStartupProbe, probeDaemonHealth, runStartupProbeChain, settleWithinBudget, type DaemonHealthVerdict } from "./startup-probe.js";
 import type { PiSessionState } from "./session-state.js";
 import { observeMessagesForSession } from "./observe-session.js";
 import { ObserveOutbox } from "./outbox.js";
@@ -885,37 +885,7 @@ function persistObservedState(pi: PiApi, observedHashes: Set<string>): void {
  * data-path concern (a down daemon must be marked unreachable so the namespace
  * preflight and every later hook fast-skip instead of each burning a full
  * request budget), independent of whether the status UI is shown.
- *
- * A 503 `not_ready` answer is NOT offline (issue #2215): the daemon responded — it is up and
- * serving recall via fallback retrieval while startup search warm-up is still
- * running — so it counts as reachable and renders as "starting" instead of
- * tripping the breaker or claiming the service is down.
  */
-async function probeDaemonHealth(
-  client: RemnicClient,
-  config: RemnicPiConfig,
-): Promise<DaemonHealthVerdict> {
-  try {
-    await client.live({ timeoutMs: config.startupRequestTimeoutMs });
-    return { result: "ready", breaker: "reachable" };
-  } catch (err) {
-    if (err instanceof RemnicHttpError && err.status === 503 && err.code === "not_ready") {
-      return { result: "starting", breaker: "reachable" };
-    }
-    // A real HTTP answer from a live daemon is not "offline": name the actual
-    // rejection (credentials, permissions) so the footer does not send the
-    // operator hunting for a network problem (COS-796: a stale lane token read
-    // as "Remnic offline" on every pane).
-    if (err instanceof RemnicHttpError && (err.status === 401 || err.status === 403)) {
-      return { result: "unreachable", breaker: "none", detail: `daemon rejected credentials (HTTP ${err.status})` };
-    }
-    // Startup just proved the daemon is unreachable, so trip the fast-skip
-    // breaker — otherwise the first live hook spends the full turn budget on a
-    // doomed request before the breaker would trip on its own.
-    return { result: "unreachable", breaker: err instanceof Error && isDaemonUnreachableError(err) ? "unreachable" : "none" };
-  }
-}
-
 function snapshotPiContext(ctx: any, options: PiContextSnapshotOptions = {}): PiContextSnapshot | null {
   const sessionKey = safeSessionKeyFromContext(ctx);
   if (!sessionKey) return null;
