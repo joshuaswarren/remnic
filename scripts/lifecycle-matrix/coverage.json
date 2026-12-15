@@ -34,6 +34,7 @@
     "packages/remnic-core/src/maintenance/rebuild-memory-lifecycle-ledger.ts",
     "packages/remnic-core/src/maintenance/rebuild-memory-projection-runner.ts",
     "packages/remnic-core/src/maintenance/rebuild-memory-projection.ts",
+    "packages/remnic-core/src/maintenance/entity-mention-rows.ts",
     "packages/remnic-core/src/maintenance/tier-stats.ts",
     "packages/remnic-core/src/memory-cache.ts",
     "packages/remnic-core/src/namespaces/**",
