@@ -29,6 +29,8 @@ import { createRecallCorpusVersionCapture, mergeRecallCorpusVersions } from "./a
 import { decideDisclosureEscalation } from "./recall-disclosure-escalation.js";
 import { assembleRecallResponse } from "./access-recall-response.js";
 import { coerceIncludedMemories, type LastRecallSnapshot } from "./recall-state.js";
+import type { IncludedMemory } from "./included-memories.js";
+import type { RenderedRecallMemories } from "./recall-rendered-memories.js";
 import type { RecallContextComposition } from "./recall-context-composition.js";
 import { type TagMatchMode, applyTagFilter, normalizeTags, parseTagMatch } from "./recall-tag-filter.js";
 import { type RecallXraySnapshot, estimateRecallTokens } from "./recall-xray.js";
@@ -46,6 +48,40 @@ import {
   type EngramAccessSetCodingContextRequest,
 } from "./access-service.js";
 import { qmdCollectionPathParts, qmdResultPathCandidates } from "./orchestration/qmd-result-resolver.js";
+export interface RecallSerializationContext {
+  query: string;
+  sessionKey?: string;
+  /**
+   * Read-authorization-gated namespace for the raw-excerpt LCM lookup
+   * (#1505 thread 2f7). When the caller supplies it, the raw lookup uses
+   * THIS namespace prefix instead of `snapshot.namespace` (the
+   * write/overlay namespace), so raw disclosure honours the SAME read
+   * gate as normal recall + `lcmSearch`. Omitted ⇒ falls back to the
+   * snapshot namespace (single-store / sessionless callers, unchanged).
+   */
+  rawExcerptNamespace?: string;
+  /**
+   * Ordered, read-authorized LCM read session_id SET (#1505 fallback
+   * unification). When supplied, raw disclosure queries each key (primary
+   * coding overlay → read fallbacks) and merges rows so a branch-scoped
+   * session finds excerpts archived at project/root scope. Already
+   * read-gated, so no unauthorized overlay key is present. Omitted ⇒ the
+   * legacy single `rawExcerptNamespace`-prefixed key (unchanged).
+   */
+  rawExcerptSessionIds?: string[];
+  /**
+   * Force NO raw excerpts even when `disclosure === "raw"` (#1505 thread
+   * NBHWz). Set by callers when the IMPLICIT raw-excerpt read gate found
+   * NO readable LCM namespace (a restrictive `default` READ policy with
+   * no readable overlay/self namespace). The lookup must NOT fall back to
+   * `snapshot.namespace` (the write/overlay namespace the read gate
+   * excludes) — it returns empty excerpts so raw recall degrades
+   * gracefully instead of leaking unreadable rows or throwing.
+   */
+  rawExcerptsSuppressed?: boolean;
+  includedByResult?: Map<EngramAccessMemorySummary, IncludedMemory>;
+}
+
 export interface AccessRecallSurfaceDeps {
   readonly auditAdapter: AccessAuditAdapter | null;
   readonly budget: CrossNamespaceBudget;
@@ -138,40 +174,7 @@ export interface AccessRecallSurfaceDeps {
   serializeRecallResults(
     snapshot: LastRecallSnapshot | null,
     disclosure: RecallDisclosure,
-    rawContext?:
-      | {
-          query: string;
-          sessionKey?: string;
-          /**
-           * Read-authorization-gated namespace for the raw-excerpt LCM lookup
-           * (#1505 thread 2f7). When the caller supplies it, the raw lookup uses
-           * THIS namespace prefix instead of `snapshot.namespace` (the
-           * write/overlay namespace), so raw disclosure honours the SAME read
-           * gate as normal recall + `lcmSearch`. Omitted ⇒ falls back to the
-           * snapshot namespace (single-store / sessionless callers, unchanged).
-           */
-          rawExcerptNamespace?: string;
-          /**
-           * Ordered, read-authorized LCM read session_id SET (#1505 fallback
-           * unification). When supplied, raw disclosure queries each key (primary
-           * coding overlay → read fallbacks) and merges rows so a branch-scoped
-           * session finds excerpts archived at project/root scope. Already
-           * read-gated, so no unauthorized overlay key is present. Omitted ⇒ the
-           * legacy single `rawExcerptNamespace`-prefixed key (unchanged).
-           */
-          rawExcerptSessionIds?: string[];
-          /**
-           * Force NO raw excerpts even when `disclosure === "raw"` (#1505 thread
-           * NBHWz). Set by callers when the IMPLICIT raw-excerpt read gate found
-           * NO readable LCM namespace (a restrictive `default` READ policy with
-           * no readable overlay/self namespace). The lookup must NOT fall back to
-           * `snapshot.namespace` (the write/overlay namespace the read gate
-           * excludes) — it returns empty excerpts so raw recall degrades
-           * gracefully instead of leaking unreadable rows or throwing.
-           */
-          rawExcerptsSuppressed?: boolean;
-        }
-      | null,
+    rawContext?: RecallSerializationContext | null,
   ): Promise<EngramAccessMemorySummary[]>;
   setCodingContext(request: EngramAccessSetCodingContextRequest): void;
   storageForAbsoluteRecallPath(
@@ -304,40 +307,7 @@ export class AccessRecallSurface {
   async serializeRecallResults(
     snapshot: LastRecallSnapshot | null,
     disclosure: RecallDisclosure,
-    rawContext:
-      | {
-          query: string;
-          sessionKey?: string;
-          /**
-           * Read-authorization-gated namespace for the raw-excerpt LCM lookup
-           * (#1505 thread 2f7). When the caller supplies it, the raw lookup uses
-           * THIS namespace prefix instead of `snapshot.namespace` (the
-           * write/overlay namespace), so raw disclosure honours the SAME read
-           * gate as normal recall + `lcmSearch`. Omitted ⇒ falls back to the
-           * snapshot namespace (single-store / sessionless callers, unchanged).
-           */
-          rawExcerptNamespace?: string;
-          /**
-           * Ordered, read-authorized LCM read session_id SET (#1505 fallback
-           * unification). When supplied, raw disclosure queries each key (primary
-           * coding overlay → read fallbacks) and merges rows so a branch-scoped
-           * session finds excerpts archived at project/root scope. Already
-           * read-gated, so no unauthorized overlay key is present. Omitted ⇒ the
-           * legacy single `rawExcerptNamespace`-prefixed key (unchanged).
-           */
-          rawExcerptSessionIds?: string[];
-          /**
-           * Force NO raw excerpts even when `disclosure === "raw"` (#1505 thread
-           * NBHWz). Set by callers when the IMPLICIT raw-excerpt read gate found
-           * NO readable LCM namespace (a restrictive `default` READ policy with
-           * no readable overlay/self namespace). The lookup must NOT fall back to
-           * `snapshot.namespace` (the write/overlay namespace the read gate
-           * excludes) — it returns empty excerpts so raw recall degrades
-           * gracefully instead of leaking unreadable rows or throwing.
-           */
-          rawExcerptsSuppressed?: boolean;
-        }
-      | null = null,
+    rawContext: RecallSerializationContext | null = null,
   ): Promise<EngramAccessMemorySummary[]> {
     if (!snapshot) return [];
     const namespace = snapshot.namespace ? this.deps.resolveNamespace(snapshot.namespace) : this.deps.orchestrator.config.defaultNamespace;
@@ -521,7 +491,7 @@ export class AccessRecallSurface {
               : null,
           );
     const rawExcerpts = rawExcerptsResult ?? undefined;
-    const pending: Array<{ memory: MemoryFile; baseDir: string; namespace: string }> = [];
+    const pending: Array<{ memory: MemoryFile; baseDir: string; namespace: string; included?: IncludedMemory }> = [];
     for (const included of coerceIncludedMemories(snapshot)) {
       const memoryPath = included.path;
       if (!memoryPath) continue;
@@ -531,7 +501,7 @@ export class AccessRecallSurface {
       const resolved = await readResultPath(memoryPath, memoryNamespace);
       if (!resolved) continue;
       seen.add(seenKey);
-      pending.push(resolved);
+      pending.push({ ...resolved, included });
     }
 
     if (pending.length === 0) {
@@ -539,7 +509,9 @@ export class AccessRecallSurface {
         const memory = await storage.getMemoryById(memoryId);
         if (!memory || seen.has(memory.path)) continue;
         seen.add(memory.path);
-        pending.push({ memory, baseDir: storageDir, namespace });
+        // Fallback entries have no snapshot included-ref; synthesize one
+        // from the resolved memory so their rows stay admittable.
+        pending.push({ memory, baseDir: storageDir, namespace, included: { id: memoryId, path: memory.path, namespace } });
       }
     }
 
@@ -551,6 +523,29 @@ export class AccessRecallSurface {
     for (const [index, entry] of pending.entries()) {
       const result = this.deps.serializeMemorySummary(entry.memory, entry.baseDir, disclosure, attributed[index]);
       if (namespaced) result.namespace = entry.namespace;
+      // Match by frontmatter ID or by resolved path: the snapshot's included
+      // ID may be the filename stem while the summary carries the frontmatter
+      // ID, and the snapshot path may be relative or collection-prefixed
+      // while the summary carries the resolved candidate. Normalize both
+      // before comparing so the same hydrated file still matches.
+      if (entry.included !== undefined) {
+        // Match by frontmatter ID or by resolved hydration path: the
+        // snapshot's included ID may be the filename stem while the summary
+        // carries the frontmatter ID. Strip any collection prefix first
+        // (qmd://collection/... or bare collection/...), then mirror
+        // readResultPath's probing (facts/<date>/ fallbacks included) so
+        // the same hydrated file still matches.
+        const normResult = nodePath.posix.normalize(result.path.replace(/\\/g, "/"));
+        const matchesId = entry.included.id === result.id;
+        const strippedParts = qmdCollectionPathParts(entry.included.path);
+        const stripped = strippedParts ? strippedParts.relativePath : entry.included.path;
+        const matchesPath =
+          stripped !== "" &&
+          qmdResultPathCandidates(entry.baseDir, stripped).some(
+            (candidate) => nodePath.posix.normalize(candidate.replace(/\\/g, "/")) === normResult,
+          );
+        if (matchesId || matchesPath) rawContext?.includedByResult?.set(result, entry.included);
+      }
       results.push(result);
     }
     return results;
@@ -839,12 +834,13 @@ export class AccessRecallSurface {
       asOf = request.asOf;
     }
     let contextComposition: RecallContextComposition | undefined;
+    let renderedMemories: RenderedRecallMemories | undefined;
     let snapshot: LastRecallSnapshot | null = null;
     const recallOptions: RecallInvocationOptions = {
       namespace: namespaceOverride,
       topK,
       mode,
-      onContextComposition: (composition) => { contextComposition = composition; },
+      onContextComposition: (composition, rows) => { contextComposition = composition; renderedMemories = rows; },
       onSnapshot: (value) => { snapshot = value; },
       onRecallPlanResolved: createRecallCorpusVersionCapture(this.deps.orchestrator, request.abortSignal, (versions) => { storageCorpusVersionsAtRecallStart = mergeRecallCorpusVersions(storageCorpusVersionsAtRecallStart, versions); }, true, { deadlineMs: request.deadlineMs }),
       ...(authenticatedPrincipal ? { principalOverride: authenticatedPrincipal } : {}),
@@ -902,7 +898,7 @@ export class AccessRecallSurface {
       const assembled = await assembleRecallResponse(this.deps, {
         request,
         context,
-        contextComposition, snapshot,
+        contextComposition, renderedMemories, snapshot,
         storageCorpusVersionsAtRecallStart,
         query,
         mode,
