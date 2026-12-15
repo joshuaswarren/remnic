@@ -989,6 +989,7 @@ export interface RecallAuxiliaryCapabilitySet {
   readonly entityRetrieval: boolean;
   /** `cronRecallPolicyEnabled` — cron-based recall policy. */
   readonly cronRecallPolicy: boolean;
+  readonly explicitMinimum: boolean;
 }
 
 /**
@@ -1009,7 +1010,7 @@ export type RecallAuxiliaryConfigProjection = Pick<
   "factDeduplicationEnabled" |
   "compactionResetEnabled" |
   "entityRetrievalEnabled" |
-  "cronRecallPolicyEnabled"
+  "cronRecallPolicyEnabled" | "recallExplicitMinimumEnabled"
 >;
 
 /**
@@ -1031,6 +1032,7 @@ export function resolveRecallAuxiliaryCapabilities(config: RecallAuxiliaryConfig
     compactionReset: config.compactionResetEnabled,
     entityRetrieval: config.entityRetrievalEnabled,
     cronRecallPolicy: config.cronRecallPolicyEnabled,
+    explicitMinimum: config.recallExplicitMinimumEnabled === true,
   });
 }
 

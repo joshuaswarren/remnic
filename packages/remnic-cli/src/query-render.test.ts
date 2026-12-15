@@ -11,7 +11,7 @@ test("query recall requests include a one-shot CLI session key", () => {
   const request = buildQueryRecallRequest("known fact");
 
   assert.equal(request.query, "known fact");
-  assert.equal(request.mode, "auto");
+  assert.ok(!("mode" in request), "explicit CLI queries leave mode unset for automatic planning");
   assert.equal(request.sessionKey, `remnic-cli:query:${process.pid}`);
 });
 

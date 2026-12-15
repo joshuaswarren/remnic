@@ -289,6 +289,12 @@ export interface RecallXraySnapshot {
    * in the injected text.
    */
   degradation?: RecallContextDegradation;
+  /**
+   * Whether the recall fell back to minimal retrieval. Absent (falsy) on
+   * a healthy recall so the snapshot stays byte-stable; readers treat a
+   * missing flag as no fallback.
+   */
+  minimumFallback?: boolean;
 }
 
 // ─── Builder ──────────────────────────────────────────────────────────────
@@ -309,6 +315,7 @@ export interface BuildXraySnapshotInput {
   peerProfileInjection?: RecallXrayPeerProfileInjection | null;
   /** Injected-context degradation (#2972). Omit on a healthy recall. */
   degradation?: RecallContextDegradation;
+  minimumFallback?: boolean;
   /** Optional injected timestamp for deterministic tests. */
   now?: () => number;
   /** Optional injected id generator for deterministic tests. */
@@ -384,6 +391,7 @@ export function buildXraySnapshot(
   if (peerProfileInjection !== undefined) {
     out.peerProfileInjection = peerProfileInjection;
   }
+  if (input.minimumFallback === true) out.minimumFallback = true;
   if (input.degradation && typeof input.degradation === "object") {
     out.degradation = { ...input.degradation };
     if (input.degradation.budget) {

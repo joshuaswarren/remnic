@@ -322,7 +322,10 @@ export class RecallInternalCoordinator {
       );
     }
     this.deps.profiler.endSpan("planning", profileTraceId);
-    const recallMode: RecallPlanMode = requestedMode ?? recallDecision.effectiveMode;
+    const plannedMode = requestedMode ?? recallDecision.effectiveMode;
+    const minimumFallback = options.ensureMinimumRetrieval === true && options.mode !== "no_recall"
+      && plannedMode === "no_recall" && retrievalQuery.trim().length > 0;
+    const recallMode: RecallPlanMode = minimumFallback ? "minimal" : plannedMode;
     const queryIntent = inferIntentFromText(retrievalQuery);
     const qmdSearchOptions = this.deps.buildConfiguredQmdSearchOptions(retrievalQuery, options.searchOptions);
     timings.recallPlan = recallMode;
@@ -5197,6 +5200,7 @@ export class RecallInternalCoordinator {
           sessionKey,
           namespace: selfNamespace,
           traceId,
+          minimumFallback,
           // Issue #679 completion: record peer-profile injection in the
           // xray snapshot. peerProfileXrayAnnotation is set inside
           // peerProfileRecallPromise when injection actually occurred,
@@ -5224,7 +5228,7 @@ export class RecallInternalCoordinator {
           plannerMode: recallMode,
           requestedMode,
           source: recallSource,
-          fallbackUsed: recallSource !== "none" && recallSource !== "hot_qmd",
+          fallbackUsed: minimumFallback || (recallSource !== "none" && recallSource !== "hot_qmd"),
           sourcesUsed,
           budgetsApplied,
           latencyMs: Date.now() - recallStart,

@@ -240,3 +240,4 @@ export function lastRecallTimingsFor(
   const record = sessionKey ? store.get(sessionKey) : store.getMostRecent();
   return record != null && record.traceId === traceId ? record.timings : undefined;
 }
+

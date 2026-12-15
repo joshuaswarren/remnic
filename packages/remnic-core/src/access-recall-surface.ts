@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import * as nodePath from "node:path";
 import { AccessAuditAdapter, type AccessAuditResult } from "./access-audit.js";
 import { throwIfAborted } from "./abort-error.js";
-import { resolveNamespaceCapabilities } from "./capabilities.js";
+import { resolveNamespaceCapabilities, resolveRecallAuxiliaryCapabilities } from "./capabilities.js";
 import { resolveCodingNamespaceOverlay } from "./coding/coding-namespace.js";
 import { type BudgetDecision, type BudgetReservation, CrossNamespaceBudget, toBudgetWarning } from "./cross-namespace-budget.js";
 import { lcmEvidenceIdentity } from "./lcm/evidence-identity.js";
@@ -289,7 +289,9 @@ export class AccessRecallSurface {
       recordedAt: snapshotForSerialization.recordedAt,
       traceId: options.snapshot.traceId,
       plannerMode: options.normalizedMode,
-      fallbackUsed: sourcesUsed.some((source) => source !== "hybrid"),
+      fallbackUsed:
+        options.snapshot.minimumFallback === true ||
+        sourcesUsed.some((source) => source !== "hybrid"),
       sourcesUsed,
       disclosure: options.disclosure,
       budgetsApplied: snapshotForSerialization.budgetsApplied,
@@ -857,6 +859,13 @@ export class AccessRecallSurface {
         : {}),
     };
     if (request.searchOptions) recallOptions.searchOptions = request.searchOptions;
+    // Assigned only when opted in, preserving the exact options shape for
+    // default and disabled paths. Hook-pinned implicit auto recalls are
+    // indistinguishable from explicit automatic ones at this layer (see
+    // #3822); per the documented contract, service-level auto counts as
+    // explicit until the hook sends a distinguishing marker.
+    if (resolveRecallAuxiliaryCapabilities(this.deps.orchestrator.config).explicitMinimum)
+      recallOptions.ensureMinimumRetrieval = true;
     if (request.deadlineMs !== undefined) recallOptions.deadlineMs = request.deadlineMs;
     if (request.traceId !== undefined) recallOptions.traceId = request.traceId;
     const startedAt = Date.now();
@@ -1070,7 +1079,8 @@ export class AccessRecallSurface {
           ...(budgetOverride !== undefined
             ? { budgetCharsOverride: budgetOverride }
             : {}),
-          ...(mode !== undefined ? { mode } : {}),
+          mode,
+          ensureMinimumRetrieval: resolveRecallAuxiliaryCapabilities(this.deps.orchestrator.config).explicitMinimum,
           onRecallPlanResolved: createRecallCorpusVersionCapture(this.deps.orchestrator, request.abortSignal, (versions) => { storageCorpusVersionsAtRecallStart = mergeRecallCorpusVersions(storageCorpusVersionsAtRecallStart, versions); }, true),
           // When the caller supplies an authenticated principal, forward
           // it via the dedicated override channel so orchestrator-side
