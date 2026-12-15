@@ -23,6 +23,7 @@ import {
 } from "../memory-lifecycle-ledger-utils.js";
 import { loadProjectionTimeline } from "./projection-timeline.js";
 import { buildEntityMentionRows } from "./entity-mention-rows.js";
+import { removeProjectionTemp, sweepStaleProjectionTemps } from "./projection-temp-files.js";
 import {
   getMemoryProjectionPath,
   initializeMemoryProjectionDb,
@@ -690,6 +691,9 @@ function readProjectedTimelineRows(
 }
 
 
+/** Test-only fault seam: the insert chunk at this index throws mid-write. */
+export const projectionWriteFaultForTests = { chunkIndex: -1 };
+
 async function writeProjectionDb(
   dbPath: string,
   nowIso: string,
@@ -830,6 +834,9 @@ async function writeProjectionDb(
     // atomic install, not at one giant transaction (checks 133-135 stall).
     const insertChunked = async <T>(rows: readonly T[], insert: (row: T) => void): Promise<void> => {
       for (let i = 0; i < rows.length; i += 1000) {
+        if (i === projectionWriteFaultForTests.chunkIndex * 1000 && projectionWriteFaultForTests.chunkIndex >= 0) {
+          throw new Error("injected projection write failure (test-only)");
+        }
         const slice = rows.slice(i, i + 1000);
         db.transaction(() => {
           for (const row of slice) insert(row);
@@ -1080,18 +1087,25 @@ export async function rebuildMemoryProjection(
     const tempPath = `${outputPath}.tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     await mkdir(path.dirname(outputPath), { recursive: true });
     await throwIfProjectionRebuildAborted(options.signal);
-    await writeProjectionDb(
-      tempPath,
-      now.toISOString(),
-      nextCurrentRows,
-      nextTimelineRows,
-      nextEntityMentionRows,
-      nextNativeKnowledgeRows,
-      nextGovernance,
-      snapshot.usedLifecycleLedger,
-      snapshot.sourceLifecycleLedgerEventCount,
-      !hasScopedProjectionFilter(snapshot.scope),
-    );
+    await sweepStaleProjectionTemps(outputPath);
+    try {
+      await writeProjectionDb(
+        tempPath,
+        now.toISOString(),
+        nextCurrentRows,
+        nextTimelineRows,
+        nextEntityMentionRows,
+        nextNativeKnowledgeRows,
+        nextGovernance,
+        snapshot.usedLifecycleLedger,
+        snapshot.sourceLifecycleLedgerEventCount,
+        !hasScopedProjectionFilter(snapshot.scope),
+      );
+    } catch (err) {
+      // A mid-write failure must not leave the staging db + SQLite sidecars.
+      await removeProjectionTemp(tempPath);
+      throw err;
+    }
     try {
       await throwIfProjectionRebuildAborted(options.signal);
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
@@ -1103,7 +1117,7 @@ export async function rebuildMemoryProjection(
         () => throwIfProjectionRebuildAborted(options.signal),
       );
     } catch (err) {
-      if (options.signal?.aborted) await rm(tempPath, { force: true });
+      if (options.signal?.aborted) await removeProjectionTemp(tempPath);
       throw err;
     }
   }

@@ -15,8 +15,11 @@ import os from "node:os";
 import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import test from "node:test";
+import { readdir, utimes } from "node:fs/promises";
+import { getMemoryProjectionPath } from "../memory-projection-store.js";
 import { openProjectionReadonly } from "../memory-projection-store.js";
-import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
+import { yieldToEventLoopTelemetry } from "../recall-qos.js";
+import { projectionWriteFaultForTests, rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 
 const FACT_COUNT = 4_000;
 const BODY_BYTES = 1024;
@@ -57,6 +60,7 @@ test(
     const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-proj-lag-"));
     try {
       await writeCorpus(memoryDir);
+      const yieldsBefore = yieldToEventLoopTelemetry.calls;
       const histogram = monitorEventLoopDelay({ resolution: 5 });
       histogram.enable();
       try {
@@ -69,6 +73,13 @@ test(
       } finally {
         histogram.disable();
       }
+      // The chunking itself, not just the lag number: without cooperative
+      // turns this count is 0 no matter how fast the runner is.
+      const yieldsDuring = yieldToEventLoopTelemetry.calls - yieldsBefore;
+      assert.ok(
+        yieldsDuring >= 6,
+        `expected the rebuild to yield cooperatively, saw ${yieldsDuring} yields`,
+      );
 
       const p99ms = histogram.percentile(99) / 1e6;
       const maxMs = histogram.max / 1e6;
@@ -88,6 +99,54 @@ test(
       } finally {
         db.close();
       }
+    } finally {
+      await rm(memoryDir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "mid-write failure removes the staged projection and its sidecars",
+  { timeout: 300_000 },
+  async () => {
+    const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-proj-throw-"));
+    try {
+      // 1001 unique facts puts a second write chunk in play; the injected
+      // fault throws inside it so the staged db is half-written when it fails.
+      const factDir = path.join(memoryDir, "facts", "2026-01-01");
+      await mkdir(factDir, { recursive: true });
+      const body = Buffer.alloc(512, 97);
+      const frontmatter = (id: string) =>
+        `---\nid: ${id}\ncategory: fact\nconfidence: 0.5\n` +
+        `created: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-01T00:00:00.000Z\n` +
+        `status: active\nsource: synthetic\n---\n\n${body.toString("utf8")}\n`;
+      for (let index = 0; index < 1001; index += 1) {
+        const id = factId(index);
+        await writeFile(path.join(factDir, `${id}.md`), frontmatter(id));
+      }
+
+      // A crash-leftover staging file must be swept at rebuild start even when
+      // this rebuild then fails.
+      const outputPath = getMemoryProjectionPath(memoryDir);
+      const stale = `${outputPath}.tmp-1-ancient-ab`;
+      await mkdir(path.dirname(outputPath), { recursive: true });
+      await writeFile(stale, "stale");
+      await utimes(stale, new Date(0), new Date(0));
+
+      projectionWriteFaultForTests.chunkIndex = 1;
+      try {
+        await assert.rejects(
+          rebuildMemoryProjection({ memoryDir, dryRun: false, now: new Date(FIXED_NOW) }),
+          /injected projection write failure/,
+        );
+      } finally {
+        projectionWriteFaultForTests.chunkIndex = -1;
+      }
+
+      const leftovers = (await readdir(path.dirname(outputPath))).filter(
+        (name) => name.includes(".tmp-"),
+      );
+      assert.deepEqual(leftovers, [], `staging file/sidecars leaked: ${leftovers.join(", ")}`);
     } finally {
       await rm(memoryDir, { recursive: true, force: true });
     }

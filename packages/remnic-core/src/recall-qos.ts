@@ -10,7 +10,11 @@ import { log, type LoggerBackend } from "./logger.js";
  * `setImmediate` (check phase) is used rather than a `0ms` timer so the yield
  * cannot be starved by the timer queue it exists to let run.
  */
+/** Observable for tests + ops: how many cooperative yields have run. */
+export const yieldToEventLoopTelemetry = { calls: 0 };
+
 export function yieldToEventLoop(): Promise<void> {
+  yieldToEventLoopTelemetry.calls += 1;
   const { promise, resolve } = Promise.withResolvers<void>();
   setImmediate(resolve);
   return promise;
