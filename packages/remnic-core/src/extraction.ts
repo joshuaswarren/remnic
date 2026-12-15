@@ -39,7 +39,7 @@ import { applyGroundingWithConnector, headerConnector, renderExtractionConversat
 import { isMemoryCategory } from "./write-envelope.js";
 export { classifyExtractionThrownError, classifyFallbackParseFailure, formatExtractionParseFailureLog } from "./extraction-error-classification.js";
 import { LocalLlmRejectedError, classifyExtractionThrownError, classifyFallbackParseFailure, classifyLocalLlmRejected, downgradePermanentOnTransientAttempt, formatExtractionParseFailureLog, directInputTooLargeResult, formatDirectInputTooLargeLog, isParameterConfigRejection, isRequestTooLargeError, localRejectionStatus, type LocalFailureDiag } from "./extraction-error-classification.js";
-import { buildUnusableReplyDiagnostic, formatUnusableReplyDiagnostic, looksLikeExtractionResultPayload } from "./extraction-reply-diagnostic.js";
+import { buildUnusableReplyDiagnostic, formatUnusableReplyDiagnostic, scanReplyCandidates } from "./extraction-reply-diagnostic.js";
 import { AMBIENT_CAPTURE_PROMPT_SECTION_COMPACT, clampAmbientCaptureConfidence } from "./ambient-provenance.js";
 import {
   CONSOLIDATION_RESPONSE_SCHEMA,
@@ -1527,35 +1527,23 @@ ${truncatedConversation}`;
     // Avoid logging model output content by default (may contain user data).
     log.debug(`extractWithLocalLlm: got response content, length=${content.length}`);
 
-    for (const candidate of extractJsonCandidates(content)) {
-      try {
-        log.debug(`extractWithLocalLlm: attempting JSON parse, candidate length=${candidate.length}`);
-        const parsed = JSON.parse(candidate);
-        if (!looksLikeExtractionResultPayload(parsed)) {
-          continue;
-        }
-
-        const result: ExtractionResult = this.normalizeExtractionResultPayload(parsed);
-
-        log.debug(
-          `extractWithLocalLlm: successfully parsed response, facts=${result.facts.length}, entities=${result.entities.length}, profileUpdates=${result.profileUpdates.length}, questions=${result.questions.length}`,
-        );
-        return result;
-      } catch {
-        // keep trying candidates
-      }
+    // Reply-shape rules live in extraction-reply-diagnostic (engine line
+    // ceiling): canonical candidates win, drifted ones are a fallback behind
+    // partial recovery, and an unusable reply keeps the rejection path alive.
+    const outcome = scanReplyCandidates(content, {
+      normalize: (unwrapped) => this.normalizeExtractionResultPayload(unwrapped),
+      extractPartial: (candidateContent) => this.extractPartialFacts(candidateContent),
+      debug: (message) => log.debug(message),
+    });
+    if (outcome.kind === "unusable") {
+      log.warn(
+        formatUnusableReplyDiagnostic(
+          buildUnusableReplyDiagnostic(content, failureDiag.finishReason, outcome.partialFacts, contextSizes.maxOutputTokens),
+        ),
+      );
+      throw new LocalLlmRejectedError(undefined, failureDiag.finishReason); // the endpoint answered and nothing in the answer is usable
     }
-
-    // Try to extract partial facts from truncated JSON after all complete JSON
-    // candidates fail to parse.
-    log.debug("extractWithLocalLlm: JSON parse failed, attempting partial extraction...");
-    const partial = this.extractPartialFacts(content);
-    if (partial.facts.length > 0 || partial.entities.length > 0) {
-      log.debug(`extractWithLocalLlm: extracted ${partial.facts.length} partial facts from truncated JSON`);
-      return partial;
-    }
-    log.warn(formatUnusableReplyDiagnostic(buildUnusableReplyDiagnostic(content, failureDiag.finishReason, partial.facts.length, contextSizes.maxOutputTokens)));
-    throw new LocalLlmRejectedError(undefined, failureDiag.finishReason); // the endpoint answered and nothing in the answer is usable
+    return outcome.result;
   }
 
   /**
