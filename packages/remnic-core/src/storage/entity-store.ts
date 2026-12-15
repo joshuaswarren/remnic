@@ -746,6 +746,8 @@ export class EntityStore {
               // Lock, decrypt, and fd-exhaustion failures abort the corpus read:
               // a dropped entity would otherwise be cached as a complete scan
               // (#3821). Anything else isolates to this entry.
+              // SAFETY: caught values are not typed; reading `.code` off an
+              // ErrnoException is defined even when it is absent (undefined).
               const code = (err as NodeJS.ErrnoException)?.code;
               if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError
                 || code === "EMFILE" || code === "ENFILE") throw err;
