@@ -311,6 +311,16 @@ test("Dependabot exception tolerates skipped reviewer check runs but no other bl
   );
 });
 
+test("AI review gate workflow wires skipped-only blockers into the exception check", () => {
+  const workflow = readFileSync(".github/workflows/ai-review-gate.yml", "utf8");
+  // The workflow imports the evaluator from the BASE revision (a PR must not
+  // weaken its own gate), so the call must tolerate the export being absent
+  // pre-merge — an unguarded call would TypeError on this PR's own runs.
+  assert.match(workflow, /hasOnlySkippedCheckRunBlockers,/);
+  assert.match(workflow, /hasOnlySkippedCheckRunBlockers\?\.\(result\)/);
+  assert.doesNotMatch(workflow, /[^?]hasOnlySkippedCheckRunBlockers\(result\)/);
+});
+
 test("hasOnlySkippedCheckRunBlockers accepts skipped check runs only", () => {
   assert.equal(hasOnlySkippedCheckRunBlockers({ blockers: [] }), false);
   assert.equal(hasOnlySkippedCheckRunBlockers({}), false);

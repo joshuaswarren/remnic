@@ -252,8 +252,13 @@ jobs:
                 // artifact-only and Dependabot exceptions these PR classes
                 // need. Skipped-only blocker sets still allow the exceptions;
                 // every other blocker keeps failing closed.
+                // The evaluator module is imported from the BASE revision so a
+                // PR cannot weaken its own gate; until this change merges, the
+                // base copy has no hasOnlySkippedCheckRunBlockers export and the
+                // binding is undefined. Optional-call keeps pre-merge runs on the
+                // old fail-closed path instead of throwing a TypeError.
                 if (!result.ok &&
-                  (result.blockers.length === 0 || hasOnlySkippedCheckRunBlockers(result))) {
+                  (result.blockers.length === 0 || hasOnlySkippedCheckRunBlockers?.(result))) {
                   const files = await github.paginate(github.rest.pulls.listFiles, {
                     owner,
                     repo,
