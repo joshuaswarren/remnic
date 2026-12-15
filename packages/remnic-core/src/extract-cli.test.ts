@@ -100,6 +100,7 @@ test("extract drains a session-keyed buffer entry with bufferKey set (PR 3668 re
   assert.equal(call.options?.bufferKey, "wAY:s1");
   assert.equal(call.options?.forceExtractionAttempt, true);
   assert.equal(call.options?.skipCharThreshold, true);
+  assert.equal(call.options?.clearMatchingTurns, true, "per-group runs must clear by identity, not prefix");
   assert.equal(call.options?.skipUserTurnThreshold, true);
   assert.equal(outcome.drained, 1);
   assert.equal(outcome.turns, 1);

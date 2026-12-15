@@ -33,6 +33,7 @@ export interface ExtractCliOrchestrator {
       writeNamespaceOverride?: string;
       principalOverride?: string;
       scopeProfileWritePlan?: BufferTurn["scopeProfileWritePlan"] | null;
+      clearMatchingTurns?: boolean;
     },
   ): Promise<{ status: string; persistedCount: number; reason?: string }>;
 }
@@ -99,6 +100,10 @@ export async function forceExtractBufferedTurns(
           forceExtractionAttempt: true,
           skipCharThreshold: true,
           skipUserTurnThreshold: true,
+          // Per-group runs are not a prefix of the buffer window — clear by
+          // turn identity so extracted turns are never left buffered while
+          // the entry reports drained (#3668 review).
+          clearMatchingTurns: true,
           writeNamespaceOverride: group.writeNamespaceOverride,
           principalOverride: group.principalOverride,
           ...planOptionForGroup(group),
