@@ -15,11 +15,12 @@
 import type { BufferEntryCounts } from "./buffer-turn-helpers.js";
 import { type ExtractionScopeGroup, groupTurnsByExtractionScope } from "./buffer-turn-helpers.js";
 import { shouldSkipImplicitExtraction } from "./explicit-capture.js";
+import { reauthorizeCaptureTurns } from "./orchestration/extraction-capture-reauth.js";
 import type { BufferTurn, PluginConfig } from "./types.js";
 
 /** Narrow structural view of the orchestrator surface the CLI needs. */
 export interface ExtractCliOrchestrator {
-  config: Pick<PluginConfig, "captureMode">;
+  config: PluginConfig;
   buffer: {
     load(): Promise<void>;
     entryCounts(): Map<string, BufferEntryCounts>;
@@ -104,8 +105,27 @@ export async function forceExtractBufferedTurns(
         entry.reason = "capture_mode_explicit";
         continue;
       }
+      // Fresh authority check at call time (the shared accepted-capture /
+      // replay boundary): a namespace grant or scope profile revoked after
+      // the turn buffered refuses here — the group stays retained.
+      const reauth = reauthorizeCaptureTurns({
+        config: orchestrator.config,
+        getBufferTurns: (bufferKey) => orchestrator.buffer.getTurns(bufferKey),
+        bufferKey: key,
+        effectiveTurns: group.turns,
+        scopeProfileWritePlan: group.scopeProfileWritePlan,
+        principalOverride: group.principalOverride,
+        // Soft-skip like a background drain: refusal is reported, turns keep.
+        failOnExtractionFailure: false,
+      });
+      if (reauth.kind === "deliver") {
+        entry.status = reauth.error ? "failed" : "skipped";
+        entry.reason = reauth.skipReason;
+        if (reauth.error) entry.error = String(reauth.error);
+        continue;
+      }
       try {
-        const result = await orchestrator.runExtraction(group.turns, {
+        const result = await orchestrator.runExtraction(reauth.effectiveTurns, {
           bufferKey: key,
           forceExtractionAttempt: true,
           skipCharThreshold: true,
@@ -116,7 +136,9 @@ export async function forceExtractBufferedTurns(
           clearMatchingTurns: true,
           writeNamespaceOverride: group.writeNamespaceOverride,
           principalOverride: group.principalOverride,
-          ...planOptionForGroup(group),
+          ...(reauth.effectiveScopePlan !== group.scopeProfileWritePlan
+            ? { scopeProfileWritePlan: reauth.effectiveScopePlan ?? null }
+            : planOptionForGroup(group)),
         });
         persistedCount += result.persistedCount;
         entry.persistedCount += result.persistedCount;

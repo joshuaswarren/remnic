@@ -58,34 +58,43 @@ export function reauthorizeCaptureTurns(inputs: CaptureReauthInputs): CaptureRea
     }
     effectiveTurns = liveTurns;
   }
+  const namespacesOn = resolveNamespaceCapabilities(deps.config).namespaces === true;
+  const acceptedTurn = effectiveTurns.find((turn) => turn.acceptedCapture === true || turn.replayCapture === true);
+  // #3668: a pin is an authority pin on ANY buffered turn, not only accepted
+  // or replayed captures — a revoked grant on an ordinary pinned turn must
+  // refuse the same way. Prefer the accepted turn's pin when both exist so
+  // capture semantics are unchanged.
+  const scopeTurn =
+    acceptedTurn ??
+    effectiveTurns.find(
+      (turn) => turn.writeNamespaceOverride !== undefined || turn.scopeProfileWritePlan !== undefined,
+    );
+  const pinnedNamespace = scopeTurn?.writeNamespaceOverride;
+  // #3251: policy-preserving skips reject when the caller demands
+  // failure (forceflush) so retained cleanup never deletes preserved
+  // captures; background triggers soft-skip and keep the data.
+  const policySkipError = (reason: string): Error | undefined =>
+    deps.failOnExtractionFailure ? new Error(`accepted capture preserved: ${reason} (${deps.bufferKey})`) : undefined;
+  // Pinned-namespace guard (#3251): if namespaces are now DISABLED, a
+  // non-default pinned namespace can no longer be honored as a
+  // separate store — skip + preserve rather than silently flattening
+  // the capture into the default store.
+  if (!namespacesOn && pinnedNamespace !== undefined && pinnedNamespace !== deps.config.defaultNamespace) {
+    const err = policySkipError("pinned_namespace_unavailable");
+    if (err) return { kind: "deliver", error: err };
+    return { kind: "deliver", skipReason: "pinned_namespace_unavailable" };
+  }
+  // Current-policy write re-auth for pinned namespaces (#3251): the
+  // grant at capture time may have been revoked. Project-derived
+  // namespaces honor native base-inheritance (never blanket
+  // canWriteNamespace on the combined name); explicit-policy and
+  // default pins re-check directly — default may be revoked too.
+  const firstSessionKey = effectiveTurns[0]?.sessionKey ?? "";
+  const principal =
+    deps.principalOverride !== undefined && deps.principalOverride.length > 0
+      ? deps.principalOverride
+      : resolvePrincipal(firstSessionKey, deps.config);
   if (isAccepted || isReplay) {
-    // Pinned-namespace guard (#3251): if namespaces are now DISABLED, a
-    // non-default pinned namespace can no longer be honored as a
-    // separate store — skip + preserve rather than silently flattening
-    // the capture into the default store.
-    const namespacesOn = resolveNamespaceCapabilities(deps.config).namespaces === true;
-    const acceptedTurn = effectiveTurns.find((turn) => turn.acceptedCapture === true || turn.replayCapture === true);
-    const pinnedNamespace = acceptedTurn?.writeNamespaceOverride;
-    // #3251: policy-preserving skips reject when the caller demands
-    // failure (forceflush) so retained cleanup never deletes preserved
-    // captures; background triggers soft-skip and keep the data.
-    const policySkipError = (reason: string): Error | undefined =>
-      deps.failOnExtractionFailure ? new Error(`accepted capture preserved: ${reason} (${deps.bufferKey})`) : undefined;
-    if (!namespacesOn && pinnedNamespace !== undefined && pinnedNamespace !== deps.config.defaultNamespace) {
-      const err = policySkipError("pinned_namespace_unavailable");
-      if (err) return { kind: "deliver", error: err };
-      return { kind: "deliver", skipReason: "pinned_namespace_unavailable" };
-    }
-    // Current-policy write re-auth for pinned namespaces (#3251): the
-    // grant at capture time may have been revoked. Project-derived
-    // namespaces honor native base-inheritance (never blanket
-    // canWriteNamespace on the combined name); explicit-policy and
-    // default pins re-check directly — default may be revoked too.
-    const firstSessionKey = effectiveTurns[0]?.sessionKey ?? "";
-    const principal =
-      deps.principalOverride !== undefined && deps.principalOverride.length > 0
-        ? deps.principalOverride
-        : resolvePrincipal(firstSessionKey, deps.config);
     // COS-825 replay: resolve the scope profile BEFORE the namespace ACLs —
     // a profile can grant an implicit namespace that no plain ACL backs, so
     // the fresh resolution (identity-checked against the recorded capture
@@ -130,20 +139,17 @@ export function reauthorizeCaptureTurns(inputs: CaptureReauthInputs): CaptureRea
       effectiveScopePlan !== null &&
       pinnedNamespace !== undefined &&
       effectiveScopePlan.writeNamespace === pinnedNamespace;
-    if (!namespacesOn && pinnedNamespace !== undefined && pinnedNamespace !== deps.config.defaultNamespace) {
-      const err = policySkipError("pinned_namespace_unavailable");
-      if (err) return { kind: "deliver", error: err };
-      return { kind: "deliver", skipReason: "pinned_namespace_unavailable" };
-    }
-    // A fresh profile plan only waives the ACL check when it writes to the
-    // SAME namespace the capture pinned; otherwise the pinned destination is
-    // still subject to its own grant re-check (review: a plan authorizing a
-    // different namespace must not launder a revoked pin).
-    const planCoversPin =
-      effectiveScopePlan != null &&
-      (isAccepted || (pinnedNamespace !== undefined && effectiveScopePlan.writeNamespace === pinnedNamespace));
-    if (namespacesOn && pinnedNamespace !== undefined && !planCoversPin) {
-      const originalContext = acceptedTurn?.codingContext ?? null;
+    void replayProfileAuthorized;
+  }
+  // A fresh profile plan only waives the ACL check when it writes to the
+  // SAME namespace the capture pinned; otherwise the pinned destination is
+  // still subject to its own grant re-check (review: a plan authorizing a
+  // different namespace must not launder a revoked pin).
+  const planCoversPin =
+    effectiveScopePlan != null &&
+    (isAccepted || (pinnedNamespace !== undefined && effectiveScopePlan.writeNamespace === pinnedNamespace));
+  if (namespacesOn && pinnedNamespace !== undefined && !planCoversPin) {
+      const originalContext = scopeTurn?.codingContext ?? null;
       const overlay = originalContext
         ? resolveCodingNamespaceOverlay(originalContext, deps.config.codingMode, deps.config.defaultNamespace)
         : null;
@@ -162,11 +168,11 @@ export function reauthorizeCaptureTurns(inputs: CaptureReauthInputs): CaptureRea
         return { kind: "deliver", skipReason: "namespace_write_revoked" };
       }
     }
-    if (effectiveScopePlan && !isReplay) {
-      // #3251: re-resolve with the ORIGINAL coding binding (stored
-      // natively on the turn) so project-scoped captures re-authorize
-      // against CURRENT policy without losing their project identity.
-      const originalContext = acceptedTurn?.codingContext ?? null;
+  // #3251: re-resolve a pinned plan with the turn's ORIGINAL coding binding
+  // so it re-authorizes against CURRENT policy (revoked plans refuse). Runs
+  // for any pinned plan, not only accepted captures (#3668).
+  if (effectiveScopePlan && !isReplay) {
+      const originalContext = scopeTurn?.codingContext ?? null;
       const codingOverlay = originalContext
         ? resolveCodingNamespaceOverlay(originalContext, deps.config.codingMode, deps.config.defaultNamespace)
         : null;
@@ -187,7 +193,8 @@ export function reauthorizeCaptureTurns(inputs: CaptureReauthInputs): CaptureRea
         return { kind: "deliver", skipReason: "scope_profile_revoked" };
       }
       effectiveScopePlan = fresh;
-    }
+  }
+  if (isAccepted || isReplay) {
     if (!effectiveScopePlan && isReplay) {
       // COS-825 replay: no capture-time plan object survives in the
       // ledger, so re-resolve from CURRENT policy with the restored
