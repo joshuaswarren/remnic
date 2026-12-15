@@ -6,6 +6,7 @@ import {
   associatedPullRequestNumbers,
   canUseDependabotManifestException,
   evaluateAiReviewGate,
+  hasOnlySkippedCheckRunBlockers,
   isDependabotManifestOnlyPullRequest,
   isMissingReviewOnlyFailure,
   parseReviewerGroups,
@@ -251,6 +252,83 @@ test("Dependabot exception applies only to missing Cursor activity without block
     canUseDependabotManifestException({
       ...manifestPullRequest,
       result: { ok: false, missing: [["cursor-imposter"]], blockers: [] },
+    }),
+    false,
+  );
+});
+
+test("Dependabot exception tolerates skipped reviewer check runs but no other blockers", () => {
+  const manifestPullRequest = {
+    authorLogin: "dependabot[bot]",
+    files: ["packages/remnic-core/package.json", "pnpm-lock.yaml"],
+  };
+  const fullGroup = [
+    "cursor-bugbot[bot]",
+    "cursor[bot]",
+    "cursor-bugbot",
+    "cursor",
+    "coderabbitai[bot]",
+    "coderabbitai",
+  ];
+
+  // Live case: CodeRabbit concludes `skipped` on dependabot PRs; the skip is a
+  // scope exclusion, not a verdict, so it must not pre-screen the exception.
+  assert.equal(
+    canUseDependabotManifestException({
+      ...manifestPullRequest,
+      result: {
+        ok: false,
+        missing: [fullGroup],
+        blockers: [{ alias: "coderabbitai", kind: "check_run", state: "skipped" }],
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    canUseDependabotManifestException({
+      ...manifestPullRequest,
+      result: {
+        ok: false,
+        missing: [fullGroup],
+        blockers: [
+          { alias: "coderabbitai", kind: "check_run", state: "skipped" },
+          { alias: "cursor", kind: "check_run", state: "failure" },
+        ],
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    canUseDependabotManifestException({
+      ...manifestPullRequest,
+      result: {
+        ok: false,
+        missing: [fullGroup],
+        blockers: [{ alias: "codex", kind: "review", state: "CHANGES_REQUESTED" }],
+      },
+    }),
+    false,
+  );
+});
+
+test("hasOnlySkippedCheckRunBlockers accepts skipped check runs only", () => {
+  assert.equal(hasOnlySkippedCheckRunBlockers({ blockers: [] }), false);
+  assert.equal(hasOnlySkippedCheckRunBlockers({}), false);
+  assert.equal(
+    hasOnlySkippedCheckRunBlockers({
+      blockers: [{ alias: "coderabbitai", kind: "check_run", state: "skipped" }],
+    }),
+    true,
+  );
+  assert.equal(
+    hasOnlySkippedCheckRunBlockers({
+      blockers: [{ alias: "cursor", kind: "check_run", state: "failure" }],
+    }),
+    false,
+  );
+  assert.equal(
+    hasOnlySkippedCheckRunBlockers({
+      blockers: [{ alias: "codex", kind: "review", state: "skipped" }],
     }),
     false,
   );

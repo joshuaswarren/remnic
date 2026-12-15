@@ -74,6 +74,7 @@ jobs:
               associatedPullRequestNumbers,
               canUseDependabotManifestException,
               evaluateAiReviewGate,
+              hasOnlySkippedCheckRunBlockers,
               parseReviewerGroups,
             } = await import(pathToFileURL(`${process.env.GITHUB_WORKSPACE}/scripts/ai-review-gate.mjs`).href);
             const {
@@ -245,7 +246,14 @@ jobs:
                   hasBlockers = true;
                 }
 
-                if (!result.ok && result.blockers.length === 0) {
+                // A `skipped` reviewer check run is scope exclusion, not a
+                // negative verdict: CodeRabbit declines bot-authored PRs by
+                // design, and counting that as a blocker pre-screened the
+                // artifact-only and Dependabot exceptions these PR classes
+                // need. Skipped-only blocker sets still allow the exceptions;
+                // every other blocker keeps failing closed.
+                if (!result.ok &&
+                  (result.blockers.length === 0 || hasOnlySkippedCheckRunBlockers(result))) {
                   const files = await github.paginate(github.rest.pulls.listFiles, {
                     owner,
                     repo,
