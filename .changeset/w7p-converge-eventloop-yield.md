@@ -3,10 +3,11 @@
 ---
 Stability: stable
 
-Cooperative-yield the convergence projection rebuild so it never holds the
-event loop for a whole corpus in one turn. `refreshConvergedNamespaces` now
-yields before each namespace rebuild, and the snapshot's row materialization
-(deduped timeline -> currentRows map -> entityMentionRows) yields at the
-seams and chunks entityMentionRows every 1000 rows. A converge watch that
-previously stalled /health + /engram/v1/recall ~5s now interleaves them
-between rebuild steps; latency-sensitive requests stay sub-second.
+Add cooperative `yieldToEventLoop` points to the convergence projection
+rebuild. `refreshConvergedNamespaces` yields before each namespace rebuild,
+the snapshot loader yields once between the timeline load and the
+currentRows map, and entityMentionRows materializes in chunks of 1000 rows
+with a yield between chunks. The row map itself and the SQLite snapshot
+write still run in single synchronous turns; this is an initial scheduling
+mitigation for the multi-second /health + recall stalls seen during
+converge watch, not a full fix.
