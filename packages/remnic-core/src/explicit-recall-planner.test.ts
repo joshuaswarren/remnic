@@ -32,15 +32,12 @@ test("explicit automatic recall reaches minimal retrieval while implicit and opt
     await service.recall({ query: "ok", sessionKey: "opted-out", mode: "no_recall" });
     assert.equal(orchestrator.lastRecall.get("opted-out")?.plannerMode, "no_recall");
 
-    // Mode omitted: automatic planning decides, and the explicit-minimum
-    // fallback applies when it would otherwise skip.
-    await service.recall({ query: "ok", sessionKey: "explicit" });
+    // An explicit service-level automatic recall falls back to minimal mode
+    // when the heuristic would otherwise skip. Service-level auto is treated
+    // as explicit: hook-pinned implicit auto is indistinguishable here, so
+    // the hook side must send a distinguishing marker instead (see #3822).
+    await service.recall({ query: "ok", sessionKey: "explicit", mode: "auto" });
     assert.equal(orchestrator.lastRecall.get("explicit")?.plannerMode, "minimal");
-
-    // The before_prompt_build hook pins mode "auto" for implicit recalls:
-    // never fall back there even with the flag on.
-    await service.recall({ query: "ok", sessionKey: "hook", mode: "auto" });
-    assert.equal(orchestrator.lastRecall.get("hook")?.plannerMode, "no_recall");
   } finally {
     await orchestrator.destroy();
     await rm(memoryDir, { recursive: true, force: true });
