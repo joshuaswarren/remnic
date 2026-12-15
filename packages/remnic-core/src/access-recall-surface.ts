@@ -507,7 +507,9 @@ export class AccessRecallSurface {
         const memory = await storage.getMemoryById(memoryId);
         if (!memory || seen.has(memory.path)) continue;
         seen.add(memory.path);
-        pending.push({ memory, baseDir: storageDir, namespace });
+        // Fallback entries have no snapshot included-ref; synthesize one
+        // from the resolved memory so their rows stay admittable.
+        pending.push({ memory, baseDir: storageDir, namespace, included: { id: memoryId, path: memory.path, namespace } });
       }
     }
 
@@ -527,15 +529,17 @@ export class AccessRecallSurface {
       if (entry.included !== undefined) {
         // Match by frontmatter ID or by resolved hydration path: the
         // snapshot's included ID may be the filename stem while the summary
-        // carries the frontmatter ID, and the snapshot path may be
-        // relative or collection-prefixed while hydration probes
-        // facts/<date>/ fallbacks and collection-stripped candidates.
-        // Mirror readResultPath's probing so the same file still matches.
+        // carries the frontmatter ID. Strip any collection prefix first
+        // (qmd://collection/... or bare collection/...), then mirror
+        // readResultPath's probing (facts/<date>/ fallbacks included) so
+        // the same hydrated file still matches.
         const normResult = nodePath.posix.normalize(result.path.replace(/\\/g, "/"));
         const matchesId = entry.included.id === result.id;
+        const strippedParts = qmdCollectionPathParts(entry.included.path);
+        const stripped = strippedParts ? strippedParts.relativePath : entry.included.path;
         const matchesPath =
-          entry.included.path !== "" &&
-          qmdResultPathCandidates(entry.baseDir, entry.included.path).some(
+          stripped !== "" &&
+          qmdResultPathCandidates(entry.baseDir, stripped).some(
             (candidate) => nodePath.posix.normalize(candidate.replace(/\\/g, "/")) === normResult,
           );
         if (matchesId || matchesPath) rawContext?.includedByResult?.set(result, entry.included);
