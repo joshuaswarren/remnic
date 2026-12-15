@@ -23,6 +23,7 @@ import {
 } from "../memory-lifecycle-ledger-utils.js";
 import { loadProjectionTimeline } from "./projection-timeline.js";
 import { buildEntityMentionRows } from "./entity-mention-rows.js";
+import { removeProjectionTemp, sweepStaleProjectionTemps } from "./projection-temp-files.js";
 import {
   getMemoryProjectionPath,
   initializeMemoryProjectionDb,
@@ -531,7 +532,15 @@ async function loadAuthoritativeProjectionSnapshot(options: {
   const selected = selectProjectionMemories([hot, cold, archived]);
   const allMemories = selected.allMemories;
   const projectionMemories = selected.memories;
-  const currentRows = projectionMemories.map((memory) => toCurrentStateRow(options.memoryDir, memory));
+  // Chunk + yield so the row map never holds the event loop for the whole
+  // corpus in one turn (remnic checks 133-135: converge rebuild starved recall).
+  const currentRows: MemoryProjectionCurrentState[] = [];
+  for (let i = 0; i < projectionMemories.length; i += 1000) {
+    if (i > 0) await yieldToEventLoop();
+    for (const memory of projectionMemories.slice(i, i + 1000)) {
+      currentRows.push(toCurrentStateRow(options.memoryDir, memory));
+    }
+  }
   // Preview is already a detached copy. Drop the document bodies before the
   // ledger scan so peak heap is the larger of the corpus and the timeline,
   // not both. These objects bypass the shared caches when retainRaw is off,
@@ -682,7 +691,13 @@ function readProjectedTimelineRows(
 }
 
 
-function writeProjectionDb(
+/** Test-only fault seam: the insert chunk at this index throws mid-write. */
+export const projectionWriteFaultForTests = { chunkIndex: -1 };
+
+/** Test + ops: how many snapshot insert chunks have committed. */
+export const projectionWriteChunkTelemetry = { chunks: 0 };
+
+async function writeProjectionDb(
   dbPath: string,
   nowIso: string,
   currentRows: MemoryProjectionCurrentState[],
@@ -693,7 +708,7 @@ function writeProjectionDb(
   usedLifecycleLedger: boolean,
   sourceLifecycleLedgerEventCount: number,
   complete: boolean,
-): void {
+): Promise<void> {
   const db = openBetterSqlite3(dbPath);
   const memoryDir = path.dirname(path.dirname(dbPath));
   try {
@@ -817,8 +832,24 @@ function writeProjectionDb(
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
 
-    const writeTx = db.transaction(() => {
-      for (const row of currentRows) {
+    // Chunked per-1000 transactions + yield: this staged file only becomes
+    // live at commitPreparedFileAtomically, so consistency lives at the
+    // atomic install, not at one giant transaction (checks 133-135 stall).
+    const insertChunked = async <T>(rows: readonly T[], insert: (row: T) => void): Promise<void> => {
+      for (let i = 0; i < rows.length; i += 1000) {
+        if (i === projectionWriteFaultForTests.chunkIndex * 1000 && projectionWriteFaultForTests.chunkIndex >= 0) {
+          throw new Error("injected projection write failure (test-only)");
+        }
+        const slice = rows.slice(i, i + 1000);
+        db.transaction(() => {
+          for (const row of slice) insert(row);
+        })();
+        projectionWriteChunkTelemetry.chunks += 1;
+        await yieldToEventLoop();
+      }
+    };
+
+    await insertChunked(currentRows, (row) => {
         insertCurrent.run(
           row.memoryId,
           row.category,
@@ -839,9 +870,9 @@ function writeProjectionDb(
           row.lastAccessed ?? null, JSON.stringify(row.tags ?? []), row.preview ?? "",
           row.privateRecord === true ? 1 : 0,
         );
-      }
+    });
 
-      for (const event of timelineRows) {
+    await insertChunked(timelineRows, (event) => {
         insertTimeline.run(
           event.eventId,
           event.memoryId,
@@ -856,9 +887,9 @@ function writeProjectionDb(
           event.after ? JSON.stringify(event.after) : null,
           event.correlationId ?? null,
         );
-      }
+    });
 
-      for (const row of entityMentionRows) {
+    await insertChunked(entityMentionRows, (row) => {
         insertEntityMention.run(
           row.memoryId,
           row.entityRef,
@@ -866,9 +897,9 @@ function writeProjectionDb(
           row.created,
           row.updated,
         );
-      }
+    });
 
-      for (const row of nativeKnowledgeRows) {
+    await insertChunked(nativeKnowledgeRows, (row) => {
         insertNativeKnowledge.run(
           row.chunkId,
           row.sourceKind,
@@ -886,9 +917,9 @@ function writeProjectionDb(
           row.sourceHash ?? null,
           row.preview,
         );
-      }
+    });
 
-      for (const row of governance?.reviewQueueRows ?? []) {
+    await insertChunked(governance?.reviewQueueRows ?? [], (row) => {
         insertGovernanceReviewQueue.run(
           row.entryId,
           row.runId,
@@ -900,9 +931,9 @@ function writeProjectionDb(
           row.suggestedStatus ?? null,
           JSON.stringify(row.relatedMemoryIds),
         );
-      }
+    });
 
-      for (const row of governance?.appliedActionRows ?? []) {
+    await insertChunked(governance?.appliedActionRows ?? [], (row) => {
         insertGovernanceAppliedAction.run(
           row.rowKey,
           row.runId,
@@ -914,8 +945,9 @@ function writeProjectionDb(
           row.originalPath,
           row.currentPath,
         );
-      }
+    });
 
+    db.transaction(() => {
       if (governance) {
         const createdAt =
           typeof (governance.summary as { createdAt?: unknown } | undefined)?.createdAt === "string"
@@ -945,9 +977,7 @@ function writeProjectionDb(
           governance.report,
         );
       }
-    });
-
-    writeTx();
+    })();
   } finally {
     db.close();
   }
@@ -1055,22 +1085,31 @@ export async function rebuildMemoryProjection(
       }
     }
 
-    const tempPath = `${outputPath}.tmp`;
+    // Unique staging path per rebuild: chunked writes yield between
+    // transactions, and two overlapping rebuilds must never share a temp file
+    // or one could publish the other's half-written projection.
+    const tempPath = `${outputPath}.tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     await mkdir(path.dirname(outputPath), { recursive: true });
     await throwIfProjectionRebuildAborted(options.signal);
-    await rm(tempPath, { force: true });
-    writeProjectionDb(
-      tempPath,
-      now.toISOString(),
-      nextCurrentRows,
-      nextTimelineRows,
-      nextEntityMentionRows,
-      nextNativeKnowledgeRows,
-      nextGovernance,
-      snapshot.usedLifecycleLedger,
-      snapshot.sourceLifecycleLedgerEventCount,
-      !hasScopedProjectionFilter(snapshot.scope),
-    );
+    await sweepStaleProjectionTemps(outputPath);
+    try {
+      await writeProjectionDb(
+        tempPath,
+        now.toISOString(),
+        nextCurrentRows,
+        nextTimelineRows,
+        nextEntityMentionRows,
+        nextNativeKnowledgeRows,
+        nextGovernance,
+        snapshot.usedLifecycleLedger,
+        snapshot.sourceLifecycleLedgerEventCount,
+        !hasScopedProjectionFilter(snapshot.scope),
+      );
+    } catch (err) {
+      // A mid-write failure must not leave the staging db + SQLite sidecars.
+      await removeProjectionTemp(tempPath);
+      throw err;
+    }
     try {
       await throwIfProjectionRebuildAborted(options.signal);
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
@@ -1082,7 +1121,7 @@ export async function rebuildMemoryProjection(
         () => throwIfProjectionRebuildAborted(options.signal),
       );
     } catch (err) {
-      if (options.signal?.aborted) await rm(tempPath, { force: true });
+      if (options.signal?.aborted) await removeProjectionTemp(tempPath);
       throw err;
     }
   }
