@@ -20,7 +20,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { forceExtractBufferedTurns } from "./extract-cli.js";
+import { type ExtractCliOrchestrator, forceExtractBufferedTurns } from "./extract-cli.js";
 import type { BufferTurn } from "./types.js";
 
 function turn(sessionKey: string, text: string): BufferTurn {
@@ -32,10 +32,12 @@ function turn(sessionKey: string, text: string): BufferTurn {
   };
 }
 
+type StubOptions = Parameters<ExtractCliOrchestrator["runExtraction"]>[1];
+
 interface StubState {
   runExtractionCalls: Array<{
     turns: BufferTurn[];
-    options: Record<string, unknown> | undefined;
+    options: StubOptions;
   }>;
 }
 
@@ -45,27 +47,31 @@ interface StubKey {
   throw?: unknown;
 }
 
-/** A stub buffer whose turns live under real session keys, like live captures. */
-function stubOrchestrator(keys: Record<string, StubKey>, state: StubState) {
+/** A stub buffer whose turns live under real session keys, like live captures.
+ *  `config` mirrors the orchestrator's plugin config (captureMode gate). */
+function stubOrchestrator(
+  keys: ReadonlyArray<readonly [string, StubKey]>,
+  state: StubState,
+  config: ExtractCliOrchestrator["config"] = { captureMode: "implicit" },
+) {
+  const byKey = new Map(keys);
   const counts = new Map(
-    Object.entries(keys).map(
+    keys.map(
       ([key, entry]) =>
         [key, { turns: entry.turns.length, retainedTurns: 0 }] as const,
     ),
   );
   return {
+    config,
     buffer: {
       load: async () => {},
       entryCounts: () => counts,
-      getTurns: (bufferKey?: string) => (keys[bufferKey ?? "default"]?.turns ?? []),
+      getTurns: (bufferKey?: string) => (byKey.get(bufferKey ?? "default")?.turns ?? []),
     },
-    runExtraction: async (
-      calledTurns: BufferTurn[],
-      options?: Record<string, unknown>,
-    ) => {
+    runExtraction: async (calledTurns: BufferTurn[], options?: StubOptions) => {
       state.runExtractionCalls.push({ turns: calledTurns, options });
       const key = String(options?.bufferKey ?? "default");
-      const entry = keys[key];
+      const entry = byKey.get(key);
       if (entry?.throw !== undefined) throw entry.throw;
       return entry?.result ?? { status: "completed", persistedCount: calledTurns.length };
     },
@@ -76,7 +82,7 @@ function stubOrchestrator(keys: Record<string, StubKey>, state: StubState) {
 
 test("forceExtractBufferedTurns returns empty and does not call runExtraction", async () => {
   const state: StubState = { runExtractionCalls: [] };
-  const outcome = await forceExtractBufferedTurns(stubOrchestrator({}, state));
+  const outcome = await forceExtractBufferedTurns(stubOrchestrator([], state));
   assert.equal(outcome.kind, "empty");
   assert.equal(state.runExtractionCalls.length, 0);
 });
@@ -87,7 +93,7 @@ test("extract drains a session-keyed buffer entry with bufferKey set (PR 3668 re
   const state: StubState = { runExtractionCalls: [] };
   const sessionTurns = [turn("wAY:s1", "remember the deploy window")];
   const outcome = await forceExtractBufferedTurns(
-    stubOrchestrator({ "wAY:s1": { turns: sessionTurns } }, state),
+    stubOrchestrator([["wAY:s1", { turns: sessionTurns }]], state),
   );
   assert.equal(outcome.kind, "run", "a session-keyed entry must not read as empty");
   assert.equal(state.runExtractionCalls.length, 1);
@@ -114,13 +120,13 @@ test("a skipped extraction lands in failed; completed keys count as drained", as
   const state: StubState = { runExtractionCalls: [] };
   const outcome = await forceExtractBufferedTurns(
     stubOrchestrator(
-      {
-        "wAY:s1": { turns: [turn("wAY:s1", "a")] },
-        "wAY:s2": {
+      [
+        ["wAY:s1", { turns: [turn("wAY:s1", "a")] }],
+        ["wAY:s2", {
           turns: [turn("wAY:s2", "b"), turn("wAY:s2", "c")],
           result: { status: "skipped", persistedCount: 0, reason: "circuit_breaker_open" },
-        },
-      },
+        }],
+      ],
       state,
     ),
   );
@@ -140,10 +146,10 @@ test("a thrown extraction is contained per key; later keys still drain", async (
   const state: StubState = { runExtractionCalls: [] };
   const outcome = await forceExtractBufferedTurns(
     stubOrchestrator(
-      {
-        "wAY:bad": { turns: [turn("wAY:bad", "x")], throw: new Error("provider down") },
-        "wAY:ok": { turns: [turn("wAY:ok", "y")] },
-      },
+      [
+        ["wAY:bad", { turns: [turn("wAY:bad", "x")], throw: new Error("provider down") }],
+        ["wAY:ok", { turns: [turn("wAY:ok", "y")] }],
+      ],
       state,
     ),
   );
@@ -165,7 +171,7 @@ test("turns with different scope pins extract as separate groups (coderabbit 366
     principalOverride: "bot-1",
   };
   const outcome = await forceExtractBufferedTurns(
-    stubOrchestrator({ "wAY:s1": { turns: [plain, pinned] } }, state),
+    stubOrchestrator([["wAY:s1", { turns: [plain, pinned] }]], state),
   );
   assert.equal(outcome.kind, "run");
   assert.equal(state.runExtractionCalls.length, 2, "each scope group gets its own runExtraction");
@@ -178,4 +184,39 @@ test("turns with different scope pins extract as separate groups (coderabbit 366
   assert.equal(plainCall?.options?.writeNamespaceOverride, undefined);
   assert.equal(outcome.drained, 1);
   assert.equal(outcome.persistedCount, 2);
+});
+
+// ─── 6. captureMode=explicit retains ordinary groups ─────────────────────────
+
+test("explicit capture mode retains ordinary groups, drains accepted captures", async () => {
+  const state: StubState = { runExtractionCalls: [] };
+  const ordinary = turn("wAY:s1", "ordinary turn");
+  const accepted: BufferTurn = { ...turn("wAY:s1", "accepted capture"), acceptedCapture: true };
+  const outcome = await forceExtractBufferedTurns(
+    stubOrchestrator([["wAY:s1", { turns: [ordinary, accepted] }]], state, { captureMode: "explicit" }),
+  );
+  assert.equal(state.runExtractionCalls.length, 1, "only the accepted group extracts");
+  assert.equal(state.runExtractionCalls[0].turns[0], accepted);
+  assert.equal(outcome.failed.length, 1);
+  assert.equal(outcome.failed[0].status, "skipped");
+  assert.equal(outcome.failed[0].reason, "capture_mode_explicit");
+  assert.equal(outcome.drained, 0, "a key with retained groups never counts as drained");
+});
+
+// ─── 7. A downstream policy refusal surfaces as not-drained ──────────────────
+
+test("a revoked-namespace refusal reports skipped and is never counted drained", async () => {
+  const state: StubState = { runExtractionCalls: [] };
+  const outcome = await forceExtractBufferedTurns(
+    stubOrchestrator(
+      [["wAY:s1", {
+        turns: [{ ...turn("wAY:s1", "pinned"), writeNamespaceOverride: "revoked-ns" }],
+        result: { status: "skipped", reason: "namespace_write_revoked", persistedCount: 0 },
+      }]],
+      state,
+    ),
+  );
+  assert.equal(outcome.drained, 0);
+  assert.equal(outcome.failed.length, 1);
+  assert.equal(outcome.failed[0].reason, "namespace_write_revoked");
 });

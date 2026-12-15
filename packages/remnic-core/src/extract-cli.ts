@@ -14,10 +14,12 @@
 
 import type { BufferEntryCounts } from "./buffer-turn-helpers.js";
 import { type ExtractionScopeGroup, groupTurnsByExtractionScope } from "./buffer-turn-helpers.js";
-import type { BufferTurn } from "./types.js";
+import { shouldSkipImplicitExtraction } from "./explicit-capture.js";
+import type { BufferTurn, PluginConfig } from "./types.js";
 
 /** Narrow structural view of the orchestrator surface the CLI needs. */
 export interface ExtractCliOrchestrator {
+  config: Pick<PluginConfig, "captureMode">;
   buffer: {
     load(): Promise<void>;
     entryCounts(): Map<string, BufferEntryCounts>;
@@ -38,12 +40,12 @@ export interface ExtractCliOrchestrator {
   ): Promise<{ status: string; persistedCount: number; reason?: string }>;
 }
 
+type RunExtractionOptions = NonNullable<Parameters<ExtractCliOrchestrator["runExtraction"]>[1]>;
+
 /** The drain's scopeProfileWritePlan rule (buffer-drain-runner.ts): forward a
  *  pinned plan, pass null for a planless group of accepted captures, and omit
  *  the option otherwise. */
-function planOptionForGroup(
-  group: ExtractionScopeGroup,
-): { scopeProfileWritePlan?: BufferTurn["scopeProfileWritePlan"] | null } {
+function planOptionForGroup(group: ExtractionScopeGroup): Pick<RunExtractionOptions, "scopeProfileWritePlan"> {
   if (group.scopeProfileWritePlan !== undefined) return { scopeProfileWritePlan: group.scopeProfileWritePlan };
   if (group.turns.some((turn) => turn.acceptedCapture === true)) return { scopeProfileWritePlan: null };
   return {};
@@ -94,6 +96,14 @@ export async function forceExtractBufferedTurns(
     // scope group under its own pins, the same grouping the drain runner uses.
     const entry: ForceExtractEntryResult = { key, status: "completed", persistedCount: 0 };
     for (const group of groupTurnsByExtractionScope(keyTurns)) {
+      // captureMode=explicit (same gate the buffer drain runner applies):
+      // ordinary turns are retained, only deliberately accepted captures drain.
+      if (shouldSkipImplicitExtraction(orchestrator.config)
+        && !group.turns.some((turn) => turn.acceptedCapture === true)) {
+        entry.status = "skipped";
+        entry.reason = "capture_mode_explicit";
+        continue;
+      }
       try {
         const result = await orchestrator.runExtraction(group.turns, {
           bufferKey: key,
