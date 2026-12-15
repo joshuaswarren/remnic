@@ -712,8 +712,9 @@ export class EntityStore {
 
       // Read all entity files in parallel batches to avoid O(N) sequential I/O.
       // With 3000+ entity files, sequential reads can take 15-20s under load.
-      // Batching at 100 keeps file-descriptor pressure manageable while staying fast.
-      const BATCH_SIZE = 100;
+      // Bound the batch so it stays safe at a low process fd limit (a 1000-wide
+      // batch exceeds a 256-fd limit and drops entries mid-scan, #3821).
+      const BATCH_SIZE = 200;
       const entities: EntityFile[] = [];
       // Scan-scoped realpath reuse: resolve root/entities realpaths once for the
       // whole walk instead of the per-file ancestor-lstat + 3 realpaths in
@@ -742,9 +743,14 @@ export class EntityStore {
               }
               return await readEntityFileResolvingRename(this.deps, entryPath, entityId);
             } catch (err) {
-              // Lock and decrypt failures abort the corpus read (the store
-              // is unusable or tampered); anything else isolates to this entry.
-              if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError) throw err;
+              // Lock, decrypt, and fd-exhaustion failures abort the corpus read:
+              // a dropped entity would otherwise be cached as a complete scan
+              // (#3821). Anything else isolates to this entry.
+              // SAFETY: caught values are not typed; reading `.code` off an
+              // ErrnoException is defined even when it is absent (undefined).
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError
+                || code === "EMFILE" || code === "ENFILE") throw err;
               log.warn(`entity read isolated failure for ${entry}: ${err instanceof Error ? err.message : String(err)}`);
               return null;
             }
