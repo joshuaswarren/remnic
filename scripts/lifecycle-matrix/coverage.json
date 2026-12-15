@@ -208,6 +208,7 @@
     "packages/remnic-core/src/buffer.ts": "extraction-lifecycle",
     "packages/remnic-core/src/lifecycle/seed-graduation-config-types.ts": "seed-graduation",
     "packages/remnic-core/src/lifecycle/seed-graduation.ts": "seed-graduation",
+    "packages/remnic-core/src/maintenance/entity-mention-rows.ts": "memory-projection",
     "packages/remnic-core/src/maintenance/atomic-file.ts": "memory-projection",
     "packages/remnic-core/src/maintenance/dreams-ledger.ts": "dreams-ledger",
     "packages/remnic-core/src/maintenance/first-start-migration.ts": "first-start-tier-migration",
