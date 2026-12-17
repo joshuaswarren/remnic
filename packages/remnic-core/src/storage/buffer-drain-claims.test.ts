@@ -1594,3 +1594,43 @@ test("a claim body written with turn-shaped tombstones (before digest markers) s
     s.cleanup();
   }
 });
+
+test("pendingTurnCountIfCached answers from the .count sidecar without reading the claim body", async () => {
+  const { stateDir, seedSession, cleanup } = setup();
+  try {
+    const reads: string[] = [];
+    const io = plainIo();
+    const claims = new BufferDrainClaims(stateDir, {
+      ...io,
+      read: async (filePath: string) => {
+        reads.push(filePath);
+        return io.read(filePath);
+      },
+    });
+    seedSession("sess-count", entry([turn("one"), turn("two"), turn("three")]));
+    assert.equal(await claims.claimFromSessionFile("sess-count", makeLease()), "claimed");
+    reads.length = 0;
+    assert.equal(await claims.pendingTurnCountIfCached("sess-count"), 3);
+    assert.deepEqual(reads, [], "the count comes from the sidecar, never from parsing the body");
+
+    // A handed-in inbox record folds into the count by identity, so the body's own count may undercount: unknown.
+    await claims.mergeIntoClaim("sess-count", entry([turn("four")]));
+    assert.equal(await claims.pendingTurnCountIfCached("sess-count"), null);
+  } finally {
+    cleanup();
+  }
+});
+
+test("pendingTurnCountIfCached is unknown for a missing claim and for a body that changed behind its sidecar", async () => {
+  const { stateDir, claims, seedSession, cleanup } = setup();
+  try {
+    assert.equal(await claims.pendingTurnCountIfCached("never-claimed"), null);
+    seedSession("sess-stale", entry([turn("one")]));
+    assert.equal(await claims.claimFromSessionFile("sess-stale", makeLease()), "claimed");
+    assert.equal(await claims.pendingTurnCountIfCached("sess-stale"), 1);
+    appendFileSync(drainFile(stateDir, "sess-stale"), " ");
+    assert.equal(await claims.pendingTurnCountIfCached("sess-stale"), null, "size/mtime no longer match the sidecar");
+  } finally {
+    cleanup();
+  }
+});

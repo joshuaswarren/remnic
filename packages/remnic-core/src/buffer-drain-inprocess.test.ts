@@ -353,3 +353,35 @@ test("an abandoned claim with a dead owner's lease is adopted and drained", asyn
     await d.cleanup();
   }
 });
+
+test("settling a drain counts the remaining turns from the sidecar instead of re-parsing the whole claim", async () => {
+  const d = await makeDrainer();
+  try {
+    const original = d.calls.push.bind(d.calls);
+    Object.defineProperty(d.calls, "push", {
+      value: (turns: BufferTurn[]) => {
+        if (turns.some((t) => t.sessionKey === "sess-count")) throw new Error("provider down");
+        return original(turns);
+      },
+    });
+    await d.orchestrator.buffer.addTurn("sess-count", turn("k1", "sess-count"));
+    await d.orchestrator.buffer.addTurn("sess-count", turn("k2", "sess-count", "2026-11-01T00:01:00.000Z"));
+    await d.orchestrator.buffer.save();
+    assert.equal(await d.runner.claim("sess-count", "drain-1"), true);
+
+    // A claim body can be hundreds of MB; every full load parses all of it into the heap.
+    const claims = d.runner.claims;
+    const realLoad = claims.load.bind(claims);
+    let fullLoads = 0;
+    claims.load = async (key: string) => {
+      fullLoads += 1;
+      return realLoad(key);
+    };
+    const outcome = await d.runner.drainSession("sess-count", { ownerId: "drain-1" });
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.turnsRemaining, 2, "the honest backlog count is unchanged");
+    assert.equal(fullLoads, 1, "one load to read the turns to drain; none just to count what is left");
+  } finally {
+    await d.cleanup();
+  }
+});
