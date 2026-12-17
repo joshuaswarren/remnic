@@ -209,3 +209,21 @@ test("a recall that sees a newer memory-status version does not reuse an older i
   const [, fresh] = await Promise.all([older, newer]);
   assert.deepEqual(fresh, [], "the newer-version recall sees the deletion");
 });
+
+test("a slow older read that finishes after a newer one reuses the newer entry instead of re-reading", async () => {
+  const store = fakeStore("/prefs-singleflight-late", [memory("The user likes React for dashboards.")]);
+  const slow = Promise.withResolvers<void>();
+  store.gate = slow.promise;
+  const older = readConsolidatedPreferences([store], {}, Date.now()); // starts under status 0, blocked on `slow`
+  await new Promise((resolve) => setImmediate(resolve));
+  store.statusVersion = 1; // a deletion lands
+  store.corpus = [];
+  store.gate = null;
+  assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), [], "the newer read sees the deletion");
+  assert.equal(store.reads, 2);
+  slow.resolve();
+  assert.deepEqual(await older, [], "the older caller gets the answer the newer read already built");
+  assert.equal(store.reads, 2, "the finishing older read must not run a third corpus read");
+  assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
+  assert.equal(store.reads, 2, "and the cache still holds the newer entry");
+});

@@ -203,6 +203,10 @@ export async function readConsolidatedPreferences(
       let preferences = await consolidateFrom(storages, options);
       const after = statusOf();
       if (after !== version) {
+        // A newer read may already have built the entry for this version while this one was slow: use
+        // it rather than read the corpus again, and do not overwrite it with an older read's result.
+        const newer = preferencesByKey.get(key);
+        if (newer && newer.statusVersion === after) return newer.preferences;
         // A deletion or status change landed during the read: read once more so
         // this answer reflects it. A change during the second read leaves the
         // entry keyed to the older version, so the next recall rebuilds again.
