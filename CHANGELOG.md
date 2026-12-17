@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- A buffer drain counts the turns it has left from the claim's `.count` sidecar instead of re-parsing the whole claim after every session; a claim body can be hundreds of MB, and each full load put all of it in the heap.
+
 ## [v10.0.226] — 2026-12-13
 
 ### Fixed

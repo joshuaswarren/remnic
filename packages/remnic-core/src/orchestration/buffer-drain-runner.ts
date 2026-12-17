@@ -588,14 +588,17 @@ async function runClaimDrain(
   await reconcileDrainedTurns();
   // Heartbeat cleared on EVERY exit path: a rejected drain must not keep
   // renewing the lease forever (cleared in the caller's finally).
-  const remaining = await ctx.claims.load(ctx.key);
+  // Counting what is left must not re-parse a claim that can be hundreds of MB; a zero here is only a
+  // proposal, the ack inside settleDrainVerdict is still the truth.
+  const remainingTurns =
+    (await ctx.claims.pendingTurnCountIfCached(ctx.key)) ?? pendingTurnCount((await ctx.claims.load(ctx.key))?.entry);
   const { status, reason, turnsRemaining } = await settleDrainVerdict(
     ctx.claims,
     ctx.key,
     ctx.ownerId,
     groupOutcomes,
     groupError,
-    pendingTurnCount(remaining?.entry)
+    remainingTurns
   );
   const outcome = assembleOutcome(
     ctx.key,

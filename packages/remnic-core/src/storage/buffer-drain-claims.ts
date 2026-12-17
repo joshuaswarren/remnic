@@ -541,12 +541,8 @@ export class BufferDrainClaims {
     } catch {
       return null;
     }
-    try {
-      const cached = summarySchema.parse(JSON.parse(await readFile(`${bodyPath}${COUNT_SUFFIX}`, "utf8")));
-      if (cached.size === identity.size && cached.mtimeMs === identity.mtimeMs) return cached;
-    } catch {
-      // No usable summary: fall through to the body.
-    }
+    const cached = await this.readCachedSummary(bodyPath, identity);
+    if (cached) return cached;
     let claim: DrainClaimFile | null;
     try {
       claim = parseBody(await this.io.read(bodyPath));
@@ -555,6 +551,34 @@ export class BufferDrainClaims {
       return null;
     }
     return claim ? await this.writeSummary(bodyPath, claim, identity) : null;
+  }
+
+  /** The sidecar summary, only while it still matches the body's size and mtime; never parses the body. */
+  private async readCachedSummary(bodyPath: string, identity: { size: number; mtimeMs: number }): Promise<ClaimSummary | null> {
+    try {
+      const cached = summarySchema.parse(JSON.parse(await readFile(`${bodyPath}${COUNT_SUFFIX}`, "utf8")));
+      return cached.size === identity.size && cached.mtimeMs === identity.mtimeMs ? cached : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Pending turns of the claim when that is knowable WITHOUT parsing the body (a body can be hundreds of MB,
+   * and every full `load` puts all of it in the heap): the `.count` sidecar must still match the body's size
+   * and mtime, and no inbox record may be waiting, because an inbox folds into the count by identity and the
+   * body's own count would undercount it. Null means unknown: the caller loads the claim.
+   */
+  async pendingTurnCountIfCached(key: string): Promise<number | null> {
+    if ((await this.bytesOf(this.inboxFor(key))) !== 0) return null;
+    const bodyPath = this.fileFor(key);
+    let identity;
+    try {
+      identity = await stat(bodyPath);
+    } catch {
+      return null;
+    }
+    return (await this.readCachedSummary(bodyPath, identity))?.pending ?? null;
   }
 
   private async readLease(key: string): Promise<DrainLease | null> {
