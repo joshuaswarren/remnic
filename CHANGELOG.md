@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - A buffer drain counts the turns it has left from the claim's `.count` sidecar instead of re-parsing the whole claim after every session; a claim body can be hundreds of MB, and each full load put all of it in the heap.
+- Concurrent recalls on a cold or just-invalidated consolidated-preferences cache share one corpus read instead of each re-reading the whole store; a recall that sees a newer memory-status version never joins an older read.
 
 ## [v10.0.226] — 2026-12-13
 

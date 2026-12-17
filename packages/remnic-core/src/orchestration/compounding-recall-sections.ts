@@ -149,6 +149,13 @@ interface PreferenceEntry {
 }
 
 const preferencesByKey = new Map<string, PreferenceEntry>();
+/**
+ * Cold or status-moved reads in flight, keyed by cache key plus the memory-status version the read started
+ * under. Recalls that miss while one is running wait for it instead of each re-reading the whole corpus
+ * (a read takes tens of seconds on a large store, and a burst of recalls multiplied that load). A recall that
+ * sees a newer status version never joins an older read, so a deletion cannot be missed.
+ */
+const preferenceBuilds = new Map<string, Promise<ConsolidatedPreference[]>>();
 
 async function consolidateFrom(
   storages: PreferenceStorage[],
@@ -184,20 +191,37 @@ export async function readConsolidatedPreferences(
     options,
   ]);
   const statusOf = () => storages.map((storage) => storage.getMemoryStatusVersion()).join(",");
-  let statusVersion = statusOf();
+  const statusVersion = statusOf();
   const entry = preferencesByKey.get(key);
   if (!entry || entry.statusVersion !== statusVersion) {
-    let preferences = await consolidateFrom(storages, options);
-    const after = statusOf();
-    if (after !== statusVersion) {
-      // A deletion or status change landed during the read: read once more so
-      // this answer reflects it. A change during the second read leaves the
-      // entry keyed to the older version, so the next recall rebuilds again.
-      statusVersion = after;
-      preferences = await consolidateFrom(storages, options);
+    const buildKey = `${key}\u0000${statusVersion}`;
+    const inflight = preferenceBuilds.get(buildKey);
+    if (inflight) return inflight;
+    const startedUnder = statusVersion;
+    const build = (async () => {
+      let version = startedUnder;
+      let preferences = await consolidateFrom(storages, options);
+      const after = statusOf();
+      if (after !== version) {
+        // A newer read may already have built the entry for this version while this one was slow: use
+        // it rather than read the corpus again, and do not overwrite it with an older read's result.
+        const newer = preferencesByKey.get(key);
+        if (newer && newer.statusVersion === after) return newer.preferences;
+        // A deletion or status change landed during the read: read once more so
+        // this answer reflects it. A change during the second read leaves the
+        // entry keyed to the older version, so the next recall rebuilds again.
+        version = after;
+        preferences = await consolidateFrom(storages, options);
+      }
+      preferencesByKey.set(key, { preferences, loadedAt: Date.now(), statusVersion: version, refresh: null });
+      return preferences;
+    })();
+    preferenceBuilds.set(buildKey, build);
+    try {
+      return await build;
+    } finally {
+      if (preferenceBuilds.get(buildKey) === build) preferenceBuilds.delete(buildKey);
     }
-    preferencesByKey.set(key, { preferences, loadedAt: Date.now(), statusVersion, refresh: null });
-    return preferences;
   }
   if (entry.refresh === null && now - entry.loadedAt >= PREFERENCE_REFRESH_MS) {
     entry.refresh = (async () => {

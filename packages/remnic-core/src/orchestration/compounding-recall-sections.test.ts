@@ -158,3 +158,72 @@ test("a different secure-store key identity never receives another key's prefere
   assert.deepEqual(lockedPrefs, []);
   assert.equal(locked.reads, 1, "the locked store reads its own corpus");
 });
+
+test("concurrent recalls on a cold cache share one corpus read", async () => {
+  const store = fakeStore("/prefs-singleflight", [memory("The user likes React for dashboards.")]);
+  const gate = Promise.withResolvers<void>();
+  store.gate = gate.promise;
+  const calls = Array.from({ length: 5 }, () => readConsolidatedPreferences([store], {}, Date.now()));
+  await new Promise((resolve) => setImmediate(resolve)); // every caller is past the cache check
+  assert.equal(store.reads, 1, "five waiting recalls must not each re-read the whole corpus");
+  gate.resolve();
+  const results = await Promise.all(calls);
+  assert.equal(store.reads, 1);
+  for (const result of results) assert.deepEqual(statements(result), statements(results[0]!));
+  assert.equal(results[0]!.length, 1);
+});
+
+test("a failed shared corpus read rejects every waiter and the next recall starts a fresh read", async () => {
+  const store = fakeStore("/prefs-singleflight-fail", [memory("The user likes React for dashboards.")]);
+  const gate = Promise.withResolvers<void>();
+  store.gate = gate.promise.then(() => {
+    throw new Error("disk read failed");
+  });
+  const waiters = [0, 1, 2].map(() =>
+    readConsolidatedPreferences([store], {}, Date.now()).then(
+      () => "resolved",
+      (err: Error) => err.message,
+    ),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  gate.resolve();
+  assert.deepEqual(await Promise.all(waiters), ["disk read failed", "disk read failed", "disk read failed"]);
+  assert.equal(store.reads, 1);
+  store.gate = null;
+  assert.equal((await readConsolidatedPreferences([store], {}, Date.now())).length, 1, "the failure is not cached");
+  assert.equal(store.reads, 2);
+});
+
+test("a recall that sees a newer memory-status version does not reuse an older in-flight read", async () => {
+  const store = fakeStore("/prefs-singleflight-status", [memory("The user likes React for dashboards.")]);
+  const gate = Promise.withResolvers<void>();
+  store.gate = gate.promise;
+  const older = readConsolidatedPreferences([store], {}, Date.now());
+  await new Promise((resolve) => setImmediate(resolve));
+  store.statusVersion = 1; // a deletion landed: a build started under version 0 may not reflect it
+  store.corpus = [];
+  const newer = readConsolidatedPreferences([store], {}, Date.now());
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(store.reads >= 2, "the newer-version recall starts its own read");
+  gate.resolve();
+  const [, fresh] = await Promise.all([older, newer]);
+  assert.deepEqual(fresh, [], "the newer-version recall sees the deletion");
+});
+
+test("a slow older read that finishes after a newer one reuses the newer entry instead of re-reading", async () => {
+  const store = fakeStore("/prefs-singleflight-late", [memory("The user likes React for dashboards.")]);
+  const slow = Promise.withResolvers<void>();
+  store.gate = slow.promise;
+  const older = readConsolidatedPreferences([store], {}, Date.now()); // starts under status 0, blocked on `slow`
+  await new Promise((resolve) => setImmediate(resolve));
+  store.statusVersion = 1; // a deletion lands
+  store.corpus = [];
+  store.gate = null;
+  assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), [], "the newer read sees the deletion");
+  assert.equal(store.reads, 2);
+  slow.resolve();
+  assert.deepEqual(await older, [], "the older caller gets the answer the newer read already built");
+  assert.equal(store.reads, 2, "the finishing older read must not run a third corpus read");
+  assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
+  assert.equal(store.reads, 2, "and the cache still holds the newer entry");
+});
