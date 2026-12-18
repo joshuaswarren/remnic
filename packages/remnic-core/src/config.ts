@@ -2761,7 +2761,7 @@ export function parseConfig(
     consolidationMinIntervalMs: dreamsRem.minIntervalMs,
     // #3833: false on a failover replica - no background consolidation pass and
     // no retention deletes; the primary owns what expires.
-    consolidationEnabled: cfg.consolidationEnabled !== false,
+    consolidationEnabled: resolveBooleanConfig(cfg.consolidationEnabled, true, "consolidationEnabled"),
     // QMD maintenance (debounced singleflight)
     qmdMaintenanceEnabled: cfg.qmdMaintenanceEnabled !== false,
     qmdMaintenanceDebounceMs:

@@ -8,9 +8,10 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { recordCommitmentLedgerEntry, type CommitmentLedgerEntry } from "../commitment-ledger.js";
 import { StorageManager } from "../storage.js";
 import { ConsolidationRunCoordinator } from "./consolidation-run.js";
 import type { ExtractionEngine } from "../extraction.js";
@@ -92,13 +93,42 @@ function makeCoordinator(storage: StorageManager, config: PluginConfig): Consoli
   });
 }
 
-async function makeStorage(): Promise<{ storage: StorageManager; cleanup: () => Promise<void> }> {
-  const root = await mkdtemp(path.join(os.tmpdir(), "remnic-retention-gate-"));
-  const storage = new StorageManager(root);
+async function makeStorage(): Promise<{
+  storage: StorageManager;
+  rootDir: string;
+  cleanup: () => Promise<void>;
+}> {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "remnic-retention-gate-"));
+  const storage = new StorageManager(rootDir);
   // The pass early-returns below five memories; seed enough to reach retention.
   for (let i = 0; i < 4; i += 1) await storage.writeMemory("fact", `seed claim ${i}`);
   await storage.writeMemory("fact", EXPIRED_CONTENT, { expiresAt: "2020-01-01T00:00:00.000Z" });
-  return { storage, cleanup: () => rm(root, { recursive: true, force: true }) };
+  return { storage, rootDir, cleanup: () => rm(rootDir, { recursive: true, force: true }) };
+}
+
+const LEDGER_ENTRY: CommitmentLedgerEntry = {
+  schemaVersion: 1,
+  entryId: "commitment-retention-gate",
+  recordedAt: "2026-01-01T00:00:00.000Z",
+  sessionKey: "session-retention-gate",
+  source: "manual",
+  kind: "promise",
+  state: "fulfilled",
+  scope: "test",
+  summary: "ship the thing",
+  stateChangedAt: "2026-01-01T00:00:00.000Z",
+  resolvedAt: "2026-01-01T00:00:00.000Z",
+};
+
+/** Turns on the commitment-ledger lifecycle pass the coordinator gates on capabilities. */
+function ledgerConfig(rootDir: string, overrides: Partial<PluginConfig> = {}): PluginConfig {
+  return gateConfig({
+    memoryDir: rootDir,
+    creationMemoryEnabled: true,
+    commitmentLedgerEnabled: true,
+    commitmentLifecycleEnabled: true,
+    ...overrides,
+  });
 }
 
 function gateConfig(overrides: Partial<PluginConfig> = {}): PluginConfig {
@@ -132,6 +162,28 @@ test("a failover replica leaves a TTL-expired fact for the primary to decide", a
   try {
     await makeCoordinator(storage, gateConfig({ consolidationEnabled: false })).run();
     assert.equal(await expiredSurvives(storage), true, "no retention delete on a replica");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a primary deletes a resolved commitment-ledger entry past its decay", async () => {
+  const { storage, rootDir, cleanup } = await makeStorage();
+  try {
+    const ledgerPath = await recordCommitmentLedgerEntry({ memoryDir: rootDir, entry: LEDGER_ENTRY });
+    await makeCoordinator(storage, ledgerConfig(rootDir)).run();
+    await assert.rejects(() => stat(ledgerPath), /ENOENT/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a failover replica leaves a resolved commitment-ledger entry for the primary too", async () => {
+  const { storage, rootDir, cleanup } = await makeStorage();
+  try {
+    const ledgerPath = await recordCommitmentLedgerEntry({ memoryDir: rootDir, entry: LEDGER_ENTRY });
+    await makeCoordinator(storage, ledgerConfig(rootDir, { consolidationEnabled: false })).run();
+    await assert.doesNotReject(() => stat(ledgerPath));
   } finally {
     await cleanup();
   }

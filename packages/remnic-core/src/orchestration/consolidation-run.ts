@@ -738,7 +738,7 @@ export class ConsolidationRunCoordinator {
         const lifecycle = await applyCommitmentLedgerLifecycle({
           memoryDir: config.memoryDir,
           commitmentLedgerDir: config.commitmentLedgerDir,
-          enabled: true,
+          enabled: retentionDeletesEnabled,
           decayDays: config.commitmentDecayDays,
         });
         if (
