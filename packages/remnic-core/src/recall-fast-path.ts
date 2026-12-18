@@ -92,10 +92,12 @@ export class RecallFastPath {
   }
 
   beginHttpTurn(parts: RecallFastPathCacheKeyParts): RecallFastPathTurn {
-    const key = buildRecallFastPathCacheKey(parts);
     const generation = this.generation;
-    const cached = this.enabled ? this.lookup(key) : undefined;
-    return { key, generation, cached };
+    if (!this.enabled) {
+      return { key: "", generation, cached: undefined };
+    }
+    const key = buildRecallFastPathCacheKey(parts);
+    return { key, generation, cached: this.lookup(key) };
   }
 
   lookup(key: string): EngramAccessRecallResponse | undefined {
