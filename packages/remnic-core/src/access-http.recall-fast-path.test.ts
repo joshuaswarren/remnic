@@ -21,7 +21,11 @@ import { test } from "node:test";
 
 import { EngramAccessHttpServer } from "./access-http.js";
 import type { RecallRequest } from "./access-schema.js";
-import { type EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
+import {
+  type EngramAccessMemorySummary,
+  type EngramAccessRecallResponse,
+  EngramAccessService,
+} from "./access-service.js";
 
 type RecallPostBody = Pick<RecallRequest, "query"> & Partial<Pick<RecallRequest, "namespace">>;
 
@@ -35,6 +39,37 @@ type RecallFastPathStubHandle = {
   service: EngramAccessService;
   calls: () => number;
 };
+
+function recallResultSummary(id: string, content: string): EngramAccessMemorySummary {
+  return {
+    id,
+    path: "/fixture",
+    category: "note",
+    status: "active",
+    tags: [],
+    preview: content,
+    content,
+  };
+}
+
+/** Minimal valid {@link EngramAccessRecallResponse} for recall stub impls. */
+function recallResponseFixture(
+  patch: Partial<EngramAccessRecallResponse> & Pick<EngramAccessRecallResponse, "count" | "memoryIds" | "results">
+): EngramAccessRecallResponse {
+  const { count, memoryIds, results, ...rest } = patch;
+  return {
+    query: "fixture",
+    namespace: "",
+    context: "",
+    fallbackUsed: false,
+    sourcesUsed: [],
+    disclosure: "chunk",
+    ...rest,
+    count,
+    memoryIds,
+    results,
+  };
+}
 
 function recallFastPathStub(
   recallImpl: () => Promise<EngramAccessRecallResponse>,
@@ -92,12 +127,13 @@ async function postRecall(
 }
 
 test("#14083: repeat identical recall is served from the fast path without a second service call", async () => {
-  const { server, calls } = makeServer(async () => ({
-    context: "",
-    count: 1,
-    memoryIds: ["m1"],
-    results: [{ memoryId: "m1", content: "hello" }],
-  }));
+  const { server, calls } = makeServer(async () =>
+    recallResponseFixture({
+      count: 1,
+      memoryIds: ["m1"],
+      results: [recallResultSummary("m1", "hello")],
+    })
+  );
   const status = await server.start();
   try {
     const body = { query: "darkhorse voice turn" };
@@ -113,12 +149,7 @@ test("#14083: repeat identical recall is served from the fast path without a sec
 });
 
 test("#14083: differing envelopes miss the fast path", async () => {
-  const { server, calls } = makeServer(async () => ({
-    context: "",
-    count: 0,
-    memoryIds: [],
-    results: [],
-  }));
+  const { server, calls } = makeServer(async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }));
   const status = await server.start();
   try {
     await postRecall(status.port, { query: "alpha" });
@@ -130,15 +161,9 @@ test("#14083: differing envelopes miss the fast path", async () => {
 });
 
 test("#14083: TTL expiry re-reads from the service", async (t) => {
-  const { server, calls } = makeServer(
-    async () => ({
-      context: "",
-      count: 0,
-      memoryIds: [],
-      results: [],
-    }),
-    { recallFastPathTtlMs: 60_000 }
-  );
+  const { server, calls } = makeServer(async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }), {
+    recallFastPathTtlMs: 60_000,
+  });
   const status = await server.start();
   try {
     const body = { query: "expiry probe" };
@@ -165,7 +190,7 @@ test("#14083: errors are never cached — the next request retries the service",
   let fail = true;
   const { server, calls } = makeServer(async () => {
     if (fail) throw new Error("backend is busy");
-    return { context: "", count: 0, memoryIds: [], results: [] };
+    return recallResponseFixture({ count: 0, memoryIds: [], results: [] });
   });
   const status = await server.start();
   try {
@@ -182,12 +207,7 @@ test("#14083: errors are never cached — the next request retries the service",
 });
 
 test("#14083: fast-path latency holds a generous bound across 100 repeats", async () => {
-  const { server, calls } = makeServer(async () => ({
-    context: "",
-    count: 0,
-    memoryIds: [],
-    results: [],
-  }));
+  const { server, calls } = makeServer(async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }));
   const status = await server.start();
   try {
     const body = { query: "latency bound" };
@@ -213,15 +233,9 @@ test("#14083: fast-path latency holds a generous bound across 100 repeats", asyn
 });
 
 test("#14083: recallFastPathTtlMs <= 0 disables the fast path", async () => {
-  const { server, calls } = makeServer(
-    async () => ({
-      context: "",
-      count: 0,
-      memoryIds: [],
-      results: [],
-    }),
-    { recallFastPathTtlMs: 0 }
-  );
+  const { server, calls } = makeServer(async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }), {
+    recallFastPathTtlMs: 0,
+  });
   const status = await server.start();
   try {
     const body = { query: "disabled path" };
@@ -238,12 +252,11 @@ test("#14083: fast path does not serve one principal's recall to another", async
   const { server, calls } = makeServer(
     async () => {
       recallGeneration += 1;
-      return {
-        context: "",
+      return recallResponseFixture({
         count: 1,
         memoryIds: [`m${recallGeneration}`],
-        results: [{ memoryId: `m${recallGeneration}`, content: `principal-payload-${recallGeneration}` }],
-      };
+        results: [recallResultSummary(`m${recallGeneration}`, `principal-payload-${recallGeneration}`)],
+      });
     },
     { trustPrincipalHeader: true }
   );
@@ -263,12 +276,7 @@ test("#14083: fast path does not serve one principal's recall to another", async
 
 test("#14083: durable memory write invalidates recall fast path", async () => {
   const { server, calls } = makeServer(
-    async () => ({
-      context: "",
-      count: 0,
-      memoryIds: [],
-      results: [],
-    }),
+    async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }),
     {},
     {
       memoryStore: async () => ({
@@ -307,12 +315,12 @@ test("#14083: durable memory write invalidates recall fast path", async () => {
 
 test("#14083: namespace-scoped bearer tokens do not share recall fast-path entries", async () => {
   const { server, calls } = makeServer(
-    async () => ({
-      context: "",
-      count: 1,
-      memoryIds: ["m1"],
-      results: [{ memoryId: "m1", content: "ns_a only" }],
-    }),
+    async () =>
+      recallResponseFixture({
+        count: 1,
+        memoryIds: ["m1"],
+        results: [recallResultSummary("m1", "ns_a only")],
+      }),
     {
       authToken: undefined,
       authTokenEntriesGetter: () => [
@@ -336,12 +344,7 @@ test("#14083: namespace-scoped bearer tokens do not share recall fast-path entri
 
 test("#14083: observe invalidates recall fast path", async () => {
   const { server, calls } = makeServer(
-    async () => ({
-      context: "",
-      count: 0,
-      memoryIds: [],
-      results: [],
-    }),
+    async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }),
     {},
     {
       observe: async () => ({ sessionKey: "observe-session" }),
@@ -375,12 +378,7 @@ test("#14083: observe invalidates recall fast path", async () => {
 
 test("#14083: peer delete invalidates recall fast path", async () => {
   const { server, calls } = makeServer(
-    async () => ({
-      context: "",
-      count: 0,
-      memoryIds: [],
-      results: [],
-    }),
+    async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }),
     {
       authToken: undefined,
       authTokenEntriesGetter: () => [
@@ -414,12 +412,7 @@ test("#14083: peer delete invalidates recall fast path", async () => {
 
 test("#14083: peer forget invalidates recall fast path", async () => {
   const { server, calls } = makeServer(
-    async () => ({
-      context: "",
-      count: 0,
-      memoryIds: [],
-      results: [],
-    }),
+    async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }),
     {
       authToken: undefined,
       authTokenEntriesGetter: () => [
