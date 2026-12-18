@@ -483,6 +483,127 @@ test("remnic converge apply: configured newest-wins compares deletion and modifi
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
+/** #3833 production shape: a TTL expiry or canonical-id dedupe deleted one
+ *  file per side since the last converged run. With `recorded`, each side's
+ *  deletion revision names the path, the way the wired censuses deliver it. */
+function uncontestedDeletionFixture(recorded = true) {
+  const peerDeleted = "facts/ttl-expired-on-peer.md";
+  const localDeleted = "facts/ttl-expired-locally.md";
+  const body = Buffer.from("candidate fact with a 30d ttl");
+  const baseSha = createHash("sha256").update(body).digest("hex");
+  const baseFilesByNamespace = new Map<string, ReconcileFileState[]>([
+    [
+      "default",
+      [
+        { path: peerDeleted, sha256: baseSha },
+        { path: localDeleted, sha256: baseSha },
+      ],
+    ],
+  ]);
+  const localFilesByNamespace = new Map<string, ReconcileFileState[]>([
+    ["default", [{ path: peerDeleted, sha256: baseSha, mtimeMs: 1000 }]],
+  ]);
+  const peerFilesByNamespace = new Map<string, ReconcileFileState[]>([
+    ["default", [{ path: localDeleted, sha256: baseSha, mtimeMs: 1000 }]],
+  ]);
+  const localFileBuffers = new Map<string, Map<string, Buffer>>([
+    ["default", new Map([[peerDeleted, body]])],
+  ]);
+  const peerFileBuffers = new Map<string, Map<string, Buffer>>([
+    ["default", new Map([[localDeleted, body]])],
+  ]);
+  const fixture = {
+    peerDeleted,
+    localDeleted,
+    baseFilesByNamespace,
+    localFilesByNamespace,
+    peerFilesByNamespace,
+    localFileBuffers,
+    peerFileBuffers,
+  };
+  if (!recorded) return fixture;
+  return {
+    ...fixture,
+    peerDeletionMtimeMsByNamespace: new Map([["default", new Map([[peerDeleted, 9000]])]]),
+    localDeletionMtimeMsByNamespace: new Map([["default", new Map([[localDeleted, 9000]])]]),
+  };
+}
+
+test("remnic converge apply: newest-wins propagates a recorded, uncontested deletion", async () => {
+  // Each daemon deleted a file the other still holds at the base digest. The
+  // old plan called both `unresolved`, so one TTL expiry parked every cycle at
+  // stopped_unresolved_conflicts with pulled=0 pushed=0.
+  const fixture = uncontestedDeletionFixture();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "remnic-converge-uncontested-"));
+  try {
+    const result = await executeConvergeApply({
+      ...fixture,
+      cursorDir: tmpDir,
+      peerUrl: "buffer://peer",
+    });
+    assert.equal(result.status, "applied");
+    assert.equal(result.transfers.conflictsResolved, 2);
+    assert.equal(result.transfers.failed, 0);
+    assert.equal(fixture.localFileBuffers.get("default")?.has(fixture.peerDeleted), false);
+    assert.equal(fixture.peerFileBuffers.get("default")?.has(fixture.localDeleted), false);
+
+    // The next cycle plans against the new cursor: both sides lack both paths.
+    const cursor = await readConvergeCursor(defaultConvergeCursorPath(tmpDir, "buffer://peer", "default"));
+    assert.deepEqual(cursor?.baseFiles, []);
+    const next = await executeConvergeApply({
+      baseFilesByNamespace: new Map([["default", cursor?.baseFiles ?? []]]),
+      localFilesByNamespace: new Map([["default", []]]),
+      peerFilesByNamespace: new Map([["default", []]]),
+      localFileBuffers: new Map([["default", new Map()]]),
+      peerFileBuffers: new Map([["default", new Map()]]),
+      cursorDir: tmpDir,
+      peerUrl: "buffer://peer",
+    });
+    assert.equal(next.status, "converged");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("remnic converge apply: an absent path with no recorded deletion stays unresolved", async () => {
+  // The exclude case: one side's census omits a path it still holds, so the
+  // file lists look exactly like a delete. Nothing may be removed.
+  const fixture = uncontestedDeletionFixture(false);
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "remnic-converge-unrecorded-"));
+  try {
+    const result = await executeConvergeApply({
+      ...fixture,
+      cursorDir: tmpDir,
+      peerUrl: "buffer://peer",
+    });
+    assert.equal(result.status, "stopped_unresolved_conflicts");
+    assert.equal(result.transfers.conflictsResolved, 0);
+    assert.equal(fixture.localFileBuffers.get("default")?.has(fixture.peerDeleted), true);
+    assert.equal(fixture.peerFileBuffers.get("default")?.has(fixture.localDeleted), true);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("remnic converge apply: manual policy still stops on an uncontested deletion", async () => {
+  const fixture = uncontestedDeletionFixture();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "remnic-converge-uncontested-manual-"));
+  try {
+    const result = await executeConvergeApply({
+      ...fixture,
+      conflictPolicy: "manual",
+      cursorDir: tmpDir,
+      peerUrl: "buffer://peer",
+    });
+    assert.equal(result.status, "stopped_unresolved_conflicts");
+    assert.equal(result.transfers.conflictsResolved, 0);
+    assert.equal(fixture.localFileBuffers.get("default")?.has(fixture.peerDeleted), true);
+    assert.equal(fixture.peerFileBuffers.get("default")?.has(fixture.localDeleted), true);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("remnic converge apply: dry-run mode simulates transfers without disk writes", async () => {
   const peerFile: ReconcileFileState = { path: "facts/remote.md", sha256: shaA };
   const localMap = new Map<string, ReconcileFileState[]>([["default", []]]);
@@ -765,16 +886,21 @@ test("remnic converge apply: a newer local deletion uses the guarded remote dele
   assert.equal(result.transfers.failed, 0);
   const request = requests.find(({ url }) => url.endsWith("/remnic/v1/offline-sync/apply"));
   assert.ok(request);
+  // SAFETY: the request body is the JSON this test's own converge run produced.
   const body = JSON.parse(String(request.init?.body)) as {
     namespace: string;
     changeset: {
       format: string;
-      changes: Array<{ type: string; path: string; baseSha256: string }>;
+      changes: Array<{ type: string; path: string; baseSha256: string; mtimeMs?: number }>;
     };
   };
   assert.equal(body.namespace, "default");
   assert.equal(body.changeset.format, "remnic.offline-sync.changeset.v1");
-  assert.deepEqual(body.changeset.changes, [{ type: "delete", path: filePath, baseSha256: peerSha }]);
+  // The local daemon's recorded deletion time (3000) rides along, so the peer
+  // keeps a deletion revision it can relay to a third copy (#3833 review).
+  assert.deepEqual(body.changeset.changes, [
+    { type: "delete", path: filePath, baseSha256: peerSha, mtimeMs: 3000 },
+  ]);
   assert.ok(requests.some(({ url }) => url.includes("/offline-sync/convergence-complete?namespace=default")));
 });
 
@@ -2130,5 +2256,41 @@ test("remnic converge apply: an aborted signal stops cursor updates without muta
     );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("remnic converge apply: a local delete keeps the peer's recorded deletion time", async () => {
+  // #3833 review: apply used to drop the time, so storage removed the file
+  // without a deletion revision and this daemon could not relay the delete to
+  // a third copy still holding the base digest.
+  const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "remnic-converge-delete-time-test-"));
+  try {
+    const body = Buffer.from("candidate fact with a 30d ttl");
+    const baseSha = createHash("sha256").update(body).digest("hex");
+    await fs.mkdir(path.join(rootDir, "facts"), { recursive: true });
+    await fs.writeFile(path.join(rootDir, "facts/expired-on-peer.md"), body);
+
+    const result = await executeConvergeApply({
+      config: parseConfig({ memoryDir: rootDir }),
+      peerUrl: "https://peer.example.test",
+      conflictPolicy: "newest-wins",
+      baseFilesByNamespace: new Map([["default", [{ path: "facts/expired-on-peer.md", sha256: baseSha }]]]),
+      localFilesByNamespace: new Map([
+        ["default", [{ path: "facts/expired-on-peer.md", sha256: baseSha, mtimeMs: 1000 }]],
+      ]),
+      peerFilesByNamespace: new Map([["default", []]]),
+      peerDeletionMtimeMsByNamespace: new Map([["default", new Map([["facts/expired-on-peer.md", 9000]])]]),
+    });
+
+    assert.equal(result.transfers.conflictsResolved, 1);
+    assert.equal(result.transfers.failed, 0);
+    await assert.rejects(fs.stat(path.join(rootDir, "facts/expired-on-peer.md")), /ENOENT/);
+    // SAFETY: the file is the deletion-revision store's own output, written by the apply above.
+    const recorded = JSON.parse(
+      await fs.readFile(path.join(rootDir, ".offline-sync", "deletion-revisions.v1.json"), "utf8")
+    ) as { deletions: { path: string; mtimeMs: number }[] };
+    assert.deepEqual(recorded.deletions, [{ path: "facts/expired-on-peer.md", mtimeMs: 9000 }]);
+  } finally {
+    await fs.rm(rootDir, { recursive: true, force: true });
   }
 });

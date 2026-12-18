@@ -307,6 +307,7 @@ export async function computeConvergePlan(
           localMap.set(rootInfo.namespace, census.files);
           localManifests.set(rootInfo.namespace, census.manifest);
           localTombstones.set(rootInfo.namespace, census.tombstones);
+          localDeletionMtimeMs.set(rootInfo.namespace, census.deletions);
         } catch (error) {
           excludeNamespaceGroup(excluded, rootInfo.namespaces, "local", error, options.signal, dropPlannedNamespace);
         }
@@ -362,6 +363,7 @@ export async function computeConvergePlan(
           peerMap.set(ns, census.manifest.files);
           peerManifests.set(ns, census.manifest);
           peerTombstones.set(ns, census.tombstones);
+          peerDeletionMtimeMs.set(ns, census.deletions);
         } catch (error) {
           const aliases = sharedRootAliases.get(ns) ?? [ns];
           excludeNamespaceGroup(excluded, aliases, "peer", error, options.signal, dropPlannedNamespace);
@@ -789,7 +791,7 @@ export async function executeConvergeApply(options: ConvergeApplyOptions = {}): 
           try {
             const io = await openStorageIo(rootDir);
             const filePath = path.join(rootDir, localPath);
-            await deleteConvergeFile(io, { root: rootDir, path: localPath, filePath }, entry.localSha256);
+            await deleteConvergeFile(io, { root: rootDir, path: localPath, filePath }, entry.localSha256, entry.deletionMtimeMs);
             deleted = true;
           } catch {
             deleted = false;
@@ -816,7 +818,8 @@ export async function executeConvergeApply(options: ConvergeApplyOptions = {}): 
           resolvedToken,
           fetchFn,
           timeoutMs,
-          options.signal
+          options.signal,
+          entry.deletionMtimeMs
         );
         options.signal?.throwIfAborted();
         deleted = Boolean(deletionResult);

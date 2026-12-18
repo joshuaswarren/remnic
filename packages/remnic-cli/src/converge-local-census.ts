@@ -1,5 +1,9 @@
 import * as path from "node:path";
-import { buildOfflineSyncSnapshotFromBase, isInternalRemnicStatePath } from "@remnic/core";
+import {
+  buildOfflineSyncSnapshotFromBase,
+  filterOfflineSyncDeletionRevisions,
+  isInternalRemnicStatePath,
+} from "@remnic/core";
 import { parseFrontmatter } from "@remnic/core/storage.js";
 import type { ReconcileFileState } from "@remnic/core/reconcile/plan.js";
 import { buildReconcileManifest, type ReconcileManifest } from "@remnic/core/reconcile/manifest.js";
@@ -8,6 +12,7 @@ import type { ConvergePlanCache } from "./converge-plan-cache.js";
 import type { ConvergePlanProgressEvent } from "./converge-plan-cache.js";
 import { censusWatermark } from "./converge-plan-cache.js";
 import { readLocalTombstoneEvidence, tombstonedFileDigests } from "./converge-tombstones.js";
+import { readLocalDeletionRevisions } from "./converge-deletion-revisions.js";
 import { createOfflineStorageIo } from "./offline-storage-io.js";
 import { loadConvergeIdentityCache, saveConvergeIdentityCache } from "./converge-identity-cache.js";
 
@@ -35,6 +40,8 @@ export interface LocalCensusResult {
   files: ReconcileFileState[];
   manifest: ReconcileManifest;
   tombstones: Set<string>;
+  /** Paths this daemon deleted (path -> mtimeMs); the evidence a plan needs to treat an absent path as a deletion. */
+  deletions: ReadonlyMap<string, number>;
 }
 
 export async function planLocalNamespaceCensus(args: LocalCensusArgs): Promise<LocalCensusResult> {
@@ -88,6 +95,22 @@ export async function planLocalNamespaceCensus(args: LocalCensusArgs): Promise<L
       bytes: record.bytes,
     }));
   const evidence = await readLocalTombstoneEvidence(rootDir);
+  // The same filter a peer applies before it serves its deletions: a path the
+  // census skips (a user exclude added after the last run, transcripts, an
+  // omitted embedding generation) or that exists again is no deletion
+  // evidence, so a recorded delete of an excluded file never reaches a peer.
+  const recordedDeletions = await readLocalDeletionRevisions(rootDir);
+  const deletions = new Map(
+    (
+      await filterOfflineSyncDeletionRevisions({
+        root: rootDir,
+        deletions: [...recordedDeletions].map(([deletedPath, mtimeMs]) => ({ path: deletedPath, mtimeMs })),
+        includeTranscripts: false,
+        userExcludeRegexps: args.userExcludeRegexps,
+        excludeFile: io.excludeFile,
+      })
+    ).map((revision) => [revision.path, revision.mtimeMs] as const)
+  );
   let manifestReadFailed = false;
   const manifest = await buildReconcileManifest({
     signal: args.signal,
@@ -153,5 +176,5 @@ export async function planLocalNamespaceCensus(args: LocalCensusArgs): Promise<L
       files: manifest.files,
     });
   }
-  return { files, manifest, tombstones: tombstonedFileDigests(evidence, manifest) };
+  return { files, manifest, tombstones: tombstonedFileDigests(evidence, manifest), deletions };
 }

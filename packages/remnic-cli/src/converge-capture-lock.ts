@@ -1,4 +1,4 @@
-import { advanceEmbeddingGenerationMarker, embeddingGenerationMembership, resolveConvergeCaptureWriteLockBackoff, type OfflineSyncFileTarget } from "@remnic/core";
+import { advanceEmbeddingGenerationMarker, embeddingGenerationMembership, resolveConvergeCaptureWriteLockBackoff, type OfflineSyncFileDeleteTarget, type OfflineSyncFileTarget } from "@remnic/core";
 import { isTombstoneBlockedCaptureWriteLockBusy } from "@remnic/core/capture-write-lock-backoff.js";
 import type { ConvergeConfig } from "@remnic/core/types.js";
 
@@ -14,15 +14,20 @@ export function createConvergeStorageIoOpener(
 }
 
 // Keep this outside the shared IO adapter: generation removal already holds its lock.
+// `deletionMtimeMs` is the deleting side's recorded time from the plan; keeping it
+// lets this daemon relay the deletion to a third copy that still holds the base digest.
 export async function deleteConvergeFile(
   io: OfflineStorageIo,
   target: OfflineSyncFileTarget,
   expectedSha256: string,
+  deletionMtimeMs?: number,
 ): Promise<void> {
+  const deleteTarget: OfflineSyncFileDeleteTarget = { ...target };
+  if (deletionMtimeMs !== undefined) deleteTarget.mtimeMs = deletionMtimeMs;
   await advanceEmbeddingGenerationMarker(
     target.root,
     embeddingGenerationMembership(target.path),
-    () => io.deleteFile!(target),
+    () => io.deleteFile!(deleteTarget),
     async () => {
       if ((await io.readFileDigest(target)).sha256 !== expectedSha256) {
         throw new Error(`converge file changed before deletion: ${target.path}`);

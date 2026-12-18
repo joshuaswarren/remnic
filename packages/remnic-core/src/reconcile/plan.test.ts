@@ -119,23 +119,59 @@ test("a base turns a one-sided change back into an ordinary transfer", () => {
   assert.equal(entries.filter((e) => e.action === "conflict").length, 0);
 });
 
-test("a base proves a deletion, and a deletion against a live edit needs an operator", () => {
-  const entries = planNamespaceReconciliation({
+/** One deletion per side; the survivor still holds the base digest. With
+ *  `recorded`, each side's own deletion record says when it deleted its path. */
+function uncontestedDeletions(recorded = true): Parameters<typeof planNamespaceReconciliation>[0] {
+  const input: Parameters<typeof planNamespaceReconciliation>[0] = {
     namespace: "default",
     local: [file("facts/kept.md", "v1")],
     peer: [file("facts/dropped.md", "v1")],
     base: [file("facts/kept.md", "v1"), file("facts/dropped.md", "v1")],
-  });
-  // The peer no longer has kept.md and the base says it had exactly our copy:
-  // that is a real deletion, not a gap. Re-pushing would resurrect it.
-  const kept = entryFor(entries, "facts/kept.md");
+  };
+  if (recorded) {
+    input.peerDeletionMtimeMs = new Map([["facts/kept.md", 9000]]);
+    input.localDeletionMtimeMs = new Map([["facts/dropped.md", 8000]]);
+  }
+  return input;
+}
+
+test("a recorded, uncontested deletion settles under newest-wins and carries its time", () => {
+  // The peer no longer has kept.md, the base says it had exactly our copy, and
+  // the peer RECORDED the delete. Re-pushing would resurrect it. The survivor
+  // never moved after agreement, so the delete is the only revision since
+  // (#3833: a hard-coded `unresolved` here parked every converge cycle on the
+  // first TTL expiry).
+  const plan = planReconciliation([uncontestedDeletions()]);
+  const kept = entryFor(plan.entries, "facts/kept.md");
   assert.equal(kept.action, "conflict");
   assert.equal(kept.reason, "peer_deleted");
-  assert.equal(kept.resolution, "unresolved");
-  const dropped = entryFor(entries, "facts/dropped.md");
+  assert.equal(kept.resolution, "peer-wins");
+  assert.equal(kept.deletionMtimeMs, 9000);
+  const dropped = entryFor(plan.entries, "facts/dropped.md");
   assert.equal(dropped.action, "conflict");
   assert.equal(dropped.reason, "local_deleted");
-  assert.equal(dropped.resolution, "unresolved");
+  assert.equal(dropped.resolution, "local-wins");
+  assert.equal(dropped.deletionMtimeMs, 8000);
+  assert.equal(plan.byNamespace[0]?.unresolved, 0);
+});
+
+test("a missing path with no recorded deletion is not a deletion", () => {
+  // A census that omits a path the other side still holds (an exclude added
+  // after the last run, a private-file exclusion) looks identical to a delete
+  // in the censuses. Only the deleting side's own record tells them apart.
+  const entries = planNamespaceReconciliation(uncontestedDeletions(false));
+  assert.equal(entryFor(entries, "facts/kept.md").action, "conflict");
+  assert.equal(entryFor(entries, "facts/kept.md").resolution, "unresolved");
+  assert.equal(entryFor(entries, "facts/dropped.md").action, "conflict");
+  assert.equal(entryFor(entries, "facts/dropped.md").resolution, "unresolved");
+  assert.equal(summarizeReconcilePlan(entries)[0]?.unresolved, 2);
+});
+
+test("manual policy leaves an uncontested deletion for an operator", () => {
+  const entries = planNamespaceReconciliation(uncontestedDeletions(), { conflictPolicy: "manual" });
+  assert.equal(entryFor(entries, "facts/kept.md").resolution, "unresolved");
+  assert.equal(entryFor(entries, "facts/dropped.md").resolution, "unresolved");
+  assert.equal(summarizeReconcilePlan(entries)[0]?.unresolved, 2);
 });
 
 test("a locally tombstoned fact is suppressed on the peer, not pulled back", () => {

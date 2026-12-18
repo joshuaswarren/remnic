@@ -299,6 +299,13 @@ Conflict policy precedence is:
 Choose a policy based on how much operator review the corpus needs:
 
 - `newest-wins` selects the newer revision when both sides carry comparable timestamps.
+  A recorded deletion the other side never contested propagates: when the survivor still holds
+  the digest the last converged run agreed on, and the deleting side's snapshot names the path in
+  its deletion revisions, the delete is the only revision since and wins (a TTL expiry, a
+  commitment expiry, a purge, an operator delete). Every storage-mediated delete writes that
+  record. A path that is merely absent from a census has none: an exclude added after the last
+  run, a private-file exclusion, a file removed outside storage. Those still stop the cycle, and
+  a peer that reports no deletion revisions keeps every absent path unresolved.
   Delete-versus-modify conflicts require a durable per-path deletion timestamp; without one,
   apply stops before mutation. Tied or missing timestamps also stop because transport cannot yet
   preserve both revisions at distinct durable identities.
