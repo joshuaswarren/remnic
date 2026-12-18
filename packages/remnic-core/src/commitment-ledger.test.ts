@@ -76,3 +76,40 @@ test("commitment ledger lifecycle still deletes resolved entries past positive d
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("commitment ledger lifecycle with deletesEnabled false expires overdue entries but unlinks nothing", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-commitment-no-delete-"));
+  try {
+    const decayedPath = await recordCommitmentLedgerEntry({ memoryDir, entry: makeEntry() });
+    const overduePath = await recordCommitmentLedgerEntry({
+      memoryDir,
+      entry: makeEntry({
+        entryId: "commitment-overdue",
+        state: "open",
+        dueAt: "2026-01-01T12:00:00.000Z",
+        resolvedAt: undefined,
+      }),
+    });
+    const now = "2026-02-01T00:00:00.000Z";
+
+    const kept = await applyCommitmentLedgerLifecycle({
+      memoryDir,
+      enabled: true,
+      deletesEnabled: false,
+      decayDays: 1,
+      now,
+    });
+    assert.equal(kept.deletedResolved.length, 0);
+    assert.deepEqual(kept.transitionedToExpired.map((entry) => entry.entryId), ["commitment-overdue"]);
+    await assert.doesNotReject(() => stat(decayedPath));
+    await assert.doesNotReject(() => stat(overduePath));
+
+    // The default still runs the decay delete; the entry that just expired has not decayed yet.
+    const deleted = await applyCommitmentLedgerLifecycle({ memoryDir, enabled: true, decayDays: 1, now });
+    assert.deepEqual(deleted.deletedResolved.map((entry) => entry.entryId), ["commitment-1"]);
+    await assert.rejects(() => stat(decayedPath), /ENOENT/);
+    await assert.doesNotReject(() => stat(overduePath));
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});

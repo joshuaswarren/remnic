@@ -8,7 +8,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { recordCommitmentLedgerEntry, type CommitmentLedgerEntry } from "../commitment-ledger.js";
@@ -106,18 +106,37 @@ async function makeStorage(): Promise<{
   return { storage, rootDir, cleanup: () => rm(rootDir, { recursive: true, force: true }) };
 }
 
+// Relative to now, so the decay (30 days in gateConfig) never depends on the suite clock.
+const DAY_MS = 24 * 60 * 60 * 1000;
+const isoDaysAgo = (days: number): string => new Date(Date.now() - days * DAY_MS).toISOString();
+
 const LEDGER_ENTRY: CommitmentLedgerEntry = {
   schemaVersion: 1,
   entryId: "commitment-retention-gate",
-  recordedAt: "2026-01-01T00:00:00.000Z",
+  recordedAt: isoDaysAgo(90),
   sessionKey: "session-retention-gate",
   source: "manual",
   kind: "promise",
   state: "fulfilled",
   scope: "test",
   summary: "ship the thing",
-  stateChangedAt: "2026-01-01T00:00:00.000Z",
-  resolvedAt: "2026-01-01T00:00:00.000Z",
+  stateChangedAt: isoDaysAgo(60),
+  resolvedAt: isoDaysAgo(60),
+};
+
+/** An open commitment whose due date has passed: the lifecycle pass moves it to `expired`. */
+const OVERDUE_OPEN_ENTRY: CommitmentLedgerEntry = {
+  schemaVersion: 1,
+  entryId: "commitment-overdue-open",
+  recordedAt: isoDaysAgo(3),
+  sessionKey: "session-retention-gate",
+  source: "manual",
+  kind: "promise",
+  state: "open",
+  scope: "test",
+  summary: "answer the email",
+  dueAt: isoDaysAgo(1),
+  stateChangedAt: isoDaysAgo(3),
 };
 
 /** Turns on the commitment-ledger lifecycle pass the coordinator gates on capabilities. */
@@ -135,6 +154,7 @@ function gateConfig(overrides: Partial<PluginConfig> = {}): PluginConfig {
   return asPluginConfig({
     memoryDir: "/synthetic/remnic-retention-gate-tests",
     queryAwareIndexingEnabled: false,
+    consolidationEnabled: true,
     commitmentDecayDays: 30,
     dependencyPropagation: { enabled: false, maxDependents: 0, linkTypes: [], timeoutMs: 0, dryRun: true },
     ...overrides,
@@ -160,6 +180,7 @@ test("a primary expires a TTL-expired fact during the consolidation pass", async
 test("a failover replica leaves a TTL-expired fact for the primary to decide", async () => {
   const { storage, cleanup } = await makeStorage();
   try {
+    assert.equal(await expiredSurvives(storage), true, "fixture starts with the expired fact on disk");
     await makeCoordinator(storage, gateConfig({ consolidationEnabled: false })).run();
     assert.equal(await expiredSurvives(storage), true, "no retention delete on a replica");
   } finally {
@@ -173,6 +194,21 @@ test("a primary deletes a resolved commitment-ledger entry past its decay", asyn
     const ledgerPath = await recordCommitmentLedgerEntry({ memoryDir: rootDir, entry: LEDGER_ENTRY });
     await makeCoordinator(storage, ledgerConfig(rootDir)).run();
     await assert.rejects(() => stat(ledgerPath), /ENOENT/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a failover replica still moves an overdue open commitment to expired", async () => {
+  // The open -> expired transition rewrites an entry; it deletes nothing, so the
+  // retention gate does not cover it and a replica keeps running it.
+  const { storage, rootDir, cleanup } = await makeStorage();
+  try {
+    const ledgerPath = await recordCommitmentLedgerEntry({ memoryDir: rootDir, entry: OVERDUE_OPEN_ENTRY });
+    await makeCoordinator(storage, ledgerConfig(rootDir, { consolidationEnabled: false })).run();
+    // SAFETY: the file is the ledger entry the lifecycle pass itself rewrote (validated on write).
+    const after = JSON.parse(await readFile(ledgerPath, "utf8")) as CommitmentLedgerEntry;
+    assert.equal(after.state, "expired");
   } finally {
     await cleanup();
   }

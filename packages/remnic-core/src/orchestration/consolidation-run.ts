@@ -738,7 +738,10 @@ export class ConsolidationRunCoordinator {
         const lifecycle = await applyCommitmentLedgerLifecycle({
           memoryDir: config.memoryDir,
           commitmentLedgerDir: config.commitmentLedgerDir,
-          enabled: retentionDeletesEnabled,
+          // The open -> expired transition is not a delete and ran on every
+          // daemon before the gate existed; only the decay unlink follows it.
+          enabled: true,
+          deletesEnabled: retentionDeletesEnabled,
           decayDays: config.commitmentDecayDays,
         });
         if (
