@@ -1076,7 +1076,6 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         tagMatch,
         includeLowConfidence,
       });
-      const namespacesOn = Boolean(this.service.configRef && resolveNamespaceCapabilities(this.service.configRef).namespaces);
       const { result } = await recallWithOptionalFastPath({
         recallFastPath: this.recallFastPath,
         service: this.service,
@@ -1084,10 +1083,13 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         recallEnvelope,
         principal,
         connector,
-        namespacesEnabled: namespacesOn,
+        namespacesEnabled: Boolean(this.service.configRef && resolveNamespaceCapabilities(this.service.configRef).namespaces),
         startedAtMs: Date.now(),
-        // SAFETY: recall op returns { result: EngramAccessRecallResponse }.
-        runRecall: async () => ((await op.run(recallEnvelope, buildRecallOperationContext(this.service, principal, connector, abortSignal))) as { result: EngramAccessRecallResponse }).result,
+        runRecall: async () => {
+          // SAFETY: recall op returns { result: EngramAccessRecallResponse }.
+          const output = (await op.run(recallEnvelope, buildRecallOperationContext(this.service, principal, connector, abortSignal))) as { result: EngramAccessRecallResponse };
+          return output.result;
+        },
       });
       this.respondJson(res, 200, result);
       return;
