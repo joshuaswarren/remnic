@@ -352,6 +352,8 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
    * insertion-order eviction; cleared in `stop()`.
    */
   private recallFastPathCache = new Map<string, { result: unknown; expiresAtMs: number }>();
+  /** Bumped on every durable write invalidation (#14083). */
+  private recallFastPathCacheGeneration = 0;
   /** Normalized TTL; `Infinity` means the recall fast path is off (#14083). */
   private recallFastPathCacheTtlMs = 2000;
   private lagMonitorStop: (() => void) | null = null;
@@ -1120,11 +1122,15 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
             authenticatedPrincipal: this.resolveRequestPrincipal(req),
             sourceConnector: this.resolveConnector(req),
           };
+      const recallCacheGeneration = this.recallFastPathCacheGeneration;
       // SAFETY: the registered recall handler returns { result: EngramAccessRecallResponse }.
       const output = (await op.run(recallEnvelope, recallRunCtx)) as {
         result: EngramAccessRecallResponse;
       };
-      if (this.recallFastPathCacheTtlMs < Number.POSITIVE_INFINITY) {
+      if (
+        this.recallFastPathCacheTtlMs < Number.POSITIVE_INFINITY &&
+        this.recallFastPathCacheGeneration === recallCacheGeneration
+      ) {
         const key = this.recallFastPathCacheKey(req, recallEnvelope);
         if (this.recallFastPathCache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
           const oldest = this.recallFastPathCache.keys().next().value;
@@ -4061,6 +4067,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   /** Drop cached recall results after durable mutations (issue #14083). */
   private invalidateRecallFastPath(): void {
     this.recallFastPathCache.clear();
+    this.recallFastPathCacheGeneration += 1;
   }
 
   /** Stable serialization of the presenting token's capability record. */

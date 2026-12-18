@@ -334,6 +334,51 @@ test("#14083: durable memory write invalidates recall fast path", async () => {
   }
 });
 
+test("#14083: in-flight recall does not repopulate cache after write invalidation", async () => {
+  const releaseRecall = Promise.withResolvers<void>();
+  const { server, calls } = makeServer(
+    async () => {
+      await releaseRecall.promise;
+      return recallResponseFixture({ count: 0, memoryIds: [], results: [] });
+    },
+    {},
+    {
+      memoryStore: async () => memoryStoreWritten(),
+    }
+  );
+  const status = await server.start();
+  try {
+    const body = { query: "in-flight-invalidate" };
+    const inFlight = postRecall(status.port, body);
+    await new Promise<void>((resolve) => {
+      const tick = () => {
+        if (calls() >= 1) resolve();
+        else setImmediate(tick);
+      };
+      tick();
+    });
+    const write = await fetch(`http://127.0.0.1:${status.port}/engram/v1/memories`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer test-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        content: "in-flight invalidation probe",
+        schemaVersion: 1,
+        idempotencyKey: "recall-fast-path-inflight-invalidate",
+      }),
+    });
+    assert.equal(write.status, 201);
+    releaseRecall.resolve();
+    assert.equal((await inFlight).status, 200);
+    await postRecall(status.port, body);
+    assert.equal(calls(), 2, "recall after in-flight write must not ride a stale cache entry");
+  } finally {
+    await server.stop();
+  }
+});
+
 test("#14083: namespace-scoped bearer tokens do not share recall fast-path entries", async () => {
   const { server, calls } = makeServer(
     async () =>
