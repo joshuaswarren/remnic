@@ -2453,7 +2453,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         // new memory directly to the resolved namespace storage, bypassing the
         // extraction write path. Record it so QMD maintenance / writtenSince
         // don't miss the write. Best-effort and failure-tolerant.
-        onMergedMemoryWritten: (namespace, storageDir) => {
+        onMergedMemoryWritten: (_namespace, _storageDir) => {
           // #1522: catalog touch handled at the storage chokepoint.
         },
       });
