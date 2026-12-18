@@ -37,7 +37,7 @@ export type RecallTransportEnvelopeOverlays = {
 export function buildRecallTransportEnvelope(
   body: RecallRequest,
   namespace: string | undefined,
-  overlays: RecallTransportEnvelopeOverlays,
+  overlays: RecallTransportEnvelopeOverlays
 ): RecallRequest {
   const recallEnvelope: RecallRequest = { ...body, namespace };
   if (overlays.disclosure !== undefined) recallEnvelope.disclosure = overlays.disclosure;
@@ -52,7 +52,7 @@ export function buildRecallOperationContext(
   service: EngramAccessService,
   authenticatedPrincipal: string | undefined,
   sourceConnector: string | undefined,
-  abortSignal?: AbortSignal,
+  abortSignal?: AbortSignal
 ): OperationContext {
   const base = { service, authenticatedPrincipal, sourceConnector };
   return abortSignal === undefined ? base : { ...base, abortSignal };
@@ -62,7 +62,7 @@ export function buildRecallOperationContext(
 export function applyRecallCodingContextForEnvelope(
   service: EngramAccessService,
   envelope: RecallRequest,
-  authenticatedPrincipal: string | undefined,
+  authenticatedPrincipal: string | undefined
 ): void {
   if (envelope.codingContext === undefined || !envelope.sessionKey) return;
   service.setCodingContext({
@@ -74,10 +74,8 @@ export function applyRecallCodingContextForEnvelope(
 }
 
 /** Unkeyed recalls under multi-tenant namespaces need cross-namespace budget accounting. */
-export function recallRequestAllowsFastPath(
-  request: RecallRequest,
-  namespacesEnabled: boolean,
-): boolean {
+export function recallRequestAllowsFastPath(request: RecallRequest, namespacesEnabled: boolean): boolean {
+  if (request.includeDebug === true) return false;
   if (!namespacesEnabled) return true;
   if (request.mode === "no_recall") return true;
   return request.namespace !== undefined && request.namespace.length > 0;
@@ -90,14 +88,28 @@ export type RecallFastPathHttpResult =
 /** Cached bodies omit per-call telemetry; re-apply the caller's trace id on hits. */
 export function refreshRecallResponseForCacheHit(
   cached: EngramAccessRecallResponse,
-  envelope: RecallRequest,
+  envelope: RecallRequest
 ): EngramAccessRecallResponse {
   const result: EngramAccessRecallResponse = { ...cached };
   delete result.latencyMs;
   delete result.timings;
   delete result.recordedAt;
+  delete result.auditAnomalies;
   if (envelope.traceId !== undefined) result.traceId = envelope.traceId;
   else delete result.traceId;
+  const snapshot = result.debug?.snapshot;
+  if (snapshot) {
+    result.debug = {
+      ...result.debug,
+      snapshot: {
+        ...snapshot,
+        latencyMs: undefined,
+        timings: undefined,
+        recordedAt: undefined,
+        traceId: envelope.traceId ?? snapshot.traceId,
+      },
+    };
+  }
   return result;
 }
 
@@ -111,7 +123,9 @@ export async function recallWithOptionalFastPath(options: {
   connector: string | undefined;
   namespacesEnabled: boolean;
   runRecall: () => Promise<EngramAccessRecallResponse>;
+  startedAtMs?: number;
 }): Promise<RecallFastPathHttpResult> {
+  const transportStartedAtMs = options.startedAtMs ?? Date.now();
   if (!recallRequestAllowsFastPath(options.body, options.namespacesEnabled)) {
     return { hit: false, result: await options.runRecall() };
   }
@@ -122,10 +136,15 @@ export async function recallWithOptionalFastPath(options: {
   });
   if (fastTurn.cached !== undefined) {
     applyRecallCodingContextForEnvelope(options.service, options.recallEnvelope, options.principal);
-    return {
-      hit: true,
-      result: refreshRecallResponseForCacheHit(fastTurn.cached, options.recallEnvelope),
-    };
+    const result = refreshRecallResponseForCacheHit(fastTurn.cached, options.recallEnvelope);
+    const anomalies = await options.service.recordRecallAuditForTransportRecall({
+      request: options.recallEnvelope,
+      response: fastTurn.cached,
+      authenticatedPrincipal: options.principal,
+      latencyMs: Date.now() - transportStartedAtMs,
+    });
+    if (anomalies !== undefined) result.auditAnomalies = anomalies;
+    return { hit: true, result };
   }
   const result = await options.runRecall();
   if (result.retrievalFailure === undefined) {
@@ -191,11 +210,7 @@ export class RecallFastPath {
     return hit.result;
   }
 
-  storeIfCurrent(
-    key: string,
-    result: EngramAccessRecallResponse,
-    generationAtRecallStart: number,
-  ): void {
+  storeIfCurrent(key: string, result: EngramAccessRecallResponse, generationAtRecallStart: number): void {
     if (!this.enabled || this.generation !== generationAtRecallStart) return;
     if (this.cache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
       const oldest = this.cache.keys().next().value;

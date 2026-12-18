@@ -1,65 +1,81 @@
 /**
  * Event-loop lag monitor (issue #14083 follow-up).
  *
- * Measures how far scheduled timers drift from their deadline — the standard
- * single-number proxy for "the loop was blocked by synchronous work". The
- * Dec 18 incident saw 115s/153s spikes while background lanes ran their
- * synchronous SQLite stretches; this monitor turns the next such incident
- * into timestamped log lines instead of an inference from recall slowness.
- *
- * Drift sampling only detects a block AFTER it ends (the timer fires late);
- * it cannot attribute the block to a culprit. Pair the warn lines with the
- * surrounding daemon activity when triaging.
+ * Uses `monitorEventLoopDelay` so stalls that begin between timer samples are
+ * still attributed to the window. Pair warn lines with surrounding daemon
+ * activity when triaging — the histogram does not identify a culprit.
  */
 
-import { log } from "./logger.js";
+import { monitorEventLoopDelay } from "node:perf_hooks";
+
+import { isLoggerInitialized, log } from "./logger.js";
 
 export interface EventLoopLagMonitorOptions {
   /** Sample interval in ms. Defaults to 1000. */
   intervalMs?: number;
   /**
-   * Emit a warn line when a sample's drift exceeds this many ms.
+   * Emit a warn line when the window's max delay exceeds this many ms.
    * Defaults to 1000 (any second-plus stall is worth a timestamp).
    */
   thresholdMs?: number;
-  /** Called for every sample above the threshold. */
+  /** Called for every window whose max delay exceeds the threshold. */
   onLag?: (lagMs: number) => void;
+  /** Injectable lag reader (resets the underlying histogram). Used in tests. */
+  readMaxLagMs?: () => number;
+}
+
+function emitLagWarn(message: string): void {
+  if (isLoggerInitialized()) {
+    log.warn(message);
+    return;
+  }
+  console.warn(`${new Date().toISOString()} remnic: ${message}`);
 }
 
 /**
  * Start sampling. Returns a stop function (clears the unref'd timer, so it
  * never holds the process open — rule 47). Re-entrant safe: each call gets
- * its own timer.
+ * its own histogram + timer.
  */
-export function startEventLoopLagMonitor(
-  options: EventLoopLagMonitorOptions = {},
-): () => void {
+export function startEventLoopLagMonitor(options: EventLoopLagMonitorOptions = {}): () => void {
   const intervalMs = options.intervalMs ?? 1000;
   const thresholdMs = options.thresholdMs ?? 1000;
-  // Non-positive values would spin setInterval(0) or fire onLag on every
-  // sample (Kilo review, PR #3836) — reject rather than coerce.
   if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
     throw new Error(`event-loop lag monitor: intervalMs must be > 0 (got ${options.intervalMs})`);
   }
   if (!Number.isFinite(thresholdMs) || thresholdMs <= 0) {
     throw new Error(`event-loop lag monitor: thresholdMs must be > 0 (got ${options.thresholdMs})`);
   }
-  let previous = performance.now();
+
+  let readMaxLagMs = options.readMaxLagMs;
+  let stopHistogram = () => {};
+  if (!readMaxLagMs) {
+    const histogram = monitorEventLoopDelay({ resolution: 20 });
+    histogram.enable();
+    stopHistogram = () => histogram.disable();
+    readMaxLagMs = () => {
+      const maxMs = histogram.max / 1e6;
+      histogram.reset();
+      return maxMs;
+    };
+  }
+
   const timer = setInterval(() => {
-    const now = performance.now();
-    const lag = now - previous - intervalMs;
-    previous = now;
-    if (lag >= thresholdMs) options.onLag?.(lag);
+    const lagMs = readMaxLagMs();
+    if (lagMs >= thresholdMs) options.onLag?.(lagMs);
   }, intervalMs);
   timer.unref();
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    stopHistogram();
+  };
 }
 
 /** Default warn-on-second-plus-stall monitor wired from EngramAccessHttpServer. */
 export function startEngramAccessHttpLagMonitor(): () => void {
   return startEventLoopLagMonitor({
     onLag: (lagMs) => {
-      log.warn(`event loop lag detected: ${lagMs}ms beyond scheduled interval`);
+      emitLagWarn(`event loop lag detected: ${Math.round(lagMs)}ms max delay in sample window`);
     },
   });
 }

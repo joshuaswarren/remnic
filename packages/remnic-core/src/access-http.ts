@@ -1082,6 +1082,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         const output = (await op.run(recallEnvelope, buildRecallOperationContext(this.service, principal, connector, abortSignal))) as { result: EngramAccessRecallResponse };
         return output.result;
       };
+      const recallStartedAtMs = Date.now();
       const { result } = await recallWithOptionalFastPath({
         recallFastPath: this.recallFastPath,
         service: this.service,
@@ -1091,6 +1092,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         connector,
         namespacesEnabled: namespacesOn,
         runRecall,
+        startedAtMs: recallStartedAtMs,
       });
       this.respondJson(res, 200, result);
       return;
@@ -1365,27 +1367,29 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       const bytes = this.readRequiredIntegerHeader(req, "x-remnic-file-bytes");
       const offset = this.readOptionalIntegerHeader(req, "x-remnic-chunk-offset") ?? 0;
       const content = await this.readBinaryBody(req, OFFLINE_SYNC_FILE_CONTENT_MAX_CHUNK_BYTES);
-      const result = await this.service.offlineSyncApplyFileContent({
-        namespace: this.resolveNamespace(
-          req,
-          namespaceParam && namespaceParam.length > 0 ? namespaceParam : undefined,
-        ),
-        principal: this.resolveRequestPrincipal(req),
-        includeTranscripts: this.parseOptionalBooleanHeader(
-          req,
-          "x-remnic-include-transcripts",
-          true,
-        ),
-        sourceId: this.readRequiredDecodedHeader(req, "x-remnic-source-id"),
-        path: this.readRequiredDecodedHeader(req, "x-remnic-file-path"),
-        sha256: this.readRequiredHeader(req, "x-remnic-file-sha256"),
-        bytes,
-        mtimeMs: this.readRequiredNumberHeader(req, "x-remnic-file-mtime-ms"),
-        offset,
-        baseSha256: this.readOptionalHeader(req, "x-remnic-base-sha256"),
-        content,
-      });
-      this.recallFastPath.invalidate(); this.respondJson(res, 200, result); return;
+      const result = await this.recallFastPath.runDurableMutation(() =>
+        this.service.offlineSyncApplyFileContent({
+          namespace: this.resolveNamespace(
+            req,
+            namespaceParam && namespaceParam.length > 0 ? namespaceParam : undefined,
+          ),
+          principal: this.resolveRequestPrincipal(req),
+          includeTranscripts: this.parseOptionalBooleanHeader(
+            req,
+            "x-remnic-include-transcripts",
+            true,
+          ),
+          sourceId: this.readRequiredDecodedHeader(req, "x-remnic-source-id"),
+          path: this.readRequiredDecodedHeader(req, "x-remnic-file-path"),
+          sha256: this.readRequiredHeader(req, "x-remnic-file-sha256"),
+          bytes,
+          mtimeMs: this.readRequiredNumberHeader(req, "x-remnic-file-mtime-ms"),
+          offset,
+          baseSha256: this.readOptionalHeader(req, "x-remnic-base-sha256"),
+          content,
+        }),
+      );
+      this.respondJson(res, 200, result); return;
     }
 
 

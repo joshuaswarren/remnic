@@ -17,6 +17,9 @@
  */
 
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 
 import { EngramAccessHttpServer } from "./access-http.js";
@@ -28,15 +31,13 @@ import {
   EngramAccessService,
   type EngramAccessWriteResponse,
 } from "./access-service.js";
+import { parseConfig } from "./config.js";
+import type { Orchestrator } from "./orchestrator.js";
 
-type RecallPostBody = Pick<RecallRequest, "query"> &
-  Partial<Pick<RecallRequest, "namespace" | "traceId">>;
+type RecallPostBody = Pick<RecallRequest, "query"> & Partial<Pick<RecallRequest, "namespace" | "traceId">>;
 
 type RecallFastPathServiceExtras = Partial<
-  Pick<
-    EngramAccessService,
-    "memoryStore" | "observe" | "peerDelete" | "peerForget" | "setCodingContext"
-  >
+  Pick<EngramAccessService, "memoryStore" | "observe" | "peerDelete" | "peerForget" | "setCodingContext">
 >;
 
 type RecallHttpJson = EngramAccessRecallResponse | { error: string; code: string; message?: string };
@@ -189,7 +190,7 @@ test("#14083: cache hit applies the caller traceId and omits stale telemetry", a
       latencyMs: 999,
       timings: { search: "100ms" },
       recordedAt: "2026-01-01T00:00:00.000Z",
-    }),
+    })
   );
   const status = await server.start();
   try {
@@ -266,10 +267,9 @@ test("#14083: errors are never cached — the next request retries the service",
 });
 
 test("#14083: fast-path latency holds a generous bound across 100 repeats", async () => {
-  const { server, calls } = makeServer(
-    async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }),
-    { recallFastPathTtlMs: 60_000 },
-  );
+  const { server, calls } = makeServer(async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }), {
+    recallFastPathTtlMs: 60_000,
+  });
   const status = await server.start();
   try {
     const body = { query: "latency bound" };
@@ -375,7 +375,7 @@ test("#14083: setCodingContext invalidates recall fast path", async () => {
   const { server, calls } = makeServer(
     async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }),
     {},
-    { setCodingContext: () => {} },
+    { setCodingContext: () => {} }
   );
   const status = await server.start();
   try {
@@ -576,5 +576,57 @@ test("#14083: peer forget invalidates recall fast path", async () => {
     assert.equal(calls(), 2, "recall after peer forget must miss the fast path");
   } finally {
     await server.stop();
+  }
+});
+
+test("#14083: includeDebug bypasses the recall fast path", async () => {
+  const { server, calls } = makeServer(async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }));
+  const status = await server.start();
+  try {
+    const body = { query: "debug recall", includeDebug: true };
+    await postRecall(status.port, body);
+    await postRecall(status.port, body);
+    assert.equal(calls(), 2, "debug recalls must not share cached bodies");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: recall fast-path cache hit still appends audit JSONL", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "recall-fast-audit-"));
+  const config = parseConfig({ memoryDir: root, recallAuditLogEnabled: true });
+  let recallCalls = 0;
+  // SAFETY: constructor only needs orchestrator.config for audit adapter setup.
+  const service = new EngramAccessService({ config } as unknown as Orchestrator);
+  service.recall = async () => {
+    recallCalls += 1;
+    return recallResponseFixture({
+      count: 1,
+      memoryIds: ["m-audit"],
+      results: [recallResultSummary("m-audit", "audited")],
+      context: "audited context payload",
+    });
+  };
+  const server = new EngramAccessHttpServer({
+    service,
+    port: 0,
+    authToken: "test-token",
+    adminConsoleEnabled: false,
+  });
+  const status = await server.start();
+  try {
+    const body = { query: "audit-fast-path", sessionKey: "sess-audit" };
+    await postRecall(status.port, body);
+    await postRecall(status.port, body);
+    assert.equal(recallCalls, 1);
+    const day = new Date().toISOString().slice(0, 10);
+    const shardDir = path.join(root, "transcripts", day);
+    const files = await readdir(shardDir);
+    const lines = (await readFile(path.join(shardDir, files[0]), "utf8")).trim().split("\n");
+    assert.equal(lines.length, 1, "cache hit must append an audit line when miss path skipped audit");
+    assert.equal(JSON.parse(lines[0]).queryText, "audit-fast-path");
+  } finally {
+    await server.stop();
+    await rm(root, { recursive: true, force: true });
   }
 });
