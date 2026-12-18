@@ -352,7 +352,8 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
    * insertion-order eviction; cleared in `stop()`.
    */
   private recallFastPathCache = new Map<string, { result: unknown; expiresAtMs: number }>();
-  private recallFastPathTtlMs = 2000;
+  /** Normalized TTL; `Infinity` means the recall fast path is off (#14083). */
+  private recallFastPathCacheTtlMs = 2000;
   private lagMonitorStop: (() => void) | null = null;
 
   constructor(options: EngramAccessHttpServerOptions) {
@@ -367,9 +368,11 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     this.tokenPathPolicy = options.tokenPathPolicy;
     const recallTtl = options.recallFastPathTtlMs;
     if (recallTtl !== undefined) {
-      // `<=0` disables the fast path entirely (Infinity TTL sentinel so the
-      // hot branch stays a plain timestamp compare).
-      this.recallFastPathTtlMs = recallTtl > 0 ? recallTtl : Number.POSITIVE_INFINITY;
+      if (recallTtl <= 0) {
+        this.recallFastPathCacheTtlMs = Number.POSITIVE_INFINITY;
+      } else {
+        this.recallFastPathCacheTtlMs = recallTtl;
+      }
     }
     this.authenticatedPrincipal = options.principal?.trim() || undefined;
     this.stopGraceMs = Number.isFinite(options.stopGraceMs) ? Math.max(0, Math.floor(options.stopGraceMs ?? 10_000)) : 10_000;
@@ -1096,7 +1099,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       if (includeLowConfidence) recallEnvelope.includeLowConfidence = true;
       // Fast path (issue #14083): identical resolved envelopes bypass op.run
       // so live voice turns are not queued behind background-lane SQLite.
-      if (this.recallFastPathTtlMs < Number.POSITIVE_INFINITY) {
+      if (this.recallFastPathCacheTtlMs < Number.POSITIVE_INFINITY) {
         const key = this.recallFastPathCacheKey(req, recallEnvelope);
         const hit = this.recallFastPathCache.get(key);
         const now = Date.now();
@@ -1121,7 +1124,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       const output = (await op.run(recallEnvelope, recallRunCtx)) as {
         result: EngramAccessRecallResponse;
       };
-      if (this.recallFastPathTtlMs < Number.POSITIVE_INFINITY) {
+      if (this.recallFastPathCacheTtlMs < Number.POSITIVE_INFINITY) {
         const key = this.recallFastPathCacheKey(req, recallEnvelope);
         if (this.recallFastPathCache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
           const oldest = this.recallFastPathCache.keys().next().value;
@@ -1129,7 +1132,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         }
         this.recallFastPathCache.set(key, {
           result: output.result,
-          expiresAtMs: Date.now() + this.recallFastPathTtlMs,
+          expiresAtMs: Date.now() + this.recallFastPathCacheTtlMs,
         });
       }
       this.respondJson(res, 200, output.result);
