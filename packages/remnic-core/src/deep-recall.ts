@@ -23,6 +23,7 @@ import { rankDeepRecallFrontier } from "./recall-deep-frontier.js";
 import { selectExpandNodeIds } from "./recall-deep-expand-select.js";
 import { validateRefineRewrite } from "./recall-deep-rewrite.js";
 import type { DeepRecallConfig } from "./deep-recall-config.js";
+import { applyTtcScoring, snapshotWorkingSetScores } from "./deep-recall-ttc-scoring.js";
 
 export type { DeepRecallConfig } from "./deep-recall-config.js";
 
@@ -422,6 +423,10 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
 
 
   const trace: DeepRecallTraceStep[] = [];
+  const levelSnapshots: Map<string, number>[] = [];
+  const captureLevel = (): void => {
+    if (cfg.scoringMode === "ttc") levelSnapshots.push(snapshotWorkingSetScores(workingSet));
+  };
   const contentCache = new Map<string, string>();
   const contentFor = (memoryId: string): string => contentCache.get(memoryId) ?? "";
   const workingSet = new Map<string, WorkingEntry>();
@@ -470,6 +475,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
       for (const memoryId of [...workingSet.keys()]) {
         await hydrateOrDrop(memoryId);
       }
+      captureLevel();
     } catch (err) {
       if (isAbortError(err)) throw err;
       if (!(err instanceof DeepRecallDeadlineExceeded)) throw err;
@@ -563,6 +569,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
           if (err instanceof DeepRecallDeadlineExceeded || isAbortError(err)) throw err;
         }
         frontier = refreshFrontier(workingSet, graph, expandedNodeIds);
+        captureLevel();
         pushStep(step, "REFINE", currentQuery, stepStartMs);
         step += 1;
         continue;
@@ -604,6 +611,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
         expandedNodeIds.add(nodeId);
       }
       frontier = refreshFrontier(workingSet, graph, expandedNodeIds);
+      captureLevel();
       pushStep(step, "EXPAND", selection.nodeIds.join(", "), stepStartMs);
       step += 1;
     }
@@ -623,7 +631,15 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
   }
 
   // Final output carries full content; the 200-char trim is state rendering only.
-  const entries = finalRank([...workingSet.values()]).map((entry) => ({ ...entry }));
+  let entries = finalRank([...workingSet.values()]).map((entry) => ({ ...entry }));
+  if (cfg.scoringMode === "ttc" && entries.length > 0) {
+    entries = applyTtcScoring({
+      query,
+      entries,
+      levelSnapshots,
+      tau: cfg.ttcTau,
+    });
+  }
   return {
     ok: true,
     entries: cfg.maxResults > 0 ? entries.slice(0, cfg.maxResults) : [],
