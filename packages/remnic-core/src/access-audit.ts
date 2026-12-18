@@ -123,3 +123,52 @@ export class AccessAuditAdapter {
     this.trails.clear();
   }
 }
+
+/** Cache-hit audit seam for HTTP recall fast path (#14083). */
+export async function recordRecallAuditForTransportRecall(
+  adapter: AccessAuditAdapter | null,
+  options: {
+    request: { query: string; sessionKey?: string; mode?: string };
+    response: {
+      memoryIds?: string[];
+      context?: string;
+      plannerMode?: string;
+      fallbackUsed?: boolean;
+      contextComposition?: { degradation?: RecallAuditEntry["degradation"] };
+    };
+    authenticatedPrincipal?: string;
+    latencyMs: number;
+  },
+): Promise<AnomalyDetectorResult | undefined> {
+  if (!adapter) return undefined;
+  try {
+    const resolvedAgentId = options.authenticatedPrincipal ?? "__anonymous__";
+    const context = options.response.context ?? "";
+    const auditEntry: RecallAuditEntry = {
+      ts: new Date().toISOString(),
+      sessionKey: options.request.sessionKey ?? "",
+      agentId: resolvedAgentId,
+      trigger: "access-surface",
+      queryText: options.request.query,
+      candidateMemoryIds: options.response.memoryIds ?? [],
+      summary: context.slice(0, 200) || null,
+      injectedChars: context.length,
+      toggleState: "enabled",
+      latencyMs: options.latencyMs,
+      plannerMode: options.response.plannerMode,
+      requestedMode: options.request.mode,
+      fallbackUsed: options.response.fallbackUsed ?? false,
+    };
+    const degradation = options.response.contextComposition?.degradation;
+    if (degradation !== undefined) {
+      auditEntry.degradation = degradation;
+    }
+    const auditResult = await adapter.record(
+      resolvedAgentId.length > 0 ? resolvedAgentId : "__anonymous__",
+      auditEntry,
+    );
+    return auditResult.anomalies;
+  } catch {
+    return undefined;
+  }
+}

@@ -3,6 +3,7 @@
  * resolved /engram/v1/recall envelopes. Extracted from access-http.ts for the
  * structural line-count ratchet (#1995).
  */
+import { recordRecallAuditForTransportRecall } from "./access-audit.js";
 import type { OperationContext } from "./access-boundary.js";
 import type { RecallRequest } from "./access-schema.js";
 import type { EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
@@ -99,16 +100,13 @@ export function refreshRecallResponseForCacheHit(
   else delete result.traceId;
   const snapshot = result.debug?.snapshot;
   if (snapshot) {
-    result.debug = {
-      ...result.debug,
-      snapshot: {
-        ...snapshot,
-        latencyMs: undefined,
-        timings: undefined,
-        recordedAt: undefined,
-        traceId: envelope.traceId ?? snapshot.traceId,
-      },
-    };
+    const nextSnapshot = { ...snapshot };
+    delete nextSnapshot.latencyMs;
+    delete nextSnapshot.timings;
+    if (envelope.traceId !== undefined) {
+      nextSnapshot.traceId = envelope.traceId;
+    }
+    result.debug = { ...result.debug, snapshot: nextSnapshot };
   }
   return result;
 }
@@ -137,12 +135,15 @@ export async function recallWithOptionalFastPath(options: {
   if (fastTurn.cached !== undefined) {
     applyRecallCodingContextForEnvelope(options.service, options.recallEnvelope, options.principal);
     const result = refreshRecallResponseForCacheHit(fastTurn.cached, options.recallEnvelope);
-    const anomalies = await options.service.recordRecallAuditForTransportRecall({
-      request: options.recallEnvelope,
-      response: fastTurn.cached,
-      authenticatedPrincipal: options.principal,
-      latencyMs: Date.now() - transportStartedAtMs,
-    });
+    const anomalies = await recordRecallAuditForTransportRecall(
+      options.service.recallAuditAdapter(),
+      {
+        request: options.recallEnvelope,
+        response: fastTurn.cached,
+        authenticatedPrincipal: options.principal,
+        latencyMs: Date.now() - transportStartedAtMs,
+      },
+    );
     if (anomalies !== undefined) result.auditAnomalies = anomalies;
     return { hit: true, result };
   }

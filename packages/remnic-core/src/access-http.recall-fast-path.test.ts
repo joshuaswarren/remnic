@@ -597,6 +597,7 @@ test("#14083: recall fast-path cache hit still appends audit JSONL", async () =>
   const config = parseConfig({ memoryDir: root, recallAuditLogEnabled: true });
   let recallCalls = 0;
   // SAFETY: constructor only needs orchestrator.config for audit adapter setup.
+  // oxlint-disable-next-line anti-slop/no-chained-type-assertions
   const service = new EngramAccessService({ config } as unknown as Orchestrator);
   service.recall = async () => {
     recallCalls += 1;

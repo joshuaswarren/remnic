@@ -127,7 +127,6 @@ import { isSearchExcludedPath } from "./orchestration/generic-recall-paths.js";
 import { createVersion } from "./page-versioning.js";
 import { runProcedureMining } from "./procedural/procedure-miner.js";
 import type { AnomalyDetectorResult } from "./recall-audit-anomaly.js";
-import type { RecallAuditEntry } from "./recall-audit.js";
 import { isHandleToken } from "./recall-handles.js";
 import { displayErrorDetail } from "./runtime/better-sqlite.js";
 import {
@@ -1425,46 +1424,9 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     return this.orchestrator.config.briefing?.enabled === true;
   }
 
-  /** Audit / anomaly trail for HTTP recall fast-path cache hits (#14083). */
-  async recordRecallAuditForTransportRecall(options: {
-    request: Pick<RecallRequest, "query" | "sessionKey" | "mode">;
-    response: Pick<
-      EngramAccessRecallResponse,
-      "memoryIds" | "context" | "plannerMode" | "fallbackUsed" | "contextComposition"
-    >;
-    authenticatedPrincipal?: string;
-    latencyMs: number;
-  }): Promise<AnomalyDetectorResult | undefined> {
-    if (!this.auditAdapter) return undefined;
-    try {
-      const resolvedAgentId = options.authenticatedPrincipal ?? "__anonymous__";
-      const context = options.response.context ?? "";
-      const auditEntry: RecallAuditEntry = {
-        ts: new Date().toISOString(),
-        sessionKey: options.request.sessionKey ?? "",
-        agentId: resolvedAgentId,
-        trigger: "access-surface",
-        queryText: options.request.query,
-        candidateMemoryIds: options.response.memoryIds ?? [],
-        summary: context.slice(0, 200) || null,
-        injectedChars: context.length,
-        toggleState: "enabled",
-        latencyMs: options.latencyMs,
-        plannerMode: options.response.plannerMode,
-        requestedMode: options.request.mode,
-        fallbackUsed: options.response.fallbackUsed ?? false,
-        ...(options.response.contextComposition?.degradation
-          ? { degradation: options.response.contextComposition.degradation }
-          : {}),
-      };
-      const auditResult = await this.auditAdapter.record(
-        resolvedAgentId.length > 0 ? resolvedAgentId : "__anonymous__",
-        auditEntry,
-      );
-      return auditResult.anomalies;
-    } catch {
-      return undefined;
-    }
+  /** Recall fast-path audit seam (#14083); package-private to recall-fast-path.ts. */
+  recallAuditAdapter(): AccessAuditAdapter | null {
+    return this.auditAdapter;
   }
 
   private resolveNamespace(namespace?: string): string {
