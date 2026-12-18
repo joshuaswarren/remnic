@@ -111,13 +111,24 @@ export async function recallWithOptionalFastPath(options: {
     return { hit: true, result: fastTurn.cached };
   }
   const result = await options.runRecall();
-  options.recallFastPath.storeIfCurrent(fastTurn.key, result, fastTurn.generation);
-  return { hit: true, result };
+  if (result.retrievalFailure === undefined) {
+    options.recallFastPath.storeIfCurrent(fastTurn.key, result, fastTurn.generation);
+  }
+  return { hit: false, result };
+}
+
+/** Per-call transport fields must not collapse distinct recall attempts. */
+export function recallEnvelopeForCacheKey(envelope: RecallRequest): RecallRequest {
+  const copy = { ...envelope };
+  delete (copy as { deadlineMs?: number }).deadlineMs;
+  delete (copy as { traceId?: string }).traceId;
+  delete (copy as { queueWaitMs?: number }).queueWaitMs;
+  return copy;
 }
 
 export function buildRecallFastPathCacheKey(parts: RecallFastPathCacheKeyParts): string {
   return JSON.stringify({
-    envelope: parts.recallEnvelope,
+    envelope: recallEnvelopeForCacheKey(parts.recallEnvelope),
     authenticatedPrincipal: parts.authenticatedPrincipal,
     sourceConnector: parts.sourceConnector,
     tokenCapabilities: recallFastPathTokenCapabilitiesKey(),
@@ -183,6 +194,15 @@ export class RecallFastPath {
   invalidate(): void {
     this.cache.clear();
     this.generation += 1;
+  }
+
+  /** Invalidate after a mutation path that may partially commit before throwing. */
+  async runDurableMutation<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } finally {
+      this.invalidate();
+    }
   }
 
   clear(): void {

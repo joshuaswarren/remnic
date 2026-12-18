@@ -44,11 +44,11 @@ export function startEventLoopLagMonitor(
   if (!Number.isFinite(thresholdMs) || thresholdMs <= 0) {
     throw new Error(`event-loop lag monitor: thresholdMs must be > 0 (got ${options.thresholdMs})`);
   }
-  let expected = performance.now() + intervalMs;
+  let previous = performance.now();
   const timer = setInterval(() => {
     const now = performance.now();
-    const lag = now - expected;
-    expected = now + intervalMs;
+    const lag = now - previous - intervalMs;
+    previous = now;
     if (lag >= thresholdMs) options.onLag?.(lag);
   }, intervalMs);
   timer.unref();
@@ -59,7 +59,7 @@ export function startEventLoopLagMonitor(
 export function startEngramAccessHttpLagMonitor(): () => void {
   return startEventLoopLagMonitor({
     onLag: (lagMs) => {
-      log.warn(`event loop lag detected: ${lagMs}ms since last timer deadline`);
+      log.warn(`event loop lag detected: ${lagMs}ms beyond scheduled interval`);
     },
   });
 }

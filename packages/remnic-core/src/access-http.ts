@@ -1421,13 +1421,15 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     ) {
       this.enforceTokenOp("offline_sync_apply"); // boundary dispatch (issue #1525)
       const body = await this.readValidatedBody(req, "offlineSyncApply", OFFLINE_SYNC_APPLY_MAX_BODY_BYTES);
-      const result = await this.service.offlineSyncApply({
-        namespace: this.resolveNamespace(req, body.namespace),
-        principal: this.resolveRequestPrincipal(req),
-        changeset: body.changeset,
-        returnCurrentFiles: body.returnCurrentFiles,
-      });
-      this.recallFastPath.invalidate(); this.respondJson(res, 200, result); return;
+      const result = await this.recallFastPath.runDurableMutation(() =>
+        this.service.offlineSyncApply({
+          namespace: this.resolveNamespace(req, body.namespace),
+          principal: this.resolveRequestPrincipal(req),
+          changeset: body.changeset,
+          returnCurrentFiles: body.returnCurrentFiles,
+        }),
+      );
+      this.respondJson(res, 200, result); return;
     }
 
     if (req.method === "POST" && pathname === "/engram/v1/recall/explain") {
@@ -1569,8 +1571,9 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         );
       }
       try {
-        const summaries = await this.service.wearablesSync({ source, date, days, signal: abortSignal, forceMemories: body.forceMemories === true, ...this.wearablesScope(req, optionalQueryString(body.namespace, "namespace"), optionalQueryString(body.sessionKey, "sessionKey")) });
-        if (body.forceMemories === true) this.recallFastPath.invalidate();
+        const summaries = await this.recallFastPath.runDurableMutation(() =>
+          this.service.wearablesSync({ source, date, days, signal: abortSignal, forceMemories: body.forceMemories === true, ...this.wearablesScope(req, optionalQueryString(body.namespace, "namespace"), optionalQueryString(body.sessionKey, "sessionKey")) }),
+        );
         this.respondJson(res, 200, { summaries });
       } catch (err) {
         if (err instanceof Error && this.respondWearablesError(res, err)) return;
