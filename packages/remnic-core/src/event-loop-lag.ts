@@ -12,6 +12,8 @@
  * surrounding daemon activity when triaging.
  */
 
+import { log } from "./logger.js";
+
 export interface EventLoopLagMonitorOptions {
   /** Sample interval in ms. Defaults to 1000. */
   intervalMs?: number;
@@ -51,4 +53,13 @@ export function startEventLoopLagMonitor(
   }, intervalMs);
   timer.unref();
   return () => clearInterval(timer);
+}
+
+/** Default warn-on-second-plus-stall monitor wired from EngramAccessHttpServer. */
+export function startEngramAccessHttpLagMonitor(): () => void {
+  return startEventLoopLagMonitor({
+    onLag: (lagMs) => {
+      log.warn(`event loop lag detected: ${lagMs}ms since last timer deadline`);
+    },
+  });
 }

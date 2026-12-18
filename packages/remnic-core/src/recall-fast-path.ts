@@ -1,0 +1,128 @@
+/**
+ * Recall fast path (issue #14083): TTL-bounded in-memory cache for identical
+ * resolved /engram/v1/recall envelopes. Extracted from access-http.ts for the
+ * structural line-count ratchet (#1995).
+ */
+import type { OperationContext } from "./access-boundary.js";
+import type { RecallRequest } from "./access-schema.js";
+import type { EngramAccessService } from "./access-service.js";
+import { tokenCapabilityStore } from "./access-token-capabilities.js";
+import type { RecallDisclosure } from "./types.js";
+
+const RECALL_FAST_PATH_MAX_ENTRIES = 128;
+
+export type RecallFastPathCacheKeyParts = {
+  recallEnvelope: RecallRequest;
+  authenticatedPrincipal: string | null;
+  sourceConnector: string | null;
+};
+
+export function recallFastPathTokenCapabilitiesKey(): string {
+  const caps = tokenCapabilityStore.getStore();
+  if (caps === undefined) return "legacy-unrestricted";
+  const ops = caps.ops === undefined ? null : [...caps.ops].sort();
+  const namespaces = caps.namespaces === undefined ? null : [...caps.namespaces].sort();
+  return JSON.stringify({ version: caps.version, ops, namespaces });
+}
+
+export type RecallTransportEnvelopeOverlays = {
+  disclosure?: RecallDisclosure;
+  asOf?: string;
+  tags?: string[];
+  tagMatch?: string;
+  includeLowConfidence: boolean;
+};
+
+/** Assemble the transport recall envelope (namespace + query overlays). */
+export function buildRecallTransportEnvelope(
+  body: RecallRequest,
+  namespace: string,
+  overlays: RecallTransportEnvelopeOverlays,
+): RecallRequest {
+  const recallEnvelope: RecallRequest = { ...body, namespace };
+  if (overlays.disclosure !== undefined) recallEnvelope.disclosure = overlays.disclosure;
+  if (overlays.asOf !== undefined) recallEnvelope.asOf = overlays.asOf;
+  if (overlays.tags !== undefined) recallEnvelope.tags = overlays.tags;
+  if (overlays.tagMatch !== undefined) recallEnvelope.tagMatch = overlays.tagMatch;
+  if (overlays.includeLowConfidence) recallEnvelope.includeLowConfidence = true;
+  return recallEnvelope;
+}
+
+export function buildRecallOperationContext(
+  service: EngramAccessService,
+  authenticatedPrincipal: string | undefined,
+  sourceConnector: string | undefined,
+  abortSignal?: AbortSignal,
+): OperationContext {
+  const base = { service, authenticatedPrincipal, sourceConnector };
+  return abortSignal === undefined ? base : { ...base, abortSignal };
+}
+
+export function buildRecallFastPathCacheKey(parts: RecallFastPathCacheKeyParts): string {
+  return JSON.stringify({
+    envelope: parts.recallEnvelope,
+    authenticatedPrincipal: parts.authenticatedPrincipal,
+    sourceConnector: parts.sourceConnector,
+    tokenCapabilities: recallFastPathTokenCapabilitiesKey(),
+  });
+}
+
+export type RecallFastPathTurn = {
+  key: string;
+  generation: number;
+  cached: unknown | undefined;
+};
+
+export class RecallFastPath {
+  private cache = new Map<string, { result: unknown; expiresAtMs: number }>();
+  private generation = 0;
+  private cacheTtlMs = 2000;
+
+  applyTtlOption(recallFastPathTtlMs?: number): void {
+    if (recallFastPathTtlMs === undefined) return;
+    if (recallFastPathTtlMs <= 0) {
+      this.cacheTtlMs = Number.POSITIVE_INFINITY;
+    } else {
+      this.cacheTtlMs = recallFastPathTtlMs;
+    }
+  }
+
+  get enabled(): boolean {
+    return this.cacheTtlMs < Number.POSITIVE_INFINITY;
+  }
+
+  beginHttpTurn(parts: RecallFastPathCacheKeyParts): RecallFastPathTurn {
+    const key = buildRecallFastPathCacheKey(parts);
+    const generation = this.generation;
+    const cached = this.enabled ? this.lookup(key) : undefined;
+    return { key, generation, cached };
+  }
+
+  lookup(key: string): unknown | undefined {
+    const hit = this.cache.get(key);
+    if (!hit) return undefined;
+    if (hit.expiresAtMs <= Date.now()) return undefined;
+    return hit.result;
+  }
+
+  storeIfCurrent(key: string, result: unknown, generationAtRecallStart: number): void {
+    if (!this.enabled || this.generation !== generationAtRecallStart) return;
+    if (this.cache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) this.cache.delete(oldest);
+    }
+    this.cache.set(key, {
+      result,
+      expiresAtMs: Date.now() + this.cacheTtlMs,
+    });
+  }
+
+  invalidate(): void {
+    this.cache.clear();
+    this.generation += 1;
+  }
+
+  clear(): void {
+    this.cache.clear();
+  }
+}

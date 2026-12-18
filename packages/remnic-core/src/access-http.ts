@@ -11,7 +11,7 @@ import { log } from "./logger.js";
 import { respondBufferAdmissionError } from "./access-http-admission.js";
 import { resolveNamespaceCapabilities } from "./capabilities.js";
 import { WriteRateLimiter, type WriteRateLimitReservation } from "./write-rate-limiter.js";
-import { startEventLoopLagMonitor } from "./event-loop-lag.js";
+import { startEngramAccessHttpLagMonitor } from "./event-loop-lag.js";
 import { abortError, isAbortError } from "./abort-error.js";
 import { BriefingTimeoutError } from "./briefing-deadline.js";
 import { EngramAccessForbiddenError } from "./access-errors.js";
@@ -34,7 +34,7 @@ import { CorrectionContractError } from "./correction/correction-contract.js";
 import { respondWearablesErrorGlue } from "./wearables/http-glue.js"; import { respondMeetingsList, respondMeetingsGet, respondMeetingsBuild } from "./meetings/http-glue.js"; import { respondLocationStatus, respondLocationCheck, respondLocationSync, respondLocationBackfill, respondLocationDay } from "./location/http-glue.js"; import { respondStandup } from "./standup/http-glue.js"; import { respondDeepRecall } from "./deep-recall-http-glue.js"; import { maybeRespondRecallNavigation } from "./recall-navigation-http-glue.js"; import { maybeRespondMemoryBrowse } from "./memory-browse-http-glue.js";
 import { EngramMcpServer, MCP_SUPPORTED_PROTOCOL_VERSIONS } from "./access-mcp.js";
 import { handleMcpGetSse } from "./access-mcp-sse.js";
-import { validateRequest, type RecallRequest, type SchemaName, type SchemaTypeFor } from "./access-schema.js";
+import { validateRequest, type SchemaName, type SchemaTypeFor } from "./access-schema.js";
 import {
   OFFLINE_SYNC_APPLY_MAX_BODY_BYTES,
   OFFLINE_SYNC_FILE_CONTENT_MAX_CHUNK_BYTES,
@@ -51,7 +51,7 @@ import {
 } from "./graph-events.js";
 import { expandTildePath } from "./utils/path.js";
 import { projectTagProjectId } from "./coding/coding-namespace.js";
-import { getOperation, type OperationContext, type OperationName } from "./access-boundary.js";
+import { getOperation, type OperationName } from "./access-boundary.js";
 import { authorizationProbeNamespaces, authorizationProbeRequiresPrincipalNamespace, probeOperationAuthorization } from "./access-authorization-probe.js";
 import { resolveQueryNamespaceWritablePreflight } from "./access-namespace-preflight.js";
 import { respondAccessCapabilitiesHttp } from "./access-http-lcm-compaction.js";
@@ -80,6 +80,11 @@ import { cleanupExpiredChatSessions, enforceChatSessionNamespace } from "./chat/
 import { isDefaultReviewNamespace, listPairs, readPair } from "./contradiction/contradiction-review.js";
 import { isValidResolutionVerb, executeResolution } from "./contradiction/resolution.js";
 import { RelayMissionStoreError } from "./relay/mission.js";
+import {
+  buildRecallOperationContext,
+  buildRecallTransportEnvelope,
+  RecallFastPath,
+} from "./recall-fast-path.js";
 import { ReviewDeckAccessHttpBase } from "./review/review-deck-http-base.js";
 import { serializeInlineScriptValue } from "./inline-script.js";
 import { toDottedRemnicName } from "./access-mcp-tool-names.js";
@@ -123,9 +128,6 @@ const RELAY_ADMIN_CONSOLE_ASSETS = new Map<string, string>([
 ]);
 
 const TRUST_ZONE_RECORD_KINDS = ["memory", "artifact", "state", "trajectory", "external"] as const;
-// Recall fast path bound (issue #14083): insertion-order eviction past 128
-// entries keeps the cache small and makes repeated identical polls cheap.
-const RECALL_FAST_PATH_MAX_ENTRIES = 128;
 const TRUST_ZONE_SOURCE_CLASSES = ["tool_output", "web_content", "subagent_trace", "system_memory", "user_input", "manual"] as const;
 
 class HttpError extends Error {
@@ -346,16 +348,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
    */
   private chatTtlTimer: NodeJS.Timeout | null = null;
 
-  /**
-   * Recall fast path (issue #14083): resolved-envelope JSON -> response,
-   * with wall-clock expiry. Bounded at RECALL_FAST_PATH_MAX_ENTRIES with
-   * insertion-order eviction; cleared in `stop()`.
-   */
-  private recallFastPathCache = new Map<string, { result: unknown; expiresAtMs: number }>();
-  /** Bumped on every durable write invalidation (#14083). */
-  private recallFastPathCacheGeneration = 0;
-  /** Normalized TTL; `Infinity` means the recall fast path is off (#14083). */
-  private recallFastPathCacheTtlMs = 2000;
+  private readonly recallFastPath = new RecallFastPath();
   private lagMonitorStop: (() => void) | null = null;
 
   constructor(options: EngramAccessHttpServerOptions) {
@@ -368,14 +361,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     this.authTokensGetter = options.authTokensGetter;
     this.authTokenEntriesGetter = options.authTokenEntriesGetter;
     this.tokenPathPolicy = options.tokenPathPolicy;
-    const recallTtl = options.recallFastPathTtlMs;
-    if (recallTtl !== undefined) {
-      if (recallTtl <= 0) {
-        this.recallFastPathCacheTtlMs = Number.POSITIVE_INFINITY;
-      } else {
-        this.recallFastPathCacheTtlMs = recallTtl;
-      }
-    }
+    this.recallFastPath.applyTtlOption(options.recallFastPathTtlMs);
     this.authenticatedPrincipal = options.principal?.trim() || undefined;
     this.stopGraceMs = Number.isFinite(options.stopGraceMs) ? Math.max(0, Math.floor(options.stopGraceMs ?? 10_000)) : 10_000;
     this.maxBodyBytes = Number.isFinite(options.maxBodyBytes)
@@ -523,16 +509,8 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     // are no-ops when chat is disabled (no TTL configured).
     this.scheduleChatSessionTtlSweep();
 
-    // ── Event-loop lag monitor (issue #14083 follow-up) ──
-    // Timestamp any second-plus loop stall so background-lane starvation
-    // incidents (Dec 18: 115s/153s spikes during lcm-summarize storms)
-    // become log evidence instead of inference from recall slowness.
     this.lagMonitorStop?.();
-    this.lagMonitorStop = startEventLoopLagMonitor({
-      onLag: (lagMs) => {
-        log.warn(`event loop lag detected: ${lagMs}ms since last timer deadline`);
-      },
-    });
+    this.lagMonitorStop = startEngramAccessHttpLagMonitor();
 
     return this.status();
   }
@@ -545,11 +523,9 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       clearInterval(this.chatTtlTimer);
       this.chatTtlTimer = null;
     }
-    // Release the event-loop lag monitor and drop the fast-path cache so a
-    // stopped server holds no stale envelope entries across restarts.
     this.lagMonitorStop?.();
     this.lagMonitorStop = null;
-    this.recallFastPathCache.clear();
+    this.recallFastPath.clear();
     const server = this.server;
     this.server = null;
     this.boundPort = 0;
@@ -1090,57 +1066,29 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       if (!op) {
         throw new EngramAccessInputError("access-boundary: operation not registered: recall");
       }
-      const recallEnvelope: RecallRequest = {
-        ...body,
-        namespace: this.resolveNamespace(req, body.namespace),
-      };
-      if (disclosure !== undefined) recallEnvelope.disclosure = disclosure;
-      if (asOf !== undefined) recallEnvelope.asOf = asOf;
-      if (tags !== undefined) recallEnvelope.tags = tags;
-      if (tagMatch !== undefined) recallEnvelope.tagMatch = tagMatch;
-      if (includeLowConfidence) recallEnvelope.includeLowConfidence = true;
-      // Fast path (issue #14083): identical resolved envelopes bypass op.run
-      // so live voice turns are not queued behind background-lane SQLite.
-      if (this.recallFastPathCacheTtlMs < Number.POSITIVE_INFINITY) {
-        const key = this.recallFastPathCacheKey(req, recallEnvelope);
-        const hit = this.recallFastPathCache.get(key);
-        const now = Date.now();
-        if (hit && hit.expiresAtMs > now) {
-          this.respondJson(res, 200, hit.result);
-          return;
-        }
-      }
-      const recallRunCtx: OperationContext = abortSignal !== undefined
-        ? {
-            service: this.service,
-            authenticatedPrincipal: this.resolveRequestPrincipal(req),
-            sourceConnector: this.resolveConnector(req),
-            abortSignal,
-          }
-        : {
-            service: this.service,
-            authenticatedPrincipal: this.resolveRequestPrincipal(req),
-            sourceConnector: this.resolveConnector(req),
-          };
-      const recallCacheGeneration = this.recallFastPathCacheGeneration;
+      const principal = this.resolveRequestPrincipal(req);
+      const connector = this.resolveConnector(req);
+      const recallEnvelope = buildRecallTransportEnvelope(body, this.resolveNamespace(req, body.namespace), {
+        disclosure,
+        asOf,
+        tags,
+        tagMatch,
+        includeLowConfidence,
+      });
+      const fastTurn = this.recallFastPath.beginHttpTurn({
+        recallEnvelope,
+        authenticatedPrincipal: principal ?? null,
+        sourceConnector: connector ?? null,
+      });
+      if (fastTurn.cached !== undefined) return void this.respondJson(res, 200, fastTurn.cached);
       // SAFETY: the registered recall handler returns { result: EngramAccessRecallResponse }.
-      const output = (await op.run(recallEnvelope, recallRunCtx)) as {
+      const output = (await op.run(
+        recallEnvelope,
+        buildRecallOperationContext(this.service, principal, connector, abortSignal),
+      )) as {
         result: EngramAccessRecallResponse;
       };
-      if (
-        this.recallFastPathCacheTtlMs < Number.POSITIVE_INFINITY &&
-        this.recallFastPathCacheGeneration === recallCacheGeneration
-      ) {
-        const key = this.recallFastPathCacheKey(req, recallEnvelope);
-        if (this.recallFastPathCache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
-          const oldest = this.recallFastPathCache.keys().next().value;
-          if (oldest !== undefined) this.recallFastPathCache.delete(oldest);
-        }
-        this.recallFastPathCache.set(key, {
-          result: output.result,
-          expiresAtMs: Date.now() + this.recallFastPathCacheTtlMs,
-        });
-      }
+      this.recallFastPath.storeIfCurrent(fastTurn.key, output.result, fastTurn.generation);
       this.respondJson(res, 200, output.result);
       return;
     }
@@ -2844,7 +2792,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
             authenticatedPrincipal: this.resolveRequestPrincipal(req),
             sourceConnector: this.resolveConnector(req),
           })) as { result: unknown };
-          this.invalidateRecallFastPath();
+          this.recallFastPath.invalidate();
           this.respondJson(res, 200, output.result);
           return;
         }
@@ -2856,7 +2804,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           authenticatedPrincipal: this.resolveRequestPrincipal(req),
           sourceConnector: this.resolveConnector(req),
         })) as { result: unknown };
-        this.invalidateRecallFastPath();
+        this.recallFastPath.invalidate();
         this.respondJson(res, 200, output.result);
         return;
       }
@@ -4032,7 +3980,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     } else {
       this.writeLimiter.record(this.principalForRateLimit(req));
     }
-    this.invalidateRecallFastPath();
+    this.recallFastPath.invalidate();
   }
 
   /** Release an uncommitted reservation after a rejection, failure, or exempt outcome. */
@@ -4062,31 +4010,6 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
 
   private shouldCountWriteRateLimit(response: { dryRun?: boolean; idempotencyReplay?: boolean }): boolean {
     return response.dryRun !== true && response.idempotencyReplay !== true;
-  }
-
-  /** Drop cached recall results after durable mutations (issue #14083). */
-  private invalidateRecallFastPath(): void {
-    this.recallFastPathCache.clear();
-    this.recallFastPathCacheGeneration += 1;
-  }
-
-  /** Stable serialization of the presenting token's capability record. */
-  private recallFastPathTokenCapabilitiesKey(): string {
-    const caps = tokenCapabilityStore.getStore();
-    if (caps === undefined) return "legacy-unrestricted";
-    const ops = caps.ops === undefined ? null : [...caps.ops].sort();
-    const namespaces = caps.namespaces === undefined ? null : [...caps.namespaces].sort();
-    return JSON.stringify({ version: caps.version, ops, namespaces });
-  }
-
-  /** Cache key: envelope, caller identity, and token namespace/op permissions. */
-  private recallFastPathCacheKey(req: IncomingMessage, recallEnvelope: RecallRequest): string {
-    return JSON.stringify({
-      envelope: recallEnvelope,
-      authenticatedPrincipal: this.resolveRequestPrincipal(req) ?? null,
-      sourceConnector: this.resolveConnector(req) ?? null,
-      tokenCapabilities: this.recallFastPathTokenCapabilitiesKey(),
-    });
   }
 
   /** Map wearables validation errors to 400 (body lives in wearables/http-glue.ts). */
