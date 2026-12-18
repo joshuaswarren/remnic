@@ -1112,8 +1112,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         authenticatedPrincipal: this.resolveRequestPrincipal(req),
         remote: true,
       });
-      this.respondJson(res, 200, { ok: true });
-      return;
+      this.recallFastPath.invalidate(); this.respondJson(res, 200, { ok: true }); return;
     }
 
     if (
@@ -1383,8 +1382,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         baseSha256: this.readOptionalHeader(req, "x-remnic-base-sha256"),
         content,
       });
-      this.respondJson(res, 200, result);
-      return;
+      this.recallFastPath.invalidate(); this.respondJson(res, 200, result); return;
     }
 
 
@@ -1426,8 +1424,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         changeset: body.changeset,
         returnCurrentFiles: body.returnCurrentFiles,
       });
-      this.respondJson(res, 200, result);
-      return;
+      this.recallFastPath.invalidate(); this.respondJson(res, 200, result); return;
     }
 
     if (req.method === "POST" && pathname === "/engram/v1/recall/explain") {
@@ -1570,6 +1567,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       }
       try {
         const summaries = await this.service.wearablesSync({ source, date, days, signal: abortSignal, forceMemories: body.forceMemories === true, ...this.wearablesScope(req, optionalQueryString(body.namespace, "namespace"), optionalQueryString(body.sessionKey, "sessionKey")) });
+        if (body.forceMemories === true) this.recallFastPath.invalidate();
         this.respondJson(res, 200, { summaries });
       } catch (err) {
         if (err instanceof Error && this.respondWearablesError(res, err)) return;
@@ -2459,8 +2457,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           // #1522: catalog touch handled at the storage chokepoint.
         },
       });
-      this.respondJson(res, 200, result);
-      return;
+      this.recallFastPath.invalidate(); this.respondJson(res, 200, result); return;
     }
 
     // Graph snapshot (issue #691 PR 2/5) — read-only adjacency view used by
@@ -2792,9 +2789,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
             authenticatedPrincipal: this.resolveRequestPrincipal(req),
             sourceConnector: this.resolveConnector(req),
           })) as { result: unknown };
-          this.recallFastPath.invalidate();
-          this.respondJson(res, 200, output.result);
-          return;
+          this.recallFastPath.invalidate(); this.respondJson(res, 200, output.result); return;
         }
         const op = getOperation("peer_delete"); // boundary dispatch (issue #1525)
         if (!op) throw new EngramAccessInputError("access-boundary: operation not registered: peer_delete");
@@ -2804,9 +2799,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           authenticatedPrincipal: this.resolveRequestPrincipal(req),
           sourceConnector: this.resolveConnector(req),
         })) as { result: unknown };
-        this.recallFastPath.invalidate();
-        this.respondJson(res, 200, output.result);
-        return;
+        this.recallFastPath.invalidate(); this.respondJson(res, 200, output.result); return;
       }
 
       this.respondJson(res, 405, { error: "method_not_allowed", code: "method_not_allowed" });
@@ -3298,6 +3291,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
             writeRateLimitRecorded = true;
             supportPassportQuota?.commit();
             supportPassportQuota = undefined;
+            this.recallFastPath.invalidate();
           }
       : undefined;
     if (isMcpWrite && !observeSelfEnforcesQuota) {
@@ -3383,6 +3377,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         if (supportPassportQuota) {
           supportPassportQuota.commit();
           supportPassportQuota = undefined;
+          this.recallFastPath.invalidate();
         } else {
           this.recordWriteRateLimitHit(req);
         }

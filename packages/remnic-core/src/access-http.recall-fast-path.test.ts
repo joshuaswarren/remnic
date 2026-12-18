@@ -32,7 +32,10 @@ import {
 type RecallPostBody = Pick<RecallRequest, "query"> & Partial<Pick<RecallRequest, "namespace">>;
 
 type RecallFastPathServiceExtras = Partial<
-  Pick<EngramAccessService, "memoryStore" | "observe" | "peerDelete" | "peerForget">
+  Pick<
+    EngramAccessService,
+    "memoryStore" | "observe" | "peerDelete" | "peerForget" | "setCodingContext"
+  >
 >;
 
 type RecallHttpJson = EngramAccessRecallResponse | { error: string; code: string; message?: string };
@@ -113,6 +116,7 @@ function recallFastPathStub(
   if (extras.observe !== undefined) service.observe = extras.observe;
   if (extras.peerDelete !== undefined) service.peerDelete = extras.peerDelete;
   if (extras.peerForget !== undefined) service.peerForget = extras.peerForget;
+  if (extras.setCodingContext !== undefined) service.setCodingContext = extras.setCodingContext;
   return { service, calls: () => recallCalls };
 }
 
@@ -329,6 +333,34 @@ test("#14083: durable memory write invalidates recall fast path", async () => {
     assert.equal(write.status, 201);
     await postRecall(status.port, body);
     assert.equal(calls(), 2, "recall after durable write must miss the fast path");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: setCodingContext invalidates recall fast path", async () => {
+  const { server, calls } = makeServer(
+    async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }),
+    {},
+    { setCodingContext: () => {} },
+  );
+  const status = await server.start();
+  try {
+    const body = { query: "invalidate-after-coding-context" };
+    await postRecall(status.port, body);
+    await postRecall(status.port, body);
+    assert.equal(calls(), 1, "repeat recall must hit the fast path before context change");
+    const setCtx = await fetch(`http://127.0.0.1:${status.port}/engram/v1/coding-context`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer test-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ sessionKey: "voice", projectTag: "remnic" }),
+    });
+    assert.equal(setCtx.status, 200);
+    await postRecall(status.port, body);
+    assert.equal(calls(), 2, "recall after setCodingContext must miss the fast path");
   } finally {
     await server.stop();
   }
