@@ -49,11 +49,12 @@ async function postRecall(
   port: number,
   body: Record<string, unknown>,
   extraHeaders: Record<string, string> = {},
+  bearerToken = "test-token",
 ): Promise<{ status: number; json: unknown }> {
   const response = await fetch(`http://127.0.0.1:${port}/engram/v1/recall`, {
     method: "POST",
     headers: {
-      authorization: "Bearer test-token",
+      authorization: `Bearer ${bearerToken}`,
       "content-type": "application/json",
       ...extraHeaders,
     },
@@ -262,6 +263,156 @@ test("#14083: durable memory write invalidates recall fast path", async () => {
     assert.equal(write.status, 201);
     await postRecall(status.port, body);
     assert.equal(calls(), 2, "recall after durable write must miss the fast path");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: namespace-scoped bearer tokens do not share recall fast-path entries", async () => {
+  const { server, calls } = makeServer(
+    async () => ({
+      context: "",
+      count: 1,
+      memoryIds: ["m1"],
+      results: [{ memoryId: "m1", content: "ns_a only" }],
+    }),
+    {
+      authToken: undefined,
+      authTokenEntriesGetter: () => [
+        { token: "tok-a", capabilities: { version: 1, namespaces: ["ns_a"] } },
+        { token: "tok-b", capabilities: { version: 1, namespaces: ["ns_b"] } },
+      ],
+    },
+  );
+  const status = await server.start();
+  try {
+    const body = { query: "scoped probe", namespace: "ns_a" };
+    const allowed = await postRecall(status.port, body, {}, "tok-a");
+    assert.equal(allowed.status, 200);
+    const denied = await postRecall(status.port, body, {}, "tok-b");
+    assert.equal(denied.status, 403);
+    assert.equal(calls(), 1, "forbidden recall must not reuse another token's cached envelope");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: observe invalidates recall fast path", async () => {
+  const { server, calls } = makeServer(
+    async () => ({
+      context: "",
+      count: 0,
+      memoryIds: [],
+      results: [],
+    }),
+    {},
+    {
+      observe: async () => ({ sessionKey: "observe-session" }),
+    },
+  );
+  const status = await server.start();
+  try {
+    const recallBody = { query: "after observe" };
+    await postRecall(status.port, recallBody);
+    await postRecall(status.port, recallBody);
+    assert.equal(calls(), 1);
+    const observe = await fetch(`http://127.0.0.1:${status.port}/engram/v1/observe`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer test-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionKey: "observe-session",
+        messages: [{ role: "user", content: "new fact" }],
+        idempotencyKey: "recall-fast-path-observe-invalidate",
+      }),
+    });
+    assert.equal(observe.status, 202);
+    await postRecall(status.port, recallBody);
+    assert.equal(calls(), 2, "recall after observe must miss the fast path");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: peer delete invalidates recall fast path", async () => {
+  const { server, calls } = makeServer(
+    async () => ({
+      context: "",
+      count: 0,
+      memoryIds: [],
+      results: [],
+    }),
+    {
+      authToken: undefined,
+      authTokenEntriesGetter: () => [
+        {
+          token: "test-token",
+          capabilities: { version: 1, ops: ["recall", "peer_delete"] },
+        },
+      ],
+    },
+    {
+      peerDelete: async () => ({ ok: true, deleted: true }),
+    },
+  );
+  const status = await server.start();
+  try {
+    const recallBody = { query: "after peer delete" };
+    await postRecall(status.port, recallBody);
+    await postRecall(status.port, recallBody);
+    assert.equal(calls(), 1);
+    const del = await fetch(`http://127.0.0.1:${status.port}/engram/v1/peers/p1`, {
+      method: "DELETE",
+      headers: { authorization: "Bearer test-token" },
+    });
+    assert.equal(del.status, 200);
+    await postRecall(status.port, recallBody);
+    assert.equal(calls(), 2, "recall after peer delete must miss the fast path");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: peer forget invalidates recall fast path", async () => {
+  const { server, calls } = makeServer(
+    async () => ({
+      context: "",
+      count: 0,
+      memoryIds: [],
+      results: [],
+    }),
+    {
+      authToken: undefined,
+      authTokenEntriesGetter: () => [
+        {
+          token: "test-token",
+          capabilities: { version: 1, ops: ["recall", "peer_forget"] },
+        },
+      ],
+    },
+    {
+      peerForget: async () => ({ ok: true }),
+    },
+  );
+  const status = await server.start();
+  try {
+    const recallBody = { query: "after peer forget" };
+    await postRecall(status.port, recallBody);
+    await postRecall(status.port, recallBody);
+    assert.equal(calls(), 1);
+    const forget = await fetch(`http://127.0.0.1:${status.port}/engram/v1/peers/p2?forget=true`, {
+      method: "DELETE",
+      headers: {
+        authorization: "Bearer test-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ confirm: "yes" }),
+    });
+    assert.equal(forget.status, 200);
+    await postRecall(status.port, recallBody);
+    assert.equal(calls(), 2, "recall after peer forget must miss the fast path");
   } finally {
     await server.stop();
   }

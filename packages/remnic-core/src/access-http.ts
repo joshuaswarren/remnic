@@ -2825,6 +2825,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
             authenticatedPrincipal: this.resolveRequestPrincipal(req),
             sourceConnector: this.resolveConnector(req),
           })) as { result: unknown };
+          this.invalidateRecallFastPath();
           this.respondJson(res, 200, output.result);
           return;
         }
@@ -2836,6 +2837,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           authenticatedPrincipal: this.resolveRequestPrincipal(req),
           sourceConnector: this.resolveConnector(req),
         })) as { result: unknown };
+        this.invalidateRecallFastPath();
         this.respondJson(res, 200, output.result);
         return;
       }
@@ -4011,8 +4013,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     } else {
       this.writeLimiter.record(this.principalForRateLimit(req));
     }
-    // Recall is read-only but must reflect durable writes (#14083 / review).
-    this.recallFastPathCache.clear();
+    this.invalidateRecallFastPath();
   }
 
   /** Release an uncommitted reservation after a rejection, failure, or exempt outcome. */
@@ -4044,12 +4045,27 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     return response.dryRun !== true && response.idempotencyReplay !== true;
   }
 
-  /** Cache key: resolved envelope plus caller identity (principal + connector). */
+  /** Drop cached recall results after durable mutations (issue #14083). */
+  private invalidateRecallFastPath(): void {
+    this.recallFastPathCache.clear();
+  }
+
+  /** Stable serialization of the presenting token's capability record. */
+  private recallFastPathTokenCapabilitiesKey(): string {
+    const caps = tokenCapabilityStore.getStore();
+    if (caps === undefined) return "legacy-unrestricted";
+    const ops = caps.ops === undefined ? null : [...caps.ops].sort();
+    const namespaces = caps.namespaces === undefined ? null : [...caps.namespaces].sort();
+    return JSON.stringify({ version: caps.version, ops, namespaces });
+  }
+
+  /** Cache key: envelope, caller identity, and token namespace/op permissions. */
   private recallFastPathCacheKey(req: IncomingMessage, recallEnvelope: unknown): string {
     return JSON.stringify({
       envelope: recallEnvelope,
       authenticatedPrincipal: this.resolveRequestPrincipal(req) ?? null,
       sourceConnector: this.resolveConnector(req) ?? null,
+      tokenCapabilities: this.recallFastPathTokenCapabilitiesKey(),
     });
   }
 
