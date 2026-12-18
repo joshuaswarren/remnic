@@ -441,7 +441,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
    */
   const hydrateOrDrop = async (memoryId: string): Promise<void> => {
     const memory = await guarded(deps.loadMemory(memoryId));
-    if (!memory || !memory.active) {
+    if (!memory?.active) {
       workingSet.delete(memoryId);
       contentCache.delete(memoryId);
       return;
@@ -598,7 +598,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
           const memory = await guarded(deps.loadMemory(memoryId));
           // Only active memories enter the working set (§41); a null read
           // (foreign namespace, §30) skips the same way.
-          if (!memory || !memory.active) continue;
+          if (!memory?.active) continue;
           workingSet.set(memoryId, {
             memoryId,
             content: memory.content,

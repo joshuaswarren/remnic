@@ -156,7 +156,7 @@ export function reciprocalRankFusion(rankLists: readonly string[][], k = RRF_K):
 export function applyTtcScoring(options: {
   query: string;
   entries: readonly DeepRecallEntry[];
-  levelSnapshots: readonly ReadonlyMap<string, number>;
+  levelSnapshots: readonly ReadonlyMap<string, number>[];
   tau?: number;
 }): DeepRecallEntry[] {
   const baseline = new Map(options.entries.map((entry) => [entry.memoryId, entry.score]));
