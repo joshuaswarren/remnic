@@ -34,7 +34,7 @@ import { CorrectionContractError } from "./correction/correction-contract.js";
 import { respondWearablesErrorGlue } from "./wearables/http-glue.js"; import { respondMeetingsList, respondMeetingsGet, respondMeetingsBuild } from "./meetings/http-glue.js"; import { respondLocationStatus, respondLocationCheck, respondLocationSync, respondLocationBackfill, respondLocationDay } from "./location/http-glue.js"; import { respondStandup } from "./standup/http-glue.js"; import { respondDeepRecall } from "./deep-recall-http-glue.js"; import { maybeRespondRecallNavigation } from "./recall-navigation-http-glue.js"; import { maybeRespondMemoryBrowse } from "./memory-browse-http-glue.js";
 import { EngramMcpServer, MCP_SUPPORTED_PROTOCOL_VERSIONS } from "./access-mcp.js";
 import { handleMcpGetSse } from "./access-mcp-sse.js";
-import { validateRequest, type SchemaName, type SchemaTypeFor } from "./access-schema.js";
+import { validateRequest, type RecallRequest, type SchemaName, type SchemaTypeFor } from "./access-schema.js";
 import {
   OFFLINE_SYNC_APPLY_MAX_BODY_BYTES,
   OFFLINE_SYNC_FILE_CONTENT_MAX_CHUNK_BYTES,
@@ -1085,7 +1085,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       if (!op) {
         throw new EngramAccessInputError("access-boundary: operation not registered: recall");
       }
-      const recallEnvelope = {
+      const recallEnvelope: RecallRequest = {
         ...body,
         namespace: this.resolveNamespace(req, body.namespace),
         ...(disclosure !== undefined ? { disclosure } : {}),
@@ -1605,7 +1605,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         const summaries = await this.service.wearablesSync({ source, date, days, signal: abortSignal, forceMemories: body.forceMemories === true, ...this.wearablesScope(req, optionalQueryString(body.namespace, "namespace"), optionalQueryString(body.sessionKey, "sessionKey")) });
         this.respondJson(res, 200, { summaries });
       } catch (err) {
-        if (this.respondWearablesError(res, err)) return;
+        if (err instanceof Error && this.respondWearablesError(res, err)) return;
         throw err;
       }
       return;
@@ -1627,7 +1627,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         const transcripts = await this.service.wearablesTranscriptDay({ date, source: sourceParam && sourceParam.length > 0 ? sourceParam : undefined, ...this.wearablesScope(req, parsed.searchParams.get("namespace") ?? undefined, parsed.searchParams.get("sessionKey") ?? undefined) });
         this.respondJson(res, 200, { transcripts });
       } catch (err) {
-        if (this.respondWearablesError(res, err)) return;
+        if (err instanceof Error && this.respondWearablesError(res, err)) return;
         throw err;
       }
       return;
@@ -1649,7 +1649,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         const results = await this.service.wearablesTranscriptSearch({ query: queryParam, source: nonEmptyQueryParam(parsed.searchParams.get("source")), from: nonEmptyQueryParam(parsed.searchParams.get("from")), to: nonEmptyQueryParam(parsed.searchParams.get("to")), limit: positiveIntQueryParam(parsed.searchParams.get("limit"), "limit"), ...this.wearablesScope(req, parsed.searchParams.get("namespace") ?? undefined, parsed.searchParams.get("sessionKey") ?? undefined) });
         this.respondJson(res, 200, { results });
       } catch (err) {
-        if (this.respondWearablesError(res, err)) return;
+        if (err instanceof Error && this.respondWearablesError(res, err)) return;
         throw err;
       }
       return;
@@ -1664,7 +1664,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         const memories = await this.service.wearablesTranscriptMemories({ source: nonEmptyQueryParam(parsed.searchParams.get("source")), date: nonEmptyQueryParam(parsed.searchParams.get("date")), limit: positiveIntQueryParam(parsed.searchParams.get("limit"), "limit"), ...this.wearablesScope(req, parsed.searchParams.get("namespace") ?? undefined, parsed.searchParams.get("sessionKey") ?? undefined) });
         this.respondJson(res, 200, { memories });
       } catch (err) {
-        if (this.respondWearablesError(res, err)) return;
+        if (err instanceof Error && this.respondWearablesError(res, err)) return;
         throw err;
       }
       return;
@@ -4060,7 +4060,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   }
 
   /** Cache key: envelope, caller identity, and token namespace/op permissions. */
-  private recallFastPathCacheKey(req: IncomingMessage, recallEnvelope: unknown): string {
+  private recallFastPathCacheKey(req: IncomingMessage, recallEnvelope: RecallRequest): string {
     return JSON.stringify({
       envelope: recallEnvelope,
       authenticatedPrincipal: this.resolveRequestPrincipal(req) ?? null,
@@ -4070,7 +4070,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   }
 
   /** Map wearables validation errors to 400 (body lives in wearables/http-glue.ts). */
-  private respondWearablesError(res: ServerResponse, err: unknown): boolean {
+  private respondWearablesError(res: ServerResponse, err: Error): boolean {
     return respondWearablesErrorGlue(this.respondJson.bind(this), res, err);
   }
 }
