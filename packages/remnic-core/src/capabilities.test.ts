@@ -1098,6 +1098,7 @@ const CONSOLIDATION_FIELD_TO_FLAG = {
   patternReinforcement: "patternReinforcementEnabled",
   continuityAudit: "continuityAuditEnabled",
   graphEdgeDecay: "graphEdgeDecayEnabled",
+  consolidationEnabled: "consolidationEnabled",
 } satisfies Record<keyof ConsolidationCapabilitySet, string>;
 
 const CONSOLIDATION_FIELDS = Object.keys(CONSOLIDATION_FIELD_TO_FLAG) as Array<keyof ConsolidationCapabilitySet>;

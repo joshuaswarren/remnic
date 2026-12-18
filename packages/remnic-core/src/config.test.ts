@@ -2785,6 +2785,23 @@ test("parseConfig validates converge conflict policy and defaults to newest-wins
     /converge contains unknown key "conflictPolciy"/,
   );
 });
+
+test("parseConfig enables consolidation by default and lets a replica opt out", () => {
+  // #3833: a failover replica must not run the retention pass, so the default
+  // stays on for every existing daemon and only an explicit false turns it off.
+  assert.equal(parseConfig({}).consolidationEnabled, true);
+  assert.equal(parseConfig({ consolidationEnabled: false }).consolidationEnabled, false);
+  assert.equal(parseConfig({ consolidationEnabled: true }).consolidationEnabled, true);
+  // A replica configured from JSON or env must not stay a primary because the
+  // value arrived as a string.
+  for (const value of ["false", "0", "no", "off"]) {
+    assert.equal(parseConfig({ consolidationEnabled: value }).consolidationEnabled, false, String(value));
+  }
+  assert.throws(
+    () => parseConfig({ consolidationEnabled: "maybe" }),
+    /consolidationEnabled must be a boolean-like value/
+  );
+});
 test("parseConfig parses contradictionLocalization defaults, string booleans, and integer caps", () => {
   const defaults = parseConfig({}).contradictionLocalization;
   assert.deepEqual(defaults, {

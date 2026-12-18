@@ -706,10 +706,14 @@ export class ConsolidationRunCoordinator {
       }
     }
 
+    // Retention deletes are the primary's decision: on a failover replica
+    // (`consolidationEnabled: false`) an expired commitment or fact stays until
+    // the primary removes it and converge carries the deletion over (#3833).
+    const retentionDeletesEnabled = resolveConsolidationCapabilities(config).consolidationEnabled !== false;
     // Clean expired commitments
-    const deletedCommitments = await storage.cleanExpiredCommitments(
-      config.commitmentDecayDays,
-    );
+    const deletedCommitments = retentionDeletesEnabled
+      ? await storage.cleanExpiredCommitments(config.commitmentDecayDays)
+      : [];
     if (deletedCommitments.length > 0) {
       memoryItemMutated = true;
       log.info(`cleaned ${deletedCommitments.length} expired commitments`);
@@ -734,7 +738,10 @@ export class ConsolidationRunCoordinator {
         const lifecycle = await applyCommitmentLedgerLifecycle({
           memoryDir: config.memoryDir,
           commitmentLedgerDir: config.commitmentLedgerDir,
+          // The open -> expired transition is not a delete and ran on every
+          // daemon before the gate existed; only the decay unlink follows it.
           enabled: true,
+          deletesEnabled: retentionDeletesEnabled,
           decayDays: config.commitmentDecayDays,
         });
         if (
@@ -752,7 +759,7 @@ export class ConsolidationRunCoordinator {
     }
 
     // Clean memories past their TTL (speculative memories auto-expire)
-    const deletedTTL = await storage.cleanExpiredTTL();
+    const deletedTTL = retentionDeletesEnabled ? await storage.cleanExpiredTTL() : [];
     if (deletedTTL.length > 0) {
       memoryItemMutated = true;
       log.info(`cleaned ${deletedTTL.length} TTL-expired memories`);
