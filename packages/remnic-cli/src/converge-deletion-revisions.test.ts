@@ -132,6 +132,24 @@ test("readLocalDeletionRevisions holds the local file to the storage reader's en
   }
 });
 
+test("readLocalDeletionRevisions rejects an entry with an extra or a missing key", async () => {
+  // The storage reader rejects these entries; the shared parser alone would
+  // project the first onto {path, mtimeMs} and keep it as deletion evidence.
+  const entries: string[] = [
+    JSON.stringify({ path: "facts/a.md", mtimeMs: 1, extra: true }),
+    JSON.stringify({ path: "facts/a.md" }),
+    JSON.stringify({ mtimeMs: 1 }),
+    JSON.stringify("facts/a.md"),
+  ];
+  for (const entry of entries) {
+    await withRoot(async (rootDir) => {
+      await assert.rejects(readLocalDeletionRevisions(rootDir), /deletion revision metadata is invalid/, entry);
+    }, `{"version":1,"deletions":[${entry}]}`);
+  }
+  // The peer parser keeps accepting an extra field, as before.
+  assert.deepEqual(parseDeletionRevision({ path: "facts/a.md", mtimeMs: 1, extra: true }), { path: "facts/a.md", mtimeMs: 1 });
+});
+
 test("readLocalDeletionRevisions rejects two spellings of one path identity", async () => {
   await withRoot(
     async (rootDir) => {

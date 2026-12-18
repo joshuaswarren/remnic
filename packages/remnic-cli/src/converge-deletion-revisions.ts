@@ -108,6 +108,13 @@ export async function readLocalDeletionRevisions(rootDir: string): Promise<Map<s
   ) {
     throw new Error("deletion revision metadata is invalid");
   }
+  // The storage reader takes an entry with exactly `mtimeMs` and `path`; the
+  // shared entry parser would drop an extra key, so check the raw keys first.
+  for (const rawEntry of document.deletions) {
+    if (!isJsonObject(rawEntry) || Object.keys(rawEntry).sort().join(",") !== "mtimeMs,path") {
+      throw new Error("deletion revision metadata is invalid: an entry must carry exactly path and mtimeMs");
+    }
+  }
   // Two spellings that fold to one identity (NFC, case) are one path, so a
   // file holding both is corrupt, exactly as the storage reader treats it.
   const identities = new Set<string>();
