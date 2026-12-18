@@ -5,7 +5,6 @@ import {
   CONVERGE_CONFLICT_POLICIES,
   DEFAULT_CONVERGE_CONFLICT_POLICY,
   OFFLINE_SYNC_FILE_CONTENT_TRANSFER_CHUNK_BYTES,
-  type OfflineSyncFileDeleteTarget,
   type PluginConfig,
   type ResolveSecretRefFn,
   applyOfflineSyncFileContentChunk,
@@ -792,11 +791,7 @@ export async function executeConvergeApply(options: ConvergeApplyOptions = {}): 
           try {
             const io = await openStorageIo(rootDir);
             const filePath = path.join(rootDir, localPath);
-            // The plan carries the deleting side's recorded time; keeping it lets this
-            // daemon relay the deletion to a third copy that still holds the base digest.
-            const target: OfflineSyncFileDeleteTarget = { root: rootDir, path: localPath, filePath };
-            if (entry.deletionMtimeMs !== undefined) target.mtimeMs = entry.deletionMtimeMs;
-            await deleteConvergeFile(io, target, entry.localSha256);
+            await deleteConvergeFile(io, { root: rootDir, path: localPath, filePath }, entry.localSha256, entry.deletionMtimeMs);
             deleted = true;
           } catch {
             deleted = false;
