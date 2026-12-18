@@ -1097,7 +1097,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       // Fast path (issue #14083): identical resolved envelopes bypass op.run
       // so live voice turns are not queued behind background-lane SQLite.
       if (this.recallFastPathTtlMs < Number.POSITIVE_INFINITY) {
-        const key = JSON.stringify(recallEnvelope);
+        const key = this.recallFastPathCacheKey(req, recallEnvelope);
         const hit = this.recallFastPathCache.get(key);
         const now = Date.now();
         if (hit && hit.expiresAtMs > now) {
@@ -1112,7 +1112,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         ...(abortSignal ? { abortSignal } : {}),
       })) as { result: EngramAccessRecallResponse };
       if (this.recallFastPathTtlMs < Number.POSITIVE_INFINITY) {
-        const key = JSON.stringify(recallEnvelope);
+        const key = this.recallFastPathCacheKey(req, recallEnvelope);
         if (this.recallFastPathCache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
           const oldest = this.recallFastPathCache.keys().next().value;
           if (oldest !== undefined) this.recallFastPathCache.delete(oldest);
@@ -4008,9 +4008,11 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     if (pending && req) {
       this.pendingWriteQuotas.delete(req);
       pending.commit();
-      return;
+    } else {
+      this.writeLimiter.record(this.principalForRateLimit(req));
     }
-    this.writeLimiter.record(this.principalForRateLimit(req));
+    // Recall is read-only but must reflect durable writes (#14083 / review).
+    this.recallFastPathCache.clear();
   }
 
   /** Release an uncommitted reservation after a rejection, failure, or exempt outcome. */
@@ -4040,6 +4042,15 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
 
   private shouldCountWriteRateLimit(response: { dryRun?: boolean; idempotencyReplay?: boolean }): boolean {
     return response.dryRun !== true && response.idempotencyReplay !== true;
+  }
+
+  /** Cache key: resolved envelope plus caller identity (principal + connector). */
+  private recallFastPathCacheKey(req: IncomingMessage, recallEnvelope: unknown): string {
+    return JSON.stringify({
+      envelope: recallEnvelope,
+      authenticatedPrincipal: this.resolveRequestPrincipal(req) ?? null,
+      sourceConnector: this.resolveConnector(req) ?? null,
+    });
   }
 
   /** Map wearables validation errors to 400 (body lives in wearables/http-glue.ts). */

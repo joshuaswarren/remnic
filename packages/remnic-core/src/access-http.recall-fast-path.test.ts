@@ -25,6 +25,7 @@ import type { EngramAccessService } from "./access-service.js";
 function makeServer(
   recallImpl: () => Promise<unknown>,
   options: Partial<ConstructorParameters<typeof EngramAccessHttpServer>[0]> = {},
+  serviceExtras: Record<string, unknown> = {},
 ) {
   let recallCalls = 0;
   const service = {
@@ -32,6 +33,7 @@ function makeServer(
       recallCalls += 1;
       return recallImpl();
     },
+    ...serviceExtras,
   } as unknown as EngramAccessService;
   const server = new EngramAccessHttpServer({
     service,
@@ -46,12 +48,14 @@ function makeServer(
 async function postRecall(
   port: number,
   body: Record<string, unknown>,
+  extraHeaders: Record<string, string> = {},
 ): Promise<{ status: number; json: unknown }> {
   const response = await fetch(`http://127.0.0.1:${port}/engram/v1/recall`, {
     method: "POST",
     headers: {
       authorization: "Bearer test-token",
       "content-type": "application/json",
+      ...extraHeaders,
     },
     body: JSON.stringify(body),
   });
@@ -189,6 +193,75 @@ test("#14083: recallFastPathTtlMs <= 0 disables the fast path", async () => {
     await postRecall(status.port, body);
     await postRecall(status.port, body);
     assert.equal(calls(), 2, "disabled fast path must always re-enter the service");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: fast path does not serve one principal's recall to another", async () => {
+  let recallGeneration = 0;
+  const { server, calls } = makeServer(async () => {
+    recallGeneration += 1;
+    return {
+      context: "",
+      count: 1,
+      memoryIds: [`m${recallGeneration}`],
+      results: [{ memoryId: `m${recallGeneration}`, content: `principal-payload-${recallGeneration}` }],
+    };
+  }, { trustPrincipalHeader: true });
+  const status = await server.start();
+  try {
+    const body = { query: "shared envelope" };
+    const alice = await postRecall(status.port, body, { "x-engram-principal": "alice" });
+    const bob = await postRecall(status.port, body, { "x-engram-principal": "bob" });
+    assert.equal(alice.status, 200);
+    assert.equal(bob.status, 200);
+    assert.equal(calls(), 2, "each principal must get an independent recall");
+    assert.notDeepEqual(bob.json, alice.json, "must not cross-serve cached principal results");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: durable memory write invalidates recall fast path", async () => {
+  const { server, calls } = makeServer(
+    async () => ({
+      context: "",
+      count: 0,
+      memoryIds: [],
+      results: [],
+    }),
+    {},
+    {
+      memoryStore: async () => ({
+        schemaVersion: 1,
+        operation: "memory_store",
+        dryRun: false,
+        status: "stored",
+      }),
+    },
+  );
+  const status = await server.start();
+  try {
+    const body = { query: "invalidate-after-write" };
+    await postRecall(status.port, body);
+    await postRecall(status.port, body);
+    assert.equal(calls(), 1, "repeat recall must hit the fast path before a write");
+    const write = await fetch(`http://127.0.0.1:${status.port}/engram/v1/memories`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer test-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        content: "fast-path invalidation probe",
+        schemaVersion: 1,
+        idempotencyKey: "recall-fast-path-invalidate",
+      }),
+    });
+    assert.equal(write.status, 201);
+    await postRecall(status.port, body);
+    assert.equal(calls(), 2, "recall after durable write must miss the fast path");
   } finally {
     await server.stop();
   }
