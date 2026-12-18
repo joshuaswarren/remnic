@@ -307,6 +307,7 @@ export async function computeConvergePlan(
           localMap.set(rootInfo.namespace, census.files);
           localManifests.set(rootInfo.namespace, census.manifest);
           localTombstones.set(rootInfo.namespace, census.tombstones);
+          localDeletionMtimeMs.set(rootInfo.namespace, census.deletions);
         } catch (error) {
           excludeNamespaceGroup(excluded, rootInfo.namespaces, "local", error, options.signal, dropPlannedNamespace);
         }
@@ -362,6 +363,7 @@ export async function computeConvergePlan(
           peerMap.set(ns, census.manifest.files);
           peerManifests.set(ns, census.manifest);
           peerTombstones.set(ns, census.tombstones);
+          peerDeletionMtimeMs.set(ns, census.deletions);
         } catch (error) {
           const aliases = sharedRootAliases.get(ns) ?? [ns];
           excludeNamespaceGroup(excluded, aliases, "peer", error, options.signal, dropPlannedNamespace);

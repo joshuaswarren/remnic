@@ -8,6 +8,7 @@ import {
 import { normalizeConvergePeerUrl } from "@remnic/core/reconcile/cursor.js";
 import type { ReconcileManifest } from "@remnic/core/reconcile/manifest.js";
 import type { ReconcileFileState } from "@remnic/core/reconcile/plan.js";
+import { parseDeletionRevision, type DeletionRevision } from "./converge-deletion-revisions.js";
 import { isPeerTransportCensusFailure } from "./converge-namespace-exclusions.js";
 import { parsePeerManifestStream } from "./converge-peer-manifest.js";
 
@@ -218,6 +219,7 @@ export async function fetchPeerSnapshot(
 ): Promise<{
   files: ReconcileFileState[];
   tombstones: Set<string>;
+  deletions: Map<string, number>;
 }> {
   const base = normalizePeerBaseUrl(peerUrl);
   const routes = [
@@ -324,7 +326,26 @@ export async function fetchPeerSnapshot(
       }
       tombstones.add(tombstone.toLowerCase());
     }
-    return { files, tombstones };
+    // Deletion evidence (#3833): what the peer RECORDED deleting. A peer that
+    // reports none (older daemon) yields an empty map, which keeps an absent
+    // path `unresolved` instead of letting it read as a deletion.
+    const rawDeletions = "deletions" in data ? data.deletions : undefined;
+    const deletions = new Map<string, number>();
+    if (rawDeletions !== undefined && rawDeletions !== null) {
+      if (!Array.isArray(rawDeletions)) {
+        throw invalidSnapshot("deletions must be an array");
+      }
+      for (const entry of rawDeletions) {
+        let revision: DeletionRevision;
+        try {
+          revision = parseDeletionRevision(entry);
+        } catch (error) {
+          throw invalidSnapshot(error instanceof Error ? error.message : "malformed deletion revision");
+        }
+        if (!isInternalRemnicStatePath(revision.path)) deletions.set(revision.path, revision.mtimeMs);
+      }
+    }
+    return { files, tombstones, deletions };
   }
 
   if (transportFailure) throw transportFailure;

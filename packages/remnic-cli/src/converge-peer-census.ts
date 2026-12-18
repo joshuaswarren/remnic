@@ -54,6 +54,8 @@ export interface PeerCensusArgs {
 export interface PeerCensusResult {
   manifest: ReconcileManifest;
   tombstones: Set<string>;
+  /** Paths the peer recorded deleting (path -> mtimeMs); empty for a peer that reports none. */
+  deletions: ReadonlyMap<string, number>;
 }
 
 export async function planPeerNamespaceCensus(args: PeerCensusArgs): Promise<PeerCensusResult> {
@@ -259,5 +261,5 @@ export async function planPeerNamespaceCensus(args: PeerCensusArgs): Promise<Pee
       });
     }
   }
-  return { manifest: peerManifests, tombstones: mapped };
+  return { manifest: peerManifests, tombstones: mapped, deletions: peerData.deletions };
 }

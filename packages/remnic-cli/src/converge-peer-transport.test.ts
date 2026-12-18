@@ -429,3 +429,42 @@ test("peer manifest stream fetch carries the abort signal (#2954)", async () => 
   assert.ok(requestSignal instanceof AbortSignal);
   assert.ok(requestSignal.aborted);
 });
+
+test("peer snapshot carries the deletions the peer recorded", async () => {
+  const snapshot = await fetchPeerSnapshot(
+    "http://peer",
+    "alpha",
+    undefined,
+    async () =>
+      Response.json({
+        files: [{ path: "facts/a.md", sha256: "a".repeat(64) }],
+        deletions: [
+          { path: "facts/expired.md", mtimeMs: 1_700_000_000_000 },
+          { path: ".remnic/state/converge-cursors/x.json", mtimeMs: 5 },
+        ],
+      }),
+    1_000
+  );
+  assert.deepEqual([...snapshot.deletions], [["facts/expired.md", 1_700_000_000_000]]);
+});
+
+test("peer snapshot reports no deletions for a peer that sends none and rejects a malformed entry", async () => {
+  const none = await fetchPeerSnapshot(
+    "http://peer",
+    "alpha",
+    undefined,
+    async () => Response.json({ files: [] }),
+    1_000
+  );
+  assert.deepEqual([...none.deletions], []);
+  await assert.rejects(
+    fetchPeerSnapshot(
+      "http://peer",
+      "alpha",
+      undefined,
+      async () => Response.json({ files: [], deletions: [{ path: "facts/a.md" }] }),
+      1_000
+    ),
+    /malformed deletion revision/
+  );
+});

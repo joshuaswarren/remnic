@@ -484,8 +484,9 @@ test("remnic converge apply: configured newest-wins compares deletion and modifi
 });
 
 /** #3833 production shape: a TTL expiry or canonical-id dedupe deleted one
- *  file per side since the last converged run and recorded no deletion time. */
-function uncontestedDeletionFixture() {
+ *  file per side since the last converged run. With `recorded`, each side's
+ *  deletion revision names the path, the way the wired censuses deliver it. */
+function uncontestedDeletionFixture(recorded = true) {
   const peerDeleted = "facts/ttl-expired-on-peer.md";
   const localDeleted = "facts/ttl-expired-locally.md";
   const body = Buffer.from("candidate fact with a 30d ttl");
@@ -511,7 +512,7 @@ function uncontestedDeletionFixture() {
   const peerFileBuffers = new Map<string, Map<string, Buffer>>([
     ["default", new Map([[localDeleted, body]])],
   ]);
-  return {
+  const fixture = {
     peerDeleted,
     localDeleted,
     baseFilesByNamespace,
@@ -520,9 +521,15 @@ function uncontestedDeletionFixture() {
     localFileBuffers,
     peerFileBuffers,
   };
+  if (!recorded) return fixture;
+  return {
+    ...fixture,
+    peerDeletionMtimeMsByNamespace: new Map([["default", new Map([[peerDeleted, 9000]])]]),
+    localDeletionMtimeMsByNamespace: new Map([["default", new Map([[localDeleted, 9000]])]]),
+  };
 }
 
-test("remnic converge apply: newest-wins propagates an uncontested deletion with no recorded time", async () => {
+test("remnic converge apply: newest-wins propagates a recorded, uncontested deletion", async () => {
   // Each daemon deleted a file the other still holds at the base digest. The
   // old plan called both `unresolved`, so one TTL expiry parked every cycle at
   // stopped_unresolved_conflicts with pulled=0 pushed=0.
@@ -553,6 +560,26 @@ test("remnic converge apply: newest-wins propagates an uncontested deletion with
       peerUrl: "buffer://peer",
     });
     assert.equal(next.status, "converged");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("remnic converge apply: an absent path with no recorded deletion stays unresolved", async () => {
+  // The exclude case: one side's census omits a path it still holds, so the
+  // file lists look exactly like a delete. Nothing may be removed.
+  const fixture = uncontestedDeletionFixture(false);
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "remnic-converge-unrecorded-"));
+  try {
+    const result = await executeConvergeApply({
+      ...fixture,
+      cursorDir: tmpDir,
+      peerUrl: "buffer://peer",
+    });
+    assert.equal(result.status, "stopped_unresolved_conflicts");
+    assert.equal(result.transfers.conflictsResolved, 0);
+    assert.equal(fixture.localFileBuffers.get("default")?.has(fixture.peerDeleted), true);
+    assert.equal(fixture.peerFileBuffers.get("default")?.has(fixture.localDeleted), true);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

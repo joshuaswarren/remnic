@@ -101,3 +101,40 @@ test("local census excludes transcripts so it matches the peer apply contract", 
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("local census carries the deletion revision a TTL expiry records", async () => {
+  // #3833: a storage-mediated delete writes a deletion revision, and that
+  // record is what lets a plan treat the absent path as a deletion.
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "converge-local-census-del-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    const keep = await storage.writeMemory("fact", "The office opens at nine.", {
+      source: "test",
+      confidence: 1,
+    });
+    const expired = await storage.writeMemory("fact", "A candidate with a ttl.", {
+      source: "test",
+      confidence: 1,
+      expiresAt: "2020-01-01T00:00:00.000Z",
+    });
+    const relative = (filePath: string) => path.relative(memoryDir, filePath).split(path.sep).join("/");
+    assert.equal((await storage.cleanExpiredTTL()).length, 1, "fixture: the TTL delete ran");
+
+    const census = await planLocalNamespaceCensus({
+      rootDir: memoryDir,
+      namespace: "default",
+      index: 1,
+      total: 1,
+      citationTemplate: TEMPLATE,
+      cache: null,
+      memoryDir,
+      peerUrl: "local",
+    });
+
+    assert.equal(census.files.some((file) => file.path === relative(expired.memory.path)), false);
+    assert.equal(Number.isInteger(census.deletions.get(relative(expired.memory.path))), true);
+    assert.equal(census.deletions.has(relative(keep.memory.path)), false, "a live file has no deletion record");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
