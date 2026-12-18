@@ -29,14 +29,14 @@ export type RecallTransportEnvelopeOverlays = {
   disclosure?: RecallDisclosure;
   asOf?: string;
   tags?: string[];
-  tagMatch?: string;
+  tagMatch?: RecallRequest["tagMatch"];
   includeLowConfidence: boolean;
 };
 
 /** Assemble the transport recall envelope (namespace + query overlays). */
 export function buildRecallTransportEnvelope(
   body: RecallRequest,
-  namespace: string,
+  namespace: string | undefined,
   overlays: RecallTransportEnvelopeOverlays,
 ): RecallRequest {
   const recallEnvelope: RecallRequest = { ...body, namespace };
