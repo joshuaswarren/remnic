@@ -119,11 +119,10 @@ export async function recallWithOptionalFastPath(options: {
 
 /** Per-call transport fields must not collapse distinct recall attempts. */
 export function recallEnvelopeForCacheKey(envelope: RecallRequest): RecallRequest {
-  const copy = { ...envelope };
-  delete (copy as { deadlineMs?: number }).deadlineMs;
-  delete (copy as { traceId?: string }).traceId;
-  delete (copy as { queueWaitMs?: number }).queueWaitMs;
-  return copy;
+  const { deadlineMs: _deadlineMs, traceId: _traceId, ...rest } = envelope;
+  void _deadlineMs;
+  void _traceId;
+  return rest;
 }
 
 export function buildRecallFastPathCacheKey(parts: RecallFastPathCacheKeyParts): string {
