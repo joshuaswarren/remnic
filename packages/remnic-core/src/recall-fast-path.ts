@@ -87,6 +87,20 @@ export type RecallFastPathHttpResult =
   | { hit: true; result: EngramAccessRecallResponse }
   | { hit: false; result: EngramAccessRecallResponse };
 
+/** Cached bodies omit per-call telemetry; re-apply the caller's trace id on hits. */
+export function refreshRecallResponseForCacheHit(
+  cached: EngramAccessRecallResponse,
+  envelope: RecallRequest,
+): EngramAccessRecallResponse {
+  const result: EngramAccessRecallResponse = { ...cached };
+  delete result.latencyMs;
+  delete result.timings;
+  delete result.recordedAt;
+  if (envelope.traceId !== undefined) result.traceId = envelope.traceId;
+  else delete result.traceId;
+  return result;
+}
+
 /** Fast path when eligible; otherwise `result` from `runRecall` only. */
 export async function recallWithOptionalFastPath(options: {
   recallFastPath: RecallFastPath;
@@ -108,7 +122,10 @@ export async function recallWithOptionalFastPath(options: {
   });
   if (fastTurn.cached !== undefined) {
     applyRecallCodingContextForEnvelope(options.service, options.recallEnvelope, options.principal);
-    return { hit: true, result: fastTurn.cached };
+    return {
+      hit: true,
+      result: refreshRecallResponseForCacheHit(fastTurn.cached, options.recallEnvelope),
+    };
   }
   const result = await options.runRecall();
   if (result.retrievalFailure === undefined) {

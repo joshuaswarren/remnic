@@ -29,7 +29,8 @@ import {
   type EngramAccessWriteResponse,
 } from "./access-service.js";
 
-type RecallPostBody = Pick<RecallRequest, "query"> & Partial<Pick<RecallRequest, "namespace">>;
+type RecallPostBody = Pick<RecallRequest, "query"> &
+  Partial<Pick<RecallRequest, "namespace" | "traceId">>;
 
 type RecallFastPathServiceExtras = Partial<
   Pick<
@@ -173,6 +174,34 @@ test("#14083: repeat identical recall is served from the fast path without a sec
     assert.equal(second.status, 200);
     assert.deepEqual(second.json, first.json);
     assert.equal(calls(), 1, "second identical recall must not re-enter the service");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: cache hit applies the caller traceId and omits stale telemetry", async () => {
+  const { server, calls } = makeServer(async () =>
+    recallResponseFixture({
+      count: 1,
+      memoryIds: ["m1"],
+      results: [recallResultSummary("m1", "hello")],
+      traceId: "origin-trace",
+      latencyMs: 999,
+      timings: { search: "100ms" },
+      recordedAt: "2026-01-01T00:00:00.000Z",
+    }),
+  );
+  const status = await server.start();
+  try {
+    const body = { query: "shared-query" };
+    await postRecall(status.port, { ...body, traceId: "trace-a" });
+    const hit = await postRecall(status.port, { ...body, traceId: "trace-b" });
+    assert.equal(calls(), 1);
+    assert.equal(hit.status, 200);
+    assert.equal("traceId" in hit.json && hit.json.traceId, "trace-b");
+    assert.equal("latencyMs" in hit.json, false);
+    assert.equal("timings" in hit.json, false);
+    assert.equal("recordedAt" in hit.json, false);
   } finally {
     await server.stop();
   }
