@@ -5,7 +5,7 @@
  */
 import type { OperationContext } from "./access-boundary.js";
 import type { RecallRequest } from "./access-schema.js";
-import type { EngramAccessService } from "./access-service.js";
+import type { EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
 import { tokenCapabilityStore } from "./access-token-capabilities.js";
 import type { RecallDisclosure } from "./types.js";
 
@@ -70,11 +70,11 @@ export function buildRecallFastPathCacheKey(parts: RecallFastPathCacheKeyParts):
 export type RecallFastPathTurn = {
   key: string;
   generation: number;
-  cached: unknown | undefined;
+  cached: EngramAccessRecallResponse | undefined;
 };
 
 export class RecallFastPath {
-  private cache = new Map<string, { result: unknown; expiresAtMs: number }>();
+  private cache = new Map<string, { result: EngramAccessRecallResponse; expiresAtMs: number }>();
   private generation = 0;
   private cacheTtlMs = 2000;
 
@@ -98,14 +98,18 @@ export class RecallFastPath {
     return { key, generation, cached };
   }
 
-  lookup(key: string): unknown | undefined {
+  lookup(key: string): EngramAccessRecallResponse | undefined {
     const hit = this.cache.get(key);
     if (!hit) return undefined;
     if (hit.expiresAtMs <= Date.now()) return undefined;
     return hit.result;
   }
 
-  storeIfCurrent(key: string, result: unknown, generationAtRecallStart: number): void {
+  storeIfCurrent(
+    key: string,
+    result: EngramAccessRecallResponse,
+    generationAtRecallStart: number,
+  ): void {
     if (!this.enabled || this.generation !== generationAtRecallStart) return;
     if (this.cache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
       const oldest = this.cache.keys().next().value;
