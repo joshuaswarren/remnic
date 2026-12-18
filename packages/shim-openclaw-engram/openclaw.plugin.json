@@ -1482,6 +1482,11 @@
         "default": 3,
         "description": "Run consolidation every N extractions"
       },
+      "consolidationEnabled": {
+        "type": "boolean",
+        "default": true,
+        "description": "Run background consolidation and retention deletes (TTL, commitments). Set to false on a failover replica so the primary alone decides what expires."
+      },
       "consolidationMinIntervalMs": {
         "type": "number",
         "default": 600000,

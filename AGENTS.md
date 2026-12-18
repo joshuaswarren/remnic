@@ -1084,6 +1084,7 @@ In `openclaw.json`:
 | `qmdCollection` | string | `"openclaw-engram"` | QMD collection name |
 | `qmdMaxResults` | number | `10` | Max search results |
 | `consolidateEveryN` | number | `10` | Consolidate every N extractions |
+| `consolidationEnabled` | boolean | `true` | Background consolidation and retention deletes; `false` on a failover replica |
 | `maxMemoryTokens` | number | `2000` | Max tokens in context injection |
 | `identityEnabled` | boolean | `true` | Enable identity reflections |
 | `injectQuestions` | boolean | `false` | Inject curiosity questions |

@@ -286,6 +286,7 @@
     "connectors.notion.pollIntervalMs",
     "connectors.notion.token",
     "consolidateEveryN",
+    "consolidationEnabled",
     "consolidationMinIntervalMs",
     "consolidationRequireNonZeroExtraction",
     "contextCompressionActionsEnabled",

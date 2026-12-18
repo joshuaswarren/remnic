@@ -1647,6 +1647,7 @@ export interface PluginConfig
   inlineSourceAttributionFormatHistory: string[];
   consolidationRequireNonZeroExtraction: boolean;
   consolidationMinIntervalMs: number;
+  consolidationEnabled: boolean;
   // QMD maintenance (debounced singleflight)
   qmdMaintenanceEnabled: boolean;
   qmdMaintenanceDebounceMs: number;

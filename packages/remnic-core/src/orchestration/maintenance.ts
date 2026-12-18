@@ -417,6 +417,10 @@ export class MaintenanceScheduler {
     nonZeroExtraction: boolean,
     runConsolidation: () => Promise<unknown>,
   ): void {
+    // A failover replica must not run this pass: its retention deletes (TTL,
+    // commitments) are the primary's decision (#3833). The count is not banked
+    // either, so a promotion starts from the extraction count at that moment.
+    if (resolveConsolidationCapabilities(this.deps.config).consolidationEnabled === false) return;
     if (nonZeroExtraction) this.nonZeroExtractionsSinceConsolidation += 1;
     if (
       this.deps.config.consolidationRequireNonZeroExtraction &&

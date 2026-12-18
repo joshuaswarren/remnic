@@ -281,6 +281,7 @@ Access-layer safety notes:
 | `bufferSaveDebounceMs` | `3000` | Debounce (ms) for persisting the smart buffer to `state/buffer/` (one file per session) on a trailing edge; `0` = save every turn. Extraction trigger/clear and shutdown force an immediate flush. Under sustained activity a pending save is forced after at most 5× this window so the crash-loss window stays bounded. Must be an integer in `[0, 2147483647]` (Node's 32-bit `setTimeout` limit); out-of-range / non-integer / non-numeric values are rejected at config load. |
 | `highSignalPatterns` | `[]` | Additional regex patterns for immediate extraction |
 | `consolidateEveryN` | `3` | Run consolidation every N extractions |
+| `consolidationEnabled` | `true` | Run background consolidation and its retention deletes (TTL, commitments). Set to `false` on a failover replica: the primary alone decides what expires and converge carries the deletion over. |
 
 > **Overflow policy (provider outage).** While the extraction circuit breaker is open during a prolonged provider outage, buffered turns are retained so they can be re-extracted once the provider recovers. The session-entry cap bounds new admissions: empty entries are pruned oldest-first, but an entry with active or retained turns is never evicted. When no empty entry can make room, the new capture is refused with retryable backpressure; callers must retry after extraction frees a slot. This applies to live and accepted captures. See the `extractionBreaker*` / `extractionRetry*` settings under **Local LLM**.
 
