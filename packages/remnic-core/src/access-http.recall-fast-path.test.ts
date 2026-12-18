@@ -23,8 +23,10 @@ import { EngramAccessHttpServer } from "./access-http.js";
 import type { RecallRequest } from "./access-schema.js";
 import {
   type EngramAccessMemorySummary,
+  type EngramAccessObserveResponse,
   type EngramAccessRecallResponse,
   EngramAccessService,
+  type EngramAccessWriteResponse,
 } from "./access-service.js";
 
 type RecallPostBody = Pick<RecallRequest, "query"> & Partial<Pick<RecallRequest, "namespace">>;
@@ -39,6 +41,30 @@ type RecallFastPathStubHandle = {
   service: EngramAccessService;
   calls: () => number;
 };
+
+function memoryStoreWritten(): EngramAccessWriteResponse {
+  return {
+    schemaVersion: 1,
+    operation: "memory_store",
+    namespace: "",
+    dryRun: false,
+    accepted: true,
+    queued: false,
+    status: "stored",
+  };
+}
+
+function observeAccepted(sessionKey: string): EngramAccessObserveResponse {
+  return {
+    accepted: 1,
+    sessionKey,
+    namespace: "",
+    effectiveNamespace: "",
+    lcmArchived: true,
+    extractionQueued: false,
+    transcriptPersisted: false,
+  };
+}
 
 function recallResultSummary(id: string, content: string): EngramAccessMemorySummary {
   return {
@@ -279,12 +305,7 @@ test("#14083: durable memory write invalidates recall fast path", async () => {
     async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }),
     {},
     {
-      memoryStore: async () => ({
-        schemaVersion: 1,
-        operation: "memory_store",
-        dryRun: false,
-        status: "stored",
-      }),
+      memoryStore: async () => memoryStoreWritten(),
     }
   );
   const status = await server.start();
@@ -347,7 +368,7 @@ test("#14083: observe invalidates recall fast path", async () => {
     async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }),
     {},
     {
-      observe: async () => ({ sessionKey: "observe-session" }),
+      observe: async () => observeAccepted("observe-session"),
     }
   );
   const status = await server.start();
@@ -423,7 +444,7 @@ test("#14083: peer forget invalidates recall fast path", async () => {
       ],
     },
     {
-      peerForget: async () => ({ ok: true }),
+      peerForget: async () => ({ ok: true, purged: true }),
     }
   );
   const status = await server.start();
