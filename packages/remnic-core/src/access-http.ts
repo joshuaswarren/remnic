@@ -83,6 +83,7 @@ import { RelayMissionStoreError } from "./relay/mission.js";
 import {
   buildRecallOperationContext,
   buildRecallTransportEnvelope,
+  recallWithOptionalFastPath,
   RecallFastPath,
 } from "./recall-fast-path.js";
 import { ReviewDeckAccessHttpBase } from "./review/review-deck-http-base.js";
@@ -1075,21 +1076,23 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         tagMatch,
         includeLowConfidence,
       });
-      const fastTurn = this.recallFastPath.beginHttpTurn({
-        recallEnvelope,
-        authenticatedPrincipal: principal ?? null,
-        sourceConnector: connector ?? null,
-      });
-      if (fastTurn.cached !== undefined) return void this.respondJson(res, 200, fastTurn.cached);
-      // SAFETY: the registered recall handler returns { result: EngramAccessRecallResponse }.
-      const output = (await op.run(
-        recallEnvelope,
-        buildRecallOperationContext(this.service, principal, connector, abortSignal),
-      )) as {
-        result: EngramAccessRecallResponse;
+      const namespacesOn = Boolean(this.service.configRef && resolveNamespaceCapabilities(this.service.configRef).namespaces);
+      const runRecall = async (): Promise<EngramAccessRecallResponse> => {
+        // SAFETY: the registered recall handler returns { result: EngramAccessRecallResponse }.
+        const output = (await op.run(recallEnvelope, buildRecallOperationContext(this.service, principal, connector, abortSignal))) as { result: EngramAccessRecallResponse };
+        return output.result;
       };
-      this.recallFastPath.storeIfCurrent(fastTurn.key, output.result, fastTurn.generation);
-      this.respondJson(res, 200, output.result);
+      const { result } = await recallWithOptionalFastPath({
+        recallFastPath: this.recallFastPath,
+        service: this.service,
+        body,
+        recallEnvelope,
+        principal,
+        connector,
+        namespacesEnabled: namespacesOn,
+        runRecall,
+      });
+      this.respondJson(res, 200, result);
       return;
     }
 

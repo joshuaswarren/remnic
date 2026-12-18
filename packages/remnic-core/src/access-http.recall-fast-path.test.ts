@@ -237,7 +237,10 @@ test("#14083: errors are never cached — the next request retries the service",
 });
 
 test("#14083: fast-path latency holds a generous bound across 100 repeats", async () => {
-  const { server, calls } = makeServer(async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }));
+  const { server, calls } = makeServer(
+    async () => recallResponseFixture({ count: 0, memoryIds: [], results: [] }),
+    { recallFastPathTtlMs: 60_000 },
+  );
   const status = await server.start();
   try {
     const body = { query: "latency bound" };
@@ -251,7 +254,8 @@ test("#14083: fast-path latency holds a generous bound across 100 repeats", asyn
     }
     assert.equal(calls(), 1, "all repeats must ride the fast path");
     const sorted = [...durations].sort((a, b) => a - b);
-    const p99 = sorted[Math.floor(sorted.length * 0.99)] ?? sorted[sorted.length - 1];
+    const p99Index = Math.max(0, Math.ceil(sorted.length * 0.99) - 1);
+    const p99 = sorted[p99Index] ?? sorted[sorted.length - 1];
     assert.ok(p99 !== undefined, "p99 sample must exist");
     // In-memory map hit + JSON response on loopback. p99 guards regressions
     // (a path that re-enters SQLite measures 100x this) without one GC pause

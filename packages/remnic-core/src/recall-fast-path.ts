@@ -58,6 +58,63 @@ export function buildRecallOperationContext(
   return abortSignal === undefined ? base : { ...base, abortSignal };
 }
 
+/** Mirrors access-recall-surface session binding before a cache hit (#14083). */
+export function applyRecallCodingContextForEnvelope(
+  service: EngramAccessService,
+  envelope: RecallRequest,
+  authenticatedPrincipal: string | undefined,
+): void {
+  if (envelope.codingContext === undefined || !envelope.sessionKey) return;
+  service.setCodingContext({
+    sessionKey: envelope.sessionKey,
+    codingContext: envelope.codingContext,
+    authenticatedPrincipal,
+    remote: true,
+  });
+}
+
+/** Unkeyed recalls under multi-tenant namespaces need cross-namespace budget accounting. */
+export function recallRequestAllowsFastPath(
+  request: RecallRequest,
+  namespacesEnabled: boolean,
+): boolean {
+  if (!namespacesEnabled) return true;
+  if (request.mode === "no_recall") return true;
+  return request.namespace !== undefined && request.namespace.length > 0;
+}
+
+export type RecallFastPathHttpResult =
+  | { hit: true; result: EngramAccessRecallResponse }
+  | { hit: false; result: EngramAccessRecallResponse };
+
+/** Fast path when eligible; otherwise `result` from `runRecall` only. */
+export async function recallWithOptionalFastPath(options: {
+  recallFastPath: RecallFastPath;
+  service: EngramAccessService;
+  body: RecallRequest;
+  recallEnvelope: RecallRequest;
+  principal: string | undefined;
+  connector: string | undefined;
+  namespacesEnabled: boolean;
+  runRecall: () => Promise<EngramAccessRecallResponse>;
+}): Promise<RecallFastPathHttpResult> {
+  if (!recallRequestAllowsFastPath(options.body, options.namespacesEnabled)) {
+    return { hit: false, result: await options.runRecall() };
+  }
+  const fastTurn = options.recallFastPath.beginHttpTurn({
+    recallEnvelope: options.recallEnvelope,
+    authenticatedPrincipal: options.principal ?? null,
+    sourceConnector: options.connector ?? null,
+  });
+  if (fastTurn.cached !== undefined) {
+    applyRecallCodingContextForEnvelope(options.service, options.recallEnvelope, options.principal);
+    return { hit: true, result: fastTurn.cached };
+  }
+  const result = await options.runRecall();
+  options.recallFastPath.storeIfCurrent(fastTurn.key, result, fastTurn.generation);
+  return { hit: true, result };
+}
+
 export function buildRecallFastPathCacheKey(parts: RecallFastPathCacheKeyParts): string {
   return JSON.stringify({
     envelope: parts.recallEnvelope,

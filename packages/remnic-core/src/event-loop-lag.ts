@@ -44,9 +44,9 @@ export function startEventLoopLagMonitor(
   if (!Number.isFinite(thresholdMs) || thresholdMs <= 0) {
     throw new Error(`event-loop lag monitor: thresholdMs must be > 0 (got ${options.thresholdMs})`);
   }
-  let expected = Date.now() + intervalMs;
+  let expected = performance.now() + intervalMs;
   const timer = setInterval(() => {
-    const now = Date.now();
+    const now = performance.now();
     const lag = now - expected;
     expected = now + intervalMs;
     if (lag >= thresholdMs) options.onLag?.(lag);
