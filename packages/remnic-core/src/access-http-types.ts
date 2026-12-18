@@ -20,6 +20,14 @@ export interface EngramAccessHttpServerOptions {
   service: EngramAccessService;
   host?: string;
   port?: number;
+  /**
+   * TTL (ms) for the recall fast path (issue #14083): identical resolved
+   * /engram/v1/recall envelopes are served from a bounded in-memory map
+   * for this long instead of re-walking the boundary pipeline. Recall is
+   * read-only, so the staleness window is exactly the TTL. `<=0` disables
+   * the cache entirely. Default 2000.
+   */
+  recallFastPathTtlMs?: number;
   authToken?: string;
   /** Additional valid tokens (for multi-connector auth). Checked alongside authToken. */
   authTokens?: string[];

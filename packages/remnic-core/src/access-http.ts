@@ -11,6 +11,7 @@ import { log } from "./logger.js";
 import { respondBufferAdmissionError } from "./access-http-admission.js";
 import { resolveNamespaceCapabilities } from "./capabilities.js";
 import { WriteRateLimiter, type WriteRateLimitReservation } from "./write-rate-limiter.js";
+import { startEventLoopLagMonitor } from "./event-loop-lag.js";
 import { abortError, isAbortError } from "./abort-error.js";
 import { BriefingTimeoutError } from "./briefing-deadline.js";
 import { EngramAccessForbiddenError } from "./access-errors.js";
@@ -87,12 +88,6 @@ import type {
   AccessHttpReadinessState,
   EngramAccessHttpServerOptions,
   EngramAccessHttpServerStatus,
-  RemnicAdminHarnessStatus,
-  RemnicAdminModelOption,
-  RemnicAdminFeatureStatus,
-  RemnicAdminConfigStatus,
-  RemnicAdminDashboardStatus,
-  RemnicAdminConfigPatch,
   RemnicAdminControls,
 } from "./access-http-types.js";
 export type {
@@ -128,6 +123,9 @@ const RELAY_ADMIN_CONSOLE_ASSETS = new Map<string, string>([
 ]);
 
 const TRUST_ZONE_RECORD_KINDS = ["memory", "artifact", "state", "trajectory", "external"] as const;
+// Recall fast path bound (issue #14083): insertion-order eviction past 128
+// entries keeps the cache small and makes repeated identical polls cheap.
+const RECALL_FAST_PATH_MAX_ENTRIES = 128;
 const TRUST_ZONE_SOURCE_CLASSES = ["tool_output", "web_content", "subagent_trace", "system_memory", "user_input", "manual"] as const;
 
 class HttpError extends Error {
@@ -348,6 +346,15 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
    */
   private chatTtlTimer: NodeJS.Timeout | null = null;
 
+  /**
+   * Recall fast path (issue #14083): resolved-envelope JSON -> response,
+   * with wall-clock expiry. Bounded at RECALL_FAST_PATH_MAX_ENTRIES with
+   * insertion-order eviction; cleared in `stop()`.
+   */
+  private recallFastPathCache = new Map<string, { result: unknown; expiresAtMs: number }>();
+  private recallFastPathTtlMs: number = 2000;
+  private lagMonitorStop: (() => void) | null = null;
+
   constructor(options: EngramAccessHttpServerOptions) {
     super();
     this.service = options.service;
@@ -358,6 +365,12 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     this.authTokensGetter = options.authTokensGetter;
     this.authTokenEntriesGetter = options.authTokenEntriesGetter;
     this.tokenPathPolicy = options.tokenPathPolicy;
+    const recallTtl = options.recallFastPathTtlMs;
+    if (recallTtl !== undefined) {
+      // `<=0` disables the fast path entirely (Infinity TTL sentinel so the
+      // hot branch stays a plain timestamp compare).
+      this.recallFastPathTtlMs = recallTtl > 0 ? recallTtl : Number.POSITIVE_INFINITY;
+    }
     this.authenticatedPrincipal = options.principal?.trim() || undefined;
     this.stopGraceMs = Number.isFinite(options.stopGraceMs) ? Math.max(0, Math.floor(options.stopGraceMs ?? 10_000)) : 10_000;
     this.maxBodyBytes = Number.isFinite(options.maxBodyBytes)
@@ -505,6 +518,17 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     // are no-ops when chat is disabled (no TTL configured).
     this.scheduleChatSessionTtlSweep();
 
+    // ── Event-loop lag monitor (issue #14083 follow-up) ──
+    // Timestamp any second-plus loop stall so background-lane starvation
+    // incidents (Dec 18: 115s/153s spikes during lcm-summarize storms)
+    // become log evidence instead of inference from recall slowness.
+    this.lagMonitorStop?.();
+    this.lagMonitorStop = startEventLoopLagMonitor({
+      onLag: (lagMs) => {
+        log.warn(`event loop lag detected: ${lagMs}ms since last timer deadline`);
+      },
+    });
+
     return this.status();
   }
 
@@ -516,6 +540,11 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       clearInterval(this.chatTtlTimer);
       this.chatTtlTimer = null;
     }
+    // Release the event-loop lag monitor and drop the fast-path cache so a
+    // stopped server holds no stale envelope entries across restarts.
+    this.lagMonitorStop?.();
+    this.lagMonitorStop = null;
+    this.recallFastPathCache.clear();
     const server = this.server;
     this.server = null;
     this.boundPort = 0;
@@ -1056,23 +1085,43 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       if (!op) {
         throw new EngramAccessInputError("access-boundary: operation not registered: recall");
       }
-      const output = (await op.run(
-        {
-          ...body,
-          namespace: this.resolveNamespace(req, body.namespace),
-          ...(disclosure !== undefined ? { disclosure } : {}),
-          ...(asOf !== undefined ? { asOf } : {}),
-          ...(tags !== undefined ? { tags } : {}),
-          ...(tagMatch !== undefined ? { tagMatch } : {}),
-          ...(includeLowConfidence ? { includeLowConfidence: true } : {}),
-        },
-        {
-          service: this.service,
-          authenticatedPrincipal: this.resolveRequestPrincipal(req),
-          sourceConnector: this.resolveConnector(req),
-          ...(abortSignal ? { abortSignal } : {}),
-        },
-      )) as { result: EngramAccessRecallResponse };
+      const recallEnvelope = {
+        ...body,
+        namespace: this.resolveNamespace(req, body.namespace),
+        ...(disclosure !== undefined ? { disclosure } : {}),
+        ...(asOf !== undefined ? { asOf } : {}),
+        ...(tags !== undefined ? { tags } : {}),
+        ...(tagMatch !== undefined ? { tagMatch } : {}),
+        ...(includeLowConfidence ? { includeLowConfidence: true } : {}),
+      };
+      // Fast path (issue #14083): identical resolved envelopes bypass op.run
+      // so live voice turns are not queued behind background-lane SQLite.
+      if (this.recallFastPathTtlMs < Number.POSITIVE_INFINITY) {
+        const key = JSON.stringify(recallEnvelope);
+        const hit = this.recallFastPathCache.get(key);
+        const now = Date.now();
+        if (hit && hit.expiresAtMs > now) {
+          this.respondJson(res, 200, hit.result);
+          return;
+        }
+      }
+      const output = (await op.run(recallEnvelope, {
+        service: this.service,
+        authenticatedPrincipal: this.resolveRequestPrincipal(req),
+        sourceConnector: this.resolveConnector(req),
+        ...(abortSignal ? { abortSignal } : {}),
+      })) as { result: EngramAccessRecallResponse };
+      if (this.recallFastPathTtlMs < Number.POSITIVE_INFINITY) {
+        const key = JSON.stringify(recallEnvelope);
+        if (this.recallFastPathCache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
+          const oldest = this.recallFastPathCache.keys().next().value;
+          if (oldest !== undefined) this.recallFastPathCache.delete(oldest);
+        }
+        this.recallFastPathCache.set(key, {
+          result: output.result,
+          expiresAtMs: Date.now() + this.recallFastPathTtlMs,
+        });
+      }
       this.respondJson(res, 200, output.result);
       return;
     }

@@ -1,0 +1,195 @@
+/**
+ * Issue #14083 — /engram/v1/recall fast path.
+ *
+ * Darkhorse live voice turns stall behind background lanes (lcm-summarize
+ * 429 storms + synchronous SQLite stretches pinned 115s/153s event-loop
+ * lag in daemon.log while warm cached recall measured 270ms when
+ * unblocked). The fast path serves identical recall envelopes from a
+ * TTL-bounded in-memory map: zero boundary pipeline, zero SQLite, sub-ms
+ * on the loop.
+ *
+ * Failing-first contract: before the fast path, EVERY recall POST walked
+ * op.run -> service.recall; the second identical request re-paid the full
+ * read cost. These tests pin (1) repeat envelopes are served without
+ * touching the service again, (2) differing envelopes miss, (3) TTL expiry
+ * re-reads, (4) errors are never cached, (5) fast-path latency holds a
+ * generous bound across 100 repeats, (6) ttl <= 0 disables the path.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import { EngramAccessHttpServer } from "./access-http.js";
+import type { EngramAccessService } from "./access-service.js";
+
+function makeServer(
+  recallImpl: () => Promise<unknown>,
+  options: Partial<ConstructorParameters<typeof EngramAccessHttpServer>[0]> = {},
+) {
+  let recallCalls = 0;
+  const service = {
+    recall: () => {
+      recallCalls += 1;
+      return recallImpl();
+    },
+  } as unknown as EngramAccessService;
+  const server = new EngramAccessHttpServer({
+    service,
+    port: 0,
+    authToken: "test-token",
+    adminConsoleEnabled: false,
+    ...options,
+  });
+  return { server, calls: () => recallCalls };
+}
+
+async function postRecall(
+  port: number,
+  body: Record<string, unknown>,
+): Promise<{ status: number; json: unknown }> {
+  const response = await fetch(`http://127.0.0.1:${port}/engram/v1/recall`, {
+    method: "POST",
+    headers: {
+      authorization: "Bearer test-token",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, json: await response.json() };
+}
+
+test("#14083: repeat identical recall is served from the fast path without a second service call", async () => {
+  const { server, calls } = makeServer(async () => ({
+    context: "",
+    count: 1,
+    memoryIds: ["m1"],
+    results: [{ memoryId: "m1", content: "hello" }],
+  }));
+  const status = await server.start();
+  try {
+    const body = { query: "darkhorse voice turn" };
+    const first = await postRecall(status.port, body);
+    assert.equal(first.status, 200);
+    const second = await postRecall(status.port, body);
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.json, first.json);
+    assert.equal(calls(), 1, "second identical recall must not re-enter the service");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: differing envelopes miss the fast path", async () => {
+  const { server, calls } = makeServer(async () => ({
+    context: "",
+    count: 0,
+    memoryIds: [],
+    results: [],
+  }));
+  const status = await server.start();
+  try {
+    await postRecall(status.port, { query: "alpha" });
+    await postRecall(status.port, { query: "beta" });
+    assert.equal(calls(), 2, "different query must re-enter the service");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: TTL expiry re-reads from the service", async (t) => {
+  const { server, calls } = makeServer(async () => ({
+    context: "",
+    count: 0,
+    memoryIds: [],
+    results: [],
+  }), { recallFastPathTtlMs: 60_000 });
+  const status = await server.start();
+  try {
+    const body = { query: "expiry probe" };
+    await postRecall(status.port, body);
+    await postRecall(status.port, body);
+    assert.equal(calls(), 1);
+    // Deterministic expiry: shift Date.now past the TTL instead of sleeping.
+    // Keep the configured TTL large so slow runners do not expire entries
+    // while these first two requests are in flight.
+    const realNow = Date.now();
+    const shifted = t.mock.method(Date, "now", () => realNow + 61_000);
+    try {
+      await postRecall(status.port, body);
+      assert.equal(calls(), 2, "expired entry must fall through to the service");
+    } finally {
+      shifted.mock.restore();
+    }
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: errors are never cached — the next request retries the service", async () => {
+  let fail = true;
+  const { server, calls } = makeServer(async () => {
+    if (fail) throw new Error("backend is busy");
+    return { context: "", count: 0, memoryIds: [], results: [] };
+  });
+  const status = await server.start();
+  try {
+    const body = { query: "error path" };
+    const failed = await postRecall(status.port, body);
+    assert.notEqual(failed.status, 200);
+    fail = false;
+    const ok = await postRecall(status.port, body);
+    assert.equal(ok.status, 200);
+    assert.equal(calls(), 2, "failed attempt must not poison the fast path");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: fast-path latency holds a generous bound across 100 repeats", async () => {
+  const { server, calls } = makeServer(async () => ({
+    context: "",
+    count: 0,
+    memoryIds: [],
+    results: [],
+  }));
+  const status = await server.start();
+  try {
+    const body = { query: "latency bound" };
+    await postRecall(status.port, body);
+    const durations: number[] = [];
+    for (let i = 0; i < 100; i += 1) {
+      const t0 = performance.now();
+      const response = await postRecall(status.port, body);
+      durations.push(performance.now() - t0);
+      assert.equal(response.status, 200);
+    }
+    assert.equal(calls(), 1, "all repeats must ride the fast path");
+    const sorted = [...durations].sort((a, b) => a - b);
+    const p99 = sorted[Math.floor(sorted.length * 0.99)];
+    assert.equal(typeof p99, "number");
+    // In-memory map hit + JSON response on loopback. p99 guards regressions
+    // (a path that re-enters SQLite measures 100x this) without one GC pause
+    // failing an otherwise-correct fast path on shared runners.
+    assert.ok(p99 < 50, `p99 fast-path response ${p99.toFixed(1)}ms must stay under 50ms`);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#14083: recallFastPathTtlMs <= 0 disables the fast path", async () => {
+  const { server, calls } = makeServer(async () => ({
+    context: "",
+    count: 0,
+    memoryIds: [],
+    results: [],
+  }), { recallFastPathTtlMs: 0 });
+  const status = await server.start();
+  try {
+    const body = { query: "disabled path" };
+    await postRecall(status.port, body);
+    await postRecall(status.port, body);
+    assert.equal(calls(), 2, "disabled fast path must always re-enter the service");
+  } finally {
+    await server.stop();
+  }
+});
