@@ -299,9 +299,12 @@ Conflict policy precedence is:
 Choose a policy based on how much operator review the corpus needs:
 
 - `newest-wins` selects the newer revision when both sides carry comparable timestamps.
-  Delete-versus-modify conflicts require a durable per-path deletion timestamp; without one,
-  apply stops before mutation. Tied or missing timestamps also stop because transport cannot yet
-  preserve both revisions at distinct durable identities.
+  A deletion the other side never contested propagates: when the survivor still holds the digest
+  the last converged run agreed on, the delete is the only revision since, so it wins without a
+  timestamp (a TTL expiry, a canonical-id dedupe, an operator delete). Delete-versus-modify
+  conflicts require a durable per-path deletion timestamp; without one, apply stops before
+  mutation. Tied or missing timestamps also stop because transport cannot yet preserve both
+  revisions at distinct durable identities.
 - `manual` leaves conflicts unresolved. A plan can report them, but apply stops before any
   mutation while conflicts remain. Use it when an operator must review every conflict.
 

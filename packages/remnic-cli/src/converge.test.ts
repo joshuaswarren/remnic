@@ -483,6 +483,100 @@ test("remnic converge apply: configured newest-wins compares deletion and modifi
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
+/** #3833 production shape: a TTL expiry or canonical-id dedupe deleted one
+ *  file per side since the last converged run and recorded no deletion time. */
+function uncontestedDeletionFixture() {
+  const peerDeleted = "facts/ttl-expired-on-peer.md";
+  const localDeleted = "facts/ttl-expired-locally.md";
+  const body = Buffer.from("candidate fact with a 30d ttl");
+  const baseSha = createHash("sha256").update(body).digest("hex");
+  const baseFilesByNamespace = new Map<string, ReconcileFileState[]>([
+    [
+      "default",
+      [
+        { path: peerDeleted, sha256: baseSha },
+        { path: localDeleted, sha256: baseSha },
+      ],
+    ],
+  ]);
+  const localFilesByNamespace = new Map<string, ReconcileFileState[]>([
+    ["default", [{ path: peerDeleted, sha256: baseSha, mtimeMs: 1000 }]],
+  ]);
+  const peerFilesByNamespace = new Map<string, ReconcileFileState[]>([
+    ["default", [{ path: localDeleted, sha256: baseSha, mtimeMs: 1000 }]],
+  ]);
+  const localFileBuffers = new Map<string, Map<string, Buffer>>([
+    ["default", new Map([[peerDeleted, body]])],
+  ]);
+  const peerFileBuffers = new Map<string, Map<string, Buffer>>([
+    ["default", new Map([[localDeleted, body]])],
+  ]);
+  return {
+    peerDeleted,
+    localDeleted,
+    baseFilesByNamespace,
+    localFilesByNamespace,
+    peerFilesByNamespace,
+    localFileBuffers,
+    peerFileBuffers,
+  };
+}
+
+test("remnic converge apply: newest-wins propagates an uncontested deletion with no recorded time", async () => {
+  // Each daemon deleted a file the other still holds at the base digest. The
+  // old plan called both `unresolved`, so one TTL expiry parked every cycle at
+  // stopped_unresolved_conflicts with pulled=0 pushed=0.
+  const fixture = uncontestedDeletionFixture();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "remnic-converge-uncontested-"));
+  try {
+    const result = await executeConvergeApply({
+      ...fixture,
+      cursorDir: tmpDir,
+      peerUrl: "buffer://peer",
+    });
+    assert.equal(result.status, "applied");
+    assert.equal(result.transfers.conflictsResolved, 2);
+    assert.equal(result.transfers.failed, 0);
+    assert.equal(fixture.localFileBuffers.get("default")?.has(fixture.peerDeleted), false);
+    assert.equal(fixture.peerFileBuffers.get("default")?.has(fixture.localDeleted), false);
+
+    // The next cycle plans against the new cursor: both sides lack both paths.
+    const cursor = await readConvergeCursor(defaultConvergeCursorPath(tmpDir, "buffer://peer", "default"));
+    assert.deepEqual(cursor?.baseFiles, []);
+    const next = await executeConvergeApply({
+      baseFilesByNamespace: new Map([["default", cursor?.baseFiles ?? []]]),
+      localFilesByNamespace: new Map([["default", []]]),
+      peerFilesByNamespace: new Map([["default", []]]),
+      localFileBuffers: new Map([["default", new Map()]]),
+      peerFileBuffers: new Map([["default", new Map()]]),
+      cursorDir: tmpDir,
+      peerUrl: "buffer://peer",
+    });
+    assert.equal(next.status, "converged");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("remnic converge apply: manual policy still stops on an uncontested deletion", async () => {
+  const fixture = uncontestedDeletionFixture();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "remnic-converge-uncontested-manual-"));
+  try {
+    const result = await executeConvergeApply({
+      ...fixture,
+      conflictPolicy: "manual",
+      cursorDir: tmpDir,
+      peerUrl: "buffer://peer",
+    });
+    assert.equal(result.status, "stopped_unresolved_conflicts");
+    assert.equal(result.transfers.conflictsResolved, 0);
+    assert.equal(fixture.localFileBuffers.get("default")?.has(fixture.peerDeleted), true);
+    assert.equal(fixture.peerFileBuffers.get("default")?.has(fixture.localDeleted), true);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("remnic converge apply: dry-run mode simulates transfers without disk writes", async () => {
   const peerFile: ReconcileFileState = { path: "facts/remote.md", sha256: shaA };
   const localMap = new Map<string, ReconcileFileState[]>([["default", []]]);

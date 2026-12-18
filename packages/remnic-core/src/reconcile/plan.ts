@@ -683,11 +683,18 @@ export function planNamespaceReconciliation(
       // delete-versus-modify: still a conflict, and pushing it would resurrect
       // a deliberate deletion. Without a base the peer simply never saw the
       // path, and a bootstrap merge must push — both sides hold unique data.
+      // A survivor still holding the base digest never contested the delete:
+      // it is the only revision since agreement, so `newest-wins` settles it
+      // without a timestamp and `manual` leaves it to an operator. The same
+      // rule covers the peer-only loop below (#3833: a hard-coded `unresolved`
+      // parked every converge cycle on the first TTL expiry).
       if (baseSha256 !== undefined) {
         const peerDeletionMtime = peerDeletionMtimeMs.get(path);
         const resolution =
           baseSha256 === localFile.sha256
-            ? "unresolved"
+            ? policy === "newest-wins"
+              ? "peer-wins"
+              : "unresolved"
             : resolveConflict(policy, localFile.mtimeMs, peerDeletionMtime, "unresolved");
         entries.push({
           path,
@@ -787,7 +794,9 @@ export function planNamespaceReconciliation(
       const localDeletionMtime = localDeletionMtimeMs.get(path);
       const resolution =
         baseSha256 === peerFile.sha256
-          ? "unresolved"
+          ? policy === "newest-wins"
+            ? "local-wins"
+            : "unresolved"
           : resolveConflict(policy, localDeletionMtime, peerFile.mtimeMs, "unresolved");
       entries.push({
         path,
