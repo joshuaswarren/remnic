@@ -51,7 +51,7 @@ import {
 } from "./graph-events.js";
 import { expandTildePath } from "./utils/path.js";
 import { projectTagProjectId } from "./coding/coding-namespace.js";
-import { getOperation, type OperationName } from "./access-boundary.js";
+import { getOperation, type OperationContext, type OperationName } from "./access-boundary.js";
 import { authorizationProbeNamespaces, authorizationProbeRequiresPrincipalNamespace, probeOperationAuthorization } from "./access-authorization-probe.js";
 import { resolveQueryNamespaceWritablePreflight } from "./access-namespace-preflight.js";
 import { respondAccessCapabilitiesHttp } from "./access-http-lcm-compaction.js";
@@ -352,7 +352,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
    * insertion-order eviction; cleared in `stop()`.
    */
   private recallFastPathCache = new Map<string, { result: unknown; expiresAtMs: number }>();
-  private recallFastPathTtlMs: number = 2000;
+  private recallFastPathTtlMs = 2000;
   private lagMonitorStop: (() => void) | null = null;
 
   constructor(options: EngramAccessHttpServerOptions) {
@@ -1088,12 +1088,12 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       const recallEnvelope: RecallRequest = {
         ...body,
         namespace: this.resolveNamespace(req, body.namespace),
-        ...(disclosure !== undefined ? { disclosure } : {}),
-        ...(asOf !== undefined ? { asOf } : {}),
-        ...(tags !== undefined ? { tags } : {}),
-        ...(tagMatch !== undefined ? { tagMatch } : {}),
-        ...(includeLowConfidence ? { includeLowConfidence: true } : {}),
       };
+      if (disclosure !== undefined) recallEnvelope.disclosure = disclosure;
+      if (asOf !== undefined) recallEnvelope.asOf = asOf;
+      if (tags !== undefined) recallEnvelope.tags = tags;
+      if (tagMatch !== undefined) recallEnvelope.tagMatch = tagMatch;
+      if (includeLowConfidence) recallEnvelope.includeLowConfidence = true;
       // Fast path (issue #14083): identical resolved envelopes bypass op.run
       // so live voice turns are not queued behind background-lane SQLite.
       if (this.recallFastPathTtlMs < Number.POSITIVE_INFINITY) {
@@ -1105,12 +1105,22 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           return;
         }
       }
-      const output = (await op.run(recallEnvelope, {
-        service: this.service,
-        authenticatedPrincipal: this.resolveRequestPrincipal(req),
-        sourceConnector: this.resolveConnector(req),
-        ...(abortSignal ? { abortSignal } : {}),
-      })) as { result: EngramAccessRecallResponse };
+      const recallRunCtx: OperationContext = abortSignal !== undefined
+        ? {
+            service: this.service,
+            authenticatedPrincipal: this.resolveRequestPrincipal(req),
+            sourceConnector: this.resolveConnector(req),
+            abortSignal,
+          }
+        : {
+            service: this.service,
+            authenticatedPrincipal: this.resolveRequestPrincipal(req),
+            sourceConnector: this.resolveConnector(req),
+          };
+      // SAFETY: the registered recall handler returns { result: EngramAccessRecallResponse }.
+      const output = (await op.run(recallEnvelope, recallRunCtx)) as {
+        result: EngramAccessRecallResponse;
+      };
       if (this.recallFastPathTtlMs < Number.POSITIVE_INFINITY) {
         const key = this.recallFastPathCacheKey(req, recallEnvelope);
         if (this.recallFastPathCache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {

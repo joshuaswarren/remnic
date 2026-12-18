@@ -16,25 +16,51 @@
  * generous bound across 100 repeats, (6) ttl <= 0 disables the path.
  */
 
-import { test } from "node:test";
 import assert from "node:assert/strict";
+import { test } from "node:test";
 
 import { EngramAccessHttpServer } from "./access-http.js";
-import type { EngramAccessService } from "./access-service.js";
+import type { RecallRequest } from "./access-schema.js";
+import { type EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
+
+type RecallPostBody = Pick<RecallRequest, "query"> & Partial<Pick<RecallRequest, "namespace">>;
+
+type RecallFastPathServiceExtras = Partial<
+  Pick<EngramAccessService, "memoryStore" | "observe" | "peerDelete" | "peerForget">
+>;
+
+type RecallHttpJson = EngramAccessRecallResponse | { error: string; code: string; message?: string };
+
+type RecallFastPathStubHandle = {
+  service: EngramAccessService;
+  calls: () => number;
+};
+
+function recallFastPathStub(
+  recallImpl: () => Promise<EngramAccessRecallResponse>,
+  extras: RecallFastPathServiceExtras = {}
+): RecallFastPathStubHandle {
+  let recallCalls = 0;
+  // SAFETY: the prototype supplies the untouched service surface; this test overrides only recall and optional mutation stubs.
+  const service = Object.create(EngramAccessService.prototype) as EngramAccessService;
+  Reflect.set(service, "orchestrator", { config: {} });
+  service.recall = async () => {
+    recallCalls += 1;
+    return recallImpl();
+  };
+  if (extras.memoryStore !== undefined) service.memoryStore = extras.memoryStore;
+  if (extras.observe !== undefined) service.observe = extras.observe;
+  if (extras.peerDelete !== undefined) service.peerDelete = extras.peerDelete;
+  if (extras.peerForget !== undefined) service.peerForget = extras.peerForget;
+  return { service, calls: () => recallCalls };
+}
 
 function makeServer(
-  recallImpl: () => Promise<unknown>,
+  recallImpl: () => Promise<EngramAccessRecallResponse>,
   options: Partial<ConstructorParameters<typeof EngramAccessHttpServer>[0]> = {},
-  serviceExtras: Record<string, unknown> = {},
+  extras: RecallFastPathServiceExtras = {}
 ) {
-  let recallCalls = 0;
-  const service = {
-    recall: () => {
-      recallCalls += 1;
-      return recallImpl();
-    },
-    ...serviceExtras,
-  } as unknown as EngramAccessService;
+  const { service, calls } = recallFastPathStub(recallImpl, extras);
   const server = new EngramAccessHttpServer({
     service,
     port: 0,
@@ -42,15 +68,15 @@ function makeServer(
     adminConsoleEnabled: false,
     ...options,
   });
-  return { server, calls: () => recallCalls };
+  return { server, calls };
 }
 
 async function postRecall(
   port: number,
-  body: Record<string, unknown>,
-  extraHeaders: Record<string, string> = {},
-  bearerToken = "test-token",
-): Promise<{ status: number; json: unknown }> {
+  body: RecallPostBody,
+  extraHeaders: Readonly<Record<string, string>> = {},
+  bearerToken = "test-token"
+): Promise<{ status: number; json: RecallHttpJson }> {
   const response = await fetch(`http://127.0.0.1:${port}/engram/v1/recall`, {
     method: "POST",
     headers: {
@@ -60,7 +86,9 @@ async function postRecall(
     },
     body: JSON.stringify(body),
   });
-  return { status: response.status, json: await response.json() };
+  // SAFETY: the recall route returns EngramAccessRecallResponse on 200 or the standard error envelope otherwise.
+  const json = (await response.json()) as RecallHttpJson;
+  return { status: response.status, json };
 }
 
 test("#14083: repeat identical recall is served from the fast path without a second service call", async () => {
@@ -102,12 +130,15 @@ test("#14083: differing envelopes miss the fast path", async () => {
 });
 
 test("#14083: TTL expiry re-reads from the service", async (t) => {
-  const { server, calls } = makeServer(async () => ({
-    context: "",
-    count: 0,
-    memoryIds: [],
-    results: [],
-  }), { recallFastPathTtlMs: 60_000 });
+  const { server, calls } = makeServer(
+    async () => ({
+      context: "",
+      count: 0,
+      memoryIds: [],
+      results: [],
+    }),
+    { recallFastPathTtlMs: 60_000 }
+  );
   const status = await server.start();
   try {
     const body = { query: "expiry probe" };
@@ -170,8 +201,8 @@ test("#14083: fast-path latency holds a generous bound across 100 repeats", asyn
     }
     assert.equal(calls(), 1, "all repeats must ride the fast path");
     const sorted = [...durations].sort((a, b) => a - b);
-    const p99 = sorted[Math.floor(sorted.length * 0.99)];
-    assert.equal(typeof p99, "number");
+    const p99 = sorted[Math.floor(sorted.length * 0.99)] ?? sorted[sorted.length - 1];
+    assert.ok(p99 !== undefined, "p99 sample must exist");
     // In-memory map hit + JSON response on loopback. p99 guards regressions
     // (a path that re-enters SQLite measures 100x this) without one GC pause
     // failing an otherwise-correct fast path on shared runners.
@@ -182,12 +213,15 @@ test("#14083: fast-path latency holds a generous bound across 100 repeats", asyn
 });
 
 test("#14083: recallFastPathTtlMs <= 0 disables the fast path", async () => {
-  const { server, calls } = makeServer(async () => ({
-    context: "",
-    count: 0,
-    memoryIds: [],
-    results: [],
-  }), { recallFastPathTtlMs: 0 });
+  const { server, calls } = makeServer(
+    async () => ({
+      context: "",
+      count: 0,
+      memoryIds: [],
+      results: [],
+    }),
+    { recallFastPathTtlMs: 0 }
+  );
   const status = await server.start();
   try {
     const body = { query: "disabled path" };
@@ -201,15 +235,18 @@ test("#14083: recallFastPathTtlMs <= 0 disables the fast path", async () => {
 
 test("#14083: fast path does not serve one principal's recall to another", async () => {
   let recallGeneration = 0;
-  const { server, calls } = makeServer(async () => {
-    recallGeneration += 1;
-    return {
-      context: "",
-      count: 1,
-      memoryIds: [`m${recallGeneration}`],
-      results: [{ memoryId: `m${recallGeneration}`, content: `principal-payload-${recallGeneration}` }],
-    };
-  }, { trustPrincipalHeader: true });
+  const { server, calls } = makeServer(
+    async () => {
+      recallGeneration += 1;
+      return {
+        context: "",
+        count: 1,
+        memoryIds: [`m${recallGeneration}`],
+        results: [{ memoryId: `m${recallGeneration}`, content: `principal-payload-${recallGeneration}` }],
+      };
+    },
+    { trustPrincipalHeader: true }
+  );
   const status = await server.start();
   try {
     const body = { query: "shared envelope" };
@@ -240,7 +277,7 @@ test("#14083: durable memory write invalidates recall fast path", async () => {
         dryRun: false,
         status: "stored",
       }),
-    },
+    }
   );
   const status = await server.start();
   try {
@@ -282,7 +319,7 @@ test("#14083: namespace-scoped bearer tokens do not share recall fast-path entri
         { token: "tok-a", capabilities: { version: 1, namespaces: ["ns_a"] } },
         { token: "tok-b", capabilities: { version: 1, namespaces: ["ns_b"] } },
       ],
-    },
+    }
   );
   const status = await server.start();
   try {
@@ -308,7 +345,7 @@ test("#14083: observe invalidates recall fast path", async () => {
     {},
     {
       observe: async () => ({ sessionKey: "observe-session" }),
-    },
+    }
   );
   const status = await server.start();
   try {
@@ -355,7 +392,7 @@ test("#14083: peer delete invalidates recall fast path", async () => {
     },
     {
       peerDelete: async () => ({ ok: true, deleted: true }),
-    },
+    }
   );
   const status = await server.start();
   try {
@@ -394,7 +431,7 @@ test("#14083: peer forget invalidates recall fast path", async () => {
     },
     {
       peerForget: async () => ({ ok: true }),
-    },
+    }
   );
   const status = await server.start();
   try {
