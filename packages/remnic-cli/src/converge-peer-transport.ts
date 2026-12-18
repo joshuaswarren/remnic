@@ -4,6 +4,7 @@ import {
   OFFLINE_SYNC_FILE_CONTENT_MAX_CHUNK_BYTES,
   OFFLINE_SYNC_FILE_CONTENT_TRANSFER_CHUNK_BYTES,
   isInternalRemnicStatePath,
+  type OfflineSyncChange,
 } from "@remnic/core";
 import { normalizeConvergePeerUrl } from "@remnic/core/reconcile/cursor.js";
 import type { ReconcileManifest } from "@remnic/core/reconcile/manifest.js";
@@ -680,7 +681,8 @@ export async function postPeerFileDeletion(
   token?: string,
   fetchImpl: typeof fetch = globalThis.fetch,
   timeoutMs = DEFAULT_PEER_REQUEST_TIMEOUT_MS,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  deletionMtimeMs?: number
 ): Promise<"applied" | "skipped" | false> {
   assertTransferablePeerPath(filePath);
   const base = normalizePeerBaseUrl(peerUrl);
@@ -690,6 +692,9 @@ export async function postPeerFileDeletion(
     ...(token ? { authorization: `Bearer ${token}` } : {}),
   };
   let previousAttemptFailed = false;
+  // The receiver records the time as the deletion revision it relays on.
+  const deleteChange: Extract<OfflineSyncChange, { type: "delete" }> = { type: "delete", path: filePath, baseSha256 };
+  if (deletionMtimeMs !== undefined) deleteChange.mtimeMs = deletionMtimeMs;
   for (const route of routes) {
     try {
       const response = await fetchPeerRequest(
@@ -706,7 +711,7 @@ export async function postPeerFileDeletion(
               createdAt: new Date().toISOString(),
               sourceId: "remnic-converge",
               includeTranscripts: false,
-              changes: [{ type: "delete", path: filePath, baseSha256 }],
+              changes: [deleteChange],
             },
           }),
           ...(signal ? { signal } : {}),

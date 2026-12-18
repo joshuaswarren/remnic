@@ -1,4 +1,4 @@
-import { advanceEmbeddingGenerationMarker, embeddingGenerationMembership, resolveConvergeCaptureWriteLockBackoff, type OfflineSyncFileTarget } from "@remnic/core";
+import { advanceEmbeddingGenerationMarker, embeddingGenerationMembership, resolveConvergeCaptureWriteLockBackoff, type OfflineSyncFileDeleteTarget } from "@remnic/core";
 import { isTombstoneBlockedCaptureWriteLockBusy } from "@remnic/core/capture-write-lock-backoff.js";
 import type { ConvergeConfig } from "@remnic/core/types.js";
 
@@ -16,7 +16,7 @@ export function createConvergeStorageIoOpener(
 // Keep this outside the shared IO adapter: generation removal already holds its lock.
 export async function deleteConvergeFile(
   io: OfflineStorageIo,
-  target: OfflineSyncFileTarget,
+  target: OfflineSyncFileDeleteTarget,
   expectedSha256: string,
 ): Promise<void> {
   await advanceEmbeddingGenerationMarker(

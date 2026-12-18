@@ -59,8 +59,11 @@ test("readLocalDeletionRevisions fails on a corrupt file instead of guessing", a
     await assert.rejects(readLocalDeletionRevisions(rootDir), /malformed deletion revision: path must be/);
   }, JSON.stringify({ version: 1, deletions: [{ path: "facts/a.md", mtimeMs: 1 }, { path: "", mtimeMs: 2 }] }));
   await withRoot(async (rootDir) => {
-    await assert.rejects(readLocalDeletionRevisions(rootDir), /deletion revisions must be an array/);
+    // The local file must carry the storage reader's whole envelope, so a
+    // non-array list is rejected before the entry parser sees it.
+    await assert.rejects(readLocalDeletionRevisions(rootDir), /deletion revision metadata is invalid/);
   }, JSON.stringify({ version: 1, deletions: "none" }));
+  assert.throws(() => deletionRevisionsIn({ deletions: "none" }), /deletion revisions must be an array/);
 });
 
 test("deletionRevisionsIn reads no evidence from a document that carries no list", () => {
@@ -90,4 +93,68 @@ test("parseDeletionRevision rejects shapes a plan could misread", () => {
     path: "facts/a.md",
     mtimeMs: 0,
   });
+});
+
+test("parseDeletionRevision applies the planner's path and date-range checks", () => {
+  // Each of these passed the old shape-only parser and then failed the
+  // planner, which stopped EVERY namespace instead of excluding this one.
+  const bad: Json[] = [
+    { path: "../bad", mtimeMs: 1 },
+    { path: "facts/../../bad", mtimeMs: 1 },
+    { path: "/abs/path.md", mtimeMs: 1 },
+    { path: "facts\\a.md", mtimeMs: 1 },
+    { path: "facts/a.md", mtimeMs: 1e20 },
+    { path: "facts/a.md", mtimeMs: 8_640_000_000_000_001 },
+  ];
+  for (const entry of bad) {
+    assert.throws(() => parseDeletionRevision(entry), /malformed deletion revision/, JSON.stringify(entry));
+  }
+  assert.deepEqual(parseDeletionRevision({ path: "facts/a.md", mtimeMs: 8_640_000_000_000_000 }), {
+    path: "facts/a.md",
+    mtimeMs: 8_640_000_000_000_000,
+  });
+  assert.throws(() => deletionRevisionsIn({ deletions: [{ path: "../bad", mtimeMs: 1 }] }), /malformed deletion revision/);
+});
+
+test("readLocalDeletionRevisions holds the local file to the storage reader's envelope", async () => {
+  const invalid: string[] = [
+    JSON.stringify({ version: 2, deletions: [{ path: "facts/a.md", mtimeMs: 1 }] }),
+    JSON.stringify({ deletions: [{ path: "facts/a.md", mtimeMs: 1 }] }),
+    JSON.stringify({ version: 1, deletions: [], extra: true }),
+    JSON.stringify([{ path: "facts/a.md", mtimeMs: 1 }]),
+    JSON.stringify({ version: 1 }),
+    JSON.stringify({ version: 1, deletions: null }),
+  ];
+  for (const metadata of invalid) {
+    await withRoot(async (rootDir) => {
+      await assert.rejects(readLocalDeletionRevisions(rootDir), /deletion revision metadata is invalid/, metadata);
+    }, metadata);
+  }
+});
+
+test("readLocalDeletionRevisions rejects two spellings of one path identity", async () => {
+  await withRoot(
+    async (rootDir) => {
+      await assert.rejects(readLocalDeletionRevisions(rootDir), /duplicate path/);
+    },
+    JSON.stringify({
+      version: 1,
+      deletions: [
+        { path: "facts/Cafe\u0301.md", mtimeMs: 1 },
+        { path: "facts/caf\u00e9.md", mtimeMs: 2 },
+      ],
+    })
+  );
+  await withRoot(
+    async (rootDir) => {
+      await assert.rejects(readLocalDeletionRevisions(rootDir), /duplicate path/);
+    },
+    JSON.stringify({
+      version: 1,
+      deletions: [
+        { path: "facts/A.md", mtimeMs: 1 },
+        { path: "facts/a.md", mtimeMs: 2 },
+      ],
+    })
+  );
 });
