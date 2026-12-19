@@ -180,6 +180,31 @@ test("#14083: repeat identical recall is served from the fast path without a sec
   }
 });
 
+test("#3836: degraded retrievalFailure within TTL is fast-path cached", async () => {
+  const degraded = recallResponseFixture({
+    count: 0,
+    memoryIds: [],
+    results: [],
+    retrievalFailure: {
+      reason: "backend_unavailable",
+      detail: "qmd:deadline_exceeded (hot qmd enrichment abandoned (enrichment deadline))",
+    },
+  });
+  const { server, calls } = makeServer(async () => degraded, { recallFastPathTtlMs: 60_000 });
+  const status = await server.start();
+  try {
+    const body = { query: "hourly degraded probe" };
+    const first = await postRecall(status.port, body);
+    assert.equal(first.status, 200);
+    const second = await postRecall(status.port, body);
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.json, first.json);
+    assert.equal(calls(), 1, "degraded 200 must warm-hit without a second pipeline");
+  } finally {
+    await server.stop();
+  }
+});
+
 test("#14083: cache hit applies the caller traceId and omits stale telemetry", async () => {
   const { server, calls } = makeServer(async () =>
     recallResponseFixture({

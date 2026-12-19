@@ -85,7 +85,7 @@ export function normalizeBackendTripReason(reason: string): string {
 
 export function extractNonRecoverableBackendReason(reason: string): string | null {
   const match = reason.match(
-    /Failed to load model|Library not loaded|different Team IDs|code signature|llm_engine_mlx_amphibian/i,
+    /Failed to load model|Library not loaded|different Team IDs|code signature|llm_engine_mlx_amphibian|unknown model|model not found|model.{0,200}does not exist/i,
   );
   return match?.[0] ?? null;
 }
@@ -302,8 +302,12 @@ function trimTrailingSlashes(url: string): string {
   return end === url.length ? url : url.slice(0, end);
 }
 
+export function isModelScopedBackendReason(reason: string): boolean {
+  return /unknown model|model not found|model.{0,200}does not exist/i.test(reason);
+}
+
 /** Circuit-breaker and rate-limit scope when recall/extraction share one proxy URL. */
-export function formatLocalLlmPoolKey(chatUrl: string, operation: string): string {
+export function formatLocalLlmPoolKey(chatUrl: string, operation: string, model?: string): string {
   let normalized = chatUrl.replace("localhost", "127.0.0.1");
   normalized = trimTrailingSlashes(normalized);
   if (normalized.endsWith("/v1")) {
@@ -312,7 +316,9 @@ export function formatLocalLlmPoolKey(chatUrl: string, operation: string): strin
   const completions = normalized.endsWith("/chat/completions")
     ? normalized
     : `${normalized}/v1/chat/completions`;
-  return `${completions}|op=${operation}`;
+  const base = `${completions}|op=${operation}`;
+  const trimmedModel = model?.trim();
+  return trimmedModel ? `${base}|model=${trimmedModel}` : base;
 }
 
 /** HTTP headers the jarvis-ml recall proxy reads for pool routing. */
@@ -363,8 +369,9 @@ export function getLocalLlmTrippedBackendPoolState(
   now: number,
   chatUrl: string,
   operation: string,
+  model?: string,
 ): LocalLlmBackendPoolState | null {
-  const key = formatLocalLlmPoolKey(chatUrl, operation);
+  const key = formatLocalLlmPoolKey(chatUrl, operation, model);
   const map = localLlmBackendPoolMap();
   const state = map.get(key) ?? null;
   if (!state) return null;
@@ -380,8 +387,8 @@ export function getLocalLlmTrippedBackendPoolState(
  * absent. The tombstone stays in the map so every client holding a cached
  * health verdict can observe the transition once — deleting on first read left
  * later clients stale (wAN review on #3474). */
-export function localLlmBackendPoolExpiredAtMs(now: number, chatUrl: string, operation: string): number | null {
-  const key = formatLocalLlmPoolKey(chatUrl, operation);
+export function localLlmBackendPoolExpiredAtMs(now: number, chatUrl: string, operation: string, model?: string): number | null {
+  const key = formatLocalLlmPoolKey(chatUrl, operation, model);
   const state = localLlmBackendPoolMap().get(key) ?? null;
   if (state && state.untilMs <= now) {
     state.expiredAtMs ??= state.untilMs;
@@ -390,14 +397,80 @@ export function localLlmBackendPoolExpiredAtMs(now: number, chatUrl: string, ope
   return null;
 }
 
+export const LOCAL_LLM_CIRCUIT_OPEN_LOG_INTERVAL_MS = 60_000;
+
+export type LocalLlmPoolGateOutcome = { kind: "expiry-seen" } | { kind: "tripped" };
+
+export type LocalLlmPoolGateBeforeHealthCheck = {
+  continueHealthCheck: boolean;
+  availability?: boolean | null;
+  lastHealthCheck?: number;
+};
+
+export function localLlmPoolGateBeforeHealthCheck(
+  gate: LocalLlmPoolGateOutcome | null,
+): LocalLlmPoolGateBeforeHealthCheck {
+  if (gate?.kind === "expiry-seen") {
+    return { continueHealthCheck: true, availability: null, lastHealthCheck: 0 };
+  }
+  if (gate?.kind === "tripped") {
+    return { continueHealthCheck: false, availability: false, lastHealthCheck: 0 };
+  }
+  return { continueHealthCheck: true };
+}
+
+/** Model-scoped pool expiry + circuit gate for LocalLlmClient.checkAvailability (#3836). */
+export function runLocalLlmBackendPoolGate(params: {
+  now: number;
+  chatUrl: string;
+  operation?: string;
+  model?: string;
+  poolExpirySeenMs: Map<string, number>;
+  poolCircuitOpenLoggedMs: Map<string, number>;
+}): LocalLlmPoolGateOutcome | null {
+  const { now, chatUrl, operation, model, poolExpirySeenMs, poolCircuitOpenLoggedMs } = params;
+  const poolOperation = operation ?? "unspecified";
+  const poolKeys = [
+    formatLocalLlmPoolKey(chatUrl, poolOperation),
+    ...(model ? [formatLocalLlmPoolKey(chatUrl, poolOperation, model)] : []),
+  ];
+  let sawExpiry = false;
+  for (const poolKey of poolKeys) {
+    const poolModel = poolKey.includes("|model=") ? model : undefined;
+    const expiredAtMs = localLlmBackendPoolExpiredAtMs(now, chatUrl, poolOperation, poolModel);
+    if (expiredAtMs !== null && expiredAtMs > (poolExpirySeenMs.get(poolKey) ?? 0)) {
+      poolExpirySeenMs.set(poolKey, expiredAtMs);
+      sawExpiry = true;
+    }
+  }
+  if (sawExpiry) return { kind: "expiry-seen" };
+  const globalTripped = getLocalLlmTrippedBackendPoolState(now, chatUrl, poolOperation);
+  const modelTripped =
+    model ? getLocalLlmTrippedBackendPoolState(now, chatUrl, poolOperation, model) : null;
+  const trippedState = globalTripped ?? modelTripped;
+  if (!trippedState) return null;
+  const logPoolKey = globalTripped ? poolKeys[0] : (poolKeys[1] ?? poolKeys[0]);
+  const lastLogged = poolCircuitOpenLoggedMs.get(logPoolKey) ?? 0;
+  if (now - lastLogged >= LOCAL_LLM_CIRCUIT_OPEN_LOG_INTERVAL_MS) {
+    poolCircuitOpenLoggedMs.set(logPoolKey, now);
+    log.info(
+      `local LLM availability: backend circuit open for ${Math.max(0, trippedState.untilMs - now)}ms (${trippedState.reason}) op=${poolOperation}`,
+    );
+  }
+  return { kind: "tripped" };
+}
+
 export function markLocalLlmBackendPoolUnavailable(
   reason: string,
   durationMs: number,
   chatUrl: string,
   operation: string,
+  model?: string,
 ): void {
   const normalizedReason = normalizeBackendTripReason(reason);
-  const key = formatLocalLlmPoolKey(chatUrl, operation);
+  const scopedModel =
+    model && isModelScopedBackendReason(normalizedReason) ? model : undefined;
+  const key = formatLocalLlmPoolKey(chatUrl, operation, scopedModel);
   if (durationMs > 0) {
     localLlmBackendPoolMap().set(key, { untilMs: Date.now() + durationMs, reason: normalizedReason });
   } else {

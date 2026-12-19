@@ -1940,13 +1940,13 @@ export interface PluginConfig
   entityRetrievalMaxRelatedEntities: number;
   entityRetrievalRecentTurns: number;
   entitySchemas?: Record<string, EntitySchemaDefinition>;
-  // Recall assembly controls
   recallBudgetChars: number;
   /** Maximum fraction of the total recall budget that the behavioral profile may consume. */
   recallProfileMaxRatio: number;
   recallOuterTimeoutMs: number;
   recallCoreDeadlineMs: number;
   recallEnrichmentDeadlineMs: number;
+  recallQmdFetchDeadlineMs: number;
   recallPipeline: RecallSectionConfig[];
   /** Apply Maximal Marginal Relevance to the final recall selection per-section. */
   recallMmrEnabled: boolean;

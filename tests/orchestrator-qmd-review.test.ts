@@ -25,6 +25,7 @@ test("fetchQmdMemoryResultsWithArtifactTopUp forwards QMD search options and ski
     workspaceDir: path.join(memoryDir, "workspace"),
     qmdIntentHintsEnabled: true,
     qmdExplainEnabled: true,
+    recallQmdFetchDeadlineMs: 0,
   });
   const orchestrator = new Orchestrator(cfg) as any;
 
@@ -157,6 +158,7 @@ test("fetchQmdMemoryResultsWithArtifactTopUp keeps hybrid top-up active when QMD
     workspaceDir: path.join(memoryDir, "workspace"),
     qmdIntentHintsEnabled: true,
     qmdExplainEnabled: true,
+    recallQmdFetchDeadlineMs: 0,
   });
   const orchestrator = new Orchestrator(cfg) as any;
 
@@ -238,6 +240,7 @@ test("fetchQmdMemoryResultsWithArtifactTopUp keeps hybrid top-up active when the
     searchBackend: "orama",
     qmdIntentHintsEnabled: true,
     qmdExplainEnabled: true,
+    recallQmdFetchDeadlineMs: 0,
   });
   const orchestrator = new Orchestrator(cfg) as any;
 

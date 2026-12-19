@@ -575,3 +575,12 @@ test("backend circuit on one proxy operation does not trip another", () => {
   assert.ok(getLocalLlmTrippedBackendPoolState(now, chatUrl, "extraction"));
   assert.equal(getLocalLlmTrippedBackendPoolState(now, chatUrl, "rerank"), null);
 });
+
+test("#3841: unknown-model circuit is scoped to the requested model", () => {
+  const chatUrl = "http://127.0.0.1:4399/v1/chat/completions";
+  const now = Date.now();
+  markLocalLlmBackendPoolUnavailable("unknown model jw-core-4b", 60_000, chatUrl, "lcm-summarize", "jw-core-4b");
+  assert.ok(getLocalLlmTrippedBackendPoolState(now, chatUrl, "lcm-summarize", "jw-core-4b"));
+  assert.equal(getLocalLlmTrippedBackendPoolState(now, chatUrl, "lcm-summarize", "MiniMax-M3.1-Flash"), null);
+  assert.equal(getLocalLlmTrippedBackendPoolState(now, chatUrl, "lcm-summarize"), null);
+});

@@ -27,6 +27,8 @@ import {
   localLlmBackendPoolExpiredAtMs,
   getLocalLlmTrippedBackendPoolState,
   markLocalLlmBackendPoolUnavailable,
+  localLlmPoolGateBeforeHealthCheck,
+  runLocalLlmBackendPoolGate,
   type LocalLlmChatCompletionOptions,
   type LocalLlmChatCompletionResult,
 } from "./local-llm-helpers.js";
@@ -36,7 +38,6 @@ import {
   orderedLocalServers,
   type LocalLlmType,
 } from "./local-llm-servers.js";
-
 export type { LocalLlmType } from "./local-llm-servers.js";
 
 /** Trim trailing slash characters without backtracking regex. */
@@ -183,6 +184,7 @@ export class LocalLlmClient {
   private isAvailable: boolean | null = null;
   private lastHealthCheck: number = 0;
   private poolExpirySeenMs = new Map<string, number>(); // pool key → lapsed-circuit instant already invalidated
+  private poolCircuitOpenLoggedMs = new Map<string, number>(); // pool key → last "circuit open" info log
   private readonly availabilityProbe = new SingleFlightProbe();
   private detectedType: LocalLlmType | null = null;
   private cachedModelInfo: LocalModelInfo | null = null;
@@ -270,8 +272,9 @@ export class LocalLlmClient {
     durationMs: number,
     chatUrl: string,
     operation: string,
+    model?: string,
   ): void {
-    markLocalLlmBackendPoolUnavailable(reason, durationMs, chatUrl, operation);
+    markLocalLlmBackendPoolUnavailable(reason, durationMs, chatUrl, operation, model);
     this.isAvailable = false;
     this.lastHealthCheck = 0;
     log.warn(
@@ -324,29 +327,25 @@ export class LocalLlmClient {
     signal?: AbortSignal,
     chatUrl?: string,
     operation?: string,
+    model?: string,
   ): Promise<boolean> {
     if (signal?.aborted) return false;
     const now = Date.now(); // cache health check results for 1 minute
     if (chatUrl) {
-      // An empty label is a real pool key: a "" caller still sees a recorded circuit (wAN on #3474).
-      const poolOperation = operation ?? "unspecified";
-      const poolKey = formatLocalLlmPoolKey(chatUrl, poolOperation);
-      // A lapsed circuit stays visible as a tombstone; each client clears its cached verdict once.
-      const expiredAtMs = localLlmBackendPoolExpiredAtMs(now, chatUrl, poolOperation);
-      if (expiredAtMs !== null && expiredAtMs > (this.poolExpirySeenMs.get(poolKey) ?? 0)) {
-        this.poolExpirySeenMs.set(poolKey, expiredAtMs);
-        this.isAvailable = null;
-        this.lastHealthCheck = 0;
+      const gate = runLocalLlmBackendPoolGate({
+        now,
+        chatUrl,
+        operation,
+        model,
+        poolExpirySeenMs: this.poolExpirySeenMs,
+        poolCircuitOpenLoggedMs: this.poolCircuitOpenLoggedMs,
+      });
+      const gateBeforeCheck = localLlmPoolGateBeforeHealthCheck(gate);
+      if (gateBeforeCheck.availability !== undefined) {
+        this.isAvailable = gateBeforeCheck.availability;
+        this.lastHealthCheck = gateBeforeCheck.lastHealthCheck ?? 0;
       }
-      const trippedState = getLocalLlmTrippedBackendPoolState(now, chatUrl, poolOperation);
-      if (trippedState) {
-        this.isAvailable = false;
-        this.lastHealthCheck = 0;
-        log.info(
-          `local LLM availability: backend circuit open for ${Math.max(0, trippedState.untilMs - now)}ms (${trippedState.reason}) op=${poolOperation}`,
-        );
-        return false;
-      }
+      if (!gateBeforeCheck.continueHealthCheck) return false;
     }
     if (this.isAvailable !== null && now - this.lastHealthCheck < LocalLlmClient.HEALTH_CHECK_INTERVAL_MS) {
       return this.isAvailable;
@@ -881,7 +880,8 @@ export class LocalLlmClient {
       chatUrl = baseUrl.endsWith("/v1")
         ? `${baseUrl}/chat/completions`
         : `${baseUrl}/v1/chat/completions`;
-      const isAvailable = await this.checkAvailability(signal, chatUrl, operation);
+      const requestModel = options.model ?? this.config.localLlmModel;
+      const isAvailable = await this.checkAvailability(signal, chatUrl, operation, requestModel);
       if (!isAvailable) {
         log.debug(
           `local LLM: checkAvailability returned false for ${this.config.localLlmUrl} op=${operation}`,
@@ -890,7 +890,6 @@ export class LocalLlmClient {
       }
 
       const promptChars = messages.reduce((sum, m) => sum + (m.content?.length ?? 0), 0);
-      const requestModel = options.model ?? this.config.localLlmModel;
       const requestBody: LocalLlmChatRequestBody = {
         model: requestModel,
         messages,
@@ -1119,6 +1118,7 @@ export class LocalLlmClient {
             this.config.localLlm400CooldownMs,
             chatUrl,
             operation,
+            requestModel,
           );
           this.consecutive400s = 0;
           return null;

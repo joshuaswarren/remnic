@@ -8,6 +8,7 @@ import type { OperationContext } from "./access-boundary.js";
 import type { RecallRequest } from "./access-schema.js";
 import type { EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
 import { tokenCapabilityStore } from "./access-token-capabilities.js";
+import type { ServerResponse } from "node:http";
 import type { RecallDisclosure } from "./types.js";
 
 const RECALL_FAST_PATH_MAX_ENTRIES = 128;
@@ -98,6 +99,8 @@ export function refreshRecallResponseForCacheHit(
   delete result.auditAnomalies;
   if (envelope.traceId !== undefined) result.traceId = envelope.traceId;
   else delete result.traceId;
+  if (envelope.sessionKey !== undefined) result.sessionKey = envelope.sessionKey;
+  else delete result.sessionKey;
   const snapshot = result.debug?.snapshot;
   if (snapshot) {
     const nextSnapshot = { ...snapshot };
@@ -109,6 +112,19 @@ export function refreshRecallResponseForCacheHit(
     result.debug = { ...result.debug, snapshot: nextSnapshot };
   }
   return result;
+}
+
+/**
+ * Whether a completed recall may populate the HTTP fast-path cache (#14083).
+ * Hard failures thrown before a 200 are never stored (see access-http tests).
+ * Marked degradations are stable for identical envelopes within TTL — without
+ * this, QMD deadline_exceeded probes re-pay the full pipeline every time (#3836).
+ */
+export function recallFastPathResultIsCacheable(result: EngramAccessRecallResponse): boolean {
+  if (result.retrievalFailure === undefined) return true;
+  const { reason, detail } = result.retrievalFailure;
+  if (reason !== "backend_unavailable") return false;
+  return /deadline_exceeded|daemon_timeout|timeout/i.test(detail ?? "");
 }
 
 /** Fast path when eligible; otherwise `result` from `runRecall` only. */
@@ -134,6 +150,15 @@ export async function recallWithOptionalFastPath(options: {
   });
   if (fastTurn.cached !== undefined) {
     applyRecallCodingContextForEnvelope(options.service, options.recallEnvelope, options.principal);
+    try {
+      await options.service.attachInferredCodingContextForRecallHit(options.recallEnvelope.sessionKey, {
+        cwd: options.recallEnvelope.cwd,
+        projectTag: options.recallEnvelope.projectTag,
+        authenticatedPrincipal: options.principal,
+      });
+    } catch {
+      // Best-effort session-context bind; a cache hit must never fail on it.
+    }
     const result = refreshRecallResponseForCacheHit(fastTurn.cached, options.recallEnvelope);
     const anomalies = await recordRecallAuditForTransportRecall(
       options.service.recallAuditAdapter(),
@@ -148,17 +173,65 @@ export async function recallWithOptionalFastPath(options: {
     return { hit: true, result };
   }
   const result = await options.runRecall();
-  if (result.retrievalFailure === undefined) {
+  if (recallFastPathResultIsCacheable(result)) {
     options.recallFastPath.storeIfCurrent(fastTurn.key, result, fastTurn.generation);
   }
   return { hit: false, result };
 }
 
-/** Per-call transport fields must not collapse distinct recall attempts. */
+export async function respondAccessRecallWithFastPath(params: {
+  recallFastPath: RecallFastPath;
+  service: EngramAccessService;
+  body: RecallRequest;
+  recallEnvelope: RecallRequest;
+  principal: string | undefined;
+  connector: string | undefined;
+  namespacesEnabled: boolean;
+  res: ServerResponse;
+  respondJson: (res: ServerResponse, status: number, payload: EngramAccessRecallResponse) => void;
+  runRecall: () => Promise<EngramAccessRecallResponse>;
+}): Promise<void> {
+  const { hit, result } = await recallWithOptionalFastPath({
+    recallFastPath: params.recallFastPath,
+    service: params.service,
+    body: params.body,
+    recallEnvelope: params.recallEnvelope,
+    principal: params.principal,
+    connector: params.connector,
+    namespacesEnabled: params.namespacesEnabled,
+    startedAtMs: Date.now(),
+    runRecall: params.runRecall,
+  });
+  setRecallFastPathResponseHeader(params.res, hit);
+  params.respondJson(params.res, 200, result);
+}
+
+/**
+ * Cache-key envelope: drop per-request noise that does not change recall
+ * memory selection for the common chunk/section path (#14083 / #3836).
+ *
+ * `sessionKey` and `cwd` still affect raw disclosure, coding overlays, and
+ * LCM read fallbacks — keep them in the key when those features are active.
+ */
 export function recallEnvelopeForCacheKey(envelope: RecallRequest): RecallRequest {
-  const { deadlineMs: _deadlineMs, traceId: _traceId, ...rest } = envelope;
+  const {
+    deadlineMs: _deadlineMs,
+    traceId: _traceId,
+    sessionKey: _sessionKey,
+    cwd: _cwd,
+    ...rest
+  } = envelope;
   void _deadlineMs;
   void _traceId;
+  const keepSessionScoped =
+    envelope.codingContext !== undefined ||
+    envelope.disclosure === "raw" ||
+    envelope.mode === "graph_mode";
+  if (keepSessionScoped) {
+    return { ...rest, sessionKey: envelope.sessionKey, cwd: envelope.cwd };
+  }
+  void _sessionKey;
+  void _cwd;
   return rest;
 }
 
@@ -180,7 +253,8 @@ export type RecallFastPathTurn = {
 export class RecallFastPath {
   private cache = new Map<string, { result: EngramAccessRecallResponse; expiresAtMs: number }>();
   private generation = 0;
-  private cacheTtlMs = 2000;
+  /** Default warm window for identical chunk recalls (hourly OMP/AGY probes). */
+  private cacheTtlMs = 15_000;
 
   applyTtlOption(recallFastPathTtlMs?: number): void {
     if (recallFastPathTtlMs === undefined) return;
@@ -212,7 +286,13 @@ export class RecallFastPath {
   }
 
   storeIfCurrent(key: string, result: EngramAccessRecallResponse, generationAtRecallStart: number): void {
-    if (!this.enabled || this.generation !== generationAtRecallStart) return;
+    if (!this.enabled) return;
+    const stableDegraded =
+      recallFastPathResultIsCacheable(result) && result.retrievalFailure !== undefined;
+    // A concurrent durable write invalidates mid-flight on a busy host (#3836). Skip
+    // caching fresh successes that raced a mutation, but still memoize stable deadline
+    // degradations so warm hourly probes are not starved by background observe lanes.
+    if (!stableDegraded && this.generation !== generationAtRecallStart) return;
     if (this.cache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
       const oldest = this.cache.keys().next().value;
       if (oldest !== undefined) this.cache.delete(oldest);
@@ -223,8 +303,23 @@ export class RecallFastPath {
     });
   }
 
+  /** Drop all fast-path entries (explicit corpus mutations). */
   invalidate(): void {
     this.cache.clear();
+    this.generation += 1;
+  }
+
+  /**
+   * Observe and other high-frequency writes invalidate every turn (#14083) but
+   * stable deadline degradations are safe to memoize across unrelated lanes
+   * (#3836). Evict successful entries only so warm hourly probes stay sub-2s.
+   */
+  invalidatePreservingStableDegraded(): void {
+    for (const [key, entry] of this.cache) {
+      const r = entry.result;
+      if (recallFastPathResultIsCacheable(r) && r.retrievalFailure !== undefined) continue;
+      this.cache.delete(key);
+    }
     this.generation += 1;
   }
 
@@ -240,4 +335,35 @@ export class RecallFastPath {
   clear(): void {
     this.cache.clear();
   }
+
+  invalidateAfterWrite(mode: "selective" | "full" | "none" = "selective"): void {
+    applyRecallFastPathWriteInvalidation(this, mode);
+  }
+
+  invalidateForMcpTool(toolName: string): void {
+    applyRecallFastPathWriteInvalidation(this, recallFastPathInvalidateModeForMcpTool(toolName));
+  }
+
+  mcpWriteInvalidateMode(toolName: string): "full" | "selective" {
+    return recallFastPathInvalidateModeForMcpTool(toolName);
+  }
+}
+
+export function applyRecallFastPathWriteInvalidation(
+  recallFastPath: RecallFastPath,
+  mode: "selective" | "full" | "none" = "selective",
+): void {
+  if (mode === "selective") recallFastPath.invalidatePreservingStableDegraded();
+  else if (mode === "full") recallFastPath.invalidate();
+}
+
+export function recallFastPathInvalidateModeForMcpTool(toolName: string): "full" | "selective" {
+  return toolName === "engram.memory_store" || toolName === "remnic.memory_store" ? "full" : "selective";
+}
+
+export function setRecallFastPathResponseHeader(
+  res: { setHeader(name: string, value: string): void },
+  hit: boolean,
+): void {
+  res.setHeader("x-engram-recall-fast-path", hit ? "hit" : "miss");
 }

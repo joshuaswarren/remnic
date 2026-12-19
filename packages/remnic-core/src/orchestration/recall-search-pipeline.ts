@@ -25,6 +25,7 @@ import { StorageManager } from "../index.js";
 import { applyDirectorySidecarDrillDown, isDirectorySidecarsEnabledForDir } from "../directory-sidecars.js";
 import { inferIntentFromText, intentCompatibilityScore } from "../intent.js";
 import { log } from "../logger.js";
+import { yieldToEventLoop } from "../recall-qos.js";
 import { NamespaceStorageRouter } from "../namespaces/storage.js";
 import { NegativeExampleStore } from "../negative.js";
 import { normalizeFlatQmdResults, qmdCollectionPathParts } from "./qmd-result-resolver.js";
@@ -71,6 +72,10 @@ import {
 } from "../orchestrator.js";
 import { isActivityDigestPath } from "./orchestrator-helpers.js";
 import { runInQmdSearchCacheRecallScope } from "../memory-cache.js";
+import {
+  recallQmdFetchExecutionSignal,
+  resolveRecallQmdSupportedSearchOptions,
+} from "./recall-qmd-fetch-signal.js";
 import { isGenericRecallExcludedPath, isTopLevelArchivePath } from "./generic-recall-paths.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 
@@ -316,6 +321,7 @@ export class RecallSearchPipelineCoordinator {
     );
     const qmdRecallBudgetMs = this.deps.config.recallEnrichmentDeadlineMs ?? 60_000;
     const qmdRecallBudgetEnabled = qmdRecallBudgetMs > 0;
+    const qmdFetchSignal = recallQmdFetchExecutionSignal(this.deps.config, options.abortSignal);
     const startedAtMs = Date.now();
     return runInQmdSearchCacheRecallScope(qmdRecallBudgetMs, async () => {
     let lastPrimaryResultCount = 0;
@@ -324,19 +330,10 @@ export class RecallSearchPipelineCoordinator {
     let lastHybridTopUpSkippedReason: string | undefined;
     const backendHonorsQmdSearchSignals =
       (this.deps.config.searchBackend ?? "qmd") === "qmd";
-    const resolvedSearchOptions = (() => {
-      const resolver = (
-        this.deps.qmd as {
-          resolveSupportedSearchOptions?: (
-            options?: SearchQueryOptions,
-          ) => SearchQueryOptions | undefined;
-        }
-      ).resolveSupportedSearchOptions;
-      if (typeof resolver === "function") {
-        return resolver.call(this.deps.qmd, options.searchOptions);
-      }
-      return options.searchOptions;
-    })();
+    const resolvedSearchOptions = resolveRecallQmdSupportedSearchOptions(
+      this.deps.qmd,
+      options.searchOptions,
+    );
     const primarySearchOptions = backendHonorsQmdSearchSignals
       ? resolvedSearchOptions
       : options.searchOptions;
@@ -394,14 +391,14 @@ export class RecallSearchPipelineCoordinator {
       }
 
       let primaryResults = options.collection
-        ? options.abortSignal
+        ? qmdFetchSignal
           ? await this.deps.qmd.search(
               prompt,
               options.collection,
               fetchLimit,
               primarySearchOptions,
               {
-                signal: options.abortSignal,
+                signal: qmdFetchSignal,
                 onDegradation: options.onDegradation,
               },
             )
@@ -421,7 +418,7 @@ export class RecallSearchPipelineCoordinator {
             mode: "search",
             searchOptions: primarySearchOptions,
             execution: {
-              signal: options.abortSignal,
+              signal: qmdFetchSignal,
               onDegradation: options.onDegradation,
             },
           });
@@ -465,7 +462,7 @@ export class RecallSearchPipelineCoordinator {
                 options.collection,
                 fetchLimit,
                 {
-                  signal: options.abortSignal,
+                  signal: qmdFetchSignal,
                   onDegradation: options.onDegradation,
                 },
               )
@@ -477,7 +474,7 @@ export class RecallSearchPipelineCoordinator {
                 maxResults: fetchLimit,
                 mode: "hybrid",
                 execution: {
-                  signal: options.abortSignal,
+                  signal: qmdFetchSignal,
                   onDegradation: options.onDegradation,
                 },
               });
@@ -1081,6 +1078,7 @@ export class RecallSearchPipelineCoordinator {
       return { memoryByPath, checkedPaths, unreadablePaths, completed: true };
     }
 
+    let scanned = 0;
     for (const result of results) {
       if (!result.path) continue;
       if (hasMemoryForResult(memoryByPath, result)) {
@@ -1105,6 +1103,10 @@ export class RecallSearchPipelineCoordinator {
           continue;
         }
         throw err;
+      }
+      scanned += 1;
+      if (scanned % 8 === 0) {
+        await yieldToEventLoop();
       }
     }
 

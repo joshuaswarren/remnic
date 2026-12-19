@@ -48,7 +48,12 @@ for (const explicitCollection of [false, true]) {
   test(`flat QMD ${explicitCollection ? "explicit collection" : "namespace fanout bypass"} preserves candidate union and merges native identity (#3194)`, async () => {
     const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-flat-qmd-"));
     try {
-      const cfg = parseConfig({ memoryDir, namespacesEnabled: false, qmdSearchStrategy: "lex-vec" });
+      const cfg = parseConfig({
+        memoryDir,
+        namespacesEnabled: false,
+        qmdSearchStrategy: "lex-vec",
+        recallQmdFetchDeadlineMs: 0,
+      });
       // Pin the Oct 19 recall budgets: this fix must never buy correctness by timing out earlier.
       assert.deepEqual(
         [cfg.recallOuterTimeoutMs, cfg.recallCoreDeadlineMs, cfg.recallEnrichmentDeadlineMs, cfg.qmdDaemonTimeoutMs],
@@ -182,7 +187,7 @@ for (const budget of [undefined, 90_000, 0]) {
 test("namespaced recall keeps every namespace candidate and its fanout options (#3194)", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-qmd-namespace-parity-"));
   try {
-    const cfg = parseConfig({ memoryDir, namespacesEnabled: true });
+    const cfg = parseConfig({ memoryDir, namespacesEnabled: true, recallQmdFetchDeadlineMs: 0 });
     const orchestrator = flatHarness(cfg);
     const namespaces = ["team-a", "team-b"];
     const hits = namespaces.map((namespace) => ({

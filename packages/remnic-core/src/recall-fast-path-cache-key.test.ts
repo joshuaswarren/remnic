@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  RecallFastPath,
+  buildRecallFastPathCacheKey,
+  recallEnvelopeForCacheKey,
+  recallFastPathResultIsCacheable,
+  refreshRecallResponseForCacheHit,
+} from "./recall-fast-path.js";
+import type { EngramAccessRecallResponse } from "./access-service.js";
+
+test("#3836: invalidatePreservingStableDegraded keeps deadline entries", () => {
+  const fp = new RecallFastPath();
+  const key = "k";
+  const degraded = {
+    query: "probe",
+    namespace: "joshuawarren",
+    context: "",
+    count: 0,
+    memoryIds: [],
+    results: [],
+    fallbackUsed: false,
+    sourcesUsed: [],
+    disclosure: "chunk" as const,
+    retrievalFailure: {
+      reason: "backend_unavailable" as const,
+      detail: "qmd:deadline_exceeded",
+    },
+  } satisfies EngramAccessRecallResponse;
+  fp.storeIfCurrent(key, degraded, 0);
+  const success = { ...degraded, retrievalFailure: undefined };
+  fp.storeIfCurrent("ok", success, 0);
+  fp.invalidatePreservingStableDegraded();
+  assert.ok(fp.lookup(key));
+  assert.equal(fp.lookup("ok"), undefined);
+});
+
+test("#3836: stable degraded results survive mid-flight invalidation", () => {
+  const fp = new RecallFastPath();
+  const parts = {
+    recallEnvelope: recallEnvelopeForCacheKey({
+      query: "probe",
+      namespace: "joshuawarren",
+      mode: "auto" as const,
+    }),
+    authenticatedPrincipal: "joshuawarren",
+    sourceConnector: "latency-probe",
+  };
+  const turn = fp.beginHttpTurn(parts);
+  fp.invalidate();
+  const degraded = {
+    query: "probe",
+    namespace: "joshuawarren",
+    context: "",
+    count: 0,
+    memoryIds: [],
+    results: [],
+    fallbackUsed: false,
+    sourcesUsed: [],
+    disclosure: "chunk" as const,
+    retrievalFailure: {
+      reason: "backend_unavailable" as const,
+      detail: "qmd:deadline_exceeded",
+    },
+  } satisfies EngramAccessRecallResponse;
+  fp.storeIfCurrent(turn.key, degraded, turn.generation);
+  assert.ok(fp.lookup(turn.key));
+});
+
+test("#3836: deadline degradation is fast-path cacheable", () => {
+  const degraded = {
+    retrievalFailure: {
+      reason: "backend_unavailable" as const,
+      detail: "qmd:deadline_exceeded (hot qmd enrichment abandoned)",
+    },
+  } satisfies Pick<EngramAccessRecallResponse, "retrievalFailure">;
+  // SAFETY: recallFastPathResultIsCacheable reads only the retrievalFailure field.
+  assert.equal(recallFastPathResultIsCacheable(degraded as EngramAccessRecallResponse), true);
+  assert.equal(
+    // SAFETY: recallFastPathResultIsCacheable reads only the retrievalFailure field.
+    recallFastPathResultIsCacheable({
+      ...degraded,
+      retrievalFailure: { reason: "backend_unavailable", detail: "qmd:search_error (corrupt index)" },
+    } as EngramAccessRecallResponse),
+    false,
+  );
+});
+
+test("#3836: recall cache key ignores sessionKey for chunk recalls without codingContext", () => {
+  const base = {
+    query: "aurora coordination",
+    namespace: "joshuawarren",
+    mode: "auto" as const,
+    topK: 8,
+  };
+  const a = buildRecallFastPathCacheKey({
+    recallEnvelope: recallEnvelopeForCacheKey({
+      ...base,
+      sessionKey: "pi:uuid-a",
+      cwd: "/tmp/a",
+    }),
+    authenticatedPrincipal: "joshuawarren",
+    sourceConnector: "omp",
+  });
+  const b = buildRecallFastPathCacheKey({
+    recallEnvelope: recallEnvelopeForCacheKey({
+      ...base,
+      sessionKey: "pi:uuid-b",
+      cwd: "/tmp/b",
+    }),
+    authenticatedPrincipal: "joshuawarren",
+    sourceConnector: "omp",
+  });
+  assert.equal(a, b, "hourly probes with new sessionKeys must warm-hit");
+});
+
+test("#3836: raw disclosure keeps sessionKey in the cache key", () => {
+  const body = {
+    query: "q",
+    namespace: "n",
+    disclosure: "raw" as const,
+    sessionKey: "s1",
+  };
+  const k1 = recallEnvelopeForCacheKey(body);
+  const k2 = recallEnvelopeForCacheKey({ ...body, sessionKey: "s2" });
+  assert.notEqual(JSON.stringify(k1), JSON.stringify(k2));
+});
+
+test("#3841: refreshRecallResponseForCacheHit rewrites sessionKey", () => {
+  const cached = {
+    query: "q",
+    namespace: "n",
+    context: "",
+    count: 0,
+    memoryIds: [],
+    results: [],
+    fallbackUsed: false,
+    sourcesUsed: [],
+    disclosure: "chunk" as const,
+    sessionKey: "caller-a",
+  } satisfies EngramAccessRecallResponse;
+  const refreshed = refreshRecallResponseForCacheHit(cached, {
+    query: "q",
+    namespace: "n",
+    sessionKey: "caller-b",
+  });
+  assert.equal(refreshed.sessionKey, "caller-b");
+  const cleared = refreshRecallResponseForCacheHit(cached, { query: "q", namespace: "n" });
+  assert.equal(cleared.sessionKey, undefined);
+});
+
+test("extractNonRecoverableBackendReason: unknown model", async () => {
+  const { extractNonRecoverableBackendReason } = await import("./local-llm-helpers.js");
+  assert.match(
+    extractNonRecoverableBackendReason("unknown model jw-core-4b") ?? "",
+    /unknown model/i,
+  );
+});

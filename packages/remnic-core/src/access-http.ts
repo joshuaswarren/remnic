@@ -80,12 +80,7 @@ import { cleanupExpiredChatSessions, enforceChatSessionNamespace } from "./chat/
 import { isDefaultReviewNamespace, listPairs, readPair } from "./contradiction/contradiction-review.js";
 import { isValidResolutionVerb, executeResolution } from "./contradiction/resolution.js";
 import { RelayMissionStoreError } from "./relay/mission.js";
-import {
-  buildRecallOperationContext,
-  buildRecallTransportEnvelope,
-  recallWithOptionalFastPath,
-  RecallFastPath,
-} from "./recall-fast-path.js";
+import { buildRecallOperationContext, buildRecallTransportEnvelope, RecallFastPath, respondAccessRecallWithFastPath } from "./recall-fast-path.js";
 import { ReviewDeckAccessHttpBase } from "./review/review-deck-http-base.js";
 import { serializeInlineScriptValue } from "./inline-script.js";
 import { toDottedRemnicName } from "./access-mcp-tool-names.js";
@@ -1076,7 +1071,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         tagMatch,
         includeLowConfidence,
       });
-      const { result } = await recallWithOptionalFastPath({
+      await respondAccessRecallWithFastPath({
         recallFastPath: this.recallFastPath,
         service: this.service,
         body,
@@ -1084,14 +1079,14 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         principal,
         connector,
         namespacesEnabled: Boolean(this.service.configRef && resolveNamespaceCapabilities(this.service.configRef).namespaces),
-        startedAtMs: Date.now(),
+        res,
+        respondJson: (r, status, payload) => this.respondJson(r, status, payload),
         runRecall: async () => {
           // SAFETY: recall op returns { result: EngramAccessRecallResponse }.
           const output = (await op.run(recallEnvelope, buildRecallOperationContext(this.service, principal, connector, abortSignal))) as { result: EngramAccessRecallResponse };
           return output.result;
         },
       });
-      this.respondJson(res, 200, result);
       return;
     }
 
@@ -1852,7 +1847,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       })) as { result: EngramAccessWriteResponse };
       const response = output.result;
       if (this.shouldCountWriteRateLimit(response as { dryRun?: boolean; idempotencyReplay?: boolean })) {
-        this.recordWriteRateLimitHit(req);
+        this.recordWriteRateLimitHit(req, "full");
       }
       this.respondJson(res, this.writeResponseStatus(response), response);
       return;
@@ -3297,7 +3292,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
             writeRateLimitRecorded = true;
             supportPassportQuota?.commit();
             supportPassportQuota = undefined;
-            this.recallFastPath.invalidate();
+            this.recallFastPath.invalidateForMcpTool(toolName);
           }
       : undefined;
     if (isMcpWrite && !observeSelfEnforcesQuota) {
@@ -3383,9 +3378,9 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         if (supportPassportQuota) {
           supportPassportQuota.commit();
           supportPassportQuota = undefined;
-          this.recallFastPath.invalidate();
+          this.recallFastPath.invalidateForMcpTool(toolName);
         } else {
-          this.recordWriteRateLimitHit(req);
+          this.recordWriteRateLimitHit(req, this.recallFastPath.mcpWriteInvalidateMode(toolName));
         }
         writeRateLimitRecorded = true;
       }
@@ -3973,7 +3968,10 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   }
 
   /** Commit a counted write at the durable boundary; consumes the request's reservation. */
-  protected recordWriteRateLimitHit(req?: IncomingMessage): void {
+  protected recordWriteRateLimitHit(
+    req?: IncomingMessage,
+    recallFastPathInvalidate: "selective" | "full" | "none" = "selective",
+  ): void {
     const pending = req ? this.pendingWriteQuotas.get(req) : undefined;
     if (pending && req) {
       this.pendingWriteQuotas.delete(req);
@@ -3981,7 +3979,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     } else {
       this.writeLimiter.record(this.principalForRateLimit(req));
     }
-    this.recallFastPath.invalidate();
+    this.recallFastPath.invalidateAfterWrite(recallFastPathInvalidate);
   }
 
   /** Release an uncommitted reservation after a rejection, failure, or exempt outcome. */

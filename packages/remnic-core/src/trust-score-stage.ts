@@ -40,6 +40,7 @@ export function trustResultFor(
  */
 
 import { computeMemoryWorth } from "./memory-worth.js";
+import { yieldToEventLoop } from "./recall-qos.js";
 import {
   computeTrustScore,
   trustMultiplier,
@@ -502,6 +503,7 @@ export async function buildTrustSignalsForRerank(
           nsMap = buildTrustSignalMap(memories, now, halfLife);
           signalCache.cache.set(ns, { version, cachedAt: nowMs, signals: nsMap });
           capTrustSignalCache(signalCache.cache, TRUST_SIGNAL_CACHE_MAX_NAMESPACES);
+          await yieldToEventLoop();
         }
         for (const c of normalized) {
           // Preloaded keys were already examined — absent-from-signals means
@@ -550,6 +552,7 @@ export async function buildTrustSignalsForRerank(
         }),
       );
       for (const item of batch) if (item) fallbackMemories.push(item);
+      await yieldToEventLoop();
     }
     if (fallbackMemories.length > 0) {
       const fallbackSignals = buildTrustSignalMap(fallbackMemories, now, halfLife);
