@@ -274,9 +274,13 @@ export class LocalLlmClient {
     operation: string,
     model?: string,
   ): void {
-    markLocalLlmBackendPoolUnavailable(reason, durationMs, chatUrl, operation, model);
-    this.isAvailable = false;
-    this.lastHealthCheck = 0;
+    const modelScoped = markLocalLlmBackendPoolUnavailable(reason, durationMs, chatUrl, operation, model);
+    // A model-only circuit rejects that model only; resetting the backend-wide
+    // health verdict would force every healthy-model request to re-probe.
+    if (!modelScoped) {
+      this.isAvailable = false;
+      this.lastHealthCheck = 0;
+    }
     log.warn(
       `local LLM backend unavailable for ${durationMs}ms: model=${this.config.localLlmModel} reason=${normalizeBackendTripReason(reason)} op=${operation}`,
     );
