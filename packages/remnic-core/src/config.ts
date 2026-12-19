@@ -73,7 +73,6 @@ import { hasLegacyConnectorEntries } from "./connectors/paths.js";
 import {
   parseQmdChunkStrategy,
   parseQmdDaemonTimeoutMs,
-  parseRecallQmdFetchDeadlineMs,
   parseQmdGpuBackend,
   parseQmdSearchStrategy,
   parseQmdSubprocessStrategy,
