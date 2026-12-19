@@ -28,7 +28,7 @@ export interface ContradictionLocalizationConfig {
 }
 
 export function parseContradictionScanConfig(raw: unknown): ContradictionScanConfig {
-  if (raw === undefined || raw === null) {
+  if (raw === undefined) {
     return {
       enabled: true,
       similarityFloor: 0.82,
@@ -38,7 +38,7 @@ export function parseContradictionScanConfig(raw: unknown): ContradictionScanCon
       autoMergeDuplicates: false,
     };
   }
-  if (typeof raw !== "object" || Array.isArray(raw)) {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     const coerced = coerceBool(raw);
     return {
       enabled: coerced ?? false,
@@ -55,7 +55,7 @@ export function parseContradictionScanConfig(raw: unknown): ContradictionScanCon
   const maxPairs = coerceNumber(src.maxPairsPerRun) ?? 500;
   const cooldown = coerceNumber(src.cooldownDays) ?? 14;
   return {
-    enabled: src.enabled === undefined || src.enabled === null ? true : coerceBool(src.enabled) === true,
+    enabled: src.enabled === undefined ? true : coerceBool(src.enabled) === true,
     similarityFloor: Math.min(1, Math.max(0, simFloor)),
     topicOverlapFloor: Math.min(1, Math.max(0, topicFloor)),
     maxPairsPerRun: Math.max(1, maxPairs),
