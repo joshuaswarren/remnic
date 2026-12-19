@@ -41,7 +41,7 @@ test("openLcmDatabase creates all required tables", () => {
     const meta = db
       .prepare("SELECT value FROM lcm_meta WHERE key = 'schema_version'")
       .get() as { value: string };
-    assert.equal(meta.value, "2");
+    assert.equal(meta.value, "3");
 
     db.close();
   } finally {
@@ -60,7 +60,7 @@ test("openLcmDatabase is idempotent", () => {
     const meta = db2
       .prepare("SELECT value FROM lcm_meta WHERE key = 'schema_version'")
       .get() as { value: string };
-    assert.equal(meta.value, "2");
+    assert.equal(meta.value, "3");
     db2.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

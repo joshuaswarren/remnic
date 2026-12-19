@@ -14,6 +14,15 @@ export interface SummaryNode {
   created_at: string;
 }
 
+/**
+ * Parentless nodes at one depth. `idx_lcm_summary_session` is (session_id, depth) and cannot see `parent_id`,
+ * so the old plan read the full row (summary text included) of EVERY node at that depth to find the few
+ * orphans, as cold random reads on the event loop. `idx_lcm_summary_orphans` is a partial index over exactly
+ * the orphans, in `msg_start` order, so this reads only the rows it returns.
+ */
+export const ORPHAN_NODES_SQL =
+  "SELECT * FROM lcm_summary_nodes WHERE session_id = ? AND depth = ? AND parent_id IS NULL ORDER BY msg_start";
+
 export class LcmDag {
   constructor(private readonly db: Database.Database) {}
 
@@ -47,11 +56,8 @@ export class LcmDag {
 
   /** Get leaf nodes (depth=0) for a session without a parent yet, ordered by msg_start. */
   getOrphanNodesAtDepth(sessionId: string, depth: number): SummaryNode[] {
-    return this.db
-      .prepare(
-        "SELECT * FROM lcm_summary_nodes WHERE session_id = ? AND depth = ? AND parent_id IS NULL ORDER BY msg_start",
-      )
-      .all(sessionId, depth) as SummaryNode[];
+    // SAFETY: ORPHAN_NODES_SQL selects every lcm_summary_nodes column (`SELECT *`), which SummaryNode mirrors.
+    return this.db.prepare(ORPHAN_NODES_SQL).all(sessionId, depth) as SummaryNode[];
   }
 
   /** Get all nodes at a given depth for a session. */

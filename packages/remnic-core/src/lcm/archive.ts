@@ -54,6 +54,35 @@ export const estimateTokens = estimateTokenCount;
 
 const PUBLIC_LCM_SEARCH_LIMIT = 100;
 
+/**
+ * Sessions that still hold at least `minTurns` turns (bound twice, in order) past their last depth-0 summary leaf.
+ *
+ * This runs on the main thread at LCM init, so its cost is the cost of a frozen server. The shape matters:
+ * one covering-index pass over the messages gives each session's size; the last leaf end is one seek into
+ * `idx_lcm_summary_leaf_end`; only a session with turns past that end walks its own tail, again on a covering
+ * index. The previous form joined EVERY message row to a materialized subquery through an automatic index
+ * (9.6M probes on the production archive: 88 s with a warm cache, minutes cold) and read the summary table's
+ * full rows to build that subquery. Result sets are identical (pinned against the old statement in
+ * lcm-scan-cost.test.ts).
+ */
+export const UNSUMMARIZED_SESSIONS_SQL = `
+  SELECT s.session_id AS session_id
+  FROM (
+    SELECT t.session_id AS session_id, t.max_turn AS max_turn,
+           COALESCE((SELECT MAX(n.msg_end) FROM lcm_summary_nodes n
+                     WHERE n.session_id = t.session_id AND n.depth = 0), -1) AS last_end
+    FROM (
+      SELECT session_id, MAX(turn_index) AS max_turn
+      FROM lcm_messages
+      GROUP BY session_id
+      HAVING COUNT(*) >= ?
+    ) t
+  ) s
+  WHERE s.max_turn > s.last_end
+    AND (SELECT COUNT(*) FROM lcm_messages m
+         WHERE m.session_id = s.session_id AND m.turn_index > s.last_end) >= ?
+`;
+
 function normalizeSearchLimit(limit: number, fallback = 10, max = PUBLIC_LCM_SEARCH_LIMIT): number {
   if (typeof limit !== "number" || !Number.isFinite(limit)) return fallback;
   const normalized = Math.floor(limit);
@@ -237,22 +266,8 @@ export class LcmArchive {
     if (minTurns <= 0) return [];
     // SAFETY: the query returns one `session_id` column per session.
     const rows = this.db
-      .prepare(
-        `
-        SELECT m.session_id AS session_id
-        FROM lcm_messages m
-        LEFT JOIN (
-          SELECT session_id, MAX(msg_end) AS last_end
-          FROM lcm_summary_nodes
-          WHERE depth = 0
-          GROUP BY session_id
-        ) leaves ON leaves.session_id = m.session_id
-        WHERE m.turn_index > COALESCE(leaves.last_end, -1)
-        GROUP BY m.session_id
-        HAVING COUNT(*) >= ?
-      `,
-      )
-      .all(minTurns) as Array<{ session_id: string }>;
+      .prepare(UNSUMMARIZED_SESSIONS_SQL)
+      .all(minTurns, minTurns) as Array<{ session_id: string }>;
     return rows.map((row) => row.session_id);
   }
 

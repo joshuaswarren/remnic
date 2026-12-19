@@ -11,6 +11,7 @@
     "packages/import-lossless-claw/src/source.test.ts",
     "packages/remnic-core/src/lcm-engine.test.ts",
     "packages/remnic-core/src/lcm-recall.test.ts",
+    "packages/remnic-core/src/lcm-scan-cost.test.ts",
     "packages/remnic-core/src/runtime/better-sqlite.test.ts",
     "tests/amb-integration.test.ts",
     "tests/export-import-sqlite.test.ts",

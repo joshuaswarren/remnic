@@ -6,7 +6,8 @@ import {
   type BetterSqlite3Database,
 } from "../runtime/better-sqlite.js";
 
-const LCM_SCHEMA_VERSION = 2;
+// v3: idx_lcm_summary_leaf_end and idx_lcm_summary_orphans (restart-scan and roll-up cost on large archives).
+const LCM_SCHEMA_VERSION = 3;
 
 export function openLcmDatabase(memoryDir: string): BetterSqlite3Database {
   const dbPath = path.join(memoryDir, "state", "lcm.sqlite");
@@ -109,6 +110,10 @@ function createTables(db: BetterSqlite3Database): void {
       ON lcm_summary_nodes(session_id, depth);
     CREATE INDEX IF NOT EXISTS idx_lcm_summary_range
       ON lcm_summary_nodes(session_id, msg_start, msg_end);
+    CREATE INDEX IF NOT EXISTS idx_lcm_summary_leaf_end
+      ON lcm_summary_nodes(session_id, depth, msg_end);
+    CREATE INDEX IF NOT EXISTS idx_lcm_summary_orphans
+      ON lcm_summary_nodes(session_id, depth, msg_start) WHERE parent_id IS NULL;
 
     CREATE TABLE IF NOT EXISTS lcm_compaction_events (
       id            INTEGER PRIMARY KEY AUTOINCREMENT,
