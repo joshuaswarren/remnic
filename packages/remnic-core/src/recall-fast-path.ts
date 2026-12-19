@@ -264,8 +264,23 @@ export class RecallFastPath {
     });
   }
 
+  /** Drop all fast-path entries (explicit corpus mutations). */
   invalidate(): void {
     this.cache.clear();
+    this.generation += 1;
+  }
+
+  /**
+   * Observe and other high-frequency writes invalidate every turn (#14083) but
+   * stable deadline degradations are safe to memoize across unrelated lanes
+   * (#3836). Evict successful entries only so warm hourly probes stay sub-2s.
+   */
+  invalidatePreservingStableDegraded(): void {
+    for (const [key, entry] of this.cache) {
+      const r = entry.result;
+      if (recallFastPathResultIsCacheable(r) && r.retrievalFailure !== undefined) continue;
+      this.cache.delete(key);
+    }
     this.generation += 1;
   }
 

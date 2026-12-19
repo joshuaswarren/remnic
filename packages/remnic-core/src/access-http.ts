@@ -1853,6 +1853,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       const response = output.result;
       if (this.shouldCountWriteRateLimit(response as { dryRun?: boolean; idempotencyReplay?: boolean })) {
         this.recordWriteRateLimitHit(req);
+        this.recallFastPath.invalidate();
       }
       this.respondJson(res, this.writeResponseStatus(response), response);
       return;
@@ -3981,7 +3982,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     } else {
       this.writeLimiter.record(this.principalForRateLimit(req));
     }
-    this.recallFastPath.invalidate();
+    this.recallFastPath.invalidatePreservingStableDegraded();
   }
 
   /** Release an uncommitted reservation after a rejection, failure, or exempt outcome. */

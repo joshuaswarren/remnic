@@ -9,6 +9,64 @@ import {
 } from "./recall-fast-path.js";
 import type { EngramAccessRecallResponse } from "./access-service.js";
 
+test("#3836: invalidatePreservingStableDegraded keeps deadline entries", () => {
+  const fp = new RecallFastPath();
+  const key = "k";
+  const degraded = {
+    query: "probe",
+    namespace: "joshuawarren",
+    context: "",
+    count: 0,
+    memoryIds: [] as string[],
+    results: [],
+    fallbackUsed: false,
+    sourcesUsed: [] as string[],
+    disclosure: "chunk" as const,
+    retrievalFailure: {
+      reason: "backend_unavailable" as const,
+      detail: "qmd:deadline_exceeded",
+    },
+  } satisfies EngramAccessRecallResponse;
+  fp.storeIfCurrent(key, degraded, 0);
+  const success = { ...degraded, retrievalFailure: undefined as undefined };
+  fp.storeIfCurrent("ok", success, 0);
+  fp.invalidatePreservingStableDegraded();
+  assert.ok(fp.lookup(key));
+  assert.equal(fp.lookup("ok"), undefined);
+});
+
+test("#3836: stable degraded results survive mid-flight invalidation", () => {
+  const fp = new RecallFastPath();
+  const parts = {
+    recallEnvelope: recallEnvelopeForCacheKey({
+      query: "probe",
+      namespace: "joshuawarren",
+      mode: "auto" as const,
+    }),
+    authenticatedPrincipal: "joshuawarren",
+    sourceConnector: "latency-probe",
+  };
+  const turn = fp.beginHttpTurn(parts);
+  fp.invalidate();
+  const degraded = {
+    query: "probe",
+    namespace: "joshuawarren",
+    context: "",
+    count: 0,
+    memoryIds: [] as string[],
+    results: [],
+    fallbackUsed: false,
+    sourcesUsed: [] as string[],
+    disclosure: "chunk" as const,
+    retrievalFailure: {
+      reason: "backend_unavailable" as const,
+      detail: "qmd:deadline_exceeded",
+    },
+  } satisfies EngramAccessRecallResponse;
+  fp.storeIfCurrent(turn.key, degraded, turn.generation);
+  assert.ok(fp.lookup(turn.key));
+});
+
 test("#3836: deadline degradation is fast-path cacheable", () => {
   const degraded = {
     retrievalFailure: {
