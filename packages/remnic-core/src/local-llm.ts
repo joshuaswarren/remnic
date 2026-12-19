@@ -183,6 +183,8 @@ export class LocalLlmClient {
   private isAvailable: boolean | null = null;
   private lastHealthCheck: number = 0;
   private poolExpirySeenMs = new Map<string, number>(); // pool key → lapsed-circuit instant already invalidated
+  private poolCircuitOpenLoggedMs = new Map<string, number>(); // pool key → last "circuit open" info log
+  private static readonly CIRCUIT_OPEN_LOG_INTERVAL_MS = 60_000;
   private readonly availabilityProbe = new SingleFlightProbe();
   private detectedType: LocalLlmType | null = null;
   private cachedModelInfo: LocalModelInfo | null = null;
@@ -342,9 +344,13 @@ export class LocalLlmClient {
       if (trippedState) {
         this.isAvailable = false;
         this.lastHealthCheck = 0;
-        log.info(
-          `local LLM availability: backend circuit open for ${Math.max(0, trippedState.untilMs - now)}ms (${trippedState.reason}) op=${poolOperation}`,
-        );
+        const lastLogged = this.poolCircuitOpenLoggedMs.get(poolKey) ?? 0;
+        if (now - lastLogged >= LocalLlmClient.CIRCUIT_OPEN_LOG_INTERVAL_MS) {
+          this.poolCircuitOpenLoggedMs.set(poolKey, now);
+          log.info(
+            `local LLM availability: backend circuit open for ${Math.max(0, trippedState.untilMs - now)}ms (${trippedState.reason}) op=${poolOperation}`,
+          );
+        }
         return false;
       }
     }
