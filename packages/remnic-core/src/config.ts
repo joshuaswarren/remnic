@@ -3084,7 +3084,13 @@ export function parseConfig(
       typeof cfg.recallEnrichmentDeadlineMs === "number"
         ? Math.max(0, Math.floor(cfg.recallEnrichmentDeadlineMs))
         : 60_000,
-    recallQmdFetchDeadlineMs: parseRecallQmdFetchDeadlineMs(cfg.recallQmdFetchDeadlineMs),
+    recallQmdFetchDeadlineMs: (() => {
+      const coerced = coerceNumber(cfg.recallQmdFetchDeadlineMs);
+      if (coerced === undefined) return 2_000;
+      const ms = Math.floor(coerced);
+      if (ms <= 0) return 0;
+      return parseBoundedIntegerMs(ms, 2_000, 500, 10_000);
+    })(),
     recallPipeline: recallPipelineConfig.pipeline,
     recallMmrEnabled: cfg.recallMmrEnabled !== false,
     recallMmrLambda:
