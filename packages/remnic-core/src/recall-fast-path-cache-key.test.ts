@@ -163,6 +163,16 @@ test("#3842: context- and footer-bearing degraded results do not survive selecti
     ...base,
     contextComposition: { context: "", footer: "curiosity footer" },
   }, 0);
+  fp.storeIfCurrent("mixed-outer-context", {
+    ...base,
+    context: "sample summary",
+    contextComposition: { context: "" },
+  }, 0);
+  fp.storeIfCurrent("mixed-inner-context", {
+    ...base,
+    context: "",
+    contextComposition: { context: "sample summary" },
+  }, 0);
   fp.storeIfCurrent("missing-note", {
     ...base,
     context: MEMORY_CONTEXT_UNAVAILABLE_NOTE,
@@ -175,6 +185,8 @@ test("#3842: context- and footer-bearing degraded results do not survive selecti
   // SAFETY: lookup only reads the map; presence/absence is the contract under test.
   assert.equal(fp.lookup("context-only"), undefined);
   assert.equal(fp.lookup("footer-only"), undefined);
+  assert.equal(fp.lookup("mixed-outer-context"), undefined);
+  assert.equal(fp.lookup("mixed-inner-context"), undefined);
   assert.ok(fp.lookup("missing-note"));
 });
 

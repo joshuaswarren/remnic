@@ -146,15 +146,20 @@ export function recallFastPathDegradedIsContentIndependent(result: EngramAccessR
   ) {
     return false;
   }
+  // Check both context representations: lookup returns the whole response,
+  // so a nonempty top-level context is just as corpus-bearing as a nonempty
+  // composition.context — neither may hide behind an empty twin.
   const composition = result.contextComposition;
-  const context = (composition?.context ?? result.context ?? "").trim();
+  const context = (result.context ?? "").trim();
+  const innerContext = (composition?.context ?? "").trim();
   const footer = (composition?.footer ?? "").trim();
-  if (context.length === 0) return footer.length === 0;
+  if (context.length === 0 && innerContext.length === 0) return footer.length === 0;
   // The one nonempty shape safe to preserve is the canonical missing-memory
   // note — a fixed diagnostic string, never corpus-derived.
   return (
     composition !== undefined &&
-    context === MEMORY_CONTEXT_UNAVAILABLE_NOTE &&
+    innerContext === MEMORY_CONTEXT_UNAVAILABLE_NOTE &&
+    (context.length === 0 || context === MEMORY_CONTEXT_UNAVAILABLE_NOTE) &&
     footer.length === 0 &&
     composition.degradation?.state === "missing" &&
     composition.degradation.reason === "backend-unavailable"
