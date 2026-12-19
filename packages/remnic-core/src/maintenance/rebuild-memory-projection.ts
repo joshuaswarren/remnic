@@ -33,8 +33,6 @@ import {
   type MemoryProjectionGovernanceReviewQueueRow,
   type ProjectedNativeKnowledgeChunkRow,
   MEMORY_PROJECTION_SCHEMA_VERSION,
-  ensureRecallFtsProjection,
-  readRecallFtsProjectionMeta,
   memoryCurrentSelectExpressions,
   parseCurrentRow,
   readProjectedEntityMentions,
@@ -42,6 +40,7 @@ import {
   readProjectedNativeKnowledgeChunks,
   parseTimelineRows,
 } from "../memory-projection-store.js";
+import { ensureRecallFtsProjection, readRecallFtsProjectionMeta } from "../recall-fts-projection.js";
 import {
   normalizeProjectionPreview,
   normalizeProjectionTags,
@@ -149,7 +148,6 @@ export interface VerifyMemoryProjectionResult {
   missingReviewQueueEntryIds: string[];
   extraReviewQueueEntryIds: string[];
   mismatchedReviewQueueEntryIds: string[];
-  recallFtsIndexPresent: boolean;
   usedLifecycleLedger: boolean;
   scope: {
     updatedAfter: string | null;
@@ -1273,15 +1271,12 @@ export async function verifyMemoryProjection(
     )
     .sort();
 
-  const recallFtsIndexPresent = !projectionExists || readRecallFtsProjectionMeta(options.memoryDir);
-
   return {
     outputPath,
     projectionExists,
-    recallFtsIndexPresent,
     ok:
       projectionExists &&
-      recallFtsIndexPresent &&
+      (!projectionExists || readRecallFtsProjectionMeta(options.memoryDir)) &&
       missingCurrentMemoryIds.length === 0 &&
       extraCurrentMemoryIds.length === 0 &&
       mismatchedCurrentMemoryIds.length === 0 &&

@@ -130,11 +130,19 @@ async function admitInteractiveRows(
 ): Promise<QmdSearchResult[]> {
   const scoped = scopeInteractiveRows(deps, plan, rows);
   if (!scoped.length) return [];
-  const safe = await deps.filterSearchResultsForRecall(scoped, undefined, {
-    asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive, abortSignal: signal,
-    dropUnresolved: true, recallNamespaces: plan.recallNamespaces, requestingConnector: plan.options.sourceConnector,
-  });
-  return safe.results.slice(0, plan.qmdFetchLimit);
+  const admitted: QmdSearchResult[] = [];
+  const batchSize = Math.max(plan.qmdFetchLimit, 8);
+  for (let start = 0; start < scoped.length && admitted.length < plan.qmdFetchLimit; start += batchSize) {
+    const safe = await deps.filterSearchResultsForRecall(scoped.slice(start, start + batchSize), undefined, {
+      asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive, abortSignal: signal,
+      dropUnresolved: true, recallNamespaces: plan.recallNamespaces, requestingConnector: plan.options.sourceConnector,
+    });
+    for (const row of safe.results) {
+      admitted.push(row);
+      if (admitted.length >= plan.qmdFetchLimit) break;
+    }
+  }
+  return admitted;
 }
 
 async function maybeReprobeQmd(deps: RecallInternalDeps, signal: AbortSignal): Promise<void> {
@@ -160,6 +168,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   const prefilter = resolveIndexingCapabilities(config).queryAwareIndexing
     ? await deps.buildQueryAwarePrefilter(retrievalQuery, recallNamespaces) : undefined;
   if (prefilter?.candidatePaths?.size === 0) return { rows: [], source: "local_lexical" };
+  await maybeReprobeQmd(deps, options.abortSignal ?? AbortSignal.timeout(QMD_MS));
   const key = buildQmdRecallCacheKey({
     query: retrievalQuery, namespaces: recallNamespaces, recallMode, maxResults: qmdFetchLimit,
     memoryDir: config.memoryDir, searchOptions: qmdSearchOptions,
@@ -187,7 +196,6 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
     return { rows: admitted, source: current.source };
   }).finally(local.dispose);
   try {
-    await maybeReprobeQmd(deps, options.abortSignal ?? qmd.signal);
     if (!deps.qmd.isAvailable()) {
       failures.push({ backend: "qmd", code: "backend_unavailable" });
     } else {
@@ -199,7 +207,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
         },
       ), qmd.signal);
       const admitted = await admitInteractiveRows(deps, plan, rows, qmd.signal);
-      if (admitted.length) {
+      if (admitted.length >= plan.recallResultLimit) {
         local.cancel();
         if (!failures.length) setCachedQmdRecall(key, admitted, { maxEntries: config.qmdRecallCacheMaxEntries });
         return { rows: admitted, source: "hot_qmd" };
