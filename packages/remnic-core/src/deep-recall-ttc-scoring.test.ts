@@ -9,6 +9,7 @@ import {
   recallAtK,
   reciprocalRankFusion,
   sparseSoftmaxWeights,
+  termFreq,
 } from "./deep-recall-ttc-scoring.js";
 
 test("sparseSoftmaxWeights concentrates mass on the leader at low tau", () => {
@@ -94,4 +95,94 @@ test("TTC scoring improves Recall@5 and nDCG@10 over baseline on synthetic multi
   const ttcNdcg = ndcgAtK(ttc, relevant, 10);
   assert.ok(ttcR5 > baselineR5, `Recall@5 ${ttcR5} must beat baseline ${baselineR5}`);
   assert.ok(ttcNdcg > baselineNdcg, `nDCG@10 ${ttcNdcg} must beat baseline ${baselineNdcg}`);
+});
+
+test("termFreq preserves non-Latin and accented Latin tokens with term counts", () => {
+  const tf = termFreq("Безопасность батареи, безопасность! café cafe\u0301 中文 中文 42");
+  assert.equal(tf.get("безопасность"), 2);
+  assert.equal(tf.get("батареи"), 1);
+  assert.equal(tf.get("café"), 2);
+  assert.equal(tf.get("中文"), 2);
+  assert.equal(tf.get("42"), 1);
+  assert.equal(tf.size, 5);
+});
+
+test("TTC scoring ranks matching Cyrillic seed above unrelated expansion", () => {
+  const entries: DeepRecallEntry[] = [
+    { memoryId: "z", content: "безопасность батареи", score: 0.9, origin: "seed" },
+    { memoryId: "a", content: "меню обеда", score: 0.72, origin: "expand" },
+  ];
+  const ranked = applyTtcScoring({
+    query: "безопасность батареи",
+    entries,
+    levelSnapshots: [
+      new Map([
+        ["z", 0.9],
+        ["a", 0.72],
+      ]),
+    ],
+  });
+  assert.equal(ranked.slice(0, 1)[0]?.memoryId, "z");
+});
+
+test("empty or uniform lexical signals do not override readout ranking by memoryId", () => {
+  const punctuationEntries: DeepRecallEntry[] = [
+    { memoryId: "z", content: "!!!", score: 0.9, origin: "seed" },
+    { memoryId: "a", content: "???", score: 0.72, origin: "expand" },
+  ];
+  const punctuationRanked = applyTtcScoring({
+    query: "!!!",
+    entries: punctuationEntries,
+    levelSnapshots: [
+      new Map([
+        ["z", 0.9],
+        ["a", 0.72],
+      ]),
+    ],
+  });
+  assert.deepEqual(
+    punctuationRanked.map((entry) => entry.memoryId),
+    ["z", "a"],
+  );
+
+  const tiedLexicalEntries: DeepRecallEntry[] = [
+    { memoryId: "z", content: "alpha", score: 0.9, origin: "seed" },
+    { memoryId: "a", content: "beta", score: 0.72, origin: "expand" },
+  ];
+  const tiedLexicalRanked = applyTtcScoring({
+    query: "!!!",
+    entries: tiedLexicalEntries,
+    levelSnapshots: [
+      new Map([
+        ["z", 0.9],
+        ["a", 0.72],
+      ]),
+    ],
+  });
+  assert.deepEqual(
+    tiedLexicalRanked.map((entry) => entry.memoryId),
+    ["z", "a"],
+  );
+
+  const partialZeroEntries: DeepRecallEntry[] = [
+    { memoryId: "z", content: "alpha", score: 0.9, origin: "seed" },
+    { memoryId: "b", content: "!!!", score: 0.8, origin: "seed" },
+    { memoryId: "a", content: "???", score: 0.7, origin: "expand" },
+  ];
+  const partialZeroRanked = applyTtcScoring({
+    query: "alpha",
+    entries: partialZeroEntries,
+    levelSnapshots: [
+      new Map([
+        ["z", 0.9],
+        ["b", 0.8],
+        ["a", 0.7],
+      ]),
+    ],
+    tau: 0.2,
+  });
+  assert.deepEqual(
+    partialZeroRanked.map((entry) => entry.memoryId),
+    ["z", "b", "a"],
+  );
 });

@@ -1,5 +1,5 @@
 /**
- * Training-free TTC scoring for deep recall (workbook #81 / Joshua #14223).
+ * Training-free TTC scoring for deep recall (workbook #81 / #14223).
  */
 import { compareDeterministicStrings } from "./deterministic-order.js";
 import type { DeepRecallEntry } from "./deep-recall.js";
@@ -9,7 +9,7 @@ const RRF_K = 60;
 
 export function termFreq(text: string): Map<string, number> {
   const tf = new Map<string, number>();
-  for (const token of text.toLowerCase().split(/[^a-z0-9]+/)) {
+  for (const token of text.normalize("NFC").toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
     if (token.length === 0) continue;
     tf.set(token, (tf.get(token) ?? 0) + 1);
   }
@@ -153,6 +153,18 @@ export function reciprocalRankFusion(rankLists: readonly string[][], k = RRF_K):
   return fused;
 }
 
+function isInformativeScores(scores: ReadonlyMap<string, number>): boolean {
+  if (scores.size === 0) return false;
+  if (scores.size === 1) return ([...scores.values()][0] ?? 0) > 0;
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const score of scores.values()) {
+    if (score < min) min = score;
+    if (score > max) max = score;
+  }
+  return max - min > 1e-12;
+}
+
 export function applyTtcScoring(options: {
   query: string;
   entries: readonly DeepRecallEntry[];
@@ -164,7 +176,17 @@ export function applyTtcScoring(options: {
   const rdr = rdrGlobalReadout(options.levelSnapshots, options.tau ?? DEFAULT_TTC_TAU);
   const rocchio = rocchioPrfScores(options.query, contents, baseline);
   const lda = fisherLdaScores(contents, baseline);
-  const fused = reciprocalRankFusion([rankIdsByScore(rdr), rankIdsByScore(rocchio), rankIdsByScore(lda)]);
+  const rankLists: string[][] = [];
+  if (isInformativeScores(rdr)) rankLists.push(rankIdsByScore(rdr));
+  if (isInformativeScores(rocchio)) {
+    const positiveRocchio = new Map<string, number>();
+    for (const [id, score] of rocchio) {
+      if (score > 0) positiveRocchio.set(id, score);
+    }
+    rankLists.push(rankIdsByScore(positiveRocchio));
+  }
+  if (isInformativeScores(lda)) rankLists.push(rankIdsByScore(lda));
+  const fused = reciprocalRankFusion(rankLists);
   return [...options.entries]
     .map((entry) => ({ ...entry, score: fused.get(entry.memoryId) ?? 0 }))
     .sort((a, b) => b.score - a.score || compareDeterministicStrings(a.memoryId, b.memoryId));

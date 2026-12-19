@@ -424,8 +424,19 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
 
   const trace: DeepRecallTraceStep[] = [];
   const levelSnapshots: Map<string, number>[] = [];
-  const captureLevel = (): void => {
-    if (cfg.scoringMode === "ttc") levelSnapshots.push(snapshotWorkingSetScores(workingSet));
+  const hasSnapshotChanged = (next: ReadonlyMap<string, number>): boolean => {
+    const prev = levelSnapshots.at(-1);
+    if (!prev || prev.size !== next.size) return true;
+    for (const [id, score] of next) {
+      if (prev.get(id) !== score) return true;
+    }
+    return false;
+  };
+  const captureLevel = (onlyIfChanged = false): void => {
+    if (cfg.scoringMode !== "ttc") return;
+    const snapshot = snapshotWorkingSetScores(workingSet);
+    if (onlyIfChanged && !hasSnapshotChanged(snapshot)) return;
+    levelSnapshots.push(snapshot);
   };
   const contentCache = new Map<string, string>();
   const contentFor = (memoryId: string): string => contentCache.get(memoryId) ?? "";
@@ -479,6 +490,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
     } catch (err) {
       if (isAbortError(err)) throw err;
       if (!(err instanceof DeepRecallDeadlineExceeded)) throw err;
+      if (workingSet.size > 0) captureLevel(true);
       exhaustedDetail = "total timeout reached loading the graph or hydrating seeds";
     }
   }
@@ -620,6 +632,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
     // A dependency call inside a step outran the shared deadline: the per-step
     // timeout is not the wall clock, so record exhaustion and keep the partial
     // working set. durationMs spans the whole invocation.
+    if (workingSet.size > 0) captureLevel(true);
     pushStep(step, "BUDGET_EXHAUSTED", "total timeout reached mid-step", startedMs);
   }
 
