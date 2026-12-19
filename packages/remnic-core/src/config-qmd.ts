@@ -80,6 +80,16 @@ export function parseQmdDaemonTimeoutMs(value: unknown): number {
   return Math.min(120_000, Math.max(1_000, coerced));
 }
 
+/** Recall-scoped QMD daemon fetch ceiling (#3836). `0` disables the cap. */
+export function parseRecallQmdFetchDeadlineMs(value: unknown): number {
+  if (value === undefined || value === null) return 2_000;
+  const coerced = coerceNumber(value);
+  if (coerced === undefined) return 2_000;
+  const ms = Math.floor(coerced);
+  if (ms <= 0) return 0;
+  return Math.min(10_000, Math.max(500, ms));
+}
+
 // Issue #1335. Default "query" keeps `qmd query` (LLM expansion + rerank) per gotcha #7.
 export function parseQmdSubprocessStrategy(value: unknown): "query" | "search" {
   if (value === undefined || value === null) return "query";

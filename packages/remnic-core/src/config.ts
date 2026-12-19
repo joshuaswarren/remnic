@@ -73,6 +73,7 @@ import { hasLegacyConnectorEntries } from "./connectors/paths.js";
 import {
   parseQmdChunkStrategy,
   parseQmdDaemonTimeoutMs,
+  parseRecallQmdFetchDeadlineMs,
   parseQmdGpuBackend,
   parseQmdSearchStrategy,
   parseQmdSubprocessStrategy,
@@ -133,16 +134,6 @@ function parseBoundedIntegerMs(
   const coerced = coerceNumber(value);
   if (coerced === undefined) return fallback;
   return Math.min(max, Math.max(min, Math.floor(coerced)));
-}
-
-/** Recall-scoped QMD daemon fetch ceiling (#3836). `0` disables the cap. */
-function parseRecallQmdFetchDeadlineMs(value: unknown): number {
-  if (value === undefined || value === null) return 2_000;
-  const coerced = coerceNumber(value);
-  if (coerced === undefined) return 2_000;
-  const ms = Math.floor(coerced);
-  if (ms <= 0) return 0;
-  return Math.min(10_000, Math.max(500, ms));
 }
 
 // A gateway model string must be "provider/model" — at least one "/" with a
@@ -3094,10 +3085,7 @@ export function parseConfig(
       typeof cfg.recallEnrichmentDeadlineMs === "number"
         ? Math.max(0, Math.floor(cfg.recallEnrichmentDeadlineMs))
         : 60_000,
-    recallQmdFetchDeadlineMs:
-      typeof cfg.recallQmdFetchDeadlineMs === "number"
-        ? Math.max(500, Math.min(10_000, Math.floor(cfg.recallQmdFetchDeadlineMs)))
-        : 2_000,
+    recallQmdFetchDeadlineMs: parseRecallQmdFetchDeadlineMs(cfg.recallQmdFetchDeadlineMs),
     recallPipeline: recallPipelineConfig.pipeline,
     recallMmrEnabled: cfg.recallMmrEnabled !== false,
     recallMmrLambda:
