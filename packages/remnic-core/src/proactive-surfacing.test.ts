@@ -507,3 +507,57 @@ test("maybeBuildProactiveSignalsSection preserves commitments from a fast store 
     await rm(dirB, { recursive: true, force: true });
   }
 });
+
+test("maybeBuildProactiveSignalsSection preserves commitments already read within the same store when a later file stalls", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-same-store-"));
+  try {
+    const dayDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(dayDir, { recursive: true });
+    // Reverse lexical scan reads z-fast.md before a-slow.md.
+    await writeFile(path.join(dayDir, "z-fast.md"), "placeholder", "utf8");
+    await writeFile(path.join(dayDir, "a-slow.md"), "placeholder", "utf8");
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    const section = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      memoryDirSources: [
+        {
+          dir,
+          corpusVersion: 1,
+          cacheKeyId: "k-same",
+          readMemoryByPath: (fp) => {
+            if (fp.endsWith("z-fast.md")) {
+              return Promise.resolve({
+                path: fp,
+                content: "Same-store fast commitment survives later file stall.",
+                frontmatter: {
+                  id: "c-same-fast",
+                  category: "commitment",
+                  created: "2026-12-19T12:00:00.000Z",
+                  updated: "2026-12-19T12:00:00.000Z",
+                  source: "extraction",
+                  confidence: 0.95,
+                  confidenceTier: "explicit",
+                  tags: [],
+                  status: "active",
+                },
+              });
+            }
+            return new Promise(() => {});
+          },
+        },
+      ],
+      namespace: "default",
+      maxWaitMs: 60,
+      listContradictions: async () => ({ pairs: [] }),
+    });
+    assert.ok(section, "fast commitment in same store must surface when later file read stalls");
+    assert.match(section, /Same-store fast commitment survives later file stall/);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

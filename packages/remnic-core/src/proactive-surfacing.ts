@@ -280,6 +280,8 @@ interface InFlightCommitments {
   version: number | undefined;
   controller: AbortController;
   waiters: number;
+  items: ProactiveSignalInput[];
+  listeners: Set<(item: ProactiveSignalInput) => void>;
   promise: Promise<ProactiveSignalInput[]>;
 }
 
@@ -364,8 +366,9 @@ function awaitFlightWithCallerSignal(
   }
   return new Promise<ProactiveSignalInput[]>((resolve) => {
     const onAbort = () => {
+      const snapshot = [...flight.items];
       release();
-      resolve([]);
+      resolve(snapshot);
     };
     signal.addEventListener("abort", onAbort, { once: true });
     flight.promise.then(
@@ -394,7 +397,7 @@ export async function readRecentCommitmentsFromDir(
   corpusVersion?: number,
   readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null>,
   cacheKeyId?: string,
-  cacheOptions?: { hotCacheEnabled?: boolean; hotCacheTtlMs?: number },
+  cacheOptions?: { hotCacheEnabled?: boolean; hotCacheTtlMs?: number; onItem?: (item: ProactiveSignalInput) => void },
 ): Promise<ProactiveSignalInput[]> {
   if (signal?.aborted) return [];
   const ttlMs = cacheOptions?.hotCacheTtlMs ?? COMMITMENTS_CACHE_TTL_MS;
@@ -411,17 +414,29 @@ export async function readRecentCommitmentsFromDir(
       cached.version === corpusVersion &&
       nowMs - cached.fetchedAtMs < ttlMs
     ) {
+      if (cacheOptions?.onItem) {
+        for (const item of cached.items) cacheOptions.onItem(item);
+      }
       return cached.items;
     }
 
     const existingFlight = inFlightCommitments.get(mapKey);
     if (existingFlight && existingFlight.version === corpusVersion && !existingFlight.controller.signal.aborted) {
-      return awaitFlightWithCallerSignal(existingFlight, signal);
+      if (cacheOptions?.onItem) {
+        for (const item of existingFlight.items) cacheOptions.onItem(item);
+        existingFlight.listeners.add(cacheOptions.onItem);
+      }
+      return awaitFlightWithCallerSignal(existingFlight, signal).finally(() => {
+        if (cacheOptions?.onItem) existingFlight.listeners.delete(cacheOptions.onItem);
+      });
     }
   }
 
   const controller = new AbortController();
   const flightSignal = controller.signal;
+  const items: ProactiveSignalInput[] = [];
+  const listeners = new Set<(item: ProactiveSignalInput) => void>();
+  if (cacheOptions?.onItem) listeners.add(cacheOptions.onItem);
   const loadPromise = (async (): Promise<ProactiveSignalInput[]> => {
     const commitmentsRoot = path.resolve(getCategoryDir(memoryDir, "commitment"));
     const rootPrefix = commitmentsRoot.endsWith(path.sep) ? commitmentsRoot : `${commitmentsRoot}${path.sep}`;
@@ -452,8 +467,8 @@ export async function readRecentCommitmentsFromDir(
       .map((e) => e.name)
       .sort((a, b) => b.localeCompare(a));
 
-    const items: ProactiveSignalInput[] = [];
     const pushTopCommitment = (candidate: ProactiveSignalInput): void => {
+      for (const listener of listeners) listener(candidate);
       if (items.length < MAX_ACTIVE_COMMITMENTS) {
         items.push(candidate);
         return;
@@ -552,6 +567,8 @@ export async function readRecentCommitmentsFromDir(
     version: corpusVersion,
     controller,
     waiters: 0,
+    items,
+    listeners,
     promise: loadPromise,
   };
   if (canShareCache) {
@@ -563,7 +580,9 @@ export async function readRecentCommitmentsFromDir(
     };
     void loadPromise.then(cleanupFlight, cleanupFlight);
   }
-  return awaitFlightWithCallerSignal(flight, signal);
+  return awaitFlightWithCallerSignal(flight, signal).finally(() => {
+    if (cacheOptions?.onItem) listeners.delete(cacheOptions.onItem);
+  });
 }
 
 export interface ProactiveContradictionPairSummary {
@@ -664,6 +683,12 @@ export async function maybeBuildProactiveSignalsSection(
           });
         }
       }
+      const seenCommitmentIds = new Set<string>();
+      const recordCommitment = (item: ProactiveSignalInput): void => {
+        if (seenCommitmentIds.has(item.id)) return;
+        seenCommitmentIds.add(item.id);
+        directCommitments.push(item);
+      };
       await Promise.all(
         sources.map(async (src) => {
           const batch = await readRecentCommitmentsFromDir(
@@ -673,11 +698,13 @@ export async function maybeBuildProactiveSignalsSection(
             src.corpusVersion,
             src.readMemoryByPath,
             src.cacheKeyId,
-            { hotCacheEnabled: src.hotCacheEnabled, hotCacheTtlMs: src.hotCacheTtlMs },
+            {
+              hotCacheEnabled: src.hotCacheEnabled,
+              hotCacheTtlMs: src.hotCacheTtlMs,
+              onItem: recordCommitment,
+            },
           ).catch(() => []);
-          if (batch.length > 0) {
-            directCommitments.push(...batch);
-          }
+          for (const item of batch) recordCommitment(item);
         }),
       );
     })();
