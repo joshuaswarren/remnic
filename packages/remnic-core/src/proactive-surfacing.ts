@@ -537,6 +537,7 @@ export async function maybeBuildProactiveSignalsSection(
     return null;
   }
   const maxWaitMs = options.maxWaitMs ?? DEFAULT_PROACTIVE_MAX_WAIT_MS;
+  const deadlineMs = Date.now() + maxWaitMs;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -589,7 +590,7 @@ export async function maybeBuildProactiveSignalsSection(
       const questionCandidates = options.readQuestions
         ? await options.readQuestions().catch(() => [])
         : [];
-      if (controller.signal.aborted) return null;
+      if (controller.signal.aborted || Date.now() >= deadlineMs) return null;
       const signals = collectProactiveSignals({
         memoryDir: options.memoryDir,
         namespace: options.namespace,
@@ -598,6 +599,7 @@ export async function maybeBuildProactiveSignalsSection(
         questions: questionCandidates,
         maxItems: DEFAULT_PROACTIVE_SURFACING_LIMIT,
       });
+      if (controller.signal.aborted || Date.now() > deadlineMs) return null;
       return formatProactiveSignalsSection(signals);
     })();
 

@@ -11,7 +11,6 @@ import type { StorageManager } from "./storage.js";
 import type { MemoryFile } from "./types.js";
 import { getCategoryDir } from "./utils/category-dir.js";
 
-const INSTANT_RULES_CACHE_TTL_MS = 60_000;
 const MAX_RULE_CACHE_ENTRIES = 64;
 const READ_CONCURRENCY = 32;
 
@@ -46,14 +45,15 @@ function setBoundedRuleCache(key: string, entry: CachedInstantRules): void {
 
 export async function readRuleMemoriesFast(storage: StorageManager): Promise<MemoryFile[]> {
   const version = storage.getMemoryCorpusVersion();
-  const cacheEnabled = storage.isHotCacheEnabled();
+  const ttlMs = storage.hotCacheTtlMs();
+  const cacheEnabled = storage.isHotCacheEnabled() && ttlMs > 0;
   const cacheKey = `${storage.dir}::${storage.hotCacheKeyId()}`;
   if (cacheEnabled) {
     const cached = instantRulesDirCache.get(cacheKey);
     if (
       cached &&
       cached.version === version &&
-      Date.now() - cached.fetchedAtMs < INSTANT_RULES_CACHE_TTL_MS
+      Date.now() - cached.fetchedAtMs < ttlMs
     ) {
       return cached.rules;
     }
