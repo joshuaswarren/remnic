@@ -81,6 +81,33 @@ lastCountAt: 2026-01-01T00:00:00.000Z
   assert.equal(dropped.lastCountAt, undefined);
 });
 
+test("parse preserves a missing lastCountAt instead of resetting the stall clock", () => {
+  // A hand-edited register entry can carry lastCount without lastCountAt.
+  // Parsing must keep it missing so the next scan re-baselines — stamping
+  // `now` on every read would hide a genuinely stalled rule forever.
+  const seeded = `## ledger
+kind: growth
+target: a.jsonl
+maxAgeHours: 24
+status: active
+lastCount: 40
+`;
+  const [parsed] = parseStandingWatchdogRegister(seeded);
+  assert.equal(parsed.lastCount, 40);
+  assert.equal(parsed.lastCountAt, undefined);
+
+  // The write path repairs it: an upsert preserves the stored count and
+  // stamps the timestamp it was missing.
+  const { rule: upserted } = upsertWatchdogRuleInMarkdown(seeded, {
+    id: "ledger",
+    kind: "growth",
+    target: "a.jsonl",
+    maxAgeHours: 24,
+  }, "2026-01-02T00:00:00.000Z");
+  assert.equal(upserted.lastCount, 40);
+  assert.equal(upserted.lastCountAt, "2026-01-02T00:00:00.000Z");
+});
+
 test("upsert rejects invalid input instead of writing a dead rule", () => {
   assert.throws(() => upsertWatchdogRuleInMarkdown(null, {
     id: "x",

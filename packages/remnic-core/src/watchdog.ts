@@ -85,7 +85,6 @@ export function joinWatchdogMarkdown(header: string, sections: MarkdownSection[]
 
 function normalizeWatchdogRule(
   input: WatchdogRuleUpsertInput | WatchdogRule,
-  nowIso: string,
 ): WatchdogRule | null {
   const id = normalizeField(input.id);
   const kind = asWatchdogKind(normalizeField(input.kind));
@@ -107,13 +106,10 @@ function normalizeWatchdogRule(
   if ("lastCountAt" in input && input.lastCountAt !== undefined && isValidIso(input.lastCountAt)) {
     rule.lastCountAt = input.lastCountAt;
   }
-  if (kind === "growth" && rule.lastCount !== undefined && !rule.lastCountAt) {
-    rule.lastCountAt = nowIso;
-  }
   return rule;
 }
 
-function parseRuleFromSection(section: MarkdownSection, nowIso: string): WatchdogRule | null {
+function parseRuleFromSection(section: MarkdownSection): WatchdogRule | null {
   const fields: Record<string, string> = {};
   for (const line of section.body.split("\n")) {
     const colon = line.indexOf(":");
@@ -136,7 +132,6 @@ function parseRuleFromSection(section: MarkdownSection, nowIso: string): Watchdo
       lastCount: lastCount === undefined || !Number.isFinite(lastCount) || lastCount < 0 ? undefined : lastCount,
       lastCountAt: fields.lastCountAt,
     },
-    nowIso,
   );
 }
 
@@ -155,9 +150,8 @@ function serializeRuleSection(rule: WatchdogRule): string {
 }
 
 export function parseStandingWatchdogRegister(raw: string): WatchdogRule[] {
-  const nowIso = new Date().toISOString();
   return splitWatchdogMarkdown(raw).sections
-    .map((section) => parseRuleFromSection(section, nowIso))
+    .map((section) => parseRuleFromSection(section))
     .filter((rule): rule is WatchdogRule => rule !== null);
 }
 
@@ -166,7 +160,7 @@ export function upsertWatchdogRuleInMarkdown(
   input: WatchdogRuleUpsertInput,
   nowIso: string,
 ) {
-  const normalized = normalizeWatchdogRule({ ...input, status: input.status ?? "active" }, nowIso);
+  const normalized = normalizeWatchdogRule({ ...input, status: input.status ?? "active" });
   if (!normalized) throw new Error("Invalid watchdog rule input");
 
   const parsed = splitWatchdogMarkdown(raw);
@@ -174,7 +168,7 @@ export function upsertWatchdogRuleInMarkdown(
   // operator edits id/kind/target/window, the evaluator owns lastCount*.
   const previous = parsed.sections
     .filter((section) => normalizeField(section.title) === normalized.id)
-    .map((section) => parseRuleFromSection(section, nowIso))[0];
+    .map((section) => parseRuleFromSection(section))[0];
   if (previous?.kind === "growth" && normalized.kind === "growth") {
     if (normalized.lastCount === undefined && previous.lastCount !== undefined) {
       normalized.lastCount = previous.lastCount;
@@ -183,6 +177,13 @@ export function upsertWatchdogRuleInMarkdown(
   } else {
     delete normalized.lastCount;
     delete normalized.lastCountAt;
+  }
+  // Upserts are where baselines get established — a growth count arriving
+  // without a timestamp is stamped here; parsing never fabricates one, so a
+  // stored rule missing lastCountAt re-baselines on the next scan instead of
+  // silently resetting its stall clock on every read.
+  if (normalized.kind === "growth" && normalized.lastCount !== undefined && normalized.lastCountAt === undefined) {
+    normalized.lastCountAt = nowIso;
   }
 
   let replaced = false;
@@ -211,7 +212,7 @@ export function recordWatchdogBaselineInMarkdown(
   let touched = false;
   const nextSections = parsed.sections.map((section) => {
     if (section.title !== id) return section;
-    const rule = parseRuleFromSection(section, lastCountAt);
+    const rule = parseRuleFromSection(section);
     if (!rule || rule.kind !== "growth") return section;
     touched = true;
     return { title: rule.id, body: serializeRuleSection({ ...rule, lastCount, lastCountAt }).split("\n").slice(1).join("\n") };
