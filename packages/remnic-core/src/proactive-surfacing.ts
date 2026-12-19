@@ -16,6 +16,8 @@ import type { PluginConfig } from "./types.js";
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { listPairs } from "./contradiction/contradiction-review.js";
+import { parseFrontmatterFields, splitMarkdownFrontmatter } from "./review/frontmatter.js";
+import { getCategoryDir } from "./utils/category-dir.js";
 import { normalizeRecallTokens } from "./recall-tokenization.js";
 import type { MemoryFile } from "./types.js";
 
@@ -258,7 +260,8 @@ export function formatProactiveSignalsSection(
 
 
 const COMMITMENTS_CACHE_TTL_MS = 60_000;
-const MAX_COMMITMENT_FILES = 32;
+const MAX_COMMITMENT_FILES_SCANNED = 96;
+const MAX_ACTIVE_COMMITMENTS = 16;
 const DEFAULT_PROACTIVE_MAX_WAIT_MS = 150;
 
 interface CachedCommitments {
@@ -266,39 +269,37 @@ interface CachedCommitments {
   items: ProactiveSignalInput[];
 }
 
+// Best-effort 60s TTL cache + single-flight deduplication keyed by memoryDir
+// (each namespace has its own StorageManager directory). Proactive surfacing
+// is advisory/non-authoritative; bounded staleness avoids redundant disk I/O
+// while single-flight + AbortSignal prevent concurrent recalls from stacking I/O.
 const commitmentsCache = new Map<string, CachedCommitments>();
+const inFlightCommitments = new Map<string, Promise<ProactiveSignalInput[]>>();
 
 export function clearProactiveCommitmentsCacheForTest(): void {
   commitmentsCache.clear();
+  inFlightCommitments.clear();
 }
 
-function parseSimpleCommitmentMarkdown(fileName: string, raw: string): ProactiveSignalInput | null {
-  const fmEnd = raw.startsWith("---\n") ? raw.indexOf("\n---\n", 4) : -1;
-  const fmText = fmEnd > 0 ? raw.slice(4, fmEnd) : "";
-  const body = (fmEnd > 0 ? raw.slice(fmEnd + 5) : raw).trim();
+function unquoteYamlScalar(raw: string | undefined): string {
+  if (!raw) return "";
+  return raw.trim().replace(/^["']|["']$/g, "");
+}
+
+function parseCommitmentMarkdown(fileName: string, raw: string): ProactiveSignalInput | null {
+  const split = splitMarkdownFrontmatter(raw);
+  const body = (split ? split.body : raw).trim();
   if (!body) return null;
 
-  let id = fileName.replace(/\.md$/i, "");
-  let status = "active";
-  let confidence = 0.85;
-  let createdAt: string | undefined;
+  const fields = parseFrontmatterFields(raw);
+  const status = unquoteYamlScalar(fields.status).toLowerCase();
+  if (status && status !== "active") return null;
 
-  for (const line of fmText.split("\n")) {
-    const colon = line.indexOf(":");
-    if (colon <= 0) continue;
-    const key = line.slice(0, colon).trim().toLowerCase();
-    const val = line.slice(colon + 1).trim().replace(/^["']|["']$/g, "");
-    if (!val) continue;
-    if (key === "id") id = val;
-    else if (key === "status") status = val.toLowerCase();
-    else if (key === "confidence") {
-      const parsed = Number(val);
-      if (Number.isFinite(parsed)) confidence = parsed;
-    } else if (key === "updated" || (key === "created" && !createdAt)) {
-      createdAt = val;
-    }
-  }
-  if (status !== "active") return null;
+  const id = unquoteYamlScalar(fields.id) || fileName.replace(/\.md$/i, "");
+  const parsedConf = Number(unquoteYamlScalar(fields.confidence));
+  const confidence = Number.isFinite(parsedConf) ? parsedConf : 0.85;
+  const createdAt = unquoteYamlScalar(fields.updated) || unquoteYamlScalar(fields.created) || undefined;
+
   return {
     id,
     kind: "commitment",
@@ -310,66 +311,96 @@ function parseSimpleCommitmentMarkdown(fileName: string, raw: string): Proactive
 
 /**
  * Fast bounded reader for active commitments directly from `<memoryDir>/commitments/`
- * (newest date directories first, capped at 32 files, 60s TTL cache). Avoids
- * full-corpus `readAllMemories()` scans on 100k+ memory stores during recall.
+ * (canonical directory per `utils/category-dir.ts`), scanning newest date directories
+ * first until `MAX_ACTIVE_COMMITMENTS` active items are found (bounded at
+ * `MAX_COMMITMENT_FILES_SCANNED` files) with single-flight dedup and a 60s TTL cache.
  */
 export async function readRecentCommitmentsFromDir(
   memoryDir: string,
   nowMs: number = Date.now(),
+  signal?: AbortSignal,
 ): Promise<ProactiveSignalInput[]> {
   const cached = commitmentsCache.get(memoryDir);
   if (cached && nowMs - cached.fetchedAtMs < COMMITMENTS_CACHE_TTL_MS) {
     return cached.items;
   }
 
-  const commitmentsRoot = path.join(memoryDir, "commitments");
-  try {
-    const rootStat = await stat(commitmentsRoot);
-    if (!rootStat.isDirectory()) return [];
-  } catch {
-    commitmentsCache.set(memoryDir, { fetchedAtMs: nowMs, items: [] });
-    return [];
+  const existingFlight = inFlightCommitments.get(memoryDir);
+  if (existingFlight) {
+    return existingFlight;
   }
 
-  const items: ProactiveSignalInput[] = [];
-  const entries = await readdir(commitmentsRoot, { withFileTypes: true }).catch(() => []);
-  const dirs = entries
-    .filter((e) => e.isDirectory())
-    .map((e) => e.name)
-    .sort((a, b) => b.localeCompare(a));
-  const topFiles = entries
-    .filter((e) => e.isFile() && e.name.endsWith(".md"))
-    .map((e) => e.name)
-    .sort((a, b) => b.localeCompare(a));
+  const loadPromise = (async (): Promise<ProactiveSignalInput[]> => {
+    const commitmentsRoot = getCategoryDir(memoryDir, "commitment");
+    try {
+      const rootStat = await stat(commitmentsRoot);
+      if (!rootStat.isDirectory()) return [];
+    } catch {
+      commitmentsCache.set(memoryDir, { fetchedAtMs: nowMs, items: [] });
+      return [];
+    }
 
-  const candidatePaths: Array<{ name: string; fullPath: string }> = [];
-  for (const dirName of dirs) {
-    if (candidatePaths.length >= MAX_COMMITMENT_FILES) break;
-    const subDir = path.join(commitmentsRoot, dirName);
-    const subFiles = await readdir(subDir).catch(() => []);
-    const mdFiles = subFiles.filter((f) => f.endsWith(".md")).sort((a, b) => b.localeCompare(a));
-    for (const f of mdFiles) {
-      candidatePaths.push({ name: f, fullPath: path.join(subDir, f) });
-      if (candidatePaths.length >= MAX_COMMITMENT_FILES) break;
+    if (signal?.aborted) return [];
+    const entries = await readdir(commitmentsRoot, { withFileTypes: true }).catch(() => []);
+    const dirs = entries
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort((a, b) => b.localeCompare(a));
+    const topFiles = entries
+      .filter((e) => e.isFile() && e.name.endsWith(".md"))
+      .map((e) => e.name)
+      .sort((a, b) => b.localeCompare(a));
+
+    const items: ProactiveSignalInput[] = [];
+    let scanned = 0;
+
+    const scanFile = async (name: string, fullPath: string): Promise<void> => {
+      if (signal?.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
+        return;
+      }
+      scanned += 1;
+      const content = await readFile(fullPath, "utf8").catch(() => "");
+      if (!content) return;
+      const parsed = parseCommitmentMarkdown(name, content);
+      if (parsed) items.push(parsed);
+    };
+
+    for (const dirName of dirs) {
+      if (signal?.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
+        break;
+      }
+      const subDir = path.join(commitmentsRoot, dirName);
+      const subFiles = await readdir(subDir).catch(() => []);
+      const mdFiles = subFiles.filter((f) => f.endsWith(".md")).sort((a, b) => b.localeCompare(a));
+      for (const f of mdFiles) {
+        await scanFile(f, path.join(subDir, f));
+        if (signal?.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
+          break;
+        }
+      }
+    }
+
+    for (const f of topFiles) {
+      if (signal?.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
+        break;
+      }
+      await scanFile(f, path.join(commitmentsRoot, f));
+    }
+
+    if (!signal?.aborted) {
+      commitmentsCache.set(memoryDir, { fetchedAtMs: nowMs, items });
+    }
+    return items;
+  })();
+
+  inFlightCommitments.set(memoryDir, loadPromise);
+  try {
+    return await loadPromise;
+  } finally {
+    if (inFlightCommitments.get(memoryDir) === loadPromise) {
+      inFlightCommitments.delete(memoryDir);
     }
   }
-  for (const f of topFiles) {
-    if (candidatePaths.length >= MAX_COMMITMENT_FILES) break;
-    candidatePaths.push({ name: f, fullPath: path.join(commitmentsRoot, f) });
-  }
-
-  const raws = await Promise.all(
-    candidatePaths.map(async (c) => {
-      const content = await readFile(c.fullPath, "utf8").catch(() => "");
-      return content ? parseSimpleCommitmentMarkdown(c.name, content) : null;
-    }),
-  );
-  for (const parsed of raws) {
-    if (parsed) items.push(parsed);
-  }
-
-  commitmentsCache.set(memoryDir, { fetchedAtMs: nowMs, items });
-  return items;
 }
 
 export interface MaybeBuildProactiveSignalsOptions {
@@ -390,6 +421,7 @@ export async function maybeBuildProactiveSignalsSection(
     return null;
   }
   const maxWaitMs = options.maxWaitMs ?? DEFAULT_PROACTIVE_MAX_WAIT_MS;
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const work = (async (): Promise<string | null> => {
@@ -400,12 +432,18 @@ export async function maybeBuildProactiveSignalsSection(
         if (options.readAllMemories) {
           commitmentMemories = await options.readAllMemories().catch(() => []);
         } else {
-          directCommitments = await readRecentCommitmentsFromDir(options.memoryDir).catch(() => []);
+          directCommitments = await readRecentCommitmentsFromDir(
+            options.memoryDir,
+            Date.now(),
+            controller.signal,
+          ).catch(() => []);
         }
       }
+      if (controller.signal.aborted) return null;
       const questionCandidates = options.readQuestions
         ? await options.readQuestions().catch(() => [])
         : [];
+      if (controller.signal.aborted) return null;
       const signals = collectProactiveSignals({
         memoryDir: options.memoryDir,
         namespace: options.namespace,
@@ -418,7 +456,10 @@ export async function maybeBuildProactiveSignalsSection(
     })();
 
     const timeoutPromise = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), Math.max(10, maxWaitMs));
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, Math.max(10, maxWaitMs));
       timer.unref?.();
     });
     return await Promise.race([work, timeoutPromise]);
