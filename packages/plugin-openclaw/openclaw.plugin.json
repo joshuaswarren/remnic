@@ -4567,6 +4567,18 @@
             "default": false,
             "description": "Master switch for the deep-recall surface"
           },
+          "scoringMode": {
+            "type": "string",
+            "enum": ["baseline", "ttc"],
+            "default": "baseline",
+            "description": "Final ranking: seed scores only (baseline) or training-free TTC multi-hop fusion (ttc)."
+          },
+          "ttcTau": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 0.05,
+            "description": "RDR sparse-softmax temperature used when scoringMode is ttc. Must be > 0."
+          },
           "maxSteps": {
             "type": "integer",
             "minimum": 0,

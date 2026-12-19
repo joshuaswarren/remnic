@@ -13,9 +13,15 @@
 import { coerceBool, coerceNumber } from "./connectors/coerce.js";
 import { EngramAccessInputError } from "./access-errors.js";
 
+export type DeepRecallScoringMode = "baseline" | "ttc";
+
 export interface DeepRecallConfig {
   /** Master switch for the deep-recall surface. Default false. */
   enabled: boolean;
+  /** Final ranking: seed scores only, or training-free TTC fusion (#14223). */
+  scoringMode: DeepRecallScoringMode;
+  /** RDR sparse-softmax temperature when `scoringMode` is `ttc`. Default 0.05. */
+  ttcTau: number;
   /** Policy iterations; 0 disables the loop (seed-only). Default 4. */
   maxSteps: number;
   /** Per-step cap on frontier nodes pulled into the working set. Default 3. */
@@ -34,6 +40,8 @@ export interface DeepRecallSettings {
 
 export const DEEP_RECALL_CONFIG_DEFAULTS: DeepRecallConfig = {
   enabled: false,
+  scoringMode: "baseline",
+  ttcTau: 0.05,
   maxSteps: 4,
   maxExpandPerStep: 3,
   maxResults: 12,
@@ -73,8 +81,26 @@ export function parseDeepRecallConfig(raw: unknown): DeepRecallConfig {
     throw new Error(`deepRecall must be an object; got ${JSON.stringify(raw)}`);
   }
   const src = raw as Record<string, unknown>;
+  const scoringRaw = src.scoringMode;
+  let scoringMode: DeepRecallScoringMode = DEEP_RECALL_CONFIG_DEFAULTS.scoringMode;
+  if (scoringRaw !== undefined && scoringRaw !== null) {
+    if (scoringRaw !== "baseline" && scoringRaw !== "ttc") {
+      throw new Error(`deepRecall.scoringMode must be "baseline" or "ttc"; got ${JSON.stringify(scoringRaw)}`);
+    }
+    scoringMode = scoringRaw;
+  }
+  let ttcTau = DEEP_RECALL_CONFIG_DEFAULTS.ttcTau;
+  if (src.ttcTau !== undefined && src.ttcTau !== null) {
+    const coercedTau = coerceNumber(src.ttcTau);
+    if (coercedTau === undefined || !Number.isFinite(coercedTau) || coercedTau <= 0) {
+      throw new Error(`deepRecall.ttcTau must be a finite number > 0; got ${JSON.stringify(src.ttcTau)}`);
+    }
+    ttcTau = coercedTau;
+  }
   return {
     enabled: parseFlag(src, "enabled", DEEP_RECALL_CONFIG_DEFAULTS.enabled),
+    scoringMode,
+    ttcTau,
     maxSteps: parseCount(src, "maxSteps", DEEP_RECALL_CONFIG_DEFAULTS.maxSteps),
     maxExpandPerStep: parseCount(src, "maxExpandPerStep", DEEP_RECALL_CONFIG_DEFAULTS.maxExpandPerStep),
     maxResults: parseCount(src, "maxResults", DEEP_RECALL_CONFIG_DEFAULTS.maxResults),

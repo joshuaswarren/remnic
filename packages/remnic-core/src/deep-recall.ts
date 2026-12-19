@@ -23,6 +23,7 @@ import { rankDeepRecallFrontier } from "./recall-deep-frontier.js";
 import { selectExpandNodeIds } from "./recall-deep-expand-select.js";
 import { validateRefineRewrite } from "./recall-deep-rewrite.js";
 import type { DeepRecallConfig } from "./deep-recall-config.js";
+import { applyTtcScoring, snapshotWorkingSetScores } from "./deep-recall-ttc-scoring.js";
 
 export type { DeepRecallConfig } from "./deep-recall-config.js";
 
@@ -422,6 +423,26 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
 
 
   const trace: DeepRecallTraceStep[] = [];
+  const levelSnapshots: Map<string, number>[] = [];
+  const hasSnapshotChanged = (next: ReadonlyMap<string, number>): boolean => {
+    const prev = levelSnapshots.at(-1);
+    if (!prev || prev.size !== next.size) return true;
+    for (const [id, score] of next) {
+      if (prev.get(id) !== score) return true;
+    }
+    return false;
+  };
+  const captureLevel = (onlyIfChanged = false): void => {
+    if (cfg.scoringMode !== "ttc") return;
+    const snapshot = snapshotWorkingSetScores(workingSet);
+    if (onlyIfChanged && !hasSnapshotChanged(snapshot)) return;
+    levelSnapshots.push(snapshot);
+  };
+  const pruneUnhydrated = (): void => {
+    for (const memoryId of [...workingSet.keys()]) {
+      if (!contentCache.has(memoryId)) workingSet.delete(memoryId);
+    }
+  };
   const contentCache = new Map<string, string>();
   const contentFor = (memoryId: string): string => contentCache.get(memoryId) ?? "";
   const workingSet = new Map<string, WorkingEntry>();
@@ -436,7 +457,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
    */
   const hydrateOrDrop = async (memoryId: string): Promise<void> => {
     const memory = await guarded(deps.loadMemory(memoryId));
-    if (!memory || !memory.active) {
+    if (!memory?.active) {
       workingSet.delete(memoryId);
       contentCache.delete(memoryId);
       return;
@@ -470,9 +491,12 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
       for (const memoryId of [...workingSet.keys()]) {
         await hydrateOrDrop(memoryId);
       }
+      captureLevel();
     } catch (err) {
       if (isAbortError(err)) throw err;
       if (!(err instanceof DeepRecallDeadlineExceeded)) throw err;
+      pruneUnhydrated();
+      if (workingSet.size > 0) captureLevel(true);
       exhaustedDetail = "total timeout reached loading the graph or hydrating seeds";
     }
   }
@@ -562,7 +586,9 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
           // invocation.
           if (err instanceof DeepRecallDeadlineExceeded || isAbortError(err)) throw err;
         }
+        pruneUnhydrated();
         frontier = refreshFrontier(workingSet, graph, expandedNodeIds);
+        captureLevel();
         pushStep(step, "REFINE", currentQuery, stepStartMs);
         step += 1;
         continue;
@@ -591,7 +617,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
           const memory = await guarded(deps.loadMemory(memoryId));
           // Only active memories enter the working set (§41); a null read
           // (foreign namespace, §30) skips the same way.
-          if (!memory || !memory.active) continue;
+          if (!memory?.active) continue;
           workingSet.set(memoryId, {
             memoryId,
             content: memory.content,
@@ -604,6 +630,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
         expandedNodeIds.add(nodeId);
       }
       frontier = refreshFrontier(workingSet, graph, expandedNodeIds);
+      captureLevel();
       pushStep(step, "EXPAND", selection.nodeIds.join(", "), stepStartMs);
       step += 1;
     }
@@ -612,6 +639,8 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
     // A dependency call inside a step outran the shared deadline: the per-step
     // timeout is not the wall clock, so record exhaustion and keep the partial
     // working set. durationMs spans the whole invocation.
+    pruneUnhydrated();
+    if (workingSet.size > 0) captureLevel(true);
     pushStep(step, "BUDGET_EXHAUSTED", "total timeout reached mid-step", startedMs);
   }
 
@@ -623,7 +652,15 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
   }
 
   // Final output carries full content; the 200-char trim is state rendering only.
-  const entries = finalRank([...workingSet.values()]).map((entry) => ({ ...entry }));
+  let entries = finalRank([...workingSet.values()]).map((entry) => ({ ...entry }));
+  if (cfg.scoringMode === "ttc" && entries.length > 0) {
+    entries = applyTtcScoring({
+      query,
+      entries,
+      levelSnapshots,
+      tau: cfg.ttcTau,
+    });
+  }
   return {
     ok: true,
     entries: cfg.maxResults > 0 ? entries.slice(0, cfg.maxResults) : [],

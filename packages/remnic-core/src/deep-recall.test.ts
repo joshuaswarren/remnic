@@ -467,3 +467,156 @@ test("deep recall propagates cancellation from a stalled policy call instead of 
     "a cancelled call must stop at cancellation time, not at totalTimeoutMs",
   );
 });
+
+test("deep recall in TTC mode preserves readout ranking and drops stale seeds when hydration times out", async () => {
+  const result = await runBudgetedDeepRecall(
+    {
+      config: makeConfig({ scoringMode: "ttc", totalTimeoutMs: 40, maxSteps: 1 }),
+      searchSeed: async () => [
+        { memoryId: "mem-z", score: 0.9 },
+        { memoryId: "mem-stale", score: 0.95 },
+        { memoryId: "mem-a", score: 0.72 },
+        { memoryId: "mem-b", score: 0.8 },
+      ],
+      loadGraph: async () => ({ nodes: [], anchors: [] }),
+      loadMemory: async (memoryId) => {
+        if (memoryId === "mem-z") return { memoryId, content: "zeta", active: true };
+        if (memoryId === "mem-stale") return { memoryId, content: "stale", active: false };
+        if (memoryId === "mem-a") return { memoryId, content: "alpha", active: true };
+        return Promise.withResolvers<never>().promise;
+      },
+      callPolicy: async () => {
+        throw new Error("policy must not run after hydration timeout");
+      },
+    },
+    "!!!",
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.trace.at(-1)?.action, "BUDGET_EXHAUSTED");
+  assert.ok(
+    !result.entries.some((entry) => entry.memoryId === "mem-stale"),
+    "stale seeds dropped before the timeout stay excluded",
+  );
+  assert.ok(
+    !result.entries.some((entry) => entry.memoryId === "mem-b"),
+    "unhydrated seeds whose active state was never checked are dropped on timeout",
+  );
+  assert.equal(
+    result.entries[0]?.memoryId,
+    "mem-z",
+    "readout snapshot recorded on hydration timeout keeps higher-scored mem-z ahead of mem-a",
+  );
+});
+
+test("deep recall in TTC mode captures retained EXPAND entries when a step times out", async () => {
+  const graph: DeepRecallGraphSnapshot = {
+    nodes: [
+      {
+        schemaVersion: 1,
+        nodeId: "node-seed",
+        recordedAt: "2026-08-01T00:00:00.000Z",
+        sessionKey: "test-session",
+        kind: "topic",
+        abstractionLevel: "meso",
+        title: "Seed topic",
+        summary: "Synthetic seed summary",
+        sourceMemoryIds: ["mem-seed"],
+      },
+      {
+        schemaVersion: 1,
+        nodeId: "node-expand",
+        recordedAt: "2026-08-01T00:00:00.000Z",
+        sessionKey: "test-session",
+        kind: "topic",
+        abstractionLevel: "meso",
+        title: "Expand topic",
+        summary: "Synthetic expand summary",
+        sourceMemoryIds: ["mem-z", "mem-inactive", "mem-slow"],
+      },
+    ],
+    anchors: [
+      {
+        schemaVersion: 1,
+        anchorId: "anchor-shared",
+        anchorType: "entity",
+        anchorValue: "shared+anchor",
+        normalizedCue: "shared anchor",
+        recordedAt: "2026-08-01T00:00:00.000Z",
+        sessionKey: "test-session",
+        nodeRefs: ["node-seed", "node-expand"],
+      },
+    ],
+  };
+
+  const result = await runBudgetedDeepRecall(
+    {
+      config: makeConfig({ scoringMode: "ttc", ttcTau: 0.2, totalTimeoutMs: 40, maxSteps: 2, maxResults: 2 }),
+      searchSeed: async () => [
+        { memoryId: "mem-seed", score: 0.9 },
+        { memoryId: "mem-a", score: 0.3 },
+      ],
+      loadGraph: async () => graph,
+      loadMemory: async (memoryId) => {
+        if (memoryId === "mem-seed") return { memoryId, content: "seed", active: true };
+        if (memoryId === "mem-a") return { memoryId, content: "alpha", active: true };
+        if (memoryId === "mem-z") return { memoryId, content: "zeta", active: true };
+        if (memoryId === "mem-inactive") return { memoryId, content: "inactive", active: false };
+        return Promise.withResolvers<never>().promise;
+      },
+      callPolicy: async () =>
+        JSON.stringify({ action: "EXPAND", expandNodeIds: ["node-expand"], reason: "follow anchor" }),
+    },
+    "!!!",
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.trace.at(-1)?.action, "BUDGET_EXHAUSTED");
+  assert.ok(
+    !result.entries.some((entry) => entry.memoryId === "mem-inactive"),
+    "inactive source memories remain excluded",
+  );
+  assert.deepEqual(
+    result.entries.map((entry) => entry.memoryId),
+    ["mem-seed", "mem-z"],
+    "interrupted EXPAND snapshot gives retained mem-z readout rank above mem-a",
+  );
+});
+
+test("deep recall prunes unhydrated REFINE hits when loadMemory fails with a non-deadline error", async () => {
+  let searchCount = 0;
+  let policyCount = 0;
+  const result = await runBudgetedDeepRecall(
+    {
+      config: makeConfig({ scoringMode: "ttc", maxSteps: 2 }),
+      searchSeed: async () => {
+        searchCount += 1;
+        if (searchCount === 1) return [{ memoryId: "mem-seed", score: 0.9 }];
+        return [
+          { memoryId: "mem-bad", score: 0.95 },
+          { memoryId: "mem-skipped", score: 0.94 },
+        ];
+      },
+      loadGraph: async () => ({ nodes: [], anchors: [] }),
+      loadMemory: async (memoryId) => {
+        if (memoryId === "mem-seed") return { memoryId, content: "seed active", active: true };
+        throw new Error("transient load failure");
+      },
+      callPolicy: async () => {
+        policyCount += 1;
+        if (policyCount === 1) {
+          return JSON.stringify({ action: "REFINE", refinedQuery: "refined query", reason: "narrow" });
+        }
+        return JSON.stringify({ action: "STOP", reason: "done" });
+      },
+    },
+    "seed query",
+  );
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(
+    result.entries.map((entry) => entry.memoryId),
+    ["mem-seed"],
+    "unhydrated REFINE hits from failed or skipped loadMemory calls must not remain in workingSet",
+  );
+});
