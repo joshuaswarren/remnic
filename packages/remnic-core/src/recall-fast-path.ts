@@ -1,0 +1,243 @@
+/**
+ * Recall fast path (issue #14083): TTL-bounded in-memory cache for identical
+ * resolved /engram/v1/recall envelopes. Extracted from access-http.ts for the
+ * structural line-count ratchet (#1995).
+ */
+import { recordRecallAuditForTransportRecall } from "./access-audit.js";
+import type { OperationContext } from "./access-boundary.js";
+import type { RecallRequest } from "./access-schema.js";
+import type { EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
+import { tokenCapabilityStore } from "./access-token-capabilities.js";
+import type { RecallDisclosure } from "./types.js";
+
+const RECALL_FAST_PATH_MAX_ENTRIES = 128;
+
+export type RecallFastPathCacheKeyParts = {
+  recallEnvelope: RecallRequest;
+  authenticatedPrincipal: string | null;
+  sourceConnector: string | null;
+};
+
+export function recallFastPathTokenCapabilitiesKey(): string {
+  const caps = tokenCapabilityStore.getStore();
+  if (caps === undefined) return "legacy-unrestricted";
+  const ops = caps.ops === undefined ? null : [...caps.ops].sort();
+  const namespaces = caps.namespaces === undefined ? null : [...caps.namespaces].sort();
+  return JSON.stringify({ version: caps.version, ops, namespaces });
+}
+
+export type RecallTransportEnvelopeOverlays = {
+  disclosure?: RecallDisclosure;
+  asOf?: string;
+  tags?: string[];
+  tagMatch?: RecallRequest["tagMatch"];
+  includeLowConfidence: boolean;
+};
+
+/** Assemble the transport recall envelope (namespace + query overlays). */
+export function buildRecallTransportEnvelope(
+  body: RecallRequest,
+  namespace: string | undefined,
+  overlays: RecallTransportEnvelopeOverlays
+): RecallRequest {
+  const recallEnvelope: RecallRequest = { ...body, namespace };
+  if (overlays.disclosure !== undefined) recallEnvelope.disclosure = overlays.disclosure;
+  if (overlays.asOf !== undefined) recallEnvelope.asOf = overlays.asOf;
+  if (overlays.tags !== undefined) recallEnvelope.tags = overlays.tags;
+  if (overlays.tagMatch !== undefined) recallEnvelope.tagMatch = overlays.tagMatch;
+  if (overlays.includeLowConfidence) recallEnvelope.includeLowConfidence = true;
+  return recallEnvelope;
+}
+
+export function buildRecallOperationContext(
+  service: EngramAccessService,
+  authenticatedPrincipal: string | undefined,
+  sourceConnector: string | undefined,
+  abortSignal?: AbortSignal
+): OperationContext {
+  const base = { service, authenticatedPrincipal, sourceConnector };
+  return abortSignal === undefined ? base : { ...base, abortSignal };
+}
+
+/** Mirrors access-recall-surface session binding before a cache hit (#14083). */
+export function applyRecallCodingContextForEnvelope(
+  service: EngramAccessService,
+  envelope: RecallRequest,
+  authenticatedPrincipal: string | undefined
+): void {
+  if (envelope.codingContext === undefined || !envelope.sessionKey) return;
+  service.setCodingContext({
+    sessionKey: envelope.sessionKey,
+    codingContext: envelope.codingContext,
+    authenticatedPrincipal,
+    remote: true,
+  });
+}
+
+/** Unkeyed recalls under multi-tenant namespaces need cross-namespace budget accounting. */
+export function recallRequestAllowsFastPath(request: RecallRequest, namespacesEnabled: boolean): boolean {
+  if (request.includeDebug === true) return false;
+  if (!namespacesEnabled) return true;
+  if (request.mode === "no_recall") return true;
+  return request.namespace !== undefined && request.namespace.length > 0;
+}
+
+export type RecallFastPathHttpResult =
+  | { hit: true; result: EngramAccessRecallResponse }
+  | { hit: false; result: EngramAccessRecallResponse };
+
+/** Cached bodies omit per-call telemetry; re-apply the caller's trace id on hits. */
+export function refreshRecallResponseForCacheHit(
+  cached: EngramAccessRecallResponse,
+  envelope: RecallRequest
+): EngramAccessRecallResponse {
+  const result: EngramAccessRecallResponse = { ...cached };
+  delete result.latencyMs;
+  delete result.timings;
+  delete result.recordedAt;
+  delete result.auditAnomalies;
+  if (envelope.traceId !== undefined) result.traceId = envelope.traceId;
+  else delete result.traceId;
+  const snapshot = result.debug?.snapshot;
+  if (snapshot) {
+    const nextSnapshot = { ...snapshot };
+    delete nextSnapshot.latencyMs;
+    delete nextSnapshot.timings;
+    if (envelope.traceId !== undefined) {
+      nextSnapshot.traceId = envelope.traceId;
+    }
+    result.debug = { ...result.debug, snapshot: nextSnapshot };
+  }
+  return result;
+}
+
+/** Fast path when eligible; otherwise `result` from `runRecall` only. */
+export async function recallWithOptionalFastPath(options: {
+  recallFastPath: RecallFastPath;
+  service: EngramAccessService;
+  body: RecallRequest;
+  recallEnvelope: RecallRequest;
+  principal: string | undefined;
+  connector: string | undefined;
+  namespacesEnabled: boolean;
+  runRecall: () => Promise<EngramAccessRecallResponse>;
+  startedAtMs?: number;
+}): Promise<RecallFastPathHttpResult> {
+  const transportStartedAtMs = options.startedAtMs ?? Date.now();
+  if (!recallRequestAllowsFastPath(options.body, options.namespacesEnabled)) {
+    return { hit: false, result: await options.runRecall() };
+  }
+  const fastTurn = options.recallFastPath.beginHttpTurn({
+    recallEnvelope: options.recallEnvelope,
+    authenticatedPrincipal: options.principal ?? null,
+    sourceConnector: options.connector ?? null,
+  });
+  if (fastTurn.cached !== undefined) {
+    applyRecallCodingContextForEnvelope(options.service, options.recallEnvelope, options.principal);
+    const result = refreshRecallResponseForCacheHit(fastTurn.cached, options.recallEnvelope);
+    const anomalies = await recordRecallAuditForTransportRecall(
+      options.service.recallAuditAdapter(),
+      {
+        request: options.recallEnvelope,
+        response: fastTurn.cached,
+        authenticatedPrincipal: options.principal,
+        latencyMs: Date.now() - transportStartedAtMs,
+      },
+    );
+    if (anomalies !== undefined) result.auditAnomalies = anomalies;
+    return { hit: true, result };
+  }
+  const result = await options.runRecall();
+  if (result.retrievalFailure === undefined) {
+    options.recallFastPath.storeIfCurrent(fastTurn.key, result, fastTurn.generation);
+  }
+  return { hit: false, result };
+}
+
+/** Per-call transport fields must not collapse distinct recall attempts. */
+export function recallEnvelopeForCacheKey(envelope: RecallRequest): RecallRequest {
+  const { deadlineMs: _deadlineMs, traceId: _traceId, ...rest } = envelope;
+  void _deadlineMs;
+  void _traceId;
+  return rest;
+}
+
+export function buildRecallFastPathCacheKey(parts: RecallFastPathCacheKeyParts): string {
+  return JSON.stringify({
+    envelope: recallEnvelopeForCacheKey(parts.recallEnvelope),
+    authenticatedPrincipal: parts.authenticatedPrincipal,
+    sourceConnector: parts.sourceConnector,
+    tokenCapabilities: recallFastPathTokenCapabilitiesKey(),
+  });
+}
+
+export type RecallFastPathTurn = {
+  key: string;
+  generation: number;
+  cached: EngramAccessRecallResponse | undefined;
+};
+
+export class RecallFastPath {
+  private cache = new Map<string, { result: EngramAccessRecallResponse; expiresAtMs: number }>();
+  private generation = 0;
+  private cacheTtlMs = 2000;
+
+  applyTtlOption(recallFastPathTtlMs?: number): void {
+    if (recallFastPathTtlMs === undefined) return;
+    if (recallFastPathTtlMs <= 0) {
+      this.cacheTtlMs = Number.POSITIVE_INFINITY;
+    } else {
+      this.cacheTtlMs = recallFastPathTtlMs;
+    }
+  }
+
+  get enabled(): boolean {
+    return this.cacheTtlMs < Number.POSITIVE_INFINITY;
+  }
+
+  beginHttpTurn(parts: RecallFastPathCacheKeyParts): RecallFastPathTurn {
+    const generation = this.generation;
+    if (!this.enabled) {
+      return { key: "", generation, cached: undefined };
+    }
+    const key = buildRecallFastPathCacheKey(parts);
+    return { key, generation, cached: this.lookup(key) };
+  }
+
+  lookup(key: string): EngramAccessRecallResponse | undefined {
+    const hit = this.cache.get(key);
+    if (!hit) return undefined;
+    if (hit.expiresAtMs <= Date.now()) return undefined;
+    return hit.result;
+  }
+
+  storeIfCurrent(key: string, result: EngramAccessRecallResponse, generationAtRecallStart: number): void {
+    if (!this.enabled || this.generation !== generationAtRecallStart) return;
+    if (this.cache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) this.cache.delete(oldest);
+    }
+    this.cache.set(key, {
+      result,
+      expiresAtMs: Date.now() + this.cacheTtlMs,
+    });
+  }
+
+  invalidate(): void {
+    this.cache.clear();
+    this.generation += 1;
+  }
+
+  /** Invalidate after a mutation path that may partially commit before throwing. */
+  async runDurableMutation<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } finally {
+      this.invalidate();
+    }
+  }
+
+  clear(): void {
+    this.cache.clear();
+  }
+}
