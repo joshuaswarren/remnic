@@ -448,6 +448,77 @@ export function readPair(memoryDir: string, pairId: string): ContradictionPair |
 /**
  * List pairs in the review queue, optionally filtered by verdict.
  */
+export async function listPairsAsync(
+  memoryDir: string,
+  options?: {
+    filter?: ContradictionFilter;
+    namespace?: string;
+    includeUnscopedForNamespace?: boolean;
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<ContradictionListResult> {
+  const startTime = Date.now();
+  const dir = reviewDir(memoryDir);
+  const {
+    filter = "all",
+    namespace,
+    includeUnscopedForNamespace = false,
+    limit = 50,
+    signal,
+  } = options ?? {};
+  const matchingPairs: ContradictionPair[] = [];
+  let total = 0;
+
+  if (signal?.aborted) {
+    return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+  }
+  const entries = await fs.promises.readdir(dir).catch(() => null);
+  if (!entries) {
+    return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+  }
+
+  for (const entry of entries) {
+    if (signal?.aborted) break;
+    if (!entry.endsWith(".json")) continue;
+    try {
+      const filePath = path.join(dir, entry);
+      if (!isSafeReviewJsonFile(memoryDir, filePath)) continue;
+      const raw = await fs.promises.readFile(filePath, "utf-8");
+      if (signal?.aborted) break;
+      const pair: ContradictionPair = JSON.parse(raw);
+      if (!pair || !Array.isArray(pair.memoryIds)) continue;
+      if (
+        namespace &&
+        pair.namespace !== namespace &&
+        !(includeUnscopedForNamespace && pair.namespace === undefined)
+      ) {
+        continue;
+      }
+      if (filter === "unresolved") {
+        if (isTerminalResolution(pair.resolution)) continue;
+        if (isDeferralActive(pair)) continue;
+        if (pair.resolution === "both-valid") continue;
+        if (pair.verdict === "independent") continue;
+      } else if (filter !== "all" && pair.verdict !== filter) {
+        continue;
+      }
+      total++;
+      matchingPairs.push(pair);
+    } catch {
+      continue;
+    }
+  }
+
+  matchingPairs.sort(compareReviewPairs);
+  const pairs: ContradictionPair[] = [];
+  for (const pair of matchingPairs) {
+    if (!(pairs.length < limit)) break;
+    pairs.push(pair);
+  }
+  return { pairs, total, durationMs: Date.now() - startTime };
+}
+
 export function listPairs(
   memoryDir: string,
   options?: {

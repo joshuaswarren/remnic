@@ -15,7 +15,7 @@ import type { PluginConfig } from "./types.js";
 
 import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { listPairs } from "./contradiction/contradiction-review.js";
+import { listPairs, listPairsAsync } from "./contradiction/contradiction-review.js";
 import { parseFrontmatterFields, splitMarkdownFrontmatter } from "./review/frontmatter.js";
 import { getCategoryDir } from "./utils/category-dir.js";
 import { normalizeRecallTokens } from "./recall-tokenization.js";
@@ -169,6 +169,7 @@ export interface CollectProactiveSignalsInput {
   namespace?: string;
   memories?: readonly MemoryFile[];
   directCommitments?: readonly ProactiveSignalInput[];
+  preloadedContradictions?: readonly ProactiveSignalInput[];
   questions?: readonly ProactiveQuestionRecord[];
   maxItems?: number;
   maxQuestionAgeDays?: number;
@@ -182,25 +183,29 @@ export interface CollectProactiveSignalsInput {
 export function collectProactiveSignals(
   input: CollectProactiveSignalsInput,
 ): ProactiveSignalItem[] {
-  const contradictions: ProactiveSignalInput[] = [];
-  try {
-    const listed = listPairs(input.memoryDir, {
-      filter: "unresolved",
-      namespace: input.namespace,
-    });
-    for (const pair of listed.pairs) {
-      if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") continue;
-      contradictions.push({
-        id: pair.pairId,
-        kind: "contradiction",
-        text: pair.rationale || `Conflicting memories ${pair.memoryIds[0]} vs ${pair.memoryIds[1]}`,
-        score: pair.confidence,
-        context: `${pair.memoryIds[0]} vs ${pair.memoryIds[1]}`,
-        createdAt: pair.detectedAt,
+  const contradictions: ProactiveSignalInput[] = input.preloadedContradictions
+    ? [...input.preloadedContradictions]
+    : [];
+  if (!input.preloadedContradictions) {
+    try {
+      const listed = listPairs(input.memoryDir, {
+        filter: "unresolved",
+        namespace: input.namespace,
       });
+      for (const pair of listed.pairs) {
+        if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") continue;
+        contradictions.push({
+          id: pair.pairId,
+          kind: "contradiction",
+          text: pair.rationale || `Conflicting memories ${pair.memoryIds[0]} vs ${pair.memoryIds[1]}`,
+          score: pair.confidence,
+          context: `${pair.memoryIds[0]} vs ${pair.memoryIds[1]}`,
+          createdAt: pair.detectedAt,
+        });
+      }
+    } catch {
+      // Fail-open on review queue read error.
     }
-  } catch {
-    // Fail-open on review queue read error.
   }
 
   const commitments: ProactiveSignalInput[] = [...(input.directCommitments ?? [])];
@@ -312,6 +317,8 @@ function parseCommitmentMarkdown(fileName: string, raw: string): ProactiveSignal
   if (!body) return null;
 
   const fields = parseFrontmatterFields(normalized);
+  const category = unquoteYamlScalar(fields.category).toLowerCase();
+  if (category && category !== "commitment") return null;
   const status = unquoteYamlScalar(fields.status).toLowerCase();
   if (status && status !== "active") return null;
 
@@ -444,6 +451,7 @@ export async function readRecentCommitmentsFromDir(
       if (readMemoryByPath) {
         const mem = await readMemoryByPath(resolved).catch(() => null);
         if (!mem) return;
+        if (mem.frontmatter.category !== "commitment") return;
         const status = (mem.frontmatter.status ?? "").toLowerCase();
         if (status && status !== "active") return;
         const body = mem.content.trim();
@@ -591,11 +599,30 @@ export async function maybeBuildProactiveSignalsSection(
         ? await options.readQuestions().catch(() => [])
         : [];
       if (controller.signal.aborted || Date.now() >= deadlineMs) return null;
+      const listed = await listPairsAsync(options.memoryDir, {
+        filter: "unresolved",
+        namespace: options.namespace,
+        signal: controller.signal,
+      }).catch(() => ({ pairs: [], total: 0, durationMs: 0 }));
+      if (controller.signal.aborted || Date.now() >= deadlineMs) return null;
+      const preloadedContradictions: ProactiveSignalInput[] = [];
+      for (const pair of listed.pairs) {
+        if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") continue;
+        preloadedContradictions.push({
+          id: pair.pairId,
+          kind: "contradiction",
+          text: pair.rationale || `Conflicting memories ${pair.memoryIds[0]} vs ${pair.memoryIds[1]}`,
+          score: pair.confidence,
+          context: `${pair.memoryIds[0]} vs ${pair.memoryIds[1]}`,
+          createdAt: pair.detectedAt,
+        });
+      }
       const signals = collectProactiveSignals({
         memoryDir: options.memoryDir,
         namespace: options.namespace,
         memories: commitmentMemories,
         directCommitments,
+        preloadedContradictions,
         questions: questionCandidates,
         maxItems: DEFAULT_PROACTIVE_SURFACING_LIMIT,
       });
