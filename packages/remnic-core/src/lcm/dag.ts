@@ -11,6 +11,7 @@ export interface SummaryNode {
   msg_start: number;
   msg_end: number;
   escalation: number;
+  fallback_reason: string | null;
   created_at: string;
 }
 
@@ -32,8 +33,8 @@ export class LcmDag {
     this.db.transaction(() => {
       const { lastInsertRowid } = this.db
         .prepare(`
-          INSERT INTO lcm_summary_nodes (id, session_id, depth, parent_id, summary_text, token_count, msg_start, msg_end, escalation, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO lcm_summary_nodes (id, session_id, depth, parent_id, summary_text, token_count, msg_start, msg_end, escalation, fallback_reason, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           node.id,
@@ -45,6 +46,7 @@ export class LcmDag {
           node.msg_start,
           node.msg_end,
           node.escalation,
+          node.fallback_reason ?? null,
           now,
         );
       this.db
