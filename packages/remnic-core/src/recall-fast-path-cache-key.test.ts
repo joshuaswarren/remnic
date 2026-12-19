@@ -36,7 +36,40 @@ test("#3836: invalidatePreservingStableDegraded keeps deadline entries", () => {
   assert.equal(fp.lookup("ok"), undefined);
 });
 
-test("#3836: stable degraded results survive mid-flight invalidation", () => {
+test("#3836: stable degraded results survive mid-flight selective invalidation", () => {
+  const fp = new RecallFastPath();
+  const parts = {
+    recallEnvelope: recallEnvelopeForCacheKey({
+      query: "probe",
+      namespace: "joshuawarren",
+      mode: "auto" as const,
+    }),
+    authenticatedPrincipal: "joshuawarren",
+    sourceConnector: "latency-probe",
+  };
+  const turn = fp.beginHttpTurn(parts);
+  fp.invalidatePreservingStableDegraded();
+  const degraded = {
+    query: "probe",
+    namespace: "joshuawarren",
+    context: "",
+    count: 0,
+    memoryIds: [],
+    results: [],
+    fallbackUsed: false,
+    sourcesUsed: [],
+    disclosure: "chunk" as const,
+    retrievalFailure: {
+      reason: "backend_unavailable" as const,
+      detail: "qmd:deadline_exceeded",
+    },
+  } satisfies EngramAccessRecallResponse;
+  fp.storeIfCurrent(turn.key, degraded, turn.generation, turn.hardGeneration);
+  // SAFETY: lookup only reads the just-stored map entry.
+  assert.ok(fp.lookup(turn.key));
+});
+
+test("#3841: in-flight degraded recall cannot repopulate after full invalidation", () => {
   const fp = new RecallFastPath();
   const parts = {
     recallEnvelope: recallEnvelopeForCacheKey({
@@ -64,8 +97,45 @@ test("#3836: stable degraded results survive mid-flight invalidation", () => {
       detail: "qmd:deadline_exceeded",
     },
   } satisfies EngramAccessRecallResponse;
-  fp.storeIfCurrent(turn.key, degraded, turn.generation);
-  assert.ok(fp.lookup(turn.key));
+  fp.storeIfCurrent(turn.key, degraded, turn.generation, turn.hardGeneration);
+  // SAFETY: lookup only reads the map; absence is the contract under test.
+  assert.equal(fp.lookup(turn.key), undefined);
+});
+
+test("#3841: request-local timeout degradation is not cacheable", () => {
+  const degraded = {
+    retrievalFailure: {
+      reason: "backend_unavailable" as const,
+      detail: "timeout",
+    },
+  } satisfies Pick<EngramAccessRecallResponse, "retrievalFailure">;
+  // SAFETY: recallFastPathResultIsCacheable reads only the retrievalFailure field.
+  assert.equal(recallFastPathResultIsCacheable(degraded as EngramAccessRecallResponse), false);
+});
+
+test("#3841: payload-bearing degraded results do not survive selective invalidation", () => {
+  const fp = new RecallFastPath();
+  const degradedWithPayload = {
+    query: "probe",
+    namespace: "joshuawarren",
+    context: "partial",
+    count: 1,
+    memoryIds: ["m1"],
+    results: [],
+    fallbackUsed: false,
+    sourcesUsed: [],
+    disclosure: "chunk" as const,
+    retrievalFailure: {
+      reason: "backend_unavailable" as const,
+      detail: "qmd:daemon_timeout",
+    },
+  } satisfies EngramAccessRecallResponse;
+  fp.storeIfCurrent("k", degradedWithPayload, 0);
+  // SAFETY: lookup only reads the just-stored map entry.
+  assert.ok(fp.lookup("k"));
+  fp.invalidatePreservingStableDegraded();
+  // SAFETY: lookup only reads the map; absence is the contract under test.
+  assert.equal(fp.lookup("k"), undefined);
 });
 
 test("#3836: deadline degradation is fast-path cacheable", () => {
