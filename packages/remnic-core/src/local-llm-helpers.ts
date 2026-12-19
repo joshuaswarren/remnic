@@ -85,7 +85,7 @@ export function normalizeBackendTripReason(reason: string): string {
 
 export function extractNonRecoverableBackendReason(reason: string): string | null {
   const match = reason.match(
-    /Failed to load model|Library not loaded|different Team IDs|code signature|llm_engine_mlx_amphibian|unknown model|model not found|model.*does not exist/i,
+    /Failed to load model|Library not loaded|different Team IDs|code signature|llm_engine_mlx_amphibian|unknown model|model not found|model.{0,200}does not exist/i,
   );
   return match?.[0] ?? null;
 }
@@ -303,7 +303,7 @@ function trimTrailingSlashes(url: string): string {
 }
 
 export function isModelScopedBackendReason(reason: string): boolean {
-  return /unknown model|model not found|model.*does not exist/i.test(reason);
+  return /unknown model|model not found|model.{0,200}does not exist/i.test(reason);
 }
 
 /** Circuit-breaker and rate-limit scope when recall/extraction share one proxy URL. */
