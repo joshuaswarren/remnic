@@ -39,7 +39,14 @@ export function parseContradictionScanConfig(raw: unknown): ContradictionScanCon
       autoMergeDuplicates: false,
     };
   }
-  const parsedObj = z.record(z.string(), z.unknown()).safeParse(raw);
+  const parsedObj = z.object({
+    enabled: z.unknown().optional(),
+    similarityFloor: z.unknown().optional(),
+    topicOverlapFloor: z.unknown().optional(),
+    maxPairsPerRun: z.unknown().optional(),
+    cooldownDays: z.unknown().optional(),
+    autoMergeDuplicates: z.unknown().optional(),
+  }).safeParse(raw);
   if (!parsedObj.success) {
     return {
       enabled: false,
