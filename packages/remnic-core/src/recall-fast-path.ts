@@ -247,7 +247,13 @@ export class RecallFastPath {
   }
 
   storeIfCurrent(key: string, result: EngramAccessRecallResponse, generationAtRecallStart: number): void {
-    if (!this.enabled || this.generation !== generationAtRecallStart) return;
+    if (!this.enabled) return;
+    const stableDegraded =
+      recallFastPathResultIsCacheable(result) && result.retrievalFailure !== undefined;
+    // A concurrent durable write invalidates mid-flight on a busy host (#3836). Skip
+    // caching fresh successes that raced a mutation, but still memoize stable deadline
+    // degradations so warm hourly probes are not starved by background observe lanes.
+    if (!stableDegraded && this.generation !== generationAtRecallStart) return;
     if (this.cache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
       const oldest = this.cache.keys().next().value;
       if (oldest !== undefined) this.cache.delete(oldest);
