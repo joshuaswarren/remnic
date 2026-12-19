@@ -1076,7 +1076,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         tagMatch,
         includeLowConfidence,
       });
-      const { result } = await recallWithOptionalFastPath({
+      const { hit, result } = await recallWithOptionalFastPath({
         recallFastPath: this.recallFastPath,
         service: this.service,
         body,
@@ -1091,6 +1091,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           return output.result;
         },
       });
+      res.setHeader("x-engram-recall-fast-path", hit ? "hit" : "miss");
       this.respondJson(res, 200, result);
       return;
     }
