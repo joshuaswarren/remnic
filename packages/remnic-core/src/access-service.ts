@@ -1424,6 +1424,11 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     return this.orchestrator.config.briefing?.enabled === true;
   }
 
+  /** Recall fast-path audit seam (#14083); package-private to recall-fast-path.ts. */
+  recallAuditAdapter(): AccessAuditAdapter | null {
+    return this.auditAdapter;
+  }
+
   private resolveNamespace(namespace?: string): string {
     const requested = namespace?.trim();
     if (!requested) return this.orchestrator.config.defaultNamespace;
