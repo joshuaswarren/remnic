@@ -8,6 +8,7 @@ import type { OperationContext } from "./access-boundary.js";
 import type { RecallRequest } from "./access-schema.js";
 import type { EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
 import { tokenCapabilityStore } from "./access-token-capabilities.js";
+import type { ServerResponse } from "node:http";
 import type { RecallDisclosure } from "./types.js";
 
 const RECALL_FAST_PATH_MAX_ENTRIES = 128;
@@ -186,8 +187,8 @@ export async function respondAccessRecallWithFastPath(params: {
   principal: string | undefined;
   connector: string | undefined;
   namespacesEnabled: boolean;
-  res: { setHeader(name: string, value: string): void };
-  respondJson: (res: { setHeader(name: string, value: string): void }, status: number, payload: unknown) => void;
+  res: ServerResponse;
+  respondJson: (res: ServerResponse, status: number, payload: unknown) => void;
   runRecall: () => Promise<EngramAccessRecallResponse>;
 }): Promise<void> {
   const { hit, result } = await recallWithOptionalFastPath({

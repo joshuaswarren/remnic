@@ -2,7 +2,7 @@
  * Per-daemon-call abort ceiling during recall QMD enrichment (#3836 / check 232).
  */
 import { withTimeoutSignal } from "../search/abort.js";
-import type { SearchQueryOptions } from "../search/port.js";
+import type { SearchBackend, SearchQueryOptions } from "../search/port.js";
 
 export function recallQmdFetchExecutionSignal(
   config: { recallQmdFetchDeadlineMs?: number },
@@ -16,14 +16,16 @@ export function recallQmdFetchExecutionSignal(
 }
 
 export function resolveRecallQmdSupportedSearchOptions(
-  qmd: {
-    resolveSupportedSearchOptions?: (
-      options?: SearchQueryOptions,
-    ) => SearchQueryOptions | undefined;
-  },
+  qmd: SearchBackend,
   searchOptions?: SearchQueryOptions,
 ): SearchQueryOptions | undefined {
-  const resolver = qmd.resolveSupportedSearchOptions;
+  const resolver = (
+    qmd as {
+      resolveSupportedSearchOptions?: (
+        options?: SearchQueryOptions,
+      ) => SearchQueryOptions | undefined;
+    }
+  ).resolveSupportedSearchOptions;
   if (typeof resolver === "function") return resolver.call(qmd, searchOptions);
   return searchOptions;
 }

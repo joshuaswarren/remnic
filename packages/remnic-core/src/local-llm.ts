@@ -27,7 +27,7 @@ import {
   localLlmBackendPoolExpiredAtMs,
   getLocalLlmTrippedBackendPoolState,
   markLocalLlmBackendPoolUnavailable,
-  applyLocalLlmPoolGateBeforeHealthCheck,
+  localLlmPoolGateBeforeHealthCheck,
   runLocalLlmBackendPoolGate,
   type LocalLlmChatCompletionOptions,
   type LocalLlmChatCompletionResult,
@@ -38,7 +38,6 @@ import {
   orderedLocalServers,
   type LocalLlmType,
 } from "./local-llm-servers.js";
-
 export type { LocalLlmType } from "./local-llm-servers.js";
 
 /** Trim trailing slash characters without backtracking regex. */
@@ -341,7 +340,12 @@ export class LocalLlmClient {
         poolExpirySeenMs: this.poolExpirySeenMs,
         poolCircuitOpenLoggedMs: this.poolCircuitOpenLoggedMs,
       });
-      if (!applyLocalLlmPoolGateBeforeHealthCheck(gate, this)) return false;
+      const gateBeforeCheck = localLlmPoolGateBeforeHealthCheck(gate);
+      if (gateBeforeCheck.availability !== undefined) {
+        this.isAvailable = gateBeforeCheck.availability;
+        this.lastHealthCheck = gateBeforeCheck.lastHealthCheck ?? 0;
+      }
+      if (!gateBeforeCheck.continueHealthCheck) return false;
     }
     if (this.isAvailable !== null && now - this.lastHealthCheck < LocalLlmClient.HEALTH_CHECK_INTERVAL_MS) {
       return this.isAvailable;

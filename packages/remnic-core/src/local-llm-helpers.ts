@@ -401,21 +401,18 @@ export const LOCAL_LLM_CIRCUIT_OPEN_LOG_INTERVAL_MS = 60_000;
 
 export type LocalLlmPoolGateOutcome = { kind: "expiry-seen" } | { kind: "tripped" };
 
-export function applyLocalLlmPoolGateBeforeHealthCheck(
-  gate: LocalLlmPoolGateOutcome | null,
-  state: { isAvailable: boolean | null; lastHealthCheck: number },
-): boolean {
+export function localLlmPoolGateBeforeHealthCheck(gate: LocalLlmPoolGateOutcome | null): {
+  continueHealthCheck: boolean;
+  availability?: boolean | null;
+  lastHealthCheck?: number;
+} {
   if (gate?.kind === "expiry-seen") {
-    state.isAvailable = null;
-    state.lastHealthCheck = 0;
-    return true;
+    return { continueHealthCheck: true, availability: null, lastHealthCheck: 0 };
   }
   if (gate?.kind === "tripped") {
-    state.isAvailable = false;
-    state.lastHealthCheck = 0;
-    return false;
+    return { continueHealthCheck: false, availability: false, lastHealthCheck: 0 };
   }
-  return true;
+  return { continueHealthCheck: true };
 }
 
 /** Model-scoped pool expiry + circuit gate for LocalLlmClient.checkAvailability (#3836). */
