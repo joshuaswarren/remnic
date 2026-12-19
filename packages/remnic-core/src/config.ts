@@ -1520,6 +1520,13 @@ export function parseConfig(
     ...cfg,
     sharedContextEnabled,
   });
+  const recallQmdFetchDeadlineCoerced = coerceNumber(cfg.recallQmdFetchDeadlineMs);
+  const recallQmdFetchDeadlineMs =
+    recallQmdFetchDeadlineCoerced === undefined
+      ? 2_000
+      : Math.floor(recallQmdFetchDeadlineCoerced) <= 0
+        ? 0
+        : parseBoundedIntegerMs(cfg.recallQmdFetchDeadlineMs, 2_000, 500, 10_000);
   const maintenanceNamespaceFanoutEnabled = resolveBooleanConfig(
     readFlatOrNestedConfig(
       cfg,
