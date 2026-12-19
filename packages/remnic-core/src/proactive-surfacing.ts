@@ -318,7 +318,7 @@ function parseCommitmentMarkdown(fileName: string, raw: string): ProactiveSignal
 
   const fields = parseFrontmatterFields(normalized);
   const category = unquoteYamlScalar(fields.category).toLowerCase();
-  if (category && category !== "commitment") return null;
+  if (category !== "commitment") return null;
   const status = unquoteYamlScalar(fields.status).toLowerCase();
   if (status && status !== "active") return null;
 

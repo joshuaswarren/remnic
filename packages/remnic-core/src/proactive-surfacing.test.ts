@@ -251,12 +251,12 @@ test("readRecentCommitmentsFromDir reads only active commitments from commitment
     await mkdir(commitDir, { recursive: true });
     await writeFile(
       path.join(commitDir, "c-active.md"),
-      "---\nid: c-active\nstatus: active\nconfidence: 0.92\nupdated: 2026-12-19T12:00:00.000Z\n---\n\nDeploy all 4 Remnic breakthroughs tonight.\n",
+      "---\nid: c-active\ncategory: commitment\nstatus: active\nconfidence: 0.92\nupdated: 2026-12-19T12:00:00.000Z\n---\n\nDeploy all 4 Remnic breakthroughs tonight.\n",
       "utf8",
     );
     await writeFile(
       path.join(commitDir, "c-done.md"),
-      "---\nid: c-done\nstatus: superseded\nconfidence: 0.99\n---\n\nOld completed commitment.\n",
+      "---\nid: c-done\ncategory: commitment\nstatus: superseded\nconfidence: 0.99\n---\n\nOld completed commitment.\n",
       "utf8",
     );
     const items = await readRecentCommitmentsFromDir(dir);
@@ -295,17 +295,22 @@ test("readRecentCommitmentsFromDir handles CRLF, missing confidence default 0.85
     await mkdir(commitDir, { recursive: true });
     await writeFile(
       path.join(commitDir, "c-crlf-active.md"),
-      "---\r\nid: c-crlf-active\r\nstatus: active\r\n---\r\n\r\nShip verified release.\r\n",
+      "---\r\nid: c-crlf-active\r\ncategory: commitment\r\nstatus: active\r\n---\r\n\r\nShip verified release.\r\n",
       "utf8",
     );
     await writeFile(
       path.join(commitDir, "c-crlf-superseded.md"),
-      "---\r\nid: c-crlf-superseded\r\nstatus: superseded\r\n---\r\n\r\nSuperseded item.\r\n",
+      "---\r\nid: c-crlf-superseded\r\ncategory: commitment\r\nstatus: superseded\r\n---\r\n\r\nSuperseded item.\r\n",
       "utf8",
     );
     await writeFile(
       path.join(commitDir, "c-encrypted.md"),
       "ENGRAM_ENC_V1:base64ciphertextpayloadwithoutfrontmatter",
+      "utf8",
+    );
+    await writeFile(
+      path.join(commitDir, "c-nocat.md"),
+      "---\nid: c-nocat\nstatus: active\n---\n\nMissing category must be skipped.\n",
       "utf8",
     );
     const items = await readRecentCommitmentsFromDir(dir);
