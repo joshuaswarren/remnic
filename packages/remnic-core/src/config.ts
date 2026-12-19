@@ -1813,7 +1813,7 @@ export function parseConfig(
     rerankCacheEnabled: cfg.rerankCacheEnabled !== false,
     rerankCacheTtlMs:
       typeof cfg.rerankCacheTtlMs === "number" ? cfg.rerankCacheTtlMs : 60 * 60 * 1000,
-    feedbackEnabled: cfg.feedbackEnabled !== false,
+    feedbackEnabled: coerceBool(cfg.feedbackEnabled) ?? true,
     // v2.2 Negative Examples (safe defaults: off unless enabled)
     negativeExamplesEnabled: cfg.negativeExamplesEnabled === true,
     negativeExamplesPenaltyPerHit:
@@ -2598,10 +2598,10 @@ export function parseConfig(
       5,
       "peerProfileRecallMaxFields",
     ),
-    creationMemoryEnabled: cfg.creationMemoryEnabled !== false,
+    creationMemoryEnabled: coerceBool(cfg.creationMemoryEnabled) ?? true,
     memoryUtilityLearningEnabled: cfg.memoryUtilityLearningEnabled === true,
     promotionByOutcomeEnabled: cfg.promotionByOutcomeEnabled === true,
-    commitmentLedgerEnabled: cfg.commitmentLedgerEnabled !== false,
+    commitmentLedgerEnabled: coerceBool(cfg.commitmentLedgerEnabled) ?? true,
     commitmentLifecycleEnabled: cfg.commitmentLifecycleEnabled === true,
     commitmentStaleDays:
       typeof cfg.commitmentStaleDays === "number" ? cfg.commitmentStaleDays : 14,
