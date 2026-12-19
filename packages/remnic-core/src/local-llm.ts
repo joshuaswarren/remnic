@@ -260,9 +260,7 @@ export class LocalLlmClient {
     this.modelRegistry = registry;
   }
 
-  /**
-   * Get the detected server type (null if not detected)
-   */
+  /** Get the detected server type (null if not detected). */
   getDetectedType(): LocalLlmType | null {
     return this.detectedType;
   }
@@ -274,9 +272,11 @@ export class LocalLlmClient {
     operation: string,
     model?: string,
   ): void {
-    markLocalLlmBackendPoolUnavailable(reason, durationMs, chatUrl, operation, model);
-    this.isAvailable = false;
-    this.lastHealthCheck = 0;
+    // Model-only circuits keep the backend-wide health verdict.
+    if (!markLocalLlmBackendPoolUnavailable(reason, durationMs, chatUrl, operation, model)) {
+      this.isAvailable = false;
+      this.lastHealthCheck = 0;
+    }
     log.warn(
       `local LLM backend unavailable for ${durationMs}ms: model=${this.config.localLlmModel} reason=${normalizeBackendTripReason(reason)} op=${operation}`,
     );

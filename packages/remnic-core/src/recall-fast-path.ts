@@ -9,6 +9,7 @@ import type { RecallRequest } from "./access-schema.js";
 import type { EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
 import { tokenCapabilityStore } from "./access-token-capabilities.js";
 import type { ServerResponse } from "node:http";
+import { resolvePrincipal } from "./namespaces/principal.js";
 import type { RecallDisclosure } from "./types.js";
 
 const RECALL_FAST_PATH_MAX_ENTRIES = 128;
@@ -124,7 +125,23 @@ export function recallFastPathResultIsCacheable(result: EngramAccessRecallRespon
   if (result.retrievalFailure === undefined) return true;
   const { reason, detail } = result.retrievalFailure;
   if (reason !== "backend_unavailable") return false;
-  return /deadline_exceeded|daemon_timeout|timeout/i.test(detail ?? "");
+  // Only backend deadline classifications are stable across callers: a bare
+  // "timeout" detail is the request-local admission/queue/shared-flight
+  // deadline response, and the key omits deadlineMs, so caching it would serve
+  // an empty degradation to callers with a longer deadline for the full TTL.
+  return /deadline_exceeded|daemon_timeout/i.test(detail ?? "");
+}
+
+/** Degraded entries that carry no recalled payload may cross SELECTIVE
+ * invalidation (unrelated observe/archive lanes). Anything with results,
+ * memory ids, or a nonzero count is corpus-dependent and must not. */
+export function recallFastPathDegradedIsContentIndependent(result: EngramAccessRecallResponse): boolean {
+  if (result.retrievalFailure === undefined || !recallFastPathResultIsCacheable(result)) return false;
+  return (
+    (result.count ?? 0) === 0 &&
+    (result.memoryIds?.length ?? 0) === 0 &&
+    (result.results?.length ?? 0) === 0
+  );
 }
 
 /** Fast path when eligible; otherwise `result` from `runRecall` only. */
@@ -145,19 +162,27 @@ export async function recallWithOptionalFastPath(options: {
   }
   const fastTurn = options.recallFastPath.beginHttpTurn({
     recallEnvelope: options.recallEnvelope,
-    authenticatedPrincipal: options.principal ?? null,
+    // The key drops sessionKey, so without a transport principal two sessions
+    // with different derived principals would share one entry and skip the
+    // cold-path namespace gate. Key on the principal the cold path gates with.
+    authenticatedPrincipal:
+      options.principal ?? resolvePrincipal(options.recallEnvelope.sessionKey, options.service.configRef) ?? null,
     sourceConnector: options.connector ?? null,
   });
   if (fastTurn.cached !== undefined) {
     applyRecallCodingContextForEnvelope(options.service, options.recallEnvelope, options.principal);
-    try {
-      await options.service.attachInferredCodingContextForRecallHit(options.recallEnvelope.sessionKey, {
-        cwd: options.recallEnvelope.cwd,
-        projectTag: options.recallEnvelope.projectTag,
-        authenticatedPrincipal: options.principal,
-      });
-    } catch {
-      // Best-effort session-context bind; a cache hit must never fail on it.
+    // codingContext === null is an explicit clear; inferring over it would
+    // re-bind the project the caller just removed. Infer only when absent.
+    if (options.recallEnvelope.codingContext === undefined) {
+      try {
+        await options.service.attachInferredCodingContextForRecallHit(options.recallEnvelope.sessionKey, {
+          cwd: options.recallEnvelope.cwd,
+          projectTag: options.recallEnvelope.projectTag,
+          authenticatedPrincipal: options.principal,
+        });
+      } catch {
+        // Best-effort session-context bind; a cache hit must never fail on it.
+      }
     }
     const result = refreshRecallResponseForCacheHit(fastTurn.cached, options.recallEnvelope);
     const anomalies = await recordRecallAuditForTransportRecall(
@@ -174,7 +199,7 @@ export async function recallWithOptionalFastPath(options: {
   }
   const result = await options.runRecall();
   if (recallFastPathResultIsCacheable(result)) {
-    options.recallFastPath.storeIfCurrent(fastTurn.key, result, fastTurn.generation);
+    options.recallFastPath.storeIfCurrent(fastTurn.key, result, fastTurn.generation, fastTurn.hardGeneration);
   }
   return { hit: false, result };
 }
@@ -247,12 +272,15 @@ export function buildRecallFastPathCacheKey(parts: RecallFastPathCacheKeyParts):
 export type RecallFastPathTurn = {
   key: string;
   generation: number;
+  /** Hard-invalidation epoch at turn start; a result crossing one never stores. */
+  hardGeneration: number;
   cached: EngramAccessRecallResponse | undefined;
 };
 
 export class RecallFastPath {
   private cache = new Map<string, { result: EngramAccessRecallResponse; expiresAtMs: number }>();
   private generation = 0;
+  private hardGeneration = 0;
   /** Default warm window for identical chunk recalls (hourly OMP/AGY probes). */
   private cacheTtlMs = 15_000;
 
@@ -271,11 +299,12 @@ export class RecallFastPath {
 
   beginHttpTurn(parts: RecallFastPathCacheKeyParts): RecallFastPathTurn {
     const generation = this.generation;
+    const hardGeneration = this.hardGeneration;
     if (!this.enabled) {
-      return { key: "", generation, cached: undefined };
+      return { key: "", generation, hardGeneration, cached: undefined };
     }
     const key = buildRecallFastPathCacheKey(parts);
-    return { key, generation, cached: this.lookup(key) };
+    return { key, generation, hardGeneration, cached: this.lookup(key) };
   }
 
   lookup(key: string): EngramAccessRecallResponse | undefined {
@@ -285,10 +314,17 @@ export class RecallFastPath {
     return hit.result;
   }
 
-  storeIfCurrent(key: string, result: EngramAccessRecallResponse, generationAtRecallStart: number): void {
+  storeIfCurrent(
+    key: string,
+    result: EngramAccessRecallResponse,
+    generationAtRecallStart: number,
+    hardGenerationAtRecallStart: number = generationAtRecallStart,
+  ): void {
     if (!this.enabled) return;
-    const stableDegraded =
-      recallFastPathResultIsCacheable(result) && result.retrievalFailure !== undefined;
+    // A recall that began before a FULL invalidation must never repopulate the
+    // cache — memory_store's clear has to be absolute (#3841 review).
+    if (this.hardGeneration !== hardGenerationAtRecallStart) return;
+    const stableDegraded = recallFastPathDegradedIsContentIndependent(result);
     // A concurrent durable write invalidates mid-flight on a busy host (#3836). Skip
     // caching fresh successes that raced a mutation, but still memoize stable deadline
     // degradations so warm hourly probes are not starved by background observe lanes.
@@ -307,6 +343,7 @@ export class RecallFastPath {
   invalidate(): void {
     this.cache.clear();
     this.generation += 1;
+    this.hardGeneration += 1;
   }
 
   /**
@@ -317,7 +354,7 @@ export class RecallFastPath {
   invalidatePreservingStableDegraded(): void {
     for (const [key, entry] of this.cache) {
       const r = entry.result;
-      if (recallFastPathResultIsCacheable(r) && r.retrievalFailure !== undefined) continue;
+      if (recallFastPathDegradedIsContentIndependent(r)) continue;
       this.cache.delete(key);
     }
     this.generation += 1;

@@ -13,7 +13,8 @@ function compileSafePrincipalRegex(pattern: string): RegExp | null {
   }
 }
 
-export function resolvePrincipal(sessionKey: string | undefined, config: PluginConfig): string | undefined {
+export function resolvePrincipal(sessionKey: string | undefined, config: PluginConfig | undefined): string | undefined {
+  if (config === undefined) return undefined;
   if (!resolveNamespaceCapabilities(config).namespaces) return "default";
   const sk = typeof sessionKey === "string" && sessionKey.trim().length > 0
     ? sessionKey
