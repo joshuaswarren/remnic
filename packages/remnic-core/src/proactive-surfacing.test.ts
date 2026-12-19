@@ -286,3 +286,34 @@ test("readRecentCommitmentsFromDir reads only active commitments from commitment
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("readRecentCommitmentsFromDir handles CRLF, missing confidence default 0.85, and skips non-frontmatter ciphertext", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-crlf-"));
+  try {
+    const commitDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(commitDir, { recursive: true });
+    await writeFile(
+      path.join(commitDir, "c-crlf-active.md"),
+      "---\r\nid: c-crlf-active\r\nstatus: active\r\n---\r\n\r\nShip verified release.\r\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(commitDir, "c-crlf-superseded.md"),
+      "---\r\nid: c-crlf-superseded\r\nstatus: superseded\r\n---\r\n\r\nSuperseded item.\r\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(commitDir, "c-encrypted.md"),
+      "ENGRAM_ENC_V1:base64ciphertextpayloadwithoutfrontmatter",
+      "utf8",
+    );
+    const items = await readRecentCommitmentsFromDir(dir);
+    assert.equal(items.length, 1);
+    assert.equal(items[0]?.id, "c-crlf-active");
+    assert.equal(items[0]?.score, 0.85);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
