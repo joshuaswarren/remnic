@@ -35,7 +35,8 @@ import {
   resolveConversationContextCapabilities, resolveSecurityCapabilities, type GraphConstructionCapabilitySet,
   type MemoryLifecycleCapabilitySet,
 } from "../capabilities.js";
-import { coerceBool } from "../connectors/coerce.js"; import { persistExtractedQuestions } from "./questions-persist.js";
+import { coerceBool } from "../connectors/coerce.js";
+import { persistExtractedQuestions } from "./questions-persist.js";
 import {
   applyTemporalSupersession,
   normalizeSupersessionKey,
@@ -2940,10 +2941,7 @@ export class ExtractionPersistCoordinator {
         if (screen.warning) log.warn(`persistExtraction(question): ${screen.warning}`);
         return !screen.warning;
       },
-      onWritten: (id) => {
-        trackPersistedId(storage, id);
-        recordDurableNonFactWrite();
-      },
+      onWritten: (id) => { trackPersistedId(storage, id); recordDurableNonFactWrite(); },
     });
 
     // Persist identity reflection (screened — #1955): durable namespace-local

@@ -37,7 +37,15 @@ export function registerQuestionsCommands(cmd: CliCommand, orchestrator: Orchest
       }
       const options = parsed.data;
       const lifecycle = orchestrator.config.questionLifecycle;
-      const storage = options.namespace ? await orchestrator.getStorage(options.namespace) : orchestrator.storage;
+      if (!lifecycle.enabled && options.maxOpen === undefined && options.maxAgeDays === undefined) {
+        console.error(
+          "questions-sweep: questionLifecycle is disabled; pass --max-open and/or --max-age-days " +
+            "explicitly so the sweep's bounds are a choice, not a silent default",
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const storage = await orchestrator.getStorageForNamespace(options.namespace ?? undefined);
       const result = await sweepQuestions(
         storage,
         { maxOpen: options.maxOpen ?? lifecycle.maxOpen, maxAgeDays: options.maxAgeDays ?? lifecycle.maxAgeDays },

@@ -121,11 +121,12 @@ interface DuplicateSplit<T> {
 }
 
 /** Splits open questions into `keep` (best first, no near-duplicates) and `duplicates`. */
-function collapseDuplicates<T extends RankableQuestion>(open: readonly T[]): DuplicateSplit<T> {
+function collapseDuplicates<T extends RankableQuestion>(open: readonly T[], keepLimit?: number): DuplicateSplit<T> {
   const keep: T[] = [];
   const keptTokens: Array<Set<string>> = [];
   const duplicates: T[] = [];
   for (const question of [...open].sort(compareQuestions)) {
+    if (keepLimit !== undefined && keep.length >= keepLimit) break;
     const tokens = questionTokens(question.question);
     if (keptTokens.some((other) => jaccard(tokens, other) >= DUPLICATE_JACCARD)) {
       duplicates.push(question);
@@ -140,7 +141,7 @@ function collapseDuplicates<T extends RankableQuestion>(open: readonly T[]): Dup
 /** Top `limit` genuinely open questions: unresolved, non-blank, near-duplicates collapsed. */
 export function rankOpenQuestions<T extends RankableQuestion>(questions: readonly T[], limit: number): T[] {
   if (limit <= 0) return [];
-  return collapseDuplicates(questions.filter(isOpen)).keep.slice(0, limit);
+  return collapseDuplicates(questions.filter(isOpen), limit).keep;
 }
 
 export function planQuestionLifecycle(
