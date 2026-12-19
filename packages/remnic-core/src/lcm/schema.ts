@@ -58,13 +58,17 @@ function applySchema(db: BetterSqlite3Database): void {
   }
 }
 
+function summaryNodesHasColumn(db: BetterSqlite3Database, column: string): boolean {
+  // SAFETY: PRAGMA table_info rows expose a `name` column for each field.
+  const rows = db.prepare("PRAGMA table_info(lcm_summary_nodes)").all() as Array<{
+    name: string;
+  }>;
+  return rows.some((row) => row.name === column);
+}
+
 function migrateSchema(db: BetterSqlite3Database, fromVersion: number): void {
-  if (fromVersion < 4) {
-    try {
-      db.exec("ALTER TABLE lcm_summary_nodes ADD COLUMN fallback_reason TEXT");
-    } catch {
-      // Column already present (partial upgrade or manual patch).
-    }
+  if (fromVersion < 4 && !summaryNodesHasColumn(db, "fallback_reason")) {
+    db.exec("ALTER TABLE lcm_summary_nodes ADD COLUMN fallback_reason TEXT");
   }
   db.prepare("INSERT OR REPLACE INTO lcm_meta (key, value) VALUES ('schema_version', ?)").run(
     String(LCM_SCHEMA_VERSION),
