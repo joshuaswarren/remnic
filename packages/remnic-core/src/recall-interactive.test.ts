@@ -119,6 +119,9 @@ test("a stale hybrid entry cannot hide a current local match when QMD stalls", a
 
 test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock without waiting", async (t) => {
   const { id, memoryDir, orchestrator, recall } = await fixture(t);
+  await orchestrator.storage.writeMemory("preference", "Magnolia headset preference.", {
+    source: "conversation", tags: ["support-passport-card"],
+  });
   await rebuildMemoryProjection({ memoryDir, storage: orchestrator.storage, dryRun: false });
   orchestrator.qmd.search = async () => [];
   const indexed = await recall("Citrine");
@@ -133,6 +136,9 @@ test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock 
     assert.deepEqual(locked.result.memoryIds, [id]);
     assert.ok(locked.result.sourcesUsed.includes("local_lexical"));
     assert.ok(locked.elapsed < 150, `busy recall took ${locked.elapsed} ms`);
+    const privateMatch = await recall("Magnolia headset");
+    assert.equal(privateMatch.result.count, 0);
+    assert.doesNotMatch(privateMatch.result.context, /Magnolia/);
   } finally {
     writer.close();
   }
