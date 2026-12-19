@@ -786,6 +786,37 @@ test("structured recall identifies the stores that resolved results across names
   });
 
   assert.deepEqual(response.results.map((result) => result.namespace), ["orchard", "signal"]);
+  assert.deepEqual(
+    response.results.map((result) => result.scope),
+    ["orchard", "signal"],
+    "scope must be the resolved storage namespace, not a client hint",
+  );
+  assert.deepEqual(
+    response.results.map((result) => result.source),
+    ["test", "test"],
+  );
+});
+
+test("structured recall source/scope: legacy unknown source falls back to display-safe path", async () => {
+  const dir = "/synthetic/remnic-raw-excerpt-read-gate/store";
+  const mem = attributionMemory("path-source-canary", "");
+  mem.frontmatter.source = "unknown";
+  mem.path = `${dir}/facts/2026-11-01/path-source-canary.md`;
+  const probe = makeRawExcerptProbe({
+    config: {},
+    snapshotNamespace: "orchard",
+    sessionKey: SESSION_KEY,
+    includedMemories: [{ id: mem.frontmatter.id, path: mem.path, namespace: "orchard" }],
+    memories: new Map([[mem.frontmatter.id, mem]]),
+  });
+  const { response } = await probeCast<ExecuteRecallInternals>(probe.service).executeRecall({
+    query: "what database are we using?",
+    sessionKey: SESSION_KEY,
+    authenticatedPrincipal: "pi-geek",
+  });
+  const [row] = response.results;
+  assert.equal(row?.scope, "orchard");
+  assert.equal(row?.source, "facts/2026-11-01/path-source-canary.md");
 });
 
 test("structured recall count and IDs describe only records the response resolved", async () => {

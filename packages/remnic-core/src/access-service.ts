@@ -420,6 +420,7 @@ export const ENGRAM_ACCESS_WRITE_SCHEMA_VERSION = 1;
  */
 export interface EngramAccessRecallRequest extends RecallRequest {
   authenticatedPrincipal?: string;
+  interactiveRecall?: boolean;
   /** Trusted connector identity resolved at the transport boundary. */
   sourceConnector?: string;
   abortSignal?: AbortSignal;
@@ -570,6 +571,9 @@ export interface EngramAccessMemorySummary {
     content: string;
     sessionId: string;
   }>;
+  /** Recall rows identify the source and the storage namespace that supplied the record. */
+  source?: string;
+  scope?: string;
 }
 
 export interface EngramAccessMemoryBrowseRequest {

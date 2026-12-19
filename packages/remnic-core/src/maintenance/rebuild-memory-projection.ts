@@ -722,6 +722,8 @@ async function writeProjectionDb(
     writeProjectionMetaHighWater(insertMeta, sourceLifecycleLedgerEventCount, timelineRows);
     insertMeta.run("latestGovernanceRunId", governance?.runId ?? "");
 
+    db.exec("CREATE VIRTUAL TABLE recall_fts USING fts5(preview_text, tags_json, content='memory_current')");
+    const indexRecall = db.prepare("INSERT INTO recall_fts(rowid, preview_text, tags_json) VALUES (?, ?, ?)");
     const insertCurrent = db.prepare(`
       INSERT INTO memory_current (
         memory_id,
@@ -850,7 +852,8 @@ async function writeProjectionDb(
     };
 
     await insertChunked(currentRows, (row) => {
-        insertCurrent.run(
+        const tags = JSON.stringify(row.tags ?? []);
+        const { lastInsertRowid } = insertCurrent.run(
           row.memoryId,
           row.category,
           row.status,
@@ -867,9 +870,10 @@ async function writeProjectionDb(
           row.confidenceTier,
           row.memoryKind ?? null,
           row.accessCount ?? null,
-          row.lastAccessed ?? null, JSON.stringify(row.tags ?? []), row.preview ?? "",
+          row.lastAccessed ?? null, tags, row.preview ?? "",
           row.privateRecord === true ? 1 : 0,
         );
+        if (!row.privateRecord) indexRecall.run(lastInsertRowid, row.preview ?? "", tags);
     });
 
     await insertChunked(timelineRows, (event) => {

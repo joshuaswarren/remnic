@@ -180,7 +180,7 @@ test("#14083: repeat identical recall is served from the fast path without a sec
   }
 });
 
-test("#3836: degraded retrievalFailure within TTL is fast-path cached", async () => {
+test("an empty deadline miss does not hide backend recovery within the TTL", async () => {
   const degraded = recallResponseFixture({
     count: 0,
     memoryIds: [],
@@ -190,16 +190,23 @@ test("#3836: degraded retrievalFailure within TTL is fast-path cached", async ()
       detail: "qmd:deadline_exceeded (hot qmd enrichment abandoned (enrichment deadline))",
     },
   });
-  const { server, calls } = makeServer(async () => degraded, { recallFastPathTtlMs: 60_000 });
+  const recovered = recallResponseFixture({
+    count: 1, memoryIds: ["m1"], results: [recallResultSummary("m1", "hello")],
+  });
+  let available = false;
+  const { server, calls } = makeServer(async () => available ? recovered : degraded, {
+    recallFastPathTtlMs: 60_000,
+  });
   const status = await server.start();
   try {
     const body = { query: "hourly degraded probe" };
     const first = await postRecall(status.port, body);
     assert.equal(first.status, 200);
+    available = true;
     const second = await postRecall(status.port, body);
     assert.equal(second.status, 200);
-    assert.deepEqual(second.json, first.json);
-    assert.equal(calls(), 1, "degraded 200 must warm-hit without a second pipeline");
+    assert.deepEqual(second.json, recovered);
+    assert.equal(calls(), 2);
   } finally {
     await server.stop();
   }

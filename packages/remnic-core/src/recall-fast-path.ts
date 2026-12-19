@@ -8,6 +8,8 @@ import type { OperationContext } from "./access-boundary.js";
 import type { RecallRequest } from "./access-schema.js";
 import type { EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
 import { tokenCapabilityStore } from "./access-token-capabilities.js";
+import { INTERACTIVE_RECALL_MS } from "./orchestration/recall-interactive.js";
+import { resolveClientDeadlineAtMs } from "./recall-qos.js";
 import type { ServerResponse } from "node:http";
 import type { RecallDisclosure } from "./types.js";
 
@@ -40,23 +42,31 @@ export function buildRecallTransportEnvelope(
   body: RecallRequest,
   namespace: string | undefined,
   overlays: RecallTransportEnvelopeOverlays
-): RecallRequest {
+) {
   const recallEnvelope: RecallRequest = { ...body, namespace };
+  const interactiveRecall = !body.includeDebug && body.mode !== "graph_mode" && body.mode !== "no_recall"
+    && !body.stateView && body.topK !== 0;
+  if (interactiveRecall) {
+    const now = Date.now();
+    const ceiling = now + INTERACTIVE_RECALL_MS;
+    recallEnvelope.deadlineMs = Math.min(ceiling, resolveClientDeadlineAtMs(body.deadlineMs, now) ?? ceiling);
+  }
   if (overlays.disclosure !== undefined) recallEnvelope.disclosure = overlays.disclosure;
   if (overlays.asOf !== undefined) recallEnvelope.asOf = overlays.asOf;
   if (overlays.tags !== undefined) recallEnvelope.tags = overlays.tags;
   if (overlays.tagMatch !== undefined) recallEnvelope.tagMatch = overlays.tagMatch;
   if (overlays.includeLowConfidence) recallEnvelope.includeLowConfidence = true;
-  return recallEnvelope;
+  return { recallEnvelope, interactiveRecall };
 }
 
 export function buildRecallOperationContext(
   service: EngramAccessService,
   authenticatedPrincipal: string | undefined,
   sourceConnector: string | undefined,
+  interactiveRecall: boolean,
   abortSignal?: AbortSignal
 ): OperationContext {
-  const base = { service, authenticatedPrincipal, sourceConnector };
+  const base = { service, authenticatedPrincipal, sourceConnector, interactiveRecall };
   return abortSignal === undefined ? base : { ...base, abortSignal };
 }
 
@@ -114,17 +124,10 @@ export function refreshRecallResponseForCacheHit(
   return result;
 }
 
-/**
- * Whether a completed recall may populate the HTTP fast-path cache (#14083).
- * Hard failures thrown before a 200 are never stored (see access-http tests).
- * Marked degradations are stable for identical envelopes within TTL — without
- * this, QMD deadline_exceeded probes re-pay the full pipeline every time (#3836).
- */
+/** A timeout is not evidence that the query has no matches. */
 export function recallFastPathResultIsCacheable(result: EngramAccessRecallResponse): boolean {
-  if (result.retrievalFailure === undefined) return true;
-  const { reason, detail } = result.retrievalFailure;
-  if (reason !== "backend_unavailable") return false;
-  return /deadline_exceeded|daemon_timeout|timeout/i.test(detail ?? "");
+  if (!result.retrievalFailure) return true;
+  return result.count > 0 && /deadline_exceeded|timeout/i.test(result.retrievalFailure.detail ?? "");
 }
 
 /** Fast path when eligible; otherwise `result` from `runRecall` only. */
@@ -287,12 +290,7 @@ export class RecallFastPath {
 
   storeIfCurrent(key: string, result: EngramAccessRecallResponse, generationAtRecallStart: number): void {
     if (!this.enabled) return;
-    const stableDegraded =
-      recallFastPathResultIsCacheable(result) && result.retrievalFailure !== undefined;
-    // A concurrent durable write invalidates mid-flight on a busy host (#3836). Skip
-    // caching fresh successes that raced a mutation, but still memoize stable deadline
-    // degradations so warm hourly probes are not starved by background observe lanes.
-    if (!stableDegraded && this.generation !== generationAtRecallStart) return;
+    if (this.generation !== generationAtRecallStart) return;
     if (this.cache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
       const oldest = this.cache.keys().next().value;
       if (oldest !== undefined) this.cache.delete(oldest);
@@ -309,20 +307,6 @@ export class RecallFastPath {
     this.generation += 1;
   }
 
-  /**
-   * Observe and other high-frequency writes invalidate every turn (#14083) but
-   * stable deadline degradations are safe to memoize across unrelated lanes
-   * (#3836). Evict successful entries only so warm hourly probes stay sub-2s.
-   */
-  invalidatePreservingStableDegraded(): void {
-    for (const [key, entry] of this.cache) {
-      const r = entry.result;
-      if (recallFastPathResultIsCacheable(r) && r.retrievalFailure !== undefined) continue;
-      this.cache.delete(key);
-    }
-    this.generation += 1;
-  }
-
   /** Invalidate after a mutation path that may partially commit before throwing. */
   async runDurableMutation<T>(fn: () => Promise<T>): Promise<T> {
     try {
@@ -335,30 +319,6 @@ export class RecallFastPath {
   clear(): void {
     this.cache.clear();
   }
-
-  invalidateAfterWrite(mode: "selective" | "full" | "none" = "selective"): void {
-    applyRecallFastPathWriteInvalidation(this, mode);
-  }
-
-  invalidateForMcpTool(toolName: string): void {
-    applyRecallFastPathWriteInvalidation(this, recallFastPathInvalidateModeForMcpTool(toolName));
-  }
-
-  mcpWriteInvalidateMode(toolName: string): "full" | "selective" {
-    return recallFastPathInvalidateModeForMcpTool(toolName);
-  }
-}
-
-export function applyRecallFastPathWriteInvalidation(
-  recallFastPath: RecallFastPath,
-  mode: "selective" | "full" | "none" = "selective",
-): void {
-  if (mode === "selective") recallFastPath.invalidatePreservingStableDegraded();
-  else if (mode === "full") recallFastPath.invalidate();
-}
-
-export function recallFastPathInvalidateModeForMcpTool(toolName: string): "full" | "selective" {
-  return toolName === "engram.memory_store" || toolName === "remnic.memory_store" ? "full" : "selective";
 }
 
 export function setRecallFastPathResponseHeader(

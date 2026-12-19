@@ -1,0 +1,241 @@
+import path from "node:path";
+import { raceAbort, throwIfAborted } from "../abort-error.js";
+import { type CapabilitySet, resolveIndexingCapabilities, resolveQmdCapabilities } from "../capabilities.js";
+import { log } from "../logger.js";
+import { isProjectedMemoryPathValid, openProjectionReadonly } from "../memory-projection-store.js";
+import { buildQmdRecallCacheKey, getCachedQmdRecall, setCachedQmdRecall } from "../qmd-recall-cache.js";
+import { emitRecallTiming } from "../recall-attempt-timing.js";
+import {
+  compactRecallContextFromBuckets, decideRecallContextComposition, notifyContextComposition,
+} from "../recall-composition-decision.js";
+import { createEnrichmentAbortHandle } from "../recall-enrichment-promise.js";
+import { MEMORY_ID_PATTERN } from "../recall-handles.js";
+import { shouldRecordRecallAuthorityHistory } from "../recall-navigation-config.js";
+import { countRecallTokenOverlap, normalizeRecallTokens } from "../recall-tokenization.js";
+import type { SearchDegradation, SearchQueryOptions } from "../search/port.js";
+import type { QmdSearchResult, RecallPlanMode } from "../types.js";
+import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
+import type { QueryAwarePrefilter, RecallInvocationOptions } from "./orchestrator-helpers.js";
+import type { RecallInternalDeps } from "./recall-internal-deps.js";
+import { fetchQmdMemoryResultsWithRecognitionSwap } from "./recall-recognition-search.js";
+import type { RecallSectionBuckets } from "./recall-section-coordinator.js";
+
+// Reserve time for authorization, hydration and the HTTP response inside the 150 ms target.
+export const INTERACTIVE_RECALL_MS = 130;
+const QMD_MS = 30;
+const LOCAL_READ_MS = 65;
+const MAX_LOCAL_CANDIDATES = 48;
+
+interface RecallPlan {
+  prompt: string;
+  sessionKey?: string;
+  options: RecallInvocationOptions;
+  caps: CapabilitySet;
+  retrievalQuery: string;
+  recallMode: RecallPlanMode;
+  recallNamespaces: string[];
+  selfNamespace: string;
+  recallResultLimit: number;
+  qmdFetchLimit: number;
+  qmdHybridFetchLimit: number;
+  qmdSearchOptions?: SearchQueryOptions;
+  namespacesEnabled: boolean;
+  asOfMs?: number;
+  stateViewActive?: boolean;
+  recallStart: number;
+  traceId: string;
+  timings: Record<string, string>;
+  policyVersion: string;
+  minimumFallback: boolean;
+}
+
+interface Candidates {
+  rows: QmdSearchResult[];
+  source: "hot_qmd" | "qmd_cache" | "local_fts5" | "local_lexical";
+}
+
+/** The projection supplies paths only. A busy writer or an older schema must not block recall. */
+function projectedPaths(dir: string, terms: string[]): string[] {
+  const db = openProjectionReadonly(dir);
+  if (!db) return [];
+  try {
+    db.pragma("busy_timeout = 0");
+    const search = db.prepare<[string, number], { path_rel: string }>(`
+      SELECT m.path_rel FROM recall_fts f JOIN memory_current m ON m.rowid = f.rowid
+      WHERE recall_fts MATCH ? AND m.path_valid = 1 AND m.private_record = 0 LIMIT ?
+    `);
+    const quoted = terms.map(term => `"${term}"`);
+    let rows = search.all(quoted.join(" AND "), MAX_LOCAL_CANDIDATES);
+    if (!rows.length && terms.length > 1) rows = search.all(quoted.join(" OR "), MAX_LOCAL_CANDIDATES);
+    return rows.filter(row => isProjectedMemoryPathValid(dir, row.path_rel))
+      .map(row => path.resolve(dir, row.path_rel));
+  } catch (error) {
+    log.debug(`Recall projection unavailable, using the local window: ${error}`);
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+async function localCandidates(
+  deps: RecallInternalDeps, plan: RecallPlan, prefilter: QueryAwarePrefilter | undefined, signal: AbortSignal,
+): Promise<Candidates> {
+  const terms = normalizeRecallTokens(plan.retrievalQuery).slice(0, 16);
+  if (!terms.length) return { rows: [], source: "local_lexical" };
+  const tokens = new Set(terms);
+  const readNamespace = async (namespace: string) => {
+    const storage = await deps.storageRouter.storageFor(namespace);
+    throwIfAborted(signal);
+    const allowed = (file: string) => deps.namespaceFromPath(file) === namespace
+      && (!prefilter?.candidatePaths || prefilter.candidatePaths.has(file))
+      && !isGenericRecallExcludedPath(file, deps.config, "filesystem");
+    const paths = projectedPaths(storage.dir, terms).filter(allowed);
+    const memories = paths.length
+      ? await Promise.all(paths.map(file => storage.readMemoryByPath(file)))
+      : (await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, abortSignal: signal })).memories;
+    throwIfAborted(signal);
+    const rows: QmdSearchResult[] = [];
+    for (const memory of memories) {
+      if (!memory || !allowed(memory.path)) continue;
+      const { content, frontmatter } = memory;
+      const hits = countRecallTokenOverlap(tokens, `${content.slice(0, 4096)} ${frontmatter.tags?.join(" ") ?? ""}`);
+      if (hits) rows.push({
+        namespace, path: memory.path, docid: frontmatter.id, origin: frontmatter.origin,
+        snippet: content.slice(0, 400).replace(/\n/g, " "), score: hits / tokens.size,
+      });
+    }
+    return { rows, indexed: paths.length > 0 };
+  };
+  const groups = await Promise.all(plan.recallNamespaces.map(namespace =>
+    raceAbort(readNamespace(namespace), signal).catch(error => {
+      if (!signal.aborted) log.warn(`Local recall failed for ${namespace}: ${error}`);
+      return { rows: [], indexed: false };
+    }),
+  ));
+  return {
+    rows: groups.flatMap(group => group.rows).sort((a, b) => b.score - a.score).slice(0, plan.qmdFetchLimit),
+    source: groups.some(group => group.indexed && group.rows.length) ? "local_fts5" : "local_lexical",
+  };
+}
+
+async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: SearchDegradation[]): Promise<Candidates> {
+  const { config } = deps;
+  const { retrievalQuery, recallNamespaces, recallMode, qmdFetchLimit, qmdSearchOptions, options } = plan;
+  if (!recallNamespaces.length) return { rows: [], source: "local_lexical" };
+  const prefilter = resolveIndexingCapabilities(config).queryAwareIndexing
+    ? await deps.buildQueryAwarePrefilter(retrievalQuery, recallNamespaces) : undefined;
+  if (prefilter?.candidatePaths?.size === 0) return { rows: [], source: "local_lexical" };
+  const key = buildQmdRecallCacheKey({
+    query: retrievalQuery, namespaces: recallNamespaces, recallMode, maxResults: qmdFetchLimit,
+    memoryDir: config.memoryDir, searchOptions: qmdSearchOptions,
+    searchStrategy: config.qmdSearchStrategy, subprocessStrategy: config.qmdSubprocessStrategy,
+    collection: "interactive",
+  });
+  const cached = getCachedQmdRecall<QmdSearchResult[]>(key, {
+    freshTtlMs: config.qmdRecallCacheTtlMs, staleTtlMs: config.qmdRecallCacheStaleTtlMs,
+  });
+  if (cached?.source === "fresh") return { rows: cached.value, source: "hot_qmd" };
+  const local = createEnrichmentAbortHandle(options.abortSignal, LOCAL_READ_MS);
+  const qmd = createEnrichmentAbortHandle(options.abortSignal,
+    Math.min(QMD_MS, config.recallEnrichmentDeadlineMs || QMD_MS));
+  const fallback = localCandidates(deps, plan, prefilter, local.signal).then(current => {
+    if (current.rows[plan.recallResultLimit - 1]?.score === 1) qmd.cancel();
+    return current;
+  }).finally(local.dispose);
+  try {
+    if (!deps.qmd.isAvailable()) {
+      failures.push({ backend: "qmd", code: "backend_unavailable" });
+    } else {
+      const rows = await raceAbort(fetchQmdMemoryResultsWithRecognitionSwap(
+        deps, retrievalQuery, qmdFetchLimit, plan.qmdHybridFetchLimit, {
+          namespacesEnabled: plan.namespacesEnabled, recallNamespaces, resolveNamespace: p => deps.namespaceFromPath(p),
+          queryAwarePrefilter: prefilter, searchOptions: qmdSearchOptions, abortSignal: qmd.signal,
+          onDegradation: d => { if (!qmd.signal.aborted) failures.push(d); },
+        },
+      ), qmd.signal);
+      if (rows.length) {
+        local.cancel();
+        if (!failures.length) setCachedQmdRecall(key, rows, { maxEntries: config.qmdRecallCacheMaxEntries });
+        return { rows, source: "hot_qmd" };
+      }
+    }
+  } catch (error) {
+    throwIfAborted(options.abortSignal);
+    if (qmd.timedOut || !qmd.signal.aborted) {
+      failures.push({ backend: "qmd", code: qmd.timedOut ? "deadline_exceeded" : "backend_error" });
+      log.debug(`Interactive recall used fallback: ${error}`);
+    }
+  } finally {
+    qmd.dispose();
+  }
+  const current = await fallback;
+  if (current.rows.length || !cached) return current;
+  return { rows: cached.value, source: "qmd_cache" };
+}
+
+/** Only search and memory admission run on the interactive path. All candidate sources use the same policy. */
+export async function runInteractiveRecall(deps: RecallInternalDeps, plan: RecallPlan): Promise<string> {
+  const { options, recallNamespaces, selfNamespace, retrievalQuery, recallResultLimit, sessionKey, caps } = plan;
+  const failures: SearchDegradation[] = [];
+  const buckets: RecallSectionBuckets = new Map();
+  const hits = recallResultLimit > 0 ? await retrieve(deps, plan, failures) : undefined;
+  throwIfAborted(options.abortSignal);
+  if (hits?.rows.length) {
+    const scoped = hits.rows.filter(row => recallNamespaces.includes(row.namespace ?? deps.namespaceFromPath(row.path))
+      && !isGenericRecallExcludedPath(row.path, deps.config, "qmd"));
+    const safe = await deps.filterSearchResultsForRecall(scoped, undefined, {
+      asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive, abortSignal: options.abortSignal,
+      dropUnresolved: true, recallNamespaces, requestingConnector: options.sourceConnector,
+    });
+    const trusted = await deps.applyTrustScoreToBranch(
+      safe.results, recallNamespaces, caps, hits.source, safe.memoryByPath, options.abortSignal,
+    );
+    const results = deps.diversifyAndLimitRecallResults("memories", trusted.results, recallResultLimit, retrievalQuery, caps);
+    if (results.length && (!caps.recallConfidenceGate || results[0].score >= deps.config.recallConfidenceGateThreshold)) {
+      deps.publishRecallResults({
+        title: "Relevant Memories", results, sectionBuckets: buckets, retrievalQuery, sessionKey,
+        stateViewActive: plan.stateViewActive, asOfMs: plan.asOfMs, trustByPath: trusted.trustByPath,
+      });
+    }
+  }
+  throwIfAborted(options.abortSignal);
+  const maxChars = deps.getRecallBudgetChars(options.budgetCharsOverride);
+  const assembled = deps.assembleRecallSections(buckets, maxChars);
+  const text = assembled.sections.join("\n\n---\n\n");
+  const { composition, context, truncated } = decideRecallContextComposition({
+    context: text, compactContext: compactRecallContextFromBuckets(buckets), maxChars,
+    backendDegradations: failures, qmdExpected: deps.config.searchBackend !== "noop" && resolveQmdCapabilities(deps.config).qmd,
+  });
+  options.degradationSink?.push(...failures);
+  notifyContextComposition(options.onContextComposition, composition, err => log.warn(`Recall observer: ${err}`),
+    composition.context === text.trim() ? assembled.renderedMemories : undefined);
+  const memories = assembled.includedMemories;
+  const ids = memories.map(row => row.id);
+  const latencyMs = Date.now() - plan.recallStart;
+  const timings = { ...plan.timings, total: `${latencyMs}ms` };
+  emitRecallTiming(deps.config, { ...timings, timestamp: new Date().toISOString(), namespace: selfNamespace });
+  const fallback = ids.length > 0 && hits?.source !== "hot_qmd";
+  const source = ids.length === 0 ? "none" : fallback ? "cold_fallback" : "hot_qmd";
+  const sourcesUsed = deps.collectLastRecallSources(buckets, source);
+  if (fallback && hits) sourcesUsed.push(hits.source);
+  deps.trackMemoryAccess(ids, memories.map(row => row.path), memories.map(row => row.namespace));
+  deps.trackRecallBackgroundWrite(deps.lastRecall.record({
+    sessionKey: sessionKey ?? "", query: plan.prompt, memoryIds: ids, includedMemories: memories,
+    namespace: selfNamespace, recallNamespaces, traceId: plan.traceId, plannerMode: plan.recallMode,
+    requestedMode: options.mode, source, fallbackUsed: fallback || plan.minimumFallback, sourcesUsed,
+    latencyMs, timings, policyVersion: plan.policyVersion, onSnapshot: options.onSnapshot,
+    appendImpression: ids.length > 0 || deps.config.recordEmptyRecallImpressions,
+    backendDegradations: failures.length ? failures : undefined,
+    budgetsApplied: deps.buildLastRecallBudgetSummary({
+      requestedTopK: options.topK, recallResultLimit, qmdFetchLimit: plan.qmdFetchLimit,
+      qmdHybridFetchLimit: plan.qmdHybridFetchLimit, finalContextChars: context.length,
+      truncated: truncated || assembled.truncated, includedSections: assembled.includedIds,
+      omittedSections: assembled.omittedIds, omittedMemoryIds: assembled.omittedMemoryIds,
+    }),
+  }), "last recall record");
+  if (sessionKey && shouldRecordRecallAuthorityHistory(deps.config)) {
+    const eligible = ids.filter(id => MEMORY_ID_PATTERN.test(id));
+    if (eligible.length) deps.trackRecallBackgroundWrite(deps.handleHistory.record(sessionKey, eligible), "handle history");
+  }
+  return context;
+}

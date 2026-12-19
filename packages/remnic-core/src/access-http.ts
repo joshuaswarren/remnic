@@ -1064,7 +1064,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       }
       const principal = this.resolveRequestPrincipal(req);
       const connector = this.resolveConnector(req);
-      const recallEnvelope = buildRecallTransportEnvelope(body, this.resolveNamespace(req, body.namespace), {
+      const { recallEnvelope, interactiveRecall } = buildRecallTransportEnvelope(body, this.resolveNamespace(req, body.namespace), {
         disclosure,
         asOf,
         tags,
@@ -1082,8 +1082,9 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         res,
         respondJson: (r, status, payload) => this.respondJson(r, status, payload),
         runRecall: async () => {
+          const ctx = buildRecallOperationContext(this.service, principal, connector, interactiveRecall, abortSignal);
           // SAFETY: recall op returns { result: EngramAccessRecallResponse }.
-          const output = (await op.run(recallEnvelope, buildRecallOperationContext(this.service, principal, connector, abortSignal))) as { result: EngramAccessRecallResponse };
+          const output = await op.run(recallEnvelope, ctx) as { result: EngramAccessRecallResponse };
           return output.result;
         },
       });
@@ -1847,7 +1848,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       })) as { result: EngramAccessWriteResponse };
       const response = output.result;
       if (this.shouldCountWriteRateLimit(response as { dryRun?: boolean; idempotencyReplay?: boolean })) {
-        this.recordWriteRateLimitHit(req, "full");
+        this.recordWriteRateLimitHit(req);
       }
       this.respondJson(res, this.writeResponseStatus(response), response);
       return;
@@ -3292,7 +3293,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
             writeRateLimitRecorded = true;
             supportPassportQuota?.commit();
             supportPassportQuota = undefined;
-            this.recallFastPath.invalidateForMcpTool(toolName);
+            this.recallFastPath.invalidate();
           }
       : undefined;
     if (isMcpWrite && !observeSelfEnforcesQuota) {
@@ -3378,9 +3379,9 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         if (supportPassportQuota) {
           supportPassportQuota.commit();
           supportPassportQuota = undefined;
-          this.recallFastPath.invalidateForMcpTool(toolName);
+          this.recallFastPath.invalidate();
         } else {
-          this.recordWriteRateLimitHit(req, this.recallFastPath.mcpWriteInvalidateMode(toolName));
+          this.recordWriteRateLimitHit(req);
         }
         writeRateLimitRecorded = true;
       }
@@ -3968,10 +3969,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   }
 
   /** Commit a counted write at the durable boundary; consumes the request's reservation. */
-  protected recordWriteRateLimitHit(
-    req?: IncomingMessage,
-    recallFastPathInvalidate: "selective" | "full" | "none" = "selective",
-  ): void {
+  protected recordWriteRateLimitHit(req?: IncomingMessage): void {
     const pending = req ? this.pendingWriteQuotas.get(req) : undefined;
     if (pending && req) {
       this.pendingWriteQuotas.delete(req);
@@ -3979,7 +3977,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     } else {
       this.writeLimiter.record(this.principalForRateLimit(req));
     }
-    this.recallFastPath.invalidateAfterWrite(recallFastPathInvalidate);
+    this.recallFastPath.invalidate();
   }
 
   /** Release an uncommitted reservation after a rejection, failure, or exempt outcome. */

@@ -4,87 +4,46 @@ import test from "node:test";
 import {
   RecallFastPath,
   buildRecallFastPathCacheKey,
+  buildRecallTransportEnvelope,
   recallEnvelopeForCacheKey,
   recallFastPathResultIsCacheable,
   refreshRecallResponseForCacheHit,
 } from "./recall-fast-path.js";
 import type { EngramAccessRecallResponse } from "./access-service.js";
 
-test("#3836: invalidatePreservingStableDegraded keeps deadline entries", () => {
-  const fp = new RecallFastPath();
-  const key = "k";
-  const degraded = {
-    query: "probe",
-    namespace: "joshuawarren",
-    context: "",
-    count: 0,
-    memoryIds: [],
-    results: [],
-    fallbackUsed: false,
-    sourcesUsed: [],
-    disclosure: "chunk" as const,
-    retrievalFailure: {
-      reason: "backend_unavailable" as const,
-      detail: "qmd:deadline_exceeded",
-    },
-  } satisfies EngramAccessRecallResponse;
-  fp.storeIfCurrent(key, degraded, 0);
-  const success = { ...degraded, retrievalFailure: undefined };
-  fp.storeIfCurrent("ok", success, 0);
-  fp.invalidatePreservingStableDegraded();
-  assert.ok(fp.lookup(key));
-  assert.equal(fp.lookup("ok"), undefined);
+test("only interactive HTTP recall caps the deadline; explicit graph and debug calls keep theirs", () => {
+  const body = { query: "launch port", deadlineMs: 4000 };
+  const overlays = { includeLowConfidence: false };
+  for (const request of [{ ...body, mode: "graph_mode" as const }, { ...body, includeDebug: true }]) {
+    const { recallEnvelope, interactiveRecall } = buildRecallTransportEnvelope(request, undefined, overlays);
+    assert.equal(interactiveRecall, false);
+    assert.equal(recallEnvelope.deadlineMs, 4000);
+  }
+  const before = Date.now();
+  const { recallEnvelope, interactiveRecall } = buildRecallTransportEnvelope(body, undefined, overlays);
+  assert.equal(interactiveRecall, true);
+  assert.ok(recallEnvelope.deadlineMs && recallEnvelope.deadlineMs >= before && recallEnvelope.deadlineMs <= Date.now() + 130);
+  const cutoff = before - 50;
+  const expired = buildRecallTransportEnvelope({ ...body, deadlineMs: cutoff }, undefined, overlays);
+  assert.equal(expired.recallEnvelope.deadlineMs, cutoff);
 });
 
-test("#3836: stable degraded results survive mid-flight invalidation", () => {
+test("a deadline miss cannot poison the cache, and a concurrent write invalidates the read", () => {
   const fp = new RecallFastPath();
-  const parts = {
-    recallEnvelope: recallEnvelopeForCacheKey({
-      query: "probe",
-      namespace: "joshuawarren",
-      mode: "auto" as const,
-    }),
-    authenticatedPrincipal: "joshuawarren",
+  const turn = fp.beginHttpTurn({
+    recallEnvelope: recallEnvelopeForCacheKey({ query: "probe", namespace: "default", mode: "auto" }),
+    authenticatedPrincipal: "default",
     sourceConnector: "latency-probe",
+  });
+  const empty: EngramAccessRecallResponse = {
+    query: "probe", namespace: "default", context: "", count: 0, memoryIds: [], results: [],
+    fallbackUsed: false, sourcesUsed: [], disclosure: "chunk",
+    retrievalFailure: { reason: "backend_unavailable", detail: "qmd:deadline_exceeded" },
   };
-  const turn = fp.beginHttpTurn(parts);
+  assert.equal(recallFastPathResultIsCacheable(empty), false);
   fp.invalidate();
-  const degraded = {
-    query: "probe",
-    namespace: "joshuawarren",
-    context: "",
-    count: 0,
-    memoryIds: [],
-    results: [],
-    fallbackUsed: false,
-    sourcesUsed: [],
-    disclosure: "chunk" as const,
-    retrievalFailure: {
-      reason: "backend_unavailable" as const,
-      detail: "qmd:deadline_exceeded",
-    },
-  } satisfies EngramAccessRecallResponse;
-  fp.storeIfCurrent(turn.key, degraded, turn.generation);
-  assert.ok(fp.lookup(turn.key));
-});
-
-test("#3836: deadline degradation is fast-path cacheable", () => {
-  const degraded = {
-    retrievalFailure: {
-      reason: "backend_unavailable" as const,
-      detail: "qmd:deadline_exceeded (hot qmd enrichment abandoned)",
-    },
-  } satisfies Pick<EngramAccessRecallResponse, "retrievalFailure">;
-  // SAFETY: recallFastPathResultIsCacheable reads only the retrievalFailure field.
-  assert.equal(recallFastPathResultIsCacheable(degraded as EngramAccessRecallResponse), true);
-  assert.equal(
-    // SAFETY: recallFastPathResultIsCacheable reads only the retrievalFailure field.
-    recallFastPathResultIsCacheable({
-      ...degraded,
-      retrievalFailure: { reason: "backend_unavailable", detail: "qmd:search_error (corrupt index)" },
-    } as EngramAccessRecallResponse),
-    false,
-  );
+  fp.storeIfCurrent(turn.key, { ...empty, retrievalFailure: undefined }, turn.generation);
+  assert.equal(fp.lookup(turn.key), undefined);
 });
 
 test("#3836: recall cache key ignores sessionKey for chunk recalls without codingContext", () => {

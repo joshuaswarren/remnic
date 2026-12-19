@@ -1630,6 +1630,7 @@
     "bench:run": "node scripts/run-bench-cli.mjs run",
     "bench:compare": "node scripts/run-bench-cli.mjs compare",
     "bench:quick": "node scripts/run-bench-cli.mjs run --quick longmemeval",
+    "bench:memory-lift": "node --conditions=remnic-source --import tsx packages/bench/src/benchmarks/remnic/memory-lift/cli.ts",
     "figures:paper": "node scripts/generate-paper-figures.mjs",
     "eval:ci-gate": "NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--conditions=remnic-source\" tsx scripts/eval-ci-gate.ts",
     "relay:fixtures": "NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--conditions=remnic-source\" tsx scripts/relay/fixture-manifest.ts",
