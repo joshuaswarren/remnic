@@ -3614,11 +3614,8 @@ export class RecallInternalCoordinator {
     }
 
     if (verifiedRulesSection) {
-      this.deps.appendRecallSection(
-        sectionBuckets,
-        "verified-rules",
-        verifiedRulesSection,
-      );
+      const rulesSectionId = resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification === true && this.deps.isRecallSectionEnabled("verified-rules", true) ? "verified-rules" : "instant-rules";
+      this.deps.appendRecallSection(sectionBuckets, rulesSectionId, verifiedRulesSection);
     }
 
     if (workProductsSection) {
