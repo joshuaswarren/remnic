@@ -453,10 +453,25 @@ export async function readRecentCommitmentsFromDir(
       .sort((a, b) => b.localeCompare(a));
 
     const items: ProactiveSignalInput[] = [];
+    const pushTopCommitment = (candidate: ProactiveSignalInput): void => {
+      if (items.length < MAX_ACTIVE_COMMITMENTS) {
+        items.push(candidate);
+        return;
+      }
+      let worstIdx = 0;
+      for (let i = 1; i < items.length; i += 1) {
+        if ((items[i]?.score ?? 0) < (items[worstIdx]?.score ?? 0)) {
+          worstIdx = i;
+        }
+      }
+      if ((candidate.score ?? 0) > (items[worstIdx]?.score ?? 0)) {
+        items[worstIdx] = candidate;
+      }
+    };
     let scanned = 0;
 
     const scanFile = async (name: string, fullPath: string): Promise<void> => {
-      if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
+      if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED) {
         return;
       }
       const resolved = path.resolve(fullPath);
@@ -480,7 +495,7 @@ export async function readRecentCommitmentsFromDir(
           mem.frontmatter.confidence !== undefined && Number.isFinite(mem.frontmatter.confidence)
             ? mem.frontmatter.confidence
             : 0.85;
-        items.push({
+        pushTopCommitment({
           id: mem.frontmatter.id || name.replace(/\.md$/i, ""),
           kind: "commitment",
           text: body,
@@ -495,11 +510,11 @@ export async function readRecentCommitmentsFromDir(
       });
       if (!content) return;
       const parsed = parseCommitmentMarkdown(name, content);
-      if (parsed) items.push(parsed);
+      if (parsed) pushTopCommitment(parsed);
     };
 
     for (const dirName of dirs) {
-      if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
+      if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED) {
         break;
       }
       const subDir = path.resolve(commitmentsRoot, dirName);
@@ -514,14 +529,14 @@ export async function readRecentCommitmentsFromDir(
         .sort((a, b) => b.localeCompare(a));
       for (const f of mdFiles) {
         await scanFile(f, path.join(subDir, f));
-        if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
+        if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED) {
           break;
         }
       }
     }
 
     for (const f of topFiles) {
-      if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
+      if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED) {
         break;
       }
       await scanFile(f, path.join(commitmentsRoot, f));

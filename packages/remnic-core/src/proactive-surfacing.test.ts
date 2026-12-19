@@ -327,13 +327,6 @@ test("maybeBuildProactiveSignalsSection preserves commitments and questions when
   clearProactiveCommitmentsCacheForTest();
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-contra-timeout-"));
   try {
-    const commitDir = path.join(dir, "commitments", "2026-12-19");
-    await mkdir(commitDir, { recursive: true });
-    await writeFile(
-      path.join(commitDir, "c-survive.md"),
-      "---\nid: c-survive\ncategory: commitment\nstatus: active\nconfidence: 0.95\nupdated: 2026-12-19T12:00:00.000Z\n---\n\nKeep commitments visible when review queue stalls.\n",
-      "utf8",
-    );
     // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
     const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
     const section = await maybeBuildProactiveSignalsSection({
@@ -341,7 +334,24 @@ test("maybeBuildProactiveSignalsSection preserves commitments and questions when
       config: cfg,
       memoryDir: dir,
       namespace: "default",
-      maxWaitMs: 60,
+      maxWaitMs: 80,
+      readAllMemories: async () => [
+        {
+          path: path.join(dir, "commitments", "c-survive.md"),
+          content: "Keep commitments visible when review queue stalls.",
+          frontmatter: {
+            id: "c-survive",
+            category: "commitment",
+            created: "2026-12-19T12:00:00.000Z",
+            updated: "2026-12-19T12:00:00.000Z",
+            source: "extraction",
+            confidence: 0.95,
+            confidenceTier: "explicit",
+            tags: [],
+            status: "active",
+          },
+        },
+      ],
       readQuestions: async () => [
         {
           id: "q-survive",
