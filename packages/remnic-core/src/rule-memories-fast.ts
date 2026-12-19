@@ -199,7 +199,7 @@ export async function readRuleMemoriesFast(
 
     const existing = inFlightRuleScans.get(storeKey);
     if (existing) {
-      if (existing.cacheKey === cacheKey && existing.version === version) {
+      if (existing.cacheKey === cacheKey && existing.version === version && existing.generation === cacheGeneration) {
         const result = await existing.promise;
         if (options.throwOnIoError && result.ioError) {
           throw result.ioError;

@@ -774,6 +774,46 @@ test("readRuleMemoriesFast deduplicates concurrent cold-cache scans and preserve
     assert.equal(recallRes.length, 0);
     assert.match(promoOutcome, /EIO simulated/);
     assert.equal(readCalls, 2, "concurrent recall and promotion callers on v2 must still share one scan");
+
+    // Mid-flight invalidation must prevent a joining caller from reusing the invalidated scan.
+    failRead = false;
+    let releaseInv!: () => void;
+    const invGate = new Promise<void>((resolve) => {
+      releaseInv = resolve;
+    });
+    let invPhase = 0;
+    const invStorage = {
+      ...fakeStorage,
+      readMemoryByPath: async (fp: string) => {
+        invPhase += 1;
+        const callNum = invPhase;
+        if (callNum === 1) await invGate;
+        return {
+          path: fp,
+          content: callNum === 1 ? "Stale rule" : "Fresh rule",
+          frontmatter: {
+            id: callNum === 1 ? "rule-stale" : "rule-fresh",
+            category: "rule" as const,
+            created: "2026-12-19T12:00:00.000Z",
+            updated: "2026-12-19T12:00:00.000Z",
+            source: "correction",
+            confidence: 0.95,
+            confidenceTier: "explicit" as const,
+            tags: [],
+            status: "active" as const,
+          },
+        };
+      },
+    };
+    const stalePromise = readRuleMemoriesFast(invStorage);
+    await new Promise((r) => setTimeout(r, 15));
+    invalidateRuleMemoriesFastCache(dir);
+    const freshPromise = readRuleMemoriesFast(invStorage);
+    await new Promise((r) => setTimeout(r, 15));
+    releaseInv();
+    const [staleRes, freshRes] = await Promise.all([stalePromise, freshPromise]);
+    assert.equal(staleRes[0]?.frontmatter.id, "rule-stale");
+    assert.equal(freshRes[0]?.frontmatter.id, "rule-fresh", "caller joining after invalidation must rescan instead of reusing invalidated flight");
   } finally {
     invalidateRuleMemoriesFastCache();
     await rm(dir, { recursive: true, force: true });
