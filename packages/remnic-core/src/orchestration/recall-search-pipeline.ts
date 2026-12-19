@@ -73,11 +73,9 @@ import {
 import { isActivityDigestPath } from "./orchestrator-helpers.js";
 import { runInQmdSearchCacheRecallScope } from "../memory-cache.js";
 import { withTimeoutSignal } from "../search/abort.js";
-import type { EngramConfig } from "../types.js";
-
 /** Per-daemon-call ceiling during recall enrichment (#3836 / check 232). */
 export function recallQmdFetchExecutionSignal(
-  config: Pick<EngramConfig, "recallQmdFetchDeadlineMs">,
+  config: { recallQmdFetchDeadlineMs?: number },
   parent?: AbortSignal,
 ): AbortSignal | undefined {
   const cap = config.recallQmdFetchDeadlineMs ?? 2_000;
