@@ -60,9 +60,10 @@ function applySchema(db: BetterSqlite3Database): void {
 
 function migrateSchema(db: BetterSqlite3Database, fromVersion: number): void {
   if (fromVersion < 4) {
-    const cols = db.prepare("PRAGMA table_info(lcm_summary_nodes)").all() as { name: string }[];
-    if (!cols.some((c) => c.name === "fallback_reason")) {
+    try {
       db.exec("ALTER TABLE lcm_summary_nodes ADD COLUMN fallback_reason TEXT");
+    } catch {
+      // Column already present (partial upgrade or manual patch).
     }
   }
   db.prepare("INSERT OR REPLACE INTO lcm_meta (key, value) VALUES ('schema_version', ?)").run(

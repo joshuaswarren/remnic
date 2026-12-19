@@ -196,6 +196,7 @@ test("LCM persists fallback_reason when summarize degrades to deterministic trun
   );
 
   try {
+    // SAFETY: test fixture extends createPluginConfig with lcmLeafBatchSize only.
     const engine = new LcmEngine(
       {
         ...createPluginConfig(memoryDir),
@@ -212,6 +213,7 @@ test("LCM persists fallback_reason when summarize degrades to deterministic trun
 
     const db = openLcmDatabase(memoryDir);
     try {
+      // SAFETY: engine observe wrote exactly one summary row for this session.
       const row = db
         .prepare(
           "SELECT escalation, fallback_reason FROM lcm_summary_nodes WHERE session_id = ?",

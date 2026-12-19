@@ -196,10 +196,12 @@ test("an existing v3 database gains fallback_reason on upgrade", async () => {
 
     const second = openLcmDatabase(dir);
     try {
+      // SAFETY: openLcmDatabase migration always sets schema_version meta row.
       const ver = second
         .prepare("SELECT value FROM lcm_meta WHERE key = 'schema_version'")
         .get() as { value: string };
       assert.equal(ver.value, "4");
+      // SAFETY: v3 fixture inserted exactly one node with id n1 before upgrade.
       const row = second
         .prepare("SELECT escalation, fallback_reason FROM lcm_summary_nodes WHERE id = 'n1'")
         .get() as { escalation: number; fallback_reason: string | null };
