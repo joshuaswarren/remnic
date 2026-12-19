@@ -1,3 +1,4 @@
+import { applyRecencyBoost, type MtimeFallbackContext, type RecencyBoostSubject } from "./memory-age.js";
 /**
  * Mutable-vs-Enduring Truth Durability Classification (Breakthrough #2).
  *
@@ -203,4 +204,32 @@ export function canAutoSupersedeMemory(
  */
 export function shouldProtectFromRecencyDecay(input: TruthDurabilityInput): boolean {
   return classifyTruthDurability(input) === "enduring";
+}
+
+export interface DurabilityRecencyMemory extends RecencyBoostSubject {
+  content?: string;
+  frontmatter: RecencyBoostSubject["frontmatter"] & TruthDurabilityInput;
+}
+
+/**
+ * Apply recency boosting while guaranteeing enduring preferences, rules, and
+ * principles never decay below their pre-recency relevance score.
+ */
+export function applyDurabilityProtectedRecencyBoost(
+  score: number,
+  memory: DurabilityRecencyMemory,
+  recencyWeight: number,
+  nowMs: number,
+  fallback?: MtimeFallbackContext | null,
+): number {
+  const adjusted = applyRecencyBoost(score, memory, recencyWeight, nowMs, fallback);
+  return shouldProtectFromRecencyDecay({
+    category: memory.frontmatter.category,
+    tags: memory.frontmatter.tags,
+    content: memory.content,
+    structuredAttributes: memory.frontmatter.structuredAttributes,
+    source: memory.frontmatter.source,
+  })
+    ? Math.max(score, adjusted)
+    : adjusted;
 }

@@ -269,3 +269,17 @@ export function formatContradictionAlertsSection(
   }
   return lines.join("\n");
 }
+
+export function maybeBuildContradictionAlertsSection(options: {
+  asOfMs?: number;
+  enabled: boolean;
+  memoryDir?: string;
+  recalledResults: readonly RecallAlertCandidate[];
+  query: string;
+  namespace?: string;
+}): string | null {
+  if (!options.enabled || (options.asOfMs !== undefined && Number.isFinite(options.asOfMs))) {
+    return null;
+  }
+  return formatContradictionAlertsSection(collectRecallContradictionAlerts(options));
+}
