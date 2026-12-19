@@ -1,0 +1,242 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { parseConfig } from "./config.js";
+import { writePair } from "./contradiction/contradiction-review.js";
+import {
+  collectProactiveSignals,
+  formatProactiveSignalsSection,
+  maybeBuildProactiveSignalsSection,
+  selectTopProactiveSignals,
+} from "./proactive-surfacing.js";
+import type { MemoryFile } from "./types.js";
+
+test("selectTopProactiveSignals enforces strict top-3 cap and ranks contradictions > commitments > recent questions", () => {
+  const nowMs = Date.parse("2026-12-19T18:00:00.000Z");
+  const selected = selectTopProactiveSignals({
+    nowMs,
+    contradictions: [
+      {
+        id: "c1",
+        kind: "contradiction",
+        text: "Conflicting LiteLLM port configuration on jarvis-ml (4000 vs 4399).",
+        score: 0.95,
+        createdAt: "2026-12-19T12:00:00.000Z",
+      },
+    ],
+    commitments: [
+      {
+        id: "m1",
+        kind: "commitment",
+        text: "Ship all 4 Remnic user-facing breakthroughs live on jarvis-ml tonight.",
+        score: 0.92,
+        createdAt: "2026-12-19T16:00:00.000Z",
+      },
+      {
+        id: "m2",
+        kind: "commitment",
+        text: "Verify macstudio standby recall parity after live rollout.",
+        score: 0.88,
+        createdAt: "2026-12-19T15:00:00.000Z",
+      },
+    ],
+    questions: [
+      {
+        id: "q-stale-feb",
+        kind: "question",
+        text: "Old pre-tuning February question from bulk import backlog?",
+        score: 0.99,
+        createdAt: "2026-02-15T10:00:00.000Z",
+      },
+      {
+        id: "q-fresh",
+        kind: "question",
+        text: "Should Mac Studio standby enable proactive extraction during failover?",
+        score: 0.9,
+        createdAt: "2026-12-18T10:00:00.000Z",
+      },
+    ],
+  });
+
+  assert.equal(selected.length, 3, "strictly capped at 3 items total");
+  assert.deepEqual(
+    selected.map((i) => i.id),
+    ["c1", "m1", "m2"],
+  );
+  assert.equal(selected[0].kind, "contradiction");
+  assert.equal(selected[1].kind, "commitment");
+});
+
+test("selectTopProactiveSignals quarantines stale pre-tuning questions out of surfacing without deleting them", () => {
+  const nowMs = Date.parse("2026-12-19T18:00:00.000Z");
+  const selected = selectTopProactiveSignals({
+    nowMs,
+    maxQuestionAgeDays: 30,
+    questions: [
+      {
+        id: "q-feb-1",
+        kind: "question",
+        text: "Pre-tuning Feb question one about legacy setting?",
+        score: 1.0,
+        createdAt: "2026-02-20T00:00:00.000Z",
+      },
+      {
+        id: "q-mar-2",
+        kind: "question",
+        text: "Pre-tuning March question two about legacy setting?",
+        score: 0.95,
+        createdAt: "2026-03-10T00:00:00.000Z",
+      },
+      {
+        id: "q-dec-active",
+        kind: "question",
+        text: "Which GPU should host the nightly autoresearch adapter run?",
+        score: 0.85,
+        createdAt: "2026-12-18T12:00:00.000Z",
+      },
+    ],
+  });
+
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].id, "q-dec-active");
+});
+
+test("collectProactiveSignals combines live review pairs, active commitments, and unanswered recent questions", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-signals-"));
+  try {
+    const pair = writePair(dir, {
+      memoryIds: ["mem-1", "mem-2"],
+      verdict: "contradicts",
+      confidence: 0.92,
+      rationale: "Conflicting deployment target host for standby daemon",
+      detectedAt: "2026-12-19T14:00:00.000Z",
+      namespace: "default",
+    });
+
+    const activeCommitment: MemoryFile = {
+      path: path.join(dir, "commit-1.md"),
+      content: "Run end-to-end live recall proof on jarvis-ml after merge.",
+      frontmatter: {
+        id: "commit-1",
+        category: "commitment",
+        created: "2026-12-19T10:00:00.000Z",
+        updated: "2026-12-19T10:00:00.000Z",
+        source: "extraction",
+        confidence: 0.9,
+        confidenceTier: "explicit",
+        tags: [],
+        status: "active",
+      },
+    };
+    const retiredCommitment: MemoryFile = {
+      path: path.join(dir, "commit-old.md"),
+      content: "Retired commitment that must not surface.",
+      frontmatter: {
+        id: "commit-old",
+        category: "commitment",
+        created: "2026-12-10T10:00:00.000Z",
+        updated: "2026-12-10T10:00:00.000Z",
+        source: "extraction",
+        confidence: 0.95,
+        confidenceTier: "explicit",
+        tags: [],
+        status: "superseded",
+      },
+    };
+
+    const signals = collectProactiveSignals({
+      memoryDir: dir,
+      namespace: "default",
+      memories: [activeCommitment, retiredCommitment],
+      questions: [
+        {
+          id: "q-answered",
+          question: "Already resolved question?",
+          priority: 1,
+          created: "2026-12-19T12:00:00.000Z",
+          resolved: true,
+        },
+        {
+          id: "q-open",
+          question: "Should default-ON release include instant rule promotion?",
+          priority: 0.85,
+          created: "2026-12-19T12:00:00.000Z",
+          resolved: false,
+        },
+      ],
+      nowMs: Date.parse("2026-12-19T18:00:00.000Z"),
+    });
+
+    assert.equal(signals.length, 3);
+    assert.deepEqual(
+      signals.map((s) => s.id),
+      [pair.pairId, "commit-1", "q-open"],
+    );
+
+    const rendered = formatProactiveSignalsSection(signals);
+    assert.ok(rendered);
+    assert.match(rendered, /^## Proactive Signals/m);
+    assert.match(rendered, /\*\*\[contradiction\]\*\*/);
+    assert.match(rendered, /\*\*\[commitment\]\*\*/);
+    assert.match(rendered, /\*\*\[question\]\*\*/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("maybeBuildProactiveSignalsSection honors asOfMs skip, enabled=false, fail-open, and questions tier", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-helper-"));
+  try {
+    const fakeConfig = parseConfig({
+      creationMemoryEnabled: true,
+      commitmentLedgerEnabled: true,
+    });
+
+    assert.equal(
+      await maybeBuildProactiveSignalsSection({
+        enabled: false,
+        config: fakeConfig,
+        memoryDir: dir,
+        readAllMemories: async () => [],
+      }),
+      null,
+    );
+
+    assert.equal(
+      await maybeBuildProactiveSignalsSection({
+        enabled: true,
+        asOfMs: Date.parse("2026-11-01T00:00:00.000Z"),
+        config: fakeConfig,
+        memoryDir: dir,
+        readAllMemories: async () => [],
+      }),
+      null,
+    );
+
+    const section = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: fakeConfig,
+      memoryDir: dir,
+      readAllMemories: async () => {
+        throw new Error("simulated storage error");
+      },
+      readQuestions: async () => [
+        {
+          id: "q-live-1",
+          question: "Should default-ON release include proactive surfacing?",
+          priority: 0.9,
+          created: new Date().toISOString(),
+          resolved: false,
+        },
+      ],
+    });
+    assert.ok(section);
+    assert.match(section, /\*\*\[question\]\*\*/);
+    assert.match(section, /default-ON release/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
