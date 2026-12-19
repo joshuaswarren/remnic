@@ -463,10 +463,13 @@ export async function readRecentCommitmentsFromDir(
       if (!resolved.startsWith(rootPrefix)) return;
       scanned += 1;
       if (readMemoryByPath) {
-        const mem = await readMemoryByPath(resolved).catch((err) => {
+        let mem: MemoryFile | null = null;
+        try {
+          mem = await readMemoryByPath(resolved);
+        } catch (err) {
           if (!(err instanceof Error && hasEnoentErrorCode(err))) hadIoError = true;
-          return null;
-        });
+          mem = null;
+        }
         if (!mem) return;
         if (mem.frontmatter.category !== "commitment") return;
         const status = (mem.frontmatter.status ?? "").toLowerCase();
@@ -538,11 +541,12 @@ export async function readRecentCommitmentsFromDir(
   };
   if (canShareCache) {
     inFlightCommitments.set(mapKey, flight);
-    void loadPromise.finally(() => {
+    const cleanupFlight = () => {
       if (inFlightCommitments.get(mapKey) === flight) {
         inFlightCommitments.delete(mapKey);
       }
-    });
+    };
+    void loadPromise.then(cleanupFlight, cleanupFlight);
   }
   return awaitFlightWithCallerSignal(flight, signal);
 }
@@ -573,6 +577,7 @@ export interface MaybeBuildProactiveSignalsOptions {
   readQuestions?: () => Promise<ProactiveQuestionRecord[]>;
   listContradictions?: (signal: AbortSignal, onMatch?: (pair: ProactiveContradictionPairSummary) => void) => Promise<ProactiveContradictionList>;
   maxWaitMs?: number;
+  now?: () => number;
 }
 
 export async function maybeBuildProactiveSignalsSection(
@@ -581,8 +586,9 @@ export async function maybeBuildProactiveSignalsSection(
   if (!options.enabled || (options.asOfMs !== undefined && Number.isFinite(options.asOfMs))) {
     return null;
   }
+  const clock = options.now ?? Date.now;
   const maxWaitMs = options.maxWaitMs ?? DEFAULT_PROACTIVE_MAX_WAIT_MS;
-  const deadlineMs = Date.now() + maxWaitMs;
+  const deadlineMs = clock() + maxWaitMs;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -620,7 +626,7 @@ export async function maybeBuildProactiveSignalsSection(
             sources.map((src) =>
               readRecentCommitmentsFromDir(
                 src.dir,
-                Date.now(),
+                clock(),
                 controller.signal,
                 src.corpusVersion,
                 src.readMemoryByPath,
@@ -636,9 +642,9 @@ export async function maybeBuildProactiveSignalsSection(
       const questionCandidates = options.readQuestions
         ? await options.readQuestions().catch(() => [])
         : [];
-      if (controller.signal.aborted || Date.now() >= deadlineMs) return null;
+      if (controller.signal.aborted || clock() >= deadlineMs) return null;
       const emptyPairs: ProactiveContradictionList = { pairs: [] };
-      const remainingForContra = Math.min(Math.floor(maxWaitMs / 2), deadlineMs - Date.now() - 10);
+      const remainingForContra = Math.min(Math.floor(maxWaitMs / 2), deadlineMs - clock() - 10);
       let listed: ProactiveContradictionList = emptyPairs;
       if (remainingForContra > 0) {
         const contraController = new AbortController();
@@ -648,7 +654,19 @@ export async function maybeBuildProactiveSignalsSection(
         const partialMatches: ProactiveContradictionPairSummary[] = [];
         const collectMatch = (pair: ProactiveContradictionPairSummary): void => {
           if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") return;
-          if (partialMatches.length < 16) partialMatches.push(pair);
+          if (partialMatches.length < 16) {
+            partialMatches.push(pair);
+            return;
+          }
+          let worstIdx = 0;
+          for (let i = 1; i < partialMatches.length; i += 1) {
+            if ((partialMatches[i]?.confidence ?? 0) < (partialMatches[worstIdx]?.confidence ?? 0)) {
+              worstIdx = i;
+            }
+          }
+          if (pair.confidence > (partialMatches[worstIdx]?.confidence ?? 0)) {
+            partialMatches[worstIdx] = pair;
+          }
         };
         const contraLoad = options.listContradictions
           ? options.listContradictions(contraController.signal, collectMatch)
@@ -694,7 +712,7 @@ export async function maybeBuildProactiveSignalsSection(
         questions: questionCandidates,
         maxItems: DEFAULT_PROACTIVE_SURFACING_LIMIT,
       });
-      if (controller.signal.aborted || Date.now() > deadlineMs) return null;
+      if (controller.signal.aborted || clock() > deadlineMs) return null;
       return formatProactiveSignalsSection(signals);
     })();
 

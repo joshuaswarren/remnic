@@ -367,6 +367,7 @@ test("maybeBuildProactiveSignalsSection skips contradiction read when little bud
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-tight-budget-"));
   try {
     let contraCalled = false;
+    let fakeNow = 1_000_000;
     // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
     const cfg = { commitmentLedgerEnabled: false } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
     const section = await maybeBuildProactiveSignalsSection({
@@ -375,22 +376,19 @@ test("maybeBuildProactiveSignalsSection skips contradiction read when little bud
       memoryDir: dir,
       namespace: "default",
       maxWaitMs: 60,
-      readQuestions: () =>
-        new Promise((resolve) =>
-          setTimeout(
-            () =>
-              resolve([
-                {
-                  id: "q-tight",
-                  question: "Keep question visible when little budget remains?",
-                  priority: 0.9,
-                  resolved: false,
-                  created: new Date().toISOString(),
-                },
-              ]),
-            52,
-          ),
-        ),
+      now: () => fakeNow,
+      readQuestions: async () => {
+        fakeNow += 55;
+        return [
+          {
+            id: "q-tight",
+            question: "Keep question visible when little budget remains?",
+            priority: 0.9,
+            resolved: false,
+            created: new Date().toISOString(),
+          },
+        ];
+      },
       listContradictions: () => {
         contraCalled = true;
         return new Promise(() => {});
