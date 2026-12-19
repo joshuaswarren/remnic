@@ -33,6 +33,23 @@ import {
 import { rememberRawFrontmatter } from "./memory-frontmatter-metadata.js";
 import { corpusScanWorker } from "../corpus-scan-worker-host.js";
 
+/** One parsed questions/<id>.md record (the readQuestions element shape). */
+type QuestionRecord = {
+  id: string;
+  question: string;
+  context: string;
+  priority: number;
+  resolved: boolean;
+  created: string;
+  filePath: string;
+};
+
+/** In-flight questionsDir scans, one per directory — readQuestions serves a
+ * stale entry while one refresh runs, so a burst of recalls on a huge
+ * questions/ dir never starts a second O(N) filesystem scan. Entries remove
+ * themselves when the scan settles, so the map stays empty at rest. */
+const questionsRefreshPromises = new Map<string, Promise<QuestionRecord[]>>();
+
 export interface MemoryReadStoreDeps {
   /** Live class object of the host instance — shared static caches (see storage.ts storageManagerClass). */
   readonly storageManagerClass: typeof StorageManager;
@@ -765,7 +782,7 @@ export class MemoryReadStore {
   }
 
   async readQuestions(
-    opts?: { unresolvedOnly?: boolean },
+    opts?: { unresolvedOnly?: boolean; deadlineMs?: number },
   ): Promise<
     Array<{
       id: string;
@@ -778,39 +795,107 @@ export class MemoryReadStore {
     }>
   > {
     const cacheKey = this.deps.questionsDir;
-    const cached = this.deps.storageManagerClass.questionsCache.get(cacheKey);
-    if (cached && Date.now() - cached.loadedAt < this.deps.storageManagerClass.QUESTIONS_CACHE_TTL_MS) {
+    const cls = this.deps.storageManagerClass;
+    const filter = (all: QuestionRecord[]) =>
+      opts?.unresolvedOnly ? all.filter((q) => !q.resolved) : all;
+    const cached = cls.questionsCache.get(cacheKey);
+    if (cached && Date.now() - cached.loadedAt < cls.QUESTIONS_CACHE_TTL_MS) {
       // Check dir mtime for cross-process invalidation — if another process
       // wrote/resolved a question, the directory mtime will be newer than loadedAt.
       try {
         const dirStat = await stat(this.deps.questionsDir);
         if (dirStat.mtimeMs <= cached.loadedAt) {
-          const all = cached.questions;
-          return opts?.unresolvedOnly ? all.filter((q) => !q.resolved) : all;
+          return filter(cached.questions);
         }
       } catch {
-        // Dir doesn't exist — fall through to re-read
+        // Dir doesn't exist — fall through to the stale-serve + refresh below.
       }
     }
 
+    if (cached) {
+      // Stale entry: serve it now and repopulate in the background. The
+      // serial O(N) scan of a large questions/ dir used to block every recall
+      // inside this await; staleness stays inside the TTL window the cache
+      // contract already tolerates.
+      void this.questionsRefresh(cacheKey).catch(() => {});
+      return filter(cached.questions);
+    }
+
+    // Cold path: one single-flight scan. A caller with a deadline gets [] on
+    // timeout while the scan keeps filling the cache for the next call.
+    const refresh = this.questionsRefresh(cacheKey);
+    if (opts?.deadlineMs !== undefined && opts.deadlineMs >= 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const outcome = await Promise.race([
+        refresh.then(
+          () => "done" as const,
+          () => "error" as const,
+        ),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), opts.deadlineMs);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (outcome !== "done") return [];
+    }
     try {
-      const files = await readdir(this.deps.questionsDir);
-      const questions = [];
-      for (const file of files) {
-        if (isMacOsReplicationJunkBasename(file) || !file.endsWith(".md")) continue;
-        const filePath = path.join(this.deps.questionsDir, file);
-        const raw = await readMaybeEncryptedFile(filePath, this.deps._secureStoreKey, this.deps.baseDir);
-        const parsed = this.deps.parseQuestionFile(raw, filePath);
-        if (parsed) {
-          questions.push(parsed);
-        }
-      }
-      const sorted = questions.sort((a, b) => b.priority - a.priority);
-      this.deps.storageManagerClass.questionsCache.set(cacheKey, { questions: sorted, loadedAt: Date.now() });
-      return opts?.unresolvedOnly ? sorted.filter((q) => !q.resolved) : sorted;
+      return filter(await refresh);
     } catch {
       return [];
     }
+  }
+
+  /** Single-flight questionsDir scan: at most one filesystem pass per
+   * directory at a time, shared by the stale-serve refresh and cold reads. */
+  private questionsRefresh(cacheKey: string): Promise<QuestionRecord[]> {
+    const inflight = questionsRefreshPromises.get(cacheKey);
+    if (inflight) return inflight;
+    const scanStartMs = Date.now();
+    const scan = this.scanQuestions()
+      .then((sorted) => {
+        // loadedAt is the scan START, not completion: a question written or
+        // resolved while the scan ran bumps the directory mtime past it, so
+        // the next read notices the stale entry instead of serving a set the
+        // write never landed in.
+        this.deps.storageManagerClass.questionsCache.set(cacheKey, { questions: sorted, loadedAt: scanStartMs });
+        return sorted;
+      })
+      .finally(() => {
+        if (questionsRefreshPromises.get(cacheKey) === scan) {
+          questionsRefreshPromises.delete(cacheKey);
+        }
+      });
+    questionsRefreshPromises.set(cacheKey, scan);
+    return scan;
+  }
+
+  /** Read and parse every question file. Reads run in batches of
+   * normalizeMemoryReadBatchSize() — tens of thousands of files used to be
+   * awaited one at a time here. */
+  private async scanQuestions(): Promise<QuestionRecord[]> {
+    const files = await readdir(this.deps.questionsDir);
+    const names = files.filter(
+      (file) => !isMacOsReplicationJunkBasename(file) && file.endsWith(".md"),
+    );
+    const batchSize = this.deps.normalizeMemoryReadBatchSize();
+    const questions: QuestionRecord[] = [];
+    for (let i = 0; i < names.length; i += batchSize) {
+      const batch = await Promise.all(
+        names.slice(i, i + batchSize).map(async (file) => {
+          const filePath = path.join(this.deps.questionsDir, file);
+          const raw = await readMaybeEncryptedFile(
+            filePath,
+            this.deps._secureStoreKey,
+            this.deps.baseDir,
+          );
+          return this.deps.parseQuestionFile(raw, filePath);
+        }),
+      );
+      for (const parsed of batch) {
+        if (parsed) questions.push(parsed);
+      }
+    }
+    return questions.sort((a, b) => b.priority - a.priority);
   }
 }
 export { readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./windowed-memory-read.js";

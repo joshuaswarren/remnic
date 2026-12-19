@@ -6100,7 +6100,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return id;
   }
 
-  async readQuestions(opts?: { unresolvedOnly?: boolean }): Promise<
+  async readQuestions(opts?: { unresolvedOnly?: boolean; deadlineMs?: number }): Promise<
     Array<{
       id: string;
       question: string;
