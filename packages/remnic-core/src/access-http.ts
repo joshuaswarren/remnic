@@ -1934,6 +1934,8 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       return;
     }
 
+    if (req.method === "POST" && (pathname === "/engram/v1/watchdog" || pathname === "/engram/v1/watchdog/rules")) { await (await import("./access-http-watchdog.js")).respondWatchdogHttp(pathname, { gatedBody: this.gatedBodyNamespace(req, await this.readJsonBody(req)), service: this.service, principal: this.resolveRequestPrincipal(req), respondJson: (status, payload) => this.respondJson(res, status, payload), quota: { enforce: () => this.ensureWriteRateLimitAvailable(req), recordHit: () => this.recordWriteRateLimitHit(req) }, abortSignal }); return; }
+
     // ── Correction Contract (issue #1580) — plan / apply / pending ─────────
     // All three routes dispatch through the boundary operations so schema
     // validation + namespace policy reach every correction path (rule 22/39).

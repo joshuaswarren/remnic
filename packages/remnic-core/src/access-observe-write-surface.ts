@@ -40,6 +40,7 @@ import { archiveObservedTurns } from "./access-observe-lcm-archive.js";
 import { scopeObserveBufferAdmissionIdempotencyKey } from "./buffer-admission-idempotency.js";
 import { recordObserveObjectiveState } from "./access-observe-objective-state.js";
 import { FileCalendarSource, buildBriefing, parseBriefingFocus, parseBriefingWindow } from "./briefing.js";
+import { applyStandingWatchdogToBriefing } from "./access-observe-watchdog.js";
 import {
   resolveCompressionCapabilities,
   resolveNamespaceCapabilities,
@@ -461,7 +462,7 @@ export class AccessObserveWriteSurface {
         // existing deployments are unchanged.
         followupGenerator: config.openaiApiKey ? undefined : this.deps.orchestrator.briefingChainFollowupGenerator,
         abortSignal: signal,
-      }));
+      })).then((briefing) => applyStandingWatchdogToBriefing(briefing, config, storage));
     }, request.abortSignal);
 
     return {

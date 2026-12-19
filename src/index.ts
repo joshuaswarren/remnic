@@ -103,6 +103,7 @@ import {
 import { createFileToggleStore } from "@remnic/core/session-toggles";
 import { appendRecallAuditEntry, pruneRecallAuditEntries } from "@remnic/core/recall-audit";
 import { createActiveRecallEngine } from "@remnic/core/active-recall";
+import { renderWatchdogMarkdownSection, runStandingWatchdogScan } from "@remnic/core/watchdog";
 import {
   buildTurnFingerprint,
   CODEX_THREAD_KEY_PREFIX,
@@ -2157,6 +2158,12 @@ const pluginDefinition = {
       },
     );
 
+    // Standing-watchdog findings computed at session_start and injected once,
+    // on the session's first prompt-memory consume (drained in
+    // consumePromptMemoryLines). Declared at register scope so both the
+    // session_start handler and the prompt-section paths can see it.
+    const pendingWatchdogLinesBySession = new Map<string, string[]>();
+
     if (!passiveMode) {
     // ========================================================================
     // HOOK: before_prompt_build — Inject memory context
@@ -2628,11 +2635,15 @@ const pluginDefinition = {
         : null;
       const resolved = hasSessionLines ? sessionLines : threadLines;
       if (!destructive) return resolved;
+      // Drain any session-start watchdog section exactly once, ahead of the
+      // recalled lines so overdue items read first.
+      const pendingWatchdog = pendingWatchdogLinesBySession.get(sessionKey) ?? null;
+      pendingWatchdogLinesBySession.delete(sessionKey);
       cachedMemoryBySession.delete(sessionKey);
       if (promptCacheKey) {
         cachedMemoryByCodexCacheKey.delete(promptCacheKey);
       }
-      return resolved;
+      return pendingWatchdog ? [...pendingWatchdog, ...(resolved ?? [])] : resolved;
     }
 
     function resolveSessionIdentity(
@@ -4699,6 +4710,19 @@ const pluginDefinition = {
             await orchestrator.maybeRunFileHygiene().catch(() => undefined);
           } catch (err) {
             log.debug(`session_start file hygiene failed: ${err}`);
+          }
+          // Standing-obligation watchdog: cheap stat + bounded row-count scan,
+          // gated on the continuity family flag. Findings ride the session's
+          // first prompt-memory injection instead of blocking session start.
+          if (orchestrator.config.identityContinuityEnabled) {
+            try {
+              const storage = await orchestrator.getStorageForNamespace(undefined);
+              const report = await runStandingWatchdogScan(storage);
+              const section = report.findings.length > 0 ? renderWatchdogMarkdownSection(report) : "";
+              if (section) pendingWatchdogLinesBySession.set(sessionKey, [section]);
+            } catch (err) {
+              log.debug(`session_start watchdog scan failed: ${err}`);
+            }
           }
           void queueOpenClawFlushPlanProcessing(
             "session_start",

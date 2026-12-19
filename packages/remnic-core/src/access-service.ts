@@ -306,6 +306,7 @@ import {
 } from "./memory-worth-outcomes.js";
 import type { LcmMessagePartInput, MessagePartSourceFormat } from "./message-parts/index.js";
 import type { CategoryAliasCoercion, ObserveRequest, RecallRequest } from "./access-schema.js";
+import type { WatchdogRuleUpsertResult, WatchdogScanResult } from "./types-watchdog.js";
 import { splitCanonicalWriteRequest } from "./access-observe-write-category.js";
 import { recordObjectiveStateSnapshotsFromObservedMessages } from "./objective-state-writers.js";
 import { objectiveStateStoreOverrideForNamespace } from "./objective-state.js";
@@ -4524,6 +4525,23 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     notes?: string;
   }): Promise<unknown> {
     return this.accessIdentityContinuitySurface.continuityLoopAddOrUpdate(request);
+  }
+
+  async watchdogScan(request: { namespace?: string; principal?: string }): Promise<WatchdogScanResult> {
+    return this.accessIdentityContinuitySurface.watchdogScan(request);
+  }
+
+  async watchdogRuleAddOrUpdate(request: {
+    id: string;
+    kind: "mtime" | "growth";
+    target: string;
+    maxAgeHours: number;
+    note?: string;
+    status?: "active" | "paused" | "retired";
+    namespace?: string;
+    principal?: string;
+  }): Promise<WatchdogRuleUpsertResult> {
+    return this.accessIdentityContinuitySurface.watchdogRuleAddOrUpdate(request);
   }
 
   async continuityLoopReview(request: {
