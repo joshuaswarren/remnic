@@ -39,12 +39,14 @@ import {
 
 import {
   MAX_OBSERVED_HASHES,
+  OBSERVE_SYNC_BUDGET_MS,
+  collectUnobservedBranchMessages,
   drainObserveOutboxAtStartup,
   liveReplayKey,
   startObserveOutboxDrain,
+  rememberLiveObservedRawMessage,
   rememberLiveObservedReplayKey,
   rememberObservedHash,
-  skipLiveObservedReplayMessages,
 } from "./observe-flow.js";
 export type { DaemonProbeResult } from "./status-label.js";
 
@@ -326,8 +328,11 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
       if (!session) return;
       const { sessionKey, state } = getSessionState(session.sessionKey, sessionStates);
       if (config.observeEnabled) {
-        const branchMessages = branchMessagesWithEntryIdentity(session.branch);
-        const unobservedBranchMessages = skipLiveObservedReplayMessages(session.sessionKey, branchMessages, state.liveObservedReplayKeys);
+        const unobservedBranchMessages = await collectUnobservedBranchMessages(session.sessionKey, session.branch, {
+          enrich: messageWithEntryIdentity,
+          liveObservedReplayKeys: state.liveObservedReplayKeys,
+          liveObservedRawMessages: state.liveObservedRawMessages,
+        });
         if (unobservedBranchMessages.length > 0) {
           await observeMessagesForSession(session, client, unobservedBranchMessages, state.observedHashes, undefined, config, true, observeOutbox, state, recallTimeoutBreaker, sessionStates);
         }
@@ -778,6 +783,7 @@ function getSessionState(sessionKey: string, states: Map<string, PiSessionState>
     state = {
       observedHashes: new Set<string>(),
       liveObservedReplayKeys: new Map<string, number>(),
+      liveObservedRawMessages: new Map<object, number>(),
       cachedContext: null,
       recallCompleted: false,
       startupProbe: null,
@@ -829,10 +835,12 @@ async function observeMessagesForSession(
 ): Promise<void> {
   const messages: ObserveMessage[] = [];
   const messageHashes: Array<string | null> = [];
+  const rawByMessage: unknown[] = [];
   const pendingHashes = new Set<string>();
   // Suppress only hashes a drain on THIS daemon would deliver — an entry bound
   // to another destination never reaches this daemon and must not skip capture here (#3504 review).
   const outboxPending = outbox ? await outbox.pendingHashes(config?.remnicDaemonUrl) : null;
+  let parseSliceStart = Date.now();
   for (const raw of rawMessages) {
     const message = toObserveMessage(raw);
     if (!message) continue;
@@ -844,6 +852,13 @@ async function observeMessagesForSession(
     if (hash) pendingHashes.add(hash);
     messages.push(message);
     messageHashes.push(hash);
+    rawByMessage.push(raw);
+    // A large unobserved tail must not freeze the main thread (#14859): yield
+    // whenever this parse stretch outruns the sync budget.
+    if (Date.now() - parseSliceStart >= OBSERVE_SYNC_BUDGET_MS) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      parseSliceStart = Date.now();
+    }
   }
   if (messages.length === 0) return;
   // Bound oversized raw bodies BEFORE the first send (#3381 item 11): the
@@ -876,6 +891,11 @@ async function observeMessagesForSession(
     if (liveObservedReplayKeys) {
       for (const message of sendMessages) {
         rememberLiveObservedReplayKey(liveObservedReplayKeys, liveReplayKey(message, session.sessionKey));
+      }
+    }
+    if (state) {
+      for (const raw of rawByMessage) {
+        rememberLiveObservedRawMessage(state.liveObservedRawMessages, raw);
       }
     }
     // Successful contact is the drain trigger: replay anything queued while the
@@ -1096,15 +1116,6 @@ function safeBranch(ctx: any): any[] {
   } catch {
     return [];
   }
-}
-
-function branchMessagesWithEntryIdentity(branch: any[]): unknown[] {
-  const messages: unknown[] = [];
-  for (const entry of branch) {
-    const message = messageWithEntryIdentity(entry);
-    if (message) messages.push(message);
-  }
-  return messages;
 }
 
 function messageWithEntryIdentity(entry: any): unknown | null {

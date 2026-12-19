@@ -4610,3 +4610,93 @@ test("createRemnicPiExtension rejects malformed direct-config daemon URLs before
     /expected an http or https URL/,
   );
 });
+
+test("session_shutdown replays only the unobserved tail of a huge branch without re-parsing observed messages (#14859)", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const observeBodies: Array<{ messages?: Array<{ content?: string }> }> = [];
+  globalThis.fetch = async (input, init) => {
+    if (String(input).endsWith("/engram/v1/observe")) {
+      observeBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const { pi, emit } = makePiHarness();
+  const extension = createRemnicPiExtension({
+    config: {
+      ...baseConfig(),
+      authToken: "test-token",
+      recallEnabled: false,
+      compactionEnabled: false,
+      mcpToolsEnabled: false,
+      statusEnabled: false,
+    },
+  });
+  // SAFETY: the harness implements the PiApi surface the extension uses.
+  await extension(pi as any);
+
+  const OBSERVED = 400;
+  const TAIL = 3;
+  let observedReads = 0;
+  const branch: Array<{ id: string; message: { role: string; content: string } }> = [];
+  for (let i = 0; i < OBSERVED; i++) {
+    const text = `observed turn ${i}`;
+    const message = {
+      get role() {
+        observedReads += 1;
+        return "assistant";
+      },
+      get content() {
+        observedReads += 1;
+        return text;
+      },
+    };
+    branch.push({ id: `entry-${i}`, message });
+  }
+  for (let i = 0; i < TAIL; i++) {
+    branch.push({ id: `tail-${i}`, message: { role: "user", content: `unseen ${i}` } });
+  }
+  const ctx = {
+    cwd: "/tmp/remnic-pi",
+    sessionManager: {
+      getSessionId: () => "shutdown-delta-cursor-test",
+      getEntries: () => [],
+      getBranch: () => branch,
+    },
+  };
+
+  for (let i = 0; i < OBSERVED; i++) {
+    await emit("turn_end", { message: branch[i].message }, ctx);
+  }
+  observeBodies.length = 0;
+  const readsAfterTurns = observedReads;
+
+  await emit("session_shutdown", {}, ctx);
+
+  // O(1) delta cursor: not a single observed message was touched again — the
+  // pre-fix scan re-parsed every branch entry here.
+  assert.equal(observedReads, readsAfterTurns);
+  assert.equal(observeBodies.length, 1);
+  const sentContents = (observeBodies[0].messages ?? []).map((m) => m.content);
+  assert.deepEqual(sentContents, ["unseen 0", "unseen 1", "unseen 2"]);
+});
+
+test("collectUnobservedBranchMessages yields to the event loop inside its sync budget (#14859)", async () => {
+  const { collectUnobservedBranchMessages } = await import("./observe-flow.js");
+  const branch = Array.from({ length: 64 }, (_, i) => ({ id: `e-${i}`, message: { role: "user", content: `m${i}` } }));
+  let interleaved = false;
+  const pending = collectUnobservedBranchMessages("k", branch, {
+    enrich: (entry: any) => entry.message,
+    liveObservedReplayKeys: new Map<string, number>(),
+    syncBudgetMs: 0,
+  });
+  setImmediate(() => {
+    interleaved = true;
+  });
+  const unobserved = await pending;
+  assert.equal(interleaved, true);
+  assert.equal(unobserved.length, 64);
+});

@@ -45,6 +45,27 @@ export function rememberLiveObservedReplayKey(liveObservedReplayKeys: Map<string
   liveObservedReplayKeys.set(key, (liveObservedReplayKeys.get(key) ?? 0) + 1);
 }
 
+/** Longest synchronous stretch inside a branch scan before yielding to the event loop (#14859). */
+export const OBSERVE_SYNC_BUDGET_MS = 5;
+
+export function rememberLiveObservedRawMessage(liveObservedRawMessages: Map<object, number>, raw: any): void {
+  liveObservedRawMessages.set(raw, (liveObservedRawMessages.get(raw) ?? 0) + 1);
+  while (liveObservedRawMessages.size > MAX_OBSERVED_HASHES) {
+    const oldest = liveObservedRawMessages.keys().next();
+    if (oldest.done) break;
+    liveObservedRawMessages.delete(oldest.value);
+  }
+}
+
+function consumeLiveObservedRawMessage(liveObservedRawMessages: Map<object, number> | undefined, raw: any): boolean {
+  if (liveObservedRawMessages === undefined) return false;
+  const count = liveObservedRawMessages.get(raw) ?? 0;
+  if (count <= 0) return false;
+  if (count === 1) liveObservedRawMessages.delete(raw);
+  else liveObservedRawMessages.set(raw, count - 1);
+  return true;
+}
+
 function consumeLiveObservedReplayKey(liveObservedReplayKeys: Map<string, number>, key: string): boolean {
   const count = liveObservedReplayKeys.get(key) ?? 0;
   if (count <= 0) return false;
@@ -72,6 +93,50 @@ export function skipLiveObservedReplayMessages(
 
 export function liveReplayKey(message: ObserveMessage, sessionKey: string): string {
   return hashObservedMessage(message, sessionKey, "live-replay");
+}
+
+export type CollectUnobservedBranchOptions = {
+  /** Enriches a branch entry into the raw message sent to observe (entry identity copy). */
+  enrich: (entry: any) => any;
+  liveObservedReplayKeys: Map<string, number>;
+  liveObservedRawMessages?: Map<object, number>;
+  syncBudgetMs?: number;
+};
+
+/**
+ * Incremental branch scan for the shutdown replay (#14859). Each entry is first
+ * checked against the identity cursor of raw message objects already observed
+ * live — an O(1) Map lookup — so a huge session file never pays a full
+ * `toObserveMessage` re-parse per entry. Cursor misses fall back to the
+ * replay-key check, preserving the old dedupe semantics. The loop yields to the
+ * event loop whenever a synchronous stretch exceeds `syncBudgetMs` (default
+ * `OBSERVE_SYNC_BUDGET_MS`), keeping the main thread responsive.
+ */
+export async function collectUnobservedBranchMessages(
+  sessionKey: string,
+  branch: readonly any[],
+  options: CollectUnobservedBranchOptions,
+): Promise<unknown[]> {
+  const { enrich, liveObservedReplayKeys, liveObservedRawMessages } = options;
+  const syncBudgetMs = options.syncBudgetMs ?? OBSERVE_SYNC_BUDGET_MS;
+  const unobserved: unknown[] = [];
+  let sliceStart = Date.now();
+  for (const entry of branch) {
+    const raw = entry?.message;
+    if (consumeLiveObservedRawMessage(liveObservedRawMessages, raw)) continue;
+    const enriched = enrich(entry);
+    if (enriched === null || enriched === undefined) continue;
+    if (liveObservedReplayKeys.size > 0) {
+      const message = toObserveMessage(enriched);
+      if (message && consumeLiveObservedReplayKey(liveObservedReplayKeys, liveReplayKey(message, sessionKey))) continue;
+    }
+    unobserved.push(enriched);
+    if (Date.now() - sliceStart >= syncBudgetMs) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sliceStart = Date.now();
+    }
+  }
+  return unobserved;
 }
 
 
