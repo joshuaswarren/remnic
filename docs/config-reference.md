@@ -1844,6 +1844,8 @@ Surfaces: MCP `engram.deep_recall` (canonical `remnic.deep_recall`), `POST /engr
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `deepRecall.enabled` | `false` | Master gate for the whole surface. |
+| `deepRecall.scoringMode` | `"baseline"` | Final ranking. `baseline` keeps seed scores; `ttc` applies training-free multi-hop TTC fusion (#14223). Any other value is rejected. |
+| `deepRecall.ttcTau` | `0.05` | RDR sparse-softmax temperature used when `scoringMode` is `ttc`. Must be a finite number `> 0`. |
 | `deepRecall.maxSteps` | `4` | Policy iterations. **`0` disables the loop** — the invocation returns seed results only, with no LLM calls. |
 | `deepRecall.maxExpandPerStep` | `3` | Per-step cap on frontier nodes pulled into the working set. **`0` honors EXPAND but selects nothing.** |
 | `deepRecall.maxResults` | `12` | Final working-set cap returned to the caller. **`0` returns an empty entry list.** |

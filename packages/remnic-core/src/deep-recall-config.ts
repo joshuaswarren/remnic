@@ -59,16 +59,6 @@ function parseFlag(src: Record<string, unknown>, key: string, fallback: boolean)
   return coerced;
 }
 
-function parsePositiveFinite(src: Record<string, unknown>, key: string, fallback: number): number {
-  const value = src[key];
-  if (value === undefined || value === null) return fallback;
-  const coerced = coerceNumber(value);
-  if (coerced === undefined || !Number.isFinite(coerced) || coerced <= 0) {
-    throw new Error(`deepRecall.${key} must be a finite number > 0; got ${JSON.stringify(value)}`);
-  }
-  return coerced;
-}
-
 function parseCount(src: Record<string, unknown>, key: string, fallback: number): number {
   const value = src[key];
   if (value === undefined || value === null) return fallback;
@@ -99,7 +89,14 @@ export function parseDeepRecallConfig(raw: unknown): DeepRecallConfig {
     }
     scoringMode = scoringRaw;
   }
-  const ttcTau = parsePositiveFinite(src, "ttcTau", DEEP_RECALL_CONFIG_DEFAULTS.ttcTau);
+  let ttcTau = DEEP_RECALL_CONFIG_DEFAULTS.ttcTau;
+  if (src.ttcTau !== undefined && src.ttcTau !== null) {
+    const coercedTau = coerceNumber(src.ttcTau);
+    if (coercedTau === undefined || !Number.isFinite(coercedTau) || coercedTau <= 0) {
+      throw new Error(`deepRecall.ttcTau must be a finite number > 0; got ${JSON.stringify(src.ttcTau)}`);
+    }
+    ttcTau = coercedTau;
+  }
   return {
     enabled: parseFlag(src, "enabled", DEEP_RECALL_CONFIG_DEFAULTS.enabled),
     scoringMode,

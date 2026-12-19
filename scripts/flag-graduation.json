@@ -895,6 +895,12 @@
       "addedIn": "10.1.0",
       "issue": 3752,
       "graduationCriterion": "A GPU-backed production host runs the hedge for two weeks with no recall over its client deadline caused by the qmd leg, recall hit quality on the bench smoke suite within noise of the hedge-off baseline, and no open regression issue names the flag."
+    },
+    {
+      "flag": "deepRecall",
+      "addedIn": "10.1.0",
+      "issue": 3840,
+      "graduationCriterion": "deepRecall.scoringMode=ttc beats the baseline on multi-hop deep-recall bench cases (e.g. locomo multi-hop) with no regression on single-hop suites across 2 consecutive stable releases, and no open `regression` issue names the flag."
     }
   ]
 }
