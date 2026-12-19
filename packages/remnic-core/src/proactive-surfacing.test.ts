@@ -361,3 +361,45 @@ test("maybeBuildProactiveSignalsSection preserves commitments and questions when
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("maybeBuildProactiveSignalsSection skips contradiction read when little budget remains and preserves loaded signals", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-tight-budget-"));
+  try {
+    let contraCalled = false;
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: false } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    const section = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "default",
+      maxWaitMs: 60,
+      readQuestions: () =>
+        new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve([
+                {
+                  id: "q-tight",
+                  question: "Keep question visible when little budget remains?",
+                  priority: 0.9,
+                  resolved: false,
+                  created: new Date().toISOString(),
+                },
+              ]),
+            52,
+          ),
+        ),
+      listContradictions: () => {
+        contraCalled = true;
+        return new Promise(() => {});
+      },
+    });
+    assert.equal(contraCalled, false, "contradiction read must be skipped when <= 10ms remain");
+    assert.ok(section && section.includes("Keep question visible when little budget remains?"));
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
