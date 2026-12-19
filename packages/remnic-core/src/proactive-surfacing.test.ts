@@ -378,7 +378,8 @@ test("maybeBuildProactiveSignalsSection preserves loaded commitments when readQu
   try {
     // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
     const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
-    const section = await maybeBuildProactiveSignalsSection({
+    let questionReadCalls = 0;
+    const opts = {
       enabled: true,
       config: cfg,
       memoryDir: dir,
@@ -390,22 +391,30 @@ test("maybeBuildProactiveSignalsSection preserves loaded commitments when readQu
           content: "Commitment must survive when question reader stalls.",
           frontmatter: {
             id: "c-stalled-q",
-            category: "commitment",
+            category: "commitment" as const,
             created: "2026-12-19T12:00:00.000Z",
             updated: "2026-12-19T12:00:00.000Z",
             source: "extraction",
             confidence: 0.94,
-            confidenceTier: "explicit",
+            confidenceTier: "explicit" as const,
             tags: [],
-            status: "active",
+            status: "active" as const,
           },
         },
       ],
-      readQuestions: () => new Promise(() => {}),
+      readQuestions: () => {
+        questionReadCalls += 1;
+        return new Promise<never>(() => {});
+      },
       listContradictions: async () => ({ pairs: [] }),
-    });
+    };
+    const section = await maybeBuildProactiveSignalsSection(opts);
+    const section2 = await maybeBuildProactiveSignalsSection(opts);
     assert.ok(section, "loaded commitment must survive stalled readQuestions");
     assert.match(section, /Commitment must survive when question reader stalls/);
+    assert.ok(section2, "repeated recall while readQuestions is stalled must still surface commitments");
+    assert.match(section2, /Commitment must survive when question reader stalls/);
+    assert.equal(questionReadCalls, 1, "repeated recalls must not pile up duplicate stalled readQuestions calls");
   } finally {
     clearProactiveCommitmentsCacheForTest();
     await rm(dir, { recursive: true, force: true });

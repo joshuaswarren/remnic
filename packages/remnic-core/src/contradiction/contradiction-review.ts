@@ -529,9 +529,7 @@ function awaitContradictionQueueScan(
     );
   }
   if (signal?.aborted) {
-    return Promise.resolve(
-      formatContradictionListResult(scan.rawPairs, filter, namespace, includeUnscopedForNamespace, limit, startTime),
-    );
+    return Promise.resolve({ pairs: [], total: 0, durationMs: Date.now() - startTime });
   }
   return new Promise<ContradictionListResult>((resolve) => {
     const matchListener = onMatch
@@ -554,9 +552,21 @@ function awaitContradictionQueueScan(
     };
     const onAbort = () => {
       cleanup();
-      resolve(
-        formatContradictionListResult(scan.rawPairs, filter, namespace, includeUnscopedForNamespace, limit, startTime),
-      );
+      // Keep the abort path O(1) / bounded without sorting a large partial queue
+      // on the caller's deadline path; callers with onMatch already received streamed
+      // matches incrementally, and callers without onMatch get up to `limit` unsorted matches.
+      if (onMatch) {
+        resolve({ pairs: [], total: 0, durationMs: Date.now() - startTime });
+        return;
+      }
+      const pairs: ContradictionPair[] = [];
+      for (const pair of scan.rawPairs) {
+        if (!(pairs.length < limit)) break;
+        if (matchesContradictionListFilter(pair, filter, namespace, includeUnscopedForNamespace)) {
+          pairs.push(pair);
+        }
+      }
+      resolve({ pairs, total: pairs.length, durationMs: Date.now() - startTime });
     };
     scan.completionListeners.add(onDone);
     if (matchListener) scan.listeners.add(matchListener);

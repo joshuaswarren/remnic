@@ -287,8 +287,15 @@ interface InFlightCommitments {
   result: ProactiveSignalInput[];
 }
 
+interface InFlightQuestionRead {
+  completionListeners: Set<(questions: readonly ProactiveQuestionRecord[]) => void>;
+  settled: boolean;
+  result: readonly ProactiveQuestionRecord[];
+}
+
 const commitmentsCache = new Map<string, CachedCommitments>();
 const inFlightCommitments = new Map<string, InFlightCommitments>();
+const inFlightQuestionReads = new Map<string, InFlightQuestionRead>();
 
 function setBoundedCommitmentsCache(dir: string, entry: CachedCommitments): void {
   if (commitmentsCache.has(dir)) {
@@ -303,6 +310,7 @@ function setBoundedCommitmentsCache(dir: string, entry: CachedCommitments): void
 export function clearProactiveCommitmentsCacheForTest(): void {
   commitmentsCache.clear();
   inFlightCommitments.clear();
+  inFlightQuestionReads.clear();
 }
 
 function unquoteYamlScalar(raw: string | undefined): string {
@@ -714,7 +722,52 @@ export async function maybeBuildProactiveSignalsSection(
 
     const questionsTask: Promise<void> = (async () => {
       if (!options.readQuestions) return;
-      questionCandidates = await options.readQuestions().catch(() => []);
+      const questionKey = `${path.resolve(options.memoryDir)}::${options.namespace ?? ""}`;
+      let flight = inFlightQuestionReads.get(questionKey);
+      if (!flight) {
+        const created: InFlightQuestionRead = {
+          completionListeners: new Set<(questions: readonly ProactiveQuestionRecord[]) => void>(),
+          settled: false,
+          result: [],
+        };
+        inFlightQuestionReads.set(questionKey, created);
+        flight = created;
+        const settleQuestions = (loaded: readonly ProactiveQuestionRecord[]) => {
+          created.settled = true;
+          created.result = loaded;
+          if (inFlightQuestionReads.get(questionKey) === created) {
+            inFlightQuestionReads.delete(questionKey);
+          }
+          for (const listener of [...created.completionListeners]) {
+            listener(loaded);
+          }
+          created.completionListeners.clear();
+        };
+        void Promise.resolve()
+          .then(() => options.readQuestions?.() ?? [])
+          .then(
+            (loaded) => settleQuestions(loaded),
+            () => settleQuestions([]),
+          );
+      }
+      if (flight.settled) {
+        questionCandidates = flight.result;
+        return;
+      }
+      if (controller.signal.aborted) return;
+      questionCandidates = await new Promise<readonly ProactiveQuestionRecord[]>((resolve) => {
+        const onDone = (loaded: readonly ProactiveQuestionRecord[]) => {
+          controller.signal.removeEventListener("abort", onAbort);
+          flight.completionListeners.delete(onDone);
+          resolve(loaded);
+        };
+        const onAbort = () => {
+          flight.completionListeners.delete(onDone);
+          resolve([]);
+        };
+        flight.completionListeners.add(onDone);
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+      });
     })();
 
     const contradictionsTask: Promise<void> = (async () => {
@@ -727,7 +780,7 @@ export async function maybeBuildProactiveSignalsSection(
             signal: controller.signal,
             onMatch: collectMatch,
           }).catch(() => null);
-      if (listed) {
+      if (listed && !controller.signal.aborted) {
         finalContradictions = listed.pairs;
       }
     })();
