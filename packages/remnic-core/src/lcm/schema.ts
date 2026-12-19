@@ -67,8 +67,13 @@ function summaryNodesHasColumn(db: BetterSqlite3Database, column: string): boole
 }
 
 function migrateSchema(db: BetterSqlite3Database, fromVersion: number): void {
-  if (fromVersion < 4 && !summaryNodesHasColumn(db, "fallback_reason")) {
-    db.exec("ALTER TABLE lcm_summary_nodes ADD COLUMN fallback_reason TEXT");
+  if (fromVersion < 4) {
+    if (!summaryNodesHasColumn(db, "fallback_reason")) {
+      db.exec("ALTER TABLE lcm_summary_nodes ADD COLUMN fallback_reason TEXT");
+    }
+    if (!summaryNodesHasColumn(db, "fallback_reason")) {
+      throw new Error("LCM schema v4 migration failed: lcm_summary_nodes.fallback_reason missing");
+    }
   }
   db.prepare("INSERT OR REPLACE INTO lcm_meta (key, value) VALUES ('schema_version', ?)").run(
     String(LCM_SCHEMA_VERSION),
