@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { coerceBool, coerceNumber } from "./connectors/coerce.js";
 
 /** Configuration for the nightly contradiction-scan cron (issue #520). */
@@ -38,7 +39,8 @@ export function parseContradictionScanConfig(raw: unknown): ContradictionScanCon
       autoMergeDuplicates: false,
     };
   }
-  if (Object.prototype.toString.call(raw) !== "[object Object]") {
+  const parsedObj = z.record(z.string(), z.unknown()).safeParse(raw);
+  if (!parsedObj.success) {
     return {
       enabled: false,
       similarityFloor: 0.82,
@@ -48,7 +50,7 @@ export function parseContradictionScanConfig(raw: unknown): ContradictionScanCon
       autoMergeDuplicates: false,
     };
   }
-  const src = raw as Record<string, unknown>;
+  const src = parsedObj.data;
   const simFloor = coerceNumber(src.similarityFloor) ?? 0.82;
   const topicFloor = coerceNumber(src.topicOverlapFloor) ?? 0.4;
   const maxPairs = coerceNumber(src.maxPairsPerRun) ?? 500;
