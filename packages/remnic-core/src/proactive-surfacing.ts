@@ -260,6 +260,7 @@ export async function maybeBuildProactiveSignalsSection(options: {
   memoryDir: string;
   namespace?: string;
   readAllMemories: () => Promise<MemoryFile[]>;
+  readQuestions?: () => Promise<ProactiveQuestionRecord[]>;
 }): Promise<string | null> {
   if (!options.enabled || (options.asOfMs !== undefined && Number.isFinite(options.asOfMs))) {
     return null;
@@ -269,10 +270,14 @@ export async function maybeBuildProactiveSignalsSection(options: {
     const commitmentCandidates = caps.commitmentLedger
       ? await options.readAllMemories().catch(() => [])
       : [];
+    const questionCandidates = options.readQuestions
+      ? await options.readQuestions().catch(() => [])
+      : [];
     const signals = collectProactiveSignals({
       memoryDir: options.memoryDir,
       namespace: options.namespace,
       memories: commitmentCandidates,
+      questions: questionCandidates,
       maxItems: DEFAULT_PROACTIVE_SURFACING_LIMIT,
     });
     return formatProactiveSignalsSection(signals);

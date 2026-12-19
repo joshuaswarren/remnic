@@ -4,10 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { parseConfig } from "./config.js";
 import { writePair } from "./contradiction/contradiction-review.js";
 import {
   collectProactiveSignals,
   formatProactiveSignalsSection,
+  maybeBuildProactiveSignalsSection,
   selectTopProactiveSignals,
 } from "./proactive-surfacing.js";
 import type { MemoryFile } from "./types.js";
@@ -180,6 +182,60 @@ test("collectProactiveSignals combines live review pairs, active commitments, an
     assert.match(rendered, /\*\*\[contradiction\]\*\*/);
     assert.match(rendered, /\*\*\[commitment\]\*\*/);
     assert.match(rendered, /\*\*\[question\]\*\*/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("maybeBuildProactiveSignalsSection honors asOfMs skip, enabled=false, fail-open, and questions tier", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-helper-"));
+  try {
+    const fakeConfig = parseConfig({
+      creationMemoryEnabled: true,
+      commitmentLedgerEnabled: true,
+    });
+
+    assert.equal(
+      await maybeBuildProactiveSignalsSection({
+        enabled: false,
+        config: fakeConfig,
+        memoryDir: dir,
+        readAllMemories: async () => [],
+      }),
+      null,
+    );
+
+    assert.equal(
+      await maybeBuildProactiveSignalsSection({
+        enabled: true,
+        asOfMs: Date.parse("2026-11-01T00:00:00.000Z"),
+        config: fakeConfig,
+        memoryDir: dir,
+        readAllMemories: async () => [],
+      }),
+      null,
+    );
+
+    const section = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: fakeConfig,
+      memoryDir: dir,
+      readAllMemories: async () => {
+        throw new Error("simulated storage error");
+      },
+      readQuestions: async () => [
+        {
+          id: "q-live-1",
+          question: "Should default-ON release include proactive surfacing?",
+          priority: 0.9,
+          created: new Date().toISOString(),
+          resolved: false,
+        },
+      ],
+    });
+    assert.ok(section);
+    assert.match(section, /\*\*\[question\]\*\*/);
+    assert.match(section, /default-ON release/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

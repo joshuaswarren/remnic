@@ -115,7 +115,8 @@ import {
 } from "../orchestrator.js";
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import { filterRecentScanMemories } from "../recall-state-view-anchors.js";
-import { indexStateViewAnnotatedResults, resolveRecallStateViewActive } from "../recall-state-view-admission.js"; import { maybeBuildProactiveSignalsSection } from "../proactive-surfacing.js";
+import { indexStateViewAnnotatedResults, resolveRecallStateViewActive } from "../recall-state-view-admission.js";
+import { maybeBuildProactiveSignalsSection } from "../proactive-surfacing.js";
 import type { RecallSectionBuckets } from "./recall-section-coordinator.js";
 import {
   reconcileRecallResultPartition,
@@ -4826,7 +4827,7 @@ export class RecallInternalCoordinator {
     if (compoundingSection) {
       this.deps.appendRecallSection(sectionBuckets, "compounding", compoundingSection);
     }
-    const proactiveSection = await maybeBuildProactiveSignalsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("proactive-signals", true), config: this.deps.config, memoryDir: profileStorage.dir, namespace: selfNamespace, readAllMemories: () => profileStorage.readAllMemories() });
+    const proactiveSection = await maybeBuildProactiveSignalsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("proactive-signals", true), config: this.deps.config, memoryDir: profileStorage.dir, namespace: selfNamespace, readAllMemories: () => profileStorage.readAllMemories(), readQuestions: this.deps.config.injectQuestions ? () => profileStorage.readQuestions({ unresolvedOnly: true }) : undefined });
     if (proactiveSection) this.deps.appendRecallSection(sectionBuckets, "proactive-signals", proactiveSection);
     const preferencesSection = await phase2Timer.enrichment(
       "Preferences",
