@@ -23,7 +23,7 @@ import type {
   MemoryDriftProvenance,
   RecallDriftAnnotation,
 } from "./preferences/drift-types.js";
-import type { DeepRecallSettings } from "./deep-recall-config.js";
+import type { DeepRecallSettings } from "./deep-recall-config.js"; import type { QuestionLifecycleSettings } from "./questions-lifecycle-config.js";
 import type { RecallNavigationSettings } from "./recall-navigation-config.js";
 import type { RecognitionTierSettings } from "./recall-recognition-tier.js";
 import type { SeedGraduationSettings } from "./lifecycle/seed-graduation-config-types.js";
@@ -710,7 +710,7 @@ export interface PluginConfig
     RecallNavigationSettings,
     RecognitionTierSettings,
     SeedGraduationSettings,
-    LocalLlmConfig, OutcomeBoostConfig, ExtractionDemandConfig, QmdDaemonConfig {
+    LocalLlmConfig, OutcomeBoostConfig, ExtractionDemandConfig, QmdDaemonConfig, QuestionLifecycleSettings {
   openaiApiKey: string | undefined;
   openaiBaseUrl: string | undefined;
   backgroundGeneration?: BackgroundGenerationConfig;

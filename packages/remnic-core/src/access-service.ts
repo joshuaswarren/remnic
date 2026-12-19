@@ -179,6 +179,7 @@ import {
 import { FileCalendarSource, buildBriefing, parseBriefingFocus, parseBriefingWindow } from "./briefing.js";
 import { type DeepRecallResult, runBudgetedDeepRecall } from "./deep-recall.js";
 import { resolveEffectiveDeepRecallConfig } from "./deep-recall-config.js";
+import { rankOpenQuestions } from "./questions-lifecycle.js";
 import { type RecallNavigationRequest, type RecallNavigationResult, runRecallNavigation } from "./recall-navigation.js";
 import { RECALL_NAVIGATION_CONFIG_DEFAULTS } from "./recall-navigation-config.js"; import { type MemoryStoreBrowseRequest, type MemoryStoreBrowseResult, runMemoryBrowse } from "./memory-browse.js";
 import { callDeepRecallPolicyLlm } from "./deep-recall-policy-llm.js";
@@ -4847,10 +4848,19 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   async memoryQuestions(
     namespace?: string,
     principal?: string
-  ): Promise<{ questions: Array<{ id: string; question: string; resolved: boolean }>; count: number }> {
+  ): Promise<{ questions: Array<{ id: string; question: string; resolved: boolean }>; count: number; totalOpen?: number }> {
     const resolvedNs = this.resolveReadableNamespace(namespace, principal);
     const storage = await this.orchestrator.getStorage(resolvedNs);
     const questions = await storage.readQuestions();
+    const lifecycle = this.orchestrator.config.questionLifecycle;
+    if (lifecycle.enabled) {
+      const top = rankOpenQuestions(questions, lifecycle.surfaceLimit);
+      return {
+        questions: top.map((q) => ({ id: q.id, question: q.question, resolved: q.resolved })),
+        count: top.length,
+        totalOpen: questions.filter((q) => !q.resolved).length,
+      };
+    }
     return {
       questions: questions.map((q) => ({ id: q.id, question: q.question, resolved: q.resolved })),
       count: questions.length,

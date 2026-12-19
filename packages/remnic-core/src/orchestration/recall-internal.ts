@@ -51,7 +51,7 @@ import { MEMORY_ID_PATTERN } from "../recall-handles.js";
 import { shouldRecordRecallAuthorityHistory } from "../recall-navigation-config.js";
 import {
   contextBudgetForFooter,
-  formatCuriosityFooter, renderAuthorityBoundContent, selectCuriosityQuestion,
+  formatOpenQuestionsFooter, renderAuthorityBoundContent, selectSurfacedQuestions,
 } from "../recall-context-composition.js";
 import {
   compactRecallContextFromBuckets,
@@ -4846,15 +4846,16 @@ export class RecallInternalCoordinator {
     let curiosityFooter: string | undefined, curiosityQuestionSelected = false, curiosityFooterTruncated = false;
     const questionsEnabled = this.deps.config.injectQuestions &&
       this.deps.isRecallSectionEnabled("questions", true);
-    const topQuestion = questionsEnabled
-      ? selectCuriosityQuestion(
+    const surfacedQuestions = questionsEnabled
+      ? selectSurfacedQuestions(
           await phase2Timer.step("Questions", () => profileStorage.readQuestions({ unresolvedOnly: true })),
+          this.deps.config.questionLifecycle,
         )
-      : undefined;
+      : [];
     if (!questionsEnabled) phase2Timer.skipped("Questions");
-    if (topQuestion) {
+    if (surfacedQuestions.length > 0) {
       curiosityQuestionSelected = true;
-      const formattedFooter = formatCuriosityFooter(topQuestion);
+      const formattedFooter = formatOpenQuestionsFooter(surfacedQuestions);
       const questionMaxChars = this.deps.getRecallSectionMaxChars("questions");
       if (questionMaxChars !== 0) {
         curiosityFooter = typeof questionMaxChars === "number"

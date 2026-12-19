@@ -62,6 +62,7 @@ import { parseActiveContextFields } from "./active-context-config.js";
 import { parseSkillProjectionConfig } from "./procedural/skill-projection.js";
 import { parseDriftDetectionConfig } from "./preferences/drift-config.js";
 import { parseDeepRecallConfig } from "./deep-recall-config.js";
+import { parseQuestionLifecycleConfig } from "./questions-lifecycle-config.js";
 import { parseRecallNavigationConfig } from "./recall-navigation-config.js";
 import { parseSessionExperienceConfig } from "./experience/session-experience-config.js";
 import { parseSeedGraduationConfig } from "./lifecycle/seed-graduation.js";
@@ -1848,6 +1849,8 @@ export function parseConfig(
     driftDetection: parseDriftDetectionConfig(cfg.driftDetection),
     // Budgeted deep-recall surface (issue #2332)
     deepRecall: parseDeepRecallConfig(cfg.deepRecall),
+    // Open-question lifecycle: cap, expire and answered-detection (default off)
+    questionLifecycle: parseQuestionLifecycleConfig(cfg.questionLifecycle),
     // Session-scoped recall navigation (issue #1956)
     recallNavigation: parseRecallNavigationConfig(cfg.recallNavigation),
     // Session-end experience extraction (issue #2979) — default off.
