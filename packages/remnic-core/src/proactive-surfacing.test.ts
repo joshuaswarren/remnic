@@ -519,7 +519,8 @@ test("maybeBuildProactiveSignalsSection preserves commitments already read withi
     await writeFile(path.join(dayDir, "a-slow.md"), "placeholder", "utf8");
     // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
     const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
-    const section = await maybeBuildProactiveSignalsSection({
+    let slowReads = 0;
+    const opts = {
       enabled: true,
       config: cfg,
       memoryDir: dir,
@@ -528,34 +529,40 @@ test("maybeBuildProactiveSignalsSection preserves commitments already read withi
           dir,
           corpusVersion: 1,
           cacheKeyId: "k-same",
-          readMemoryByPath: (fp) => {
+          readMemoryByPath: (fp: string) => {
             if (fp.endsWith("z-fast.md")) {
               return Promise.resolve({
                 path: fp,
                 content: "Same-store fast commitment survives later file stall.",
                 frontmatter: {
                   id: "c-same-fast",
-                  category: "commitment",
+                  category: "commitment" as const,
                   created: "2026-12-19T12:00:00.000Z",
                   updated: "2026-12-19T12:00:00.000Z",
                   source: "extraction",
                   confidence: 0.95,
-                  confidenceTier: "explicit",
+                  confidenceTier: "explicit" as const,
                   tags: [],
-                  status: "active",
+                  status: "active" as const,
                 },
               });
             }
-            return new Promise(() => {});
+            slowReads += 1;
+            return new Promise<never>(() => {});
           },
         },
       ],
       namespace: "default",
       maxWaitMs: 60,
       listContradictions: async () => ({ pairs: [] }),
-    });
-    assert.ok(section, "fast commitment in same store must surface when later file read stalls");
-    assert.match(section, /Same-store fast commitment survives later file stall/);
+    };
+    const section1 = await maybeBuildProactiveSignalsSection(opts);
+    const section2 = await maybeBuildProactiveSignalsSection(opts);
+    assert.ok(section1, "fast commitment in same store must surface when later file read stalls");
+    assert.match(section1, /Same-store fast commitment survives later file stall/);
+    assert.ok(section2, "second recall must also surface fast commitment from shared flight");
+    assert.match(section2, /Same-store fast commitment survives later file stall/);
+    assert.equal(slowReads, 1, "second recall must share pending flight instead of starting duplicate slow read");
   } finally {
     clearProactiveCommitmentsCacheForTest();
     await rm(dir, { recursive: true, force: true });

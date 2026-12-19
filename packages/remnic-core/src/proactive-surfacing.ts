@@ -278,8 +278,6 @@ interface CachedCommitments {
 
 interface InFlightCommitments {
   version: number | undefined;
-  controller: AbortController;
-  waiters: number;
   items: ProactiveSignalInput[];
   listeners: Set<(item: ProactiveSignalInput) => void>;
   promise: Promise<ProactiveSignalInput[]>;
@@ -350,37 +348,23 @@ function awaitFlightWithCallerSignal(
   flight: InFlightCommitments,
   signal?: AbortSignal,
 ): Promise<ProactiveSignalInput[]> {
-  if (signal?.aborted) return Promise.resolve([]);
-  flight.waiters += 1;
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    flight.waiters = Math.max(0, flight.waiters - 1);
-    if (flight.waiters === 0) {
-      flight.controller.abort();
-    }
-  };
+  if (signal?.aborted) return Promise.resolve([...flight.items]);
   if (!signal) {
-    return flight.promise.finally(release);
+    return flight.promise;
   }
   return new Promise<ProactiveSignalInput[]>((resolve) => {
     const onAbort = () => {
-      const snapshot = [...flight.items];
-      release();
-      resolve(snapshot);
+      resolve([...flight.items]);
     };
     signal.addEventListener("abort", onAbort, { once: true });
     flight.promise.then(
       (items) => {
         signal.removeEventListener("abort", onAbort);
-        release();
         resolve(items);
       },
       () => {
         signal.removeEventListener("abort", onAbort);
-        release();
-        resolve([]);
+        resolve([...flight.items]);
       },
     );
   });
@@ -421,7 +405,7 @@ export async function readRecentCommitmentsFromDir(
     }
 
     const existingFlight = inFlightCommitments.get(mapKey);
-    if (existingFlight && existingFlight.version === corpusVersion && !existingFlight.controller.signal.aborted) {
+    if (existingFlight && existingFlight.version === corpusVersion) {
       if (cacheOptions?.onItem) {
         for (const item of existingFlight.items) cacheOptions.onItem(item);
         existingFlight.listeners.add(cacheOptions.onItem);
@@ -432,8 +416,6 @@ export async function readRecentCommitmentsFromDir(
     }
   }
 
-  const controller = new AbortController();
-  const flightSignal = controller.signal;
   const items: ProactiveSignalInput[] = [];
   const listeners = new Set<(item: ProactiveSignalInput) => void>();
   if (cacheOptions?.onItem) listeners.add(cacheOptions.onItem);
@@ -451,7 +433,6 @@ export async function readRecentCommitmentsFromDir(
       return [];
     }
 
-    if (flightSignal.aborted) return [];
     let entries;
     try {
       entries = await readdir(commitmentsRoot, { withFileTypes: true });
@@ -486,7 +467,7 @@ export async function readRecentCommitmentsFromDir(
     let scanned = 0;
 
     const scanFile = async (name: string, fullPath: string): Promise<void> => {
-      if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED) {
+      if (scanned >= MAX_COMMITMENT_FILES_SCANNED) {
         return;
       }
       const resolved = path.resolve(fullPath);
@@ -529,7 +510,7 @@ export async function readRecentCommitmentsFromDir(
     };
 
     for (const dirName of dirs) {
-      if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED) {
+      if (scanned >= MAX_COMMITMENT_FILES_SCANNED) {
         break;
       }
       const subDir = path.resolve(commitmentsRoot, dirName);
@@ -544,20 +525,20 @@ export async function readRecentCommitmentsFromDir(
         .sort((a, b) => b.localeCompare(a));
       for (const f of mdFiles) {
         await scanFile(f, path.join(subDir, f));
-        if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED) {
+        if (scanned >= MAX_COMMITMENT_FILES_SCANNED) {
           break;
         }
       }
     }
 
     for (const f of topFiles) {
-      if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED) {
+      if (scanned >= MAX_COMMITMENT_FILES_SCANNED) {
         break;
       }
       await scanFile(f, path.join(commitmentsRoot, f));
     }
 
-    if (!flightSignal.aborted && canShareCache && !hadIoError) {
+    if (canShareCache && !hadIoError) {
       setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items });
     }
     return items;
@@ -565,8 +546,6 @@ export async function readRecentCommitmentsFromDir(
 
   const flight: InFlightCommitments = {
     version: corpusVersion,
-    controller,
-    waiters: 0,
     items,
     listeners,
     promise: loadPromise,
