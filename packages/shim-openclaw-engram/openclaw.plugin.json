@@ -1533,7 +1533,7 @@
           "enabled": {
             "type": "boolean",
             "default": true,
-            "description": "Enable the nightly contradiction scan cron (disabled by default per rule 48)"
+            "description": "Enable the nightly contradiction scan cron (enabled by default; set false to disable)"
           },
           "similarityFloor": {
             "type": "number",
@@ -1869,7 +1869,7 @@
               "queue",
               "auto"
             ],
-            "description": "Implicit capture mode. Default off.",
+            "description": "Implicit capture mode. Default auto; set off to disable.",
             "default": "auto"
           },
           "confidenceFloor": {
