@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -11,6 +11,7 @@ import {
   formatProactiveSignalsSection,
   clearProactiveCommitmentsCacheForTest,
   maybeBuildProactiveSignalsSection,
+  readContainedFileUtf8,
   readRecentCommitmentsFromDir,
   selectTopProactiveSignals,
 } from "./proactive-surfacing.js";
@@ -664,5 +665,35 @@ test("listPairsAsync shares a single in-flight queue scan across concurrent call
     assert.equal(b.pairs[0]?.pairId, "pair-1");
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readContainedFileUtf8 blocks reading outside root when an ancestor directory is swapped to a symlink before open", async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), "remnic-contained-swap-"));
+  try {
+    const rootDir = path.join(base, "commitments");
+    const subDir = path.join(rootDir, "2026-12-19");
+    const outsideDir = path.join(base, "outside");
+    await mkdir(subDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    const insideFile = path.join(subDir, "c1.md");
+    const outsideFile = path.join(outsideDir, "c1.md");
+    await writeFile(insideFile, "INSIDE_OK", "utf8");
+    await writeFile(outsideFile, "OUTSIDE_SECRET", "utf8");
+
+    const realRoot = await realpath(rootDir);
+    const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+    const targetPath = path.join(realRoot, "2026-12-19", "c1.md");
+
+    // Simulate an attacker swapping the ancestor directory to a symlink pointing outside root right before open()
+    const res = await readContainedFileUtf8(targetPath, rootPrefix, {
+      beforeOpen: async () => {
+        await rename(path.join(realRoot, "2026-12-19"), path.join(base, "saved-sub"));
+        await symlink(outsideDir, path.join(realRoot, "2026-12-19"));
+      },
+    });
+    assert.equal(res.content, "", "must refuse to read file when ancestor dir was swapped outside root before open");
+  } finally {
+    await rm(base, { recursive: true, force: true });
   }
 });

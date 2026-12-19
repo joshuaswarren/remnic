@@ -390,6 +390,50 @@ function hasEloopErrorCode(err: NodeJS.ErrnoException): boolean {
   return err.code === "ELOOP";
 }
 
+/**
+ * Open and read a regular file strictly inside `rootPrefix` without following
+ * symlinks, binding the opened file descriptor's `(dev, ino)` identity to a
+ * post-open `realpath` + `lstat` check inside `rootPrefix` so even a concurrent
+ * ancestor-directory swap before `open()` cannot leak an outside file.
+ */
+export async function readContainedFileUtf8(
+  containedPath: string,
+  rootPrefix: string,
+  hooks?: { beforeOpen?: () => Promise<void> | void },
+): Promise<{ content: string; ioError: boolean }> {
+  if (hooks?.beforeOpen) {
+    await hooks.beforeOpen();
+  }
+  try {
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    const fh = await open(containedPath, flags);
+    try {
+      const openedStat = await fh.stat();
+      if (!openedStat.isFile()) return { content: "", ioError: false };
+      const realOpened = await realpath(containedPath);
+      if (!realOpened.startsWith(rootPrefix)) return { content: "", ioError: false };
+      const verifiedStat = await lstat(realOpened);
+      if (
+        verifiedStat.isSymbolicLink() ||
+        !verifiedStat.isFile() ||
+        verifiedStat.dev !== openedStat.dev ||
+        verifiedStat.ino !== openedStat.ino
+      ) {
+        return { content: "", ioError: false };
+      }
+      const content = await fh.readFile({ encoding: "utf8" });
+      return { content, ioError: false };
+    } finally {
+      await fh.close();
+    }
+  } catch (err) {
+    if (err instanceof Error && (hasEnoentErrorCode(err) || hasEloopErrorCode(err))) {
+      return { content: "", ioError: false };
+    }
+    return { content: "", ioError: true };
+  }
+}
+
 export async function readRecentCommitmentsFromDir(
   memoryDir: string,
   nowMs: number = Date.now(),
@@ -557,25 +601,8 @@ export async function readRecentCommitmentsFromDir(
         });
         return;
       }
-      let content = "";
-      try {
-        const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
-        const fh = await open(containedPath, flags);
-        try {
-          const st = await fh.stat();
-          if (st.isFile()) {
-            const realOpened = await realpath(containedPath);
-            if (realOpened.startsWith(rootPrefix)) {
-              content = await fh.readFile({ encoding: "utf8" });
-            }
-          }
-        } finally {
-          await fh.close();
-        }
-      } catch (err) {
-        if (err instanceof Error && (hasEnoentErrorCode(err) || hasEloopErrorCode(err))) {
-          return;
-        }
+      const { content, ioError } = await readContainedFileUtf8(containedPath, rootPrefix);
+      if (ioError) {
         hadIoError = true;
         return;
       }
