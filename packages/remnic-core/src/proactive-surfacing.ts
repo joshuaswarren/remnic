@@ -13,7 +13,8 @@ import type { PluginConfig } from "./types.js";
  * Pure ranking/formatting plus a bounded, fail-open collector for recall.
  */
 
-import { lstat, opendir, readFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, opendir, realpath } from "node:fs/promises";
 import path from "node:path";
 import { listPairs, listPairsAsync } from "./contradiction/contradiction-review.js";
 import { parseFrontmatterFields, splitMarkdownFrontmatter } from "./review/frontmatter.js";
@@ -385,6 +386,10 @@ function hasEnoentErrorCode(err: NodeJS.ErrnoException): boolean {
   return err.code === "ENOENT";
 }
 
+function hasEloopErrorCode(err: NodeJS.ErrnoException): boolean {
+  return err.code === "ELOOP";
+}
+
 export async function readRecentCommitmentsFromDir(
   memoryDir: string,
   nowMs: number = Date.now(),
@@ -443,17 +448,19 @@ export async function readRecentCommitmentsFromDir(
   if (cacheOptions?.onItem) listeners.add(cacheOptions.onItem);
   const loadPromise = (async (): Promise<ProactiveSignalInput[]> => {
     const commitmentsRoot = path.resolve(getCategoryDir(memoryDir, "commitment"));
-    const rootPrefix = commitmentsRoot.endsWith(path.sep) ? commitmentsRoot : `${commitmentsRoot}${path.sep}`;
+    let realRoot: string;
     let hadIoError = false;
     try {
       const rootStat = await lstat(commitmentsRoot);
       if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
+      realRoot = await realpath(commitmentsRoot);
     } catch (err) {
       if (err instanceof Error && hasEnoentErrorCode(err) && canShareCache) {
         setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items: [] });
       }
       return [];
     }
+    const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
 
     const insertNewestName = (bucket: string[], name: string, cap: number): void => {
       let pos = bucket.length;
@@ -510,12 +517,23 @@ export async function readRecentCommitmentsFromDir(
         return;
       }
       const resolved = path.resolve(fullPath);
-      if (!resolved.startsWith(rootPrefix)) return;
+      let realParent: string;
+      try {
+        realParent = await realpath(path.dirname(resolved));
+      } catch (err) {
+        if (!(err instanceof Error && hasEnoentErrorCode(err))) hadIoError = true;
+        return;
+      }
+      if (realParent !== realRoot && !realParent.startsWith(rootPrefix)) return;
+      const containedPath = path.join(realParent, path.basename(resolved));
+      if (!containedPath.startsWith(rootPrefix)) return;
       scanned += 1;
       if (readMemoryByPath) {
         let mem: MemoryFile | null = null;
         try {
-          mem = await readMemoryByPath(resolved);
+          const st = await lstat(containedPath);
+          if (st.isSymbolicLink() || !st.isFile()) return;
+          mem = await readMemoryByPath(containedPath);
         } catch (err) {
           if (!(err instanceof Error && hasEnoentErrorCode(err))) hadIoError = true;
           mem = null;
@@ -539,10 +557,28 @@ export async function readRecentCommitmentsFromDir(
         });
         return;
       }
-      const content = await readFile(resolved, "utf8").catch((err) => {
-        if (!(err instanceof Error && hasEnoentErrorCode(err))) hadIoError = true;
-        return "";
-      });
+      let content = "";
+      try {
+        const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+        const fh = await open(containedPath, flags);
+        try {
+          const st = await fh.stat();
+          if (st.isFile()) {
+            const realOpened = await realpath(containedPath);
+            if (realOpened.startsWith(rootPrefix)) {
+              content = await fh.readFile({ encoding: "utf8" });
+            }
+          }
+        } finally {
+          await fh.close();
+        }
+      } catch (err) {
+        if (err instanceof Error && (hasEnoentErrorCode(err) || hasEloopErrorCode(err))) {
+          return;
+        }
+        hadIoError = true;
+        return;
+      }
       if (!content) return;
       const parsed = parseCommitmentMarkdown(name, content);
       if (parsed) pushTopCommitment(parsed);
@@ -554,12 +590,22 @@ export async function readRecentCommitmentsFromDir(
         break;
       }
       dirsVisited += 1;
-      const subDir = path.resolve(commitmentsRoot, dirName);
+      const subDir = path.resolve(realRoot, dirName);
       if (!subDir.startsWith(rootPrefix)) continue;
+      let realSubDir: string;
+      try {
+        const subSt = await lstat(subDir);
+        if (subSt.isSymbolicLink() || !subSt.isDirectory()) continue;
+        realSubDir = await realpath(subDir);
+      } catch (err) {
+        if (!(err instanceof Error && hasEnoentErrorCode(err))) hadIoError = true;
+        continue;
+      }
+      if (!realSubDir.startsWith(rootPrefix)) continue;
       const mdFiles: string[] = [];
       const remaining = MAX_COMMITMENT_FILES_SCANNED - scanned;
       try {
-        const subHandle = await opendir(subDir);
+        const subHandle = await opendir(realSubDir);
         let subInspected = 0;
         for await (const e of subHandle) {
           if (subInspected >= MAX_COMMITMENT_DIR_ENTRIES_INSPECTED) break;
@@ -576,7 +622,7 @@ export async function readRecentCommitmentsFromDir(
         continue;
       }
       for (const f of mdFiles) {
-        await scanFile(f, path.join(subDir, f));
+        await scanFile(f, path.join(realSubDir, f));
         if (scanned >= MAX_COMMITMENT_FILES_SCANNED) {
           break;
         }
@@ -587,7 +633,7 @@ export async function readRecentCommitmentsFromDir(
       if (scanned >= MAX_COMMITMENT_FILES_SCANNED) {
         break;
       }
-      await scanFile(f, path.join(commitmentsRoot, f));
+      await scanFile(f, path.join(realRoot, f));
     }
 
     if (canShareCache && !hadIoError) {

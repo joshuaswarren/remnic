@@ -573,56 +573,80 @@ async function awaitContradictionQueueScan(
     scan.listeners.add(matchListener);
   }
 
-  if (onMatch) {
-    const prefixLen = scan.rawPairs.length;
-    for (let i = 0; i < prefixLen; i += 1) {
-      if (i > 0 && i % ASYNC_YIELD_BATCH_SIZE === 0) {
-        await yieldToEventLoop();
+  let finalPairs: ContradictionPair[] | null = null;
+  try {
+    if (onMatch) {
+      const prefixLen = scan.rawPairs.length;
+      for (let i = 0; i < prefixLen; i += 1) {
+        if (i > 0 && i % ASYNC_YIELD_BATCH_SIZE === 0) {
+          await yieldToEventLoop();
+        }
+        if (signal?.aborted || scan.abandoned) {
+          releaseWaiter(true);
+          return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+        }
+        const pair = scan.rawPairs[i];
+        if (pair) emitIfMatch(pair);
+        // onMatch itself may abort the caller's signal on the final replayed pair.
+        if (signal?.aborted || scan.abandoned) {
+          releaseWaiter(true);
+          return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+        }
       }
-      if (signal?.aborted || scan.abandoned) {
+    }
+
+    if (signal?.aborted || scan.abandoned) {
+      releaseWaiter(true);
+      return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+    }
+
+    if (scan.settled) {
+      releaseWaiter(false);
+      return formatContradictionListResultAsync(
+        scan.result,
+        filter,
+        namespace,
+        includeUnscopedForNamespace,
+        limit,
+        startTime,
+        signal,
+      );
+    }
+
+    finalPairs = await new Promise<ContradictionPair[] | null>((resolve) => {
+      const cleanup = (aborted: boolean) => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        scan.completionListeners.delete(onDone);
         if (matchListener) scan.listeners.delete(matchListener);
-        releaseWaiter(true);
-        return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+        releaseWaiter(aborted);
+      };
+      const onDone = (pairs: ContradictionPair[]) => {
+        cleanup(false);
+        resolve(pairs);
+      };
+      const onAbort = () => {
+        cleanup(true);
+        resolve(null);
+      };
+      if (signal?.aborted || scan.abandoned) {
+        cleanup(true);
+        resolve(null);
+        return;
       }
-      const pair = scan.rawPairs[i];
-      if (pair) emitIfMatch(pair);
-    }
-  }
-
-  if (scan.settled) {
+      if (scan.settled) {
+        cleanup(false);
+        resolve(scan.result);
+        return;
+      }
+      scan.completionListeners.add(onDone);
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  } finally {
     if (matchListener) scan.listeners.delete(matchListener);
-    releaseWaiter(false);
-    return formatContradictionListResultAsync(
-      scan.result,
-      filter,
-      namespace,
-      includeUnscopedForNamespace,
-      limit,
-      startTime,
-      signal,
-    );
+    releaseWaiter(Boolean(signal?.aborted || scan.abandoned));
   }
-
-  const finalPairs = await new Promise<ContradictionPair[] | null>((resolve) => {
-    const cleanup = (aborted: boolean) => {
-      if (signal) signal.removeEventListener("abort", onAbort);
-      scan.completionListeners.delete(onDone);
-      if (matchListener) scan.listeners.delete(matchListener);
-      releaseWaiter(aborted);
-    };
-    const onDone = (pairs: ContradictionPair[]) => {
-      cleanup(false);
-      resolve(pairs);
-    };
-    const onAbort = () => {
-      cleanup(true);
-      resolve(null);
-    };
-    scan.completionListeners.add(onDone);
-    if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-  });
 
   if (!finalPairs || signal?.aborted) {
     if (onMatch) {
