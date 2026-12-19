@@ -13,7 +13,7 @@ import type { PluginConfig } from "./types.js";
  * Pure ranking/formatting plus a bounded, fail-open collector for recall.
  */
 
-import { readdir, readFile, stat } from "node:fs/promises";
+import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { listPairs } from "./contradiction/contradiction-review.js";
 import { parseFrontmatterFields, splitMarkdownFrontmatter } from "./review/frontmatter.js";
@@ -344,8 +344,8 @@ export async function readRecentCommitmentsFromDir(
     const commitmentsRoot = path.resolve(getCategoryDir(memoryDir, "commitment"));
     const rootPrefix = commitmentsRoot.endsWith(path.sep) ? commitmentsRoot : `${commitmentsRoot}${path.sep}`;
     try {
-      const rootStat = await stat(commitmentsRoot);
-      if (!rootStat.isDirectory()) return [];
+      const rootStat = await lstat(commitmentsRoot);
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
     } catch {
       commitmentsCache.set(cacheKey, { fetchedAtMs: nowMs, items: [] });
       return [];
@@ -354,11 +354,11 @@ export async function readRecentCommitmentsFromDir(
     if (signal?.aborted) return [];
     const entries = await readdir(commitmentsRoot, { withFileTypes: true }).catch(() => []);
     const dirs = entries
-      .filter((e) => e.isDirectory())
+      .filter((e) => e.isDirectory() && !e.isSymbolicLink())
       .map((e) => e.name)
       .sort((a, b) => b.localeCompare(a));
     const topFiles = entries
-      .filter((e) => e.isFile() && e.name.endsWith(".md"))
+      .filter((e) => e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".md"))
       .map((e) => e.name)
       .sort((a, b) => b.localeCompare(a));
 
@@ -384,8 +384,11 @@ export async function readRecentCommitmentsFromDir(
       }
       const subDir = path.resolve(commitmentsRoot, dirName);
       if (!subDir.startsWith(rootPrefix)) continue;
-      const subFiles = await readdir(subDir).catch(() => []);
-      const mdFiles = subFiles.filter((f) => f.endsWith(".md")).sort((a, b) => b.localeCompare(a));
+      const subEntries = await readdir(subDir, { withFileTypes: true }).catch(() => []);
+      const mdFiles = subEntries
+        .filter((e) => e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".md"))
+        .map((e) => e.name)
+        .sort((a, b) => b.localeCompare(a));
       for (const f of mdFiles) {
         await scanFile(f, path.join(subDir, f));
         if (signal?.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {

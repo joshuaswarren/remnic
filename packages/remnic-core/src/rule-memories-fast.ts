@@ -4,7 +4,7 @@
  * `semantic-rule-verifier.ts` and `correction/instant-rule-promoter.ts` share
  * it without any circular import.
  */
-import { readdir, stat } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import type { StorageManager } from "./storage.js";
 import type { MemoryFile } from "./types.js";
@@ -45,8 +45,8 @@ export async function readRuleMemoriesFast(storage: StorageManager): Promise<Mem
   const rulesRoot = path.resolve(getCategoryDir(storage.dir, "rule"));
   const rootPrefix = rulesRoot.endsWith(path.sep) ? rulesRoot : `${rulesRoot}${path.sep}`;
   try {
-    const st = await stat(rulesRoot);
-    if (!st.isDirectory()) return [];
+    const st = await lstat(rulesRoot);
+    if (st.isSymbolicLink() || !st.isDirectory()) return [];
   } catch {
     if (cacheEnabled) instantRulesDirCache.set(cacheKey, { fetchedAtMs: Date.now(), rules: [] });
     return [];
@@ -54,11 +54,11 @@ export async function readRuleMemoriesFast(storage: StorageManager): Promise<Mem
 
   const entries = await readdir(rulesRoot, { withFileTypes: true }).catch(() => []);
   const dirs = entries
-    .filter((e) => e.isDirectory())
+    .filter((e) => e.isDirectory() && !e.isSymbolicLink())
     .map((e) => e.name)
     .sort((a, b) => b.localeCompare(a));
   const topFiles = entries
-    .filter((e) => e.isFile() && e.name.endsWith(".md"))
+    .filter((e) => e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".md"))
     .map((e) => e.name)
     .sort((a, b) => b.localeCompare(a));
 
@@ -67,8 +67,12 @@ export async function readRuleMemoriesFast(storage: StorageManager): Promise<Mem
     if (filePaths.length >= MAX_RULE_DIR_FILES) break;
     const subDir = path.resolve(rulesRoot, dirName);
     if (!subDir.startsWith(rootPrefix)) continue;
-    const subFiles = await readdir(subDir).catch(() => []);
-    for (const f of subFiles.filter((name) => name.endsWith(".md")).sort((a, b) => b.localeCompare(a))) {
+    const subEntries = await readdir(subDir, { withFileTypes: true }).catch(() => []);
+    const subFiles = subEntries
+      .filter((e) => e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".md"))
+      .map((e) => e.name)
+      .sort((a, b) => b.localeCompare(a));
+    for (const f of subFiles) {
       const resolved = path.resolve(subDir, f);
       if (resolved.startsWith(rootPrefix)) {
         filePaths.push(resolved);
