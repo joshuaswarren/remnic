@@ -598,151 +598,146 @@ export interface MaybeBuildProactiveSignalsOptions {
 export async function maybeBuildProactiveSignalsSection(
   options: MaybeBuildProactiveSignalsOptions,
 ): Promise<string | null> {
-  if (!options.enabled || (options.asOfMs !== undefined && Number.isFinite(options.asOfMs))) {
-    return null;
-  }
+  if (!options.enabled) return null;
+  if (options.asOfMs !== undefined) return null;
   const clock = options.now ?? Date.now;
   const maxWaitMs = options.maxWaitMs ?? DEFAULT_PROACTIVE_MAX_WAIT_MS;
-  const deadlineMs = clock() + maxWaitMs;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const work = (async (): Promise<string | null> => {
-      const caps = resolveCreationMemoryCapabilities(options.config);
-      let commitmentMemories: readonly MemoryFile[] | undefined;
-      let directCommitments: ProactiveSignalInput[] | undefined;
-      if (caps.commitmentLedger) {
-        if (options.readAllMemories) {
-          commitmentMemories = await options.readAllMemories().catch(() => []);
-        } else {
-          const sources: Array<{ dir: string; corpusVersion?: number; cacheKeyId?: string; hotCacheEnabled?: boolean; hotCacheTtlMs?: number; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }> = [];
-          const seenDirs = new Set<string>();
-          if (options.memoryDirSources && options.memoryDirSources.length > 0) {
-            for (const src of options.memoryDirSources) {
-              if (seenDirs.has(src.dir)) continue;
-              seenDirs.add(src.dir);
-              sources.push(src);
-            }
-          } else {
-            const dirs =
-              options.memoryDirs && options.memoryDirs.length > 0
-                ? options.memoryDirs
-                : [options.memoryDir];
-            for (const dir of dirs) {
-              if (seenDirs.has(dir)) continue;
-              seenDirs.add(dir);
-              sources.push({
-                dir,
-                corpusVersion: dir === options.memoryDir ? options.corpusVersion : undefined,
-              });
-            }
-          }
-          const perDir = await Promise.all(
-            sources.map((src) =>
-              readRecentCommitmentsFromDir(
-                src.dir,
-                clock(),
-                controller.signal,
-                src.corpusVersion,
-                src.readMemoryByPath,
-                src.cacheKeyId,
-                { hotCacheEnabled: src.hotCacheEnabled, hotCacheTtlMs: src.hotCacheTtlMs },
-              ).catch(() => []),
-            ),
-          );
-          directCommitments = perDir.flat();
+    const caps = resolveCreationMemoryCapabilities(options.config);
+    let commitmentMemories: readonly MemoryFile[] | undefined;
+    let directCommitments: ProactiveSignalInput[] | undefined;
+    let questionCandidates: readonly ProactiveQuestionRecord[] = [];
+    const partialMatches: ProactiveContradictionPairSummary[] = [];
+    let finalContradictions: readonly ProactiveContradictionPairSummary[] | undefined;
+
+    const collectMatch = (pair: ProactiveContradictionPairSummary): void => {
+      if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") return;
+      if (partialMatches.length < 16) {
+        partialMatches.push(pair);
+        return;
+      }
+      let worstIdx = 0;
+      for (let i = 1; i < partialMatches.length; i += 1) {
+        if ((partialMatches[i]?.confidence ?? 0) < (partialMatches[worstIdx]?.confidence ?? 0)) {
+          worstIdx = i;
         }
       }
-      if (controller.signal.aborted) return null;
-      const questionCandidates = options.readQuestions
-        ? await options.readQuestions().catch(() => [])
-        : [];
-      if (controller.signal.aborted || clock() >= deadlineMs) return null;
-      const emptyPairs: ProactiveContradictionList = { pairs: [] };
-      const remainingForContra = Math.min(Math.floor(maxWaitMs / 2), deadlineMs - clock() - 10);
-      let listed: ProactiveContradictionList = emptyPairs;
-      if (remainingForContra > 0) {
-        const contraController = new AbortController();
-        let contraTimer: ReturnType<typeof setTimeout> | undefined;
-        const onParentAbort = () => contraController.abort();
-        controller.signal.addEventListener("abort", onParentAbort, { once: true });
-        const partialMatches: ProactiveContradictionPairSummary[] = [];
-        const collectMatch = (pair: ProactiveContradictionPairSummary): void => {
-          if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") return;
-          if (partialMatches.length < 16) {
-            partialMatches.push(pair);
-            return;
-          }
-          let worstIdx = 0;
-          for (let i = 1; i < partialMatches.length; i += 1) {
-            if ((partialMatches[i]?.confidence ?? 0) < (partialMatches[worstIdx]?.confidence ?? 0)) {
-              worstIdx = i;
-            }
-          }
-          if (pair.confidence > (partialMatches[worstIdx]?.confidence ?? 0)) {
-            partialMatches[worstIdx] = pair;
-          }
-        };
-        const contraLoad = options.listContradictions
-          ? options.listContradictions(contraController.signal, collectMatch)
-          : listPairsAsync(options.memoryDir, {
-              filter: "unresolved",
-              namespace: options.namespace,
-              limit: 16,
-              signal: contraController.signal,
-              onMatch: collectMatch,
-            });
-        const contraTimeout = new Promise<ProactiveContradictionList>((resolve) => {
-          contraTimer = setTimeout(() => {
-            contraController.abort();
-            resolve({ pairs: partialMatches });
-          }, remainingForContra);
-        });
-        listed = await Promise.race([
-          contraLoad.catch(() => ({ pairs: partialMatches })),
-          contraTimeout,
-        ]).finally(() => {
-          if (contraTimer) clearTimeout(contraTimer);
-          controller.signal.removeEventListener("abort", onParentAbort);
-        });
+      if (pair.confidence > (partialMatches[worstIdx]?.confidence ?? 0)) {
+        partialMatches[worstIdx] = pair;
       }
-      const preloadedContradictions: ProactiveSignalInput[] = [];
-      for (const pair of listed.pairs) {
-        if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") continue;
-        preloadedContradictions.push({
-          id: pair.pairId,
-          kind: "contradiction",
-          text: pair.rationale || `Conflicting memories ${pair.memoryIds[0]} vs ${pair.memoryIds[1]}`,
-          score: pair.confidence,
-          context: `${pair.memoryIds[0]} vs ${pair.memoryIds[1]}`,
-          createdAt: pair.detectedAt,
-        });
+    };
+
+    const commitmentsTask: Promise<void> = (async () => {
+      if (!caps.commitmentLedger) return;
+      if (options.readAllMemories) {
+        commitmentMemories = await options.readAllMemories().catch(() => []);
+        return;
       }
-      const signals = collectProactiveSignals({
-        memoryDir: options.memoryDir,
-        namespace: options.namespace,
-        memories: commitmentMemories,
-        directCommitments,
-        preloadedContradictions,
-        questions: questionCandidates,
-        maxItems: DEFAULT_PROACTIVE_SURFACING_LIMIT,
-      });
-      if (controller.signal.aborted || clock() > deadlineMs) return null;
-      return formatProactiveSignalsSection(signals);
+      const sources: Array<{
+        dir: string;
+        corpusVersion?: number;
+        cacheKeyId?: string;
+        hotCacheEnabled?: boolean;
+        hotCacheTtlMs?: number;
+        readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null>;
+      }> = [];
+      const seenDirs = new Set<string>();
+      if (options.memoryDirSources && options.memoryDirSources.length > 0) {
+        for (const src of options.memoryDirSources) {
+          if (seenDirs.has(src.dir)) continue;
+          seenDirs.add(src.dir);
+          sources.push(src);
+        }
+      } else {
+        const dirs =
+          options.memoryDirs && options.memoryDirs.length > 0
+            ? options.memoryDirs
+            : [options.memoryDir];
+        for (const dir of dirs) {
+          if (seenDirs.has(dir)) continue;
+          seenDirs.add(dir);
+          sources.push({
+            dir,
+            corpusVersion: dir === options.memoryDir ? options.corpusVersion : undefined,
+          });
+        }
+      }
+      const perDir = await Promise.all(
+        sources.map((src) =>
+          readRecentCommitmentsFromDir(
+            src.dir,
+            clock(),
+            controller.signal,
+            src.corpusVersion,
+            src.readMemoryByPath,
+            src.cacheKeyId,
+            { hotCacheEnabled: src.hotCacheEnabled, hotCacheTtlMs: src.hotCacheTtlMs },
+          ).catch(() => []),
+        ),
+      );
+      directCommitments = perDir.flat();
     })();
 
-    const timeoutPromise = new Promise<null>((resolve) => {
+    const questionsTask: Promise<void> = (async () => {
+      if (!options.readQuestions) return;
+      questionCandidates = await options.readQuestions().catch(() => []);
+    })();
+
+    const contradictionsTask: Promise<void> = (async () => {
+      const listed = options.listContradictions
+        ? await options.listContradictions(controller.signal, collectMatch).catch(() => null)
+        : await listPairsAsync(options.memoryDir, {
+            filter: "unresolved",
+            namespace: options.namespace,
+            limit: 16,
+            signal: controller.signal,
+            onMatch: collectMatch,
+          }).catch(() => null);
+      if (listed) {
+        finalContradictions = listed.pairs;
+      }
+    })();
+
+    const allDone = Promise.allSettled([commitmentsTask, questionsTask, contradictionsTask]);
+    const deadlinePromise = new Promise<void>((resolve) => {
       timer = setTimeout(() => {
         controller.abort();
-        resolve(null);
-      }, Math.max(10, maxWaitMs));
-      timer.unref?.();
+        resolve();
+      }, maxWaitMs);
     });
-    return await Promise.race([work, timeoutPromise]);
-  } catch (err) {
-    log.debug(`recall: proactive signals surfacing failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+
+    await Promise.race([allDone, deadlinePromise]);
+    controller.abort();
+
+    const rawContradictions = finalContradictions ?? partialMatches;
+    const preloadedContradictions: ProactiveSignalInput[] = [];
+    for (const pair of rawContradictions) {
+      if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") continue;
+      preloadedContradictions.push({
+        id: pair.pairId,
+        kind: "contradiction",
+        text: pair.rationale || `Conflicting memories ${pair.memoryIds[0]} vs ${pair.memoryIds[1]}`,
+        score: pair.confidence,
+        context: `${pair.memoryIds[0]} vs ${pair.memoryIds[1]}`,
+        createdAt: pair.detectedAt,
+      });
+    }
+
+    const signals = collectProactiveSignals({
+      memoryDir: options.memoryDir,
+      namespace: options.namespace,
+      memories: commitmentMemories,
+      directCommitments,
+      preloadedContradictions,
+      questions: questionCandidates,
+      maxItems: DEFAULT_PROACTIVE_SURFACING_LIMIT,
+    });
+    return formatProactiveSignalsSection(signals);
+  } catch {
     return null;
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    if (timer) clearTimeout(timer);
   }
 }

@@ -372,40 +372,40 @@ test("maybeBuildProactiveSignalsSection preserves commitments and questions when
   }
 });
 
-test("maybeBuildProactiveSignalsSection skips contradiction read when little budget remains and preserves loaded signals", async () => {
+test("maybeBuildProactiveSignalsSection preserves loaded commitments when readQuestions stalls past deadline", async () => {
   clearProactiveCommitmentsCacheForTest();
-  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-tight-budget-"));
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-stalled-q-"));
   try {
-    let contraCalled = false;
-    let fakeNow = 1_000_000;
     // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
-    const cfg = { commitmentLedgerEnabled: false } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
     const section = await maybeBuildProactiveSignalsSection({
       enabled: true,
       config: cfg,
       memoryDir: dir,
       namespace: "default",
-      maxWaitMs: 60,
-      now: () => fakeNow,
-      readQuestions: async () => {
-        fakeNow += 55;
-        return [
-          {
-            id: "q-tight",
-            question: "Keep question visible when little budget remains?",
-            priority: 0.9,
-            resolved: false,
-            created: new Date().toISOString(),
+      maxWaitMs: 40,
+      readAllMemories: async () => [
+        {
+          path: path.join(dir, "commitments", "c-stalled-q.md"),
+          content: "Commitment must survive when question reader stalls.",
+          frontmatter: {
+            id: "c-stalled-q",
+            category: "commitment",
+            created: "2026-12-19T12:00:00.000Z",
+            updated: "2026-12-19T12:00:00.000Z",
+            source: "extraction",
+            confidence: 0.94,
+            confidenceTier: "explicit",
+            tags: [],
+            status: "active",
           },
-        ];
-      },
-      listContradictions: () => {
-        contraCalled = true;
-        return new Promise(() => {});
-      },
+        },
+      ],
+      readQuestions: () => new Promise(() => {}),
+      listContradictions: async () => ({ pairs: [] }),
     });
-    assert.equal(contraCalled, false, "contradiction read must be skipped when <= 10ms remain");
-    assert.ok(section && section.includes("Keep question visible when little budget remains?"));
+    assert.ok(section, "loaded commitment must survive stalled readQuestions");
+    assert.match(section, /Commitment must survive when question reader stalls/);
   } finally {
     clearProactiveCommitmentsCacheForTest();
     await rm(dir, { recursive: true, force: true });
