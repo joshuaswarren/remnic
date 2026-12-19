@@ -6,6 +6,7 @@ import {
   RemnicClient,
   RemnicHttpError,
   RemnicRequestAbortedError,
+  isDaemonUnreachableError,
   isTransientNetworkError,
   type McpTool,
   type ObserveMessage,
@@ -26,7 +27,7 @@ import {
 import { RecallTimeoutBreaker, isRecallTimeoutError } from "./recall-timeout-breaker.js";
 import { attachCodingContextSync, maybeSyncSessionCodingContext } from "./coding-context.js";
 import { createMcpRegistration } from "./mcp-registration.js";
-import { joinStartupProbe, runStartupProbeChain, settleWithinBudget, type DaemonHealthVerdict } from "./startup-probe.js";
+import { joinStartupProbe, probeDaemonHealth, runStartupProbeChain, settleWithinBudget, type DaemonHealthVerdict } from "./startup-probe.js";
 import type { PiSessionState } from "./session-state.js";
 import { classifyObserveFailure, ObserveOutbox } from "./outbox.js";
 import {
@@ -47,6 +48,7 @@ import {
   skipLiveObservedReplayMessages,
 } from "./observe-flow.js";
 export type { DaemonProbeResult } from "./status-label.js";
+export { isDaemonUnreachableError } from "./client.js";
 
 export type PiApi = {
   on(event: string, handler: (event: any, ctx: any) => unknown | Promise<unknown>): void;
@@ -980,37 +982,6 @@ function persistObservedState(pi: PiApi, observedHashes: Set<string>): void {
   });
 }
 
-/**
- * Probe the daemon and return the verdict plus the shared-breaker action the
- * startup chain must apply (under its own currency guard). This runs at
- * session_start regardless of `statusEnabled`: the breaker update is a
- * data-path concern (a down daemon must be marked unreachable so the namespace
- * preflight and every later hook fast-skip instead of each burning a full
- * request budget), independent of whether the status UI is shown.
- *
- * A 503 `not_ready` answer is NOT offline (issue #2215): the daemon responded — it is up and
- * serving recall via fallback retrieval while startup search warm-up is still
- * running — so it counts as reachable and renders as "starting" instead of
- * tripping the breaker or claiming the service is down.
- */
-async function probeDaemonHealth(
-  client: RemnicClient,
-  config: RemnicPiConfig,
-): Promise<DaemonHealthVerdict> {
-  try {
-    await client.live({ timeoutMs: config.startupRequestTimeoutMs });
-    return { result: "ready", breaker: "reachable" };
-  } catch (err) {
-    if (err instanceof RemnicHttpError && err.status === 503 && err.code === "not_ready") {
-      return { result: "starting", breaker: "reachable" };
-    }
-    // Startup just proved the daemon is unreachable, so trip the fast-skip
-    // breaker — otherwise the first live hook spends the full turn budget on a
-    // doomed request before the breaker would trip on its own.
-    return { result: "unreachable", breaker: isDaemonUnreachableError(err) ? "unreachable" : "none" };
-  }
-}
-
 function snapshotPiContext(ctx: any, options: PiContextSnapshotOptions = {}): PiContextSnapshot | null {
   const sessionKey = safeSessionKeyFromContext(ctx);
   if (!sessionKey) return null;
@@ -1134,23 +1105,6 @@ function trimContext(value: string, budget: number): string {
   if (value.length <= budget) return value;
   if (budget <= TRUNCATION_NOTICE.length) return TRUNCATION_NOTICE.slice(0, budget);
   return `${value.slice(0, budget - TRUNCATION_NOTICE.length)}${TRUNCATION_NOTICE}`;
-}
-
-export function isDaemonUnreachableError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (/Remnic request timed out/.test(err.message)) return true;
-  // Retry-budget exhaustion means transient failures ate the whole per-turn
-  // deadline inside requestWithRetry — the daemon is effectively unreachable
-  // for this turn, so trip the breaker and cool down instead of burning another
-  // full budget on the next hook (codex review). This error only arises from
-  // transient connection failures, never from a semantic HTTP response.
-  if (/Remnic request exceeded the \d+ms budget before retry/.test(err.message)) return true;
-  // Multi-chunk observe throws its own budget-exceeded message when the shared
-  // per-turn deadline is exhausted across chunks; that is also an effectively-
-  // unreachable condition for the turn, so trip the breaker and fast-skip
-  // subsequent turns instead of piling on more doomed chunked observes (cursor).
-  if (/Remnic observe exceeded the per-turn budget of \d+ms/.test(err.message)) return true;
-  return isTransientNetworkError(err);
 }
 
 function errorMessage(err: unknown): string {
