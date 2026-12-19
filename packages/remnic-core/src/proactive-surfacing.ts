@@ -13,7 +13,7 @@ import type { PluginConfig } from "./types.js";
  * Pure ranking/formatting plus a bounded, fail-open collector for recall.
  */
 
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { lstat, opendir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { listPairs, listPairsAsync } from "./contradiction/contradiction-review.js";
 import { parseFrontmatterFields, splitMarkdownFrontmatter } from "./review/frontmatter.js";
@@ -266,6 +266,8 @@ export function formatProactiveSignalsSection(
 
 const COMMITMENTS_CACHE_TTL_MS = 60_000;
 const MAX_COMMITMENT_FILES_SCANNED = 96;
+const MAX_COMMITMENT_DIRS_SCANNED = 64;
+const MAX_COMMITMENT_DIR_ENTRIES_INSPECTED = 2048;
 const MAX_ACTIVE_COMMITMENTS = 16;
 const MAX_COMMITMENT_CACHE_ENTRIES = 64;
 const DEFAULT_PROACTIVE_MAX_WAIT_MS = 150;
@@ -453,20 +455,37 @@ export async function readRecentCommitmentsFromDir(
       return [];
     }
 
-    let entries;
+    const insertNewestName = (bucket: string[], name: string, cap: number): void => {
+      let pos = bucket.length;
+      while (pos > 0 && name.localeCompare(bucket[pos - 1]!) > 0) {
+        pos -= 1;
+      }
+      if (pos >= cap) return;
+      bucket.splice(pos, 0, name);
+      if (bucket.length > cap) bucket.pop();
+    };
+
+    const dirs: string[] = [];
+    const topFiles: string[] = [];
     try {
-      entries = await readdir(commitmentsRoot, { withFileTypes: true });
+      const rootHandle = await opendir(commitmentsRoot);
+      let inspected = 0;
+      for await (const e of rootHandle) {
+        inspected += 1;
+        if (inspected % 64 === 0) {
+          await new Promise<void>((r) => setImmediate(r));
+        }
+        if (e.isSymbolicLink()) continue;
+        if (e.isDirectory()) {
+          insertNewestName(dirs, e.name, MAX_COMMITMENT_DIRS_SCANNED);
+        } else if (e.isFile() && e.name.endsWith(".md")) {
+          insertNewestName(topFiles, e.name, MAX_COMMITMENT_FILES_SCANNED);
+        }
+        if (inspected >= MAX_COMMITMENT_DIR_ENTRIES_INSPECTED) break;
+      }
     } catch {
       return [];
     }
-    const dirs = entries
-      .filter((e) => e.isDirectory() && !e.isSymbolicLink())
-      .map((e) => e.name)
-      .sort((a, b) => b.localeCompare(a));
-    const topFiles = entries
-      .filter((e) => e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".md"))
-      .map((e) => e.name)
-      .sort((a, b) => b.localeCompare(a));
 
     const pushTopCommitment = (candidate: ProactiveSignalInput): void => {
       for (const listener of listeners) listener(candidate);
@@ -529,20 +548,33 @@ export async function readRecentCommitmentsFromDir(
       if (parsed) pushTopCommitment(parsed);
     };
 
+    let dirsVisited = 0;
     for (const dirName of dirs) {
-      if (scanned >= MAX_COMMITMENT_FILES_SCANNED) {
+      if (scanned >= MAX_COMMITMENT_FILES_SCANNED || dirsVisited >= MAX_COMMITMENT_DIRS_SCANNED) {
         break;
       }
+      dirsVisited += 1;
       const subDir = path.resolve(commitmentsRoot, dirName);
       if (!subDir.startsWith(rootPrefix)) continue;
-      const subEntries = await readdir(subDir, { withFileTypes: true }).catch((err) => {
+      const mdFiles: string[] = [];
+      const remaining = MAX_COMMITMENT_FILES_SCANNED - scanned;
+      try {
+        const subHandle = await opendir(subDir);
+        let subInspected = 0;
+        for await (const e of subHandle) {
+          subInspected += 1;
+          if (subInspected % 64 === 0) {
+            await new Promise<void>((r) => setImmediate(r));
+          }
+          if (e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".md")) {
+            insertNewestName(mdFiles, e.name, remaining);
+          }
+          if (subInspected >= MAX_COMMITMENT_DIR_ENTRIES_INSPECTED) break;
+        }
+      } catch (err) {
         if (!(err instanceof Error && hasEnoentErrorCode(err))) hadIoError = true;
-        return [];
-      });
-      const mdFiles = subEntries
-        .filter((e) => e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".md"))
-        .map((e) => e.name)
-        .sort((a, b) => b.localeCompare(a));
+        continue;
+      }
       for (const f of mdFiles) {
         await scanFile(f, path.join(subDir, f));
         if (scanned >= MAX_COMMITMENT_FILES_SCANNED) {
