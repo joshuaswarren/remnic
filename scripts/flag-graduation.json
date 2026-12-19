@@ -901,6 +901,12 @@
       "addedIn": "10.1.0",
       "issue": 3840,
       "graduationCriterion": "deepRecall.scoringMode=ttc beats the baseline on multi-hop deep-recall bench cases (e.g. locomo multi-hop) with no regression on single-hop suites across 2 consecutive stable releases, and no open `regression` issue names the flag."
+    },
+    {
+      "flag": "questionLifecycle",
+      "addedIn": "10.1.0",
+      "issue": 3847,
+      "graduationCriterion": "A 14-day soak on a store with an existing question backlog keeps the open set at or under maxOpen, a sampled review of 50 archived answered questions finds at most 2 that are still open, and no open `regression` issue names the flag."
     }
   ]
 }
