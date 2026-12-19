@@ -53,16 +53,17 @@ export async function readRuleMemoriesFast(
       : Number.POSITIVE_INFINITY;
   const version = storage.getMemoryCorpusVersion();
   const cacheEnabled = storage.isHotCacheEnabled();
-  const cacheKey = `${storage.dir}::${storage.hotCacheKeyId()}`;
+  const boundTag = Number.isFinite(maxFiles) ? String(maxFiles) : "all";
+  const cacheKey = `${storage.dir}::${storage.hotCacheKeyId()}::${boundTag}`;
   if (cacheEnabled) {
     const cached = instantRulesDirCache.get(cacheKey);
     if (
       cached &&
       cached.version === version &&
-      cached.maxFiles >= maxFiles &&
+      cached.maxFiles === maxFiles &&
       Date.now() - cached.fetchedAtMs < INSTANT_RULES_CACHE_TTL_MS
     ) {
-      return Number.isFinite(maxFiles) ? cached.rules.slice(0, maxFiles) : cached.rules;
+      return cached.rules;
     }
   }
 

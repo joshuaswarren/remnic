@@ -381,6 +381,7 @@ export async function readRecentCommitmentsFromDir(
   nowMs: number = Date.now(),
   signal?: AbortSignal,
   corpusVersion?: number,
+  readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null>,
 ): Promise<ProactiveSignalInput[]> {
   if (signal?.aborted) return [];
   const cached = commitmentsCache.get(memoryDir);
@@ -431,6 +432,26 @@ export async function readRecentCommitmentsFromDir(
       const resolved = path.resolve(fullPath);
       if (!resolved.startsWith(rootPrefix)) return;
       scanned += 1;
+      if (readMemoryByPath) {
+        const mem = await readMemoryByPath(resolved).catch(() => null);
+        if (!mem) return;
+        const status = (mem.frontmatter.status ?? "").toLowerCase();
+        if (status && status !== "active") return;
+        const body = mem.content.trim();
+        if (!body) return;
+        const confidence =
+          mem.frontmatter.confidence !== undefined && Number.isFinite(mem.frontmatter.confidence)
+            ? mem.frontmatter.confidence
+            : 0.85;
+        items.push({
+          id: mem.frontmatter.id || name.replace(/\.md$/i, ""),
+          kind: "commitment",
+          text: body,
+          score: confidence,
+          createdAt: mem.frontmatter.updated || mem.frontmatter.created || undefined,
+        });
+        return;
+      }
       const content = await readFile(resolved, "utf8").catch(() => "");
       if (!content) return;
       const parsed = parseCommitmentMarkdown(name, content);
@@ -490,7 +511,7 @@ export interface MaybeBuildProactiveSignalsOptions {
   config: PluginConfig;
   memoryDir: string;
   memoryDirs?: readonly string[];
-  memoryDirSources?: ReadonlyArray<{ dir: string; corpusVersion?: number }>;
+  memoryDirSources?: ReadonlyArray<{ dir: string; corpusVersion?: number; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }>;
   corpusVersion?: number;
   namespace?: string;
   readAllMemories?: () => Promise<MemoryFile[]>;
@@ -516,7 +537,7 @@ export async function maybeBuildProactiveSignalsSection(
         if (options.readAllMemories) {
           commitmentMemories = await options.readAllMemories().catch(() => []);
         } else {
-          const sources: Array<{ dir: string; corpusVersion?: number }> = [];
+          const sources: Array<{ dir: string; corpusVersion?: number; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }> = [];
           const seenDirs = new Set<string>();
           if (options.memoryDirSources && options.memoryDirSources.length > 0) {
             for (const src of options.memoryDirSources) {
@@ -545,6 +566,7 @@ export async function maybeBuildProactiveSignalsSection(
                 Date.now(),
                 controller.signal,
                 src.corpusVersion,
+                src.readMemoryByPath,
               ).catch(() => []),
             ),
           );
