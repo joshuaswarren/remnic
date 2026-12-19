@@ -1869,8 +1869,7 @@
               "queue",
               "auto"
             ],
-            "description": "Implicit capture mode. Default auto; set off to disable.",
-            "default": "auto"
+            "description": "Implicit capture mode. Inherits correctionCaptureMode (default auto); set off to disable."
           },
           "confidenceFloor": {
             "type": "number",

@@ -30,7 +30,7 @@ The contradiction scan closes this gap by:
 
 | Property | Default | Description |
 |----------|---------|-------------|
-| `enabled` | `true` | Master switch for the nightly cron (enabled by default; set `false` to disable). |
+| `enabled` | `true` | Master switch for contradiction scanning (enabled by default; set `false` to stop future scans — also disable any previously registered review cron job). |
 | `similarityFloor` | `0.82` | Embedding cosine similarity threshold for candidate pair generation |
 | `topicOverlapFloor` | `0.4` | Minimum Jaccard overlap of topic tokens for unstructured pairs |
 | `maxPairsPerRun` | `500` | Cap on pairs evaluated per cron run |
