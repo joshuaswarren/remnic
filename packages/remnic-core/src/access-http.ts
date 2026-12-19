@@ -3238,6 +3238,8 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       CODEGRAPH_WRITE_TOOLS.has(toolName) ||
       (isCodegraphManageAdr && (toolArgsSubcommand === "record" || toolArgsSubcommand === "supersede"));
     const supportPassportQuotaLimitedWrite = this.isSupportPassportQuotaLimitedWriteTool(toolName);
+    const mcpFullRecallInvalidate =
+      toolName === "engram.memory_store" || toolName === "remnic.memory_store";
     const isMcpWrite =
       request.method === "tools/call" &&
       (
@@ -3298,7 +3300,8 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
             writeRateLimitRecorded = true;
             supportPassportQuota?.commit();
             supportPassportQuota = undefined;
-            this.recallFastPath.invalidate();
+            this.recallFastPath.invalidatePreservingStableDegraded();
+            if (mcpFullRecallInvalidate) this.recallFastPath.invalidate();
           }
       : undefined;
     if (isMcpWrite && !observeSelfEnforcesQuota) {
@@ -3384,9 +3387,11 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         if (supportPassportQuota) {
           supportPassportQuota.commit();
           supportPassportQuota = undefined;
-          this.recallFastPath.invalidate();
+          this.recallFastPath.invalidatePreservingStableDegraded();
+          if (mcpFullRecallInvalidate) this.recallFastPath.invalidate();
         } else {
           this.recordWriteRateLimitHit(req);
+          if (mcpFullRecallInvalidate) this.recallFastPath.invalidate();
         }
         writeRateLimitRecorded = true;
       }
