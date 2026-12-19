@@ -178,6 +178,33 @@ export async function recallWithOptionalFastPath(options: {
   return { hit: false, result };
 }
 
+export async function respondAccessRecallWithFastPath(params: {
+  recallFastPath: RecallFastPath;
+  service: EngramAccessService;
+  body: RecallRequest;
+  recallEnvelope: RecallRequest;
+  principal: string | undefined;
+  connector: string | undefined;
+  namespacesEnabled: boolean;
+  res: { setHeader(name: string, value: string): void };
+  respondJson: (res: { setHeader(name: string, value: string): void }, status: number, payload: unknown) => void;
+  runRecall: () => Promise<EngramAccessRecallResponse>;
+}): Promise<void> {
+  const { hit, result } = await recallWithOptionalFastPath({
+    recallFastPath: params.recallFastPath,
+    service: params.service,
+    body: params.body,
+    recallEnvelope: params.recallEnvelope,
+    principal: params.principal,
+    connector: params.connector,
+    namespacesEnabled: params.namespacesEnabled,
+    startedAtMs: Date.now(),
+    runRecall: params.runRecall,
+  });
+  setRecallFastPathResponseHeader(params.res, hit);
+  params.respondJson(params.res, 200, result);
+}
+
 /**
  * Cache-key envelope: drop per-request noise that does not change recall
  * memory selection for the common chunk/section path (#14083 / #3836).
@@ -307,4 +334,35 @@ export class RecallFastPath {
   clear(): void {
     this.cache.clear();
   }
+
+  invalidateAfterWrite(mode: "selective" | "full" | "none" = "selective"): void {
+    applyRecallFastPathWriteInvalidation(this, mode);
+  }
+
+  invalidateForMcpTool(toolName: string): void {
+    applyRecallFastPathWriteInvalidation(this, recallFastPathInvalidateModeForMcpTool(toolName));
+  }
+
+  mcpWriteInvalidateMode(toolName: string): "full" | "selective" {
+    return recallFastPathInvalidateModeForMcpTool(toolName);
+  }
+}
+
+export function applyRecallFastPathWriteInvalidation(
+  recallFastPath: RecallFastPath,
+  mode: "selective" | "full" | "none" = "selective",
+): void {
+  if (mode === "selective") recallFastPath.invalidatePreservingStableDegraded();
+  else if (mode === "full") recallFastPath.invalidate();
+}
+
+export function recallFastPathInvalidateModeForMcpTool(toolName: string): "full" | "selective" {
+  return toolName === "engram.memory_store" || toolName === "remnic.memory_store" ? "full" : "selective";
+}
+
+export function setRecallFastPathResponseHeader(
+  res: { setHeader(name: string, value: string): void },
+  hit: boolean,
+): void {
+  res.setHeader("x-engram-recall-fast-path", hit ? "hit" : "miss");
 }

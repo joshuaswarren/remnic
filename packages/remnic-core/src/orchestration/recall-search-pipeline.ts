@@ -72,18 +72,10 @@ import {
 } from "../orchestrator.js";
 import { isActivityDigestPath } from "./orchestrator-helpers.js";
 import { runInQmdSearchCacheRecallScope } from "../memory-cache.js";
-import { withTimeoutSignal } from "../search/abort.js";
-/** Per-daemon-call ceiling during recall enrichment (#3836 / check 232). */
-export function recallQmdFetchExecutionSignal(
-  config: { recallQmdFetchDeadlineMs?: number },
-  parent?: AbortSignal,
-): AbortSignal | undefined {
-  const cap = config.recallQmdFetchDeadlineMs ?? 2_000;
-  if (cap <= 0) return parent;
-  const bounded = Math.max(500, Math.min(10_000, Math.floor(cap)));
-  if (parent === undefined) return AbortSignal.timeout(bounded);
-  return withTimeoutSignal(parent, bounded);
-}
+import {
+  recallQmdFetchExecutionSignal,
+  resolveRecallQmdSupportedSearchOptions,
+} from "./recall-qmd-fetch-signal.js";
 import { isGenericRecallExcludedPath, isTopLevelArchivePath } from "./generic-recall-paths.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 
@@ -338,19 +330,10 @@ export class RecallSearchPipelineCoordinator {
     let lastHybridTopUpSkippedReason: string | undefined;
     const backendHonorsQmdSearchSignals =
       (this.deps.config.searchBackend ?? "qmd") === "qmd";
-    const resolvedSearchOptions = (() => {
-      const resolver = (
-        this.deps.qmd as {
-          resolveSupportedSearchOptions?: (
-            options?: SearchQueryOptions,
-          ) => SearchQueryOptions | undefined;
-        }
-      ).resolveSupportedSearchOptions;
-      if (typeof resolver === "function") {
-        return resolver.call(this.deps.qmd, options.searchOptions);
-      }
-      return options.searchOptions;
-    })();
+    const resolvedSearchOptions = resolveRecallQmdSupportedSearchOptions(
+      this.deps.qmd,
+      options.searchOptions,
+    );
     const primarySearchOptions = backendHonorsQmdSearchSignals
       ? resolvedSearchOptions
       : options.searchOptions;

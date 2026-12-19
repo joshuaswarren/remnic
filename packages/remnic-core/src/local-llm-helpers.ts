@@ -397,6 +397,68 @@ export function localLlmBackendPoolExpiredAtMs(now: number, chatUrl: string, ope
   return null;
 }
 
+export const LOCAL_LLM_CIRCUIT_OPEN_LOG_INTERVAL_MS = 60_000;
+
+export type LocalLlmPoolGateOutcome = { kind: "expiry-seen" } | { kind: "tripped" };
+
+export function applyLocalLlmPoolGateBeforeHealthCheck(
+  gate: LocalLlmPoolGateOutcome | null,
+  state: { isAvailable: boolean | null; lastHealthCheck: number },
+): boolean {
+  if (gate?.kind === "expiry-seen") {
+    state.isAvailable = null;
+    state.lastHealthCheck = 0;
+    return true;
+  }
+  if (gate?.kind === "tripped") {
+    state.isAvailable = false;
+    state.lastHealthCheck = 0;
+    return false;
+  }
+  return true;
+}
+
+/** Model-scoped pool expiry + circuit gate for LocalLlmClient.checkAvailability (#3836). */
+export function runLocalLlmBackendPoolGate(params: {
+  now: number;
+  chatUrl: string;
+  operation?: string;
+  model?: string;
+  poolExpirySeenMs: Map<string, number>;
+  poolCircuitOpenLoggedMs: Map<string, number>;
+}): LocalLlmPoolGateOutcome | null {
+  const { now, chatUrl, operation, model, poolExpirySeenMs, poolCircuitOpenLoggedMs } = params;
+  const poolOperation = operation ?? "unspecified";
+  const poolKeys = [
+    formatLocalLlmPoolKey(chatUrl, poolOperation),
+    ...(model ? [formatLocalLlmPoolKey(chatUrl, poolOperation, model)] : []),
+  ];
+  let sawExpiry = false;
+  for (const poolKey of poolKeys) {
+    const poolModel = poolKey.includes("|model=") ? model : undefined;
+    const expiredAtMs = localLlmBackendPoolExpiredAtMs(now, chatUrl, poolOperation, poolModel);
+    if (expiredAtMs !== null && expiredAtMs > (poolExpirySeenMs.get(poolKey) ?? 0)) {
+      poolExpirySeenMs.set(poolKey, expiredAtMs);
+      sawExpiry = true;
+    }
+  }
+  if (sawExpiry) return { kind: "expiry-seen" };
+  const globalTripped = getLocalLlmTrippedBackendPoolState(now, chatUrl, poolOperation);
+  const modelTripped =
+    model ? getLocalLlmTrippedBackendPoolState(now, chatUrl, poolOperation, model) : null;
+  const trippedState = globalTripped ?? modelTripped;
+  if (!trippedState) return null;
+  const logPoolKey = globalTripped ? poolKeys[0] : (poolKeys[1] ?? poolKeys[0]);
+  const lastLogged = poolCircuitOpenLoggedMs.get(logPoolKey) ?? 0;
+  if (now - lastLogged >= LOCAL_LLM_CIRCUIT_OPEN_LOG_INTERVAL_MS) {
+    poolCircuitOpenLoggedMs.set(logPoolKey, now);
+    log.info(
+      `local LLM availability: backend circuit open for ${Math.max(0, trippedState.untilMs - now)}ms (${trippedState.reason}) op=${poolOperation}`,
+    );
+  }
+  return { kind: "tripped" };
+}
+
 export function markLocalLlmBackendPoolUnavailable(
   reason: string,
   durationMs: number,

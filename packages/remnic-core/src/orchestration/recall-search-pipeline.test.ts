@@ -7,9 +7,9 @@ import test from "node:test";
 import { parseConfig } from "../config.js";
 import {
   RecallSearchPipelineCoordinator,
-  recallQmdFetchExecutionSignal,
 } from "./recall-search-pipeline.js";
 import type { RecallSearchPipelineDeps } from "./recall-search-pipeline.js";
+import { recallQmdFetchExecutionSignal } from "./recall-qmd-fetch-signal.js";
 import type { MemoryFile, QmdSearchResult } from "../types.js";
 import type { StorageManager } from "../index.js";
 import type { QueryAwarePrefilter } from "../orchestrator.js";

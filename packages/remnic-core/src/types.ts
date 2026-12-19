@@ -1940,17 +1940,12 @@ export interface PluginConfig
   entityRetrievalMaxRelatedEntities: number;
   entityRetrievalRecentTurns: number;
   entitySchemas?: Record<string, EntitySchemaDefinition>;
-  // Recall assembly controls
   recallBudgetChars: number;
   /** Maximum fraction of the total recall budget that the behavioral profile may consume. */
   recallProfileMaxRatio: number;
   recallOuterTimeoutMs: number;
   recallCoreDeadlineMs: number;
   recallEnrichmentDeadlineMs: number;
-  /**
-   * Per-daemon-call ceiling for QMD fetch legs during recall enrichment
-   * (#3836). Fail-open to subprocess / cached / core memories when exceeded.
-   */
   recallQmdFetchDeadlineMs: number;
   recallPipeline: RecallSectionConfig[];
   /** Apply Maximal Marginal Relevance to the final recall selection per-section. */
