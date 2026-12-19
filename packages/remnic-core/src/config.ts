@@ -135,6 +135,16 @@ function parseBoundedIntegerMs(
   return Math.min(max, Math.max(min, Math.floor(coerced)));
 }
 
+/** Recall-scoped QMD daemon fetch ceiling (#3836). `0` disables the cap. */
+function parseRecallQmdFetchDeadlineMs(value: unknown): number {
+  if (value === undefined || value === null) return 2_000;
+  const coerced = coerceNumber(value);
+  if (coerced === undefined) return 2_000;
+  const ms = Math.floor(coerced);
+  if (ms <= 0) return 0;
+  return Math.min(10_000, Math.max(500, ms));
+}
+
 // A gateway model string must be "provider/model" — at least one "/" with a
 // non-empty provider segment and a non-empty model segment. This mirrors
 // FallbackLlmClient.parseModelString (which requires >= 2 slash-parts), so a

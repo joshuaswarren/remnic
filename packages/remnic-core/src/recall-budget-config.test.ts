@@ -65,6 +65,10 @@ test("parseConfig respects explicit recall timeout and qmd recall cache settings
   assert.equal(config.qmdRecallCacheMaxEntries, 32);
 });
 
+test("parseConfig allows zero recallQmdFetchDeadlineMs to disable the fetch cap", () => {
+  assert.equal(parseConfig({ recallQmdFetchDeadlineMs: 0 }).recallQmdFetchDeadlineMs, 0);
+});
+
 test("parseConfig preserves zero qmd recall cache entries to disable caching", () => {
   const config = parseConfig({
     qmdRecallCacheMaxEntries: 0,
