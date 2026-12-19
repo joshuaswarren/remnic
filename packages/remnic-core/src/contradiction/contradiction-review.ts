@@ -456,6 +456,7 @@ interface InFlightContradictionQueueScan {
   result: ContradictionPair[];
 }
 
+const MAX_ASYNC_CONTRADICTION_FILES_SCANNED = 256;
 const inFlightContradictionQueueScans = new Map<string, InFlightContradictionQueueScan>();
 
 function matchesContradictionListFilter(
@@ -517,16 +518,11 @@ function awaitContradictionQueueScan(
   onMatch?: (pair: ContradictionPair) => void,
 ): Promise<ContradictionListResult> {
   if (onMatch && !signal?.aborted) {
-    // Bound synchronous replay so a joining caller on a large stalled queue never
-    // walks an unbounded prefix on the recall deadline path.
-    const maxReplayInspect = 256;
-    let inspected = 0;
-    let replayed = 0;
+    // scan.rawPairs is strictly bounded by MAX_ASYNC_CONTRADICTION_FILES_SCANNED (256),
+    // so replaying every loaded pair is O(1) bounded and never drops a matching pair.
     for (const pair of scan.rawPairs) {
-      if (inspected >= maxReplayInspect || replayed >= limit || signal?.aborted) break;
-      inspected += 1;
+      if (signal?.aborted) break;
       if (matchesContradictionListFilter(pair, filter, namespace, includeUnscopedForNamespace)) {
-        replayed += 1;
         onMatch(pair);
       }
     }
@@ -658,8 +654,13 @@ export async function listPairsAsync(
     const entries = await fs.promises.readdir(dir).catch(() => null);
     if (!entries) return [];
 
+    // Cap async recall queue scans at MAX_ASYNC_CONTRADICTION_FILES_SCANNED so both
+    // disk I/O and downstream replay/filter/sort work stay strictly O(1) bounded.
+    let scanned = 0;
     for (const entry of entries) {
+      if (scanned >= MAX_ASYNC_CONTRADICTION_FILES_SCANNED) break;
       if (!entry.endsWith(".json")) continue;
+      scanned += 1;
       try {
         const filePath = path.join(dir, entry);
         if (!isSafeReviewJsonFile(memoryDir, filePath)) continue;
