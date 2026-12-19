@@ -168,11 +168,16 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   const prefilter = resolveIndexingCapabilities(config).queryAwareIndexing
     ? await deps.buildQueryAwarePrefilter(retrievalQuery, recallNamespaces) : undefined;
   if (prefilter?.candidatePaths?.size === 0) return { rows: [], source: "local_lexical" };
+  // The cache stores admitted rows, so a request's admission context must be
+  // part of the key — re-admission can only drop rows, never restore the ones
+  // a different asOf/stateView/connector would have kept.
   const key = buildQmdRecallCacheKey({
     query: retrievalQuery, namespaces: recallNamespaces, recallMode, maxResults: qmdFetchLimit,
     memoryDir: config.memoryDir, searchOptions: qmdSearchOptions,
     searchStrategy: config.qmdSearchStrategy, subprocessStrategy: config.qmdSubprocessStrategy,
     collection: "interactive",
+    asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive,
+    requestingConnector: options.sourceConnector,
   });
   const cached = getCachedQmdRecall<QmdSearchResult[]>(key, {
     freshTtlMs: config.qmdRecallCacheTtlMs, staleTtlMs: config.qmdRecallCacheStaleTtlMs,
@@ -189,9 +194,13 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
       qmd.dispose();
     }
   }
+  // A full result may still fail the confidence gate downstream; only cancel
+  // the sibling search when enough admitted rows can pass it.
+  const passesGate = (admitted: QmdSearchResult[]) => !plan.caps.recallConfidenceGate
+    || admitted.some(row => row.score >= deps.config.recallConfidenceGateThreshold);
   const fallback = localCandidates(deps, plan, prefilter, local.signal).then(async current => {
     const admitted = await admitInteractiveRows(deps, plan, current.rows, local.signal);
-    if (admitted.length >= plan.recallResultLimit) qmd.cancel();
+    if (admitted.length >= plan.recallResultLimit && passesGate(admitted)) qmd.cancel();
     return { rows: admitted, source: current.source };
   }).finally(local.dispose)
     // Early returns leave `fallback` un-awaited; it must never reject in
@@ -212,7 +221,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
         },
       ), qmd.signal);
       const admitted = await admitInteractiveRows(deps, plan, rows, qmd.signal);
-      if (admitted.length >= plan.recallResultLimit) {
+      if (admitted.length >= plan.recallResultLimit && passesGate(admitted)) {
         local.cancel();
         if (!failures.length) setCachedQmdRecall(key, admitted, { maxEntries: config.qmdRecallCacheMaxEntries });
         return { rows: admitted, source: "hot_qmd" };
