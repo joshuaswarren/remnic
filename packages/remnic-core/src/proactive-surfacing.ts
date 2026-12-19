@@ -317,7 +317,7 @@ function parseCommitmentMarkdown(fileName: string, raw: string): ProactiveSignal
   if (!body) return null;
 
   const fields = parseFrontmatterFields(normalized);
-  const category = unquoteYamlScalar(fields.category).toLowerCase();
+  const category = unquoteYamlScalar(fields.category);
   if (category !== "commitment") return null;
   const status = unquoteYamlScalar(fields.status).toLowerCase();
   if (status && status !== "active") return null;
@@ -599,12 +599,23 @@ export async function maybeBuildProactiveSignalsSection(
         ? await options.readQuestions().catch(() => [])
         : [];
       if (controller.signal.aborted || Date.now() >= deadlineMs) return null;
+      const contraController = new AbortController();
+      const remainingForContra = Math.max(10, Math.min(Math.floor(maxWaitMs / 2), deadlineMs - Date.now() - 5));
+      const contraTimer = setTimeout(() => contraController.abort(), remainingForContra);
+      const onParentAbort = () => contraController.abort();
+      controller.signal.addEventListener("abort", onParentAbort, { once: true });
       const listed = await listPairsAsync(options.memoryDir, {
         filter: "unresolved",
         namespace: options.namespace,
-        signal: controller.signal,
-      }).catch(() => ({ pairs: [], total: 0, durationMs: 0 }));
-      if (controller.signal.aborted || Date.now() >= deadlineMs) return null;
+        limit: 16,
+        maxFiles: 96,
+        signal: contraController.signal,
+      })
+        .catch(() => ({ pairs: [], total: 0, durationMs: 0 }))
+        .finally(() => {
+          clearTimeout(contraTimer);
+          controller.signal.removeEventListener("abort", onParentAbort);
+        });
       const preloadedContradictions: ProactiveSignalInput[] = [];
       for (const pair of listed.pairs) {
         if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") continue;

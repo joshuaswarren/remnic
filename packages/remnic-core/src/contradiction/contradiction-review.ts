@@ -455,6 +455,7 @@ export async function listPairsAsync(
     namespace?: string;
     includeUnscopedForNamespace?: boolean;
     limit?: number;
+    maxFiles?: number;
     signal?: AbortSignal;
   },
 ): Promise<ContradictionListResult> {
@@ -465,6 +466,7 @@ export async function listPairsAsync(
     namespace,
     includeUnscopedForNamespace = false,
     limit = 50,
+    maxFiles,
     signal,
   } = options ?? {};
   const matchingPairs: ContradictionPair[] = [];
@@ -478,9 +480,12 @@ export async function listPairsAsync(
     return { pairs: [], total: 0, durationMs: Date.now() - startTime };
   }
 
+  let scanned = 0;
   for (const entry of entries) {
     if (signal?.aborted) break;
     if (!entry.endsWith(".json")) continue;
+    if (maxFiles !== undefined && scanned >= maxFiles) break;
+    scanned += 1;
     try {
       const filePath = path.join(dir, entry);
       if (!isSafeReviewJsonFile(memoryDir, filePath)) continue;
