@@ -17,6 +17,7 @@
  *     `lifecycleState: "active"`, and invalidates the memory/rule cache.
  *   - Zero history deletion: superseded or corrected memories stay intact.
  */
+import { getCachedRuleMemories, setCachedRuleMemories } from "../memory-cache.js";
 import { composeMemoryEnvelope } from "../write-envelope.js";
 import { log } from "../logger.js";
 import { countRecallTokenOverlap, normalizeRecallTokens } from "../recall-tokenization.js";
@@ -82,7 +83,7 @@ export interface PromoteInstantRuleResult {
 }
 
 const MIN_RULE_CHARS = 12;
-const MAX_RULE_CHARS = 240;
+const MAX_RULE_CHARS = 480;
 const DUPLICATE_TOKEN_JACCARD_FLOOR = 0.85;
 
 // Anti-fixture guards mirroring passive-correction-detector.ts.
@@ -157,7 +158,7 @@ function stripLeadingFiller(value: string): string {
 function formatRuleSentence(raw: string): string {
   const cleaned = normalizeWhitespace(raw)
     .replace(/^[-*•]\s*/, "")
-    .replace(/\s+([.,!?;:])/g, "$1")
+    .replace(/ ([.,!?;:])/g, "$1")
     .trim();
   const bounded =
     cleaned.length > MAX_RULE_CHARS
@@ -230,6 +231,8 @@ export function extractBehavioralRuleCandidate(
 
   // 2. For explicit failure outcomes, negative feedback notes, or already-detected
   //    corrections with actionable polarity, promote directly as a behavioral rule.
+  const ACTIONABLE_RULE_CUE_RE =
+    /\b(?:always|never|use|avoid|check|run|verify|keep|ensure|prefer|stop|don'?t|do\s+not|must|should|instead\s+of|before|after|remember|make\s+sure|require|skip|route|pin)\b/i;
   if (
     kind === "outcome" ||
     kind === "feedback" ||
@@ -239,6 +242,9 @@ export function extractBehavioralRuleCandidate(
     const body = stripLeadingFiller(raw);
     if (body.length < MIN_RULE_CHARS) return null;
     if (/^\s*(?:what|why|how|when|where|who|is|are|can|could|should|do|does|did)\b/i.test(body) && body.endsWith("?")) {
+      return null;
+    }
+    if ((kind === "outcome" || kind === "feedback") && !ACTIONABLE_RULE_CUE_RE.test(body)) {
       return null;
     }
     const ruleText = formatRuleSentence(body);
@@ -348,8 +354,17 @@ export async function promoteInstantBehavioralRule(
     };
   }
 
-  const allMemories = await storage.readAllMemories();
-  const existing = findMatchingActiveRule(allMemories, candidate);
+  const version = storage.getMemoryCorpusVersion();
+  const cacheEnabled = storage.isHotCacheEnabled();
+  const keyId = storage.hotCacheKeyId();
+  let cachedRules = cacheEnabled
+    ? getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs())
+    : null;
+  if (!cachedRules) {
+    const allMems = await storage.readAllMemories();
+    cachedRules = setCachedRuleMemories(storage.dir, allMems, version, cacheEnabled, keyId);
+  }
+  const existing = findMatchingActiveRule(cachedRules.all, candidate);
   const nowIso = new Date().toISOString();
 
   if (existing) {

@@ -4921,7 +4921,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     }
     if (!resolveRecallEnhancementCapabilities(this.orchestrator.config).feedback) {
       const disabledResult: MemoryFeedbackResponse = {
-        recorded: promotedRuleId !== undefined,
+        recorded: false,
         enabled: false,
         reason: "Feedback is disabled. Enable `feedbackEnabled: true` in the Engram config to store feedback.",
       };

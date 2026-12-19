@@ -145,6 +145,15 @@ test("extractBehavioralRuleCandidate promotes failure outcome lessons and negati
   assert.equal(fromOutcome.originKind, "outcome");
   assert.ok(fromOutcome.tags.includes("origin:outcome"));
 
+  assert.equal(
+    extractBehavioralRuleCandidate({
+      text: "HTTP 502 upstream gateway error on port 4399",
+      kind: "outcome",
+    }),
+    null,
+    "bare error string without actionable directive must not promote as a standing rule",
+  );
+
   const fromFeedback = extractBehavioralRuleCandidate({
     text: "Check PR #3846 formatting with biome before pushing.",
     kind: "feedback",
