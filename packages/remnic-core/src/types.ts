@@ -1947,6 +1947,11 @@ export interface PluginConfig
   recallOuterTimeoutMs: number;
   recallCoreDeadlineMs: number;
   recallEnrichmentDeadlineMs: number;
+  /**
+   * Per-daemon-call ceiling for QMD fetch legs during recall enrichment
+   * (#3836). Fail-open to subprocess / cached / core memories when exceeded.
+   */
+  recallQmdFetchDeadlineMs: number;
   recallPipeline: RecallSectionConfig[];
   /** Apply Maximal Marginal Relevance to the final recall selection per-section. */
   recallMmrEnabled: boolean;

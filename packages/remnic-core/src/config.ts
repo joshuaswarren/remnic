@@ -3084,6 +3084,10 @@ export function parseConfig(
       typeof cfg.recallEnrichmentDeadlineMs === "number"
         ? Math.max(0, Math.floor(cfg.recallEnrichmentDeadlineMs))
         : 60_000,
+    recallQmdFetchDeadlineMs:
+      typeof cfg.recallQmdFetchDeadlineMs === "number"
+        ? Math.max(500, Math.min(10_000, Math.floor(cfg.recallQmdFetchDeadlineMs)))
+        : 2_000,
     recallPipeline: recallPipelineConfig.pipeline,
     recallMmrEnabled: cfg.recallMmrEnabled !== false,
     recallMmrLambda:

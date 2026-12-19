@@ -72,6 +72,20 @@ import {
 } from "../orchestrator.js";
 import { isActivityDigestPath } from "./orchestrator-helpers.js";
 import { runInQmdSearchCacheRecallScope } from "../memory-cache.js";
+import { withTimeoutSignal } from "../search/abort.js";
+import type { EngramConfig } from "../types.js";
+
+/** Per-daemon-call ceiling during recall enrichment (#3836 / check 232). */
+export function recallQmdFetchExecutionSignal(
+  config: Pick<EngramConfig, "recallQmdFetchDeadlineMs">,
+  parent?: AbortSignal,
+): AbortSignal | undefined {
+  const cap = config.recallQmdFetchDeadlineMs ?? 2_000;
+  if (cap <= 0) return parent;
+  const bounded = Math.max(500, Math.min(10_000, Math.floor(cap)));
+  if (parent === undefined) return AbortSignal.timeout(bounded);
+  return withTimeoutSignal(parent, bounded);
+}
 import { isGenericRecallExcludedPath, isTopLevelArchivePath } from "./generic-recall-paths.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 
@@ -317,6 +331,7 @@ export class RecallSearchPipelineCoordinator {
     );
     const qmdRecallBudgetMs = this.deps.config.recallEnrichmentDeadlineMs ?? 60_000;
     const qmdRecallBudgetEnabled = qmdRecallBudgetMs > 0;
+    const qmdFetchSignal = recallQmdFetchExecutionSignal(this.deps.config, options.abortSignal);
     const startedAtMs = Date.now();
     return runInQmdSearchCacheRecallScope(qmdRecallBudgetMs, async () => {
     let lastPrimaryResultCount = 0;
@@ -395,14 +410,14 @@ export class RecallSearchPipelineCoordinator {
       }
 
       let primaryResults = options.collection
-        ? options.abortSignal
+        ? qmdFetchSignal
           ? await this.deps.qmd.search(
               prompt,
               options.collection,
               fetchLimit,
               primarySearchOptions,
               {
-                signal: options.abortSignal,
+                signal: qmdFetchSignal,
                 onDegradation: options.onDegradation,
               },
             )
@@ -422,7 +437,7 @@ export class RecallSearchPipelineCoordinator {
             mode: "search",
             searchOptions: primarySearchOptions,
             execution: {
-              signal: options.abortSignal,
+              signal: qmdFetchSignal,
               onDegradation: options.onDegradation,
             },
           });
@@ -466,7 +481,7 @@ export class RecallSearchPipelineCoordinator {
                 options.collection,
                 fetchLimit,
                 {
-                  signal: options.abortSignal,
+                  signal: qmdFetchSignal,
                   onDegradation: options.onDegradation,
                 },
               )
@@ -478,7 +493,7 @@ export class RecallSearchPipelineCoordinator {
                 maxResults: fetchLimit,
                 mode: "hybrid",
                 execution: {
-                  signal: options.abortSignal,
+                  signal: qmdFetchSignal,
                   onDegradation: options.onDegradation,
                 },
               });

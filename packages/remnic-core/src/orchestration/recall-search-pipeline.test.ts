@@ -5,7 +5,10 @@ import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import test from "node:test";
 
 import { parseConfig } from "../config.js";
-import { RecallSearchPipelineCoordinator } from "./recall-search-pipeline.js";
+import {
+  RecallSearchPipelineCoordinator,
+  recallQmdFetchExecutionSignal,
+} from "./recall-search-pipeline.js";
 import type { RecallSearchPipelineDeps } from "./recall-search-pipeline.js";
 import type { MemoryFile, QmdSearchResult } from "../types.js";
 import type { StorageManager } from "../index.js";
@@ -835,4 +838,12 @@ test("#2976 guard: a memory whose content date is older than its fresh mtime age
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }
+});
+
+test("#3836: recall QMD fetch execution signal caps daemon waits", () => {
+  const parent = new AbortController().signal;
+  const capped = recallQmdFetchExecutionSignal({ recallQmdFetchDeadlineMs: 2_000 }, parent);
+  assert.ok(capped);
+  assert.equal(capped?.aborted, false);
+  assert.equal(recallQmdFetchExecutionSignal({ recallQmdFetchDeadlineMs: 0 }, parent), parent);
 });
