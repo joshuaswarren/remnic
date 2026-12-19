@@ -568,3 +568,92 @@ test("maybeBuildProactiveSignalsSection preserves commitments already read withi
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("readRecentCommitmentsFromDir bounds stalled scans across hot-cache-disabled recalls and corpusVersion bumps", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-bounded-flight-"));
+  try {
+    const commitDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(commitDir, { recursive: true });
+    await writeFile(path.join(commitDir, "z-fast.md"), "---\nid: c-fast\ncategory: commitment\nstatus: active\n---\nFast commitment\n", "utf8");
+    await writeFile(path.join(commitDir, "a-slow.md"), "---\nid: c-slow\ncategory: commitment\nstatus: active\n---\nSlow commitment\n", "utf8");
+
+    let slowReads = 0;
+    const reader = (fp: string) => {
+      if (fp.endsWith("z-fast.md")) {
+        return Promise.resolve({
+          path: fp,
+          content: "Fast commitment",
+          frontmatter: {
+            id: "c-fast",
+            category: "commitment" as const,
+            created: "2026-12-19T12:00:00.000Z",
+            updated: "2026-12-19T12:00:00.000Z",
+            source: "extraction",
+            confidence: 0.9,
+            confidenceTier: "explicit" as const,
+            tags: [],
+            status: "active" as const,
+          },
+        });
+      }
+      slowReads += 1;
+      return new Promise<never>(() => {});
+    };
+
+    const runWithTimeout = (corpusVersion: number, hotCacheEnabled: boolean) => {
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 30);
+      return readRecentCommitmentsFromDir(
+        dir,
+        Date.now(),
+        ac.signal,
+        corpusVersion,
+        reader,
+        "key-1",
+        { hotCacheEnabled, hotCacheTtlMs: 60_000 },
+      );
+    };
+
+    // Call 1 (hotCacheEnabled=false) stalls on a-slow.md; Call 2 (hotCacheEnabled=false)
+    // and Call 3 (corpusVersion bumped 1 -> 2) must NOT start duplicate scans while stalled.
+    const r1 = await runWithTimeout(1, false);
+    assert.equal(r1.length, 1);
+    const r2 = await runWithTimeout(1, false);
+    assert.equal(r2.length, 0);
+    const r3 = await runWithTimeout(2, true);
+    assert.equal(r3.length, 0);
+    assert.equal(slowReads, 1, "must keep at most one outstanding scan per store across cache-disabled and version-bumped recalls");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("listPairsAsync shares a single in-flight queue scan across concurrent callers", async () => {
+  const { listPairsAsync } = await import("./contradiction/contradiction-review.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-flight-"));
+  try {
+    const reviewDir = path.join(dir, ".review", "contradictions");
+    await mkdir(reviewDir, { recursive: true });
+    await writeFile(
+      path.join(reviewDir, "pair-1.json"),
+      JSON.stringify({
+        pairId: "pair-1",
+        memoryIds: ["m1", "m2"],
+        verdict: "contradicts",
+        reasoning: "Conflict",
+        detectedAt: "2026-12-19T12:00:00.000Z",
+      }),
+      "utf8",
+    );
+    const [a, b] = await Promise.all([
+      listPairsAsync(dir, { filter: "unresolved", limit: 10 }),
+      listPairsAsync(dir, { filter: "unresolved", limit: 10 }),
+    ]);
+    assert.equal(a.pairs.length, 1);
+    assert.equal(b.pairs.length, 1);
+    assert.equal(a.pairs[0]?.pairId, "pair-1");
+    assert.equal(b.pairs[0]?.pairId, "pair-1");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

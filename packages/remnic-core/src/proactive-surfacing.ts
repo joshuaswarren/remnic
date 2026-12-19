@@ -277,7 +277,9 @@ interface CachedCommitments {
 }
 
 interface InFlightCommitments {
+  mapKey: string;
   version: number | undefined;
+  canShareCache: boolean;
   items: ProactiveSignalInput[];
   listeners: Set<(item: ProactiveSignalInput) => void>;
   completionListeners: Set<(items: ProactiveSignalInput[]) => void>;
@@ -389,6 +391,7 @@ export async function readRecentCommitmentsFromDir(
   // encrypted) reads, and scope storage-backed entries to their encryption key id.
   // If hot cache is disabled or a custom reader lacks a cacheKeyId, bypass caching.
   const canShareCache = hotCacheAllowed && (!readMemoryByPath || Boolean(cacheKeyId));
+  const storeKey = path.resolve(memoryDir);
   const mapKey = readMemoryByPath ? `${memoryDir}::storage::${cacheKeyId ?? "uncached"}` : `${memoryDir}::raw`;
   if (canShareCache) {
     const cached = commitmentsCache.get(mapKey);
@@ -402,9 +405,18 @@ export async function readRecentCommitmentsFromDir(
       }
       return cached.items;
     }
+  }
 
-    const existingFlight = inFlightCommitments.get(mapKey);
-    if (existingFlight && existingFlight.version === corpusVersion) {
+  // Strictly bound outstanding filesystem scans to at most one per store directory,
+  // even when hot cache is disabled or corpusVersion advances while a prior scan is stalled.
+  const existingFlight = inFlightCommitments.get(storeKey);
+  if (existingFlight) {
+    if (
+      canShareCache &&
+      existingFlight.canShareCache &&
+      existingFlight.mapKey === mapKey &&
+      existingFlight.version === corpusVersion
+    ) {
       if (cacheOptions?.onItem) {
         for (const item of existingFlight.items) cacheOptions.onItem(item);
         existingFlight.listeners.add(cacheOptions.onItem);
@@ -413,6 +425,7 @@ export async function readRecentCommitmentsFromDir(
         if (cacheOptions?.onItem) existingFlight.listeners.delete(cacheOptions.onItem);
       });
     }
+    return [];
   }
 
   const items: ProactiveSignalInput[] = [];
@@ -544,21 +557,21 @@ export async function readRecentCommitmentsFromDir(
   })();
 
   const flight: InFlightCommitments = {
+    mapKey,
     version: corpusVersion,
+    canShareCache,
     items,
     listeners,
     completionListeners: new Set<(loaded: ProactiveSignalInput[]) => void>(),
     settled: false,
     result: items,
   };
-  if (canShareCache) {
-    inFlightCommitments.set(mapKey, flight);
-  }
+  inFlightCommitments.set(storeKey, flight);
   const settleFlight = (loaded: ProactiveSignalInput[]) => {
     flight.settled = true;
     flight.result = loaded;
-    if (canShareCache && inFlightCommitments.get(mapKey) === flight) {
-      inFlightCommitments.delete(mapKey);
+    if (inFlightCommitments.get(storeKey) === flight) {
+      inFlightCommitments.delete(storeKey);
     }
     for (const listener of [...flight.completionListeners]) {
       listener(loaded);
