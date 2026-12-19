@@ -201,7 +201,8 @@ export type RecallFastPathTurn = {
 export class RecallFastPath {
   private cache = new Map<string, { result: EngramAccessRecallResponse; expiresAtMs: number }>();
   private generation = 0;
-  private cacheTtlMs = 2000;
+  /** Default warm window for identical chunk recalls (hourly OMP/AGY probes). */
+  private cacheTtlMs = 15_000;
 
   applyTtlOption(recallFastPathTtlMs?: number): void {
     if (recallFastPathTtlMs === undefined) return;
