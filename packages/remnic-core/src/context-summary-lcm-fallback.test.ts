@@ -48,6 +48,16 @@ test("#14751 records telemetry_prefilter on mechanical deterministic summaries",
   assert.equal(result.fallbackReason, "telemetry_prefilter");
 });
 
+test("#14751 surfaces llm_error when the LLM seam throws", async () => {
+  const result = await summarizeContextPure("text", 32, "auto", {
+    llm: async () => {
+      throw new Error("provider timeout");
+    },
+  });
+  assert.equal(result.method, "deterministic");
+  assert.equal(result.fallbackReason, "llm_error");
+});
+
 test("#14751 surfaces llm_over_budget before deterministic fallback", async () => {
   const huge = "word ".repeat(500);
   const result = await summarizeContextPure("text", 32, "auto", {

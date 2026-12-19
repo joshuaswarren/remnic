@@ -42,7 +42,7 @@ function applySchema(db: BetterSqlite3Database): void {
     .get() as { name: string } | undefined;
 
   if (!versionRow) {
-    createTables(db);
+    createTables(db, { writeSchemaVersion: true });
     return;
   }
 
@@ -53,7 +53,7 @@ function applySchema(db: BetterSqlite3Database): void {
 
   if (currentVersion < LCM_SCHEMA_VERSION) {
     log.info(`LCM schema upgrade: v${currentVersion} → v${LCM_SCHEMA_VERSION}`);
-    createTables(db);
+    createTables(db, { writeSchemaVersion: false });
     migrateSchema(db, currentVersion);
   }
 }
@@ -67,20 +67,28 @@ function summaryNodesHasColumn(db: BetterSqlite3Database, column: string): boole
 }
 
 function migrateSchema(db: BetterSqlite3Database, fromVersion: number): void {
-  if (fromVersion < 4) {
-    if (!summaryNodesHasColumn(db, "fallback_reason")) {
-      db.exec("ALTER TABLE lcm_summary_nodes ADD COLUMN fallback_reason TEXT");
+  const apply = db.transaction(() => {
+    if (fromVersion < 4) {
+      if (!summaryNodesHasColumn(db, "fallback_reason")) {
+        db.exec("ALTER TABLE lcm_summary_nodes ADD COLUMN fallback_reason TEXT");
+      }
+      if (!summaryNodesHasColumn(db, "fallback_reason")) {
+        throw new Error(
+          "LCM schema v4 migration failed: lcm_summary_nodes.fallback_reason missing",
+        );
+      }
     }
-    if (!summaryNodesHasColumn(db, "fallback_reason")) {
-      throw new Error("LCM schema v4 migration failed: lcm_summary_nodes.fallback_reason missing");
-    }
-  }
-  db.prepare("INSERT OR REPLACE INTO lcm_meta (key, value) VALUES ('schema_version', ?)").run(
-    String(LCM_SCHEMA_VERSION),
-  );
+    db.prepare("INSERT OR REPLACE INTO lcm_meta (key, value) VALUES ('schema_version', ?)").run(
+      String(LCM_SCHEMA_VERSION),
+    );
+  });
+  apply();
 }
 
-function createTables(db: BetterSqlite3Database): void {
+function createTables(
+  db: BetterSqlite3Database,
+  options: { writeSchemaVersion?: boolean } = {},
+): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS lcm_meta (
       key   TEXT PRIMARY KEY,
@@ -177,8 +185,9 @@ function createTables(db: BetterSqlite3Database): void {
     `);
   }
 
-  // Upsert meta version
-  db.prepare("INSERT OR REPLACE INTO lcm_meta (key, value) VALUES ('schema_version', ?)").run(
-    String(LCM_SCHEMA_VERSION),
-  );
+  if (options.writeSchemaVersion !== false) {
+    db.prepare("INSERT OR REPLACE INTO lcm_meta (key, value) VALUES ('schema_version', ?)").run(
+      String(LCM_SCHEMA_VERSION),
+    );
+  }
 }
