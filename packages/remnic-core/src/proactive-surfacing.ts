@@ -280,7 +280,9 @@ interface InFlightCommitments {
   version: number | undefined;
   items: ProactiveSignalInput[];
   listeners: Set<(item: ProactiveSignalInput) => void>;
-  promise: Promise<ProactiveSignalInput[]>;
+  completionListeners: Set<(items: ProactiveSignalInput[]) => void>;
+  settled: boolean;
+  result: ProactiveSignalInput[];
 }
 
 const commitmentsCache = new Map<string, CachedCommitments>();
@@ -348,25 +350,22 @@ function awaitFlightWithCallerSignal(
   flight: InFlightCommitments,
   signal?: AbortSignal,
 ): Promise<ProactiveSignalInput[]> {
+  if (flight.settled) return Promise.resolve([...flight.result]);
   if (signal?.aborted) return Promise.resolve([...flight.items]);
-  if (!signal) {
-    return flight.promise;
-  }
   return new Promise<ProactiveSignalInput[]>((resolve) => {
+    const onDone = (items: ProactiveSignalInput[]) => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      flight.completionListeners.delete(onDone);
+      resolve([...items]);
+    };
     const onAbort = () => {
+      flight.completionListeners.delete(onDone);
       resolve([...flight.items]);
     };
-    signal.addEventListener("abort", onAbort, { once: true });
-    flight.promise.then(
-      (items) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(items);
-      },
-      () => {
-        signal.removeEventListener("abort", onAbort);
-        resolve([...flight.items]);
-      },
-    );
+    flight.completionListeners.add(onDone);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
   });
 }
 
@@ -548,17 +547,29 @@ export async function readRecentCommitmentsFromDir(
     version: corpusVersion,
     items,
     listeners,
-    promise: loadPromise,
+    completionListeners: new Set<(loaded: ProactiveSignalInput[]) => void>(),
+    settled: false,
+    result: items,
   };
   if (canShareCache) {
     inFlightCommitments.set(mapKey, flight);
-    const cleanupFlight = () => {
-      if (inFlightCommitments.get(mapKey) === flight) {
-        inFlightCommitments.delete(mapKey);
-      }
-    };
-    void loadPromise.then(cleanupFlight, cleanupFlight);
   }
+  const settleFlight = (loaded: ProactiveSignalInput[]) => {
+    flight.settled = true;
+    flight.result = loaded;
+    if (canShareCache && inFlightCommitments.get(mapKey) === flight) {
+      inFlightCommitments.delete(mapKey);
+    }
+    for (const listener of [...flight.completionListeners]) {
+      listener(loaded);
+    }
+    flight.completionListeners.clear();
+    flight.listeners.clear();
+  };
+  void loadPromise.then(
+    (loaded) => settleFlight(loaded),
+    () => settleFlight([...flight.items]),
+  );
   return awaitFlightWithCallerSignal(flight, signal).finally(() => {
     if (cacheOptions?.onItem) listeners.delete(cacheOptions.onItem);
   });
