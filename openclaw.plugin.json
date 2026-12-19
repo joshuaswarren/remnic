@@ -3242,7 +3242,7 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": true,
+            "default": false,
             "description": "Sweep after each extraction and surface only the top open questions in recall and the questions tool"
           },
           "maxOpen": {
@@ -3260,7 +3260,7 @@
           "surfaceLimit": {
             "type": "integer",
             "minimum": 0,
-            "default": 3,
+            "default": 5,
             "description": "Most distinct open questions surfaced in recall and the questions tool. 0 = none."
           }
         }

@@ -5,12 +5,11 @@
 
 Stability: stable
 
-Flip the proven user-facing memory breakthrough features to default-ON across `@remnic/core` and plugin manifests (all remain explicitly opt-out):
+Flip six proven user-facing memory breakthrough features to default-ON across `@remnic/core` and plugin manifests (all remain explicitly opt-out):
 - `correctionCaptureMode`: `"auto"` (instant correction-to-rule promotion on explicit user corrections; set `"off"` to disable)
 - `feedbackEnabled`: `true` (enables feedback capture and outcome-driven rule learning; set `false` to disable)
 - `recallStateViews`: `true` (living-truth state-aware recall views for change-intent queries; set `false` to disable)
 - `contradictionScan.enabled`: `true` (nightly contradiction detection & review queue; set `false` to disable)
-- `questionLifecycle.enabled`: `true` with `surfaceLimit: 3` (non-destructive question archival, answered detection, and top-3 high-signal surfacing; set `enabled: false` to disable)
 - `commitmentLedgerEnabled`: `true` and `creationMemoryEnabled`: `true` (proactive open-commitment & creation-memory surfacing; set `false` to disable)
 
-Verified in live production dogfooding on a 100k+ memory store: cross-session instant rule recall (`## Verified Rules` in ~5ms), historical `asOf` living-truth preservation, LCM schema v4 structured summaries with explicit `fallback_reason`, and non-destructive `questions-sweep` archiving 33,126 stale questions with exact file conservation (`48 + 33,126 = 33,174`) and top-3 surfacing cap.
+`questionLifecycle` stays default-OFF while its 14-day graduation soak completes in live production.

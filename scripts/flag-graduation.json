@@ -219,6 +219,12 @@
       "graduationCriterion": "Diagnostic or shadow-mode only: never graduates to default-on. The entry is deleted when the diagnostic itself is retired and the flag is removed from parseConfig."
     },
     {
+      "flag": "deepRecall",
+      "addedIn": "10.1.0",
+      "issue": 3840,
+      "graduationCriterion": "deepRecall.scoringMode=ttc beats the baseline on multi-hop deep-recall bench cases (e.g. locomo multi-hop) with no regression on single-hop suites across 2 consecutive stable releases, and no open `regression` issue names the flag."
+    },
+    {
       "flag": "directorySidecarsEnabled",
       "addedIn": "9.69.68",
       "issue": 3088,
@@ -283,6 +289,12 @@
       "addedIn": "<=9.69.55",
       "issue": 3032,
       "graduationCriterion": "Diagnostic or shadow-mode only: never graduates to default-on. The entry is deleted when the diagnostic itself is retired and the flag is removed from parseConfig."
+    },
+    {
+      "flag": "extractionOversizeSkipEnabled",
+      "addedIn": "10.1.0",
+      "issue": 3720,
+      "graduationCriterion": "Production observe capture runs the skip for two consecutive weeks with extraction completions/h >= arrivals/h and backlog trending down, remnic extraction replay-skipped recovers >=99% of logged records in a drill, and no open regression issue names the flag."
     },
     {
       "flag": "factArchivalEnabled",
@@ -585,6 +597,12 @@
       "graduationCriterion": "The backend runs green in the search-backend smoke matrix on BOTH the daemon and subprocess paths across 2 consecutive stable releases, with recall parity against qmd on the same corpus."
     },
     {
+      "flag": "qmdDaemonSlowHybridHedgeEnabled",
+      "addedIn": "10.1.0",
+      "issue": 3752,
+      "graduationCriterion": "A GPU-backed production host runs the hedge for two weeks with no recall over its client deadline caused by the qmd leg, recall hit quality on the bench smoke suite within noise of the hedge-off baseline, and no open regression issue names the flag."
+    },
+    {
       "flag": "qmdExplainEnabled",
       "addedIn": "<=9.69.55",
       "issue": 3032,
@@ -625,6 +643,12 @@
       "addedIn": "<=9.69.55",
       "issue": 3032,
       "graduationCriterion": "Default-on in the published bench recall suites (say-once, locomo, longmemeval) shows no recall-quality regression against the default path across 2 consecutive stable releases, and no open `regression` issue names the flag."
+    },
+    {
+      "flag": "questionLifecycle",
+      "addedIn": "10.1.0",
+      "issue": 3847,
+      "graduationCriterion": "A 14-day soak on a store with an existing question backlog keeps the open set at or under maxOpen, a sampled review of 50 archived answered questions finds at most 2 that are still open, and no open `regression` issue names the flag."
     },
     {
       "flag": "recallConfidenceGateEnabled",
@@ -865,24 +889,6 @@
       "addedIn": "<=9.69.55",
       "issue": 3032,
       "graduationCriterion": "UNDECIDED: candidate for removal. No graduation criterion has been articulated for this flag; it must either get one or be deleted with its code."
-    },
-    {
-      "flag": "extractionOversizeSkipEnabled",
-      "addedIn": "10.1.0",
-      "issue": 3720,
-      "graduationCriterion": "Production observe capture runs the skip for two consecutive weeks with extraction completions/h >= arrivals/h and backlog trending down, remnic extraction replay-skipped recovers >=99% of logged records in a drill, and no open regression issue names the flag."
-    },
-    {
-      "flag": "qmdDaemonSlowHybridHedgeEnabled",
-      "addedIn": "10.1.0",
-      "issue": 3752,
-      "graduationCriterion": "A GPU-backed production host runs the hedge for two weeks with no recall over its client deadline caused by the qmd leg, recall hit quality on the bench smoke suite within noise of the hedge-off baseline, and no open regression issue names the flag."
-    },
-    {
-      "flag": "deepRecall",
-      "addedIn": "10.1.0",
-      "issue": 3840,
-      "graduationCriterion": "deepRecall.scoringMode=ttc beats the baseline on multi-hop deep-recall bench cases (e.g. locomo multi-hop) with no regression on single-hop suites across 2 consecutive stable releases, and no open `regression` issue names the flag."
     }
   ]
 }

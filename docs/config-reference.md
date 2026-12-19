@@ -1863,10 +1863,10 @@ Extraction writes open questions and nothing retired them, so a long-lived store
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `questionLifecycle.enabled` | `true` | Master gate for the automatic sweep and the capped surfacing. |
+| `questionLifecycle.enabled` | `false` | Master gate for the automatic sweep and the capped surfacing. |
 | `questionLifecycle.maxOpen` | `50` | Most open questions kept. **`0` = no cap.** |
 | `questionLifecycle.maxAgeDays` | `30` | Open questions older than this move to cold history. **`0` = never expire.** |
-| `questionLifecycle.surfaceLimit` | `3` | Most distinct open questions surfaced in recall and the tool. **`0` surfaces none.** |
+| `questionLifecycle.surfaceLimit` | `5` | Most distinct open questions surfaced in recall and the tool. **`0` surfaces none.** |
 
 ## Recall navigation (issue #1956)
 
