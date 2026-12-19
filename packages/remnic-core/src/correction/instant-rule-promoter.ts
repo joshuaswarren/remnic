@@ -17,7 +17,7 @@
  *     `lifecycleState: "active"`, and invalidates the memory/rule cache.
  *   - Zero history deletion: superseded or corrected memories stay intact.
  */
-import { readRuleMemoriesFast } from "../semantic-rule-verifier.js";
+import { invalidateRuleMemoriesFastCache, readRuleMemoriesFast } from "../rule-memories-fast.js";
 import { composeMemoryEnvelope } from "../write-envelope.js";
 import { log } from "../logger.js";
 import { serializeMutations } from "../utils/serialize-mutations.js";
@@ -379,6 +379,7 @@ export async function promoteInstantBehavioralRule(
         updated: nowIso,
       });
       storage.invalidateAllMemoriesCacheForDir({ indexedText: true });
+      invalidateRuleMemoriesFastCache(storage.dir);
       if (!updated) {
         return {
           action: "skipped",
@@ -433,6 +434,7 @@ export async function promoteInstantBehavioralRule(
       updated: nowIso,
     });
     storage.invalidateAllMemoriesCacheForDir({ indexedText: true });
+      invalidateRuleMemoriesFastCache(storage.dir);
     if (!activated) {
       return {
         action: "skipped",
