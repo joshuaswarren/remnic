@@ -18,10 +18,10 @@ test("#3836: invalidatePreservingStableDegraded keeps deadline entries", () => {
     namespace: "joshuawarren",
     context: "",
     count: 0,
-    memoryIds: [] as string[],
+    memoryIds: [],
     results: [],
     fallbackUsed: false,
-    sourcesUsed: [] as string[],
+    sourcesUsed: [],
     disclosure: "chunk" as const,
     retrievalFailure: {
       reason: "backend_unavailable" as const,
@@ -29,7 +29,7 @@ test("#3836: invalidatePreservingStableDegraded keeps deadline entries", () => {
     },
   } satisfies EngramAccessRecallResponse;
   fp.storeIfCurrent(key, degraded, 0);
-  const success = { ...degraded, retrievalFailure: undefined as undefined };
+  const success = { ...degraded, retrievalFailure: undefined };
   fp.storeIfCurrent("ok", success, 0);
   fp.invalidatePreservingStableDegraded();
   assert.ok(fp.lookup(key));
@@ -54,10 +54,10 @@ test("#3836: stable degraded results survive mid-flight invalidation", () => {
     namespace: "joshuawarren",
     context: "",
     count: 0,
-    memoryIds: [] as string[],
+    memoryIds: [],
     results: [],
     fallbackUsed: false,
-    sourcesUsed: [] as string[],
+    sourcesUsed: [],
     disclosure: "chunk" as const,
     retrievalFailure: {
       reason: "backend_unavailable" as const,
@@ -75,8 +75,10 @@ test("#3836: deadline degradation is fast-path cacheable", () => {
       detail: "qmd:deadline_exceeded (hot qmd enrichment abandoned)",
     },
   } satisfies Pick<EngramAccessRecallResponse, "retrievalFailure">;
+  // SAFETY: recallFastPathResultIsCacheable reads only the retrievalFailure field.
   assert.equal(recallFastPathResultIsCacheable(degraded as EngramAccessRecallResponse), true);
   assert.equal(
+    // SAFETY: recallFastPathResultIsCacheable reads only the retrievalFailure field.
     recallFastPathResultIsCacheable({
       ...degraded,
       retrievalFailure: { reason: "backend_unavailable", detail: "qmd:search_error (corrupt index)" },

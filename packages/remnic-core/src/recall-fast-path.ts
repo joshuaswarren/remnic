@@ -149,11 +149,15 @@ export async function recallWithOptionalFastPath(options: {
   });
   if (fastTurn.cached !== undefined) {
     applyRecallCodingContextForEnvelope(options.service, options.recallEnvelope, options.principal);
-    await options.service.attachInferredCodingContextForRecallHit(options.recallEnvelope.sessionKey, {
-      cwd: options.recallEnvelope.cwd,
-      projectTag: options.recallEnvelope.projectTag,
-      authenticatedPrincipal: options.principal,
-    });
+    try {
+      await options.service.attachInferredCodingContextForRecallHit(options.recallEnvelope.sessionKey, {
+        cwd: options.recallEnvelope.cwd,
+        projectTag: options.recallEnvelope.projectTag,
+        authenticatedPrincipal: options.principal,
+      });
+    } catch {
+      // Best-effort session-context bind; a cache hit must never fail on it.
+    }
     const result = refreshRecallResponseForCacheHit(fastTurn.cached, options.recallEnvelope);
     const anomalies = await recordRecallAuditForTransportRecall(
       options.service.recallAuditAdapter(),
