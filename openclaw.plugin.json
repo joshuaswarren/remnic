@@ -3233,6 +3233,37 @@
         "default": 30000,
         "description": "Cold-start init wait during recall; also the before_prompt_build hook timeout on SDKs with per-hook options."
       },
+      "questionLifecycle": {
+        "type": "object",
+        "additionalProperties": false,
+        "default": {},
+        "description": "Keeps the open-question set small: resolves questions a new fact answers and moves stale, overflow and duplicate questions to cold history (questions/archive/). Nothing is deleted.",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": false,
+            "description": "Sweep after each extraction and surface only the top open questions in recall and the questions tool"
+          },
+          "maxOpen": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 50,
+            "description": "Most open questions kept in the active set; the rest move to cold history. 0 = no cap."
+          },
+          "maxAgeDays": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 30,
+            "description": "Open questions older than this many days move to cold history. 0 = never expire."
+          },
+          "surfaceLimit": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 5,
+            "description": "Most distinct open questions surfaced in recall and the questions tool. 0 = none."
+          }
+        }
+      },
       "injectQuestions": {
         "type": "boolean",
         "default": false,

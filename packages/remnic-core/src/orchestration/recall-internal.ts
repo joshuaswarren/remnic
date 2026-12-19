@@ -31,7 +31,7 @@ import { MEMORY_ID_PATTERN } from "../recall-handles.js";
 import { shouldRecordRecallAuthorityHistory } from "../recall-navigation-config.js";
 import {
   contextBudgetForFooter,
-  formatCuriosityFooter, renderAuthorityBoundContent, selectCuriosityQuestion,
+  formatOpenQuestionsFooter, renderAuthorityBoundContent, selectSurfacedQuestions,
 } from "../recall-context-composition.js";
 import {
   compactRecallContextFromBuckets,
@@ -96,6 +96,8 @@ import {
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import { filterRecentScanMemories } from "../recall-state-view-anchors.js";
 import { indexStateViewAnnotatedResults, resolveRecallStateViewActive } from "../recall-state-view-admission.js";
+import { maybeBuildProactiveSignalsSection } from "../proactive-surfacing.js";
+import { maybeBuildContradictionAlertsSection } from "../recall-contradiction-alerts.js";
 import type { RecallSectionBuckets } from "./recall-section-coordinator.js";
 import {
   reconcileRecallResultPartition,
@@ -4814,12 +4816,10 @@ export class RecallInternalCoordinator {
       (onStatus) => awaitEnrichmentSection("compounding", compoundingPromise, onStatus),
     );
     if (compoundingSection) {
-      this.deps.appendRecallSection(
-        sectionBuckets,
-        "compounding",
-        compoundingSection,
-      );
+      this.deps.appendRecallSection(sectionBuckets, "compounding", compoundingSection);
     }
+    const proactiveSection = await maybeBuildProactiveSignalsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("proactive-signals", true), config: this.deps.config, memoryDir: profileStorage.dir, namespace: selfNamespace, readAllMemories: () => profileStorage.readAllMemories(), readQuestions: this.deps.config.injectQuestions ? () => profileStorage.readQuestions({ unresolvedOnly: true }) : undefined });
+    if (proactiveSection) this.deps.appendRecallSection(sectionBuckets, "proactive-signals", proactiveSection);
     const preferencesSection = await phase2Timer.enrichment(
       "Preferences",
       preferencesStartedMs,
@@ -4827,24 +4827,23 @@ export class RecallInternalCoordinator {
       (onStatus) => awaitEnrichmentSection("preferences", preferencesPromise, onStatus),
     );
     if (preferencesSection) {
-      this.deps.appendRecallSection(
-        sectionBuckets,
-        "preferences",
-        preferencesSection,
-      );
+      this.deps.appendRecallSection(sectionBuckets, "preferences", preferencesSection);
     }
+    const contradictionAlertsSection = maybeBuildContradictionAlertsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("contradictions", true), memoryDir: profileStorage.dir, recalledResults: xrayRecalledResults, query: retrievalQuery, namespace: selfNamespace });
+    if (contradictionAlertsSection) this.deps.appendRecallSection(sectionBuckets, "contradictions", contradictionAlertsSection);
     let curiosityFooter: string | undefined, curiosityQuestionSelected = false, curiosityFooterTruncated = false;
     const questionsEnabled = this.deps.config.injectQuestions &&
       this.deps.isRecallSectionEnabled("questions", true);
-    const topQuestion = questionsEnabled
-      ? selectCuriosityQuestion(
+    const surfacedQuestions = questionsEnabled
+      ? selectSurfacedQuestions(
           await phase2Timer.step("Questions", () => profileStorage.readQuestions({ unresolvedOnly: true })),
+          this.deps.config.questionLifecycle,
         )
-      : undefined;
+      : [];
     if (!questionsEnabled) phase2Timer.skipped("Questions");
-    if (topQuestion) {
+    if (surfacedQuestions.length > 0) {
       curiosityQuestionSelected = true;
-      const formattedFooter = formatCuriosityFooter(topQuestion);
+      const formattedFooter = formatOpenQuestionsFooter(surfacedQuestions);
       const questionMaxChars = this.deps.getRecallSectionMaxChars("questions");
       if (questionMaxChars !== 0) {
         curiosityFooter = typeof questionMaxChars === "number"

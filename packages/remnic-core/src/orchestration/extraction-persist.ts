@@ -36,6 +36,7 @@ import {
   type MemoryLifecycleCapabilitySet,
 } from "../capabilities.js";
 import { coerceBool } from "../connectors/coerce.js";
+import { persistExtractedQuestions } from "./questions-persist.js";
 import {
   applyTemporalSupersession,
   normalizeSupersessionKey,
@@ -2930,18 +2931,18 @@ export class ExtractionPersistCoordinator {
       recordDurableNonFactWrite();
     }
 
-    for (const q of questions) {
-      const qScreen = screenPersistStrings([`${q.question}\n${q.context ?? ""}`], entityScreenOn, entityScreenProfile);
-      if (qScreen.warning) {
-        log.warn(`persistExtraction(question): ${qScreen.warning}`);
-        continue;
-      }
-      const id = await storage.writeQuestion(q.question, q.context, q.priority);
-      if (id) {
-        trackPersistedId(storage, id);
-        recordDurableNonFactWrite();
-      }
-    }
+    await persistExtractedQuestions({
+      storage,
+      questions,
+      factTexts: facts.map((fact) => fact.content),
+      lifecycle: this.deps.config.questionLifecycle,
+      allow: (text) => {
+        const screen = screenPersistStrings([text], entityScreenOn, entityScreenProfile);
+        if (screen.warning) log.warn(`persistExtraction(question): ${screen.warning}`);
+        return !screen.warning;
+      },
+      onWritten: (id) => { trackPersistedId(storage, id); recordDurableNonFactWrite(); },
+    });
 
     // Persist identity reflection (screened — #1955): durable namespace-local
     // state; identity-ONLY extraction still counts as durable non-fact (NIIly).

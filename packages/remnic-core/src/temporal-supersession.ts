@@ -16,6 +16,7 @@ import type { MemoryFile, MemoryFrontmatter, MemoryLifecycleEvent } from "./type
 
 import { createHash } from "node:crypto";
 import { log } from "./logger.js";
+import { canAutoSupersedeMemory } from "./truth-durability.js";
 import { effectiveValidAt } from "./temporal-validity.js";
 import type {
   DependencyPropagationDeliveryPort,
@@ -166,11 +167,35 @@ export function shouldSupersedeExisting(args: {
   newAttributes: Record<string, string>;
   newCreatedAt: string;
   newMemoryId: string;
+  explicitContradiction?: boolean;
+  explicitCorrection?: boolean;
 }): { matchedKeys: string[] } | null {
-  const { candidate, newEntityRef, newAttributes, newCreatedAt, newMemoryId } = args;
+  const {
+    candidate,
+    newEntityRef,
+    newAttributes,
+    newCreatedAt,
+    newMemoryId,
+    explicitContradiction,
+    explicitCorrection,
+  } = args;
 
   if (candidate.id === newMemoryId) return null;
   if (candidate.status && candidate.status !== "active") return null;
+
+  // Living Truth durability gate: enduring preferences/rules/principles never
+  // silently auto-supersede on incidental attribute updates; only explicit
+  // contradictions or explicit user corrections may supersede them.
+  const eligibility = canAutoSupersedeMemory(
+    {
+      category: candidate.category,
+      tags: candidate.tags,
+      structuredAttributes: candidate.structuredAttributes,
+      source: candidate.source,
+    },
+    { explicitContradiction, explicitCorrection },
+  );
+  if (!eligibility.allowed) return null;
   if (!candidate.entityRef) return null;
   if (!candidate.structuredAttributes) return null;
 

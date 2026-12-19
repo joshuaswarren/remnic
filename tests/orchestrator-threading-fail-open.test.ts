@@ -155,18 +155,25 @@ test("buildGraphEdge forwards fallback causal predecessor when thread context is
 });
 
 test("persistExtraction includes written question IDs in persistedIds", () => {
+  // The question write moved into questions-persist.ts; the contract survives
+  // as onWritten -> trackPersistedId in the caller, so each written question id
+  // still lands in persistedIds for the thread batch append.
+  const persist = readFileSync(
+    resolve(import.meta.dirname, "..", "packages", "remnic-core", "src", "orchestration", "questions-persist.ts"),
+    "utf-8",
+  );
+  assert.match(
+    persist,
+    /const id = await input\.storage\.writeQuestion\(q\.question,[\s\S]{0,512}?if \(id\) \{[\s\S]{0,512}?input\.onWritten\(id\);/m,
+    "written question IDs should reach the caller's onWritten callback",
+  );
   const source = readFileSync(
     resolve(import.meta.dirname, "..", "packages", "remnic-core", "src", "orchestration", "extraction-persist.ts"),
     "utf-8",
   );
-  // The question loop tracks each written id via trackPersistedId so the thread
-  // batch append can include them. The id-tracking call lives inside the
-  // `if (id) { ... }` block alongside the durable-write catalog flag (NHZEZ
-  // sweep), so the assertion matches the tracking call within that block rather
-  // than a brittle single-line form.
   assert.match(
     source,
-    /const id = await storage\.writeQuestion\(q\.question,\s*q\.context,\s*q\.priority\);\s*if \(id\) \{[\s\S]*?trackPersistedId\(storage,\s*id\);/m,
+    /onWritten:\s*\(id\)\s*=>\s*\{\s*trackPersistedId\(storage,\s*id\);/m,
     "question IDs should be added to persistedIds so thread batch append can include them",
   );
 });

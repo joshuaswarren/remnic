@@ -1855,6 +1855,19 @@ Surfaces: MCP `engram.deep_recall` (canonical `remnic.deep_recall`), `POST /engr
 
 The `--max-steps` CLI flag and `maxSteps` request field are ceilings under the configured `maxSteps`; a value above the configuration is rejected, never silently clamped. Invalid values (non-object block, unrecognized boolean-like strings, non-integer or negative counts) throw at `parseConfig`. Timeout or budget exhaustion mid-loop returns the partial working set with `ok: true` and a `BUDGET_EXHAUSTED` trace tail; only a seed-search backend failure returns `ok: false` with `error: "backend_unavailable"` (§22: empty and failed are different outcomes).
 
+## Open-question lifecycle
+
+Extraction writes open questions and nothing retired them, so a long-lived store collects tens of thousands that no surface can usefully show. With `questionLifecycle.enabled`, each extraction pass keeps the active set small without deleting anything: a question that a newly persisted fact answers (the fact must contain at least 80% of the question's distinctive words, and the question needs at least four) is marked resolved; a question past `maxAgeDays`, beyond `maxOpen`, or a near-duplicate of a better one moves to `questions/archive/`. Recall and `memory_questions` then surface only the top `surfaceLimit` distinct open questions, and `memory_questions` reports `totalOpen`. One pass retires at most 500 questions, so a large backlog drains over several passes.
+
+`remnic questions-sweep [--namespace <ns>] [--max-open N] [--max-age-days N] [--dry-run]` applies the same rules by hand, whether or not the lifecycle is enabled, so an existing backlog can be moved to cold history first. Archived files keep their content, with `archivedAt` and `archiveReason` added.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `questionLifecycle.enabled` | `false` | Master gate for the automatic sweep and the capped surfacing. |
+| `questionLifecycle.maxOpen` | `50` | Most open questions kept. **`0` = no cap.** |
+| `questionLifecycle.maxAgeDays` | `30` | Open questions older than this move to cold history. **`0` = never expire.** |
+| `questionLifecycle.surfaceLimit` | `5` | Most distinct open questions surfaced in recall and the tool. **`0` surfaces none.** |
+
 ## Recall navigation (issue #1956)
 
 Session-scoped follow-up tools over results a recall already served: expand one served memory at a deeper disclosure level (chunk → section → raw) and traverse its typed frontmatter links — without re-running a search. An id is expandable only when one of the session's last `windowSnapshots` recall snapshots served it; unknown, expired, and foreign ids are rejected with a typed error naming the constraint, never silently reinterpreted. Every read resolves through the caller's resolved readable namespace, so navigation cannot cross namespaces even when a link's target id exists elsewhere.

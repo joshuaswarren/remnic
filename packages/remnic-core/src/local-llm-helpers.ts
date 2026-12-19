@@ -399,7 +399,9 @@ export function localLlmBackendPoolExpiredAtMs(now: number, chatUrl: string, ope
 
 export const LOCAL_LLM_CIRCUIT_OPEN_LOG_INTERVAL_MS = 60_000;
 
-export type LocalLlmPoolGateOutcome = { kind: "expiry-seen" } | { kind: "tripped" };
+export type LocalLlmPoolGateOutcome =
+  | { kind: "expiry-seen" }
+  | { kind: "tripped"; modelScoped: boolean };
 
 export type LocalLlmPoolGateBeforeHealthCheck = {
   continueHealthCheck: boolean;
@@ -414,6 +416,9 @@ export function localLlmPoolGateBeforeHealthCheck(
     return { continueHealthCheck: true, availability: null, lastHealthCheck: 0 };
   }
   if (gate?.kind === "tripped") {
+    // A model-only circuit rejects that model only; clearing the backend-wide
+    // health verdict would make every healthy-model request re-probe (#3841).
+    if (gate.modelScoped) return { continueHealthCheck: false };
     return { continueHealthCheck: false, availability: false, lastHealthCheck: 0 };
   }
   return { continueHealthCheck: true };
@@ -457,7 +462,7 @@ export function runLocalLlmBackendPoolGate(params: {
       `local LLM availability: backend circuit open for ${Math.max(0, trippedState.untilMs - now)}ms (${trippedState.reason}) op=${poolOperation}`,
     );
   }
-  return { kind: "tripped" };
+  return { kind: "tripped", modelScoped: !globalTripped };
 }
 
 export function markLocalLlmBackendPoolUnavailable(
@@ -466,14 +471,22 @@ export function markLocalLlmBackendPoolUnavailable(
   chatUrl: string,
   operation: string,
   model?: string,
-): void {
+): boolean {
   const normalizedReason = normalizeBackendTripReason(reason);
+  // Classify the untruncated reason too: normalization clips at 160 chars, so a
+  // long model name can push "does not exist" past the cut and collapse a
+  // model-scoped failure into an operation-wide circuit.
+  const trimmedModel = model?.trim();
   const scopedModel =
-    model && isModelScopedBackendReason(normalizedReason) ? model : undefined;
+    trimmedModel &&
+    (isModelScopedBackendReason(reason) || isModelScopedBackendReason(normalizedReason))
+      ? trimmedModel
+      : undefined;
   const key = formatLocalLlmPoolKey(chatUrl, operation, scopedModel);
   if (durationMs > 0) {
     localLlmBackendPoolMap().set(key, { untilMs: Date.now() + durationMs, reason: normalizedReason });
   } else {
     localLlmBackendPoolMap().delete(key);
   }
+  return scopedModel !== undefined;
 }

@@ -3,6 +3,8 @@ import {
   parseOriginClass,
   renderAuthorityFence,
 } from "./security/origin-authority.js";
+import { rankOpenQuestions } from "./questions-lifecycle.js";
+import type { QuestionLifecycleConfig } from "./questions-lifecycle-config.js";
 
 export interface RecallAuthorityRenderOptions {
   enabled: boolean;
@@ -108,6 +110,32 @@ export function selectCuriosityQuestion(questions: readonly CuriosityQuestion[])
       (left, right) =>
         right.priority - left.priority || left.created.localeCompare(right.created) || left.id.localeCompare(right.id)
     )[0];
+}
+
+/**
+ * Open questions to surface: the single best one by default, or the top
+ * `surfaceLimit` distinct open ones when the question lifecycle is enabled.
+ */
+export function selectSurfacedQuestions(
+  questions: readonly CuriosityQuestion[],
+  lifecycle: QuestionLifecycleConfig,
+): CuriosityQuestion[] {
+  if (lifecycle.enabled) return rankOpenQuestions(questions, lifecycle.surfaceLimit);
+  const top = selectCuriosityQuestion(questions);
+  return top ? [top] : [];
+}
+
+export function formatOpenQuestionsFooter(questions: readonly CuriosityQuestion[]): string {
+  if (questions.length === 1) return formatCuriosityFooter(questions[0]);
+  return [
+    "## Open Questions",
+    "",
+    ...questions.map((question) =>
+      trimText(question.context).length > 0
+        ? `- ${question.question} _(Context: ${question.context})_`
+        : `- ${question.question}`,
+    ),
+  ].join("\n");
 }
 
 export function formatCuriosityFooter(question: CuriosityQuestion): string {
