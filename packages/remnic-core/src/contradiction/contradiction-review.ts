@@ -516,9 +516,17 @@ function awaitContradictionQueueScan(
   signal?: AbortSignal,
   onMatch?: (pair: ContradictionPair) => void,
 ): Promise<ContradictionListResult> {
-  if (onMatch) {
+  if (onMatch && !signal?.aborted) {
+    // Bound synchronous replay so a joining caller on a large stalled queue never
+    // walks an unbounded prefix on the recall deadline path.
+    const maxReplayInspect = 256;
+    let inspected = 0;
+    let replayed = 0;
     for (const pair of scan.rawPairs) {
+      if (inspected >= maxReplayInspect || replayed >= limit || signal?.aborted) break;
+      inspected += 1;
       if (matchesContradictionListFilter(pair, filter, namespace, includeUnscopedForNamespace)) {
+        replayed += 1;
         onMatch(pair);
       }
     }
@@ -560,8 +568,11 @@ function awaitContradictionQueueScan(
         return;
       }
       const pairs: ContradictionPair[] = [];
+      const maxAbortInspect = 256;
+      let inspected = 0;
       for (const pair of scan.rawPairs) {
-        if (!(pairs.length < limit)) break;
+        if (inspected >= maxAbortInspect || !(pairs.length < limit)) break;
+        inspected += 1;
         if (matchesContradictionListFilter(pair, filter, namespace, includeUnscopedForNamespace)) {
           pairs.push(pair);
         }

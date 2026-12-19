@@ -635,6 +635,12 @@ export async function maybeBuildProactiveSignalsSection(
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    const deadlinePromise = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve();
+      }, maxWaitMs);
+    });
     const caps = resolveCreationMemoryCapabilities(options.config);
     let commitmentMemories: readonly MemoryFile[] | undefined;
     const directCommitments: ProactiveSignalInput[] = [];
@@ -786,13 +792,6 @@ export async function maybeBuildProactiveSignalsSection(
     })();
 
     const allDone = Promise.allSettled([commitmentsTask, questionsTask, contradictionsTask]);
-    const deadlinePromise = new Promise<void>((resolve) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        resolve();
-      }, maxWaitMs);
-    });
-
     await Promise.race([allDone, deadlinePromise]);
     controller.abort();
 
