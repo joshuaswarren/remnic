@@ -1,8 +1,9 @@
 /**
- * Bounded, corpus-version-cached reader for `category: rule` files directly
- * under `<memoryDir>/rules/`. Extracted as a neutral module so both
+ * Corpus-version-cached reader for `category: rule` files directly under
+ * `<memoryDir>/rules/`. Extracted as a neutral module so both
  * `semantic-rule-verifier.ts` and `correction/instant-rule-promoter.ts` share
- * it without any circular import.
+ * it without any circular import. Reads only `<memoryDir>/rules/` (never the
+ * full 100k+ memory corpus) with 32-way bounded concurrency and symlink checks.
  */
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
@@ -12,11 +13,11 @@ import { getCategoryDir } from "./utils/category-dir.js";
 
 const INSTANT_RULES_CACHE_TTL_MS = 60_000;
 const MAX_RULE_CACHE_ENTRIES = 64;
+const READ_CONCURRENCY = 32;
 
 interface CachedInstantRules {
   version: number;
   fetchedAtMs: number;
-  maxFiles: number;
   rules: MemoryFile[];
 }
 
@@ -43,24 +44,15 @@ function setBoundedRuleCache(key: string, entry: CachedInstantRules): void {
   instantRulesDirCache.set(key, entry);
 }
 
-export async function readRuleMemoriesFast(
-  storage: StorageManager,
-  options: { maxFiles?: number } = {},
-): Promise<MemoryFile[]> {
-  const maxFiles =
-    options.maxFiles !== undefined && Number.isFinite(options.maxFiles) && options.maxFiles > 0
-      ? Math.floor(options.maxFiles)
-      : Number.POSITIVE_INFINITY;
+export async function readRuleMemoriesFast(storage: StorageManager): Promise<MemoryFile[]> {
   const version = storage.getMemoryCorpusVersion();
   const cacheEnabled = storage.isHotCacheEnabled();
-  const boundTag = Number.isFinite(maxFiles) ? String(maxFiles) : "all";
-  const cacheKey = `${storage.dir}::${storage.hotCacheKeyId()}::${boundTag}`;
+  const cacheKey = `${storage.dir}::${storage.hotCacheKeyId()}`;
   if (cacheEnabled) {
     const cached = instantRulesDirCache.get(cacheKey);
     if (
       cached &&
       cached.version === version &&
-      cached.maxFiles === maxFiles &&
       Date.now() - cached.fetchedAtMs < INSTANT_RULES_CACHE_TTL_MS
     ) {
       return cached.rules;
@@ -74,7 +66,7 @@ export async function readRuleMemoriesFast(
     if (st.isSymbolicLink() || !st.isDirectory()) return [];
   } catch {
     if (cacheEnabled) {
-      setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), maxFiles, rules: [] });
+      setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), rules: [] });
     }
     return [];
   }
@@ -91,7 +83,6 @@ export async function readRuleMemoriesFast(
 
   const filePaths: string[] = [];
   for (const dirName of dirs) {
-    if (filePaths.length >= maxFiles) break;
     const subDir = path.resolve(rulesRoot, dirName);
     if (!subDir.startsWith(rootPrefix)) continue;
     const subEntries = await readdir(subDir, { withFileTypes: true }).catch(() => []);
@@ -103,17 +94,14 @@ export async function readRuleMemoriesFast(
       const resolved = path.resolve(subDir, f);
       if (resolved.startsWith(rootPrefix)) {
         filePaths.push(resolved);
-        if (filePaths.length >= maxFiles) break;
       }
     }
   }
   for (const f of topFiles) {
-    if (filePaths.length >= maxFiles) break;
     const resolved = path.resolve(rulesRoot, f);
     if (resolved.startsWith(rootPrefix)) filePaths.push(resolved);
   }
 
-  const READ_CONCURRENCY = 32;
   const loaded: Array<MemoryFile | null> = new Array(filePaths.length).fill(null);
   for (let i = 0; i < filePaths.length; i += READ_CONCURRENCY) {
     const slice = filePaths.slice(i, i + READ_CONCURRENCY);
@@ -133,7 +121,7 @@ export async function readRuleMemoriesFast(
   );
 
   if (cacheEnabled) {
-    setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), maxFiles, rules });
+    setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), rules });
   }
   return rules;
 }

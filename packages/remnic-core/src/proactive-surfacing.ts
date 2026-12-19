@@ -382,20 +382,29 @@ export async function readRecentCommitmentsFromDir(
   signal?: AbortSignal,
   corpusVersion?: number,
   readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null>,
+  cacheKeyId?: string,
 ): Promise<ProactiveSignalInput[]> {
   if (signal?.aborted) return [];
-  const cached = commitmentsCache.get(memoryDir);
-  if (
-    cached &&
-    cached.version === corpusVersion &&
-    nowMs - cached.fetchedAtMs < COMMITMENTS_CACHE_TTL_MS
-  ) {
-    return cached.items;
-  }
+  // Keep raw filesystem reads strictly separate from storage-backed (potentially
+  // encrypted) reads, and scope storage-backed entries to their encryption key id.
+  // If a caller passes a custom readMemoryByPath without a cacheKeyId, bypass
+  // cross-caller sharing so two readers with different keys never share plaintext.
+  const canShareCache = !readMemoryByPath || Boolean(cacheKeyId);
+  const mapKey = readMemoryByPath ? `${memoryDir}::storage::${cacheKeyId ?? "uncached"}` : `${memoryDir}::raw`;
+  if (canShareCache) {
+    const cached = commitmentsCache.get(mapKey);
+    if (
+      cached &&
+      cached.version === corpusVersion &&
+      nowMs - cached.fetchedAtMs < COMMITMENTS_CACHE_TTL_MS
+    ) {
+      return cached.items;
+    }
 
-  const existingFlight = inFlightCommitments.get(memoryDir);
-  if (existingFlight && existingFlight.version === corpusVersion && !existingFlight.controller.signal.aborted) {
-    return awaitFlightWithCallerSignal(existingFlight, signal);
+    const existingFlight = inFlightCommitments.get(mapKey);
+    if (existingFlight && existingFlight.version === corpusVersion && !existingFlight.controller.signal.aborted) {
+      return awaitFlightWithCallerSignal(existingFlight, signal);
+    }
   }
 
   const controller = new AbortController();
@@ -407,7 +416,7 @@ export async function readRecentCommitmentsFromDir(
       const rootStat = await lstat(commitmentsRoot);
       if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
     } catch {
-      setBoundedCommitmentsCache(memoryDir, { version: corpusVersion, fetchedAtMs: nowMs, items: [] });
+      if (canShareCache) setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items: [] });
       return [];
     }
 
@@ -484,8 +493,8 @@ export async function readRecentCommitmentsFromDir(
       await scanFile(f, path.join(commitmentsRoot, f));
     }
 
-    if (!flightSignal.aborted) {
-      setBoundedCommitmentsCache(memoryDir, { version: corpusVersion, fetchedAtMs: nowMs, items });
+    if (!flightSignal.aborted && canShareCache) {
+      setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items });
     }
     return items;
   })();
@@ -496,12 +505,14 @@ export async function readRecentCommitmentsFromDir(
     waiters: 0,
     promise: loadPromise,
   };
-  inFlightCommitments.set(memoryDir, flight);
-  void loadPromise.finally(() => {
-    if (inFlightCommitments.get(memoryDir) === flight) {
-      inFlightCommitments.delete(memoryDir);
-    }
-  });
+  if (canShareCache) {
+    inFlightCommitments.set(mapKey, flight);
+    void loadPromise.finally(() => {
+      if (inFlightCommitments.get(mapKey) === flight) {
+        inFlightCommitments.delete(mapKey);
+      }
+    });
+  }
   return awaitFlightWithCallerSignal(flight, signal);
 }
 
@@ -511,7 +522,7 @@ export interface MaybeBuildProactiveSignalsOptions {
   config: PluginConfig;
   memoryDir: string;
   memoryDirs?: readonly string[];
-  memoryDirSources?: ReadonlyArray<{ dir: string; corpusVersion?: number; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }>;
+  memoryDirSources?: ReadonlyArray<{ dir: string; corpusVersion?: number; cacheKeyId?: string; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }>;
   corpusVersion?: number;
   namespace?: string;
   readAllMemories?: () => Promise<MemoryFile[]>;
@@ -537,7 +548,7 @@ export async function maybeBuildProactiveSignalsSection(
         if (options.readAllMemories) {
           commitmentMemories = await options.readAllMemories().catch(() => []);
         } else {
-          const sources: Array<{ dir: string; corpusVersion?: number; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }> = [];
+          const sources: Array<{ dir: string; corpusVersion?: number; cacheKeyId?: string; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }> = [];
           const seenDirs = new Set<string>();
           if (options.memoryDirSources && options.memoryDirSources.length > 0) {
             for (const src of options.memoryDirSources) {
@@ -567,6 +578,7 @@ export async function maybeBuildProactiveSignalsSection(
                 controller.signal,
                 src.corpusVersion,
                 src.readMemoryByPath,
+                src.cacheKeyId,
               ).catch(() => []),
             ),
           );
