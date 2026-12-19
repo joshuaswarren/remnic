@@ -383,6 +383,10 @@ function awaitFlightWithCallerSignal(
   });
 }
 
+function hasEnoentErrorCode(err: NodeJS.ErrnoException): boolean {
+  return err.code === "ENOENT";
+}
+
 export async function readRecentCommitmentsFromDir(
   memoryDir: string,
   nowMs: number = Date.now(),
@@ -390,20 +394,22 @@ export async function readRecentCommitmentsFromDir(
   corpusVersion?: number,
   readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null>,
   cacheKeyId?: string,
+  cacheOptions?: { hotCacheEnabled?: boolean; hotCacheTtlMs?: number },
 ): Promise<ProactiveSignalInput[]> {
   if (signal?.aborted) return [];
+  const ttlMs = cacheOptions?.hotCacheTtlMs ?? COMMITMENTS_CACHE_TTL_MS;
+  const hotCacheAllowed = (cacheOptions?.hotCacheEnabled ?? true) && ttlMs > 0;
   // Keep raw filesystem reads strictly separate from storage-backed (potentially
   // encrypted) reads, and scope storage-backed entries to their encryption key id.
-  // If a caller passes a custom readMemoryByPath without a cacheKeyId, bypass
-  // cross-caller sharing so two readers with different keys never share plaintext.
-  const canShareCache = !readMemoryByPath || Boolean(cacheKeyId);
+  // If hot cache is disabled or a custom reader lacks a cacheKeyId, bypass caching.
+  const canShareCache = hotCacheAllowed && (!readMemoryByPath || Boolean(cacheKeyId));
   const mapKey = readMemoryByPath ? `${memoryDir}::storage::${cacheKeyId ?? "uncached"}` : `${memoryDir}::raw`;
   if (canShareCache) {
     const cached = commitmentsCache.get(mapKey);
     if (
       cached &&
       cached.version === corpusVersion &&
-      nowMs - cached.fetchedAtMs < COMMITMENTS_CACHE_TTL_MS
+      nowMs - cached.fetchedAtMs < ttlMs
     ) {
       return cached.items;
     }
@@ -419,16 +425,24 @@ export async function readRecentCommitmentsFromDir(
   const loadPromise = (async (): Promise<ProactiveSignalInput[]> => {
     const commitmentsRoot = path.resolve(getCategoryDir(memoryDir, "commitment"));
     const rootPrefix = commitmentsRoot.endsWith(path.sep) ? commitmentsRoot : `${commitmentsRoot}${path.sep}`;
+    let hadIoError = false;
     try {
       const rootStat = await lstat(commitmentsRoot);
       if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
-    } catch {
-      if (canShareCache) setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items: [] });
+    } catch (err) {
+      if (err instanceof Error && hasEnoentErrorCode(err) && canShareCache) {
+        setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items: [] });
+      }
       return [];
     }
 
     if (flightSignal.aborted) return [];
-    const entries = await readdir(commitmentsRoot, { withFileTypes: true }).catch(() => []);
+    let entries;
+    try {
+      entries = await readdir(commitmentsRoot, { withFileTypes: true });
+    } catch {
+      return [];
+    }
     const dirs = entries
       .filter((e) => e.isDirectory() && !e.isSymbolicLink())
       .map((e) => e.name)
@@ -449,7 +463,10 @@ export async function readRecentCommitmentsFromDir(
       if (!resolved.startsWith(rootPrefix)) return;
       scanned += 1;
       if (readMemoryByPath) {
-        const mem = await readMemoryByPath(resolved).catch(() => null);
+        const mem = await readMemoryByPath(resolved).catch((err) => {
+          if (!(err instanceof Error && hasEnoentErrorCode(err))) hadIoError = true;
+          return null;
+        });
         if (!mem) return;
         if (mem.frontmatter.category !== "commitment") return;
         const status = (mem.frontmatter.status ?? "").toLowerCase();
@@ -469,7 +486,10 @@ export async function readRecentCommitmentsFromDir(
         });
         return;
       }
-      const content = await readFile(resolved, "utf8").catch(() => "");
+      const content = await readFile(resolved, "utf8").catch((err) => {
+        if (!(err instanceof Error && hasEnoentErrorCode(err))) hadIoError = true;
+        return "";
+      });
       if (!content) return;
       const parsed = parseCommitmentMarkdown(name, content);
       if (parsed) items.push(parsed);
@@ -481,7 +501,10 @@ export async function readRecentCommitmentsFromDir(
       }
       const subDir = path.resolve(commitmentsRoot, dirName);
       if (!subDir.startsWith(rootPrefix)) continue;
-      const subEntries = await readdir(subDir, { withFileTypes: true }).catch(() => []);
+      const subEntries = await readdir(subDir, { withFileTypes: true }).catch((err) => {
+        if (!(err instanceof Error && hasEnoentErrorCode(err))) hadIoError = true;
+        return [];
+      });
       const mdFiles = subEntries
         .filter((e) => e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".md"))
         .map((e) => e.name)
@@ -501,7 +524,7 @@ export async function readRecentCommitmentsFromDir(
       await scanFile(f, path.join(commitmentsRoot, f));
     }
 
-    if (!flightSignal.aborted && canShareCache) {
+    if (!flightSignal.aborted && canShareCache && !hadIoError) {
       setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items });
     }
     return items;
@@ -543,7 +566,7 @@ export interface MaybeBuildProactiveSignalsOptions {
   config: PluginConfig;
   memoryDir: string;
   memoryDirs?: readonly string[];
-  memoryDirSources?: ReadonlyArray<{ dir: string; corpusVersion?: number; cacheKeyId?: string; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }>;
+  memoryDirSources?: ReadonlyArray<{ dir: string; corpusVersion?: number; cacheKeyId?: string; hotCacheEnabled?: boolean; hotCacheTtlMs?: number; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }>;
   corpusVersion?: number;
   namespace?: string;
   readAllMemories?: () => Promise<MemoryFile[]>;
@@ -571,7 +594,7 @@ export async function maybeBuildProactiveSignalsSection(
         if (options.readAllMemories) {
           commitmentMemories = await options.readAllMemories().catch(() => []);
         } else {
-          const sources: Array<{ dir: string; corpusVersion?: number; cacheKeyId?: string; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }> = [];
+          const sources: Array<{ dir: string; corpusVersion?: number; cacheKeyId?: string; hotCacheEnabled?: boolean; hotCacheTtlMs?: number; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }> = [];
           const seenDirs = new Set<string>();
           if (options.memoryDirSources && options.memoryDirSources.length > 0) {
             for (const src of options.memoryDirSources) {
@@ -602,6 +625,7 @@ export async function maybeBuildProactiveSignalsSection(
                 src.corpusVersion,
                 src.readMemoryByPath,
                 src.cacheKeyId,
+                { hotCacheEnabled: src.hotCacheEnabled, hotCacheTtlMs: src.hotCacheTtlMs },
               ).catch(() => []),
             ),
           );
