@@ -140,7 +140,7 @@ export async function ingestReplayBatchBuffered(
         sessionKey: bufferKey,
         principal: options.principalOverride,
         namespace: resolvedWriteTarget,
-        isLiveSession: true,
+        isLiveSession: !bufferKey.startsWith("replay:"),
         preAuthorizedTarget: true,
       });
     }

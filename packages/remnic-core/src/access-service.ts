@@ -4914,11 +4914,12 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
    * "ineligible_category" }` so a ledger drainer doesn't need to pre-filter.
    */
   async memoryOutcome(request: { memoryId: string; outcome: MemoryOutcomeKind; reason?: string; lesson?: string; namespace?: string; principal?: string; sessionKey?: string; timestamp?: string }): Promise<(RecordMemoryOutcomeResult & { promotedRuleId?: string }) | { ok: true; recorded: false; promotedRuleId: string }> {
-    if (request.memoryId.includes("/") || request.memoryId.includes("\\")) throw new EngramAccessInputError("memoryId must not contain path separators");
+    const memoryId = request.memoryId.trim();
+    if (memoryId.includes("/") || memoryId.includes("\\")) throw new EngramAccessInputError("memoryId must not contain path separators");
     const storage = await this.orchestrator.getStorage(this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal));
-    const promotedRuleId = request.outcome === "failure" ? await tryPromoteInstantRuleFromSignal({ correctionEnabled: resolveRecallAuxiliaryCapabilities(this.orchestrator.config).correction, text: request.lesson ?? request.reason, kind: "outcome", tag: "outcome-failure", origin: "task-outcome", sourceMemoryId: request.memoryId, sessionKey: request.sessionKey, resolveStorage: async () => storage }) : undefined;
-    if (!request.memoryId) return promotedRuleId ? { ok: true, recorded: false, promotedRuleId } : { ok: false, reason: "invalid_path", message: "memoryId is required unless a failure lesson is provided" };
-    const base = await recordMemoryOutcome(storage, { memoryPath: `${request.memoryId}.md`, outcome: request.outcome, timestamp: request.timestamp });
+    const promotedRuleId = request.outcome === "failure" ? await tryPromoteInstantRuleFromSignal({ correctionEnabled: resolveRecallAuxiliaryCapabilities(this.orchestrator.config).correction, text: request.lesson ?? request.reason, kind: "outcome", tag: "outcome-failure", origin: "task-outcome", sourceMemoryId: memoryId, sessionKey: request.sessionKey, resolveStorage: async () => storage }) : undefined;
+    if (!memoryId) return promotedRuleId ? { ok: true, recorded: false, promotedRuleId } : { ok: false, reason: "invalid_path", message: "memoryId is required unless a failure lesson is provided" };
+    const base = await recordMemoryOutcome(storage, { memoryPath: `${memoryId}.md`, outcome: request.outcome, timestamp: request.timestamp });
     return promotedRuleId ? { ...base, promotedRuleId } : base;
   }
 

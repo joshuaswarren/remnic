@@ -84,7 +84,6 @@ export interface PromoteInstantRuleResult {
 
 const MIN_RULE_CHARS = 12;
 const MAX_RULE_CHARS = 480;
-const DUPLICATE_TOKEN_JACCARD_FLOOR = 0.85;
 
 // Anti-fixture guards mirroring passive-correction-detector.ts.
 const HYPOTHETICAL_RE =
