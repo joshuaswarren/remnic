@@ -1,5 +1,8 @@
 import { getCachedRuleMemories, setCachedRuleMemories } from "./memory-cache.js";
+import { readdir, stat } from "node:fs/promises";
+import path from "node:path";
 import { StorageManager } from "./storage.js";
+import { getCategoryDir } from "./utils/category-dir.js";
 import type { MemoryFile } from "./types.js";
 import { countRecallTokenOverlap, normalizeRecallTokens } from "./recall-tokenization.js";
 import { INSTANT_RULE_SOURCE } from "./correction/instant-rule-promoter.js";
@@ -112,6 +115,91 @@ export function compareVerifiedSemanticRuleResults(
   );
 }
 
+
+const INSTANT_RULES_CACHE_TTL_MS = 60_000;
+const MAX_RULE_DIR_FILES = 1000;
+
+interface CachedInstantRules {
+  fetchedAtMs: number;
+  rules: MemoryFile[];
+}
+
+const instantRulesDirCache = new Map<string, CachedInstantRules>();
+
+/**
+ * Fast bounded reader for `category: rule` files directly under
+ * `<memoryDir>/rules/` via `storage.readMemoryByPath` (preserving secure-store
+ * decryption and canonical frontmatter parsing) so instant rule promotion and
+ * recall never stall on full-corpus `readAllMemories()` scans of 100k+ stores.
+ */
+export async function readRuleMemoriesFast(storage: StorageManager): Promise<MemoryFile[]> {
+  const version = storage.getMemoryCorpusVersion();
+  const cacheEnabled = storage.isHotCacheEnabled();
+  const cacheKey = `${storage.dir}::${storage.hotCacheKeyId()}::v${version}`;
+  if (cacheEnabled) {
+    const cached = instantRulesDirCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAtMs < INSTANT_RULES_CACHE_TTL_MS) {
+      return cached.rules;
+    }
+  }
+
+  const rulesRoot = path.resolve(getCategoryDir(storage.dir, "rule"));
+  const rootPrefix = rulesRoot.endsWith(path.sep) ? rulesRoot : `${rulesRoot}${path.sep}`;
+  try {
+    const st = await stat(rulesRoot);
+    if (!st.isDirectory()) return [];
+  } catch {
+    if (cacheEnabled) instantRulesDirCache.set(cacheKey, { fetchedAtMs: Date.now(), rules: [] });
+    return [];
+  }
+
+  const entries = await readdir(rulesRoot, { withFileTypes: true }).catch(() => []);
+  const dirs = entries
+    .filter((e) => e.isDirectory())
+    .map((e) => e.name)
+    .sort((a, b) => b.localeCompare(a));
+  const topFiles = entries
+    .filter((e) => e.isFile() && e.name.endsWith(".md"))
+    .map((e) => e.name)
+    .sort((a, b) => b.localeCompare(a));
+
+  const filePaths: string[] = [];
+  for (const dirName of dirs) {
+    if (filePaths.length >= MAX_RULE_DIR_FILES) break;
+    const subDir = path.resolve(rulesRoot, dirName);
+    if (!subDir.startsWith(rootPrefix)) continue;
+    const subFiles = await readdir(subDir).catch(() => []);
+    for (const f of subFiles.filter((name) => name.endsWith(".md")).sort((a, b) => b.localeCompare(a))) {
+      const resolved = path.resolve(subDir, f);
+      if (resolved.startsWith(rootPrefix)) {
+        filePaths.push(resolved);
+        if (filePaths.length >= MAX_RULE_DIR_FILES) break;
+      }
+    }
+  }
+  for (const f of topFiles) {
+    if (filePaths.length >= MAX_RULE_DIR_FILES) break;
+    const resolved = path.resolve(rulesRoot, f);
+    if (resolved.startsWith(rootPrefix)) filePaths.push(resolved);
+  }
+
+  const loaded = await Promise.all(
+    filePaths.map((fp) => storage.readMemoryByPath(fp).catch(() => null)),
+  );
+  const rules = loaded.filter(
+    (m): m is MemoryFile =>
+      m !== null &&
+      m.frontmatter.category === "rule" &&
+      m.frontmatter.status !== "archived" &&
+      m.frontmatter.status !== "forgotten",
+  );
+
+  if (cacheEnabled) {
+    instantRulesDirCache.set(cacheKey, { fetchedAtMs: Date.now(), rules });
+  }
+  return rules;
+}
+
 export async function searchVerifiedSemanticRules(options: {
   memoryDir: string;
   query: string;
@@ -134,24 +222,27 @@ export async function searchVerifiedSemanticRules(options: {
   // creates/writeChunk bump only the corpus sentinel. Keying on memory-status
   // would let a peer process serve a stale rule set that omits newly created
   // rule memories.
-  const version = storage.getMemoryCorpusVersion();
-
-  // Use derived rule cache to avoid O(146K) iteration on every call — but honor
-  // the hotMemoriesCacheEnabled opt-out (Codex P2): when disabled, never read or
-  // retain the derived cache, always rebuild from a fresh scan.
-  const cacheEnabled = storage.isHotCacheEnabled();
-  const keyId = storage.hotCacheKeyId();
-  let cachedRules = cacheEnabled ? getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs()) : null;
-  if (!cachedRules) {
-    const allMems = await storage.readAllMemories();
-    cachedRules = setCachedRuleMemories(storage.dir, allMems, version, cacheEnabled, keyId);
+  const instantOnly = options.instantOnly === true;
+  let ruleMemories: readonly MemoryFile[];
+  let memoryById: ReadonlyMap<string, MemoryFile>;
+  if (instantOnly) {
+    ruleMemories = await readRuleMemoriesFast(storage);
+    memoryById = new Map();
+  } else {
+    const version = storage.getMemoryCorpusVersion();
+    const cacheEnabled = storage.isHotCacheEnabled();
+    const keyId = storage.hotCacheKeyId();
+    let cachedRules = cacheEnabled ? getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs()) : null;
+    if (!cachedRules) {
+      const allMems = await storage.readAllMemories();
+      cachedRules = setCachedRuleMemories(storage.dir, allMems, version, cacheEnabled, keyId);
+    }
+    ruleMemories = cachedRules.all;
+    memoryById = cachedRules.byId;
   }
-  const { all: ruleMemories, byId: memoryById } = cachedRules;
   const minEffectiveConfidence = options.minEffectiveConfidence ?? DEFAULT_MIN_EFFECTIVE_CONFIDENCE;
 
   const candidates: VerifiedSemanticRuleResult[] = [];
-  // ruleMemories is pre-filtered to category=rule and recall-hidden statuses.
-  const instantOnly = options.instantOnly === true;
   const includeInstantRules = options.includeInstantRules !== false;
   for (const memory of ruleMemories) {
     if (memory.frontmatter.status === "superseded") continue;

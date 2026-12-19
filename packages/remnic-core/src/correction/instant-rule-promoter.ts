@@ -17,7 +17,7 @@
  *     `lifecycleState: "active"`, and invalidates the memory/rule cache.
  *   - Zero history deletion: superseded or corrected memories stay intact.
  */
-import { getCachedRuleMemories, setCachedRuleMemories } from "../memory-cache.js";
+import { readRuleMemoriesFast } from "../semantic-rule-verifier.js";
 import { composeMemoryEnvelope } from "../write-envelope.js";
 import { log } from "../logger.js";
 import { serializeMutations } from "../utils/serialize-mutations.js";
@@ -362,17 +362,8 @@ export async function promoteInstantBehavioralRule(
   }
 
   return serializeMutations(storage.dir, async () => {
-    const version = storage.getMemoryCorpusVersion();
-    const cacheEnabled = storage.isHotCacheEnabled();
-    const keyId = storage.hotCacheKeyId();
-    let cachedRules = cacheEnabled
-      ? getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs())
-      : null;
-    if (!cachedRules) {
-      const allMems = await storage.readAllMemories();
-      cachedRules = setCachedRuleMemories(storage.dir, allMems, version, cacheEnabled, keyId);
-    }
-    const existing = findMatchingActiveRule(cachedRules.all, candidate);
+    const existingRules = await readRuleMemoriesFast(storage);
+    const existing = findMatchingActiveRule(existingRules, candidate);
     const nowIso = new Date().toISOString();
 
     if (existing) {
