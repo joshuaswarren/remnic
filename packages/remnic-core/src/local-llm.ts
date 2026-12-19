@@ -1123,6 +1123,23 @@ export class LocalLlmClient {
           this.consecutive400s = 0;
           return null;
         }
+        // Wrong model name / route (404) is a config or pool mismatch — retrying
+        // every lcm-summarize batch pegs the event loop (jarvis-ml #3836).
+        if (response.status === 404) {
+          const modelRouteFailure =
+            extractNonRecoverableBackendReason(reason) ??
+            extractNonRecoverableBackendReasonFromErrorText(responseBody);
+          if (modelRouteFailure) {
+            this.markBackendUnavailable(
+              modelRouteFailure,
+              this.config.localLlm400CooldownMs,
+              chatUrl,
+              operation,
+            );
+            this.consecutive400s = 0;
+            return null;
+          }
+        }
         if (response.status === 400) {
           this.consecutive400s += 1;
           if (this.consecutive400s >= this.config.localLlm400TripThreshold) {

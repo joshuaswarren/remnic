@@ -154,11 +154,32 @@ export async function recallWithOptionalFastPath(options: {
   return { hit: false, result };
 }
 
-/** Per-call transport fields must not collapse distinct recall attempts. */
+/**
+ * Cache-key envelope: drop per-request noise that does not change recall
+ * memory selection for the common chunk/section path (#14083 / #3836).
+ *
+ * `sessionKey` and `cwd` still affect raw disclosure, coding overlays, and
+ * LCM read fallbacks — keep them in the key when those features are active.
+ */
 export function recallEnvelopeForCacheKey(envelope: RecallRequest): RecallRequest {
-  const { deadlineMs: _deadlineMs, traceId: _traceId, ...rest } = envelope;
+  const {
+    deadlineMs: _deadlineMs,
+    traceId: _traceId,
+    sessionKey: _sessionKey,
+    cwd: _cwd,
+    ...rest
+  } = envelope;
   void _deadlineMs;
   void _traceId;
+  const keepSessionScoped =
+    envelope.codingContext !== undefined ||
+    envelope.disclosure === "raw" ||
+    envelope.mode === "graph_mode";
+  if (keepSessionScoped) {
+    return { ...rest, sessionKey: envelope.sessionKey, cwd: envelope.cwd };
+  }
+  void _sessionKey;
+  void _cwd;
   return rest;
 }
 

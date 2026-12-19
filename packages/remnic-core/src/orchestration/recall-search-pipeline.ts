@@ -25,6 +25,7 @@ import { StorageManager } from "../index.js";
 import { applyDirectorySidecarDrillDown, isDirectorySidecarsEnabledForDir } from "../directory-sidecars.js";
 import { inferIntentFromText, intentCompatibilityScore } from "../intent.js";
 import { log } from "../logger.js";
+import { yieldToEventLoop } from "../recall-qos.js";
 import { NamespaceStorageRouter } from "../namespaces/storage.js";
 import { NegativeExampleStore } from "../negative.js";
 import { normalizeFlatQmdResults, qmdCollectionPathParts } from "./qmd-result-resolver.js";
@@ -1081,6 +1082,7 @@ export class RecallSearchPipelineCoordinator {
       return { memoryByPath, checkedPaths, unreadablePaths, completed: true };
     }
 
+    let scanned = 0;
     for (const result of results) {
       if (!result.path) continue;
       if (hasMemoryForResult(memoryByPath, result)) {
@@ -1105,6 +1107,10 @@ export class RecallSearchPipelineCoordinator {
           continue;
         }
         throw err;
+      }
+      scanned += 1;
+      if (scanned % 8 === 0) {
+        await yieldToEventLoop();
       }
     }
 
