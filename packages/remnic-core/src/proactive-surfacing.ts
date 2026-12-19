@@ -1,3 +1,6 @@
+import { resolveCreationMemoryCapabilities } from "./capabilities.js";
+import { log } from "./logger.js";
+import type { PluginConfig } from "./types.js";
 /**
  * Proactive High-Signal Surfacing (Breakthrough #4).
  *
@@ -248,4 +251,33 @@ export function formatProactiveSignalsSection(
     lines.push(`- **[${item.kind}]** ${item.text}${suffix}`);
   }
   return lines.join("\n");
+}
+
+export async function maybeBuildProactiveSignalsSection(options: {
+  asOfMs?: number;
+  enabled: boolean;
+  config: PluginConfig;
+  memoryDir: string;
+  namespace?: string;
+  readAllMemories: () => Promise<MemoryFile[]>;
+}): Promise<string | null> {
+  if (!options.enabled || (options.asOfMs !== undefined && Number.isFinite(options.asOfMs))) {
+    return null;
+  }
+  try {
+    const caps = resolveCreationMemoryCapabilities(options.config);
+    const commitmentCandidates = caps.commitmentLedger
+      ? await options.readAllMemories().catch(() => [])
+      : [];
+    const signals = collectProactiveSignals({
+      memoryDir: options.memoryDir,
+      namespace: options.namespace,
+      memories: commitmentCandidates,
+      maxItems: DEFAULT_PROACTIVE_SURFACING_LIMIT,
+    });
+    return formatProactiveSignalsSection(signals);
+  } catch (err) {
+    log.debug(`recall: proactive signals surfacing failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
 }
