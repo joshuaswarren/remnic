@@ -28,6 +28,13 @@ test("only interactive HTTP recall caps the deadline; explicit graph and debug c
   assert.equal(expired.recallEnvelope.deadlineMs, cutoff);
 });
 
+test("configured recallStateViews disables the interactive HTTP deadline cap", () => {
+  const body = { query: "when did the deploy window change before launch port", deadlineMs: 4000 };
+  const enabled = buildRecallTransportEnvelope(body, undefined, { includeLowConfidence: false, recallStateViews: true });
+  assert.equal(enabled.interactiveRecall, false);
+  assert.equal(enabled.recallEnvelope.deadlineMs, 4000);
+});
+
 test("a deadline miss cannot poison the cache, and a concurrent write invalidates the read", () => {
   const fp = new RecallFastPath();
   const turn = fp.beginHttpTurn({

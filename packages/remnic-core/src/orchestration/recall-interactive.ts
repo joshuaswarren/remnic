@@ -25,6 +25,7 @@ export const INTERACTIVE_RECALL_MS = 130;
 const QMD_MS = 30;
 const LOCAL_READ_MS = 65;
 const MAX_LOCAL_CANDIDATES = 48;
+const QMD_REPROBE_COOLDOWN_MS = 60_000;
 
 interface RecallPlan {
   prompt: string;
@@ -113,9 +114,42 @@ async function localCandidates(
     }),
   ));
   return {
-    rows: groups.flatMap(group => group.rows).sort((a, b) => b.score - a.score).slice(0, plan.qmdFetchLimit),
+    rows: groups.flatMap(group => group.rows).sort((a, b) => b.score - a.score),
     source: groups.some(group => group.indexed && group.rows.length) ? "local_fts5" : "local_lexical",
   };
+}
+
+function scopeInteractiveRows(deps: RecallInternalDeps, plan: RecallPlan, rows: QmdSearchResult[]) {
+  return rows.filter(row => plan.recallNamespaces.includes(row.namespace ?? deps.namespaceFromPath(row.path))
+    && !isGenericRecallExcludedPath(row.path, deps.config, "qmd"));
+}
+
+async function admitInteractiveRows(
+  deps: RecallInternalDeps, plan: RecallPlan, rows: QmdSearchResult[], signal: AbortSignal,
+): Promise<QmdSearchResult[]> {
+  const scoped = scopeInteractiveRows(deps, plan, rows);
+  if (!scoped.length) return [];
+  const safe = await deps.filterSearchResultsForRecall(scoped, undefined, {
+    asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive, abortSignal: signal,
+    dropUnresolved: true, recallNamespaces: plan.recallNamespaces, requestingConnector: plan.options.sourceConnector,
+  });
+  return safe.results.slice(0, plan.qmdFetchLimit);
+}
+
+async function maybeReprobeQmd(deps: RecallInternalDeps, signal: AbortSignal): Promise<void> {
+  if (deps.qmd.isAvailable()) return;
+  const now = Date.now();
+  if (deps.lastQmdReprobeAtMs && now - deps.lastQmdReprobeAtMs < QMD_REPROBE_COOLDOWN_MS) return;
+  deps.lastQmdReprobeAtMs = now;
+  const reprobe = createEnrichmentAbortHandle(signal, Math.min(QMD_MS, 8));
+  try {
+    await raceAbort(deps.qmd.probe(), reprobe.signal);
+  } catch (error) {
+    throwIfAborted(signal);
+    log.debug(`Interactive QMD reprobe skipped: ${error}`);
+  } finally {
+    reprobe.dispose();
+  }
 }
 
 async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: SearchDegradation[]): Promise<Candidates> {
@@ -134,15 +168,20 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   const cached = getCachedQmdRecall<QmdSearchResult[]>(key, {
     freshTtlMs: config.qmdRecallCacheTtlMs, staleTtlMs: config.qmdRecallCacheStaleTtlMs,
   });
-  if (cached?.source === "fresh") return { rows: cached.value, source: "hot_qmd" };
+  if (cached?.source === "fresh") {
+    const admitted = await admitInteractiveRows(deps, plan, cached.value, options.abortSignal);
+    return { rows: admitted, source: "hot_qmd" };
+  }
   const local = createEnrichmentAbortHandle(options.abortSignal, LOCAL_READ_MS);
   const qmd = createEnrichmentAbortHandle(options.abortSignal,
     Math.min(QMD_MS, config.recallEnrichmentDeadlineMs || QMD_MS));
-  const fallback = localCandidates(deps, plan, prefilter, local.signal).then(current => {
-    if (current.rows[plan.recallResultLimit - 1]?.score === 1) qmd.cancel();
-    return current;
+  const fallback = localCandidates(deps, plan, prefilter, local.signal).then(async current => {
+    const admitted = await admitInteractiveRows(deps, plan, current.rows, local.signal);
+    if (admitted[plan.recallResultLimit - 1]?.score === 1) qmd.cancel();
+    return { rows: admitted, source: current.source };
   }).finally(local.dispose);
   try {
+    await maybeReprobeQmd(deps, options.abortSignal ?? qmd.signal);
     if (!deps.qmd.isAvailable()) {
       failures.push({ backend: "qmd", code: "backend_unavailable" });
     } else {
@@ -153,10 +192,11 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
           onDegradation: d => { if (!qmd.signal.aborted) failures.push(d); },
         },
       ), qmd.signal);
-      if (rows.length) {
+      const admitted = await admitInteractiveRows(deps, plan, rows, qmd.signal);
+      if (admitted.length) {
         local.cancel();
-        if (!failures.length) setCachedQmdRecall(key, rows, { maxEntries: config.qmdRecallCacheMaxEntries });
-        return { rows, source: "hot_qmd" };
+        if (!failures.length) setCachedQmdRecall(key, admitted, { maxEntries: config.qmdRecallCacheMaxEntries });
+        return { rows: admitted, source: "hot_qmd" };
       }
     }
   } catch (error) {
@@ -170,7 +210,8 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   }
   const current = await fallback;
   if (current.rows.length || !cached) return current;
-  return { rows: cached.value, source: "qmd_cache" };
+  const admitted = await admitInteractiveRows(deps, plan, cached.value, options.abortSignal);
+  return { rows: admitted, source: "qmd_cache" };
 }
 
 /** Only search and memory admission run on the interactive path. All candidate sources use the same policy. */
@@ -181,9 +222,7 @@ export async function runInteractiveRecall(deps: RecallInternalDeps, plan: Recal
   const hits = recallResultLimit > 0 ? await retrieve(deps, plan, failures) : undefined;
   throwIfAborted(options.abortSignal);
   if (hits?.rows.length) {
-    const scoped = hits.rows.filter(row => recallNamespaces.includes(row.namespace ?? deps.namespaceFromPath(row.path))
-      && !isGenericRecallExcludedPath(row.path, deps.config, "qmd"));
-    const safe = await deps.filterSearchResultsForRecall(scoped, undefined, {
+    const safe = await deps.filterSearchResultsForRecall(hits.rows, undefined, {
       asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive, abortSignal: options.abortSignal,
       dropUnresolved: true, recallNamespaces, requestingConnector: options.sourceConnector,
     });

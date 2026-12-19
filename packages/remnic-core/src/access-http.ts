@@ -1070,6 +1070,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         tags,
         tagMatch,
         includeLowConfidence,
+        recallStateViews: this.service.configRef?.recallStateViews,
       });
       await respondAccessRecallWithFastPath({
         recallFastPath: this.recallFastPath,

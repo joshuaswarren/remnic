@@ -9,6 +9,7 @@ import type { RecallRequest } from "./access-schema.js";
 import type { EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
 import { tokenCapabilityStore } from "./access-token-capabilities.js";
 import { INTERACTIVE_RECALL_MS } from "./orchestration/recall-interactive.js";
+import { resolveRecallStateViewActive } from "./recall-state-view-admission.js";
 import { resolveClientDeadlineAtMs } from "./recall-qos.js";
 import type { ServerResponse } from "node:http";
 import type { RecallDisclosure } from "./types.js";
@@ -35,6 +36,7 @@ export type RecallTransportEnvelopeOverlays = {
   tags?: string[];
   tagMatch?: RecallRequest["tagMatch"];
   includeLowConfidence: boolean;
+  recallStateViews?: boolean;
 };
 
 /** Assemble the transport recall envelope (namespace + query overlays). */
@@ -44,8 +46,13 @@ export function buildRecallTransportEnvelope(
   overlays: RecallTransportEnvelopeOverlays
 ) {
   const recallEnvelope: RecallRequest = { ...body, namespace };
+  const stateViewActive = resolveRecallStateViewActive(
+    { stateView: body.stateView },
+    { recallStateViews: overlays.recallStateViews },
+    body.query ?? "",
+  );
   const interactiveRecall = !body.includeDebug && body.mode !== "graph_mode" && body.mode !== "no_recall"
-    && !body.stateView && body.topK !== 0;
+    && !stateViewActive && body.topK !== 0;
   if (interactiveRecall) {
     const now = Date.now();
     const ceiling = now + INTERACTIVE_RECALL_MS;

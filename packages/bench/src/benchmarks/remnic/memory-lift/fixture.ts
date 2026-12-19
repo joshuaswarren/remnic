@@ -1,4 +1,5 @@
 import type { StorageManager } from "@remnic/core";
+import { composeMemoryEnvelope } from "@remnic/core/write-envelope";
 
 export const SCOPE = "default";
 export const TOP_K = 4;
@@ -27,9 +28,13 @@ export async function buildCorpus(storage: StorageManager): Promise<Map<string, 
   const pages = new Map<string, Evidence>();
   const change = "2025-06-01T00:00:00.000Z";
   async function store(body: string, source: string, retired = false) {
-    const { id } = await storage.writeMemory("fact", body, retired
-      ? { source, validAt: "2025-01-01T00:00:00.000Z", invalidAt: change, status: "superseded" }
-      : { source, validAt: change });
+    const envelope = composeMemoryEnvelope({ content: body, category: "fact" }, { source });
+    const { id } = await storage.writeSealedMemory(
+      envelope,
+      retired
+        ? { validAt: "2025-01-01T00:00:00.000Z", invalidAt: change, status: "superseded" }
+        : { validAt: change },
+    );
     const page = await storage.getMemoryById(id);
     if (!page || page.frontmatter.source !== source) throw new Error(`Unattributed corpus page: ${id}`);
     if ((page.frontmatter.status === "superseded") !== retired) throw new Error(`Wrong lifecycle for ${id}`);
