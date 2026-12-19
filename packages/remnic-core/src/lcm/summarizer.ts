@@ -99,6 +99,7 @@ export class LcmSummarizer {
       msg_start: messages[0].turn_index,
       msg_end: messages[messages.length - 1].turn_index,
       escalation: summary.escalation,
+      fallback_reason: summary.fallbackReason,
     });
 
     return true;
@@ -139,6 +140,7 @@ export class LcmSummarizer {
             msg_start: batch[0].msg_start,
             msg_end: batch[batch.length - 1].msg_end,
             escalation: summary.escalation,
+            fallback_reason: summary.fallbackReason,
           },
           batch.map((n) => n.id),
         );
@@ -157,14 +159,23 @@ export class LcmSummarizer {
   private async summarizeWithEscalation(
     text: string,
     targetTokens: number,
-  ): Promise<{ text: string; escalation: number }> {
+  ): Promise<{
+    text: string;
+    escalation: number;
+    fallbackReason: string | null;
+  }> {
     const { deterministicMaxTokens, telemetryPrefilterEnabled } = this.config;
     const result = await summarizeContextPure(text, targetTokens, "auto", {
       llm: this.summarizeFn,
       deterministicMaxTokens,
       telemetryPrefilterEnabled,
     });
-    return { text: result.text, escalation: result.escalation ?? 2 };
+    const escalation = result.escalation ?? 2;
+    const fallbackReason =
+      result.method === "deterministic" && result.fallback
+        ? (result.fallbackReason ?? null)
+        : null;
+    return { text: result.text, escalation, fallbackReason };
   }
 }
 

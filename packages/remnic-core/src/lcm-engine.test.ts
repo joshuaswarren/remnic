@@ -190,6 +190,45 @@ test("LCM deterministically compresses mechanical telemetry without calling the 
   }
 });
 
+test("LCM persists fallback_reason when summarize degrades to deterministic truncation", async () => {
+  const memoryDir = await mkdtemp(
+    path.join(os.tmpdir(), "engram-lcm-fallback-reason-"),
+  );
+
+  try {
+    // SAFETY: test fixture extends createPluginConfig with lcmLeafBatchSize only.
+    const engine = new LcmEngine(
+      {
+        ...createPluginConfig(memoryDir),
+        lcmLeafBatchSize: 2,
+      } as PluginConfig,
+      async () => null,
+    );
+
+    await engine.observeMessages("session-fallback", [
+      { role: "user", content: "alpha" },
+      { role: "assistant", content: "beta" },
+    ]);
+    await engine.waitForSessionObserveIdle("session-fallback");
+
+    const db = openLcmDatabase(memoryDir);
+    try {
+      // SAFETY: engine observe wrote exactly one summary row for this session.
+      const row = db
+        .prepare(
+          "SELECT escalation, fallback_reason FROM lcm_summary_nodes WHERE session_id = ?",
+        )
+        .get("session-fallback") as { escalation: number; fallback_reason: string };
+      assert.equal(row.escalation, 2);
+      assert.equal(row.fallback_reason, "llm_empty");
+    } finally {
+      db.close();
+    }
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
 test("LCM keeps semantic summarization when telemetry contains durable cues", async () => {
   const memoryDir = await mkdtemp(
     path.join(os.tmpdir(), "engram-lcm-telemetry-durable-cue-"),

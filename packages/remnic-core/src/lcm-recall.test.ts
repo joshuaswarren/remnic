@@ -42,6 +42,7 @@ test("assembleCompressedHistory excludes old summaries that straddle the fresh t
         msg_start: start,
         msg_end: end,
         escalation: 0,
+        fallback_reason: null,
       });
     }
 
@@ -55,6 +56,7 @@ test("assembleCompressedHistory excludes old summaries that straddle the fresh t
       msg_start: 0,
       msg_end: 31,
       escalation: 0,
+      fallback_reason: null,
     });
 
     const section = assembleCompressedHistory(dag, archive, sessionId, {

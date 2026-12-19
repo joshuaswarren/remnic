@@ -21,7 +21,6 @@ export interface TruthDurabilityInput {
   tags?: readonly string[];
   content?: string;
   structuredAttributes?: Record<string, string>;
-  pinned?: boolean;
   source?: string;
 }
 
@@ -39,6 +38,7 @@ const ENDURING_CATEGORIES = new Set(["preference", "rule", "principle"]);
 
 const ENDURING_TAGS = new Set([
   "standing",
+  "pinned",
   "enduring",
   "behavioral-rule",
   "instant-rule",
@@ -123,7 +123,6 @@ export function classifyTruthDurability(input: TruthDurabilityInput): TruthDurab
   const tags = normalizedSet(input.tags);
   const source = (input.source ?? "").trim().toLowerCase();
 
-  if (input.pinned === true) return "enduring";
   if (ENDURING_CATEGORIES.has(category)) return "enduring";
   if (ENDURING_SOURCES.has(source)) return "enduring";
   for (const tag of tags) {

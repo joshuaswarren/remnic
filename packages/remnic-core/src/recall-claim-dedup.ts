@@ -88,10 +88,12 @@ export function computeClaimSimilarity(
   if (intersection === 0) return 0;
   const union = tokensA.size + tokensB.size - intersection;
   const jaccard = intersection / union;
-  // Containment check for paraphrased copies where one version adds a brief
-  // qualifier or tag suffix onto the exact same core rule (>= 4 tokens).
+  // Containment check only for comparable-length paraphrases where one copy
+  // adds a brief qualifier or tag suffix onto the same core claim (>= 4 tokens),
+  // never when a long audit log or episode embeds a short decision quote.
   const minSize = smaller.size;
-  const containment = minSize >= 4 ? intersection / minSize : 0;
+  const comparableLength = larger.size <= smaller.size * 1.6;
+  const containment = minSize >= 4 && comparableLength ? intersection / minSize : 0;
   return Math.max(jaccard, containment * 0.92);
 }
 
@@ -112,6 +114,16 @@ function isTransitionPair(a: ClaimDedupCandidate, b: ClaimDedupCandidate): boole
 
 function isSupersededCandidate(c: ClaimDedupCandidate): boolean {
   return c.status === "superseded" || c.stateLabel === "historical" || Boolean(c.supersededBy);
+}
+
+function isAuditRecordCandidate(c: ClaimDedupCandidate): boolean {
+  const candidatePath = (c.path ?? "").toLowerCase();
+  if (candidatePath.includes("/corrections/") || candidatePath.includes("/correction-")) {
+    return true;
+  }
+  const id = (c.id ?? c.docid ?? "").toLowerCase();
+  if (id.startsWith("correction-")) return true;
+  return /^correction plan /i.test((c.snippet ?? "").trim());
 }
 
 function candidateRankScore(c: ClaimDedupCandidate): number {
@@ -177,7 +189,11 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
     let matchedGroup: ClaimGroup | undefined;
     const eligibleForDedup = tokens.size >= 3 || key.length >= 16;
     if (eligibleForDedup) {
+      const candidateIsAudit = isAuditRecordCandidate(candidate);
       for (const group of groups) {
+        if (isAuditRecordCandidate(group.representative) !== candidateIsAudit) {
+          continue;
+        }
         if (preserveTransitions && isTransitionPair(group.representative, candidate)) {
           continue;
         }

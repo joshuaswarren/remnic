@@ -215,3 +215,43 @@ test("contradiction alerts surface unresolved review pairs and live opposing dir
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("deduplicateRecallCandidatesByClaim never collapses an active decision into a correction audit log", () => {
+  const candidates = [
+    {
+      id: "correction-1",
+      path: "/tmp/corrections/correction-1.md",
+      score: 0.95,
+      snippet:
+        "Correction plan corr-1 applied (applied). Request: Reuse the checkout-session token while it is valid and mint exactly one replacement only after expiry. Classification: outdated.",
+    },
+    {
+      id: "decision-1",
+      path: "/tmp/decisions/decision-1.md",
+      score: 0.88,
+      snippet:
+        "Decision: Checkout token retry policy — Reuse the checkout-session token while it is valid and mint exactly one replacement only after expiry.",
+    },
+  ];
+  const deduped = deduplicateRecallCandidatesByClaim(candidates);
+  assert.equal(deduped.collapsedCount, 0);
+  assert.deepEqual(
+    deduped.results.map((r) => r.id),
+    ["correction-1", "decision-1"],
+  );
+});
+
+test("pinned tag protects factual memories from both recency decay and silent auto-supersession", () => {
+  assert.equal(shouldProtectFromRecencyDecay({ category: "fact", tags: ["pinned"] }), true);
+  assert.equal(
+    canAutoSupersedeMemory({ category: "fact", tags: ["pinned"] }).allowed,
+    false,
+  );
+  assert.equal(
+    canAutoSupersedeMemory(
+      { category: "fact", tags: ["pinned"] },
+      { explicitCorrection: true },
+    ).allowed,
+    true,
+  );
+});
