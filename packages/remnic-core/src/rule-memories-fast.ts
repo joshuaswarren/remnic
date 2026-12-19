@@ -62,7 +62,7 @@ export async function readRuleMemoriesFast(
       cached.maxFiles >= maxFiles &&
       Date.now() - cached.fetchedAtMs < INSTANT_RULES_CACHE_TTL_MS
     ) {
-      return cached.rules;
+      return Number.isFinite(maxFiles) ? cached.rules.slice(0, maxFiles) : cached.rules;
     }
   }
 
@@ -112,9 +112,17 @@ export async function readRuleMemoriesFast(
     if (resolved.startsWith(rootPrefix)) filePaths.push(resolved);
   }
 
-  const loaded = await Promise.all(
-    filePaths.map((fp) => storage.readMemoryByPath(fp).catch(() => null)),
-  );
+  const READ_CONCURRENCY = 32;
+  const loaded: Array<MemoryFile | null> = new Array(filePaths.length).fill(null);
+  for (let i = 0; i < filePaths.length; i += READ_CONCURRENCY) {
+    const slice = filePaths.slice(i, i + READ_CONCURRENCY);
+    const batch = await Promise.all(
+      slice.map((fp) => storage.readMemoryByPath(fp).catch(() => null)),
+    );
+    for (let j = 0; j < batch.length; j += 1) {
+      loaded[i + j] = batch[j] ?? null;
+    }
+  }
   const rules = loaded.filter(
     (m): m is MemoryFile =>
       m !== null &&

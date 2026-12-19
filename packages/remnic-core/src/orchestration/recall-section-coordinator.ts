@@ -308,7 +308,23 @@ export class RecallSectionCoordinator {
           this.resolveSectionEnabled(entry.id, true),
       )
       .map((entry) => entry.id);
+    const explicitPipelineIds = new Set(pipeline.map((entry) => entry.id));
     const seen = new Set<string>();
+
+    // High-signal user-facing sections (explicit correction rules, top-3
+    // proactive signals, and live contradiction alerts) must never be crowded
+    // out by bulky profile/index sections under an 8k-char recall budget
+    // unless the operator explicitly placed them elsewhere in recallPipeline.
+    for (const id of ["instant-rules", "proactive-signals", "contradictions"]) {
+      if (explicitPipelineIds.has(id) || seen.has(id)) continue;
+      const chunks = sectionBuckets.get(id);
+      if (!chunks || chunks.length === 0 || !this.resolveSectionEnabled(id, true)) continue;
+      orderedSections.push({
+        id,
+        chunks: chunks.map(normalizeChunk),
+      });
+      seen.add(id);
+    }
 
     for (const id of orderedIds) {
       if (seen.has(id)) continue;
