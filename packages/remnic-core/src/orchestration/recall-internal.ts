@@ -116,6 +116,7 @@ import {
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import { filterRecentScanMemories } from "../recall-state-view-anchors.js";
 import { indexStateViewAnnotatedResults, resolveRecallStateViewActive } from "../recall-state-view-admission.js";
+import { collectProactiveSignals, formatProactiveSignalsSection } from "../proactive-surfacing.js";
 import type { RecallSectionBuckets } from "./recall-section-coordinator.js";
 import {
   reconcileRecallResultPartition,
@@ -4829,6 +4830,32 @@ export class RecallInternalCoordinator {
         "compounding",
         compoundingSection,
       );
+    }
+    if (
+      !(asOfMs !== undefined && Number.isFinite(asOfMs)) &&
+      this.deps.isRecallSectionEnabled("proactive-signals", true)
+    ) {
+      try {
+        const commitmentCandidates = this.deps.config.commitmentLedgerEnabled
+          ? await profileStorage.readAllMemories().catch(() => [])
+          : [];
+        const proactiveSignals = collectProactiveSignals({
+          memoryDir: profileStorage.dir,
+          namespace: selfNamespace,
+          memories: commitmentCandidates,
+          maxItems: 3,
+        });
+        const proactiveSection = formatProactiveSignalsSection(proactiveSignals);
+        if (proactiveSection) {
+          this.deps.appendRecallSection(
+            sectionBuckets,
+            "proactive-signals",
+            proactiveSection,
+          );
+        }
+      } catch (err) {
+        log.debug(`recall: proactive signals surfacing failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     const preferencesSection = await phase2Timer.enrichment(
       "Preferences",
