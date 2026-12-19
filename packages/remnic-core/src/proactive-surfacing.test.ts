@@ -403,3 +403,35 @@ test("maybeBuildProactiveSignalsSection skips contradiction read when little bud
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("maybeBuildProactiveSignalsSection preserves contradiction pairs already found before sub-deadline stall", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-partial-contra-"));
+  try {
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: false } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    const section = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "default",
+      maxWaitMs: 60,
+      listContradictions: (_signal, onMatch) => {
+        onMatch?.({
+          pairId: "pair-partial-1",
+          verdict: "contradicts",
+          rationale: "Partial scan found live endpoint conflict before stall",
+          memoryIds: ["m1", "m2"],
+          confidence: 0.94,
+          detectedAt: new Date().toISOString(),
+        });
+        return new Promise(() => {});
+      },
+    });
+    assert.ok(section, "already-matched contradiction must surface when remainder of queue stalls");
+    assert.match(section, /Partial scan found live endpoint conflict before stall/);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

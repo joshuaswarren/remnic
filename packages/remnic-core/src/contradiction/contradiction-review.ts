@@ -456,6 +456,7 @@ export async function listPairsAsync(
     includeUnscopedForNamespace?: boolean;
     limit?: number;
     signal?: AbortSignal;
+    onMatch?: (pair: ContradictionPair) => void;
   },
 ): Promise<ContradictionListResult> {
   const startTime = Date.now();
@@ -466,6 +467,7 @@ export async function listPairsAsync(
     includeUnscopedForNamespace = false,
     limit = 50,
     signal,
+    onMatch,
   } = options ?? {};
   const matchingPairs: ContradictionPair[] = [];
   let total = 0;
@@ -505,6 +507,7 @@ export async function listPairsAsync(
       }
       total++;
       matchingPairs.push(pair);
+      onMatch?.(pair);
     } catch {
       continue;
     }

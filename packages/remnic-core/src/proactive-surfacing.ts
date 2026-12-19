@@ -548,7 +548,7 @@ export interface MaybeBuildProactiveSignalsOptions {
   namespace?: string;
   readAllMemories?: () => Promise<MemoryFile[]>;
   readQuestions?: () => Promise<ProactiveQuestionRecord[]>;
-  listContradictions?: (signal: AbortSignal) => Promise<ProactiveContradictionList>;
+  listContradictions?: (signal: AbortSignal, onMatch?: (pair: ProactiveContradictionPairSummary) => void) => Promise<ProactiveContradictionList>;
   maxWaitMs?: number;
 }
 
@@ -621,22 +621,28 @@ export async function maybeBuildProactiveSignalsSection(
         let contraTimer: ReturnType<typeof setTimeout> | undefined;
         const onParentAbort = () => contraController.abort();
         controller.signal.addEventListener("abort", onParentAbort, { once: true });
+        const partialMatches: ProactiveContradictionPairSummary[] = [];
+        const collectMatch = (pair: ProactiveContradictionPairSummary): void => {
+          if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") return;
+          if (partialMatches.length < 16) partialMatches.push(pair);
+        };
         const contraLoad = options.listContradictions
-          ? options.listContradictions(contraController.signal)
+          ? options.listContradictions(contraController.signal, collectMatch)
           : listPairsAsync(options.memoryDir, {
               filter: "unresolved",
               namespace: options.namespace,
               limit: 16,
               signal: contraController.signal,
+              onMatch: collectMatch,
             });
         const contraTimeout = new Promise<ProactiveContradictionList>((resolve) => {
           contraTimer = setTimeout(() => {
             contraController.abort();
-            resolve(emptyPairs);
+            resolve({ pairs: partialMatches });
           }, remainingForContra);
         });
         listed = await Promise.race([
-          contraLoad.catch(() => emptyPairs),
+          contraLoad.catch(() => ({ pairs: partialMatches })),
           contraTimeout,
         ]).finally(() => {
           if (contraTimer) clearTimeout(contraTimer);
