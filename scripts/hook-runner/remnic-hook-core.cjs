@@ -1284,7 +1284,7 @@ function run(config) {
     // on UserPromptSubmit (bounded, fail-open) so behavioral rules promote and
     // become recallable across every agent/harness right away.
     const CORRECTION_CUE_RE =
-      /\b(?:from\s+now\s+on|going\s+forward|always\s+\S+|never\s+(?!mind\b)\S+|don'?t\s+(?:ever\s+)?(?:use|run|push|commit|suggest|call|mention|store|send|merge|delete|deploy|ask|skip)|stop\s+(?:using|running|pushing|suggesting|calling|mentioning|asking)|remember\s+to\s+\S+|instead\s+of\s+\S+|actually[,\s]+(?:it'?s|we|i|our|my|the))\b/i;
+      /\b(?:from now on|going forward|always \S+|never (?!mind\b)\S+|don'?t (?:ever )?(?:use|run|push|commit|suggest|call|mention|store|send|merge|delete|deploy|ask|skip)|stop (?:using|running|pushing|suggesting|calling|mentioning|asking)|remember to \S+|instead of \S+|actually,? (?:it'?s|we|i|our|my|the))\b/i;
     if (sessionId && CORRECTION_CUE_RE.test(prompt)) {
       await httpPost(
         "/engram/v1/observe",

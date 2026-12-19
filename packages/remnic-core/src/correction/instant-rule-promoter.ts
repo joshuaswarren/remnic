@@ -88,11 +88,11 @@ const DUPLICATE_TOKEN_JACCARD_FLOOR = 0.85;
 
 // Anti-fixture guards mirroring passive-correction-detector.ts.
 const HYPOTHETICAL_RE =
-  /\b(?:if\s+(?:we|you|i|they)\s+(?:ever|were|could|might|should|decide)|what\s+if|suppose|hypothetically|in\s+(?:theory|principle)|let'?s\s+say|imagine\s+if)\b/i;
+  /\b(?:if (?:we|you|i|they) (?:ever|were|could|might|should|decide)|what if|suppose|hypothetically|in (?:theory|principle)|let'?s say|imagine if)\b/i;
 const THIRD_PARTY_RE =
-  /\b(?:tell\s+\w+\s+(?:he|she|they|you)'?re?\s+wrong|he'?s\s+wrong\s+about|she'?s\s+wrong\s+about|they'?re\s+wrong\s+about)\b/i;
+  /\b(?:tell \w+ (?:he|she|they|you)'?re? wrong|he'?s wrong about|she'?s wrong about|they'?re wrong about)\b/i;
 const SELF_RESOLVE_RE =
-  /(?:actually|wait|no)[,\s]+(?:never\s*mind|forget\s*(?:that|it)|the\s+(?:original|first)\s+(?:was|is)\s+(?:right|correct)|scratch\s+that|disregard)/i;
+  /(?:actually|wait|no)[,:]? (?:never ?mind|forget (?:that|it)|the (?:original|first) (?:was|is) (?:right|correct)|scratch that|disregard)/i;
 
 interface DirectivePattern {
   regex: RegExp;
@@ -102,7 +102,7 @@ interface DirectivePattern {
 
 const BEHAVIORAL_DIRECTIVE_PATTERNS: readonly DirectivePattern[] = [
   {
-    regex: /\b(?:from\s+now\s+on|going\s+forward)\b[,:\s]+(.{8,})/i,
+    regex: /\b(?:from now on|going forward)\b[,:]? (.{8,})/i,
     confidence: 0.94,
     tag: "directive",
   },
@@ -112,22 +112,22 @@ const BEHAVIORAL_DIRECTIVE_PATTERNS: readonly DirectivePattern[] = [
     tag: "directive",
   },
   {
-    regex: /\b(?:don'?t|do\s+not|stop)\s+(?:ever\s+)?(?:use|using|run|running|push|pushing|commit|committing|suggest|suggesting|call|calling|mention|mentioning|store|storing|send|sending|merge|merging|delete|deleting|deploy|deploying|ask|asking|skip|skipping|edit|editing|write|writing)\b[^\n]{3,}/i,
+    regex: /\b(?:don'?t|do not|stop) (?:ever )?(?:use|using|run|running|push|pushing|commit|committing|suggest|suggesting|call|calling|mention|mentioning|store|storing|send|sending|merge|merging|delete|deleting|deploy|deploying|ask|asking|skip|skipping|edit|editing|write|writing)\b[^\n]{3,}/i,
     confidence: 0.92,
     tag: "prohibition",
   },
   {
-    regex: /\b(?:remember\s+to|make\s+sure\s+(?:to|you)|be\s+sure\s+to)\s+([a-z0-9][^\n]{7,})/i,
+    regex: /\b(?:remember to|make sure (?:to|you)|be sure to) ([a-z0-9][^\n]{7,})/i,
     confidence: 0.9,
     tag: "directive",
   },
   {
-    regex: /\b(?:prefer|use)\s+[^\n]{2,60}\s+(?:over|instead\s+of)\s+[^\n]{2,60}/i,
+    regex: /\b(?:prefer|use) [^\n]{2,60} (?:over|instead of) [^\n]{2,60}/i,
     confidence: 0.92,
     tag: "preference-rule",
   },
   {
-    regex: /\binstead\s+of\s+[^\n]{2,60}[,\s]+(?:use|run|call|prefer|always)\s+[^\n]{2,80}/i,
+    regex: /\binstead of [^\n]{2,60}[,;]? (?:use|run|call|prefer|always) [^\n]{2,80}/i,
     confidence: 0.92,
     tag: "preference-rule",
   },
@@ -151,7 +151,7 @@ function normalizeWhitespace(value: string): string {
 function stripLeadingFiller(value: string): string {
   return value
     .replace(/^(?:hey|ok|okay|wait|nope|no|actually|fyi|note|please)[,:\s]+/i, "")
-    .replace(/^(?:from\s+now\s+on|going\s+forward)[,:\s]+/i, "")
+    .replace(/^(?:from now on|going forward)[,:]? /i, "")
     .trim();
 }
 
@@ -232,7 +232,7 @@ export function extractBehavioralRuleCandidate(
   // 2. For explicit failure outcomes, negative feedback notes, or already-detected
   //    corrections with actionable polarity, promote directly as a behavioral rule.
   const ACTIONABLE_RULE_CUE_RE =
-    /\b(?:always|never|use|avoid|check|run|verify|keep|ensure|prefer|stop|don'?t|do\s+not|must|should|instead\s+of|before|after|remember|make\s+sure|require|skip|route|pin)\b/i;
+    /\b(?:always|never|use|avoid|check|run|verify|keep|ensure|prefer|stop|don'?t|do not|must|should|instead of|before|after|remember|make sure|require|skip|route|pin)\b/i;
   if (
     kind === "outcome" ||
     kind === "feedback" ||
