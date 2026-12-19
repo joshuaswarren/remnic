@@ -37,6 +37,7 @@ import type { SearchBackend, SearchDegradation, SearchExecutionOptions, SearchQu
 import { SecureStoreLockedError } from "../secure-store/index.js";
 import { isPathInsideStorageRoot } from "../storage-paths.js";
 import { applyRecencyBoost, collectMtimeFallbackContext } from "../memory-age.js";
+import { shouldProtectFromRecencyDecay } from "../truth-durability.js";
 import type { CorpusReadOptions } from "../corpus-read-cancellation.js";
 import { extractTagsFromPrompt, isTemporalQuery, queryByDateRangeAsync, queryByTagsAsync, readIndexSnapshotAsync, recencyWindowFromPrompt } from "../temporal-index.js";
 import {
@@ -1574,7 +1575,16 @@ export class RecallSearchPipelineCoordinator {
         // Recency boost: 7-day exponential decay over the shared age resolver
         // (#2976): content dates first, trusted mtime as fallback, unknown
         // age never fresh. See memory-age.ts.
-        score = applyRecencyBoost(score, memory, recencyWeight, now, mtimeFallback);
+        const recencyAdjusted = applyRecencyBoost(score, memory, recencyWeight, now, mtimeFallback);
+        score = shouldProtectFromRecencyDecay({
+          category: memory.frontmatter.category,
+          tags: memory.frontmatter.tags,
+          content: memory.content,
+          structuredAttributes: memory.frontmatter.structuredAttributes,
+          source: memory.frontmatter.source,
+        })
+          ? Math.max(score, recencyAdjusted)
+          : recencyAdjusted;
 
         // Access count boost: log scale, capped
         if (this.deps.config.boostAccessCount && memory.frontmatter.accessCount) {

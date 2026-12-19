@@ -116,6 +116,7 @@ import {
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import { filterRecentScanMemories } from "../recall-state-view-anchors.js";
 import { indexStateViewAnnotatedResults, resolveRecallStateViewActive } from "../recall-state-view-admission.js";
+import { collectRecallContradictionAlerts, formatContradictionAlertsSection } from "../recall-contradiction-alerts.js";
 import type { RecallSectionBuckets } from "./recall-section-coordinator.js";
 import {
   reconcileRecallResultPartition,
@@ -4842,6 +4843,25 @@ export class RecallInternalCoordinator {
         "preferences",
         preferencesSection,
       );
+    }
+    if (
+      !(asOfMs !== undefined && Number.isFinite(asOfMs)) &&
+      this.deps.isRecallSectionEnabled("contradictions", true)
+    ) {
+      const contradictionAlerts = collectRecallContradictionAlerts({
+        memoryDir: profileStorage.dir,
+        recalledResults: xrayRecalledResults,
+        query: retrievalQuery,
+        namespace: selfNamespace,
+      });
+      const alertsSection = formatContradictionAlertsSection(contradictionAlerts);
+      if (alertsSection) {
+        this.deps.appendRecallSection(
+          sectionBuckets,
+          "contradictions",
+          alertsSection,
+        );
+      }
     }
     let curiosityFooter: string | undefined, curiosityQuestionSelected = false, curiosityFooterTruncated = false;
     const questionsEnabled = this.deps.config.injectQuestions &&

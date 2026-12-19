@@ -19,6 +19,7 @@ import { resolveCapabilities, type CapabilitySet } from "../capabilities.js";
 import type { PluginConfig, QmdSearchResult, MemoryFile } from "../types.js";
 import type { StorageManager } from "../index.js";
 import { log } from "../logger.js";
+import { deduplicateRecallCandidatesByClaim } from "../recall-claim-dedup.js";
 import {
   applyMemoryWorthFilter,
   buildMemoryWorthCounterMap,
@@ -686,7 +687,12 @@ export class RecallRerankCoordinator {
               query: retrievalQuery,
             })
           : candidates;
-      orderedPool = this.applyMmrToQmdResults(sectionId, boosted, caps);
+      const claimDeduped = caps.recallMmr
+        ? deduplicateRecallCandidatesByClaim(boosted, {
+            preserveTransitions: stateViewActive === true,
+          }).results
+        : boosted;
+      orderedPool = this.applyMmrToQmdResults(sectionId, claimDeduped, caps);
       return orderedPool;
     };
     let appliedCache: QmdSearchResult[] | undefined;
