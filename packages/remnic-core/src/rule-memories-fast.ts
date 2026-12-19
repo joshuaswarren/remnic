@@ -1,13 +1,19 @@
 /**
- * Corpus-version-cached reader for `category: rule` files directly under
- * `<memoryDir>/rules/`. Extracted as a neutral module so both
+ * Corpus-version-cached, single-flight reader for `category: rule` files directly
+ * under `<memoryDir>/rules/`. Extracted as a neutral module so both
  * `semantic-rule-verifier.ts` and `correction/instant-rule-promoter.ts` share
  * it without any circular import. Reads only `<memoryDir>/rules/` (never the
- * full 100k+ memory corpus) with 32-way bounded concurrency and symlink checks.
+ * full 100k+ memory corpus) with 32-way bounded concurrency, symlink checks,
+ * and at most one concurrent scan per store directory.
  */
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import type { StorageManager } from "./storage.js";
+
+export type RuleMemoryFastStorage = Pick<
+  StorageManager,
+  "dir" | "getMemoryCorpusVersion" | "hotCacheTtlMs" | "isHotCacheEnabled" | "hotCacheKeyId" | "readMemoryByPath"
+>;
 import type { MemoryFile } from "./types.js";
 import { getCategoryDir } from "./utils/category-dir.js";
 
@@ -20,16 +26,35 @@ interface CachedInstantRules {
   rules: MemoryFile[];
 }
 
+interface RuleScanResult {
+  rules: MemoryFile[];
+  ioError: Error | null;
+}
+
+interface InFlightRuleScan {
+  cacheKey: string;
+  version: number;
+  generation: number;
+  promise: Promise<RuleScanResult>;
+}
+
 const instantRulesDirCache = new Map<string, CachedInstantRules>();
+const inFlightRuleScans = new Map<string, InFlightRuleScan>();
+let cacheGeneration = 0;
 
 export function invalidateRuleMemoriesFastCache(memoryDir?: string): void {
+  cacheGeneration += 1;
   if (!memoryDir) {
     instantRulesDirCache.clear();
     return;
   }
-  const prefix = `${memoryDir}::`;
+  const resolved = path.resolve(memoryDir);
+  const resolvedPrefix = `${resolved}::`;
+  const rawPrefix = `${memoryDir}::`;
   for (const key of instantRulesDirCache.keys()) {
-    if (key.startsWith(prefix)) instantRulesDirCache.delete(key);
+    if (key.startsWith(resolvedPrefix) || key.startsWith(rawPrefix)) {
+      instantRulesDirCache.delete(key);
+    }
   }
 }
 
@@ -47,49 +72,35 @@ function hasEnoentCode(err: NodeJS.ErrnoException): boolean {
   return err.code === "ENOENT";
 }
 
-export async function readRuleMemoriesFast(
-  storage: StorageManager,
-  options: { throwOnIoError?: boolean } = {},
-): Promise<MemoryFile[]> {
-  const version = storage.getMemoryCorpusVersion();
-  const ttlMs = storage.hotCacheTtlMs();
-  const cacheEnabled = storage.isHotCacheEnabled() && ttlMs > 0;
-  const cacheKey = `${storage.dir}::${storage.hotCacheKeyId()}`;
-  if (cacheEnabled) {
-    const cached = instantRulesDirCache.get(cacheKey);
-    if (
-      cached &&
-      cached.version === version &&
-      Date.now() - cached.fetchedAtMs < ttlMs
-    ) {
-      return cached.rules;
-    }
-  }
-
+async function runRuleDirScan(
+  storage: RuleMemoryFastStorage,
+  cacheKey: string,
+  version: number,
+  cacheEnabled: boolean,
+  startGeneration: number,
+): Promise<RuleScanResult> {
   const rulesRoot = path.resolve(getCategoryDir(storage.dir, "rule"));
   const rootPrefix = rulesRoot.endsWith(path.sep) ? rulesRoot : `${rulesRoot}${path.sep}`;
   try {
     const st = await lstat(rulesRoot);
-    if (st.isSymbolicLink() || !st.isDirectory()) return [];
+    if (st.isSymbolicLink() || !st.isDirectory()) return { rules: [], ioError: null };
   } catch (err) {
     if (err instanceof Error && hasEnoentCode(err)) {
-      if (cacheEnabled) {
+      if (cacheEnabled && cacheGeneration === startGeneration && storage.getMemoryCorpusVersion() === version) {
         setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), rules: [] });
       }
-      return [];
+      return { rules: [], ioError: null };
     }
-    if (options.throwOnIoError) throw err;
-    return [];
+    return { rules: [], ioError: err instanceof Error ? err : new Error(String(err)) };
   }
 
-  let hadIoError = false;
+  let firstIoError: Error | null = null;
   let entries;
   try {
     entries = await readdir(rulesRoot, { withFileTypes: true });
   } catch (err) {
-    if (err instanceof Error && hasEnoentCode(err)) return [];
-    if (options.throwOnIoError) throw err;
-    return [];
+    if (err instanceof Error && hasEnoentCode(err)) return { rules: [], ioError: null };
+    return { rules: [], ioError: err instanceof Error ? err : new Error(String(err)) };
   }
 
   const dirs = entries
@@ -110,8 +121,7 @@ export async function readRuleMemoriesFast(
       subEntries = await readdir(subDir, { withFileTypes: true });
     } catch (err) {
       if (err instanceof Error && hasEnoentCode(err)) continue;
-      if (options.throwOnIoError) throw err;
-      hadIoError = true;
+      if (!firstIoError) firstIoError = err instanceof Error ? err : new Error(String(err));
       continue;
     }
     const subFiles = subEntries
@@ -137,8 +147,7 @@ export async function readRuleMemoriesFast(
       slice.map((fp) =>
         storage.readMemoryByPath(fp).catch((err) => {
           if (err instanceof Error && hasEnoentCode(err)) return null;
-          if (options.throwOnIoError) throw err;
-          hadIoError = true;
+          if (!firstIoError) firstIoError = err instanceof Error ? err : new Error(String(err));
           return null;
         }),
       ),
@@ -155,8 +164,73 @@ export async function readRuleMemoriesFast(
       m.frontmatter.status !== "forgotten",
   );
 
-  if (cacheEnabled && !hadIoError) {
+  if (
+    cacheEnabled &&
+    !firstIoError &&
+    cacheGeneration === startGeneration &&
+    storage.getMemoryCorpusVersion() === version
+  ) {
     setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), rules });
   }
-  return rules;
+  return { rules, ioError: firstIoError };
+}
+
+export async function readRuleMemoriesFast(
+  storage: RuleMemoryFastStorage,
+  options: { throwOnIoError?: boolean } = {},
+): Promise<MemoryFile[]> {
+  const storeKey = path.resolve(storage.dir);
+
+  while (true) {
+    const version = storage.getMemoryCorpusVersion();
+    const ttlMs = storage.hotCacheTtlMs();
+    const cacheEnabled = storage.isHotCacheEnabled() && ttlMs > 0;
+    const cacheKey = `${storeKey}::${storage.hotCacheKeyId()}`;
+    if (cacheEnabled) {
+      const cached = instantRulesDirCache.get(cacheKey);
+      if (
+        cached &&
+        cached.version === version &&
+        Date.now() - cached.fetchedAtMs < ttlMs
+      ) {
+        return cached.rules;
+      }
+    }
+
+    const existing = inFlightRuleScans.get(storeKey);
+    if (existing) {
+      if (existing.cacheKey === cacheKey && existing.version === version) {
+        const result = await existing.promise;
+        if (options.throwOnIoError && result.ioError) {
+          throw result.ioError;
+        }
+        return result.rules;
+      }
+      // Another scan for this store (different version or key) is already in flight:
+      // serialize behind it so stalled scans never accumulate across version changes.
+      await existing.promise;
+      continue;
+    }
+
+    const startGeneration = cacheGeneration;
+    const scanPromise = runRuleDirScan(storage, cacheKey, version, cacheEnabled, startGeneration);
+    const flight: InFlightRuleScan = {
+      cacheKey,
+      version,
+      generation: startGeneration,
+      promise: scanPromise,
+    };
+    inFlightRuleScans.set(storeKey, flight);
+    try {
+      const result = await scanPromise;
+      if (options.throwOnIoError && result.ioError) {
+        throw result.ioError;
+      }
+      return result.rules;
+    } finally {
+      if (inFlightRuleScans.get(storeKey) === flight) {
+        inFlightRuleScans.delete(storeKey);
+      }
+    }
+  }
 }

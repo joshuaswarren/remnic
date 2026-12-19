@@ -697,3 +697,85 @@ test("readContainedFileUtf8 blocks reading outside root when an ancestor directo
     await rm(base, { recursive: true, force: true });
   }
 });
+
+test("readRuleMemoriesFast deduplicates concurrent cold-cache scans and preserves throwOnIoError for promotion", async () => {
+  const { invalidateRuleMemoriesFastCache, readRuleMemoriesFast } = await import("./rule-memories-fast.js");
+  invalidateRuleMemoriesFastCache();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-rules-flight-"));
+  try {
+    const ruleDir = path.join(dir, "rules", "2026-12-19");
+    await mkdir(ruleDir, { recursive: true });
+    const ruleFile = path.join(ruleDir, "rule-1.md");
+    await writeFile(ruleFile, "---\nid: rule-1\ncategory: rule\nstatus: active\n---\nAlways verify before merge.\n", "utf8");
+
+    let readCalls = 0;
+    let releaseRead!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    let failRead = false;
+    let corpusVersion = 1;
+
+    const fakeStorage = {
+      dir,
+      getMemoryCorpusVersion: () => corpusVersion,
+      hotCacheTtlMs: () => 60_000,
+      isHotCacheEnabled: () => true,
+      hotCacheKeyId: () => "key-a",
+      readMemoryByPath: async (fp: string) => {
+        readCalls += 1;
+        await gate;
+        if (failRead) throw new Error("EIO simulated");
+        return {
+          path: fp,
+          content: "Always verify before merge.",
+          frontmatter: {
+            id: "rule-1",
+            category: "rule" as const,
+            created: "2026-12-19T12:00:00.000Z",
+            updated: "2026-12-19T12:00:00.000Z",
+            source: "correction",
+            confidence: 0.95,
+            confidenceTier: "explicit" as const,
+            tags: [],
+            status: "active" as const,
+          },
+        };
+      },
+    };
+
+    const concurrent = Promise.all([
+      readRuleMemoriesFast(fakeStorage),
+      readRuleMemoriesFast(fakeStorage),
+      readRuleMemoriesFast(fakeStorage),
+      readRuleMemoriesFast(fakeStorage),
+      readRuleMemoriesFast(fakeStorage),
+    ]);
+    await new Promise((r) => setTimeout(r, 25));
+    releaseRead();
+    const results = await concurrent;
+    assert.equal(readCalls, 1, "5 concurrent cold-cache recalls must share a single underlying rule file read");
+    for (const batch of results) {
+      assert.equal(batch.length, 1);
+      assert.equal(batch[0]?.frontmatter.id, "rule-1");
+    }
+
+    // Now simulate an I/O error on a new corpus version: recall caller (throwOnIoError=false)
+    // gets [] while concurrent promotion caller (throwOnIoError=true) receives the thrown error.
+    corpusVersion = 2;
+    failRead = true;
+    const [recallRes, promoOutcome] = await Promise.all([
+      readRuleMemoriesFast(fakeStorage, { throwOnIoError: false }),
+      readRuleMemoriesFast(fakeStorage, { throwOnIoError: true }).then(
+        () => "resolved",
+        (err) => (err instanceof Error ? err.message : String(err)),
+      ),
+    ]);
+    assert.equal(recallRes.length, 0);
+    assert.match(promoOutcome, /EIO simulated/);
+    assert.equal(readCalls, 2, "concurrent recall and promotion callers on v2 must still share one scan");
+  } finally {
+    invalidateRuleMemoriesFastCache();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
