@@ -304,7 +304,7 @@ import {
   type MemoryOutcomeKind,
   type RecordMemoryOutcomeResult,
   recordMemoryOutcome,
-} from "./memory-worth-outcomes.js";
+} from "./memory-worth-outcomes.js"; import { tryPromoteInstantRuleFromSignal } from "./correction/instant-rule-access.js";
 import type { LcmMessagePartInput, MessagePartSourceFormat } from "./message-parts/index.js";
 import type { CategoryAliasCoercion, ObserveRequest, RecallRequest } from "./access-schema.js";
 import { splitCanonicalWriteRequest } from "./access-observe-write-category.js";
@@ -4896,20 +4896,17 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     return this.accessAdminOpsSurface.graphSnapshot(request, authenticatedPrincipal);
   }
 
-  async memoryFeedback(request: {
-    memoryId: string;
-    vote: "up" | "down";
-    note?: string;
-  }): Promise<{ recorded: boolean; enabled?: boolean; reason?: string }> {
-    if (!resolveRecallEnhancementCapabilities(this.orchestrator.config).feedback) {
-      return {
-        recorded: false,
-        enabled: false,
-        reason: "Feedback is disabled. Enable `feedbackEnabled: true` in the Engram config to store feedback.",
-      };
-    }
-    await this.orchestrator.recordMemoryFeedback(request.memoryId, request.vote, request.note);
-    return { recorded: true };
+  async memoryFeedback(request: { memoryId: string; vote: "up" | "down"; note?: string; namespace?: string; sessionKey?: string; principal?: string }): Promise<{ recorded: boolean; enabled?: boolean; reason?: string; promotedRuleId?: string }> {
+    if (!resolveRecallEnhancementCapabilities(this.orchestrator.config).feedback) { return { recorded: false, enabled: false, reason: "Feedback is disabled. Enable `feedbackEnabled: true` in the Engram config to store feedback." }; }
+    const memoryId = request.memoryId.trim();
+    if (!memoryId || memoryId.includes("/") || memoryId.includes("\\")) throw new EngramAccessInputError("memoryId is required and must not contain path separators");
+    const targetNamespace = this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal);
+    const storage = await this.orchestrator.getStorage(targetNamespace);
+    const targetMemory = await storage.getMemoryByIdIncludingArchived(memoryId);
+    if (!targetMemory) throw new EngramAccessInputError(`memory not found in authorized namespace: ${memoryId}`);
+    const promotedRuleId = request.vote === "down" ? await tryPromoteInstantRuleFromSignal({ correctionEnabled: resolveRecallAuxiliaryCapabilities(this.orchestrator.config).correction, text: request.note, kind: "feedback", tag: "feedback-down", origin: "user-feedback", sourceMemoryId: memoryId, sessionKey: request.sessionKey, resolveStorage: async () => storage }) : undefined;
+    await this.orchestrator.recordMemoryFeedback(memoryId, request.vote, request.note);
+    return promotedRuleId ? { recorded: true, promotedRuleId } : { recorded: true };
   }
 
   /**
@@ -4926,29 +4923,14 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
    * procedures, and other kinds return `{ ok: false, reason:
    * "ineligible_category" }` so a ledger drainer doesn't need to pre-filter.
    */
-  async memoryOutcome(request: {
-    memoryId: string;
-    outcome: MemoryOutcomeKind;
-    namespace?: string;
-    principal?: string;
-    sessionKey?: string;
-    timestamp?: string;
-  }): Promise<RecordMemoryOutcomeResult> {
-    if (request.memoryId.includes("/") || request.memoryId.includes("\\")) {
-      throw new EngramAccessInputError("memoryId must not contain path separators");
-    }
-    const resolvedNs = this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal);
-    const storage = await this.orchestrator.getStorage(resolvedNs);
-    // We only have the ID at the access surface, but `recordMemoryOutcome`
-    // accepts a path for the benefit of ledger-driven callers that already
-    // have the path in hand. Build the conventional `<id>.md` shape —
-    // `memoryIdFromPath` extracts the basename so the intermediate
-    // directory layout doesn't matter.
-    return recordMemoryOutcome(storage, {
-      memoryPath: `${request.memoryId}.md`,
-      outcome: request.outcome,
-      timestamp: request.timestamp,
-    });
+  async memoryOutcome(request: { memoryId: string; outcome: MemoryOutcomeKind; reason?: string; lesson?: string; namespace?: string; principal?: string; sessionKey?: string; timestamp?: string }): Promise<(RecordMemoryOutcomeResult & { promotedRuleId?: string }) | { ok: true; recorded: false; promotedRuleId: string }> {
+    const memoryId = request.memoryId.trim();
+    if (memoryId.includes("/") || memoryId.includes("\\")) throw new EngramAccessInputError("memoryId must not contain path separators");
+    const storage = await this.orchestrator.getStorage(this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal));
+    const promotedRuleId = request.outcome === "failure" ? await tryPromoteInstantRuleFromSignal({ correctionEnabled: resolveRecallAuxiliaryCapabilities(this.orchestrator.config).correction, text: request.lesson ?? request.reason, kind: "outcome", tag: "outcome-failure", origin: "task-outcome", sourceMemoryId: memoryId, sessionKey: request.sessionKey, resolveStorage: async () => storage }) : undefined;
+    if (!memoryId) return promotedRuleId ? { ok: true, recorded: false, promotedRuleId } : { ok: false, reason: "invalid_path", message: "memoryId is required unless a failure lesson is provided" };
+    const base = await recordMemoryOutcome(storage, { memoryPath: `${memoryId}.md`, outcome: request.outcome, timestamp: request.timestamp });
+    return promotedRuleId ? { ...base, promotedRuleId } : base;
   }
 
   async memoryPromote(request: {

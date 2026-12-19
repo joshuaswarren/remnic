@@ -65,3 +65,19 @@ export {
   drainPassiveCorrectionNotifications,
 } from "./passive-correction-notifications.js";
 export type { PassiveCorrectionNotification } from "./passive-correction-notifications.js";
+
+export {
+  INSTANT_RULE_SOURCE,
+  INSTANT_RULE_TAGS,
+  canonicalizeBehavioralRuleKey,
+  extractBehavioralRuleCandidate,
+  detectInstantCorrectionRules,
+  promoteInstantBehavioralRule,
+} from "./instant-rule-promoter.js";
+export type {
+  InstantRuleOriginKind,
+  BehavioralRuleCandidate,
+  ExtractBehavioralRuleInput,
+  PromoteInstantRuleInput,
+  PromoteInstantRuleResult,
+} from "./instant-rule-promoter.js";

@@ -10,11 +10,13 @@ import { log } from "../logger.js";
 import { resolveNamespaceCapabilities } from "../capabilities.js";
 import type { BufferTurn, CodingContext } from "../types.js";
 import type { ResolvedScopeProfilePlan } from "../namespaces/scope-profiles.js";
+import { promoteInstantRulesForLiveTurns } from "../correction/instant-rule-access.js";
 import { queueBufferedCaptureScopeGroups } from "./extraction-task-queueing.js";
 import type { TurnIngestionDeps } from "./turn-ingestion.js";
 
 export async function ingestReplayBatchBuffered(
-  deps: Pick<TurnIngestionDeps, "config" | "buffer" | "lcmEngine" | "queueBufferedExtraction">,
+  deps: Pick<TurnIngestionDeps, "config" | "buffer" | "lcmEngine" | "queueBufferedExtraction"> &
+    Partial<Pick<TurnIngestionDeps, "getStorage" | "passiveCorrectionDedup">>,
   bySession: Map<string, BufferTurn[]>,
   options: {
     archiveLcm?: boolean;
@@ -122,6 +124,27 @@ export async function ingestReplayBatchBuffered(
   // deferral (armed retry lands the tail) instead of being forced per observe.
   const forceKeys = new Set(outcomes.map(({ bufferKey }) => bufferKey));
   await deps.buffer.flushPendingSave({ throwOnFailure: true, allowDeferral: true, forceKeys });
+
+  // Breakthrough #1: promote explicit live corrections immediately on /observe
+  // admission (when correctionCaptureMode === "auto") without waiting for the
+  // buffered extraction threshold.
+  const getStorage = deps.getStorage;
+  const dedup = deps.passiveCorrectionDedup;
+  if (getStorage && dedup) {
+    for (const [bufferKey, sessionTurns] of bySession) {
+      await promoteInstantRulesForLiveTurns({
+        turns: sessionTurns,
+        config: deps.config,
+        getStorage: (ns) => getStorage(ns),
+        dedup,
+        sessionKey: bufferKey,
+        principal: options.principalOverride,
+        namespace: resolvedWriteTarget,
+        isLiveSession: !bufferKey.startsWith("replay:"),
+        preAuthorizedTarget: true,
+      });
+    }
+  }
 
   if (oversizeSkipped.length > 0) {
     log.info(
