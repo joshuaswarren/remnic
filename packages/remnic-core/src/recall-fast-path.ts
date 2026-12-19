@@ -7,6 +7,7 @@ import { recordRecallAuditForTransportRecall } from "./access-audit.js";
 import type { OperationContext } from "./access-boundary.js";
 import type { RecallRequest } from "./access-schema.js";
 import type { EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
+import { MEMORY_CONTEXT_UNAVAILABLE_NOTE } from "./recall-context-composition.js";
 import { tokenCapabilityStore } from "./access-token-capabilities.js";
 import type { ServerResponse } from "node:http";
 import { resolvePrincipal } from "./namespaces/principal.js";
@@ -134,13 +135,29 @@ export function recallFastPathResultIsCacheable(result: EngramAccessRecallRespon
 
 /** Degraded entries that carry no recalled payload may cross SELECTIVE
  * invalidation (unrelated observe/archive lanes). Anything with results,
- * memory ids, or a nonzero count is corpus-dependent and must not. */
+ * memory ids, a nonzero count, or context text outside the canonical
+ * missing-memory diagnostic is corpus-dependent and must not. */
 export function recallFastPathDegradedIsContentIndependent(result: EngramAccessRecallResponse): boolean {
   if (result.retrievalFailure === undefined || !recallFastPathResultIsCacheable(result)) return false;
+  if (
+    (result.count ?? 0) !== 0 ||
+    (result.memoryIds?.length ?? 0) !== 0 ||
+    (result.results?.length ?? 0) !== 0
+  ) {
+    return false;
+  }
+  const composition = result.contextComposition;
+  const context = (composition?.context ?? result.context ?? "").trim();
+  const footer = (composition?.footer ?? "").trim();
+  if (context.length === 0) return footer.length === 0;
+  // The one nonempty shape safe to preserve is the canonical missing-memory
+  // note — a fixed diagnostic string, never corpus-derived.
   return (
-    (result.count ?? 0) === 0 &&
-    (result.memoryIds?.length ?? 0) === 0 &&
-    (result.results?.length ?? 0) === 0
+    composition !== undefined &&
+    context === MEMORY_CONTEXT_UNAVAILABLE_NOTE &&
+    footer.length === 0 &&
+    composition.degradation?.state === "missing" &&
+    composition.degradation.reason === "backend-unavailable"
   );
 }
 

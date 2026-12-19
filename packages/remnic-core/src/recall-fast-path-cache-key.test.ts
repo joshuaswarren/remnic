@@ -9,6 +9,7 @@ import {
   refreshRecallResponseForCacheHit,
 } from "./recall-fast-path.js";
 import type { EngramAccessRecallResponse } from "./access-service.js";
+import { MEMORY_CONTEXT_UNAVAILABLE_NOTE } from "./recall-context-composition.js";
 
 test("#3836: invalidatePreservingStableDegraded keeps deadline entries", () => {
   const fp = new RecallFastPath();
@@ -136,6 +137,45 @@ test("#3841: payload-bearing degraded results do not survive selective invalidat
   fp.invalidatePreservingStableDegraded();
   // SAFETY: lookup only reads the map; absence is the contract under test.
   assert.equal(fp.lookup("k"), undefined);
+});
+
+test("#3842: context- and footer-bearing degraded results do not survive selective invalidation", () => {
+  const fp = new RecallFastPath();
+  const base = {
+    query: "probe",
+    namespace: "joshuawarren",
+    context: "",
+    count: 0,
+    memoryIds: [],
+    results: [],
+    fallbackUsed: false,
+    sourcesUsed: [],
+    disclosure: "chunk" as const,
+    retrievalFailure: {
+      reason: "backend_unavailable" as const,
+      detail: "qmd:deadline_exceeded",
+    },
+  } satisfies EngramAccessRecallResponse;
+  // SAFETY: storeIfCurrent only writes the map entry; the predicate decides
+  // what selective invalidation may keep.
+  fp.storeIfCurrent("context-only", { ...base, context: "ordinary summary text" }, 0);
+  fp.storeIfCurrent("footer-only", {
+    ...base,
+    contextComposition: { context: "", footer: "curiosity footer" },
+  }, 0);
+  fp.storeIfCurrent("missing-note", {
+    ...base,
+    context: MEMORY_CONTEXT_UNAVAILABLE_NOTE,
+    contextComposition: {
+      context: MEMORY_CONTEXT_UNAVAILABLE_NOTE,
+      degradation: { state: "missing", reason: "backend-unavailable", detail: "qmd:deadline_exceeded" },
+    },
+  }, 0);
+  fp.invalidatePreservingStableDegraded();
+  // SAFETY: lookup only reads the map; presence/absence is the contract under test.
+  assert.equal(fp.lookup("context-only"), undefined);
+  assert.equal(fp.lookup("footer-only"), undefined);
+  assert.ok(fp.lookup("missing-note"));
 });
 
 test("#3836: deadline degradation is fast-path cacheable", () => {
