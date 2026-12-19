@@ -181,6 +181,38 @@ test("last leaf end per session is answered from an index without reading summar
   });
 });
 
+test("an existing v3 database gains fallback_reason on upgrade", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "lcm-fallback-reason-upgrade-"));
+  try {
+    await ensureLcmStateDir(dir);
+    const first = openLcmDatabase(dir);
+    first
+      .prepare(
+        "INSERT INTO lcm_summary_nodes (id, session_id, depth, parent_id, summary_text, token_count, msg_start, msg_end, escalation, created_at) VALUES ('n1', 's', 0, NULL, 'x', 1, 0, 1, 2, 't')",
+      )
+      .run();
+    first.prepare("INSERT OR REPLACE INTO lcm_meta (key, value) VALUES ('schema_version', '3')").run();
+    first.close();
+
+    const second = openLcmDatabase(dir);
+    try {
+      const ver = second
+        .prepare("SELECT value FROM lcm_meta WHERE key = 'schema_version'")
+        .get() as { value: string };
+      assert.equal(ver.value, "4");
+      const row = second
+        .prepare("SELECT escalation, fallback_reason FROM lcm_summary_nodes WHERE id = 'n1'")
+        .get() as { escalation: number; fallback_reason: string | null };
+      assert.equal(row.escalation, 2);
+      assert.equal(row.fallback_reason, null);
+    } finally {
+      second.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("an existing v2 database upgrades in place and keeps its rows", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "lcm-scan-cost-upgrade-"));
   try {

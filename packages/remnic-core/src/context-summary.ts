@@ -5,6 +5,7 @@
  * transforms both call `summarizeContextPure`. No DAG writes, no model
  * client construction — callers inject the model seam (`SummarizeFn`).
  */
+import { LCM_SUMMARIZE_OUTPUT_TOKEN_MULTIPLIER } from "./lcm-summarize-budget.js";
 import { looksLikeMechanicalTelemetryTranscript } from "./telemetry-transcript.js";
 import { estimateTokenCount } from "./token-estimate.js";
 
@@ -17,6 +18,15 @@ export type SummarizeFn = (
 
 export type ContextSummaryMethod = "deterministic" | "llm" | "auto";
 
+/** Why a deterministic (level-2) summary was produced instead of semantic LLM output. */
+export type ContextSummaryFallbackReason =
+  | "telemetry_prefilter"
+  | "llm_unconfigured"
+  | "llm_empty"
+  | "llm_over_budget"
+  | "llm_error"
+  | "llm_exhausted";
+
 export interface PureContextSummaryResult {
   text: string;
   method: "llm" | "deterministic";
@@ -28,6 +38,8 @@ export interface PureContextSummaryResult {
    * LLM, 2 deterministic truncation. Undefined when never escalated.
    */
   escalation?: number;
+  /** Set when {@link method} is `deterministic` in auto mode (persisted on LCM nodes). */
+  fallbackReason?: ContextSummaryFallbackReason;
 }
 
 export interface SummarizeContextPureOptions {
@@ -39,6 +51,12 @@ export interface SummarizeContextPureOptions {
   telemetryPrefilterEnabled?: boolean;
   /** Recorded verbatim in the result for telemetry. */
   modelUsed?: string;
+  /**
+   * Max acceptable LLM output tokens per attempt. Defaults to
+   * `targetTokens * {@link LCM_SUMMARIZE_OUTPUT_TOKEN_MULTIPLIER}` so the
+   * pure seam matches orchestrator LCM completion budgets (issue #14751).
+   */
+  maxOutputTokens?: number;
 }
 
 /** Thrown when `llm` mode cannot produce usable text (no silent fallback). */
@@ -50,9 +68,11 @@ export class ContextSummaryUnavailableError extends Error {
 }
 
 const DEFAULT_DETERMINISTIC_MAX_TOKENS = 256;
-/** LLM output tolerance before an attempt is rejected as too long (LCM parity). */
-const OUTPUT_TOKEN_TOLERANCE = 1.5;
 const MIN_DETERMINISTIC_TOKENS = 1;
+
+type LlmAttemptResult =
+  | { ok: true; text: string }
+  | { ok: false; reason: ContextSummaryFallbackReason };
 
 /**
  * Summarize text through the shared seam.
@@ -73,6 +93,8 @@ export async function summarizeContextPure(
     MIN_DETERMINISTIC_TOKENS,
     options.deterministicMaxTokens ?? DEFAULT_DETERMINISTIC_MAX_TOKENS,
   );
+  const outputCeiling =
+    options.maxOutputTokens ?? targetTokens * LCM_SUMMARIZE_OUTPUT_TOKEN_MULTIPLIER;
 
   if (method === "deterministic") {
     return {
@@ -87,11 +109,11 @@ export async function summarizeContextPure(
     if (!usableLlm) {
       throw new ContextSummaryUnavailableError("no llm seam configured");
     }
-    const result = await attemptLlm(usableLlm, text, targetTokens, false);
-    if (result === null) {
-      throw new ContextSummaryUnavailableError("llm path failed");
+    const result = await attemptLlm(usableLlm, text, targetTokens, false, outputCeiling);
+    if (!result.ok) {
+      throw new ContextSummaryUnavailableError(result.reason);
     }
-    return { text: result, method: "llm", fallback: false, modelUsed: options.modelUsed };
+    return { text: result.text, method: "llm", fallback: false, modelUsed: options.modelUsed };
   }
 
   // auto
@@ -101,43 +123,89 @@ export async function summarizeContextPure(
       method: "deterministic",
       fallback: true,
       escalation: 2,
+      fallbackReason: "telemetry_prefilter",
     };
   }
 
-  if (usableLlm) {
-    const normal = await attemptLlm(usableLlm, text, targetTokens, false);
-    if (normal !== null) {
-      return { text: normal, method: "llm", fallback: false, escalation: 0, modelUsed: options.modelUsed };
-    }
-    const aggressiveTarget = Math.max(32, Math.ceil(targetTokens * 0.5));
-    const aggressive = await attemptLlm(usableLlm, text, aggressiveTarget, true);
-    if (aggressive !== null) {
-      return { text: aggressive, method: "llm", fallback: true, escalation: 1, modelUsed: options.modelUsed };
-    }
+  if (!usableLlm) {
+    return deterministicAutoResult(
+      text,
+      deterministicMaxTokens,
+      "llm_unconfigured",
+    );
   }
 
+  const normal = await attemptLlm(usableLlm, text, targetTokens, false, outputCeiling);
+  if (normal.ok) {
+    return {
+      text: normal.text,
+      method: "llm",
+      fallback: false,
+      escalation: 0,
+      modelUsed: options.modelUsed,
+    };
+  }
+
+  const aggressiveTarget = Math.max(32, Math.ceil(targetTokens * 0.5));
+  const aggressiveCeiling =
+    options.maxOutputTokens ?? aggressiveTarget * LCM_SUMMARIZE_OUTPUT_TOKEN_MULTIPLIER;
+  const aggressive = await attemptLlm(
+    usableLlm,
+    text,
+    aggressiveTarget,
+    true,
+    aggressiveCeiling,
+  );
+  if (aggressive.ok) {
+    return {
+      text: aggressive.text,
+      method: "llm",
+      fallback: true,
+      escalation: 1,
+      modelUsed: options.modelUsed,
+    };
+  }
+
+  return deterministicAutoResult(
+    text,
+    deterministicMaxTokens,
+    aggressive.reason === normal.reason ? aggressive.reason : "llm_exhausted",
+  );
+}
+
+function deterministicAutoResult(
+  text: string,
+  deterministicMaxTokens: number,
+  fallbackReason: ContextSummaryFallbackReason,
+): PureContextSummaryResult {
   return {
     text: deterministicTruncate(text, deterministicMaxTokens),
     method: "deterministic",
     fallback: true,
     escalation: 2,
+    fallbackReason,
   };
 }
 
-/** One LLM attempt; null on error, empty, or over-tolerance output. */
+/** One LLM attempt; failure reason when output is unusable. */
 async function attemptLlm(
   llm: SummarizeFn,
   text: string,
   targetTokens: number,
   aggressive: boolean,
-): Promise<string | null> {
+  maxOutputTokens: number,
+): Promise<LlmAttemptResult> {
   try {
     const result = await llm(text, targetTokens, aggressive);
-    if (!result || result.trim().length === 0) return null;
-    if (estimateTokenCount(result) > targetTokens * OUTPUT_TOKEN_TOLERANCE) return null;
-    return result;
+    if (!result || result.trim().length === 0) {
+      return { ok: false, reason: "llm_empty" };
+    }
+    if (estimateTokenCount(result) > maxOutputTokens) {
+      return { ok: false, reason: "llm_over_budget" };
+    }
+    return { ok: true, text: result };
   } catch {
-    return null;
+    return { ok: false, reason: "llm_error" };
   }
 }
 
