@@ -443,3 +443,67 @@ test("maybeBuildProactiveSignalsSection preserves contradiction pairs already fo
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("maybeBuildProactiveSignalsSection preserves commitments from a fast store when a second store stalls", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dirA = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-storeA-"));
+  const dirB = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-storeB-"));
+  try {
+    await mkdir(path.join(dirA, "commitments", "2026-12-19"), { recursive: true });
+    await mkdir(path.join(dirB, "commitments", "2026-12-19"), { recursive: true });
+    await writeFile(
+      path.join(dirA, "commitments", "2026-12-19", "c-fast.md"),
+      "---\nid: c-fast\ncategory: commitment\nstatus: active\nconfidence: 0.96\nupdated: 2026-12-19T12:00:00.000Z\n---\n\nFast store commitment survives sibling stall.\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(dirB, "commitments", "2026-12-19", "c-slow.md"),
+      "---\nid: c-slow\ncategory: commitment\nstatus: active\n---\n\nSlow store item.\n",
+      "utf8",
+    );
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    const section = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dirA,
+      memoryDirSources: [
+        {
+          dir: dirA,
+          corpusVersion: 1,
+          cacheKeyId: "kA",
+          readMemoryByPath: async (fp) => ({
+            path: fp,
+            content: "Fast store commitment survives sibling stall.",
+            frontmatter: {
+              id: "c-fast",
+              category: "commitment",
+              created: "2026-12-19T12:00:00.000Z",
+              updated: "2026-12-19T12:00:00.000Z",
+              source: "extraction",
+              confidence: 0.96,
+              confidenceTier: "explicit",
+              tags: [],
+              status: "active",
+            },
+          }),
+        },
+        {
+          dir: dirB,
+          corpusVersion: 1,
+          cacheKeyId: "kB",
+          readMemoryByPath: () => new Promise(() => {}),
+        },
+      ],
+      namespace: "default",
+      maxWaitMs: 60,
+      listContradictions: async () => ({ pairs: [] }),
+    });
+    assert.ok(section, "fast store commitment must appear even when second store stalls");
+    assert.match(section, /Fast store commitment survives sibling stall/);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dirA, { recursive: true, force: true });
+    await rm(dirB, { recursive: true, force: true });
+  }
+});

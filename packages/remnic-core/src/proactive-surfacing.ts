@@ -607,7 +607,7 @@ export async function maybeBuildProactiveSignalsSection(
   try {
     const caps = resolveCreationMemoryCapabilities(options.config);
     let commitmentMemories: readonly MemoryFile[] | undefined;
-    let directCommitments: ProactiveSignalInput[] | undefined;
+    const directCommitments: ProactiveSignalInput[] = [];
     let questionCandidates: readonly ProactiveQuestionRecord[] = [];
     const partialMatches: ProactiveContradictionPairSummary[] = [];
     let finalContradictions: readonly ProactiveContradictionPairSummary[] | undefined;
@@ -664,9 +664,9 @@ export async function maybeBuildProactiveSignalsSection(
           });
         }
       }
-      const perDir = await Promise.all(
-        sources.map((src) =>
-          readRecentCommitmentsFromDir(
+      await Promise.all(
+        sources.map(async (src) => {
+          const batch = await readRecentCommitmentsFromDir(
             src.dir,
             clock(),
             controller.signal,
@@ -674,10 +674,12 @@ export async function maybeBuildProactiveSignalsSection(
             src.readMemoryByPath,
             src.cacheKeyId,
             { hotCacheEnabled: src.hotCacheEnabled, hotCacheTtlMs: src.hotCacheTtlMs },
-          ).catch(() => []),
-        ),
+          ).catch(() => []);
+          if (batch.length > 0) {
+            directCommitments.push(...batch);
+          }
+        }),
       );
-      directCommitments = perDir.flat();
     })();
 
     const questionsTask: Promise<void> = (async () => {
