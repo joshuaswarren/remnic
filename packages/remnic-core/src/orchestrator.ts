@@ -1796,31 +1796,27 @@ export class Orchestrator {
         const instructionText = aggressive
           ? `Compress the following into bullet points. One bullet per distinct fact or decision. Maximum ${effectiveTargetTokens} tokens total. No prose.`
           : `Compress the following conversation segment into a dense summary. Preserve: decisions made, code artifacts mentioned, errors encountered, open questions, and any commitments or next-steps. Omit: pleasantries, restatements, and anything the agent would not need to recall later. Output a single paragraph, maximum ${effectiveTargetTokens} tokens.`;
-        try {
-          const messages = [
-            { role: "system" as const, content: instructionText },
-            { role: "user" as const, content: promptText },
-          ];
-          const result = this.config.modelSource === "gateway" && this._fastGatewayLlm
-            ? await this._fastGatewayLlm.chatCompletion(messages, {
-                maxTokens: maxCompletionTokens,
-                timeoutMs: this.config.localLlmFastTimeoutMs,
-                // LCM is latency-sensitive. A configured fast persona is the
-                // explicit fast-tier route; otherwise use taskModelChain so LCM
-                // avoids falling to an expensive gateway default. Issue #1473.
-                ...(this.config.fastGatewayAgentId
-                  ? { agentId: this.config.fastGatewayAgentId }
-                  : gatewayTaskChainOptions(this.config)),
-              })
-            : await this.fastLlm.chatCompletion(messages, {
-                maxTokens: maxCompletionTokens,
-                operation: "lcm-summarize",
-                priority: "background",
-              });
-          return result?.content ?? null;
-        } catch {
-          return null;
-        }
+        const messages = [
+          { role: "system" as const, content: instructionText },
+          { role: "user" as const, content: promptText },
+        ];
+        const result = this.config.modelSource === "gateway" && this._fastGatewayLlm
+          ? await this._fastGatewayLlm.chatCompletion(messages, {
+              maxTokens: maxCompletionTokens,
+              timeoutMs: this.config.localLlmFastTimeoutMs,
+              // LCM is latency-sensitive. A configured fast persona is the
+              // explicit fast-tier route; otherwise use taskModelChain so LCM
+              // avoids falling to an expensive gateway default. Issue #1473.
+              ...(this.config.fastGatewayAgentId
+                ? { agentId: this.config.fastGatewayAgentId }
+                : gatewayTaskChainOptions(this.config)),
+            })
+          : await this.fastLlm.chatCompletion(messages, {
+              maxTokens: maxCompletionTokens,
+              operation: "lcm-summarize",
+              priority: "background",
+            });
+        return result?.content ?? null;
       };
       this.lcmEngine = new LcmEngine(config, summarizeFn);
     }
