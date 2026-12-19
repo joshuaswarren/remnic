@@ -15,17 +15,17 @@ export function recallQmdFetchExecutionSignal(
   return withTimeoutSignal(parent, bounded);
 }
 
+export type RecallQmdSearchOptionsHost = SearchBackend & {
+  resolveSupportedSearchOptions?: (
+    options?: SearchQueryOptions,
+  ) => SearchQueryOptions | undefined;
+};
+
 export function resolveRecallQmdSupportedSearchOptions(
-  qmd: SearchBackend,
+  qmd: RecallQmdSearchOptionsHost,
   searchOptions?: SearchQueryOptions,
 ): SearchQueryOptions | undefined {
-  const resolver = (
-    qmd as {
-      resolveSupportedSearchOptions?: (
-        options?: SearchQueryOptions,
-      ) => SearchQueryOptions | undefined;
-    }
-  ).resolveSupportedSearchOptions;
-  if (typeof resolver === "function") return resolver.call(qmd, searchOptions);
-  return searchOptions;
+  const resolve = qmd.resolveSupportedSearchOptions;
+  if (resolve === undefined) return searchOptions;
+  return resolve.call(qmd, searchOptions);
 }

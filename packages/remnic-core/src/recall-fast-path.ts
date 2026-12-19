@@ -188,7 +188,7 @@ export async function respondAccessRecallWithFastPath(params: {
   connector: string | undefined;
   namespacesEnabled: boolean;
   res: ServerResponse;
-  respondJson: (res: ServerResponse, status: number, payload: unknown) => void;
+  respondJson: (res: ServerResponse, status: number, payload: EngramAccessRecallResponse) => void;
   runRecall: () => Promise<EngramAccessRecallResponse>;
 }): Promise<void> {
   const { hit, result } = await recallWithOptionalFastPath({

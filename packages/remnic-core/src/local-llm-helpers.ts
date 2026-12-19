@@ -401,11 +401,15 @@ export const LOCAL_LLM_CIRCUIT_OPEN_LOG_INTERVAL_MS = 60_000;
 
 export type LocalLlmPoolGateOutcome = { kind: "expiry-seen" } | { kind: "tripped" };
 
-export function localLlmPoolGateBeforeHealthCheck(gate: LocalLlmPoolGateOutcome | null): {
+export type LocalLlmPoolGateBeforeHealthCheck = {
   continueHealthCheck: boolean;
   availability?: boolean | null;
   lastHealthCheck?: number;
-} {
+};
+
+export function localLlmPoolGateBeforeHealthCheck(
+  gate: LocalLlmPoolGateOutcome | null,
+): LocalLlmPoolGateBeforeHealthCheck {
   if (gate?.kind === "expiry-seen") {
     return { continueHealthCheck: true, availability: null, lastHealthCheck: 0 };
   }
