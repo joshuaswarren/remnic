@@ -658,6 +658,7 @@ function boostCoordinator(
     openaiApiKey: "sk-test",
     memoryDir,
     workspaceDir: path.join(memoryDir, "workspace"),
+    feedbackEnabled: false,
   });
   const deps = {
     config,
