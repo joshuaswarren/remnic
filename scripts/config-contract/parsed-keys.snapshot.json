@@ -1006,6 +1006,7 @@
     "recallPlannerTimeoutMs",
     "recallPlannerUseResponsesApi",
     "recallProfileMaxRatio",
+    "recallQmdFetchDeadlineMs",
     "recallReasoningTraceBoostEnabled",
     "recallRecognitionTier",
     "recallSingleFlightEnabled",

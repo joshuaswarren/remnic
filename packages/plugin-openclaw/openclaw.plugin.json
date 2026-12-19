@@ -5324,6 +5324,13 @@
         "default": 60000,
         "description": "Default deadline in ms recorded for enrichment recall sections."
       },
+      "recallQmdFetchDeadlineMs": {
+        "type": "number",
+        "default": 2000,
+        "minimum": 0,
+        "maximum": 10000,
+        "description": "Per-fetch ceiling in ms for QMD daemon search/hybrid during recall enrichment. Aborts the fetch and fails open when exceeded; 0 disables the cap."
+      },
       "recallGraphDamping": {
         "type": "number",
         "minimum": 0,
