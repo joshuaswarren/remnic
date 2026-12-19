@@ -471,6 +471,7 @@ export async function readRecentCommitmentsFromDir(
       const rootHandle = await opendir(commitmentsRoot);
       let inspected = 0;
       for await (const e of rootHandle) {
+        if (inspected >= MAX_COMMITMENT_DIR_ENTRIES_INSPECTED) break;
         inspected += 1;
         if (inspected % 64 === 0) {
           await new Promise<void>((r) => setImmediate(r));
@@ -481,7 +482,6 @@ export async function readRecentCommitmentsFromDir(
         } else if (e.isFile() && e.name.endsWith(".md")) {
           insertNewestName(topFiles, e.name, MAX_COMMITMENT_FILES_SCANNED);
         }
-        if (inspected >= MAX_COMMITMENT_DIR_ENTRIES_INSPECTED) break;
       }
     } catch {
       return [];
@@ -562,6 +562,7 @@ export async function readRecentCommitmentsFromDir(
         const subHandle = await opendir(subDir);
         let subInspected = 0;
         for await (const e of subHandle) {
+          if (subInspected >= MAX_COMMITMENT_DIR_ENTRIES_INSPECTED) break;
           subInspected += 1;
           if (subInspected % 64 === 0) {
             await new Promise<void>((r) => setImmediate(r));
@@ -569,7 +570,6 @@ export async function readRecentCommitmentsFromDir(
           if (e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".md")) {
             insertNewestName(mdFiles, e.name, remaining);
           }
-          if (subInspected >= MAX_COMMITMENT_DIR_ENTRIES_INSPECTED) break;
         }
       } catch (err) {
         if (!(err instanceof Error && hasEnoentErrorCode(err))) hadIoError = true;

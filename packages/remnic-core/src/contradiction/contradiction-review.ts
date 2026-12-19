@@ -452,6 +452,8 @@ interface InFlightContradictionQueueScan {
   rawPairs: ContradictionPair[];
   listeners: Set<(pair: ContradictionPair) => void>;
   completionListeners: Set<(pairs: ContradictionPair[]) => void>;
+  waiters: number;
+  abandoned: boolean;
   settled: boolean;
   result: ContradictionPair[];
 }
@@ -550,6 +552,20 @@ async function awaitContradictionQueueScan(
     }
   };
 
+  // Track active waiters synchronously so abandoning the last waiter stops the scan
+  // and releases rawPairs immediately instead of continuing an orphan full-queue read.
+  scan.waiters += 1;
+  let released = false;
+  const releaseWaiter = (aborted: boolean) => {
+    if (released) return;
+    released = true;
+    scan.waiters = Math.max(0, scan.waiters - 1);
+    if (aborted && scan.waiters === 0 && !scan.settled) {
+      scan.abandoned = true;
+      scan.rawPairs.length = 0;
+    }
+  };
+
   // Register live listener before yielding during prefix replay so pairs discovered
   // while replaying are never missed, deduplicated by pairId.
   const matchListener = onMatch ? (pair: ContradictionPair) => emitIfMatch(pair) : null;
@@ -563,16 +579,19 @@ async function awaitContradictionQueueScan(
       if (i > 0 && i % ASYNC_YIELD_BATCH_SIZE === 0) {
         await yieldToEventLoop();
       }
-      if (signal?.aborted) {
+      if (signal?.aborted || scan.abandoned) {
         if (matchListener) scan.listeners.delete(matchListener);
+        releaseWaiter(true);
         return { pairs: [], total: 0, durationMs: Date.now() - startTime };
       }
-      emitIfMatch(scan.rawPairs[i]!);
+      const pair = scan.rawPairs[i];
+      if (pair) emitIfMatch(pair);
     }
   }
 
   if (scan.settled) {
     if (matchListener) scan.listeners.delete(matchListener);
+    releaseWaiter(false);
     return formatContradictionListResultAsync(
       scan.result,
       filter,
@@ -585,17 +604,18 @@ async function awaitContradictionQueueScan(
   }
 
   const finalPairs = await new Promise<ContradictionPair[] | null>((resolve) => {
-    const cleanup = () => {
+    const cleanup = (aborted: boolean) => {
       if (signal) signal.removeEventListener("abort", onAbort);
       scan.completionListeners.delete(onDone);
       if (matchListener) scan.listeners.delete(matchListener);
+      releaseWaiter(aborted);
     };
     const onDone = (pairs: ContradictionPair[]) => {
-      cleanup();
+      cleanup(false);
       resolve(pairs);
     };
     const onAbort = () => {
-      cleanup();
+      cleanup(true);
       resolve(null);
     };
     scan.completionListeners.add(onDone);
@@ -659,6 +679,11 @@ export async function listPairsAsync(
   // Strictly bound outstanding filesystem scans to at most one per review queue directory.
   const existingScan = inFlightContradictionQueueScans.get(queueKey);
   if (existingScan) {
+    // If an earlier scan was abandoned while stalled on a slow file, do not stack a
+    // second concurrent scan on the same stalled queue directory.
+    if (existingScan.abandoned) {
+      return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+    }
     return awaitContradictionQueueScan(
       existingScan,
       filter,
@@ -678,6 +703,8 @@ export async function listPairsAsync(
     rawPairs,
     listeners,
     completionListeners,
+    waiters: 0,
+    abandoned: false,
     settled: false,
     result: rawPairs,
   };
@@ -707,9 +734,11 @@ export async function listPairsAsync(
     let seenEntries = 0;
     try {
       for await (const dirent of dirHandle) {
+        if (scan.abandoned) break;
         seenEntries += 1;
         if (seenEntries % ASYNC_YIELD_BATCH_SIZE === 0) {
           await yieldToEventLoop();
+          if (scan.abandoned) break;
         }
         const entry = dirent.name;
         if (!entry.endsWith(".json")) continue;
@@ -717,6 +746,7 @@ export async function listPairsAsync(
           const filePath = path.join(dir, entry);
           if (!isSafeReviewJsonFile(memoryDir, filePath)) continue;
           const raw = await fs.promises.readFile(filePath, "utf-8");
+          if (scan.abandoned) break;
           const pair: ContradictionPair = JSON.parse(raw);
           if (!pair || !Array.isArray(pair.memoryIds)) continue;
           rawPairs.push(pair);
