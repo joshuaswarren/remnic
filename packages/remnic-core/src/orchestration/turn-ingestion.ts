@@ -24,6 +24,7 @@ import { resolveNamespaceCapabilities, resolvePipelineProcessingCapabilities, re
 import type { CorrectionService } from "../correction/correction-service.js";
 import { type PassiveCaptureConfig, capturePassiveCorrections } from "../correction/passive-capture.js";
 import { detectPassiveCorrections } from "../correction/passive-correction-detector.js";
+import { detectInstantCorrectionRules, promoteInstantBehavioralRule } from "../correction/instant-rule-promoter.js";
 import { shouldSkipImplicitExtraction } from "../explicit-capture.js";
 import { StorageManager } from "../index.js";
 import { LcmEngine } from "../lcm/index.js";
@@ -218,6 +219,14 @@ export class TurnIngestionCoordinator {
       turnFingerprint: options.turnFingerprint,
       ...(options.sourceConnector ? { sourceConnector: options.sourceConnector } : {}),
     };
+
+    if (role === "user") {
+      await this.maybePromoteInstantCorrectionRules([turn], {
+        sessionKey: sessionKey ?? bufferKey,
+        bufferKey,
+        isLiveSession: true,
+      });
+    }
 
     const outcome =
       typeof this.deps.buffer.addTurnWithOutcome === "function"
@@ -1059,6 +1068,57 @@ export class TurnIngestionCoordinator {
    * detector, and routes results. Fail-open: capture errors never block the
    * extraction return path.
    */
+  async maybePromoteInstantCorrectionRules(
+    turns: readonly BufferTurn[],
+    opts: {
+      sessionKey?: string;
+      principal?: string;
+      namespace?: string;
+      bufferKey: string;
+      isLiveSession: boolean;
+    },
+  ): Promise<void> {
+    if (!opts.isLiveSession) return;
+    if (!resolveRecallAuxiliaryCapabilities(this.deps.config).correction) return;
+    try {
+      const candidates = detectInstantCorrectionRules(
+        turns.map((t) => ({ role: t.role, content: t.content })),
+      );
+      if (candidates.length === 0) return;
+
+      const principal =
+        opts.principal || resolvePrincipal(opts.sessionKey, this.deps.config);
+      const targetNamespace =
+        opts.namespace && opts.namespace.length > 0
+          ? opts.namespace
+          : defaultNamespaceForPrincipal(principal, this.deps.config);
+      if (
+        this.deps.config.namespacesEnabled &&
+        !canWriteNamespace(principal, targetNamespace, this.deps.config)
+      ) {
+        return;
+      }
+
+      const storage = await this.deps.getStorage(targetNamespace);
+      for (const candidate of candidates) {
+        const dedupKey = `instant-rule::${targetNamespace}::${candidate.canonicalKey}`;
+        if (this.deps.passiveCorrectionDedup.has(dedupKey)) continue;
+        const promoted = await promoteInstantBehavioralRule(storage, {
+          candidate,
+          sessionKey: opts.sessionKey,
+          origin: "user-correction",
+        });
+        if (promoted.action !== "skipped") {
+          this.deps.passiveCorrectionDedup.add(dedupKey);
+        }
+      }
+    } catch (err) {
+      log.debug(
+        `instant-rule-promoter: live turn promotion failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   async maybeCapturePassiveCorrections(
     turns: readonly BufferTurn[],
     opts: {
@@ -1075,6 +1135,14 @@ export class TurnIngestionCoordinator {
     if (!resolveRecallAuxiliaryCapabilities(this.deps.config).correction) return;
 
     try {
+      await this.maybePromoteInstantCorrectionRules(turns, {
+        sessionKey: opts.sessionKey,
+        principal: opts.principal,
+        namespace: opts.namespace,
+        bufferKey: opts.bufferKey,
+        isLiveSession: opts.isLiveSession,
+      });
+
       const corrections = detectPassiveCorrections(
         turns.map((t) => ({ role: t.role, content: t.content })),
       );

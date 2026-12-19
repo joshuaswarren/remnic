@@ -2,6 +2,7 @@ import { getCachedRuleMemories, setCachedRuleMemories } from "./memory-cache.js"
 import { StorageManager } from "./storage.js";
 import type { MemoryFile } from "./types.js";
 import { countRecallTokenOverlap, normalizeRecallTokens } from "./recall-tokenization.js";
+import { INSTANT_RULE_SOURCE } from "./correction/instant-rule-promoter.js";
 
 export type SemanticRuleVerificationStatus =
   | "verified"
@@ -120,6 +121,8 @@ export async function searchVerifiedSemanticRules(options: {
    *  so a named-namespace root (never registered in the per-dir default map)
    *  honors the owning daemon's config instead of the process-wide default. */
   hotMemoriesCacheEnabled?: boolean;
+  /** When true, return only instant behavioral rules promoted from live corrections/outcomes. */
+  instantOnly?: boolean;
 }): Promise<VerifiedSemanticRuleResult[]> {
   const queryTokens = new Set(normalizeRecallTokens(options.query, ["what", "which"]));
   if (queryTokens.size === 0 || options.maxResults <= 0) return [];
@@ -147,8 +150,38 @@ export async function searchVerifiedSemanticRules(options: {
 
   const candidates: VerifiedSemanticRuleResult[] = [];
   // ruleMemories is pre-filtered to category=rule and recall-hidden statuses.
+  const instantOnly = options.instantOnly === true;
   for (const memory of ruleMemories) {
-    if (memory.frontmatter.source !== "semantic-rule-promotion") continue;
+    const isInstantRule = memory.frontmatter.source === INSTANT_RULE_SOURCE;
+    if (instantOnly && !isInstantRule) continue;
+    if (!isInstantRule && memory.frontmatter.source !== "semantic-rule-promotion") continue;
+
+    if (isInstantRule) {
+      const effectiveConfidence = Number.isFinite(memory.frontmatter.confidence)
+        ? Math.max(0, Math.min(1, memory.frontmatter.confidence))
+        : 0.9;
+      if (effectiveConfidence < minEffectiveConfidence) continue;
+      const { score: rawScore, matchedFields } = scoreVerifiedSemanticRuleCandidate(
+        memory,
+        undefined,
+        queryTokens,
+        effectiveConfidence,
+      );
+      const isStandingPinned = (memory.frontmatter.tags ?? []).includes("standing");
+      const score = rawScore > 0 ? rawScore + 2 : isStandingPinned ? effectiveConfidence : 0;
+      if (score <= 0) continue;
+      if (rawScore === 0 && isStandingPinned) matchedFields.add("standing");
+      candidates.push({
+        rule: memory,
+        score,
+        sourceMemoryId: memory.frontmatter.sourceMemoryId ?? memory.frontmatter.id,
+        verificationStatus: "verified",
+        effectiveConfidence,
+        matchedFields: [...matchedFields].sort(),
+      });
+      continue;
+    }
+
     const sourceMemoryId = memory.frontmatter.sourceMemoryId;
     if (!sourceMemoryId) continue;
 

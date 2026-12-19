@@ -1604,6 +1604,8 @@ export class EngramMcpServer {
           properties: {
             memoryId: { type: "string" },
             outcome: { type: "string", enum: ["success", "failure"] },
+            reason: { type: "string", description: "Optional failure reason or lesson to promote into an active behavioral rule." },
+            lesson: { type: "string", description: "Optional explicit behavioral lesson from a task failure." },
             namespace: { type: "string" },
             sessionKey: { type: "string" },
             timestamp: { type: "string", description: "Optional ISO-8601 timestamp of the observation." },

@@ -304,6 +304,8 @@ import {
   type RecordMemoryOutcomeResult,
   recordMemoryOutcome,
 } from "./memory-worth-outcomes.js";
+import { extractBehavioralRuleCandidate, promoteInstantBehavioralRule } from "./correction/instant-rule-promoter.js";
+interface MemoryFeedbackResponse { recorded: boolean; enabled?: boolean; reason?: string; promotedRuleId?: string; }
 import type { LcmMessagePartInput, MessagePartSourceFormat } from "./message-parts/index.js";
 import type { CategoryAliasCoercion, ObserveRequest, RecallRequest } from "./access-schema.js";
 import { splitCanonicalWriteRequest } from "./access-observe-write-category.js";
@@ -4890,16 +4892,46 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     memoryId: string;
     vote: "up" | "down";
     note?: string;
-  }): Promise<{ recorded: boolean; enabled?: boolean; reason?: string }> {
+    namespace?: string;
+    sessionKey?: string;
+    principal?: string;
+  }): Promise<{ recorded: boolean; enabled?: boolean; reason?: string; promotedRuleId?: string }> {
+    let promotedRuleId: string | undefined;
+    if (request.vote === "down" && request.note && request.note.trim().length > 0) {
+      try {
+        const candidate = extractBehavioralRuleCandidate({
+          text: request.note,
+          kind: "feedback",
+          tags: ["feedback-down"],
+        });
+        if (candidate) {
+          const resolvedNs = this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal);
+          const storage = await this.orchestrator.getStorage(resolvedNs);
+          const res = await promoteInstantBehavioralRule(storage, {
+            candidate,
+            sourceMemoryId: request.memoryId || undefined,
+            sessionKey: request.sessionKey,
+            origin: "user-feedback",
+          });
+          if (res.memoryId) promotedRuleId = res.memoryId;
+        }
+      } catch (err) {
+        log.debug(`memoryFeedback: instant rule promotion failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     if (!resolveRecallEnhancementCapabilities(this.orchestrator.config).feedback) {
-      return {
-        recorded: false,
+      const disabledResult: MemoryFeedbackResponse = {
+        recorded: promotedRuleId !== undefined,
         enabled: false,
         reason: "Feedback is disabled. Enable `feedbackEnabled: true` in the Engram config to store feedback.",
       };
+      if (promotedRuleId) disabledResult.promotedRuleId = promotedRuleId;
+      return disabledResult;
     }
     await this.orchestrator.recordMemoryFeedback(request.memoryId, request.vote, request.note);
-    return { recorded: true };
+    const recordedResult: MemoryFeedbackResponse = { recorded: true };
+    if (promotedRuleId) recordedResult.promotedRuleId = promotedRuleId;
+    return recordedResult;
   }
 
   /**
@@ -4919,26 +4951,58 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   async memoryOutcome(request: {
     memoryId: string;
     outcome: MemoryOutcomeKind;
+    reason?: string;
+    lesson?: string;
     namespace?: string;
     principal?: string;
     sessionKey?: string;
     timestamp?: string;
-  }): Promise<RecordMemoryOutcomeResult> {
+  }): Promise<RecordMemoryOutcomeResult & { promotedRuleId?: string }> {
     if (request.memoryId.includes("/") || request.memoryId.includes("\\")) {
       throw new EngramAccessInputError("memoryId must not contain path separators");
     }
     const resolvedNs = this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal);
     const storage = await this.orchestrator.getStorage(resolvedNs);
-    // We only have the ID at the access surface, but `recordMemoryOutcome`
-    // accepts a path for the benefit of ledger-driven callers that already
-    // have the path in hand. Build the conventional `<id>.md` shape —
-    // `memoryIdFromPath` extracts the basename so the intermediate
-    // directory layout doesn't matter.
-    return recordMemoryOutcome(storage, {
+    const lessonText = (request.lesson ?? request.reason ?? "").trim();
+    let promotedRuleId: string | undefined;
+    if (request.outcome === "failure" && lessonText.length > 0) {
+      try {
+        const candidate = extractBehavioralRuleCandidate({
+          text: lessonText,
+          kind: "outcome",
+          tags: ["outcome-failure"],
+        });
+        if (candidate) {
+          const promoted = await promoteInstantBehavioralRule(storage, {
+            candidate,
+            sourceMemoryId: request.memoryId || undefined,
+            sessionKey: request.sessionKey,
+            origin: "task-outcome",
+          });
+          if (promoted.memoryId) promotedRuleId = promoted.memoryId;
+        }
+      } catch (err) {
+        log.debug(`memoryOutcome: instant rule promotion failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (!request.memoryId) {
+      if (promotedRuleId) {
+        return {
+          ok: true,
+          memoryId: promotedRuleId,
+          mw_success: 0,
+          mw_fail: 1,
+          promotedRuleId,
+        };
+      }
+      return { ok: false, reason: "invalid_path", message: "memoryId is required unless a failure lesson is provided" };
+    }
+    const base = await recordMemoryOutcome(storage, {
       memoryPath: `${request.memoryId}.md`,
       outcome: request.outcome,
       timestamp: request.timestamp,
     });
+    return promotedRuleId ? { ...base, promotedRuleId } : base;
   }
 
   async memoryPromote(request: {

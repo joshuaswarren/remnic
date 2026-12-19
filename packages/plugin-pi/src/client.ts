@@ -35,6 +35,23 @@ export interface McpTool {
   inputSchema?: Record<string, unknown>;
 }
 
+interface RecordOutcomeBody {
+  memoryId: string;
+  outcome: "success" | "failure";
+  reason?: string;
+  lesson?: string;
+  sessionKey?: string;
+  namespace?: string;
+}
+
+interface RecordFeedbackBody {
+  memoryId: string;
+  vote: "up" | "down";
+  note?: string;
+  sessionKey?: string;
+  namespace?: string;
+}
+
 export interface RequestOptions {
   timeoutMs?: number;
   /** Optional caller abort signal (e.g. shared breaker trip). */
@@ -432,6 +449,58 @@ export class RemnicClient {
       "POST",
       "/engram/v1/coding-context",
       { sessionKey, codingContext },
+      { ...options, timeoutMs: options.timeoutMs ?? this.config.turnRequestTimeoutMs, maxRetries: options.maxRetries ?? 0 },
+    );
+  }
+
+  async recordOutcome(
+    input: {
+      memoryId?: string;
+      outcome: "success" | "failure";
+      reason?: string;
+      lesson?: string;
+      sessionKey?: string;
+      namespace?: string;
+    },
+    options: RequestOptions = {},
+  ): Promise<{ ok?: boolean; memoryId?: string; promotedRuleId?: string; reason?: string }> {
+    const body: RecordOutcomeBody = {
+      memoryId: input.memoryId ?? "",
+      outcome: input.outcome,
+      namespace: input.namespace ?? this.config.namespace,
+    };
+    if (input.reason) body.reason = input.reason;
+    if (input.lesson) body.lesson = input.lesson;
+    if (input.sessionKey) body.sessionKey = input.sessionKey;
+    return this.requestWithRetry(
+      "POST",
+      "/engram/v1/memories/outcome",
+      body,
+      { ...options, timeoutMs: options.timeoutMs ?? this.config.turnRequestTimeoutMs, maxRetries: options.maxRetries ?? 0 },
+    );
+  }
+
+  async recordFeedback(
+    input: {
+      memoryId: string;
+      vote: "up" | "down";
+      note?: string;
+      sessionKey?: string;
+      namespace?: string;
+    },
+    options: RequestOptions = {},
+  ): Promise<{ recorded?: boolean; enabled?: boolean; promotedRuleId?: string; reason?: string }> {
+    const body: RecordFeedbackBody = {
+      memoryId: input.memoryId,
+      vote: input.vote,
+      namespace: input.namespace ?? this.config.namespace,
+    };
+    if (input.note) body.note = input.note;
+    if (input.sessionKey) body.sessionKey = input.sessionKey;
+    return this.requestWithRetry(
+      "POST",
+      "/engram/v1/memories/feedback",
+      body,
       { ...options, timeoutMs: options.timeoutMs ?? this.config.turnRequestTimeoutMs, maxRetries: options.maxRetries ?? 0 },
     );
   }
