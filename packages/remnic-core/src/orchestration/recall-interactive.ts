@@ -168,13 +168,18 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   const cached = getCachedQmdRecall<QmdSearchResult[]>(key, {
     freshTtlMs: config.qmdRecallCacheTtlMs, staleTtlMs: config.qmdRecallCacheStaleTtlMs,
   });
-  if (cached?.source === "fresh") {
-    const admitted = await admitInteractiveRows(deps, plan, cached.value, options.abortSignal);
-    return { rows: admitted, source: "hot_qmd" };
-  }
   const local = createEnrichmentAbortHandle(options.abortSignal, LOCAL_READ_MS);
   const qmd = createEnrichmentAbortHandle(options.abortSignal,
     Math.min(QMD_MS, config.recallEnrichmentDeadlineMs || QMD_MS));
+  if (cached?.source === "fresh") {
+    try {
+      const admitted = await admitInteractiveRows(deps, plan, cached.value, local.signal);
+      return { rows: admitted, source: "hot_qmd" };
+    } finally {
+      local.dispose();
+      qmd.dispose();
+    }
+  }
   const fallback = localCandidates(deps, plan, prefilter, local.signal).then(async current => {
     const admitted = await admitInteractiveRows(deps, plan, current.rows, local.signal);
     if (admitted[plan.recallResultLimit - 1]?.score === 1) qmd.cancel();
@@ -210,7 +215,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   }
   const current = await fallback;
   if (current.rows.length || !cached) return current;
-  const admitted = await admitInteractiveRows(deps, plan, cached.value, options.abortSignal);
+  const admitted = await admitInteractiveRows(deps, plan, cached.value, local.signal);
   return { rows: admitted, source: "qmd_cache" };
 }
 
