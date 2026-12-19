@@ -117,6 +117,7 @@ import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import { filterRecentScanMemories } from "../recall-state-view-anchors.js";
 import { indexStateViewAnnotatedResults, resolveRecallStateViewActive } from "../recall-state-view-admission.js";
 import { maybeBuildProactiveSignalsSection } from "../proactive-surfacing.js";
+import { maybeBuildContradictionAlertsSection } from "../recall-contradiction-alerts.js";
 import type { RecallSectionBuckets } from "./recall-section-coordinator.js";
 import {
   reconcileRecallResultPartition,
@@ -4836,12 +4837,10 @@ export class RecallInternalCoordinator {
       (onStatus) => awaitEnrichmentSection("preferences", preferencesPromise, onStatus),
     );
     if (preferencesSection) {
-      this.deps.appendRecallSection(
-        sectionBuckets,
-        "preferences",
-        preferencesSection,
-      );
+      this.deps.appendRecallSection(sectionBuckets, "preferences", preferencesSection);
     }
+    const contradictionAlertsSection = maybeBuildContradictionAlertsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("contradictions", true), memoryDir: profileStorage.dir, recalledResults: xrayRecalledResults, query: retrievalQuery, namespace: selfNamespace });
+    if (contradictionAlertsSection) this.deps.appendRecallSection(sectionBuckets, "contradictions", contradictionAlertsSection);
     let curiosityFooter: string | undefined, curiosityQuestionSelected = false, curiosityFooterTruncated = false;
     const questionsEnabled = this.deps.config.injectQuestions &&
       this.deps.isRecallSectionEnabled("questions", true);
