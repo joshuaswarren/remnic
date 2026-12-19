@@ -262,20 +262,34 @@ export function formatProactiveSignalsSection(
 const COMMITMENTS_CACHE_TTL_MS = 60_000;
 const MAX_COMMITMENT_FILES_SCANNED = 96;
 const MAX_ACTIVE_COMMITMENTS = 16;
+const MAX_COMMITMENT_CACHE_ENTRIES = 64;
 const DEFAULT_PROACTIVE_MAX_WAIT_MS = 150;
 
 interface CachedCommitments {
+  version: number | undefined;
   fetchedAtMs: number;
   items: ProactiveSignalInput[];
 }
 
 interface InFlightCommitments {
+  version: number | undefined;
+  controller: AbortController;
+  waiters: number;
   promise: Promise<ProactiveSignalInput[]>;
-  signal?: AbortSignal;
 }
 
 const commitmentsCache = new Map<string, CachedCommitments>();
 const inFlightCommitments = new Map<string, InFlightCommitments>();
+
+function setBoundedCommitmentsCache(dir: string, entry: CachedCommitments): void {
+  if (commitmentsCache.has(dir)) {
+    commitmentsCache.delete(dir);
+  } else if (commitmentsCache.size >= MAX_COMMITMENT_CACHE_ENTRIES) {
+    const oldestKey = commitmentsCache.keys().next().value;
+    if (oldestKey !== undefined) commitmentsCache.delete(oldestKey);
+  }
+  commitmentsCache.set(dir, entry);
+}
 
 export function clearProactiveCommitmentsCacheForTest(): void {
   commitmentsCache.clear();
@@ -323,23 +337,68 @@ function parseCommitmentMarkdown(fileName: string, raw: string): ProactiveSignal
  * `MAX_COMMITMENT_FILES_SCANNED` files) with corpus-version-keyed caching,
  * single-flight dedup, path containment, and AbortSignal cancellation.
  */
+function awaitFlightWithCallerSignal(
+  flight: InFlightCommitments,
+  signal?: AbortSignal,
+): Promise<ProactiveSignalInput[]> {
+  if (signal?.aborted) return Promise.resolve([]);
+  flight.waiters += 1;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    flight.waiters = Math.max(0, flight.waiters - 1);
+    if (flight.waiters === 0) {
+      flight.controller.abort();
+    }
+  };
+  if (!signal) {
+    return flight.promise.finally(release);
+  }
+  return new Promise<ProactiveSignalInput[]>((resolve) => {
+    const onAbort = () => {
+      release();
+      resolve([]);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    flight.promise.then(
+      (items) => {
+        signal.removeEventListener("abort", onAbort);
+        release();
+        resolve(items);
+      },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        release();
+        resolve([]);
+      },
+    );
+  });
+}
+
 export async function readRecentCommitmentsFromDir(
   memoryDir: string,
   nowMs: number = Date.now(),
   signal?: AbortSignal,
   corpusVersion?: number,
 ): Promise<ProactiveSignalInput[]> {
-  const cacheKey = corpusVersion !== undefined ? `${memoryDir}::v${corpusVersion}` : memoryDir;
-  const cached = commitmentsCache.get(cacheKey);
-  if (cached && nowMs - cached.fetchedAtMs < COMMITMENTS_CACHE_TTL_MS) {
+  if (signal?.aborted) return [];
+  const cached = commitmentsCache.get(memoryDir);
+  if (
+    cached &&
+    cached.version === corpusVersion &&
+    nowMs - cached.fetchedAtMs < COMMITMENTS_CACHE_TTL_MS
+  ) {
     return cached.items;
   }
 
-  const existingFlight = inFlightCommitments.get(cacheKey);
-  if (existingFlight && !existingFlight.signal?.aborted) {
-    return existingFlight.promise;
+  const existingFlight = inFlightCommitments.get(memoryDir);
+  if (existingFlight && existingFlight.version === corpusVersion && !existingFlight.controller.signal.aborted) {
+    return awaitFlightWithCallerSignal(existingFlight, signal);
   }
 
+  const controller = new AbortController();
+  const flightSignal = controller.signal;
   const loadPromise = (async (): Promise<ProactiveSignalInput[]> => {
     const commitmentsRoot = path.resolve(getCategoryDir(memoryDir, "commitment"));
     const rootPrefix = commitmentsRoot.endsWith(path.sep) ? commitmentsRoot : `${commitmentsRoot}${path.sep}`;
@@ -347,11 +406,11 @@ export async function readRecentCommitmentsFromDir(
       const rootStat = await lstat(commitmentsRoot);
       if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
     } catch {
-      commitmentsCache.set(cacheKey, { fetchedAtMs: nowMs, items: [] });
+      setBoundedCommitmentsCache(memoryDir, { version: corpusVersion, fetchedAtMs: nowMs, items: [] });
       return [];
     }
 
-    if (signal?.aborted) return [];
+    if (flightSignal.aborted) return [];
     const entries = await readdir(commitmentsRoot, { withFileTypes: true }).catch(() => []);
     const dirs = entries
       .filter((e) => e.isDirectory() && !e.isSymbolicLink())
@@ -366,7 +425,7 @@ export async function readRecentCommitmentsFromDir(
     let scanned = 0;
 
     const scanFile = async (name: string, fullPath: string): Promise<void> => {
-      if (signal?.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
+      if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
         return;
       }
       const resolved = path.resolve(fullPath);
@@ -379,7 +438,7 @@ export async function readRecentCommitmentsFromDir(
     };
 
     for (const dirName of dirs) {
-      if (signal?.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
+      if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
         break;
       }
       const subDir = path.resolve(commitmentsRoot, dirName);
@@ -391,33 +450,38 @@ export async function readRecentCommitmentsFromDir(
         .sort((a, b) => b.localeCompare(a));
       for (const f of mdFiles) {
         await scanFile(f, path.join(subDir, f));
-        if (signal?.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
+        if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
           break;
         }
       }
     }
 
     for (const f of topFiles) {
-      if (signal?.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
+      if (flightSignal.aborted || scanned >= MAX_COMMITMENT_FILES_SCANNED || items.length >= MAX_ACTIVE_COMMITMENTS) {
         break;
       }
       await scanFile(f, path.join(commitmentsRoot, f));
     }
 
-    if (!signal?.aborted) {
-      commitmentsCache.set(cacheKey, { fetchedAtMs: nowMs, items });
+    if (!flightSignal.aborted) {
+      setBoundedCommitmentsCache(memoryDir, { version: corpusVersion, fetchedAtMs: nowMs, items });
     }
     return items;
   })();
 
-  inFlightCommitments.set(cacheKey, { promise: loadPromise, signal });
-  try {
-    return await loadPromise;
-  } finally {
-    if (inFlightCommitments.get(cacheKey)?.promise === loadPromise) {
-      inFlightCommitments.delete(cacheKey);
+  const flight: InFlightCommitments = {
+    version: corpusVersion,
+    controller,
+    waiters: 0,
+    promise: loadPromise,
+  };
+  inFlightCommitments.set(memoryDir, flight);
+  void loadPromise.finally(() => {
+    if (inFlightCommitments.get(memoryDir) === flight) {
+      inFlightCommitments.delete(memoryDir);
     }
-  }
+  });
+  return awaitFlightWithCallerSignal(flight, signal);
 }
 
 export interface MaybeBuildProactiveSignalsOptions {
@@ -426,6 +490,7 @@ export interface MaybeBuildProactiveSignalsOptions {
   config: PluginConfig;
   memoryDir: string;
   memoryDirs?: readonly string[];
+  memoryDirSources?: ReadonlyArray<{ dir: string; corpusVersion?: number }>;
   corpusVersion?: number;
   namespace?: string;
   readAllMemories?: () => Promise<MemoryFile[]>;
@@ -451,17 +516,35 @@ export async function maybeBuildProactiveSignalsSection(
         if (options.readAllMemories) {
           commitmentMemories = await options.readAllMemories().catch(() => []);
         } else {
-          const dirs =
-            options.memoryDirs && options.memoryDirs.length > 0
-              ? options.memoryDirs
-              : [options.memoryDir];
-          const perDir = await Promise.all(
-            dirs.map((dir) =>
-              readRecentCommitmentsFromDir(
+          const sources: Array<{ dir: string; corpusVersion?: number }> = [];
+          const seenDirs = new Set<string>();
+          if (options.memoryDirSources && options.memoryDirSources.length > 0) {
+            for (const src of options.memoryDirSources) {
+              if (seenDirs.has(src.dir)) continue;
+              seenDirs.add(src.dir);
+              sources.push(src);
+            }
+          } else {
+            const dirs =
+              options.memoryDirs && options.memoryDirs.length > 0
+                ? options.memoryDirs
+                : [options.memoryDir];
+            for (const dir of dirs) {
+              if (seenDirs.has(dir)) continue;
+              seenDirs.add(dir);
+              sources.push({
                 dir,
+                corpusVersion: dir === options.memoryDir ? options.corpusVersion : undefined,
+              });
+            }
+          }
+          const perDir = await Promise.all(
+            sources.map((src) =>
+              readRecentCommitmentsFromDir(
+                src.dir,
                 Date.now(),
                 controller.signal,
-                options.corpusVersion,
+                src.corpusVersion,
               ).catch(() => []),
             ),
           );

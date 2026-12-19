@@ -140,7 +140,7 @@ export async function searchVerifiedSemanticRules(options: {
   let ruleMemories: readonly MemoryFile[];
   let memoryById: ReadonlyMap<string, MemoryFile>;
   if (instantOnly) {
-    ruleMemories = await readRuleMemoriesFast(storage);
+    ruleMemories = await readRuleMemoriesFast(storage, { maxFiles: 1000 });
     memoryById = new Map();
   } else {
     const version = storage.getMemoryCorpusVersion();

@@ -11,10 +11,12 @@ import type { MemoryFile } from "./types.js";
 import { getCategoryDir } from "./utils/category-dir.js";
 
 const INSTANT_RULES_CACHE_TTL_MS = 60_000;
-const MAX_RULE_DIR_FILES = 1000;
+const MAX_RULE_CACHE_ENTRIES = 64;
 
 interface CachedInstantRules {
+  version: number;
   fetchedAtMs: number;
+  maxFiles: number;
   rules: MemoryFile[];
 }
 
@@ -31,13 +33,35 @@ export function invalidateRuleMemoriesFastCache(memoryDir?: string): void {
   }
 }
 
-export async function readRuleMemoriesFast(storage: StorageManager): Promise<MemoryFile[]> {
+function setBoundedRuleCache(key: string, entry: CachedInstantRules): void {
+  if (instantRulesDirCache.has(key)) {
+    instantRulesDirCache.delete(key);
+  } else if (instantRulesDirCache.size >= MAX_RULE_CACHE_ENTRIES) {
+    const oldestKey = instantRulesDirCache.keys().next().value;
+    if (oldestKey !== undefined) instantRulesDirCache.delete(oldestKey);
+  }
+  instantRulesDirCache.set(key, entry);
+}
+
+export async function readRuleMemoriesFast(
+  storage: StorageManager,
+  options: { maxFiles?: number } = {},
+): Promise<MemoryFile[]> {
+  const maxFiles =
+    options.maxFiles !== undefined && Number.isFinite(options.maxFiles) && options.maxFiles > 0
+      ? Math.floor(options.maxFiles)
+      : Number.POSITIVE_INFINITY;
   const version = storage.getMemoryCorpusVersion();
   const cacheEnabled = storage.isHotCacheEnabled();
-  const cacheKey = `${storage.dir}::${storage.hotCacheKeyId()}::v${version}`;
+  const cacheKey = `${storage.dir}::${storage.hotCacheKeyId()}`;
   if (cacheEnabled) {
     const cached = instantRulesDirCache.get(cacheKey);
-    if (cached && Date.now() - cached.fetchedAtMs < INSTANT_RULES_CACHE_TTL_MS) {
+    if (
+      cached &&
+      cached.version === version &&
+      cached.maxFiles >= maxFiles &&
+      Date.now() - cached.fetchedAtMs < INSTANT_RULES_CACHE_TTL_MS
+    ) {
       return cached.rules;
     }
   }
@@ -48,7 +72,9 @@ export async function readRuleMemoriesFast(storage: StorageManager): Promise<Mem
     const st = await lstat(rulesRoot);
     if (st.isSymbolicLink() || !st.isDirectory()) return [];
   } catch {
-    if (cacheEnabled) instantRulesDirCache.set(cacheKey, { fetchedAtMs: Date.now(), rules: [] });
+    if (cacheEnabled) {
+      setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), maxFiles, rules: [] });
+    }
     return [];
   }
 
@@ -64,7 +90,7 @@ export async function readRuleMemoriesFast(storage: StorageManager): Promise<Mem
 
   const filePaths: string[] = [];
   for (const dirName of dirs) {
-    if (filePaths.length >= MAX_RULE_DIR_FILES) break;
+    if (filePaths.length >= maxFiles) break;
     const subDir = path.resolve(rulesRoot, dirName);
     if (!subDir.startsWith(rootPrefix)) continue;
     const subEntries = await readdir(subDir, { withFileTypes: true }).catch(() => []);
@@ -76,12 +102,12 @@ export async function readRuleMemoriesFast(storage: StorageManager): Promise<Mem
       const resolved = path.resolve(subDir, f);
       if (resolved.startsWith(rootPrefix)) {
         filePaths.push(resolved);
-        if (filePaths.length >= MAX_RULE_DIR_FILES) break;
+        if (filePaths.length >= maxFiles) break;
       }
     }
   }
   for (const f of topFiles) {
-    if (filePaths.length >= MAX_RULE_DIR_FILES) break;
+    if (filePaths.length >= maxFiles) break;
     const resolved = path.resolve(rulesRoot, f);
     if (resolved.startsWith(rootPrefix)) filePaths.push(resolved);
   }
@@ -98,7 +124,7 @@ export async function readRuleMemoriesFast(storage: StorageManager): Promise<Mem
   );
 
   if (cacheEnabled) {
-    instantRulesDirCache.set(cacheKey, { fetchedAtMs: Date.now(), rules });
+    setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), maxFiles, rules });
   }
   return rules;
 }
