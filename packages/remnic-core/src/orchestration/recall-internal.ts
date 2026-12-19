@@ -1660,13 +1660,10 @@ export class RecallInternalCoordinator {
         resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification === true;
       const instantRulesAllowed =
         resolveRecallAuxiliaryCapabilities(this.deps.config).correction === true;
-      if (
-        (!semanticRuleVerificationOn && !instantRulesAllowed) ||
-        !this.deps.isRecallSectionEnabled(
-          "verified-rules",
-          semanticRuleVerificationOn || instantRulesAllowed,
-        )
-      ) {
+      const sectionEnabled = semanticRuleVerificationOn
+        ? this.deps.isRecallSectionEnabled("verified-rules", true)
+        : instantRulesAllowed && this.deps.isRecallSectionEnabled("instant-rules", true);
+      if (!sectionEnabled) {
         recordRecallSectionMetric({
           section: "verifiedRules",
           priority: "core",

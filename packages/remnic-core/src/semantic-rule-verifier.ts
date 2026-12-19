@@ -152,6 +152,7 @@ export async function searchVerifiedSemanticRules(options: {
   // ruleMemories is pre-filtered to category=rule and recall-hidden statuses.
   const instantOnly = options.instantOnly === true;
   for (const memory of ruleMemories) {
+    if (memory.frontmatter.status === "superseded") continue;
     const isInstantRule = memory.frontmatter.source === INSTANT_RULE_SOURCE;
     if (instantOnly && !isInstantRule) continue;
     if (!isInstantRule && memory.frontmatter.source !== "semantic-rule-promotion") continue;

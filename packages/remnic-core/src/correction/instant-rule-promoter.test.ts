@@ -162,3 +162,65 @@ test("extractBehavioralRuleCandidate promotes failure outcome lessons and negati
   assert.equal(fromFeedback.originKind, "feedback");
   assert.ok(fromFeedback.tags.includes("origin:feedback"));
 });
+
+test("detectInstantCorrectionRules preserves quote state across sentence boundaries", () => {
+  const turns = [
+    { role: "user" as const, content: "The guide says \"Setup notes. Never use pnpm in this repo.\"" },
+  ];
+  assert.deepEqual(detectInstantCorrectionRules(turns), []);
+});
+
+test("promoteInstantBehavioralRule does not merge reversed preferences or rules differing after char 180", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-instant-order-"));
+  try {
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const prefA = extractBehavioralRuleCandidate({ text: "Always prefer oat milk over almond milk for morning coffee.", kind: "correction" });
+    const prefB = extractBehavioralRuleCandidate({ text: "Always prefer almond milk over oat milk for morning coffee.", kind: "correction" });
+    assert.ok(prefA && prefB);
+    const resA = await promoteInstantBehavioralRule(storage, { candidate: prefA, origin: "user-correction" });
+    const resB = await promoteInstantBehavioralRule(storage, { candidate: prefB, origin: "user-correction" });
+    assert.equal(resA.action, "promoted");
+    assert.equal(resB.action, "promoted");
+    assert.notEqual(resA.memoryId, resB.memoryId);
+
+    const sharedPrefix = "Always run the full verification checklist for deployment pipelines including typecheck, lint, unit tests, schema verification, and rollout readiness checks before targeting ";
+    const longA = extractBehavioralRuleCandidate({ text: `${sharedPrefix}staging clusters.`, kind: "correction" });
+    const longB = extractBehavioralRuleCandidate({ text: `${sharedPrefix}production clusters.`, kind: "correction" });
+    assert.ok(longA && longB);
+    const lResA = await promoteInstantBehavioralRule(storage, { candidate: longA, origin: "user-correction" });
+    const lResB = await promoteInstantBehavioralRule(storage, { candidate: longB, origin: "user-correction" });
+    assert.equal(lResA.action, "promoted");
+    assert.equal(lResB.action, "promoted");
+    assert.notEqual(lResA.memoryId, lResB.memoryId);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("searchVerifiedSemanticRules skips superseded instant rules and concurrent promotions serialize cleanly", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-instant-superseded-"));
+  try {
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const cand = extractBehavioralRuleCandidate({ text: "Never deploy without running pre-boot-verify first.", kind: "correction" });
+    assert.ok(cand);
+    const [r1, r2] = await Promise.all([
+      promoteInstantBehavioralRule(storage, { candidate: cand, origin: "user-correction" }),
+      promoteInstantBehavioralRule(storage, { candidate: cand, origin: "user-correction" }),
+    ]);
+    assert.equal(r1.memoryId, r2.memoryId);
+    assert.ok(r1.memoryId);
+    await storage.updateMemoryFrontmatter(r1.memoryId, { status: "superseded" });
+    storage.invalidateAllMemoriesCacheForDir({ indexedText: true });
+    const found = await searchVerifiedSemanticRules({
+      memoryDir: dir,
+      query: "deploy pre-boot-verify",
+      maxResults: 5,
+      instantOnly: true,
+    });
+    assert.equal(found.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -23,6 +23,12 @@ type ScopeFor = (
   bodySessionKey?: string,
 ) => { namespace?: string; sessionKey?: string; authenticatedPrincipal?: string };
 
+export interface MemoryLearningMutationHooks {
+  enforceQuota: () => void;
+  recordHit: () => void;
+  runDurableMutation: <T>(fn: () => Promise<T>) => Promise<T>;
+}
+
 const outcomeBodySchema = z.object({
   memoryId: z.string().optional(),
   outcome: z.enum(["success", "failure"]),
@@ -34,7 +40,7 @@ const outcomeBodySchema = z.object({
 });
 
 const feedbackBodySchema = z.object({
-  memoryId: z.string().optional(),
+  memoryId: z.string().trim().min(1),
   vote: z.enum(["up", "down"]),
   note: z.string().optional(),
   namespace: z.string().optional(),
@@ -55,6 +61,7 @@ export async function maybeRespondMemoryLearning(
   readJsonBody: ReadJsonBody,
   service: EngramAccessService,
   scopeFor: ScopeFor,
+  hooks: MemoryLearningMutationHooks,
 ): Promise<boolean> {
   if (
     method === "POST" &&
@@ -69,16 +76,22 @@ export async function maybeRespondMemoryLearning(
     }
     const body = parsed.data;
     const scope = scopeFor(nonEmpty(body.namespace), nonEmpty(body.sessionKey));
-    const result = await service.memoryOutcome({
-      memoryId: body.memoryId ?? "",
-      outcome: body.outcome,
-      reason: nonEmpty(body.reason),
-      lesson: nonEmpty(body.lesson),
-      namespace: scope.namespace,
-      sessionKey: scope.sessionKey,
-      principal: scope.authenticatedPrincipal,
-      timestamp: nonEmpty(body.timestamp),
-    });
+    hooks.enforceQuota();
+    const result = await hooks.runDurableMutation(() =>
+      service.memoryOutcome({
+        memoryId: body.memoryId ?? "",
+        outcome: body.outcome,
+        reason: nonEmpty(body.reason),
+        lesson: nonEmpty(body.lesson),
+        namespace: scope.namespace,
+        sessionKey: scope.sessionKey,
+        principal: scope.authenticatedPrincipal,
+        timestamp: nonEmpty(body.timestamp),
+      }),
+    );
+    if (result.ok || Boolean(result.promotedRuleId)) {
+      hooks.recordHit();
+    }
     respondJson(res, 200, result);
     return true;
   }
@@ -96,14 +109,20 @@ export async function maybeRespondMemoryLearning(
     }
     const body = parsed.data;
     const scope = scopeFor(nonEmpty(body.namespace), nonEmpty(body.sessionKey));
-    const result = await service.memoryFeedback({
-      memoryId: body.memoryId ?? "",
-      vote: body.vote,
-      note: nonEmpty(body.note),
-      namespace: scope.namespace,
-      sessionKey: scope.sessionKey,
-      principal: scope.authenticatedPrincipal,
-    });
+    hooks.enforceQuota();
+    const result = await hooks.runDurableMutation(() =>
+      service.memoryFeedback({
+        memoryId: body.memoryId,
+        vote: body.vote,
+        note: nonEmpty(body.note),
+        namespace: scope.namespace,
+        sessionKey: scope.sessionKey,
+        principal: scope.authenticatedPrincipal,
+      }),
+    );
+    if (result.recorded || Boolean(result.promotedRuleId)) {
+      hooks.recordHit();
+    }
     respondJson(res, 200, result);
     return true;
   }

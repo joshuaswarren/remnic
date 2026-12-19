@@ -20,7 +20,7 @@
 import { getCachedRuleMemories, setCachedRuleMemories } from "../memory-cache.js";
 import { composeMemoryEnvelope } from "../write-envelope.js";
 import { log } from "../logger.js";
-import { countRecallTokenOverlap, normalizeRecallTokens } from "../recall-tokenization.js";
+import { serializeMutations } from "../utils/serialize-mutations.js";
 import type { StorageManager } from "../storage.js";
 import type { MemoryFile } from "../types.js";
 import {
@@ -175,7 +175,7 @@ export function canonicalizeBehavioralRuleKey(ruleText: string): string {
     .replace(/[^\p{L}\p{N}\s]+/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
-  return stripped.slice(0, 180);
+  return stripped;
 }
 
 function hasAntiFixtureGuard(text: string): boolean {
@@ -183,15 +183,6 @@ function hasAntiFixtureGuard(text: string): boolean {
   if (THIRD_PARTY_RE.test(text)) return true;
   if (SELF_RESOLVE_RE.test(text)) return true;
   return false;
-}
-
-function computeTokenJaccard(a: string, b: string): number {
-  const tokensA = new Set(normalizeRecallTokens(a));
-  const tokensB = new Set(normalizeRecallTokens(b));
-  if (tokensA.size === 0 || tokensB.size === 0) return 0;
-  const overlap = countRecallTokenOverlap(tokensA, b);
-  const union = tokensA.size + tokensB.size - overlap;
-  return union > 0 ? overlap / union : 0;
 }
 
 /**
@@ -297,11 +288,15 @@ export function detectInstantCorrectionRules(
     if (hasAntiFixtureGuard(content)) continue;
 
     const sentences = content.split(/(?<=[.!?\n])\s+/);
+    let searchOffset = 0;
     for (const sentence of sentences) {
+      const sentenceStart = content.indexOf(sentence, searchOffset);
+      if (sentenceStart >= 0) searchOffset = sentenceStart + sentence.length;
       for (const pattern of BEHAVIORAL_DIRECTIVE_PATTERNS) {
         const match = sentence.match(pattern.regex);
         if (!match || match.index === undefined) continue;
-        if (isInsideQuotes(sentence, match.index)) continue;
+        const absIndex = sentenceStart >= 0 ? sentenceStart + match.index : match.index;
+        if (isInsideQuotes(content, absIndex)) continue;
         const candidate = extractBehavioralRuleCandidate({
           text: sentence,
           kind: "correction",
@@ -326,11 +321,16 @@ function findMatchingActiveRule(
   for (const memory of memories) {
     if (memory.frontmatter.category !== "rule") continue;
     if (memory.frontmatter.status && memory.frontmatter.status !== "active") continue;
+    if (
+      memory.frontmatter.lifecycleState &&
+      memory.frontmatter.lifecycleState !== "active" &&
+      memory.frontmatter.lifecycleState !== "candidate" &&
+      memory.frontmatter.lifecycleState !== "validated"
+    ) {
+      continue;
+    }
     const existingKey = canonicalizeBehavioralRuleKey(memory.content);
     if (existingKey === candidate.canonicalKey) return memory;
-    if (computeTokenJaccard(memory.content, candidate.ruleContent) >= DUPLICATE_TOKEN_JACCARD_FLOOR) {
-      return memory;
-    }
   }
   return undefined;
 }
@@ -354,87 +354,107 @@ export async function promoteInstantBehavioralRule(
     };
   }
 
-  const version = storage.getMemoryCorpusVersion();
-  const cacheEnabled = storage.isHotCacheEnabled();
-  const keyId = storage.hotCacheKeyId();
-  let cachedRules = cacheEnabled
-    ? getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs())
-    : null;
-  if (!cachedRules) {
-    const allMems = await storage.readAllMemories();
-    cachedRules = setCachedRuleMemories(storage.dir, allMems, version, cacheEnabled, keyId);
-  }
-  const existing = findMatchingActiveRule(cachedRules.all, candidate);
-  const nowIso = new Date().toISOString();
+  return serializeMutations(storage.dir, async () => {
+    const version = storage.getMemoryCorpusVersion();
+    const cacheEnabled = storage.isHotCacheEnabled();
+    const keyId = storage.hotCacheKeyId();
+    let cachedRules = cacheEnabled
+      ? getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs())
+      : null;
+    if (!cachedRules) {
+      const allMems = await storage.readAllMemories();
+      cachedRules = setCachedRuleMemories(storage.dir, allMems, version, cacheEnabled, keyId);
+    }
+    const existing = findMatchingActiveRule(cachedRules.all, candidate);
+    const nowIso = new Date().toISOString();
 
-  if (existing) {
-    const prevConfidence = Number.isFinite(existing.frontmatter.confidence)
-      ? existing.frontmatter.confidence
-      : 0.85;
-    const reinforcedConfidence = Math.min(0.99, Math.max(prevConfidence, candidate.confidence) + 0.02);
-    const mergedTags = Array.from(new Set([...(existing.frontmatter.tags ?? []), ...candidate.tags]));
-    await storage.updateMemoryFrontmatter(existing.frontmatter.id, {
-      confidence: Number(reinforcedConfidence.toFixed(3)),
-      tags: mergedTags,
+    if (existing) {
+      const prevConfidence = Number.isFinite(existing.frontmatter.confidence)
+        ? existing.frontmatter.confidence
+        : 0.85;
+      const reinforcedConfidence = Math.min(0.99, Math.max(prevConfidence, candidate.confidence) + 0.02);
+      const mergedTags = Array.from(new Set([...(existing.frontmatter.tags ?? []), ...candidate.tags]));
+      const updated = await storage.updateMemoryFrontmatter(existing.frontmatter.id, {
+        confidence: Number(reinforcedConfidence.toFixed(3)),
+        tags: mergedTags,
+        lifecycleState: "active",
+        updated: nowIso,
+      });
+      storage.invalidateAllMemoriesCacheForDir({ indexedText: true });
+      if (!updated) {
+        return {
+          action: "skipped",
+          ruleContent: candidate.ruleContent,
+          canonicalKey: candidate.canonicalKey,
+          confidence: candidate.confidence,
+          reason: "update-failed",
+        };
+      }
+      if (input.onPromoted) {
+        await input.onPromoted(existing.frontmatter.id);
+      }
+      return {
+        action: "reinforced",
+        memoryId: existing.frontmatter.id,
+        ruleContent: existing.content.trim(),
+        canonicalKey: candidate.canonicalKey,
+        confidence: Number(reinforcedConfidence.toFixed(3)),
+      };
+    }
+
+    const envelopeInput: InstantRuleEnvelopeDraft = {
+      content: candidate.ruleContent,
+      category: "rule",
+      confidence: candidate.confidence,
+      tags: candidate.tags,
+    };
+    if (input.origin) {
+      envelopeInput.origin = input.origin;
+    }
+    const envelope = composeMemoryEnvelope(
+      envelopeInput,
+      { source: INSTANT_RULE_SOURCE },
+      { salvage: true },
+    );
+    if (envelope.salvageNotes.length > 0) {
+      log.warn(`instant-rule-promoter salvaged invalid fields: ${envelope.salvageNotes.join("; ")}`);
+    }
+
+    const extras: InstantRuleWriteExtras = {
+      memoryKind: "note",
+    };
+    if (input.sourceMemoryId) {
+      extras.sourceMemoryId = input.sourceMemoryId;
+      extras.lineage = [input.sourceMemoryId];
+    }
+    const writeResult = await storage.writeSealedMemory(envelope, extras);
+
+    const memoryId = writeResult.id;
+    const activated = await storage.updateMemoryFrontmatter(memoryId, {
       lifecycleState: "active",
       updated: nowIso,
     });
     storage.invalidateAllMemoriesCacheForDir({ indexedText: true });
-    if (input.onPromoted) {
-      await input.onPromoted(existing.frontmatter.id);
+    if (!activated) {
+      return {
+        action: "skipped",
+        ruleContent: candidate.ruleContent,
+        canonicalKey: candidate.canonicalKey,
+        confidence: candidate.confidence,
+        reason: "activation-failed",
+      };
     }
+
+    if (input.onPromoted) {
+      await input.onPromoted(memoryId);
+    }
+
     return {
-      action: "reinforced",
-      memoryId: existing.frontmatter.id,
-      ruleContent: existing.content.trim(),
+      action: "promoted",
+      memoryId,
+      ruleContent: candidate.ruleContent,
       canonicalKey: candidate.canonicalKey,
-      confidence: Number(reinforcedConfidence.toFixed(3)),
+      confidence: candidate.confidence,
     };
-  }
-
-  const envelopeInput: InstantRuleEnvelopeDraft = {
-    content: candidate.ruleContent,
-    category: "rule",
-    confidence: candidate.confidence,
-    tags: candidate.tags,
-  };
-  if (input.origin) {
-    envelopeInput.origin = input.origin;
-  }
-  const envelope = composeMemoryEnvelope(
-    envelopeInput,
-    { source: INSTANT_RULE_SOURCE },
-    { salvage: true },
-  );
-  if (envelope.salvageNotes.length > 0) {
-    log.warn(`instant-rule-promoter salvaged invalid fields: ${envelope.salvageNotes.join("; ")}`);
-  }
-
-  const extras: InstantRuleWriteExtras = {
-    memoryKind: "note",
-  };
-  if (input.sourceMemoryId) {
-    extras.sourceMemoryId = input.sourceMemoryId;
-    extras.lineage = [input.sourceMemoryId];
-  }
-  const writeResult = await storage.writeSealedMemory(envelope, extras);
-
-  const memoryId = writeResult.id;
-  await storage.updateMemoryFrontmatter(memoryId, {
-    lifecycleState: "active",
-    updated: nowIso,
   });
-  storage.invalidateAllMemoriesCacheForDir({ indexedText: true });
-
-  if (input.onPromoted) {
-    await input.onPromoted(memoryId);
-  }
-
-  return {
-    action: "promoted",
-    memoryId,
-    ruleContent: candidate.ruleContent,
-    canonicalKey: candidate.canonicalKey,
-    confidence: candidate.confidence,
-  };
 }
