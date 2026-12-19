@@ -586,6 +586,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
           // invocation.
           if (err instanceof DeepRecallDeadlineExceeded || isAbortError(err)) throw err;
         }
+        pruneUnhydrated();
         frontier = refreshFrontier(workingSet, graph, expandedNodeIds);
         captureLevel();
         pushStep(step, "REFINE", currentQuery, stepStartMs);

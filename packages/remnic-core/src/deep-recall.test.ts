@@ -582,3 +582,41 @@ test("deep recall in TTC mode captures retained EXPAND entries when a step times
     "interrupted EXPAND snapshot gives retained mem-z readout rank above mem-a",
   );
 });
+
+test("deep recall prunes unhydrated REFINE hits when loadMemory fails with a non-deadline error", async () => {
+  let searchCount = 0;
+  let policyCount = 0;
+  const result = await runBudgetedDeepRecall(
+    {
+      config: makeConfig({ scoringMode: "ttc", maxSteps: 2 }),
+      searchSeed: async () => {
+        searchCount += 1;
+        if (searchCount === 1) return [{ memoryId: "mem-seed", score: 0.9 }];
+        return [
+          { memoryId: "mem-bad", score: 0.95 },
+          { memoryId: "mem-skipped", score: 0.94 },
+        ];
+      },
+      loadGraph: async () => ({ nodes: [], anchors: [] }),
+      loadMemory: async (memoryId) => {
+        if (memoryId === "mem-seed") return { memoryId, content: "seed active", active: true };
+        throw new Error("transient load failure");
+      },
+      callPolicy: async () => {
+        policyCount += 1;
+        if (policyCount === 1) {
+          return JSON.stringify({ action: "REFINE", refinedQuery: "refined query", reason: "narrow" });
+        }
+        return JSON.stringify({ action: "STOP", reason: "done" });
+      },
+    },
+    "seed query",
+  );
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(
+    result.entries.map((entry) => entry.memoryId),
+    ["mem-seed"],
+    "unhydrated REFINE hits from failed or skipped loadMemory calls must not remain in workingSet",
+  );
+});
