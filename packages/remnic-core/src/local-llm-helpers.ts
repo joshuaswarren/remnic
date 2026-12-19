@@ -476,10 +476,11 @@ export function markLocalLlmBackendPoolUnavailable(
   // Classify the untruncated reason too: normalization clips at 160 chars, so a
   // long model name can push "does not exist" past the cut and collapse a
   // model-scoped failure into an operation-wide circuit.
+  const trimmedModel = model?.trim();
   const scopedModel =
-    model &&
+    trimmedModel &&
     (isModelScopedBackendReason(reason) || isModelScopedBackendReason(normalizedReason))
-      ? model
+      ? trimmedModel
       : undefined;
   const key = formatLocalLlmPoolKey(chatUrl, operation, scopedModel);
   if (durationMs > 0) {

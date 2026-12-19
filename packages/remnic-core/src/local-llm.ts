@@ -260,9 +260,7 @@ export class LocalLlmClient {
     this.modelRegistry = registry;
   }
 
-  /**
-   * Get the detected server type (null if not detected)
-   */
+  /** Get the detected server type (null if not detected). */
   getDetectedType(): LocalLlmType | null {
     return this.detectedType;
   }
@@ -274,10 +272,8 @@ export class LocalLlmClient {
     operation: string,
     model?: string,
   ): void {
-    const modelScoped = markLocalLlmBackendPoolUnavailable(reason, durationMs, chatUrl, operation, model);
-    // A model-only circuit rejects that model only; resetting the backend-wide
-    // health verdict would force every healthy-model request to re-probe.
-    if (!modelScoped) {
+    // Model-only circuits keep the backend-wide health verdict.
+    if (!markLocalLlmBackendPoolUnavailable(reason, durationMs, chatUrl, operation, model)) {
       this.isAvailable = false;
       this.lastHealthCheck = 0;
     }
