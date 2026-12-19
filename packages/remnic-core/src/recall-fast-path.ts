@@ -53,6 +53,8 @@ export function buildRecallTransportEnvelope(
   );
   const interactiveRecall = !body.includeDebug && body.mode !== "graph_mode" && body.mode !== "no_recall"
     && !stateViewActive && body.topK !== 0;
+  // Interactive HTTP contract: hard 130 ms ceiling (docs/api.md). graph_mode, includeDebug,
+  // recallStateViews, or no_recall/topK=0 disable interactiveRecall and keep the client deadline.
   if (interactiveRecall) {
     const now = Date.now();
     const ceiling = now + INTERACTIVE_RECALL_MS;

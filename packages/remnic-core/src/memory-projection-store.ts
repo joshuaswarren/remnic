@@ -21,6 +21,36 @@ import {
 } from "./runtime/better-sqlite.js";
 
 export const MEMORY_PROJECTION_SCHEMA_VERSION = 4;
+export const RECALL_FTS_META_KEY = "recallFts";
+export const RECALL_FTS_META_VALUE = "fts5-v1";
+
+/** Interactive recall FTS index (issue #3843). Idempotent for rebuilds and hot opens. */
+export function ensureRecallFtsProjection(db: BetterSqlite3Database): void {
+  const exists = db.prepare(
+    "SELECT 1 AS ok FROM sqlite_master WHERE type IN ('table', 'shadow') AND name = 'recall_fts'",
+  ).get() !== undefined;
+  if (!exists) {
+    db.exec("CREATE VIRTUAL TABLE recall_fts USING fts5(preview_text, tags_json, content='memory_current')");
+  }
+  db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)")
+    .run(RECALL_FTS_META_KEY, RECALL_FTS_META_VALUE);
+}
+
+export function readRecallFtsProjectionMeta(memoryDir: string): boolean {
+  const dbPath = getMemoryProjectionPath(memoryDir);
+  if (!fs.existsSync(dbPath)) return false;
+  let db: BetterSqlite3Database | undefined;
+  try {
+    db = openBetterSqlite3(dbPath, { readonly: true, fileMustExist: true });
+    const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(RECALL_FTS_META_KEY);
+    // SAFETY: sqlite row shape matches the SELECT value projection written by ensureRecallFtsProjection.
+    return (row as { value?: string } | undefined)?.value === RECALL_FTS_META_VALUE;
+  } catch {
+    return false;
+  } finally {
+    db?.close();
+  }
+}
 
 export interface ProjectedMemoryBrowseOptions {
   query?: string; status?: string; category?: string;
@@ -317,6 +347,7 @@ export function initializeMemoryProjectionDb(db: BetterSqlite3Database): void {
   }
   db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)")
     .run("schemaVersion", String(MEMORY_PROJECTION_SCHEMA_VERSION));
+  ensureRecallFtsProjection(db);
 }
 
 // Test seam (issue #1829): the readonly projection opener is overridable so

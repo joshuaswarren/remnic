@@ -33,6 +33,8 @@ import {
   type MemoryProjectionGovernanceReviewQueueRow,
   type ProjectedNativeKnowledgeChunkRow,
   MEMORY_PROJECTION_SCHEMA_VERSION,
+  ensureRecallFtsProjection,
+  readRecallFtsProjectionMeta,
   memoryCurrentSelectExpressions,
   parseCurrentRow,
   readProjectedEntityMentions,
@@ -147,6 +149,7 @@ export interface VerifyMemoryProjectionResult {
   missingReviewQueueEntryIds: string[];
   extraReviewQueueEntryIds: string[];
   mismatchedReviewQueueEntryIds: string[];
+  recallFtsIndexPresent: boolean;
   usedLifecycleLedger: boolean;
   scope: {
     updatedAfter: string | null;
@@ -722,7 +725,7 @@ async function writeProjectionDb(
     writeProjectionMetaHighWater(insertMeta, sourceLifecycleLedgerEventCount, timelineRows);
     insertMeta.run("latestGovernanceRunId", governance?.runId ?? "");
 
-    db.exec("CREATE VIRTUAL TABLE recall_fts USING fts5(preview_text, tags_json, content='memory_current')");
+    ensureRecallFtsProjection(db);
     const indexRecall = db.prepare("INSERT INTO recall_fts(rowid, preview_text, tags_json) VALUES (?, ?, ?)");
     const insertCurrent = db.prepare(`
       INSERT INTO memory_current (
@@ -1270,11 +1273,15 @@ export async function verifyMemoryProjection(
     )
     .sort();
 
+  const recallFtsIndexPresent = !projectionExists || readRecallFtsProjectionMeta(options.memoryDir);
+
   return {
     outputPath,
     projectionExists,
+    recallFtsIndexPresent,
     ok:
       projectionExists &&
+      recallFtsIndexPresent &&
       missingCurrentMemoryIds.length === 0 &&
       extraCurrentMemoryIds.length === 0 &&
       mismatchedCurrentMemoryIds.length === 0 &&

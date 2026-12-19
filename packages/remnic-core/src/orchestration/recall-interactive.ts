@@ -14,6 +14,7 @@ import { shouldRecordRecallAuthorityHistory } from "../recall-navigation-config.
 import { countRecallTokenOverlap, normalizeRecallTokens } from "../recall-tokenization.js";
 import type { SearchDegradation, SearchQueryOptions } from "../search/port.js";
 import type { QmdSearchResult, RecallPlanMode } from "../types.js";
+import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import type { QueryAwarePrefilter, RecallInvocationOptions } from "./orchestrator-helpers.js";
 import type { RecallInternalDeps } from "./recall-internal-deps.js";
@@ -97,7 +98,7 @@ async function localCandidates(
     throwIfAborted(signal);
     const rows: QmdSearchResult[] = [];
     for (const memory of memories) {
-      if (!memory || !allowed(memory.path)) continue;
+      if (!memory || !allowed(memory.path) || isSupportPassportPrivateMemory(memory)) continue;
       const { content, frontmatter } = memory;
       const hits = countRecallTokenOverlap(tokens, `${content.slice(0, 4096)} ${frontmatter.tags?.join(" ") ?? ""}`);
       if (hits) rows.push({
@@ -182,7 +183,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   }
   const fallback = localCandidates(deps, plan, prefilter, local.signal).then(async current => {
     const admitted = await admitInteractiveRows(deps, plan, current.rows, local.signal);
-    if (admitted[plan.recallResultLimit - 1]?.score === 1) qmd.cancel();
+    if (admitted.length >= plan.recallResultLimit) qmd.cancel();
     return { rows: admitted, source: current.source };
   }).finally(local.dispose);
   try {

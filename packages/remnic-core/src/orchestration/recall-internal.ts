@@ -647,6 +647,8 @@ export class RecallInternalCoordinator {
     }
 
     if (interactive) {
+      // ensureMinimumRetrieval is set on recallOptions in access-recall-surface before invoke;
+      // minimumFallback above already upgrades no_recall → minimal for interactive plans.
       this.deps._recallWorkspaceOverrides.delete(sessionKey ?? "default");
       return await runInteractiveRecall(this.deps, {
         prompt, sessionKey, options, caps, retrievalQuery, recallMode, recallNamespaces, selfNamespace,

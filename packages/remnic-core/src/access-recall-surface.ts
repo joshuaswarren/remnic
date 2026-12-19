@@ -525,8 +525,9 @@ export class AccessRecallSurface {
       const source = entry.memory.frontmatter.source?.trim();
       result.source = source && source !== "unknown" ? source
         : nodePath.relative(entry.baseDir, entry.memory.path).replace(/\\/g, "/") || result.id;
-      result.scope = this.deps.resolveNamespace(entry.namespace);
-      if (!result.source || !result.scope) throw new Error("Recall requires a memory source and scope");
+      const scope = this.deps.resolveNamespace(entry.namespace);
+      if (!result.source || !scope) continue;
+      result.scope = scope;
       if (namespaced) result.namespace = result.scope;
       if (entry.included !== undefined) {
         const normResult = nodePath.posix.normalize(result.path.replace(/\\/g, "/"));
