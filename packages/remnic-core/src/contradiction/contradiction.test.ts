@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
+import { parseContradictionScanConfig } from "../contradiction-config.js";
 
 import { makeTempDir as managedMakeTempDir } from "../testing/tmp-dir.js";
 
@@ -2904,4 +2905,14 @@ test("executeResolution merge fires onMergedMemoryWritten exactly once when reus
   } finally {
     await cleanup();
   }
+});
+
+test("parseContradictionScanConfig defaults on for absent/{}, disables for false/malformed arrays", () => {
+  assert.equal(parseContradictionScanConfig(undefined).enabled, true);
+  assert.equal(parseContradictionScanConfig({}).enabled, true);
+  assert.equal(parseContradictionScanConfig(false).enabled, false);
+  assert.equal(parseContradictionScanConfig("false").enabled, false);
+  assert.equal(parseContradictionScanConfig({ enabled: false }).enabled, false);
+  assert.equal(parseContradictionScanConfig({ enabled: "bogus" }).enabled, false);
+  assert.equal(parseContradictionScanConfig([]).enabled, false);
 });

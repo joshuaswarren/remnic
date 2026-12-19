@@ -38,7 +38,7 @@ export function parseContradictionScanConfig(raw: unknown): ContradictionScanCon
       autoMergeDuplicates: false,
     };
   }
-  if (typeof raw !== "object") {
+  if (typeof raw !== "object" || Array.isArray(raw)) {
     const coerced = coerceBool(raw);
     return {
       enabled: coerced ?? false,
@@ -55,7 +55,7 @@ export function parseContradictionScanConfig(raw: unknown): ContradictionScanCon
   const maxPairs = coerceNumber(src.maxPairsPerRun) ?? 500;
   const cooldown = coerceNumber(src.cooldownDays) ?? 14;
   return {
-    enabled: coerceBool(src.enabled) ?? true,
+    enabled: src.enabled === undefined || src.enabled === null ? true : coerceBool(src.enabled) === true,
     similarityFloor: Math.min(1, Math.max(0, simFloor)),
     topicOverlapFloor: Math.min(1, Math.max(0, topicFloor)),
     maxPairsPerRun: Math.max(1, maxPairs),
