@@ -8,7 +8,7 @@ Stability: stable
 Flip six proven user-facing memory breakthrough features to default-ON across `@remnic/core` and plugin manifests (all remain explicitly opt-out via `false` / `"off"` / `enabled: false`, verified by `npm run check-config-contract` §33 zero-disable checks):
 
 - `correctionCaptureMode`: `"auto"` (instant correction-to-rule promotion on explicit user corrections; set `"off"` to disable)
-- `feedbackEnabled`: `true` (enables feedback capture and outcome-driven rule learning; set `false` to disable)
+- `feedbackEnabled`: `true` (enables feedback capture; set `false` to disable feedback capture — outcome-driven rule learning is controlled separately by `correctionCaptureMode`)
 - `recallStateViews`: `true` (living-truth state-aware recall views for change-intent queries; set `false` to disable)
 - `contradictionScan.enabled`: `true` (nightly contradiction detection & review queue; set `false` to disable)
 - `commitmentLedgerEnabled`: `true` and `creationMemoryEnabled`: `true` (proactive open-commitment & creation-memory surfacing; set `false` to disable)

@@ -38,7 +38,7 @@ export function parseContradictionScanConfig(raw: unknown): ContradictionScanCon
       autoMergeDuplicates: false,
     };
   }
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+  if (Object.prototype.toString.call(raw) !== "[object Object]") {
     return {
       enabled: false,
       similarityFloor: 0.82,
