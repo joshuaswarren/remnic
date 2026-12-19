@@ -2523,6 +2523,14 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
    * Never throws — git resolution failures are silently ignored because not
    * being in a repo is a normal runtime state.
    */
+  /** Transport fast-path hits must bind inferred coding context like cold recalls (#3841). */
+  attachInferredCodingContextForRecallHit(
+    sessionKey: string | undefined,
+    options: { cwd?: string; projectTag?: string; authenticatedPrincipal?: string },
+  ): Promise<void> {
+    return this.maybeAttachCodingContext(sessionKey, options);
+  }
+
   private async maybeAttachCodingContext(
     sessionKey: string | undefined,
     options: { cwd?: string; projectTag?: string; authenticatedPrincipal?: string }

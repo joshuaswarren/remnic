@@ -98,6 +98,8 @@ export function refreshRecallResponseForCacheHit(
   delete result.auditAnomalies;
   if (envelope.traceId !== undefined) result.traceId = envelope.traceId;
   else delete result.traceId;
+  if (envelope.sessionKey !== undefined) result.sessionKey = envelope.sessionKey;
+  else delete result.sessionKey;
   const snapshot = result.debug?.snapshot;
   if (snapshot) {
     const nextSnapshot = { ...snapshot };
@@ -147,6 +149,11 @@ export async function recallWithOptionalFastPath(options: {
   });
   if (fastTurn.cached !== undefined) {
     applyRecallCodingContextForEnvelope(options.service, options.recallEnvelope, options.principal);
+    await options.service.attachInferredCodingContextForRecallHit(options.recallEnvelope.sessionKey, {
+      cwd: options.recallEnvelope.cwd,
+      projectTag: options.recallEnvelope.projectTag,
+      authenticatedPrincipal: options.principal,
+    });
     const result = refreshRecallResponseForCacheHit(fastTurn.cached, options.recallEnvelope);
     const anomalies = await recordRecallAuditForTransportRecall(
       options.service.recallAuditAdapter(),

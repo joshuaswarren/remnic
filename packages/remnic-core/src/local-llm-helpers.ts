@@ -302,8 +302,12 @@ function trimTrailingSlashes(url: string): string {
   return end === url.length ? url : url.slice(0, end);
 }
 
+export function isModelScopedBackendReason(reason: string): boolean {
+  return /unknown model|model not found|model.*does not exist/i.test(reason);
+}
+
 /** Circuit-breaker and rate-limit scope when recall/extraction share one proxy URL. */
-export function formatLocalLlmPoolKey(chatUrl: string, operation: string): string {
+export function formatLocalLlmPoolKey(chatUrl: string, operation: string, model?: string): string {
   let normalized = chatUrl.replace("localhost", "127.0.0.1");
   normalized = trimTrailingSlashes(normalized);
   if (normalized.endsWith("/v1")) {
@@ -312,7 +316,9 @@ export function formatLocalLlmPoolKey(chatUrl: string, operation: string): strin
   const completions = normalized.endsWith("/chat/completions")
     ? normalized
     : `${normalized}/v1/chat/completions`;
-  return `${completions}|op=${operation}`;
+  const base = `${completions}|op=${operation}`;
+  const trimmedModel = model?.trim();
+  return trimmedModel ? `${base}|model=${trimmedModel}` : base;
 }
 
 /** HTTP headers the jarvis-ml recall proxy reads for pool routing. */
@@ -363,8 +369,9 @@ export function getLocalLlmTrippedBackendPoolState(
   now: number,
   chatUrl: string,
   operation: string,
+  model?: string,
 ): LocalLlmBackendPoolState | null {
-  const key = formatLocalLlmPoolKey(chatUrl, operation);
+  const key = formatLocalLlmPoolKey(chatUrl, operation, model);
   const map = localLlmBackendPoolMap();
   const state = map.get(key) ?? null;
   if (!state) return null;
@@ -380,8 +387,8 @@ export function getLocalLlmTrippedBackendPoolState(
  * absent. The tombstone stays in the map so every client holding a cached
  * health verdict can observe the transition once — deleting on first read left
  * later clients stale (wAN review on #3474). */
-export function localLlmBackendPoolExpiredAtMs(now: number, chatUrl: string, operation: string): number | null {
-  const key = formatLocalLlmPoolKey(chatUrl, operation);
+export function localLlmBackendPoolExpiredAtMs(now: number, chatUrl: string, operation: string, model?: string): number | null {
+  const key = formatLocalLlmPoolKey(chatUrl, operation, model);
   const state = localLlmBackendPoolMap().get(key) ?? null;
   if (state && state.untilMs <= now) {
     state.expiredAtMs ??= state.untilMs;
@@ -395,9 +402,12 @@ export function markLocalLlmBackendPoolUnavailable(
   durationMs: number,
   chatUrl: string,
   operation: string,
+  model?: string,
 ): void {
   const normalizedReason = normalizeBackendTripReason(reason);
-  const key = formatLocalLlmPoolKey(chatUrl, operation);
+  const scopedModel =
+    model && isModelScopedBackendReason(normalizedReason) ? model : undefined;
+  const key = formatLocalLlmPoolKey(chatUrl, operation, scopedModel);
   if (durationMs > 0) {
     localLlmBackendPoolMap().set(key, { untilMs: Date.now() + durationMs, reason: normalizedReason });
   } else {

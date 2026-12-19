@@ -6,6 +6,7 @@ import {
   buildRecallFastPathCacheKey,
   recallEnvelopeForCacheKey,
   recallFastPathResultIsCacheable,
+  refreshRecallResponseForCacheHit,
 } from "./recall-fast-path.js";
 import type { EngramAccessRecallResponse } from "./access-service.js";
 
@@ -122,6 +123,29 @@ test("#3836: raw disclosure keeps sessionKey in the cache key", () => {
   const k1 = recallEnvelopeForCacheKey(body);
   const k2 = recallEnvelopeForCacheKey({ ...body, sessionKey: "s2" });
   assert.notEqual(JSON.stringify(k1), JSON.stringify(k2));
+});
+
+test("#3841: refreshRecallResponseForCacheHit rewrites sessionKey", () => {
+  const cached = {
+    query: "q",
+    namespace: "n",
+    context: "",
+    count: 0,
+    memoryIds: [],
+    results: [],
+    fallbackUsed: false,
+    sourcesUsed: [],
+    disclosure: "chunk" as const,
+    sessionKey: "caller-a",
+  } satisfies EngramAccessRecallResponse;
+  const refreshed = refreshRecallResponseForCacheHit(cached, {
+    query: "q",
+    namespace: "n",
+    sessionKey: "caller-b",
+  });
+  assert.equal(refreshed.sessionKey, "caller-b");
+  const cleared = refreshRecallResponseForCacheHit(cached, { query: "q", namespace: "n" });
+  assert.equal(cleared.sessionKey, undefined);
 });
 
 test("extractNonRecoverableBackendReason: unknown model", async () => {

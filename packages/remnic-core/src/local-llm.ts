@@ -272,8 +272,9 @@ export class LocalLlmClient {
     durationMs: number,
     chatUrl: string,
     operation: string,
+    model?: string,
   ): void {
-    markLocalLlmBackendPoolUnavailable(reason, durationMs, chatUrl, operation);
+    markLocalLlmBackendPoolUnavailable(reason, durationMs, chatUrl, operation, model);
     this.isAvailable = false;
     this.lastHealthCheck = 0;
     log.warn(
@@ -326,24 +327,34 @@ export class LocalLlmClient {
     signal?: AbortSignal,
     chatUrl?: string,
     operation?: string,
+    model?: string,
   ): Promise<boolean> {
     if (signal?.aborted) return false;
     const now = Date.now(); // cache health check results for 1 minute
     if (chatUrl) {
       // An empty label is a real pool key: a "" caller still sees a recorded circuit (wAN on #3474).
       const poolOperation = operation ?? "unspecified";
-      const poolKey = formatLocalLlmPoolKey(chatUrl, poolOperation);
-      // A lapsed circuit stays visible as a tombstone; each client clears its cached verdict once.
-      const expiredAtMs = localLlmBackendPoolExpiredAtMs(now, chatUrl, poolOperation);
-      if (expiredAtMs !== null && expiredAtMs > (this.poolExpirySeenMs.get(poolKey) ?? 0)) {
-        this.poolExpirySeenMs.set(poolKey, expiredAtMs);
-        this.isAvailable = null;
-        this.lastHealthCheck = 0;
+      const poolKeys = [
+        formatLocalLlmPoolKey(chatUrl, poolOperation),
+        ...(model ? [formatLocalLlmPoolKey(chatUrl, poolOperation, model)] : []),
+      ];
+      for (const poolKey of poolKeys) {
+        const poolModel = poolKey.includes("|model=") ? model : undefined;
+        const expiredAtMs = localLlmBackendPoolExpiredAtMs(now, chatUrl, poolOperation, poolModel);
+        if (expiredAtMs !== null && expiredAtMs > (this.poolExpirySeenMs.get(poolKey) ?? 0)) {
+          this.poolExpirySeenMs.set(poolKey, expiredAtMs);
+          this.isAvailable = null;
+          this.lastHealthCheck = 0;
+        }
       }
-      const trippedState = getLocalLlmTrippedBackendPoolState(now, chatUrl, poolOperation);
+      const globalTripped = getLocalLlmTrippedBackendPoolState(now, chatUrl, poolOperation);
+      const modelTripped =
+        model ? getLocalLlmTrippedBackendPoolState(now, chatUrl, poolOperation, model) : null;
+      const trippedState = globalTripped ?? modelTripped;
       if (trippedState) {
         this.isAvailable = false;
         this.lastHealthCheck = 0;
+        const poolKey = globalTripped ? poolKeys[0] : (poolKeys[1] ?? poolKeys[0]);
         const lastLogged = this.poolCircuitOpenLoggedMs.get(poolKey) ?? 0;
         if (now - lastLogged >= LocalLlmClient.CIRCUIT_OPEN_LOG_INTERVAL_MS) {
           this.poolCircuitOpenLoggedMs.set(poolKey, now);
@@ -887,7 +898,8 @@ export class LocalLlmClient {
       chatUrl = baseUrl.endsWith("/v1")
         ? `${baseUrl}/chat/completions`
         : `${baseUrl}/v1/chat/completions`;
-      const isAvailable = await this.checkAvailability(signal, chatUrl, operation);
+      const requestModel = options.model ?? this.config.localLlmModel;
+      const isAvailable = await this.checkAvailability(signal, chatUrl, operation, requestModel);
       if (!isAvailable) {
         log.debug(
           `local LLM: checkAvailability returned false for ${this.config.localLlmUrl} op=${operation}`,
@@ -896,7 +908,6 @@ export class LocalLlmClient {
       }
 
       const promptChars = messages.reduce((sum, m) => sum + (m.content?.length ?? 0), 0);
-      const requestModel = options.model ?? this.config.localLlmModel;
       const requestBody: LocalLlmChatRequestBody = {
         model: requestModel,
         messages,
@@ -1125,26 +1136,10 @@ export class LocalLlmClient {
             this.config.localLlm400CooldownMs,
             chatUrl,
             operation,
+            requestModel,
           );
           this.consecutive400s = 0;
           return null;
-        }
-        // Wrong model name / route (404) is a config or pool mismatch — retrying
-        // every lcm-summarize batch pegs the event loop (jarvis-ml #3836).
-        if (response.status === 404) {
-          const modelRouteFailure =
-            extractNonRecoverableBackendReason(reason) ??
-            extractNonRecoverableBackendReasonFromErrorText(responseBody);
-          if (modelRouteFailure) {
-            this.markBackendUnavailable(
-              modelRouteFailure,
-              this.config.localLlm400CooldownMs,
-              chatUrl,
-              operation,
-            );
-            this.consecutive400s = 0;
-            return null;
-          }
         }
         if (response.status === 400) {
           this.consecutive400s += 1;
