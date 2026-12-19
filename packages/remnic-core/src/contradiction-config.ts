@@ -39,9 +39,8 @@ export function parseContradictionScanConfig(raw: unknown): ContradictionScanCon
     };
   }
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-    const coerced = coerceBool(raw);
     return {
-      enabled: coerced ?? false,
+      enabled: false,
       similarityFloor: 0.82,
       topicOverlapFloor: 0.4,
       maxPairsPerRun: 500,

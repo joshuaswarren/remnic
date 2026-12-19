@@ -1813,7 +1813,7 @@ export function parseConfig(
     rerankCacheEnabled: cfg.rerankCacheEnabled !== false,
     rerankCacheTtlMs:
       typeof cfg.rerankCacheTtlMs === "number" ? cfg.rerankCacheTtlMs : 60 * 60 * 1000,
-    feedbackEnabled: coerceBool(cfg.feedbackEnabled) ?? true,
+    feedbackEnabled: cfg.feedbackEnabled === undefined ? true : coerceBool(cfg.feedbackEnabled) === true,
     // v2.2 Negative Examples (safe defaults: off unless enabled)
     negativeExamplesEnabled: cfg.negativeExamplesEnabled === true,
     negativeExamplesPenaltyPerHit:
@@ -1883,7 +1883,8 @@ export function parseConfig(
     correctionCaptureMode: (() => {
       const nested = (cfg.correctionCapture as Record<string, unknown> | undefined)?.mode;
       const raw = nested !== undefined ? nested : cfg.correctionCaptureMode;
-      if (raw === undefined || raw === null) return "auto" as const;
+      if (raw === undefined) return "auto" as const;
+      if (raw === null) return "off" as const;
       if (raw === "off" || raw === "queue" || raw === "auto") return raw;
       throw new Error(
         `Invalid correctionCapture.mode: expected one of "off", "queue", "auto", got ${JSON.stringify(raw)}`,
@@ -2598,10 +2599,10 @@ export function parseConfig(
       5,
       "peerProfileRecallMaxFields",
     ),
-    creationMemoryEnabled: coerceBool(cfg.creationMemoryEnabled) ?? true,
+    creationMemoryEnabled: cfg.creationMemoryEnabled === undefined ? true : coerceBool(cfg.creationMemoryEnabled) === true,
     memoryUtilityLearningEnabled: cfg.memoryUtilityLearningEnabled === true,
     promotionByOutcomeEnabled: cfg.promotionByOutcomeEnabled === true,
-    commitmentLedgerEnabled: coerceBool(cfg.commitmentLedgerEnabled) ?? true,
+    commitmentLedgerEnabled: cfg.commitmentLedgerEnabled === undefined ? true : coerceBool(cfg.commitmentLedgerEnabled) === true,
     commitmentLifecycleEnabled: cfg.commitmentLifecycleEnabled === true,
     commitmentStaleDays:
       typeof cfg.commitmentStaleDays === "number" ? cfg.commitmentStaleDays : 14,

@@ -2917,4 +2917,5 @@ test("parseContradictionScanConfig defaults on for absent/{}, disables for false
   assert.equal(parseContradictionScanConfig([]).enabled, false);
   assert.equal(parseContradictionScanConfig(null).enabled, false);
   assert.equal(parseContradictionScanConfig({ enabled: null }).enabled, false);
+  assert.equal(parseContradictionScanConfig(true).enabled, false);
 });
