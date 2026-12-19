@@ -36,7 +36,7 @@ async function fixture(t: test.TestContext) {
   await orchestrator.storage.writeMemory("fact", "Unrelated information about badgers.", { source: "import" });
   const { port } = await server.start();
   const url = `http://127.0.0.1:${port}/engram/v1/recall`;
-  async function recall(query: string, tags?: string[], deadlineMs?: number) {
+  async function recall(query: string, tags?: string[], deadlineMs?: number, topK = 1) {
     const start = performance.now();
     const { promise, resolve, reject } = Promise.withResolvers<IncomingMessage>();
     const req = request(url, {
@@ -44,7 +44,7 @@ async function fixture(t: test.TestContext) {
       signal: AbortSignal.timeout(1000),
     }, resolve);
     req.on("error", reject);
-    req.end(JSON.stringify({ query, mode: "full", sessionKey: "interactive", deadlineMs, topK: 1, tags }));
+    req.end(JSON.stringify({ query, mode: "full", sessionKey: "interactive", deadlineMs, topK, tags }));
     const response = await promise;
     assert.equal(response.statusCode, 200);
     // SAFETY: this is the typed HTTP recall route; assertions below verify its wire result.
@@ -115,6 +115,18 @@ test("a stale hybrid entry cannot hide a current local match when QMD stalls", a
   const updated = await recall(query, ["listener"]);
   assert.deepEqual(updated.result.memoryIds, [current]);
   assert.match(updated.result.context, /8421/);
+});
+
+test("partial QMD rows are kept when local search finds no token overlap", async (t) => {
+  const { id, orchestrator, recall } = await fixture(t);
+  orchestrator.config.qmdRecallCacheTtlMs = 0;
+  const memory = await orchestrator.storage.getMemoryById(id);
+  assert.ok(memory);
+  // One semantic hit under a limit of two, and the query tokens match nothing locally.
+  orchestrator.qmd.search = async () => [{ path: memory.path, docid: id, score: 1, snippet: memory.content }];
+  const { result } = await recall("xylophone nebula", undefined, undefined, 2);
+  assert.deepEqual(result.memoryIds, [id]);
+  assert.ok(result.sourcesUsed.includes("hot_qmd"));
 });
 
 test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock without waiting", async (t) => {

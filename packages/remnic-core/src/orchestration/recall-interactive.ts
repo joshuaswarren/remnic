@@ -168,7 +168,6 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   const prefilter = resolveIndexingCapabilities(config).queryAwareIndexing
     ? await deps.buildQueryAwarePrefilter(retrievalQuery, recallNamespaces) : undefined;
   if (prefilter?.candidatePaths?.size === 0) return { rows: [], source: "local_lexical" };
-  await maybeReprobeQmd(deps, options.abortSignal ?? AbortSignal.timeout(QMD_MS));
   const key = buildQmdRecallCacheKey({
     query: retrievalQuery, namespaces: recallNamespaces, recallMode, maxResults: qmdFetchLimit,
     memoryDir: config.memoryDir, searchOptions: qmdSearchOptions,
@@ -194,8 +193,14 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
     const admitted = await admitInteractiveRows(deps, plan, current.rows, local.signal);
     if (admitted.length >= plan.recallResultLimit) qmd.cancel();
     return { rows: admitted, source: current.source };
-  }).finally(local.dispose);
+  }).finally(local.dispose)
+    // Early returns leave `fallback` un-awaited; it must never reject in
+    // the background (a mid-flight `local.cancel()` turns the admission
+    // throw into an unhandled rejection).
+    .catch((): Candidates => ({ rows: [], source: "local_lexical" }));
+  let partialAdmitted: QmdSearchResult[] = [];
   try {
+    await maybeReprobeQmd(deps, options.abortSignal ?? AbortSignal.timeout(QMD_MS));
     if (!deps.qmd.isAvailable()) {
       failures.push({ backend: "qmd", code: "backend_unavailable" });
     } else {
@@ -212,6 +217,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
         if (!failures.length) setCachedQmdRecall(key, admitted, { maxEntries: config.qmdRecallCacheMaxEntries });
         return { rows: admitted, source: "hot_qmd" };
       }
+      partialAdmitted = admitted;
     }
   } catch (error) {
     throwIfAborted(options.abortSignal);
@@ -223,8 +229,15 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
     qmd.dispose();
   }
   const current = await fallback;
-  if (current.rows.length || !cached) return current;
-  const admitted = await admitInteractiveRows(deps, plan, cached.value, local.signal);
+  if (current.rows.length) return current;
+  // Partial hot-QMD results beat a stale snapshot and beat nothing.
+  if (partialAdmitted.length) return { rows: partialAdmitted, source: "hot_qmd" };
+  if (!cached) return current;
+  // `local` may already be disposed or past its deadline — stale-cache
+  // admission runs on the request signal (a bounded fresh handle when the
+  // caller gave none), not the spent local handle.
+  const admitted = await admitInteractiveRows(deps, plan, cached.value,
+    options.abortSignal ?? AbortSignal.timeout(LOCAL_READ_MS));
   return { rows: admitted, source: "qmd_cache" };
 }
 
