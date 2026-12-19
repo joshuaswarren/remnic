@@ -524,6 +524,19 @@ export async function readRecentCommitmentsFromDir(
   return awaitFlightWithCallerSignal(flight, signal);
 }
 
+export interface ProactiveContradictionPairSummary {
+  pairId: string;
+  verdict: string;
+  rationale?: string;
+  memoryIds: [string, string];
+  confidence: number;
+  detectedAt: string;
+}
+
+export interface ProactiveContradictionList {
+  pairs: ReadonlyArray<ProactiveContradictionPairSummary>;
+}
+
 export interface MaybeBuildProactiveSignalsOptions {
   asOfMs?: number;
   enabled: boolean;
@@ -535,6 +548,7 @@ export interface MaybeBuildProactiveSignalsOptions {
   namespace?: string;
   readAllMemories?: () => Promise<MemoryFile[]>;
   readQuestions?: () => Promise<ProactiveQuestionRecord[]>;
+  listContradictions?: (signal: AbortSignal) => Promise<ProactiveContradictionList>;
   maxWaitMs?: number;
 }
 
@@ -601,21 +615,32 @@ export async function maybeBuildProactiveSignalsSection(
       if (controller.signal.aborted || Date.now() >= deadlineMs) return null;
       const contraController = new AbortController();
       const remainingForContra = Math.max(10, Math.min(Math.floor(maxWaitMs / 2), deadlineMs - Date.now() - 5));
-      const contraTimer = setTimeout(() => contraController.abort(), remainingForContra);
+      let contraTimer: ReturnType<typeof setTimeout> | undefined;
       const onParentAbort = () => contraController.abort();
       controller.signal.addEventListener("abort", onParentAbort, { once: true });
-      const listed = await listPairsAsync(options.memoryDir, {
-        filter: "unresolved",
-        namespace: options.namespace,
-        limit: 16,
-        maxFiles: 96,
-        signal: contraController.signal,
-      })
-        .catch(() => ({ pairs: [], total: 0, durationMs: 0 }))
-        .finally(() => {
-          clearTimeout(contraTimer);
-          controller.signal.removeEventListener("abort", onParentAbort);
-        });
+      const emptyPairs: ProactiveContradictionList = { pairs: [] };
+      const contraLoad = options.listContradictions
+        ? options.listContradictions(contraController.signal)
+        : listPairsAsync(options.memoryDir, {
+            filter: "unresolved",
+            namespace: options.namespace,
+            limit: 16,
+            maxFiles: 96,
+            signal: contraController.signal,
+          });
+      const contraTimeout = new Promise<typeof emptyPairs>((resolve) => {
+        contraTimer = setTimeout(() => {
+          contraController.abort();
+          resolve(emptyPairs);
+        }, remainingForContra);
+      });
+      const listed = await Promise.race([
+        contraLoad.catch(() => emptyPairs),
+        contraTimeout,
+      ]).finally(() => {
+        if (contraTimer) clearTimeout(contraTimer);
+        controller.signal.removeEventListener("abort", onParentAbort);
+      });
       const preloadedContradictions: ProactiveSignalInput[] = [];
       for (const pair of listed.pairs) {
         if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") continue;

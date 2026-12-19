@@ -322,3 +322,42 @@ test("readRecentCommitmentsFromDir handles CRLF, missing confidence default 0.85
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("maybeBuildProactiveSignalsSection preserves commitments and questions when contradiction queue read hangs past deadline", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-contra-timeout-"));
+  try {
+    const commitDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(commitDir, { recursive: true });
+    await writeFile(
+      path.join(commitDir, "c-survive.md"),
+      "---\nid: c-survive\ncategory: commitment\nstatus: active\nconfidence: 0.95\nupdated: 2026-12-19T12:00:00.000Z\n---\n\nKeep commitments visible when review queue stalls.\n",
+      "utf8",
+    );
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    const section = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "default",
+      maxWaitMs: 60,
+      readQuestions: async () => [
+        {
+          id: "q-survive",
+          question: "Should we cut the next default-ON release today?",
+          priority: 0.9,
+          resolved: false,
+          created: new Date().toISOString(),
+        },
+      ],
+      listContradictions: () => new Promise(() => {}),
+    });
+    assert.ok(section, "already-loaded commitments and questions must survive contradiction timeout");
+    assert.match(section, /Keep commitments visible/);
+    assert.match(section, /default-ON release/);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
