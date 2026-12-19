@@ -41,7 +41,7 @@ test("openLcmDatabase creates all required tables", () => {
     const meta = db
       .prepare("SELECT value FROM lcm_meta WHERE key = 'schema_version'")
       .get() as { value: string };
-    assert.equal(meta.value, "3");
+    assert.equal(meta.value, "4");
 
     db.close();
   } finally {
@@ -60,7 +60,7 @@ test("openLcmDatabase is idempotent", () => {
     const meta = db2
       .prepare("SELECT value FROM lcm_meta WHERE key = 'schema_version'")
       .get() as { value: string };
-    assert.equal(meta.value, "3");
+    assert.equal(meta.value, "4");
     db2.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -279,6 +279,7 @@ test("LcmDag insertNode and getNodesAtDepth", () => {
       msg_start: 0,
       msg_end: 7,
       escalation: 0,
+      fallback_reason: null,
     });
 
     const nodes = dag.getNodesAtDepth("session-1", 0);
@@ -311,6 +312,7 @@ test("LcmDag setParent links children to parent", () => {
         msg_start: i * 8,
         msg_end: (i + 1) * 8 - 1,
         escalation: 0,
+        fallback_reason: null,
       });
     }
 
@@ -325,6 +327,7 @@ test("LcmDag setParent links children to parent", () => {
       msg_start: 0,
       msg_end: 31,
       escalation: 0,
+      fallback_reason: null,
     });
 
     dag.setParent(["leaf-0", "leaf-1", "leaf-2", "leaf-3"], "parent-1");
@@ -361,6 +364,7 @@ test("LcmDag insertNode keeps no node when its search row cannot be written", ()
         msg_start: 0,
         msg_end: 7,
         escalation: 0,
+        fallback_reason: null,
       }),
     );
 
@@ -417,6 +421,7 @@ test("LcmDag getDeepestNodes returns highest-depth nodes", () => {
       msg_start: 0,
       msg_end: 7,
       escalation: 0,
+      fallback_reason: null,
     });
 
     dag.insertNode({
@@ -429,6 +434,7 @@ test("LcmDag getDeepestNodes returns highest-depth nodes", () => {
       msg_start: 0,
       msg_end: 31,
       escalation: 0,
+      fallback_reason: null,
     });
 
     const deepest = dag.getDeepestNodes("s1");
@@ -643,6 +649,7 @@ test("assembleCompressedHistory includes session history header", () => {
       msg_start: 0,
       msg_end: 7,
       escalation: 0,
+      fallback_reason: null,
     });
 
     const result = assembleCompressedHistory(dag, archive, "s1", {
@@ -682,6 +689,7 @@ test("assembleCompressedHistory respects budget", () => {
         msg_start: i * 8,
         msg_end: (i + 1) * 8 - 1,
         escalation: 0,
+        fallback_reason: null,
       });
     }
 
