@@ -627,7 +627,6 @@ export async function maybeBuildProactiveSignalsSection(
               filter: "unresolved",
               namespace: options.namespace,
               limit: 16,
-              maxFiles: 96,
               signal: contraController.signal,
             });
         const contraTimeout = new Promise<ProactiveContradictionList>((resolve) => {

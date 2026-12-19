@@ -362,7 +362,7 @@ export async function promoteInstantBehavioralRule(
   }
 
   return serializeMutations(storage.dir, async () => {
-    const existingRules = await readRuleMemoriesFast(storage);
+    const existingRules = await readRuleMemoriesFast(storage, { throwOnIoError: true });
     const existing = findMatchingActiveRule(existingRules, candidate);
     const nowIso = new Date().toISOString();
 

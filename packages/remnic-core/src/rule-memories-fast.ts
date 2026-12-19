@@ -43,7 +43,14 @@ function setBoundedRuleCache(key: string, entry: CachedInstantRules): void {
   instantRulesDirCache.set(key, entry);
 }
 
-export async function readRuleMemoriesFast(storage: StorageManager): Promise<MemoryFile[]> {
+function hasEnoentCode(err: NodeJS.ErrnoException): boolean {
+  return err.code === "ENOENT";
+}
+
+export async function readRuleMemoriesFast(
+  storage: StorageManager,
+  options: { throwOnIoError?: boolean } = {},
+): Promise<MemoryFile[]> {
   const version = storage.getMemoryCorpusVersion();
   const ttlMs = storage.hotCacheTtlMs();
   const cacheEnabled = storage.isHotCacheEnabled() && ttlMs > 0;
@@ -64,14 +71,27 @@ export async function readRuleMemoriesFast(storage: StorageManager): Promise<Mem
   try {
     const st = await lstat(rulesRoot);
     if (st.isSymbolicLink() || !st.isDirectory()) return [];
-  } catch {
-    if (cacheEnabled) {
-      setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), rules: [] });
+  } catch (err) {
+    if (err instanceof Error && hasEnoentCode(err)) {
+      if (cacheEnabled) {
+        setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), rules: [] });
+      }
+      return [];
     }
+    if (options.throwOnIoError) throw err;
     return [];
   }
 
-  const entries = await readdir(rulesRoot, { withFileTypes: true }).catch(() => []);
+  let hadIoError = false;
+  let entries;
+  try {
+    entries = await readdir(rulesRoot, { withFileTypes: true });
+  } catch (err) {
+    if (err instanceof Error && hasEnoentCode(err)) return [];
+    if (options.throwOnIoError) throw err;
+    return [];
+  }
+
   const dirs = entries
     .filter((e) => e.isDirectory() && !e.isSymbolicLink())
     .map((e) => e.name)
@@ -85,7 +105,15 @@ export async function readRuleMemoriesFast(storage: StorageManager): Promise<Mem
   for (const dirName of dirs) {
     const subDir = path.resolve(rulesRoot, dirName);
     if (!subDir.startsWith(rootPrefix)) continue;
-    const subEntries = await readdir(subDir, { withFileTypes: true }).catch(() => []);
+    let subEntries;
+    try {
+      subEntries = await readdir(subDir, { withFileTypes: true });
+    } catch (err) {
+      if (err instanceof Error && hasEnoentCode(err)) continue;
+      if (options.throwOnIoError) throw err;
+      hadIoError = true;
+      continue;
+    }
     const subFiles = subEntries
       .filter((e) => e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".md"))
       .map((e) => e.name)
@@ -106,7 +134,14 @@ export async function readRuleMemoriesFast(storage: StorageManager): Promise<Mem
   for (let i = 0; i < filePaths.length; i += READ_CONCURRENCY) {
     const slice = filePaths.slice(i, i + READ_CONCURRENCY);
     const batch = await Promise.all(
-      slice.map((fp) => storage.readMemoryByPath(fp).catch(() => null)),
+      slice.map((fp) =>
+        storage.readMemoryByPath(fp).catch((err) => {
+          if (err instanceof Error && hasEnoentCode(err)) return null;
+          if (options.throwOnIoError) throw err;
+          hadIoError = true;
+          return null;
+        }),
+      ),
     );
     for (let j = 0; j < batch.length; j += 1) {
       loaded[i + j] = batch[j] ?? null;
@@ -120,7 +155,7 @@ export async function readRuleMemoriesFast(storage: StorageManager): Promise<Mem
       m.frontmatter.status !== "forgotten",
   );
 
-  if (cacheEnabled) {
+  if (cacheEnabled && !hadIoError) {
     setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), rules });
   }
   return rules;
