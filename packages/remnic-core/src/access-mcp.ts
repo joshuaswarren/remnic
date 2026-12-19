@@ -1571,7 +1571,7 @@ export class EngramMcpServer {
           properties: {
             memoryId: { type: "string" },
             vote: { type: "string", enum: ["up", "down"] },
-            note: { type: "string" },
+            note: { type: "string" }, namespace: { type: "string" }, sessionKey: { type: "string" },
           },
           required: ["memoryId", "vote"],
           additionalProperties: false,

@@ -141,6 +141,7 @@ export async function ingestReplayBatchBuffered(
         principal: options.principalOverride,
         namespace: resolvedWriteTarget,
         isLiveSession: true,
+        preAuthorizedTarget: true,
       });
     }
   }

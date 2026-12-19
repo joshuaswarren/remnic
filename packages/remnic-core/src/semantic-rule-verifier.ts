@@ -123,6 +123,7 @@ export async function searchVerifiedSemanticRules(options: {
   hotMemoriesCacheEnabled?: boolean;
   /** When true, return only instant behavioral rules promoted from live corrections/outcomes. */
   instantOnly?: boolean;
+  includeInstantRules?: boolean;
 }): Promise<VerifiedSemanticRuleResult[]> {
   const queryTokens = new Set(normalizeRecallTokens(options.query, ["what", "which"]));
   if (queryTokens.size === 0 || options.maxResults <= 0) return [];
@@ -151,9 +152,11 @@ export async function searchVerifiedSemanticRules(options: {
   const candidates: VerifiedSemanticRuleResult[] = [];
   // ruleMemories is pre-filtered to category=rule and recall-hidden statuses.
   const instantOnly = options.instantOnly === true;
+  const includeInstantRules = options.includeInstantRules !== false;
   for (const memory of ruleMemories) {
     if (memory.frontmatter.status === "superseded") continue;
     const isInstantRule = memory.frontmatter.source === INSTANT_RULE_SOURCE;
+    if (isInstantRule && !includeInstantRules) continue;
     if (instantOnly && !isInstantRule) continue;
     if (!isInstantRule && memory.frontmatter.source !== "semantic-rule-promotion") continue;
 

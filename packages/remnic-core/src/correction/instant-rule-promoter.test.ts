@@ -224,3 +224,20 @@ test("searchVerifiedSemanticRules skips superseded instant rules and concurrent 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("extractBehavioralRuleCandidate rejects interrogative questions and quoted feedback cues", () => {
+  assert.equal(
+    extractBehavioralRuleCandidate({
+      text: "Should I always run pnpm check-types before pushing a PR?",
+      kind: "feedback",
+    }),
+    null,
+  );
+  assert.equal(
+    extractBehavioralRuleCandidate({
+      text: "The docs said \"never use global state\" in the example.",
+      kind: "feedback",
+    }),
+    null,
+  );
+});

@@ -4892,7 +4892,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     if (!memoryId || memoryId.includes("/") || memoryId.includes("\\")) throw new EngramAccessInputError("memoryId is required and must not contain path separators");
     const targetNamespace = this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal);
     const storage = await this.orchestrator.getStorage(targetNamespace);
-    const targetMemory = await storage.getMemoryById(memoryId);
+    const targetMemory = await storage.getMemoryByIdIncludingArchived(memoryId);
     if (!targetMemory) throw new EngramAccessInputError(`memory not found in authorized namespace: ${memoryId}`);
     const promotedRuleId = request.vote === "down" ? await tryPromoteInstantRuleFromSignal({ correctionEnabled: resolveRecallAuxiliaryCapabilities(this.orchestrator.config).correction, text: request.note, kind: "feedback", tag: "feedback-down", origin: "user-feedback", sourceMemoryId: memoryId, sessionKey: request.sessionKey, resolveStorage: async () => storage }) : undefined;
     await this.orchestrator.recordMemoryFeedback(memoryId, request.vote, request.note);

@@ -1659,10 +1659,11 @@ export class RecallInternalCoordinator {
       const semanticRuleVerificationOn =
         resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification === true;
       const instantRulesAllowed =
-        resolveRecallAuxiliaryCapabilities(this.deps.config).correction === true;
+        resolveRecallAuxiliaryCapabilities(this.deps.config).correction === true &&
+        this.deps.isRecallSectionEnabled("instant-rules", true);
       const sectionEnabled = semanticRuleVerificationOn
-        ? this.deps.isRecallSectionEnabled("verified-rules", true)
-        : instantRulesAllowed && this.deps.isRecallSectionEnabled("instant-rules", true);
+        ? this.deps.isRecallSectionEnabled("verified-rules", true) || instantRulesAllowed
+        : instantRulesAllowed;
       if (!sectionEnabled) {
         recordRecallSectionMetric({
           section: "verifiedRules",
@@ -1700,7 +1701,7 @@ export class RecallInternalCoordinator {
               query: retrievalQuery,
               maxResults,
               hotMemoriesCacheEnabled: this.deps.config.hotMemoriesCacheEnabled,
-              instantOnly: !semanticRuleVerificationOn,
+              instantOnly: !semanticRuleVerificationOn || !this.deps.isRecallSectionEnabled("verified-rules", true), includeInstantRules: instantRulesAllowed,
             }).catch((err) => {
               log.debug(`verified rules directory scan failed: ${err}`);
               return [] as VerifiedSemanticRuleResult[];

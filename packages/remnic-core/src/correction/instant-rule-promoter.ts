@@ -195,6 +195,10 @@ export function extractBehavioralRuleCandidate(
   const raw = normalizeWhitespace(input.text ?? "");
   if (raw.length < MIN_RULE_CHARS) return null;
   if (hasAntiFixtureGuard(raw)) return null;
+  const strippedStart = stripLeadingFiller(raw);
+  if (/^(?:what|why|how|when|where|who|is|are|can|could|should|do|does|did)\b/i.test(strippedStart) && strippedStart.endsWith("?")) {
+    return null;
+  }
 
   const kind: InstantRuleOriginKind = input.kind ?? "correction";
   const extraTags = new Set<string>(input.tags ?? []);
@@ -232,11 +236,11 @@ export function extractBehavioralRuleCandidate(
   ) {
     const body = stripLeadingFiller(raw);
     if (body.length < MIN_RULE_CHARS) return null;
-    if (/^\s*(?:what|why|how|when|where|who|is|are|can|could|should|do|does|did)\b/i.test(body) && body.endsWith("?")) {
-      return null;
-    }
-    if ((kind === "outcome" || kind === "feedback") && !ACTIONABLE_RULE_CUE_RE.test(body)) {
-      return null;
+    if (kind === "outcome" || kind === "feedback") {
+      const cueMatch = body.match(ACTIONABLE_RULE_CUE_RE);
+      if (!cueMatch || cueMatch.index === undefined || isInsideQuotes(body, cueMatch.index)) {
+        return null;
+      }
     }
     const ruleText = formatRuleSentence(body);
     const canonicalKey = canonicalizeBehavioralRuleKey(ruleText);
@@ -268,7 +272,11 @@ export function detectInstantCorrectionRules(
 
   const passiveCorrections = detectPassiveCorrections(turns);
   for (const correction of passiveCorrections) {
-    const text = correction.correctedAssertion || correction.sourceExcerpt;
+    const fullTurn =
+      correction.turnIndex >= 0 && correction.turnIndex < turns.length
+        ? turns[correction.turnIndex]?.content
+        : undefined;
+    const text = (fullTurn && fullTurn.trim().length > 0 ? fullTurn : undefined) ?? correction.correctedAssertion ?? correction.sourceExcerpt;
     const candidate = extractBehavioralRuleCandidate({
       text,
       kind: "correction",
