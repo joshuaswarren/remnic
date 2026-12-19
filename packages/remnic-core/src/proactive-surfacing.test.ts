@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,7 +9,9 @@ import { writePair } from "./contradiction/contradiction-review.js";
 import {
   collectProactiveSignals,
   formatProactiveSignalsSection,
+  clearProactiveCommitmentsCacheForTest,
   maybeBuildProactiveSignalsSection,
+  readRecentCommitmentsFromDir,
   selectTopProactiveSignals,
 } from "./proactive-surfacing.js";
 import type { MemoryFile } from "./types.js";
@@ -237,6 +239,50 @@ test("maybeBuildProactiveSignalsSection honors asOfMs skip, enabled=false, fail-
     assert.match(section, /\*\*\[question\]\*\*/);
     assert.match(section, /default-ON release/);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readRecentCommitmentsFromDir reads only active commitments from commitments/ and maybeBuildProactiveSignalsSection enforces timeout", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-dir-"));
+  try {
+    const commitDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(commitDir, { recursive: true });
+    await writeFile(
+      path.join(commitDir, "c-active.md"),
+      "---\nid: c-active\nstatus: active\nconfidence: 0.92\nupdated: 2026-12-19T12:00:00.000Z\n---\n\nDeploy all 4 Remnic breakthroughs tonight.\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(commitDir, "c-done.md"),
+      "---\nid: c-done\nstatus: superseded\nconfidence: 0.99\n---\n\nOld completed commitment.\n",
+      "utf8",
+    );
+    const items = await readRecentCommitmentsFromDir(dir);
+    assert.equal(items.length, 1);
+    assert.equal(items[0]?.id, "c-active");
+
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    const section = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "default",
+    });
+    assert.ok(section && section.includes("Deploy all 4 Remnic breakthroughs tonight."));
+
+    const timedOut = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      readAllMemories: () => new Promise((resolve) => setTimeout(() => resolve([]), 500)),
+      maxWaitMs: 25,
+    });
+    assert.equal(timedOut, null);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
     await rm(dir, { recursive: true, force: true });
   }
 });
