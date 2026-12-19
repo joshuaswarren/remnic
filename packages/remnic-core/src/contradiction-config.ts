@@ -28,9 +28,20 @@ export interface ContradictionLocalizationConfig {
 }
 
 export function parseContradictionScanConfig(raw: unknown): ContradictionScanConfig {
-  if (!raw || typeof raw !== "object") {
+  if (raw === undefined || raw === null) {
     return {
       enabled: true,
+      similarityFloor: 0.82,
+      topicOverlapFloor: 0.4,
+      maxPairsPerRun: 500,
+      cooldownDays: 14,
+      autoMergeDuplicates: false,
+    };
+  }
+  if (typeof raw !== "object") {
+    const coerced = coerceBool(raw);
+    return {
+      enabled: coerced ?? false,
       similarityFloor: 0.82,
       topicOverlapFloor: 0.4,
       maxPairsPerRun: 500,
