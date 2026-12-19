@@ -101,7 +101,7 @@ const MUTABLE_ATTRIBUTE_KEYS = new Set([
 ]);
 
 const MUTABLE_CONTENT_RE =
-  /\b(?:currently\s+(?:running|using|on|at|deployed)|status\s+is|deployed\s+(?:on|to|at)|listening\s+on\s+port|hardware\s+(?:setup|config)|upgraded\s+to|switched\s+to|migrated\s+to|active\s+branch|in\s+progress|blocked\s+on)\b/i;
+  /\b(?:currently (?:running|using|on|at|deployed)|status is|deployed (?:on|to|at)|listening on port|hardware (?:setup|config)|upgraded to|switched to|migrated to|active branch|in progress|blocked on)\b/i;
 
 function normalizedSet(tags?: readonly string[]): Set<string> {
   const out = new Set<string>();

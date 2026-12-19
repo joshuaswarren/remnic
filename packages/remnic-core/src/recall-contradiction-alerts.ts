@@ -39,7 +39,7 @@ export interface RecallAlertCandidate {
 export const DEFAULT_MAX_CONTRADICTION_ALERTS = 3;
 
 const POSITIVE_POLARITY_RE = /\b(?:always|must|prefer|enable|use)\b/i;
-const NEGATIVE_POLARITY_RE = /\b(?:never|do\s+not|don'?t|avoid|disable|stop\s+using|prohibit)\b/i;
+const NEGATIVE_POLARITY_RE = /\b(?:never|do not|don'?t|avoid|disable|stop using|prohibit)\b/i;
 
 const POLARITY_STOPWORDS = new Set([
   "always",

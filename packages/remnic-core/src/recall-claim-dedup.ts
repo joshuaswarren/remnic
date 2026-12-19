@@ -46,10 +46,10 @@ export interface ClaimDedupResult<T extends ClaimDedupCandidate> {
 export const DEFAULT_CLAIM_DEDUP_THRESHOLD = 0.72;
 
 const BOILERPLATE_PREFIX_RE =
-  /^(?:\[(?:fact|rule|preference|decision|note|episode|entity|m:[0-9a-f]+)\]\s*|(?:rule|fact|preference|note|policy|standing)\s*:\s*)+/i;
+  /^(?:\[(?:fact|rule|preference|decision|note|episode|entity|m:[0-9a-f]+)\] ?|(?:rule|fact|preference|note|policy|standing): ?)+/i;
 const HANDLE_TOKEN_RE = /\[m:[0-9a-fA-F]{4,}\]/g;
 const LEADING_FILLER_RE =
-  /^(?:from\s+now\s+on|going\s+forward|remember\s+to|make\s+sure\s+to|actually|note\s+that)[,:\s]+/i;
+  /^(?:from now on|going forward|remember to|make sure to|actually|note that)[,:]? /i;
 
 function stripClaimBoilerplate(text: string): string {
   return text
