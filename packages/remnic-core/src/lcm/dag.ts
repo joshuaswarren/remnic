@@ -56,6 +56,7 @@ export class LcmDag {
 
   /** Get leaf nodes (depth=0) for a session without a parent yet, ordered by msg_start. */
   getOrphanNodesAtDepth(sessionId: string, depth: number): SummaryNode[] {
+    // SAFETY: ORPHAN_NODES_SQL selects every lcm_summary_nodes column (`SELECT *`), which SummaryNode mirrors.
     return this.db.prepare(ORPHAN_NODES_SQL).all(sessionId, depth) as SummaryNode[];
   }
 

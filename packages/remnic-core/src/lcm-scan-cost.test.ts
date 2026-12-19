@@ -101,13 +101,13 @@ function seedScenario(db: Database.Database, seed: number): void {
       turnIndexes.push(next);
       insertMessage.run(session, next);
     }
-    const shape = rnd();
-    if (shape < 0.3 || turns === 0) continue; // never summarized
+    const summaryDraw = rnd();
+    if (summaryDraw < 0.3 || turns === 0) continue; // never summarized
     const end = turnIndexes[Math.floor(rnd() * turnIndexes.length)] ?? 0;
     // a leaf at depth 0 covering the head, sometimes several, and a depth-1 node that must not count
     insertNode.run(`n${nodeSeq++}`, session, 0, null, 0, Math.max(0, Math.floor(end / 2)));
     insertNode.run(`n${nodeSeq++}`, session, 0, null, Math.floor(end / 2) + 1, end);
-    if (shape > 0.7) insertNode.run(`n${nodeSeq++}`, session, 1, null, 0, next + 5);
+    if (summaryDraw > 0.7) insertNode.run(`n${nodeSeq++}`, session, 1, null, 0, next + 5);
   }
 }
 
@@ -174,6 +174,7 @@ test("orphan lookup plan reads an index that holds only orphans", async () => {
 
 test("last leaf end per session is answered from an index without reading summary rows", async () => {
   await withDb(({ db }) => {
+    // SAFETY: EXPLAIN QUERY PLAN rows carry a `detail` column.
     const plan = (db.prepare("EXPLAIN QUERY PLAN SELECT MAX(msg_end) AS last_end FROM lcm_summary_nodes WHERE session_id = ? AND depth = 0").all("a") as PlanRow[])
       .map((r) => r.detail).join("\n");
     assert.match(plan, /COVERING INDEX/, plan);

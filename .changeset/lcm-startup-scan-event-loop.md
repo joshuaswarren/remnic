@@ -8,6 +8,8 @@
 "@remnic/plugin-openclaw": patch
 ---
 
+Stability: stable
+
 perf(lcm): stop the restart scan and the roll-up from freezing the event loop on large archives
 
 LCM runs synchronous SQLite on the main thread. On a 24 GB archive (9.6M messages, 1.5M summary nodes) the
