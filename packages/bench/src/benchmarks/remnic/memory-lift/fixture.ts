@@ -31,9 +31,7 @@ export async function buildCorpus(storage: StorageManager): Promise<Map<string, 
     const envelope = composeMemoryEnvelope({ content: body, category: "fact" }, { source });
     const { id } = await storage.writeSealedMemory(
       envelope,
-      retired
-        ? { validAt: "2025-01-01T00:00:00.000Z", invalidAt: change, status: "superseded" }
-        : { validAt: change },
+      retired ? { invalidAt: change, status: "superseded" as const } : undefined,
     );
     const page = await storage.getMemoryById(id);
     if (!page || page.frontmatter.source !== source) throw new Error(`Unattributed corpus page: ${id}`);
