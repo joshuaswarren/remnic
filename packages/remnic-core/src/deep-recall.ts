@@ -438,6 +438,11 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
     if (onlyIfChanged && !hasSnapshotChanged(snapshot)) return;
     levelSnapshots.push(snapshot);
   };
+  const pruneUnhydrated = (): void => {
+    for (const memoryId of [...workingSet.keys()]) {
+      if (!contentCache.has(memoryId)) workingSet.delete(memoryId);
+    }
+  };
   const contentCache = new Map<string, string>();
   const contentFor = (memoryId: string): string => contentCache.get(memoryId) ?? "";
   const workingSet = new Map<string, WorkingEntry>();
@@ -490,6 +495,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
     } catch (err) {
       if (isAbortError(err)) throw err;
       if (!(err instanceof DeepRecallDeadlineExceeded)) throw err;
+      pruneUnhydrated();
       if (workingSet.size > 0) captureLevel(true);
       exhaustedDetail = "total timeout reached loading the graph or hydrating seeds";
     }
@@ -632,6 +638,7 @@ export async function runBudgetedDeepRecall(deps: DeepRecallDeps, query: string)
     // A dependency call inside a step outran the shared deadline: the per-step
     // timeout is not the wall clock, so record exhaustion and keep the partial
     // working set. durationMs spans the whole invocation.
+    pruneUnhydrated();
     if (workingSet.size > 0) captureLevel(true);
     pushStep(step, "BUDGET_EXHAUSTED", "total timeout reached mid-step", startedMs);
   }

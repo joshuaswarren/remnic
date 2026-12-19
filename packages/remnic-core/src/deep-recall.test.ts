@@ -498,6 +498,10 @@ test("deep recall in TTC mode preserves readout ranking and drops stale seeds wh
     !result.entries.some((entry) => entry.memoryId === "mem-stale"),
     "stale seeds dropped before the timeout stay excluded",
   );
+  assert.ok(
+    !result.entries.some((entry) => entry.memoryId === "mem-b"),
+    "unhydrated seeds whose active state was never checked are dropped on timeout",
+  );
   assert.equal(
     result.entries[0]?.memoryId,
     "mem-z",
