@@ -1,7 +1,7 @@
 /**
  * Recall state views (issue #1952).
  *
- * Config key: `recallStateViews` (default false). When false, annotateStateView
+ * Config key: `recallStateViews` (default true). When false, annotateStateView
  * is identity: same array reference, no `stateLabel`. config.ts is at its
  * fileSizeGrandfather ceiling, so parseConfig wiring waits for a later PR.
  * Call `parseRecallStateViews` at the recall seam when that lands.
@@ -45,7 +45,7 @@ export interface StateViewResult {
   stateLabel?: StateLabel;
 }
 
-export const DEFAULT_RECALL_STATE_VIEWS = false;
+export const DEFAULT_RECALL_STATE_VIEWS = true;
 
 const CHANGE_WORDS = ["switch", "switches", "switched", "switching", "change", "changes", "changed", "changing"];
 
@@ -60,7 +60,7 @@ const CHANGE_WORD_RE = new RegExp(`\\b(?:${CHANGE_WORDS.join("|")})\\b`);
 const EVENT_POINTER_RE = /\b(?:before|after)\s+(?:the|a|an|this|that|these|those)\b/;
 
 export function parseRecallStateViews(raw: unknown): boolean {
-  return coerceBooleanLike(raw, "recallStateViews") === true;
+  return coerceBooleanLike(raw, "recallStateViews") ?? DEFAULT_RECALL_STATE_VIEWS;
 }
 
 export function isChangeOrientedQuery(query: string): boolean {

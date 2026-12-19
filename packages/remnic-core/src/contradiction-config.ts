@@ -30,7 +30,7 @@ export interface ContradictionLocalizationConfig {
 export function parseContradictionScanConfig(raw: unknown): ContradictionScanConfig {
   if (!raw || typeof raw !== "object") {
     return {
-      enabled: false,
+      enabled: true,
       similarityFloor: 0.82,
       topicOverlapFloor: 0.4,
       maxPairsPerRun: 500,
@@ -44,7 +44,7 @@ export function parseContradictionScanConfig(raw: unknown): ContradictionScanCon
   const maxPairs = coerceNumber(src.maxPairsPerRun) ?? 500;
   const cooldown = coerceNumber(src.cooldownDays) ?? 14;
   return {
-    enabled: coerceBool(src.enabled) === true,
+    enabled: coerceBool(src.enabled) ?? true,
     similarityFloor: Math.min(1, Math.max(0, simFloor)),
     topicOverlapFloor: Math.min(1, Math.max(0, topicFloor)),
     maxPairsPerRun: Math.max(1, maxPairs),

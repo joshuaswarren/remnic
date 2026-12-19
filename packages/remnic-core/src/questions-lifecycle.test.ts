@@ -32,10 +32,10 @@ function question(id: string, text: string, over: Partial<LifecycleQuestion> = {
 
 test("config: defaults, zero values, string forms, and rejects bad values", () => {
   assert.deepEqual(parseQuestionLifecycleConfig({}), {
-    enabled: false,
+    enabled: true,
     maxOpen: 50,
     maxAgeDays: 30,
-    surfaceLimit: 5,
+    surfaceLimit: 3,
   });
   const zero = parseQuestionLifecycleConfig({ enabled: "true", maxOpen: 0, maxAgeDays: "0", surfaceLimit: 0 });
   assert.deepEqual(zero, { enabled: true, maxOpen: 0, maxAgeDays: 0, surfaceLimit: 0 });
