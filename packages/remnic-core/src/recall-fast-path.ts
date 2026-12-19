@@ -111,6 +111,19 @@ export function refreshRecallResponseForCacheHit(
   return result;
 }
 
+/**
+ * Whether a completed recall may populate the HTTP fast-path cache (#14083).
+ * Hard failures thrown before a 200 are never stored (see access-http tests).
+ * Marked degradations are stable for identical envelopes within TTL — without
+ * this, QMD deadline_exceeded probes re-pay the full pipeline every time (#3836).
+ */
+export function recallFastPathResultIsCacheable(result: EngramAccessRecallResponse): boolean {
+  if (result.retrievalFailure === undefined) return true;
+  const { reason, detail } = result.retrievalFailure;
+  if (reason !== "backend_unavailable") return false;
+  return /deadline_exceeded|daemon_timeout|timeout/i.test(detail ?? "");
+}
+
 /** Fast path when eligible; otherwise `result` from `runRecall` only. */
 export async function recallWithOptionalFastPath(options: {
   recallFastPath: RecallFastPath;
@@ -148,7 +161,7 @@ export async function recallWithOptionalFastPath(options: {
     return { hit: true, result };
   }
   const result = await options.runRecall();
-  if (result.retrievalFailure === undefined) {
+  if (recallFastPathResultIsCacheable(result)) {
     options.recallFastPath.storeIfCurrent(fastTurn.key, result, fastTurn.generation);
   }
   return { hit: false, result };

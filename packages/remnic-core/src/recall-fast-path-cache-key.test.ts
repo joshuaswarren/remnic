@@ -1,7 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildRecallFastPathCacheKey, recallEnvelopeForCacheKey } from "./recall-fast-path.js";
+import {
+  buildRecallFastPathCacheKey,
+  recallEnvelopeForCacheKey,
+  recallFastPathResultIsCacheable,
+} from "./recall-fast-path.js";
+import type { EngramAccessRecallResponse } from "./access-service.js";
+
+test("#3836: deadline degradation is fast-path cacheable", () => {
+  const degraded = {
+    retrievalFailure: {
+      reason: "backend_unavailable" as const,
+      detail: "qmd:deadline_exceeded (hot qmd enrichment abandoned)",
+    },
+  } satisfies Pick<EngramAccessRecallResponse, "retrievalFailure">;
+  assert.equal(recallFastPathResultIsCacheable(degraded as EngramAccessRecallResponse), true);
+  assert.equal(
+    recallFastPathResultIsCacheable({
+      ...degraded,
+      retrievalFailure: { reason: "backend_unavailable", detail: "qmd:search_error (corrupt index)" },
+    } as EngramAccessRecallResponse),
+    false,
+  );
+});
 
 test("#3836: recall cache key ignores sessionKey for chunk recalls without codingContext", () => {
   const base = {
