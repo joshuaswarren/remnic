@@ -1720,6 +1720,7 @@
     "recallPlannerTelemetryEnabled.trim",
     "recallPlannerUseResponsesApi.trim",
     "recallProfileMaxRatio.trim",
+    "recallQmdFetchDeadlineMs.trim",
     "recallReasoningTraceBoostEnabled.trim",
     "recallRecognitionTier.trim",
     "recallSingleFlightEnabled.trim",
