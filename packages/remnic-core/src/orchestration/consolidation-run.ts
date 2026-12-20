@@ -877,10 +877,24 @@ export class ConsolidationRunCoordinator {
               `[semantic-consolidation] post-run telemetry refresh failed (non-fatal): ${err}`,
             );
           }
+          let dreamWeeklyNotes = "";
+          try {
+            const { runWeeklyDreamMissingLinkSynthesis } = await import(
+              "../maintenance/dream-weekly-synthesis.js"
+            );
+            const dreamWeekly = await runWeeklyDreamMissingLinkSynthesis(config.memoryDir);
+            if (dreamWeekly.missingLinks.length > 0) {
+              dreamWeeklyNotes = `; dream weekly synthesis flagged ${dreamWeekly.missingLinks.length} cross-domain missing link(s)`;
+            }
+          } catch (dreamWeeklyErr) {
+            log.debug(
+              `[dream-weekly-synthesis] REM hook failed (non-fatal): ${dreamWeeklyErr}`,
+            );
+          }
           await this.recordScheduledDreamsPhaseRun(
             "rem",
             remItemsProcessed,
-            `scheduled REM consolidation found ${semResult.clustersFound} clusters`,
+            `scheduled REM consolidation found ${semResult.clustersFound} clusters${dreamWeeklyNotes}`,
             {
               startedAt: remStartedAt,
               completedAt: new Date().toISOString(),
