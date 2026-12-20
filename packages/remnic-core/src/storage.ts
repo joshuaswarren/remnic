@@ -5378,16 +5378,16 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
 
     const fileContent = `${serializeFrontmatter(this.withOkfType(updated))}\n\n${memory.content}\n`;
-    let existedBeforeWrite = existsSync(memory.path); // absent file + same id = restored path
+    let existedBeforeWrite = existsSync(memory.path), lockedId: string | undefined; // absent file + same id = restored path
     await this.writeTombstoneBlockedFrontmatter(memory, fileContent, updated, async () => {
       this.invalidateAllMemoriesCache();
       // Rebuild the blocked index from the post-write cold-tier cache.
       if (memory.path.includes(`${path.sep}cold${path.sep}`)) {
         this.invalidateColdMemoriesCache();
       }
-    }, (current) => { existedBeforeWrite = current !== null; });
-    // A re-key, or a write restoring a deleted path, changes which IDs resolve where.
-    if (updated.id !== memory.frontmatter.id || !existedBeforeWrite) bumpCorpusMembershipVersion(this.baseDir);
+    }, (current) => { existedBeforeWrite = current !== null; lockedId = current?.frontmatter.id; });
+    // Re-key/restore moves membership; compare the locked on-disk id, not the caller's stale copy.
+    if (updated.id !== lockedId || !existedBeforeWrite) bumpCorpusMembershipVersion(this.baseDir);
     const rawMergedRef = typeof patch.entityRef === "string" ? patch.entityRef : memory.frontmatter.entityRef;
     if (refIds && typeof rawMergedRef === "string") {
       await this.entityRefRepair.repair(memory.path, updated, rawMergedRef, refIds, memory.content, {
@@ -6895,8 +6895,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         }
         // Keep the version-keyed hot-memories cache coherent with the new chunk
         // file (issue #1902) — same single-file patch path writeMemory uses.
-        const chunkScope = priorChunk?.frontmatter.id === fm.id ? "memory-mutate" : "memory-create";
-        await this.patchHotMemoriesCache({ addedPath: filePath }, chunkScope);
+        if (priorChunk && priorChunk.frontmatter.id !== fm.id) bumpCorpusMembershipVersion(this.baseDir);
+        await this.patchHotMemoriesCache({ addedPath: filePath }, priorChunk ? "memory-mutate" : "memory-create");
         log.debug(`wrote chunk ${id} (${chunkIndex + 1}/${chunkTotal}) to ${filePath}`);
       }
     );

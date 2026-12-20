@@ -22,6 +22,7 @@ import {
   getCorpusMembershipVersionKey,
 } from "../projected-path-cache.js";
 import { resetStaticCaches } from "./harness.js";
+import { getCachedQmdSearch, setCachedQmdSearch } from "../memory-cache.js";
 
 test("cache-coherence: write via instance A, read via fresh instance B → B sees the write", async () => {
   const { mkdtemp, rm } = await import("node:fs/promises");
@@ -1161,6 +1162,90 @@ test("writeMemoryFrontmatter bumps membership when it recreates a deleted file",
     await rm(memory.path);
     assert.equal(await storage.writeMemoryFrontmatter(memory, { confidence: 0.9 }), true);
     assert.equal(getCorpusMembershipVersion(dir), afterCreate + 1, "restoring a deleted file is a membership change");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("writeMemoryFrontmatter bumps membership when a stale caller writes back a re-keyed id", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-frontmatter-stale-id-"));
+  try {
+    resetStaticCaches();
+    const caller = new StorageManager(dir);
+    const rekeyer = new StorageManager(dir);
+    await caller.ensureDirectories();
+    const written = await caller.writeMemory("fact", "stale copy fact", { source: "test" });
+    const staleCopy = await caller.getMemoryById(written.id);
+    assert.ok(staleCopy);
+
+    // A second writer re-keys the path to a new frontmatter id before the stale caller writes.
+    const onDisk = await rekeyer.getMemoryById(written.id);
+    assert.ok(onDisk);
+    assert.equal(await rekeyer.writeMemoryFrontmatter(onDisk, { id: "stale-rekeyed-id" }), true);
+    const afterRekey = getCorpusMembershipVersion(dir);
+
+    // The stale caller's copy still carries the old id, so it writes that id back onto the path.
+    assert.equal(await caller.writeMemoryFrontmatter(staleCopy, { confidence: 0.5 }), true);
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      afterRekey + 1,
+      "writing back a stale id over a re-keyed path is a membership change"
+    );
+
+    // Now the on-disk id matches the caller's copy again: a same-id edit stays neutral.
+    const afterRestore = getCorpusMembershipVersion(dir);
+    assert.equal(await caller.writeMemoryFrontmatter(staleCopy, { confidence: 0.6 }), true);
+    assert.equal(getCorpusMembershipVersion(dir), afterRestore, "a same-id edit after the restore stays neutral");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("overwriting an existing chunk with a changed id bumps membership; same id stays neutral", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-chunk-rekey-membership-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const initial = getCorpusMembershipVersion(dir);
+    const chunkId = await storage.writeChunk("chunk-overwrite-parent", 0, 1, "fact", "first chunk body", {
+      source: "test",
+    });
+    assert.equal(getCorpusMembershipVersion(dir), initial + 1, "a new chunk file is a membership change");
+    const chunk = await storage.getMemoryById(chunkId);
+    assert.ok(chunk);
+    await storage.writeMemoryFrontmatter(chunk, { id: "chunk-rekeyed-id" });
+    const rekeyed = await storage.getMemoryById("chunk-rekeyed-id");
+    assert.ok(rekeyed);
+    assert.equal(rekeyed.frontmatter.id, "chunk-rekeyed-id");
+
+    // Seed a QMD result-cache entry; an existing-file overwrite is a mutation scope and must evict it.
+    setCachedQmdSearch("chunk-overwrite-probe", [{ path: "stale.md" }]);
+    const beforeOverwrite = getCorpusMembershipVersion(dir);
+    await storage.writeChunk("chunk-overwrite-parent", 0, 1, "fact", "second chunk body", { source: "test" });
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      beforeOverwrite + 1,
+      "an overwrite that changes the existing chunk's frontmatter id bumps membership"
+    );
+    assert.equal(
+      getCachedQmdSearch("chunk-overwrite-probe"),
+      null,
+      "overwriting an existing chunk evicts QMD result caches"
+    );
+    const restored = await storage.getMemoryById(chunkId);
+    assert.ok(restored);
+    assert.equal(restored.frontmatter.id, chunkId, "the overwrite restores the deterministic chunk id");
+
+    const afterOverwrite = getCorpusMembershipVersion(dir);
+    await storage.writeChunk("chunk-overwrite-parent", 0, 1, "fact", "third chunk body", { source: "test" });
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      afterOverwrite,
+      "a same-id overwrite after the restore stays neutral"
+    );
   } finally {
     resetStaticCaches();
     await rm(dir, { recursive: true, force: true });
