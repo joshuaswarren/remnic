@@ -4825,7 +4825,7 @@ test("collectUnobservedBranchMessages yields on every-skipped scans too (review)
   assert.equal(unobserved.length, 0);
 });
 
-test("session_before_compact clears the identity cursor; the replay keys still dedupe the kept tail (review)", async (t) => {
+test("session_before_compact keeps the weak identity cursor; retained entries stay suppressed without a re-parse (review)", async (t) => {
   const originalFetch = globalThis.fetch;
   const observeBodies: Array<{ messages?: Array<{ content?: string }> }> = [];
   globalThis.fetch = async (input, init) => {
@@ -4885,12 +4885,68 @@ test("session_before_compact clears the identity cursor; the replay keys still d
   await emit("session_before_compact", { preparation: {} }, ctx);
   await emit("session_shutdown", {}, ctx);
 
-  // The cleared cursor cost a re-parse of the kept entries, but the replay
-  // keys still suppressed every delivered message — only the tail sent.
-  assert.ok(observedReads > readsAfterTurns, "identity coverage was dropped, forcing a re-parse");
+  // The weak-keyed cursor survives the hook: delivered objects keep O(1)
+  // identity coverage (no re-parse) and only the undelivered tail sends.
+  assert.equal(observedReads, readsAfterTurns, "identity coverage survived compaction prep — no re-parse");
   assert.equal(observeBodies.length, 1);
   const sentContents = (observeBodies[0].messages ?? []).map((m) => m.content);
   assert.deepEqual(sentContents, ["unseen"]);
+});
+
+test("session_before_compact with compaction disabled still protects a same-text undelivered entry (wB review)", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const observeBodies: Array<{ messages?: Array<{ content?: string }> }> = [];
+  globalThis.fetch = async (input, init) => {
+    if (String(input).endsWith("/engram/v1/observe")) {
+      observeBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const { pi, emit } = makePiHarness();
+  const extension = createRemnicPiExtension({
+    config: {
+      ...baseConfig(),
+      authToken: "test-token",
+      recallEnabled: false,
+      compactionEnabled: false,
+      mcpToolsEnabled: false,
+      statusEnabled: false,
+    },
+  });
+  // SAFETY: the harness implements the PiApi surface the extension uses.
+  await extension(pi as any);
+
+  // Branch [X, Y] carries identical user text. Only Y was delivered live, so
+  // Y holds the identity slot + the single replay credit. A before_compact
+  // hook that wiped the cursor would let X consume Y's credit and lose X.
+  const rawX = { role: "user", content: "same text" };
+  const rawY = { role: "user", content: "same text" };
+  const branch = [
+    { id: "x", message: rawX },
+    { id: "y", message: rawY },
+  ];
+  const ctx = {
+    cwd: "/tmp/remnic-pi",
+    sessionManager: {
+      getSessionId: () => "compact-lookalike-test",
+      getEntries: () => [],
+      getBranch: () => branch,
+    },
+  };
+
+  await emit("turn_end", { message: rawY }, ctx);
+  observeBodies.length = 0;
+
+  await emit("session_before_compact", { preparation: {} }, ctx);
+  await emit("session_shutdown", {}, ctx);
+
+  assert.equal(observeBodies.length, 1);
+  const sentContents = (observeBodies[0].messages ?? []).map((m) => m.content);
+  assert.deepEqual(sentContents, ["same text"], "the undelivered lookalike X sends; only the delivered Y is suppressed");
 });
 
 test("a replay credit recorded by a drain mid-scan does not suppress an earlier same-content entry (review cursor)", async () => {

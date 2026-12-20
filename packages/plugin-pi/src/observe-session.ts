@@ -32,7 +32,7 @@ export async function observeMessagesForSession(
   sessionStates?: Map<string, PiSessionState>,
   // Records the raw objects the branch itself holds so a later scan can match
   // them by identity; callers passing enriched copies must leave this unset.
-  liveObservedRawMessages?: Map<object, RawObservation>,
+  liveObservedRawMessages?: WeakMap<object, RawObservation>,
 ): Promise<void> {
   const messages: ObserveMessage[] = [];
   const messageHashes: Array<string | null> = [];

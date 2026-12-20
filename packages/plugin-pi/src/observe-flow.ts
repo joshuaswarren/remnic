@@ -52,18 +52,20 @@ export const OBSERVE_SYNC_BUDGET_MS = 5;
 export type RawObservation = { count: number; replayKey?: string };
 
 export function rememberLiveObservedRawMessage(
-  liveObservedRawMessages: Map<object, RawObservation>,
+  liveObservedRawMessages: WeakMap<object, RawObservation>,
   raw: any,
   replayKey?: string,
 ): void {
-  // Uncapped on purpose: keys are the same message objects pi's branch already
-  // retains, so the map adds no object retention of its own (#14859 review).
+  // Uncapped and weak-keyed on purpose: keys are the same message objects
+  // pi's branch already retains, so the map adds no object retention of its
+  // own — dropped objects release their slots without a manual purge.
+  if (!(raw instanceof Object)) return;
   const existing = liveObservedRawMessages.get(raw);
   liveObservedRawMessages.set(raw, { count: (existing?.count ?? 0) + 1, replayKey });
 }
 
 function consumeLiveObservedRawMessage(
-  liveObservedRawMessages: Map<object, RawObservation> | undefined,
+  liveObservedRawMessages: WeakMap<object, RawObservation> | undefined,
   raw: any,
 ): RawObservation | false {
   if (liveObservedRawMessages === undefined) return false;
@@ -107,7 +109,7 @@ export type CollectUnobservedBranchOptions = {
   /** Enriches a branch entry into the raw message sent to observe (entry identity copy). */
   enrich: (entry: any) => any;
   liveObservedReplayKeys: Map<string, number>;
-  liveObservedRawMessages?: Map<object, RawObservation>;
+  liveObservedRawMessages?: WeakMap<object, RawObservation>;
   syncBudgetMs?: number;
 };
 

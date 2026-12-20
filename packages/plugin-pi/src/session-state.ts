@@ -12,8 +12,10 @@ export type PiSessionState = {
   /** Delta cursor for the shutdown branch replay (#14859): raw message objects
    *  already delivered by live observes, each carrying the replay key its
    *  delivery recorded — an identity consume spends the key too, so one live
-   *  observation suppresses exactly one branch entry. */
-  liveObservedRawMessages: Map<object, RawObservation>;
+   *  observation suppresses exactly one branch entry. Weak keys: objects the
+   *  branch drops (e.g. across compaction) release themselves, while entries
+   *  the branch retains keep their identity coverage — no manual purge. */
+  liveObservedRawMessages: WeakMap<object, RawObservation>;
   /** Cached recall context — populated from the first context event's user prompt,
    *  reused byte-identically across subsequent turns for KV cache prefix stability. */
   cachedContext: string | null;
