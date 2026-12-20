@@ -110,6 +110,6 @@ export function registerSecurityCommands(
         console.log(JSON.stringify(report, null, 2));
         return;
       }
-      console.log(formatUntrustedSourceQuarantineReport(report));
+      console.log(formatUntrustedSourceQuarantineReport(report, "heal"));
     });
 }

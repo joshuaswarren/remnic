@@ -43,14 +43,29 @@ export function parseOriginClass(value: unknown): OriginClass {
   return "unknown";
 }
 
+/** Fold an importer/connector label into a suffix parseOriginClass accepts. */
+function sanitizeOriginSuffix(label: string): string | null {
+  const slug = label.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, MAX_ORIGIN_SUFFIX_LENGTH);
+  return slug.length > 0 ? slug : null;
+}
+
 /** Classify a write origin. Import and connector identity outrank turn role. */
 export function classifyOrigin(input: {
   turnRole?: "user" | "assistant" | "tool" | string;
   connectorId?: string;
   importAdapter?: string;
 }): OriginClass {
-  if (input.importAdapter) return `import:${input.importAdapter}`;
-  if (input.connectorId) return `connector:${input.connectorId}`;
+  // Sanitize labels so a value like "Team Notes" stores as `import:Team-Notes`
+  // instead of being rewritten to `unknown` by parseOriginClass downstream —
+  // otherwise import provenance silently loses its `import:*` classification.
+  if (input.importAdapter) {
+    const suffix = sanitizeOriginSuffix(input.importAdapter);
+    if (suffix) return `import:${suffix}`;
+  }
+  if (input.connectorId) {
+    const suffix = sanitizeOriginSuffix(input.connectorId);
+    if (suffix) return `connector:${suffix}`;
+  }
   if (input.turnRole === "user" || input.turnRole === "assistant") return input.turnRole;
   if (input.turnRole === "tool") return "tool_output";
   return "unknown";

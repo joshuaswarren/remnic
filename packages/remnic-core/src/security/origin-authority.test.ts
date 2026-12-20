@@ -41,6 +41,17 @@ test("classifyOrigin applies import, connector, then turn-role precedence", () =
   assert.equal(classifyOrigin({ turnRole: "system" }), "unknown");
 });
 
+test("classifyOrigin sanitizes import and connector labels into parseable suffixes", () => {
+  // A label with characters outside [A-Za-z0-9._-] must not degrade to
+  // `unknown` downstream — it keeps its import:/connector: classification.
+  assert.equal(classifyOrigin({ importAdapter: "Team Notes" }), "import:Team-Notes");
+  assert.equal(classifyOrigin({ connectorId: "my calendar!" }), "connector:my-calendar");
+  assert.equal(parseOriginClass(classifyOrigin({ importAdapter: "Team Notes" })), "import:Team-Notes");
+  // A label with no usable characters falls through instead of minting a
+  // meaningless origin.
+  assert.equal(classifyOrigin({ importAdapter: "!!!", turnRole: "user" }), "user");
+});
+
 test("isUntrustedOrigin supports exact and connector/import wildcard patterns", () => {
   assert.equal(isUntrustedOrigin("tool_output", DEFAULT_UNTRUSTED_ORIGINS), true);
   assert.equal(isUntrustedOrigin("import:json", DEFAULT_UNTRUSTED_ORIGINS), true);

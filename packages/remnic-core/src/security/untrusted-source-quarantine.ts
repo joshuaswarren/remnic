@@ -213,9 +213,10 @@ export async function healUntrustedSourceQuarantine(options: {
     }
   }
 
+  const activeCount = all.filter((memory) => isActive(memory, options.memoryDir)).length;
   return {
     scannedMemories: all.length,
-    activeMemories: all.length - candidates.length,
+    activeMemories: activeCount,
     untrustedMatches: candidates.length,
     matches: candidates.map((memory) => ({
       memoryId: memory.frontmatter.id,
@@ -229,11 +230,17 @@ export async function healUntrustedSourceQuarantine(options: {
   };
 }
 
-export function formatUntrustedSourceQuarantineReport(report: UntrustedSourceQuarantineReport): string {
+export function formatUntrustedSourceQuarantineReport(
+  report: UntrustedSourceQuarantineReport,
+  operation: "quarantine" | "heal" = "quarantine"
+): string {
+  const verb = operation === "heal" ? "heal" : "quarantine";
   const lines = [
-    report.dryRun ? "Untrusted-source quarantine scan (dry run)" : "Untrusted-source quarantine applied",
+    report.dryRun
+      ? `Untrusted-source ${verb} scan (dry run)`
+      : `Untrusted-source ${verb} applied`,
     `Scanned: ${report.scannedMemories} total, ${report.activeMemories} active`,
-    `Untrusted-source matches: ${report.untrustedMatches}`,
+    `${operation === "heal" ? "Sweep-tagged quarantine candidates" : "Untrusted-source matches"}: ${report.untrustedMatches}`,
     `Quarantined: ${report.quarantinedMemoryIds.length}`,
     `Healed: ${report.healedMemoryIds.length}`,
     "",
@@ -254,7 +261,12 @@ export function formatUntrustedSourceQuarantineReport(report: UntrustedSourceQua
     }
   }
   if (report.dryRun && report.untrustedMatches > 0) {
-    lines.push("", "Dry run only — re-run with --write to quarantine these memories.");
+    lines.push(
+      "",
+      operation === "heal"
+        ? "Dry run only — re-run with --write to restore these memories to active."
+        : "Dry run only — re-run with --write to quarantine these memories."
+    );
   }
   return lines.join("\n");
 }
