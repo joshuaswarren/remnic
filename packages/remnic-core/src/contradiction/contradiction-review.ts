@@ -793,12 +793,21 @@ export async function listPairsAsync(
   };
 
   const scanPromise = (async (): Promise<ContradictionPair[]> => {
+    let realReviewDir: string;
     let dirHandle: fs.Dir | null = null;
     try {
-      dirHandle = await fs.promises.opendir(dir);
+      const realMemoryDir = await fs.promises.realpath(memoryDir);
+      const expectedReviewDir = path.resolve(reviewDir(realMemoryDir));
+      const dirSt = await fs.promises.lstat(expectedReviewDir);
+      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return [];
+      realReviewDir = await fs.promises.realpath(expectedReviewDir);
+      if (realReviewDir !== expectedReviewDir) return [];
+      dirHandle = await fs.promises.opendir(realReviewDir);
     } catch {
       return [];
     }
+    const reviewPrefix = realReviewDir.endsWith(path.sep) ? realReviewDir : `${realReviewDir}${path.sep}`;
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
 
     let seenEntries = 0;
     try {
@@ -809,13 +818,33 @@ export async function listPairsAsync(
           await yieldToEventLoop();
           if (scan.abandoned) break;
         }
+        if (dirent.isSymbolicLink() || !dirent.isFile()) continue;
         const entry = dirent.name;
         if (!entry.endsWith(".json")) continue;
         try {
-          const filePath = path.join(dir, entry);
-          if (!isSafeReviewJsonFile(memoryDir, filePath)) continue;
-          const raw = await fs.promises.readFile(filePath, "utf-8");
-          if (scan.abandoned) break;
+          const filePath = path.join(realReviewDir, entry);
+          if (!filePath.startsWith(reviewPrefix)) continue;
+          const fh = await fs.promises.open(filePath, openFlags);
+          let raw = "";
+          try {
+            const openedStat = await fh.stat();
+            if (!openedStat.isFile()) continue;
+            const realOpened = await fs.promises.realpath(filePath);
+            if (!realOpened.startsWith(reviewPrefix)) continue;
+            const verifiedStat = await fs.promises.lstat(realOpened);
+            if (
+              verifiedStat.isSymbolicLink() ||
+              !verifiedStat.isFile() ||
+              verifiedStat.dev !== openedStat.dev ||
+              verifiedStat.ino !== openedStat.ino
+            ) {
+              continue;
+            }
+            raw = await fh.readFile({ encoding: "utf-8" });
+          } finally {
+            await fh.close();
+          }
+          if (scan.abandoned || !raw) break;
           const pair: ContradictionPair = JSON.parse(raw);
           if (!pair || !Array.isArray(pair.memoryIds)) continue;
           rawPairs.push(pair);
