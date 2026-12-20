@@ -1290,7 +1290,7 @@ Run `remnic security audit-memory` to inspect stored memories for origin gaps, a
 Two companion commands operate on the same origin metadata:
 
 - `remnic security quarantine-untrusted` sweeps stored memories whose `origin` class is untrusted — by default `tool_output`, `connector:*`, and `import:*` (explicit `unknown` origins are not selected). `--include-unknown` widens the sweep to every row that parses as `unknown`: explicit `unknown` values, missing origins, and malformed origins that normalize to `unknown`. Dry-run by default; pass `--write` to apply and `--json` for machine-readable output.
-- `remnic security heal-untrusted-quarantine` restores memories the sweep quarantined — only rows carrying the sweep's quarantine marker are eligible, so memories quarantined by other paths are never silently restored. Dry-run by default; pass `--write` to apply and `--ids <csv>` to heal a subset.
+- `remnic security heal-untrusted-quarantine` restores memories the sweep quarantined — only rows carrying the sweep's quarantine marker are eligible, so memories quarantined by other paths are never silently restored. When origin authority is enabled, a tagged row whose origin the active recall `untrustedOrigins` list does not fence stays quarantined and is reported as skipped — heal never restores a row that would re-enter recall unfenced. Dry-run by default; pass `--write` to apply and `--ids <csv>` to heal a subset.
 
 ## v3.0 Namespaces
 

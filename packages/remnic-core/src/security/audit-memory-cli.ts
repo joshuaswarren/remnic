@@ -104,6 +104,12 @@ export function registerSecurityCommands(
         memoryDir: orchestrator.config.memoryDir,
         storage: orchestrator.storage,
         memoryIds: ids,
+        // Heal only restores rows the active recall fence still covers, so a
+        // healed memory re-enters recall fenced — never promoted to trusted.
+        recallFence: {
+          enabled: orchestrator.config.originAuthorityEnabled,
+          untrustedOrigins: orchestrator.config.untrustedOrigins,
+        },
         write: options.write === true,
       });
       if (options.json === true) {

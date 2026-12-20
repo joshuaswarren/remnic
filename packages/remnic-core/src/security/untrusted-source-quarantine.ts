@@ -14,6 +14,13 @@
  * Heal is deliberately narrow: it restores `status: active` and removes the
  * sweep tag, but leaves `origin` untouched, so a healed memory re-enters
  * recall still fenced as untrusted data — never promoted to user authority.
+ * To keep that promise, heal only restores rows the ACTIVE recall fence
+ * still treats as untrusted: callers pass the resolved
+ * `{ originAuthorityEnabled, untrustedOrigins }` recall configuration, and a
+ * tagged row whose origin the recall list does not cover stays quarantined
+ * (reported under `skippedUnfencedMemoryIds`). When origin authority is
+ * disabled recall fences nothing, so heal restores normally — a healed row
+ * is then treated exactly like every other active memory.
  */
 
 import { inferMemoryStatus, isArchivedMemoryPath, toMemoryPathRel } from "../memory-lifecycle-ledger-utils.js";
@@ -62,6 +69,8 @@ export interface UntrustedSourceQuarantineReport {
   matches: UntrustedSourceQuarantineMatch[];
   quarantinedMemoryIds: string[];
   healedMemoryIds: string[];
+  /** Heal-only: tagged rows left quarantined because recall would not fence them. */
+  skippedUnfencedMemoryIds: string[];
   dryRun: boolean;
 }
 
@@ -162,8 +171,16 @@ export async function sweepUntrustedSourceMemories(options: {
     matches,
     quarantinedMemoryIds,
     healedMemoryIds: [],
+    skippedUnfencedMemoryIds: [],
     dryRun: options.write !== true,
   };
+}
+
+export interface UntrustedSourceHealRecallFence {
+  /** Resolved `originAuthorityEnabled` — when false recall fences nothing. */
+  enabled: boolean;
+  /** Resolved recall `untrustedOrigins` patterns (exact or `prefix:*`). */
+  untrustedOrigins: readonly string[];
 }
 
 /**
@@ -171,21 +188,39 @@ export async function sweepUntrustedSourceMemories(options: {
  * UNTRUSTED_SOURCE_QUARANTINE_TAG and still `status: quarantined` are
  * eligible — operator-quarantined or injection-screen rows are untouched.
  * `memoryIds` optionally narrows the heal to a subset.
+ *
+ * `recallFence` is the resolved recall fence configuration. With authority
+ * enabled, a tagged row whose origin the recall `untrustedOrigins` list does
+ * not cover is NOT restored — it would re-enter recall unfenced, breaking
+ * the quarantine promise — and is reported under
+ * `skippedUnfencedMemoryIds`. With authority disabled recall fences no
+ * origin, so every tagged row restores.
  */
 export async function healUntrustedSourceQuarantine(options: {
   memoryDir: string;
   storage: UntrustedSourceQuarantineStorage;
   memoryIds?: readonly string[];
+  recallFence: UntrustedSourceHealRecallFence;
   write?: boolean;
   now?: Date;
 }): Promise<UntrustedSourceQuarantineReport> {
   const wanted = options.memoryIds ? new Set(options.memoryIds) : null;
   const all = await readAll(options.storage);
-  const candidates = all.filter((memory) => {
+  const tagged = all.filter((memory) => {
     if (wanted && !wanted.has(memory.frontmatter.id)) return false;
     if (memory.frontmatter.status !== "quarantined") return false;
     return (memory.frontmatter.tags ?? []).includes(UNTRUSTED_SOURCE_QUARANTINE_TAG);
   });
+  const fence = options.recallFence;
+  const restorable = fence.enabled
+    ? tagged.filter((memory) =>
+        isUntrustedOrigin(parseOriginClass(memory.frontmatter.origin), fence.untrustedOrigins))
+    : tagged;
+  const restorableSet = new Set(restorable);
+  const skippedUnfencedMemoryIds = tagged
+    .filter((memory) => !restorableSet.has(memory))
+    .map((memory) => memory.frontmatter.id);
+  const candidates = restorable;
 
   const healedMemoryIds: string[] = [];
   if (options.write === true) {
@@ -226,6 +261,7 @@ export async function healUntrustedSourceQuarantine(options: {
     })),
     quarantinedMemoryIds: [],
     healedMemoryIds,
+    skippedUnfencedMemoryIds,
     dryRun: options.write !== true,
   };
 }
@@ -243,9 +279,11 @@ export function formatUntrustedSourceQuarantineReport(
     `${operation === "heal" ? "Sweep-tagged quarantine candidates" : "Untrusted-source matches"}: ${report.untrustedMatches}`,
     `Quarantined: ${report.quarantinedMemoryIds.length}`,
     `Healed: ${report.healedMemoryIds.length}`,
-    "",
-    "MEMORY ID                 ORIGIN                SOURCE               PATH",
   ];
+  if (operation === "heal" && report.skippedUnfencedMemoryIds.length > 0) {
+    lines.push(`Skipped (origin not fenced at recall): ${report.skippedUnfencedMemoryIds.length}`);
+  }
+  lines.push("", "MEMORY ID                 ORIGIN                SOURCE               PATH");
   if (report.matches.length === 0) {
     lines.push("(none)");
   } else {

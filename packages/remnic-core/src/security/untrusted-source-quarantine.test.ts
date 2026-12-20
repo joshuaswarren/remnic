@@ -14,6 +14,9 @@ import {
   sweepUntrustedSourceMemories,
 } from "./untrusted-source-quarantine.js";
 
+// Authority disabled: recall fences nothing, so heal restores every tagged row.
+const NO_FENCE = { enabled: false, untrustedOrigins: [] as const };
+
 type MemoryOptions = {
   origin?: string;
   status?: MemoryStatus;
@@ -206,12 +209,14 @@ test("heal restores only sweep-tagged quarantined rows and keeps origin provenan
     const dry = await healUntrustedSourceQuarantine({
       memoryDir: root,
       storage: memoryStorage(memories),
+      recallFence: NO_FENCE,
     });
     assert.equal(dry.untrustedMatches, 1);
     assert.equal(dry.healedMemoryIds.length, 0);
     const report = await healUntrustedSourceQuarantine({
       memoryDir: root,
       storage: memoryStorage(memories),
+      recallFence: NO_FENCE,
       write: true,
       now: new Date("2026-12-20T14:00:00.000Z"),
     });
@@ -246,6 +251,7 @@ test("heal --ids narrows restoration to the named memories", async () => {
       memoryDir: root,
       storage: memoryStorage(memories),
       memoryIds: ["swept-a"],
+      recallFence: NO_FENCE,
       write: true,
     });
     assert.deepEqual(report.healedMemoryIds, ["swept-a"]);
@@ -282,6 +288,7 @@ test("sweep + heal round-trip through real StorageManager frontmatter serializat
     const heal = await healUntrustedSourceQuarantine({
       memoryDir: root,
       storage,
+      recallFence: NO_FENCE,
       write: true,
     });
     assert.deepEqual(heal.healedMemoryIds, ["invoice-import"]);
@@ -290,6 +297,60 @@ test("sweep + heal round-trip through real StorageManager frontmatter serializat
     assert.equal(restored.frontmatter.status, "active");
     assert.equal(restored.frontmatter.origin, "import:invoices");
     assert.ok(!(restored.frontmatter.tags ?? []).includes(UNTRUSTED_SOURCE_QUARANTINE_TAG));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("heal skips tagged rows the active recall fence does not cover", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "remnic-uq-heal-fence-"));
+  try {
+    const memories = [
+      makeMemory(root, "fenced-import", {
+        origin: "import:invoices",
+        status: "quarantined",
+        tags: [UNTRUSTED_SOURCE_QUARANTINE_TAG],
+      }),
+      makeMemory(root, "unfenced-connector", {
+        origin: "connector:calendar",
+        status: "quarantined",
+        tags: [UNTRUSTED_SOURCE_QUARANTINE_TAG],
+      }),
+    ];
+    // Recall default fence (DEFAULT_UNTRUSTED_ORIGINS) covers import:* but not connector:*.
+    const fence = { enabled: true, untrustedOrigins: ["tool_output", "import:*", "unknown"] };
+    const dry = await healUntrustedSourceQuarantine({
+      memoryDir: root,
+      storage: memoryStorage(memories),
+      recallFence: fence,
+    });
+    assert.deepEqual(dry.healedMemoryIds, []);
+    assert.deepEqual(dry.skippedUnfencedMemoryIds, ["unfenced-connector"]);
+    assert.deepEqual(dry.matches.map((match) => match.memoryId), ["fenced-import"]);
+
+    const report = await healUntrustedSourceQuarantine({
+      memoryDir: root,
+      storage: memoryStorage(memories),
+      recallFence: fence,
+      write: true,
+    });
+    assert.deepEqual(report.healedMemoryIds, ["fenced-import"]);
+    assert.deepEqual(report.skippedUnfencedMemoryIds, ["unfenced-connector"]);
+    assert.equal(memories[0].frontmatter.status, "active");
+    assert.equal(memories[0].frontmatter.origin, "import:invoices");
+    // The unfenced row stays quarantined with its tag — heal never promotes it.
+    assert.equal(memories[1].frontmatter.status, "quarantined");
+    assert.ok(memories[1].frontmatter.tags?.includes(UNTRUSTED_SOURCE_QUARANTINE_TAG));
+
+    // Widening the recall fence (e.g. a hardened defense mode) makes it restorable.
+    const widened = await healUntrustedSourceQuarantine({
+      memoryDir: root,
+      storage: memoryStorage(memories),
+      recallFence: { enabled: true, untrustedOrigins: ["tool_output", "connector:*", "import:*", "unknown"] },
+      write: true,
+    });
+    assert.deepEqual(widened.healedMemoryIds, ["unfenced-connector"]);
+    assert.equal(memories[1].frontmatter.status, "active");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
