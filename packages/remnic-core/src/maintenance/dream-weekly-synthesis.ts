@@ -109,10 +109,24 @@ export function detectCrossDomainMissingLinks(
   return out;
 }
 
+function namespaceSlugFromPath(normalized: string): string | undefined {
+  const fromRoot = normalized.startsWith("namespaces/") ? normalized : undefined;
+  const fromSegment = fromRoot ?? (() => {
+    const marker = "/namespaces/";
+    const idx = normalized.indexOf(marker);
+    return idx === -1 ? undefined : normalized.slice(idx + 1);
+  })();
+  if (!fromSegment?.startsWith("namespaces/")) return undefined;
+  const after = fromSegment.slice("namespaces/".length);
+  const slash = after.indexOf("/");
+  const slug = slash === -1 ? after : after.slice(0, slash);
+  return slug.length > 0 ? slug : undefined;
+}
+
 export function memoryPathDomain(relPath: string): string {
   const normalized = relPath.replace(/\\/g, "/");
-  const ns = normalized.match(/(?:^|\/)namespaces\/([^/]+)/);
-  if (ns?.[1]) return ns[1]!;
+  const ns = namespaceSlugFromPath(normalized);
+  if (ns) return ns;
   const segments = normalized.split("/").filter(Boolean);
   return segments[0] ?? "default";
 }
