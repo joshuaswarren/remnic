@@ -127,9 +127,20 @@ async function runRuleDirScan(
   for (const dirName of dirs) {
     const subDir = path.resolve(rulesRoot, dirName);
     if (!subDir.startsWith(rootPrefix)) continue;
+    let realSubDir: string;
+    try {
+      const subSt = await lstat(subDir);
+      if (subSt.isSymbolicLink() || !subSt.isDirectory()) continue;
+      realSubDir = await realpath(subDir);
+    } catch (err) {
+      if (err instanceof Error && hasEnoentCode(err)) continue;
+      if (!firstIoError) firstIoError = err instanceof Error ? err : new Error(String(err));
+      continue;
+    }
+    if (!realSubDir.startsWith(rootPrefix)) continue;
     let subEntries;
     try {
-      subEntries = await readdir(subDir, { withFileTypes: true });
+      subEntries = await readdir(realSubDir, { withFileTypes: true });
     } catch (err) {
       if (err instanceof Error && hasEnoentCode(err)) continue;
       if (!firstIoError) firstIoError = err instanceof Error ? err : new Error(String(err));
@@ -140,7 +151,7 @@ async function runRuleDirScan(
       .map((e) => e.name)
       .sort((a, b) => b.localeCompare(a));
     for (const f of subFiles) {
-      const resolved = path.resolve(subDir, f);
+      const resolved = path.resolve(realSubDir, f);
       if (resolved.startsWith(rootPrefix)) {
         filePaths.push(resolved);
       }
@@ -195,14 +206,14 @@ export async function readRuleMemoriesFast(
   while (true) {
     const version = storage.getMemoryCorpusVersion();
     const ttlMs = storage.hotCacheTtlMs();
-    const cacheEnabled = storage.isHotCacheEnabled() && ttlMs > 0;
+    const cacheEnabled = storage.isHotCacheEnabled() && ttlMs >= 0;
     const cacheKey = `${storeKey}::${storage.hotCacheKeyId()}`;
     if (cacheEnabled) {
       const cached = instantRulesDirCache.get(cacheKey);
       if (
         cached &&
         cached.version === version &&
-        Date.now() - cached.fetchedAtMs < ttlMs
+        (ttlMs === 0 || Date.now() - cached.fetchedAtMs < ttlMs)
       ) {
         return cached.rules;
       }

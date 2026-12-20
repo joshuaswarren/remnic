@@ -472,13 +472,15 @@ export async function readRecentCommitmentsFromDir(
 ): Promise<ProactiveSignalInput[]> {
   if (signal?.aborted) return [];
   const ttlMs = cacheOptions?.hotCacheTtlMs ?? COMMITMENTS_CACHE_TTL_MS;
-  const hotCacheAllowed = (cacheOptions?.hotCacheEnabled ?? true) && ttlMs > 0;
+  const hotCacheAllowed = (cacheOptions?.hotCacheEnabled ?? true) && ttlMs >= 0;
   // Keep raw filesystem reads strictly separate from storage-backed (potentially
   // encrypted) reads, and scope storage-backed entries to their encryption key id.
-  // If hot cache is disabled or a custom reader lacks a cacheKeyId, bypass caching.
-  const canShareCache = hotCacheAllowed && (!readMemoryByPath || Boolean(cacheKeyId));
+  // Plaintext stores pass "" from StorageManager.hotCacheKeyId(); undefined opts out.
+  const canShareCache = hotCacheAllowed && (!readMemoryByPath || cacheKeyId !== undefined);
   const storeKey = path.resolve(memoryDir);
-  const mapKey = readMemoryByPath ? `${memoryDir}::storage::${cacheKeyId ?? "uncached"}` : `${memoryDir}::raw`;
+  const mapKey = readMemoryByPath
+    ? `${memoryDir}::storage::${cacheKeyId === undefined ? "uncached" : (cacheKeyId || "plaintext")}`
+    : `${memoryDir}::raw`;
   // Strictly bound outstanding filesystem scans to at most one per store directory.
   // Compatible callers share an in-flight scan; incompatible callers (hot cache disabled,
   // different key, or newer corpusVersion) wait abort-aware for settlement and retry so
@@ -490,7 +492,7 @@ export async function readRecentCommitmentsFromDir(
       if (
         cached &&
         cached.version === corpusVersion &&
-        nowMs - cached.fetchedAtMs < ttlMs
+        (ttlMs === 0 || nowMs - cached.fetchedAtMs < ttlMs)
       ) {
         if (cacheOptions?.onItem) {
           for (const item of cached.items) cacheOptions.onItem(item);
@@ -871,10 +873,16 @@ export async function maybeBuildProactiveSignalsSection(
       if (!options.readQuestions) return;
       const resolvedMemoryDir = path.resolve(options.memoryDir);
       const sourceKeyId = options.memoryDirSources?.find(
-        (s) => path.resolve(s.dir) === resolvedMemoryDir && Boolean(s.cacheKeyId),
+        (s) => path.resolve(s.dir) === resolvedMemoryDir && s.cacheKeyId !== undefined,
       )?.cacheKeyId;
       const securityKeyId = options.questionCacheKeyId ?? sourceKeyId ?? "default";
-      const questionKey = `${resolvedMemoryDir}::${options.namespace ?? ""}::${securityKeyId}`;
+      const layerScope = options.memoryDirSources && options.memoryDirSources.length > 1
+        ? options.memoryDirSources
+            .map((s) => `${path.resolve(s.dir)}:${s.cacheKeyId ?? "default"}`)
+            .sort()
+            .join("|")
+        : "";
+      const questionKey = `${resolvedMemoryDir}::${options.namespace ?? ""}::${securityKeyId || "plaintext"}::${layerScope}`;
       const waitFlight = (
         target: InFlightQuestionRead,
       ): Promise<{ settled: boolean; questions: readonly ProactiveQuestionRecord[] }> => {
@@ -958,7 +966,13 @@ export async function maybeBuildProactiveSignalsSection(
     await Promise.race([allDone, deadlinePromise]);
     controller.abort();
 
-    const rawContradictions = finalContradictions ?? partialMatches;
+    const rawContradictions: ProactiveContradictionPairSummary[] = [];
+    const seenPairIds = new Set<string>();
+    for (const pair of [...(finalContradictions ?? []), ...partialMatches]) {
+      if (seenPairIds.has(pair.pairId)) continue;
+      seenPairIds.add(pair.pairId);
+      rawContradictions.push(pair);
+    }
     const preloadedContradictions: ProactiveSignalInput[] = [];
     for (const pair of rawContradictions) {
       if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") continue;
