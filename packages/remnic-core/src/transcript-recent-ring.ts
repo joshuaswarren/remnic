@@ -64,11 +64,17 @@ export class RecentTranscriptRing {
     }
   }
 
+  beginHydration(): void {
+    this.hydrating = true;
+    this.pendingRecords = [];
+  }
+
   hydrate(entries: TranscriptEntry[], coverageStartMs: number, rawByEntry?: WeakMap<TranscriptEntry, string>): void {
+    const pending = this.pendingRecords;
+    this.hydrating = false;
     this.clear();
     this.coverageStartMs = coverageStartMs;
     this.hydrated = true;
-    this.hydrating = true;
     const loadedRaw = new Set<string>();
     const records: RingRecord[] = [];
     for (const entry of entries) {
@@ -79,9 +85,6 @@ export class RecentTranscriptRing {
     }
     for (const record of records) this.storeRecord(record);
     this.hydratedEntryCount = this.global.length;
-    this.hydrating = false;
-    const pending = this.pendingRecords;
-    this.pendingRecords = [];
     for (const record of pending) {
       if (!loadedRaw.has(record.raw)) this.storeRecord(record);
     }
@@ -214,6 +217,7 @@ export async function hydrateRecentRing(
   const skipBefore = new Date(start.getTime() - DAY_MS).toISOString().slice(0, 10);
   let complete = true;
   const rawByEntry = new WeakMap<TranscriptEntry, string>();
+  ring.beginHydration();
   const entries = await readRange(
     start.toISOString(),
     end.toISOString(),
