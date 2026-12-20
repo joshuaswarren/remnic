@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -659,6 +659,57 @@ test("a node write between reads is picked up even when another reader cached mi
     const second = await readAbstractionNodes({ memoryDir });
     assert.equal(second.length, 2, "the bump after the write invalidates the earlier entry");
     assert.equal(await readAbstractionNodes({ memoryDir }), second, "and the fresh set caches for the next reader");
+  });
+});
+
+const SAME_LEN_ALPHA = "1234567890";
+const SAME_LEN_BRAVO = "0987654321";
+
+async function replacePreservingSizeAndMtime(filePath: string, mutate: (body: string) => string) {
+  const before = await stat(filePath);
+  const body = mutate(await readFile(filePath, "utf8"));
+  assert.equal(Buffer.byteLength(body), before.size, "preserved byte length");
+  await writeFile(filePath, body, "utf8");
+  await utimes(filePath, new Date(before.atimeMs), new Date(before.mtimeMs));
+}
+
+test("out-of-band same-size same-mtime replacement invalidates parsed node and anchor stores", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", SAME_LEN_ALPHA, { source: "test" });
+    const nodePath = await recordAbstractionNode({
+      memoryDir,
+      node: node("n1", SAME_LEN_ALPHA, [memory.id]),
+    });
+    assert.equal((await readAbstractionNodes({ memoryDir }))[0]?.title, SAME_LEN_ALPHA);
+    await replacePreservingSizeAndMtime(nodePath, (body) => body.replaceAll(SAME_LEN_ALPHA, SAME_LEN_BRAVO));
+    assert.equal((await readAbstractionNodes({ memoryDir }))[0]?.title, SAME_LEN_BRAVO);
+
+    clearHarmonicGraphCache();
+    const anchorPath = await recordCueAnchor({
+      memoryDir,
+      anchor: anchor(SAME_LEN_ALPHA, "n1", memory.id),
+    });
+    assert.equal((await readCueAnchors({ memoryDir }))[0]?.anchorId, SAME_LEN_ALPHA);
+    await replacePreservingSizeAndMtime(anchorPath, (body) => body.replaceAll(SAME_LEN_ALPHA, SAME_LEN_BRAVO));
+    assert.equal((await readCueAnchors({ memoryDir }))[0]?.anchorId, SAME_LEN_BRAVO);
+  });
+});
+
+test("a transient per-file read failure is not memoized", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", "phi transient fact", { source: "test" });
+    const nodePath = await recordAbstractionNode({ memoryDir, node: node("n1", "phi transient fact", [memory.id]) });
+    clearHarmonicGraphCache();
+    await chmod(nodePath, 0o000);
+    try {
+      assert.equal((await readAbstractionNodes({ memoryDir })).length, 0);
+    } finally {
+      await chmod(nodePath, 0o644);
+    }
+    const nodes = await readAbstractionNodes({ memoryDir });
+    assert.equal(nodes.length, 1);
+    assert.equal(nodes[0]?.title, "phi transient fact");
+    assert.equal((await readAbstractionNodes({ memoryDir })).length, 1);
   });
 });
 

@@ -490,10 +490,37 @@ function sameFileStats(left: JsonFileStat[] | undefined, right: JsonFileStat[]):
         other !== undefined &&
         file.filePath === other.filePath &&
         file.size === other.size &&
-        file.mtimeMs === other.mtimeMs
+        file.mtimeMs === other.mtimeMs &&
+        file.ctimeMs === other.ctimeMs &&
+        file.dev === other.dev &&
+        file.ino === other.ino
       );
     })
   );
+}
+
+async function parseJsonStoreFiles<T>(
+  files: JsonFileStat[],
+  validate: (raw: unknown) => T,
+): Promise<{ items: T[]; cacheable: boolean }> {
+  let cacheable = true;
+  const parsed = await mapInBatches(files, async (fileStat) => {
+    let raw: unknown;
+    try {
+      raw = await readJsonFile(fileStat.filePath);
+    } catch {
+      cacheable = false;
+      return null;
+    }
+    try {
+      return validate(raw);
+    } catch {
+      // fail-open: invalid artifacts stay visible via status tooling instead of recall
+      return null;
+    }
+  });
+  const items = parsed.filter((item): item is T => item !== null);
+  return { items, cacheable };
 }
 
 export async function readAbstractionNodes(options: {
@@ -504,22 +531,14 @@ export async function readAbstractionNodes(options: {
   // The stamp is read BEFORE the walk: a write landing mid-read bumps the sentinel
   // afterwards, so the entry can never be keyed under a stamp newer than its data.
   const stamp = readHarmonicNodeStoreVersion(rootDir);
-  // The per-file {path,size,mtimeMs} signature is part of the cache key: a file
+  // The per-file stat signature is part of the cache key: a file
   // removed, renamed or edited in place by a path that skipped the sentinel bump
   // must still be seen — the expensive read+parse is what the cache saves.
   const files = await listJsonFileStats(path.join(rootDir, "nodes"), { allowMissingDirectory: true });
   const cached = abstractionStoreCacheGet(rootDir, stamp);
   if (cached?.nodes && sameFileStats(cached.nodeFiles, files)) return cached.nodes;
-  const parsed = await mapInBatches(files, async (fileStat) => {
-    try {
-      return validateAbstractionNode(await readJsonFile(fileStat.filePath));
-    } catch {
-      // fail-open: invalid artifacts stay visible via status tooling instead of recall
-      return null;
-    }
-  });
-  const nodes = parsed.filter((node): node is AbstractionNode => node !== null);
-  abstractionStoreCachePut(rootDir, stamp, { nodeFiles: files, nodes: deepFreeze(nodes) });
+  const { items: nodes, cacheable } = await parseJsonStoreFiles(files, validateAbstractionNode);
+  if (cacheable) abstractionStoreCachePut(rootDir, stamp, { nodeFiles: files, nodes: deepFreeze(nodes) });
   return nodes;
 }
 
@@ -533,16 +552,8 @@ export async function readCueAnchors(options: {
   const files = await listJsonFileStats(rootDir, { allowMissingDirectory: true });
   const cached = abstractionStoreCacheGet(abstractionRoot, stamp);
   if (cached?.anchors && sameFileStats(cached.anchorFiles, files)) return cached.anchors;
-  const parsed = await mapInBatches(files, async (fileStat) => {
-    try {
-      return validateCueAnchor(await readJsonFile(fileStat.filePath));
-    } catch {
-      // fail-open: invalid artifacts stay visible via status tooling instead of recall
-      return null;
-    }
-  });
-  const anchors = parsed.filter((anchor): anchor is CueAnchor => anchor !== null);
-  abstractionStoreCachePut(abstractionRoot, stamp, { anchorFiles: files, anchors: deepFreeze(anchors) });
+  const { items: anchors, cacheable } = await parseJsonStoreFiles(files, validateCueAnchor);
+  if (cacheable) abstractionStoreCachePut(abstractionRoot, stamp, { anchorFiles: files, anchors: deepFreeze(anchors) });
   return anchors;
 }
 

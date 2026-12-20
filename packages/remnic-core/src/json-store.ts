@@ -48,12 +48,17 @@ export interface JsonFileStat {
   filePath: string;
   size: number;
   mtimeMs: number;
+  /** Status-change time; catches content swaps that spoof mtime/size. */
+  ctimeMs: number;
+  dev: number;
+  /** String so bigint ino survives JSON/compare without precision loss. */
+  ino: string;
 }
 
 /**
  * Same recursive walk as `listJsonFilesStrict` but also stats each JSON file, so a
- * caller comparing {path,size,mtimeMs} tuples sees in-place content edits that a
- * file-name list cannot. Stats are far cheaper than reading and parsing every file.
+ * caller comparing file identity tuples sees in-place and atomic replacements that
+ * preserve mtime/size. Stats are far cheaper than reading and parsing every file.
  */
 async function listJsonFileStatsInner(dir: string, allowMissingDirectory: boolean): Promise<JsonFileStat[]> {
   let entries: Dirent[];
@@ -79,7 +84,16 @@ async function listJsonFileStatsInner(dir: string, allowMissingDirectory: boolea
     filePaths.map(async (filePath) => {
       try {
         const fileStat = await lstat(filePath);
-        return fileStat.isFile() ? { filePath, size: fileStat.size, mtimeMs: fileStat.mtimeMs } : null;
+        return fileStat.isFile()
+          ? {
+              filePath,
+              size: fileStat.size,
+              mtimeMs: fileStat.mtimeMs,
+              ctimeMs: fileStat.ctimeMs,
+              dev: fileStat.dev,
+              ino: String(fileStat.ino),
+            }
+          : null;
       } catch {
         // A file unlinked mid-walk simply does not take part in this snapshot.
         return null;
