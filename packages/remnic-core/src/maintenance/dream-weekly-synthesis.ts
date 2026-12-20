@@ -125,22 +125,33 @@ export function detectCrossDomainMissingLinks(
   const hubIds = [...adj.keys()].sort();
   for (const hub of hubIds) {
     const capped = cappedHubNeighbors([...(adj.get(hub) ?? [])], domainById, maxNeighborsPerHub);
-    for (let i = 0; i < capped.length; i += 1) {
-      const u = capped[i]!;
-      const domainU = domainById.get(u);
-      if (!domainU) continue;
-      for (let j = i + 1; j < capped.length; j += 1) {
-        const v = capped[j]!;
-        const domainV = domainById.get(v);
-        if (!domainV || domainU === domainV) continue;
-        if (hasDirectEdge(adj, u, v)) continue;
-        const key = canonicalUndirectedPairKey(u, v);
-        let shared = sharedByPair.get(key);
-        if (!shared) {
-          shared = new Set();
-          sharedByPair.set(key, shared);
+    const byDomain = new Map<string, string[]>();
+    for (const id of capped) {
+      const domain = domainById.get(id);
+      if (!domain) continue;
+      const bucket = byDomain.get(domain) ?? [];
+      bucket.push(id);
+      byDomain.set(domain, bucket);
+    }
+    const domains = [...byDomain.keys()].sort();
+    for (let di = 0; di < domains.length; di += 1) {
+      const domainU = domains[di]!;
+      const listU = byDomain.get(domainU) ?? [];
+      for (let dj = di + 1; dj < domains.length; dj += 1) {
+        const domainV = domains[dj]!;
+        const listV = byDomain.get(domainV) ?? [];
+        for (const u of listU) {
+          for (const v of listV) {
+            if (hasDirectEdge(adj, u, v)) continue;
+            const key = canonicalUndirectedPairKey(u, v);
+            let shared = sharedByPair.get(key);
+            if (!shared) {
+              shared = new Set();
+              sharedByPair.set(key, shared);
+            }
+            shared.add(hub);
+          }
         }
-        shared.add(hub);
       }
     }
   }
@@ -156,13 +167,22 @@ export function detectCrossDomainMissingLinks(
     out.push({ nodeA, nodeB, domainA, domainB, sharedNeighbors });
   }
 
+  if (out.length > maxOutputLinks) {
+    out.sort(
+      (a, b) =>
+        b.sharedNeighbors.length - a.sharedNeighbors.length ||
+        a.nodeA.localeCompare(b.nodeA) ||
+        a.nodeB.localeCompare(b.nodeB),
+    );
+    return out.slice(0, maxOutputLinks);
+  }
   out.sort(
     (a, b) =>
       a.nodeA.localeCompare(b.nodeA) ||
       a.nodeB.localeCompare(b.nodeB) ||
       b.sharedNeighbors.length - a.sharedNeighbors.length,
   );
-  return out.slice(0, maxOutputLinks);
+  return out;
 }
 
 function namespaceSlugFromPath(normalized: string): string | undefined {

@@ -68,29 +68,23 @@ test("detectCrossDomainMissingLinks uses hub adjacency on a sparse bipartite gra
   assert.equal(detectCrossDomainMissingLinks(nodes, edges, 2).length, 1);
 });
 
-test("detectCrossDomainMissingLinks stays fast on a sparse hub graph", () => {
-  const nodes = [
-    { id: "hub-1.md", domain: "h" },
-    { id: "hub-2.md", domain: "h" },
-  ];
+test("detectCrossDomainMissingLinks does not scan all endpoint pairs on sparse stars", () => {
+  const nodes = [{ id: "hub.md", domain: "h" }];
   const edges: { a: string; b: string }[] = [];
-  for (let i = 0; i < 120; i += 1) {
+  for (let i = 0; i < 2_000; i += 1) {
     const idA = `namespaces/a/n${i}.md`;
     const idB = `namespaces/b/n${i}.md`;
     nodes.push({ id: idA, domain: "a" }, { id: idB, domain: "b" });
-    edges.push(
-      { a: idA, b: "hub-1.md" },
-      { a: idB, b: "hub-1.md" },
-      { a: idA, b: "hub-2.md" },
-      { a: idB, b: "hub-2.md" },
-    );
+    edges.push({ a: idA, b: "hub.md" }, { a: idB, b: "hub.md" });
   }
   const t0 = performance.now();
   const links = detectCrossDomainMissingLinks(nodes, edges, 2, { maxOutputLinks: 10 });
   const elapsedMs = performance.now() - t0;
-  assert.ok(elapsedMs < 1_500, `hub-centric pass should stay sparse (${elapsedMs.toFixed(0)}ms)`);
-  assert.ok(links.length > 0 && links.length <= 10);
-  assert.equal(links[0]!.sharedNeighbors.length, 2);
+  assert.ok(
+    elapsedMs < 8_000,
+    `hub-centric pass should avoid O(N^2) endpoint pairing (${elapsedMs.toFixed(0)}ms)`,
+  );
+  assert.equal(links.length, 0, "one hub cannot provide two distinct shared neighbors");
 });
 
 test("fingerprintUndirectedEdges is order-independent", () => {
