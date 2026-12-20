@@ -15,6 +15,13 @@ import test from "node:test";
 
 import { AccessIdempotencyStore, setAccessIdempotencyTestHooks } from "./access-idempotency.js";
 
+type StoredIdempotencyEntry = {
+  recordedAt: string;
+  requestHash: string;
+  response: { ok: string };
+};
+type StoredIdempotencyState = Record<string, StoredIdempotencyEntry>;
+
 test("an unchanged state file is not re-read on every get", async () => {
   const memoryDir = mkdtempSync(join(tmpdir(), "remnic-idem-cache-"));
   let reads = 0;
@@ -46,7 +53,8 @@ test("a state file another process rewrote is still re-read", async () => {
 
     // Another writer (a second remnic process, or a CLI) adds its own key.
     const statePath = join(memoryDir, "state", "access-idempotency.json");
-    const onDisk = JSON.parse(readFileSync(statePath, "utf-8")) as Record<string, unknown>;
+    // SAFETY: `put` just wrote this state file, so every key holds an entry of this shape; the test adds one more entry in the same shape.
+    const onDisk = JSON.parse(readFileSync(statePath, "utf-8")) as StoredIdempotencyState;
     onDisk.other = {
       recordedAt: new Date().toISOString(),
       requestHash: "hash-other",
