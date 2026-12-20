@@ -756,6 +756,7 @@ export interface MaybeBuildProactiveSignalsOptions {
   memoryDirs?: readonly string[];
   memoryDirSources?: ReadonlyArray<{ dir: string; corpusVersion?: number; cacheKeyId?: string; hotCacheEnabled?: boolean; hotCacheTtlMs?: number; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }>;
   corpusVersion?: number;
+  questionCacheKeyId?: string;
   namespace?: string;
   readAllMemories?: () => Promise<MemoryFile[]>;
   readQuestions?: () => Promise<ProactiveQuestionRecord[]>;
@@ -867,7 +868,12 @@ export async function maybeBuildProactiveSignalsSection(
 
     const questionsTask: Promise<void> = (async () => {
       if (!options.readQuestions) return;
-      const questionKey = `${path.resolve(options.memoryDir)}::${options.namespace ?? ""}`;
+      const resolvedMemoryDir = path.resolve(options.memoryDir);
+      const sourceKeyId = options.memoryDirSources?.find(
+        (s) => path.resolve(s.dir) === resolvedMemoryDir && Boolean(s.cacheKeyId),
+      )?.cacheKeyId;
+      const securityKeyId = options.questionCacheKeyId ?? sourceKeyId ?? "default";
+      const questionKey = `${resolvedMemoryDir}::${options.namespace ?? ""}::${securityKeyId}::${options.corpusVersion ?? ""}`;
       let flight = inFlightQuestionReads.get(questionKey);
       if (!flight) {
         const created: InFlightQuestionRead = {

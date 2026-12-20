@@ -922,3 +922,60 @@ test("listPairsAsync skips empty JSON files without truncating subsequent valid 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("maybeBuildProactiveSignalsSection isolates concurrent readQuestions flights across distinct storage encryption keys", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-qkey-"));
+  try {
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: false } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    let callsA = 0;
+    let callsB = 0;
+    const nowIso = new Date().toISOString();
+
+    const pA = maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "default",
+      questionCacheKeyId: "key-a",
+      maxWaitMs: 300,
+      readQuestions: async () => {
+        callsA += 1;
+        await gateA;
+        return [{ id: "q-a", question: "Secret question from key A?", priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    });
+
+    const pB = maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "default",
+      questionCacheKeyId: "key-b",
+      maxWaitMs: 300,
+      readQuestions: async () => {
+        callsB += 1;
+        return [{ id: "q-b", question: "Distinct question from key B?", priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    });
+
+    const secB = await pB;
+    releaseA();
+    const secA = await pA;
+
+    assert.equal(callsA, 1);
+    assert.equal(callsB, 1);
+    assert.ok(secA && secA.includes("Secret question from key A?") && !secA.includes("key B"));
+    assert.ok(secB && secB.includes("Distinct question from key B?") && !secB.includes("key A"));
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
