@@ -133,3 +133,23 @@ test("summarizeMessages skips Pi context-excluded messages", () => {
 
   assert.equal(summary, "[user] keep");
 });
+
+test("boundedReplayMessagesYielding bounds bodies and surrenders the event loop (review)", async () => {
+  const { boundedReplayMessagesYielding, MAX_RAW_CONTENT_BYTES } = await import("./messages.js");
+  const oversized = { x: "a".repeat(MAX_RAW_CONTENT_BYTES + 1) };
+  const messages = [
+    { role: "user" as const, content: "small", sourceFormat: "pi" as const, rawContent: oversized },
+    { role: "user" as const, content: "plain", sourceFormat: "pi" as const },
+  ];
+  const warnings: string[] = [];
+  let interleaved = false;
+  const pending = boundedReplayMessagesYielding(messages, (m) => warnings.push(m), 0);
+  setImmediate(() => {
+    interleaved = true;
+  });
+  const bounded = await pending;
+  assert.equal(interleaved, true, "zero-budget bounding still yields mid-pass");
+  assert.equal(bounded[0].rawContent, undefined, "oversized body omitted");
+  assert.equal(bounded[1].rawContent, undefined, "absent body stays absent");
+  assert.equal(warnings.length, 1, "one aggregated omission notice");
+});

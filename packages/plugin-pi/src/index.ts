@@ -39,6 +39,7 @@ import {
   collectUnobservedBranchMessages,
   drainObserveOutboxAtStartup,
   rememberObservedHash,
+  type RawObservation,
 } from "./observe-flow.js";
 export type { DaemonProbeResult } from "./status-label.js";
 export { isDaemonUnreachableError } from "./client.js";
@@ -776,7 +777,7 @@ function getSessionState(sessionKey: string, states: Map<string, PiSessionState>
     state = {
       observedHashes: new Set<string>(),
       liveObservedReplayKeys: new Map<string, number>(),
-      liveObservedRawMessages: new Map<object, number>(),
+      liveObservedRawMessages: new Map<object, RawObservation>(),
       cachedContext: null,
       recallCompleted: false,
       startupProbe: null,

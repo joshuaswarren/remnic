@@ -48,19 +48,30 @@ export function rememberLiveObservedReplayKey(liveObservedReplayKeys: Map<string
 /** Longest synchronous stretch inside a branch scan before yielding to the event loop (#14859). */
 export const OBSERVE_SYNC_BUDGET_MS = 5;
 
-export function rememberLiveObservedRawMessage(liveObservedRawMessages: Map<object, number>, raw: any): void {
+/** One identity-cursor slot: how many deliveries share the raw object + which replay key each spent. */
+export type RawObservation = { count: number; replayKey?: string };
+
+export function rememberLiveObservedRawMessage(
+  liveObservedRawMessages: Map<object, RawObservation>,
+  raw: any,
+  replayKey?: string,
+): void {
   // Uncapped on purpose: keys are the same message objects pi's branch already
   // retains, so the map adds no object retention of its own (#14859 review).
-  liveObservedRawMessages.set(raw, (liveObservedRawMessages.get(raw) ?? 0) + 1);
+  const existing = liveObservedRawMessages.get(raw);
+  liveObservedRawMessages.set(raw, { count: (existing?.count ?? 0) + 1, replayKey });
 }
 
-function consumeLiveObservedRawMessage(liveObservedRawMessages: Map<object, number> | undefined, raw: any): boolean {
+function consumeLiveObservedRawMessage(
+  liveObservedRawMessages: Map<object, RawObservation> | undefined,
+  raw: any,
+): RawObservation | false {
   if (liveObservedRawMessages === undefined) return false;
-  const count = liveObservedRawMessages.get(raw) ?? 0;
-  if (count <= 0) return false;
-  if (count === 1) liveObservedRawMessages.delete(raw);
-  else liveObservedRawMessages.set(raw, count - 1);
-  return true;
+  const observation = liveObservedRawMessages.get(raw);
+  if (!observation || observation.count <= 0) return false;
+  if (observation.count === 1) liveObservedRawMessages.delete(raw);
+  else observation.count -= 1;
+  return observation;
 }
 
 function consumeLiveObservedReplayKey(liveObservedReplayKeys: Map<string, number>, key: string): boolean {
@@ -96,7 +107,7 @@ export type CollectUnobservedBranchOptions = {
   /** Enriches a branch entry into the raw message sent to observe (entry identity copy). */
   enrich: (entry: any) => any;
   liveObservedReplayKeys: Map<string, number>;
-  liveObservedRawMessages?: Map<object, number>;
+  liveObservedRawMessages?: Map<object, RawObservation>;
   syncBudgetMs?: number;
 };
 
@@ -119,8 +130,23 @@ export async function collectUnobservedBranchMessages(
   const unobserved: unknown[] = [];
   let sliceStart = Date.now();
   for (const entry of branch) {
+    // Budget check on EVERY iteration: skip paths (identity hits, enrich drops,
+    // replay dedupe) dominate a large branch just like the parse path, so they
+    // must surrender the event loop too (review).
+    if (Date.now() - sliceStart >= syncBudgetMs) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sliceStart = Date.now();
+    }
     const raw = entry?.message;
-    if (consumeLiveObservedRawMessage(liveObservedRawMessages, raw)) continue;
+    const observation = consumeLiveObservedRawMessage(liveObservedRawMessages, raw);
+    if (observation) {
+      // The same live delivery also holds a replay-key credit — spend it so
+      // one observation suppresses exactly one branch entry. Without this the
+      // identity skip leaves the credit for a same-content lookalike, which is
+      // then wrongly skipped and lost (review).
+      if (observation.replayKey) consumeLiveObservedReplayKey(liveObservedReplayKeys, observation.replayKey);
+      continue;
+    }
     const enriched = enrich(entry);
     if (enriched === null || enriched === undefined) continue;
     if (liveObservedReplayKeys.size > 0) {
@@ -128,10 +154,6 @@ export async function collectUnobservedBranchMessages(
       if (message && consumeLiveObservedReplayKey(liveObservedReplayKeys, liveReplayKey(message, sessionKey))) continue;
     }
     unobserved.push(enriched);
-    if (Date.now() - sliceStart >= syncBudgetMs) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      sliceStart = Date.now();
-    }
   }
   return unobserved;
 }

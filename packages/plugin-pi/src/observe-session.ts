@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 
 import { isDaemonUnreachableError, type RemnicClient, type ObserveMessage, type ObserveOptions } from "./client.js";
 import type { RemnicPiConfig } from "./config.js";
-import { boundedReplayMessages, observedMessageDedupeKey, toObserveMessage } from "./messages.js";
+import { boundedReplayMessagesYielding, observedMessageDedupeKey, toObserveMessage } from "./messages.js";
 import { classifyObserveFailure, type ObserveOutbox } from "./outbox.js";
+import type { RawObservation } from "./observe-flow.js";
 import type { RecallTimeoutBreaker } from "./recall-timeout-breaker.js";
 import type { PiSessionState } from "./session-state.js";
 import { refreshOfflineStatusLabel } from "./status-label.js";
@@ -31,7 +32,7 @@ export async function observeMessagesForSession(
   sessionStates?: Map<string, PiSessionState>,
   // Records the raw objects the branch itself holds so a later scan can match
   // them by identity; callers passing enriched copies must leave this unset.
-  liveObservedRawMessages?: Map<object, number>,
+  liveObservedRawMessages?: Map<object, RawObservation>,
 ): Promise<void> {
   const messages: ObserveMessage[] = [];
   const messageHashes: Array<string | null> = [];
@@ -42,6 +43,13 @@ export async function observeMessagesForSession(
   const outboxPending = outbox ? await outbox.pendingHashes(config?.remnicDaemonUrl) : null;
   let parseSliceStart = Date.now();
   for (const raw of rawMessages) {
+    // A large tail must not freeze the main thread (#14859): yield whenever
+    // this stretch outruns the sync budget — on every iteration, since the
+    // dedupe-skip paths are most of the work on a big branch (review).
+    if (Date.now() - parseSliceStart >= OBSERVE_SYNC_BUDGET_MS) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      parseSliceStart = Date.now();
+    }
     const message = toObserveMessage(raw);
     if (!message) continue;
     const hash = observedMessageDedupeKey(message, session.sessionKey);
@@ -53,19 +61,13 @@ export async function observeMessagesForSession(
     messages.push(message);
     messageHashes.push(hash);
     rawByMessage.push(raw);
-    // A large unobserved tail must not freeze the main thread (#14859): yield
-    // whenever this parse stretch outruns the sync budget.
-    if (Date.now() - parseSliceStart >= OBSERVE_SYNC_BUDGET_MS) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      parseSliceStart = Date.now();
-    }
   }
   if (messages.length === 0) return;
   // Bound oversized raw bodies BEFORE the first send (#3381 item 11): the
   // daemon dedupes on an idempotency key hashed over the exact body, so the
   // live body, the persisted outbox entry and its later replay must stay
   // identical or a lost-response replay ingests twice.
-  const sendMessages = boundedReplayMessages(messages, (message, level) => session.notify(message, level));
+  const sendMessages = await boundedReplayMessagesYielding(messages, (message, level) => session.notify(message, level));
   // Circuit breaker: when config is wired (the live Pi handlers always pass
   // it), skip observe fast while the daemon is known-down so a dead host
   // doesn't burn the full per-turn budget on every turn (#1626). Shutdown is
@@ -88,14 +90,11 @@ export async function observeMessagesForSession(
     if (config) client.markReachable();
     if (state && config) refreshOfflineStatusLabel(session, state, config, recallTimeoutBreaker?.isTripped() ?? false);
     for (const hash of pendingHashes) rememberObservedHash(observedHashes, hash);
-    if (liveObservedReplayKeys) {
-      for (const message of sendMessages) {
-        rememberLiveObservedReplayKey(liveObservedReplayKeys, liveReplayKey(message, session.sessionKey));
-      }
-    }
-    if (liveObservedRawMessages) {
-      for (const raw of rawByMessage) {
-        rememberLiveObservedRawMessage(liveObservedRawMessages, raw);
+    if (liveObservedReplayKeys || liveObservedRawMessages) {
+      for (let i = 0; i < sendMessages.length; i += 1) {
+        const replayKey = liveReplayKey(sendMessages[i], session.sessionKey);
+        if (liveObservedReplayKeys) rememberLiveObservedReplayKey(liveObservedReplayKeys, replayKey);
+        if (liveObservedRawMessages) rememberLiveObservedRawMessage(liveObservedRawMessages, rawByMessage[i], replayKey);
       }
     }
     // Successful contact is the drain trigger: replay anything queued while the

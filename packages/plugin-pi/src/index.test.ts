@@ -4689,7 +4689,7 @@ test("collectUnobservedBranchMessages skips more than 2000 observed raws through
   const OBSERVED = 2100;
   let observedReads = 0;
   const branch: Array<{ id: string; message: { role: string; content: string } }> = [];
-  const cursor = new Map<object, number>();
+  const cursor = new Map<object, import("./observe-flow.js").RawObservation>();
   for (let i = 0; i < OBSERVED; i++) {
     const message = {
       get role() {
@@ -4731,4 +4731,52 @@ test("collectUnobservedBranchMessages yields to the event loop inside its sync b
   const unobserved = await pending;
   assert.equal(interleaved, true);
   assert.equal(unobserved.length, 64);
+});
+
+test("an identity-cursor hit also spends the replay key, so one live observation suppresses exactly one branch entry", async () => {
+  const { collectUnobservedBranchMessages, liveReplayKey, rememberLiveObservedRawMessage, rememberLiveObservedReplayKey } =
+    await import("./observe-flow.js");
+  const { toObserveMessage } = await import("./messages.js");
+
+  // One live delivery of rawA left a key credit and an identity slot carrying it.
+  const rawA = { role: "user", content: "same text" };
+  const keys = new Map<string, number>();
+  const raws = new Map<object, import("./observe-flow.js").RawObservation>();
+  const parsed = toObserveMessage(rawA)!;
+  const key = liveReplayKey(parsed, "k");
+  rememberLiveObservedReplayKey(keys, key);
+  rememberLiveObservedRawMessage(raws, rawA, key);
+
+  // rawB is a distinct object with identical content — a second, real branch
+  // entry that must NOT inherit rawA's suppression.
+  const rawB = { role: "user", content: "same text" };
+  const unobserved = await collectUnobservedBranchMessages("k", [{ id: "a", message: rawA }, { id: "b", message: rawB }], {
+    enrich: (entry: any) => entry.message,
+    liveObservedReplayKeys: keys,
+    liveObservedRawMessages: raws,
+  });
+  assert.deepEqual(unobserved, [rawB], "the lookalike survives once the credit is spent");
+});
+
+test("collectUnobservedBranchMessages yields on every-skipped scans too (review)", async () => {
+  const { collectUnobservedBranchMessages, rememberLiveObservedRawMessage } = await import("./observe-flow.js");
+
+  const raw = { role: "user", content: "x" };
+  const raws = new Map<object, import("./observe-flow.js").RawObservation>();
+  for (let i = 0; i < 64; i += 1) rememberLiveObservedRawMessage(raws, raw);
+  const branch = Array.from({ length: 64 }, () => ({ message: raw }));
+
+  let interleaved = false;
+  const pending = collectUnobservedBranchMessages("k", branch, {
+    enrich: (entry: any) => entry.message,
+    liveObservedReplayKeys: new Map<string, number>(),
+    liveObservedRawMessages: raws,
+    syncBudgetMs: 0,
+  });
+  setImmediate(() => {
+    interleaved = true;
+  });
+  const unobserved = await pending;
+  assert.equal(interleaved, true, "identity-skip iterations still surrender the event loop");
+  assert.equal(unobserved.length, 0);
 });

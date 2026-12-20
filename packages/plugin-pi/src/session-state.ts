@@ -3,15 +3,17 @@
  * per the size-ratchet rule; `index.ts` owns the only use site today but keeps
  * this importable so probe/recall helpers can type against it without a cycle.
  */
+import type { RawObservation } from "./observe-flow.js";
 import type { DaemonProbeResult } from "./status-label.js";
 
 export type PiSessionState = {
   observedHashes: Set<string>;
   liveObservedReplayKeys: Map<string, number>;
   /** Delta cursor for the shutdown branch replay (#14859): raw message objects
-   *  already delivered by live observes, counted like liveObservedReplayKeys so
-   *  the replay skips them by identity without re-parsing each entry. */
-  liveObservedRawMessages: Map<object, number>;
+   *  already delivered by live observes, each carrying the replay key its
+   *  delivery recorded — an identity consume spends the key too, so one live
+   *  observation suppresses exactly one branch entry. */
+  liveObservedRawMessages: Map<object, RawObservation>;
   /** Cached recall context — populated from the first context event's user prompt,
    *  reused byte-identically across subsequent turns for KV cache prefix stability. */
   cachedContext: string | null;
