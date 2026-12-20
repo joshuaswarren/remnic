@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { abortError as sharedAbortError, throwIfAborted as sharedThrowIfAborted } from "../abort-error.js";
+import { abortError as sharedAbortError, raceAbort as sharedRaceAbort, throwIfAborted as sharedThrowIfAborted } from "../abort-error.js";
 import type { CapabilitySet } from "../capabilities.js";
 import { buildCompressionGuidelinesMarkdown as buildCompressionGuidelinesMarkdownV2 } from "../compression-optimizer.js";
 import { FallbackLlmClient } from "../fallback-llm.js";
@@ -307,22 +307,10 @@ export async function raceRecallAbort<T>(
   signal?: AbortSignal,
   message = "recall aborted",
 ): Promise<T> {
-  throwIfRecallAborted(signal, message);
-  if (!signal) return promise;
-
-  let onAbort: (() => void) | null = null;
-  const abortPromise = new Promise<T>((_resolve, reject) => {
-    onAbort = () => reject(abortRecallError(message));
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-
-  try {
-    return await Promise.race([promise, abortPromise]);
-  } finally {
-    if (onAbort) {
-      signal.removeEventListener("abort", onAbort);
-    }
-  }
+  // Shared implementation (abort-error.ts raceAbort): also attaches a handler
+  // to the already-started `promise` when `signal` is already aborted, so its
+  // later abort rejection cannot become an unhandledRejection.
+  return sharedRaceAbort(promise, signal, message);
 }
 
 /** Maximum age (ms) before a compaction-reset signal file is considered stale and removed. */
