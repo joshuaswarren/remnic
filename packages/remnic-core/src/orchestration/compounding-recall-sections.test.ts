@@ -237,6 +237,8 @@ test("a slow older read that finishes after a newer one reuses the newer entry i
   assert.equal(store.reads, 2, "the finishing older read must not run a third corpus read");
   assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
   assert.equal(store.reads, 2, "and the cache still holds the newer entry");
+});
+
 // ─── buildCompoundingRecallSection / buildIrcPreferencesRecallSection ────────
 
 interface SectionHarness {
