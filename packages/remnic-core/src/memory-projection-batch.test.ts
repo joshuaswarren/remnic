@@ -69,6 +69,10 @@ test("the projected path census is memoized until the projection database change
     assert.equal(first.has(originalPath), true);
 
     let opens = 0;
+    // SAFETY: the callback is a pass-through to openBetterSqlite3 with the same
+    // `(file, options)` call shape the readonly seam holds; the cast only
+    // bridges the seam's `typeof openBetterSqlite3` parameter typing, and the
+    // restore function returned on the next line puts the previous opener back.
     const restore = __setProjectionReadonlyOpenerForTest(((dbPath: string, options: never) => {
       opens += 1;
       return openBetterSqlite3(dbPath, options);
