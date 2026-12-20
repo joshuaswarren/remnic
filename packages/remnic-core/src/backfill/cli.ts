@@ -350,7 +350,9 @@ async function runBackfillCheckCommand(
       `over ${score.total} question(s) [${score.questionsHash}]\n`,
   );
   for (const language of Object.keys(score.byLanguage).sort()) {
-    const before = baseline.byLanguage[language];
+    const before = Object.hasOwn(baseline.byLanguage, language)
+      ? baseline.byLanguage[language]
+      : undefined;
     const after = score.byLanguage[language];
     const beforeText = before === undefined ? "n/a" : `${before.hits}/${before.total}`;
     deps.io.stdout(`  ${language}: ${beforeText} → ${after.hits}/${after.total}\n`);

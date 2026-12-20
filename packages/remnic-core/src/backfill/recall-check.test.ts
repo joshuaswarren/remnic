@@ -92,7 +92,7 @@ test("scoreBackfillRecall scores multilingual questions and tallies by language"
   assert.equal(score.total, 4);
   assert.equal(score.hits, 4);
   assert.equal(score.rate, 1);
-  assert.deepEqual(score.byLanguage, {
+  assert.deepEqual({ ...score.byLanguage }, {
     en: { hits: 2, total: 2 },
     ru: { hits: 1, total: 1 },
     zh: { hits: 1, total: 1 },
@@ -126,6 +126,28 @@ test("scoreBackfillRecall matches answers that differ only in case or spacing", 
       question.includes("wake") ? ["you wake up at 6 am"] : ["we chose POSTGRESQL for atlas"],
   );
   assert.equal(score.hits, 2);
+});
+
+test("hashBackfillQuestions distinguishes entries that differ only in language", () => {
+  const explicit = hashBackfillQuestions([
+    { question: "Which editor?", answer: "Neovim", language: "en" },
+  ]);
+  const variant = hashBackfillQuestions([
+    { question: "Which editor?", answer: "Neovim", language: "en-US" },
+  ]);
+  assert.notEqual(explicit, variant);
+});
+
+test("scoreBackfillRecall keeps a __proto__ language key as an ordinary tally", async () => {
+  const score = await scoreBackfillRecall(
+    [{ question: "Which editor?", answer: "Neovim", language: "__proto__" }],
+    async () => ["I use Neovim."],
+  );
+  assert.equal(score.hits, 1);
+  assert.equal(Object.getPrototypeOf(score.byLanguage), null);
+  assert.equal(Object.hasOwn(score.byLanguage, "__proto__"), true);
+  assert.equal(Object.hasOwn(Object.prototype, "hits"), false);
+  assert.deepEqual(score.byLanguage["__proto__"], { hits: 1, total: 1 });
 });
 
 test("hashBackfillQuestions is order-independent and sensitive to edits", () => {

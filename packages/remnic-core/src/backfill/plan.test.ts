@@ -115,6 +115,20 @@ test("planBackfill honors --limit and marks the rest limit-reached", () => {
   assert.equal(plan.skippedSessions[0].reason, "limit-reached");
 });
 
+test("planBackfill skips session ids that would hit the prototype chain", () => {
+  const plan = planBackfill(
+    [session("__proto__", [["user", "hi"]]), session("s-real", [["user", "hello"]])],
+    emptyBackfillState(),
+  );
+  assert.deepEqual(
+    plan.sessions.map((planned) => planned.sessionId),
+    ["s-real"],
+  );
+  assert.equal(plan.skippedSessions.length, 1);
+  assert.equal(plan.skippedSessions[0].sessionId, "__proto__");
+  assert.equal(plan.skippedSessions[0].reason, "reserved-session-id");
+});
+
 test("planBackfill skips unreadable sessions and sidechain sessions", () => {
   const withSidechain: BackfillSession = {
     ...session("s-side", [["user", "subagent chatter"]]),

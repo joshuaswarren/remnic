@@ -90,7 +90,16 @@ export async function executeBackfillPlan(
       break;
     }
     const sourceBucket = deps.state.importedSessions[session.source] ?? {};
-    sourceBucket[session.sessionId] = nowIso;
+    // Object.defineProperty creates an own data property even for a reserved
+    // name, so a session id of `__proto__` can never invoke the prototype
+    // setter (js/prototype-polluting-assignment); the planner already skips
+    // reserved ids before they reach the replay.
+    Object.defineProperty(sourceBucket, session.sessionId, {
+      value: nowIso,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
     deps.state.importedSessions[session.source] = sourceBucket;
     for (const turn of session.turns) {
       deps.state.turnFingerprints.push(turnFingerprint(turn));

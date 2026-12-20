@@ -92,6 +92,12 @@ function answerInText(answer: string, corpus: string): boolean {
   return normalizedCorpus.replace(/\s+/gu, "").includes(compactAnswer);
 }
 
+/** Code-unit string order: deterministic across host locales and ICU versions. */
+function compareCodeUnits(left: string, right: string): number {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
 export function hashBackfillQuestions(questions: readonly BackfillQuestion[]): string {
   const canonical = questions
     .map((question) => ({
@@ -99,9 +105,13 @@ export function hashBackfillQuestions(questions: readonly BackfillQuestion[]): s
       answer: question.answer,
       language: question.language ?? inferQuestionLanguage(question.question),
     }))
-    .sort((left, right) =>
-      `${left.question}\u0000${left.answer}`.localeCompare(`${right.question}\u0000${right.answer}`),
-    );
+    .sort((left, right) => {
+      const byQuestion = compareCodeUnits(left.question, right.question);
+      if (byQuestion !== 0) return byQuestion;
+      const byAnswer = compareCodeUnits(left.answer, right.answer);
+      if (byAnswer !== 0) return byAnswer;
+      return compareCodeUnits(left.language, right.language);
+    });
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 16);
 }
 
@@ -112,7 +122,9 @@ export async function scoreBackfillRecall(
   recall: BackfillRecallTexts,
 ): Promise<BackfillRecallScore> {
   const results: BackfillQuestionResult[] = [];
-  const byLanguage: Record<string, BackfillRecallLanguageTally> = {};
+  // SAFETY: prototype-free map — a question language of `__proto__` gets an
+  // ordinary entry instead of reaching Object.prototype.
+  const byLanguage = Object.create(null) as Record<string, BackfillRecallLanguageTally>;
   let hits = 0;
   for (const question of questions) {
     const language = question.language ?? inferQuestionLanguage(question.question);

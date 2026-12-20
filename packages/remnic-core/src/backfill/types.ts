@@ -62,7 +62,8 @@ export type BackfillSkipReason =
   | "no-replayable-turns"
   | "all-turns-already-sent"
   | "limit-reached"
-  | "system-source";
+  | "system-source"
+  | "reserved-session-id";
 
 export interface BackfillSessionPlan {
   source: BackfillSourceId;

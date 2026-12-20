@@ -10,6 +10,7 @@
 
 import { createHash } from "node:crypto";
 
+import { RESERVED_PROTO_KEYS } from "../access-errors.js";
 import type {
   BackfillPlan,
   BackfillSession,
@@ -57,8 +58,15 @@ export function planBackfill(
       skip(session, "system-source");
       continue;
     }
+    if (RESERVED_PROTO_KEYS.includes(session.sessionId)) {
+      skip(session, "reserved-session-id");
+      continue;
+    }
     const importedForSource = state.importedSessions[session.source];
-    if (importedForSource !== undefined && importedForSource[session.sessionId] !== undefined) {
+    if (
+      importedForSource !== undefined &&
+      Object.hasOwn(importedForSource, session.sessionId)
+    ) {
       skip(session, "already-imported");
       continue;
     }
