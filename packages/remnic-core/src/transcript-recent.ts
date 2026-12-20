@@ -6,6 +6,7 @@
 import { open, stat } from "node:fs/promises";
 import path from "node:path";
 import { log } from "./logger.js";
+import { isDailyFileDatedBefore } from "./storage-paths.js";
 import type { TranscriptEntry } from "./types.js";
 
 const RECENT_TAIL_CHUNK_BYTES = 1 << 18;
@@ -126,4 +127,22 @@ export async function readNewestFromFiles(
     newest = [...newest, ...found].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()).slice(-limit);
   }
   return newest;
+}
+
+/** Newest `limit` entries in `[start, end)` across every channel; daily files not dated since `start - 1d` are skipped. */
+export async function readNewestTranscriptEntries(
+  transcriptsDir: string,
+  allFiles: string[],
+  start: Date,
+  end: Date,
+  limit: number,
+): Promise<TranscriptEntry[]> {
+  const minDate = new Date(start.getTime() - 86_400_000).toISOString().slice(0, 10);
+  try {
+    const files = allFiles.filter((f) => !isDailyFileDatedBefore(f, minDate));
+    return await readNewestFromFiles(transcriptsDir, files, start, end, limit);
+  } catch (err) {
+    log.error("failed to read newest transcript entries:", err);
+    return [];
+  }
 }

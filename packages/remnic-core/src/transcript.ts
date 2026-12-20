@@ -9,7 +9,8 @@ import { estimateTokenCount } from "./token-estimate.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
 import { JsonlOwnershipDigestCache } from "./transcript-ownership-digest.js";
 import { WriteDirMemo } from "./transcript-write-dir-memo.js";
-import { RECENT_SKEW_MS, mapLimited, readLinesSince, readNewestFromFiles } from "./transcript-recent.js";
+import { RECENT_SKEW_MS, mapLimited, readLinesSince, readNewestFromFiles, readNewestTranscriptEntries } from "./transcript-recent.js";
+import { RecentTranscriptRing, hydrateRecentRing, readRecentViaRing } from "./transcript-recent-ring.js";
 
 type DirectorySessionStatus = "missing" | "empty" | "matches" | "occupied";
 
@@ -88,6 +89,7 @@ export class TranscriptManager {
   private ownershipDigests = new JsonlOwnershipDigestCache();
   /** Per-session verified write dir: only a session's first append pays the directory ownership read. */
   private writeDirs = new WriteDirMemo();
+  private recentRing = new RecentTranscriptRing();
 
   /** Default checkpoint TTL in hours */
   private static readonly DEFAULT_CHECKPOINT_TTL_HOURS = 24;
@@ -147,6 +149,7 @@ export class TranscriptManager {
     await mkdir(this.transcriptsDir, { recursive: true });
     await mkdir(this.stateDir, { recursive: true });
     await mkdir(this.toolUsageDir, { recursive: true });
+    await hydrateRecentRing(this.recentRing, (s, e, skip, onRaw, onError) => this.readRange(s, e, undefined, skip, onRaw, onError));
     log.info("transcript manager initialized");
   }
 
@@ -529,6 +532,19 @@ export class TranscriptManager {
     this.writeDirs.clear();
   }
 
+  /** Drop the process-local recent-turn ring (external writers sharing memoryDir must call this). */
+  resetRecentRing(): void {
+    this.recentRing.clear();
+  }
+
+  /** Drop one session's turns from the recent ring: a session reset rewrites or removes its
+   * transcript JSONL out-of-band, and a ring that keeps the old rows serves pre-reset turns
+   * into the next recall. Scoped reads for the session fall back to disk until a new append
+   * re-covers it. */
+  resetRecentRingSession(sessionKey: string): void {
+    this.recentRing.forgetSession(sessionKey);
+  }
+
   /**
    * Append a turn to the appropriate transcript file.
    * Files are stored hierarchically: transcripts/{channelType}/{channelId}.jsonl
@@ -555,6 +571,7 @@ export class TranscriptManager {
 
         const line = JSON.stringify(entry) + "\n";
         await appendFile(filePath, line, "utf-8");
+        this.recentRing.record(entry, line.slice(0, -1));
         log.debug(`appended transcript entry for ${entry.sessionKey}: ${entry.turnId}`);
       });
     } catch (err) {
@@ -605,7 +622,7 @@ export class TranscriptManager {
    * readRecent's inclusive-of-now behavior is handled by readRecent itself
    * extending its end, not by relaxing this bound.
    */
-  async readRange(startTime: string, endTime: string, sessionKey?: string, skipFilesDatedBefore?: string): Promise<TranscriptEntry[]> {
+  async readRange(startTime: string, endTime: string, sessionKey?: string, skipFilesDatedBefore?: string, onRawLine?: (entry: TranscriptEntry, rawLine: string) => void, onScanError?: () => void): Promise<TranscriptEntry[]> {
     const start = new Date(startTime);
     const end = new Date(endTime);
     const entries: TranscriptEntry[] = [];
@@ -643,6 +660,7 @@ export class TranscriptManager {
                 if (!sessionKey || entry.sessionKey === sessionKey) {
                   if (keepRawLine && !keepRawLine(line)) continue;
                   entries.push(entry);
+                  onRawLine?.(entry, line);
                 }
               }
             } catch {
@@ -652,6 +670,7 @@ export class TranscriptManager {
           }
         } catch {
           // File doesn't exist or is unreadable - skip
+          onScanError?.();
         }
       }
 
@@ -661,6 +680,7 @@ export class TranscriptManager {
       log.debug(`read ${entries.length} transcript entries from ${transcriptFiles.length} file(s)`);
       return entries;
     } catch (err) {
+      onScanError?.();
       log.error("failed to read transcript range:", err);
       return [];
     }
@@ -677,37 +697,12 @@ export class TranscriptManager {
    * 48 applies per channel-type directory, not globally.
    */
   async readRecent(hours: number, sessionKey?: string, maxEntries?: number): Promise<TranscriptEntry[]> {
-    const now = new Date();
-    // The recent-read window is inclusive of "now": a turn that is buffered and
-    // then immediately read back can carry the same millisecond timestamp as
-    // this read, so a half-open [start, now) filter would drop it. Extend the
-    // upper bound by 1ms so the exclusive [start, end) filters in
-    // readRecentForSession / readRange (which stay half-open for
-    // caller-specified ranges, CLAUDE.md rule #35) still capture an entry
-    // stamped at exactly "now". This is the only place the "up to now" boundary
-    // is widened; explicit ranges are unaffected.
-    const end = new Date(now.getTime() + 1);
-    const start = new Date(now.getTime() - hours * 60 * 60 * 1000);
-
-    if (sessionKey) {
-      return this.readRecentForSession(start, end, sessionKey);
-    }
-    if (maxEntries !== undefined && Number.isInteger(maxEntries) && maxEntries >= 1) {
-      return this.readNewestEntries(start, end, maxEntries);
-    }
-    return this.readRange(start.toISOString(), end.toISOString(), undefined, new Date(start.getTime() - 86_400_000).toISOString().slice(0, 10));
-  }
-
-  /** Newest `limit` entries in `[start, end)` across every channel; see {@link readRecent}. */
-  private async readNewestEntries(start: Date, end: Date, limit: number): Promise<TranscriptEntry[]> {
-    const minDate = new Date(start.getTime() - 86_400_000).toISOString().slice(0, 10);
-    try {
-      const files = (await this.getAllTranscriptFiles()).filter((f) => !isDailyFileDatedBefore(f, minDate));
-      return await readNewestFromFiles(this.transcriptsDir, files, start, end, limit);
-    } catch (err) {
-      log.error("failed to read newest transcript entries:", err);
-      return [];
-    }
+    return readRecentViaRing(this.recentRing, {
+      readRange: (start, end, skip) => this.readRange(start, end, undefined, skip),
+      readNewest: async (start, end, limit) =>
+        readNewestTranscriptEntries(this.transcriptsDir, await this.getAllTranscriptFiles(), start, end, limit),
+      readSession: (start, end, key) => this.readRecentForSession(start, end, key),
+    }, hours, sessionKey, maxEntries);
   }
 
   /**
@@ -873,6 +868,7 @@ export class TranscriptManager {
       }
 
       if (processed > 0) {
+        this.recentRing.clear();
         log.info(`cleaned up ${processed} transcript file(s) older than ${retentionDays} days`);
       }
 

@@ -1559,6 +1559,7 @@ async function listTranscriptJsonlFiles(dir: string): Promise<string[]> {
 async function clearBenchTranscriptSession(
   memoryDir: string,
   sessionId: string,
+  transcript?: { resetRecentRingSession?(sessionKey: string): void },
 ): Promise<void> {
   const transcriptFiles = await listTranscriptJsonlFiles(path.join(memoryDir, "transcripts"));
   for (const filePath of transcriptFiles) {
@@ -1589,21 +1590,18 @@ async function clearBenchTranscriptSession(
     }
     if (!removed) continue;
 
-    const nonEmptyLines = kept.filter((line) => line.trim().length > 0);
-    if (nonEmptyLines.length === 0) {
+    if (kept.every((line) => line.trim().length === 0)) {
       await unlink(filePath).catch(() => undefined);
       continue;
     }
 
     const nextContent = kept.join("\n");
     const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-    await writeFile(
-      tempPath,
-      nextContent.endsWith("\n") ? nextContent : `${nextContent}\n`,
-      "utf8",
-    );
+    await writeFile(tempPath, nextContent.endsWith("\n") ? nextContent : `${nextContent}\n`, "utf8");
     await rename(tempPath, filePath);
   }
+  // The disk rewrite above bypasses TranscriptManager.append; drop the session's stale ring rows so the next recall cannot serve pre-reset turns.
+  transcript?.resetRecentRingSession?.(sessionId);
 }
 
 function resolveBenchChildPath(root: string, ...segments: string[]): string {
@@ -1813,7 +1811,7 @@ function createAdapterFactory(mode: "lightweight" | "direct") {
           );
           coreSessionMemoryIds.delete(sessionId);
           await Promise.all([
-            clearBenchTranscriptSession(cleanupTempDir, sessionId),
+            clearBenchTranscriptSession(cleanupTempDir, sessionId, cleanupOrchestrator?.transcript),
             clearBenchSummarySession(cleanupTempDir, sessionId),
           ]);
           sessionTurnCounters.delete(sessionId);
@@ -2760,7 +2758,7 @@ function createAdapterFactory(mode: "lightweight" | "direct") {
             );
             coreSessionMemoryIds.delete(normalizedSessionId);
             await withBenchPhaseAbort(
-              clearBenchTranscriptSession(state.tempDir, normalizedSessionId),
+              clearBenchTranscriptSession(state.tempDir, normalizedSessionId, state.orchestrator?.transcript),
               control,
               "reset",
               { waitForCompletionOnAbort: true },
