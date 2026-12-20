@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -147,5 +147,19 @@ test("acquireBackfillRunLock refuses an unparseable fresh lock but a dead-pid st
     await writeFile(lockPath, JSON.stringify({ pid: 4_194_304 }));
     const lock = await acquireBackfillRunLock(memoryDir);
     await lock.release();
+  });
+});
+
+test("release never throws on an unreadable lock — left for stale reclaim", async () => {
+  await withDir(async (memoryDir) => {
+    const lockPath = backfillRunLockPath(memoryDir);
+    const lock = await acquireBackfillRunLock(memoryDir);
+    await writeFile(lockPath, "corrupt", "utf8");
+    // Make the lock unreadable: readRunLockMeta rethrows EACCES, and release
+    // must treat that as "not owned" instead of masking the caller's result.
+    await chmod(lockPath, 0o000);
+    await lock.release();
+    await chmod(lockPath, 0o600);
+    await rm(lockPath, { force: true });
   });
 });

@@ -194,12 +194,16 @@ async function createRunLock(lockPath: string): Promise<BackfillRunLock | undefi
       released = true;
       // Only remove the lock we still own: read the token before unlinking
       // so a reclaimed-and-recreated file is never deleted out from under a
-      // newer holder.
-      const current = await readRunLockMeta(lockPath);
-      if (current !== undefined && current.meta.pid === process.pid) {
-        await unlink(lockPath).catch((error) => {
-          if (!isNotFoundError(error)) throw error;
-        });
+      // newer holder. Never throws — it runs in `finally` around the replay
+      // result, and a lock it cannot read or remove is left for stale reclaim
+      // rather than masking that result.
+      try {
+        const current = await readRunLockMeta(lockPath);
+        if (current !== undefined && current.meta.pid === process.pid) {
+          await unlink(lockPath);
+        }
+      } catch {
+        // Best effort — leftover lock resolves via dead-pid/stale reclaim.
       }
     },
   };
