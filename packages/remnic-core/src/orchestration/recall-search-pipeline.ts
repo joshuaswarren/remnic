@@ -32,7 +32,8 @@ import { normalizeFlatQmdResults, qmdCollectionPathParts } from "./qmd-result-re
 import type { RecallRerankCoordinator, RecallResultPartitionSink } from "./recall-rerank-coordinator.js";
 import type { GraphRecallExpansionOptions, GraphRecallExpansionResult } from "./graph-recall-coordinator.js";
 import { RelevanceStore } from "../relevance.js";
-import { RerankCache, rerankLocalOrNoop, reorderByRankedKeys } from "../rerank.js";
+import type { RerankCache } from "../rerank.js";
+import { applyRecallRerankProvider } from "../rerank-provider.js";
 import type { SearchBackend, SearchDegradation, SearchExecutionOptions, SearchQueryOptions } from "../search/port.js";
 import { SecureStoreLockedError } from "../secure-store/index.js";
 import { isPathInsideStorageRoot } from "../storage-paths.js";
@@ -912,31 +913,23 @@ export class RecallSearchPipelineCoordinator {
       log.debug("cold-tier recall boost skipped: shared assembly deadline already expired");
     }
 
-    if (caps.rerank && this.deps.config.rerankProvider === "local") {
-      // (namespace, path) id so same-relative-path cross-namespace hits are not collapsed (#2020).
-      const rerankId = (r: QmdSearchResult): string => `${r.namespace ?? ""}|${r.path}`;
-      const ranked = await rerankLocalOrNoop({
+    // Optional reranking (default off). "local" uses the LLM prompt;
+    // "cloud" calls a /v1/rerank cross-encoder endpoint (#3867). Fail-open.
+    if (caps.rerank) {
+      results = await applyRecallRerankProvider({
+        provider: this.deps.config.rerankProvider,
         query: options.prompt,
-        candidates: results
-          .slice(0, this.deps.config.rerankMaxCandidates)
-          .map((r) => ({
-            id: rerankId(r),
-            snippet: r.snippet || r.path,
-          })),
+        results,
         local: this.deps.fastLlmForRerank,
-        enabled: true,
+        cloudUrl: this.deps.config.rerankCloudUrl,
+        cloudModel: this.deps.config.rerankCloudModel,
+        cloudApiKeyEnv: this.deps.config.rerankCloudApiKeyEnv,
         timeoutMs: this.deps.config.rerankTimeoutMs,
         maxCandidates: this.deps.config.rerankMaxCandidates,
         cache: this.deps.rerankCache,
         cacheEnabled: caps.rerankCache,
         cacheTtlMs: this.deps.config.rerankCacheTtlMs,
       });
-      if (ranked && ranked.length > 0) {
-        results = reorderByRankedKeys(results, ranked, rerankId);
-      }
-    }
-    if (caps.rerank && this.deps.config.rerankProvider === "cloud") {
-      log.debug("rerankProvider=cloud is reserved/experimental in v2.2.0; skipping rerank");
     }
 
     if (caps.recallTrustScore && results.length > 0) {
