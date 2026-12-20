@@ -3,8 +3,9 @@
  * detection from graph neighborhoods (>=2 shared neighbors, no direct edge).
  */
 
+import { createHash } from "node:crypto";
 import path from "node:path";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 
 import { isoWeekId } from "../compounding/iso-week.js";
 import { readAllEdges, type GraphEdge } from "../graph.js";
@@ -31,6 +32,19 @@ export type CrossDomainMissingLink = {
 };
 
 const DEFAULT_MIN_SHARED_NEIGHBORS = 2;
+/** Cap neighbor–neighbor enumeration per hub (high-degree safety). */
+export const DEFAULT_MAX_NEIGHBORS_PER_HUB_FOR_PAIRING = 256;
+/** Cap emitted missing-link rows per weekly run. */
+export const DEFAULT_MAX_OUTPUT_MISSING_LINKS = 5_000;
+
+export type DetectCrossDomainMissingLinksOptions = {
+  maxOutputLinks?: number;
+  maxNeighborsPerHubForPairing?: number;
+};
+
+function canonicalUndirectedPairKey(a: string, b: string): string {
+  return a < b ? `${a}\0${b}` : `${b}\0${a}`;
+}
 
 const DEFAULT_DREAM_GRAPH_CAPS: Pick<
   GraphConstructionCapabilitySet,
@@ -63,6 +77,30 @@ function hasDirectEdge(adj: Map<string, Set<string>>, a: string, b: string): boo
   return adj.get(a)?.has(b) ?? false;
 }
 
+/** Bound hub fan-out without starving later domains (sorted ids cluster by path). */
+function cappedHubNeighbors(
+  neighbors: readonly string[],
+  domainById: Map<string, string>,
+  maxPerHub: number,
+): string[] {
+  if (neighbors.length <= maxPerHub) return [...neighbors].sort();
+  const byDomain = new Map<string, string[]>();
+  for (const id of neighbors) {
+    const domain = domainById.get(id) ?? "?";
+    const bucket = byDomain.get(domain) ?? [];
+    bucket.push(id);
+    byDomain.set(domain, bucket);
+  }
+  for (const bucket of byDomain.values()) bucket.sort();
+  const out: string[] = [];
+  const domains = [...byDomain.keys()].sort();
+  const perDomain = Math.max(2, Math.floor(maxPerHub / Math.max(1, domains.length)));
+  for (const domain of domains) {
+    out.push(...(byDomain.get(domain) ?? []).slice(0, perDomain));
+  }
+  return out.sort().slice(0, maxPerHub);
+}
+
 /**
  * Pure detector: cross-domain node pairs with no direct link but at least
  * `minSharedNeighbors` common neighbors.
@@ -71,42 +109,60 @@ export function detectCrossDomainMissingLinks(
   nodes: readonly DreamGraphNode[],
   edges: readonly DreamGraphUndirectedEdge[],
   minSharedNeighbors = DEFAULT_MIN_SHARED_NEIGHBORS,
+  options: DetectCrossDomainMissingLinksOptions = {},
 ): CrossDomainMissingLink[] {
   if (minSharedNeighbors < 1 || nodes.length < 2) return [];
 
+  const maxOutputLinks = options.maxOutputLinks ?? DEFAULT_MAX_OUTPUT_MISSING_LINKS;
+  const maxNeighborsPerHub =
+    options.maxNeighborsPerHubForPairing ?? DEFAULT_MAX_NEIGHBORS_PER_HUB_FOR_PAIRING;
+  if (maxOutputLinks <= 0 || maxNeighborsPerHub < 2) return [];
+
   const domainById = new Map(nodes.map((n) => [n.id, n.domain] as const));
   const adj = buildAdjacency(edges);
-  const ids = [...domainById.keys()].sort();
-  const out: CrossDomainMissingLink[] = [];
+  const sharedByPair = new Map<string, Set<string>>();
 
-  for (let i = 0; i < ids.length; i += 1) {
-    const idA = ids[i]!;
-    const domainA = domainById.get(idA);
-    if (!domainA) continue;
-    const neighA = adj.get(idA) ?? new Set<string>();
-    for (let j = i + 1; j < ids.length; j += 1) {
-      const idB = ids[j]!;
-      const domainB = domainById.get(idB);
-      if (!domainB || domainA === domainB) continue;
-      if (hasDirectEdge(adj, idA, idB)) continue;
-      const neighB = adj.get(idB) ?? new Set<string>();
-      const shared: string[] = [];
-      for (const n of neighA) {
-        if (neighB.has(n)) shared.push(n);
+  const hubIds = [...adj.keys()].sort();
+  for (const hub of hubIds) {
+    const capped = cappedHubNeighbors([...(adj.get(hub) ?? [])], domainById, maxNeighborsPerHub);
+    for (let i = 0; i < capped.length; i += 1) {
+      const u = capped[i]!;
+      const domainU = domainById.get(u);
+      if (!domainU) continue;
+      for (let j = i + 1; j < capped.length; j += 1) {
+        const v = capped[j]!;
+        const domainV = domainById.get(v);
+        if (!domainV || domainU === domainV) continue;
+        if (hasDirectEdge(adj, u, v)) continue;
+        const key = canonicalUndirectedPairKey(u, v);
+        let shared = sharedByPair.get(key);
+        if (!shared) {
+          shared = new Set();
+          sharedByPair.set(key, shared);
+        }
+        shared.add(hub);
       }
-      if (shared.length < minSharedNeighbors) continue;
-      shared.sort();
-      out.push({
-        nodeA: idA,
-        nodeB: idB,
-        domainA,
-        domainB,
-        sharedNeighbors: shared,
-      });
     }
   }
 
-  return out;
+  const out: CrossDomainMissingLink[] = [];
+  for (const [key, sharedSet] of sharedByPair) {
+    if (sharedSet.size < minSharedNeighbors) continue;
+    const [nodeA, nodeB] = key.split("\0") as [string, string];
+    const domainA = domainById.get(nodeA);
+    const domainB = domainById.get(nodeB);
+    if (!domainA || !domainB) continue;
+    const sharedNeighbors = [...sharedSet].sort();
+    out.push({ nodeA, nodeB, domainA, domainB, sharedNeighbors });
+  }
+
+  out.sort(
+    (a, b) =>
+      a.nodeA.localeCompare(b.nodeA) ||
+      a.nodeB.localeCompare(b.nodeB) ||
+      b.sharedNeighbors.length - a.sharedNeighbors.length,
+  );
+  return out.slice(0, maxOutputLinks);
 }
 
 function namespaceSlugFromPath(normalized: string): string | undefined {
@@ -157,8 +213,32 @@ export type WeeklyDreamSynthesisArtifact = {
   schemaVersion: 1;
   weekId: string;
   generatedAt: string;
+  /** Stable hash of undirected edge keys — idempotent re-runs in the same week. */
+  graphFingerprint: string;
   missingLinks: CrossDomainMissingLink[];
 };
+
+export function fingerprintUndirectedEdges(edges: readonly DreamGraphUndirectedEdge[]): string {
+  const keys = edges
+    .map(({ a, b }) => canonicalUndirectedPairKey(a, b))
+    .filter((k) => k.length > 0)
+    .sort();
+  return createHash("sha256").update(keys.join("\n")).digest("hex").slice(0, 32);
+}
+
+async function readWeeklyDreamArtifact(
+  reportPath: string,
+): Promise<WeeklyDreamSynthesisArtifact | null> {
+  try {
+    const raw = await readFile(reportPath, "utf8");
+    const parsed = JSON.parse(raw) as WeeklyDreamSynthesisArtifact;
+    if (parsed?.schemaVersion !== 1 || typeof parsed.weekId !== "string") return null;
+    return parsed;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
 
 export function weeklyDreamSynthesisReportPath(memoryDir: string, weekId: string): string {
   return path.join(memoryDir, "state", "dream-weekly-synthesis", `${weekId}.json`);
@@ -174,16 +254,39 @@ export async function runWeeklyDreamMissingLinkSynthesis(
     weekId?: string;
     minSharedNeighbors?: number;
     graphCaps?: Pick<GraphConstructionCapabilitySet, "entityGraph" | "timeGraph" | "causalGraph">;
+    force?: boolean;
+    maxOutputLinks?: number;
+    maxNeighborsPerHubForPairing?: number;
   } = {},
 ): Promise<{ weekId: string; missingLinks: CrossDomainMissingLink[]; reportPath: string | null }> {
   const weekId = options.weekId ?? isoWeekId(new Date());
   const edgesRaw = await readAllEdges(memoryDir, options.graphCaps ?? DEFAULT_DREAM_GRAPH_CAPS);
   const undirected = graphEdgesToUndirected(edgesRaw);
+  const graphFingerprint = fingerprintUndirectedEdges(undirected);
+  const reportPath =
+    undirected.length === 0 ? null : weeklyDreamSynthesisReportPath(memoryDir, weekId);
+
+  if (reportPath && !options.force) {
+    const existing = await readWeeklyDreamArtifact(reportPath);
+    if (
+      existing &&
+      existing.weekId === weekId &&
+      existing.graphFingerprint === graphFingerprint &&
+      Array.isArray(existing.missingLinks)
+    ) {
+      return { weekId, missingLinks: existing.missingLinks, reportPath };
+    }
+  }
+
   const nodes = collectNodeIds(undirected);
   const missingLinks = detectCrossDomainMissingLinks(
     nodes,
     undirected,
     options.minSharedNeighbors ?? DEFAULT_MIN_SHARED_NEIGHBORS,
+    {
+      maxOutputLinks: options.maxOutputLinks,
+      maxNeighborsPerHubForPairing: options.maxNeighborsPerHubForPairing,
+    },
   );
 
   if (undirected.length === 0) {
@@ -194,10 +297,10 @@ export async function runWeeklyDreamMissingLinkSynthesis(
     schemaVersion: 1,
     weekId,
     generatedAt: new Date().toISOString(),
+    graphFingerprint,
     missingLinks,
   };
-  const reportPath = weeklyDreamSynthesisReportPath(memoryDir, weekId);
-  await mkdir(path.dirname(reportPath), { recursive: true });
-  await writeFileAtomically(reportPath, `${JSON.stringify(artifact, null, 2)}\n`);
+  await mkdir(path.dirname(reportPath!), { recursive: true });
+  await writeFileAtomically(reportPath!, `${JSON.stringify(artifact, null, 2)}\n`);
   return { weekId, missingLinks, reportPath };
 }
