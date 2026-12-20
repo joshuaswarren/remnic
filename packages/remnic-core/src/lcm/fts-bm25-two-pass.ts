@@ -79,20 +79,20 @@ function hitKey(hit: FtsRankedHitKey): string {
  * Merge two FTS ranked lists. Pass-1 hits win score ties; pass-2-only hits are
  * penalized slightly so direct query matches stay on top.
  */
-export function mergeTwoPassRankedResults<T extends FtsRankedHit>(
-  firstPass: readonly T[],
-  secondPass: readonly T[],
+export function mergeTwoPassRankedResults<H extends FtsRankedHit>(
+  firstPass: readonly H[],
+  secondPass: readonly H[],
   limit: number,
-): T[] {
+): H[] {
   if (limit <= 0) return [];
-  const byKey = new Map<string, T & { score: number }>();
+  const byKey = new Map<string, { hit: H; score: number }>();
 
   for (const row of firstPass) {
     const key = hitKey(row);
     const score = -row.rank;
     const existing = byKey.get(key);
     if (!existing || score > existing.score) {
-      byKey.set(key, { ...row, score });
+      byKey.set(key, { hit: row, score });
     }
   }
 
@@ -101,20 +101,16 @@ export function mergeTwoPassRankedResults<T extends FtsRankedHit>(
     const score = -row.rank * SECOND_PASS_SCORE_FACTOR;
     const existing = byKey.get(key);
     if (!existing) {
-      byKey.set(key, { ...row, score });
+      byKey.set(key, { hit: row, score });
       continue;
     }
     if (score > existing.score) {
-      byKey.set(key, { ...row, score: Math.max(existing.score, score) });
+      byKey.set(key, { hit: row, score: Math.max(existing.score, score) });
     }
   }
 
   return [...byKey.values()]
-    .sort((a, b) => b.score - a.score || a.turn_index - b.turn_index)
+    .sort((a, b) => b.score - a.score || a.hit.turn_index - b.hit.turn_index)
     .slice(0, limit)
-    .map(({ score, ...rest }) => {
-      const ranked = { ...rest, rank: -score };
-      // SAFETY: `ranked` keeps all pass-specific hit fields and updates rank for merged ordering.
-      return ranked as T;
-    });
+    .map(({ hit, score }) => ({ ...hit, rank: -score }));
 }
