@@ -874,3 +874,28 @@ test("listPairsAsync returns valid pairs to a fresh caller immediately after a p
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("readRecentCommitmentsFromDir serializes concurrent hot-cache-disabled recalls without dropping valid commitments", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-nocache-conc-"));
+  try {
+    const commitDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(commitDir, { recursive: true });
+    await writeFile(
+      path.join(commitDir, "c1.md"),
+      "---\nid: c-conc\ncategory: commitment\nstatus: active\nconfidence: 0.9\nupdated: 2026-12-19T12:00:00.000Z\n---\n\nBoth hot-cache-disabled recalls must receive this commitment.\n",
+      "utf8",
+    );
+    const [a, b] = await Promise.all([
+      readRecentCommitmentsFromDir(dir, Date.now(), undefined, 1, undefined, undefined, { hotCacheEnabled: false }),
+      readRecentCommitmentsFromDir(dir, Date.now(), undefined, 1, undefined, undefined, { hotCacheEnabled: false }),
+    ]);
+    assert.equal(a.length, 1);
+    assert.equal(b.length, 1);
+    assert.equal(a[0]?.id, "c-conc");
+    assert.equal(b[0]?.id, "c-conc");
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

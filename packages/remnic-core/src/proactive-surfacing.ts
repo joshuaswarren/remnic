@@ -359,6 +359,32 @@ function parseCommitmentMarkdown(fileName: string, raw: string): ProactiveSignal
  * `MAX_COMMITMENT_FILES_SCANNED` files) with corpus-version-keyed caching,
  * single-flight dedup, path containment, and AbortSignal cancellation.
  */
+function waitForCommitmentFlightSettlement(
+  flight: InFlightCommitments,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (flight.settled) return Promise.resolve(true);
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const cleanup = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      flight.completionListeners.delete(onDone);
+    };
+    const onDone = () => {
+      cleanup();
+      resolve(true);
+    };
+    const onAbort = () => {
+      cleanup();
+      resolve(false);
+    };
+    flight.completionListeners.add(onDone);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
 function awaitFlightWithCallerSignal(
   flight: InFlightCommitments,
   signal?: AbortSignal,
@@ -452,24 +478,28 @@ export async function readRecentCommitmentsFromDir(
   const canShareCache = hotCacheAllowed && (!readMemoryByPath || Boolean(cacheKeyId));
   const storeKey = path.resolve(memoryDir);
   const mapKey = readMemoryByPath ? `${memoryDir}::storage::${cacheKeyId ?? "uncached"}` : `${memoryDir}::raw`;
-  if (canShareCache) {
-    const cached = commitmentsCache.get(mapKey);
-    if (
-      cached &&
-      cached.version === corpusVersion &&
-      nowMs - cached.fetchedAtMs < ttlMs
-    ) {
-      if (cacheOptions?.onItem) {
-        for (const item of cached.items) cacheOptions.onItem(item);
+  // Strictly bound outstanding filesystem scans to at most one per store directory.
+  // Compatible callers share an in-flight scan; incompatible callers (hot cache disabled,
+  // different key, or newer corpusVersion) wait abort-aware for settlement and retry so
+  // valid commitments are never dropped while stalled scans never accumulate.
+  while (true) {
+    if (signal?.aborted) return [];
+    if (canShareCache) {
+      const cached = commitmentsCache.get(mapKey);
+      if (
+        cached &&
+        cached.version === corpusVersion &&
+        nowMs - cached.fetchedAtMs < ttlMs
+      ) {
+        if (cacheOptions?.onItem) {
+          for (const item of cached.items) cacheOptions.onItem(item);
+        }
+        return cached.items;
       }
-      return cached.items;
     }
-  }
 
-  // Strictly bound outstanding filesystem scans to at most one per store directory,
-  // even when hot cache is disabled or corpusVersion advances while a prior scan is stalled.
-  const existingFlight = inFlightCommitments.get(storeKey);
-  if (existingFlight) {
+    const existingFlight = inFlightCommitments.get(storeKey);
+    if (!existingFlight) break;
     if (
       canShareCache &&
       existingFlight.canShareCache &&
@@ -484,7 +514,8 @@ export async function readRecentCommitmentsFromDir(
         if (cacheOptions?.onItem) existingFlight.listeners.delete(cacheOptions.onItem);
       });
     }
-    return [];
+    const settled = await waitForCommitmentFlightSettlement(existingFlight, signal);
+    if (!settled || signal?.aborted) return [];
   }
 
   const items: ProactiveSignalInput[] = [];
