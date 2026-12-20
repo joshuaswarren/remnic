@@ -861,6 +861,34 @@ function joinGraphBuild(
 }
 
 /**
+ * Start one background rebuild for `key` after the caller was already served the
+ * cached graph (TTL-stale or stamp-stale). At most one refresh runs per key and
+ * a failed refresh backs off for one TTL, so a write storm cannot start a build
+ * per recall. Returns true only when a build was actually started, so callers
+ * count a stale hit that dispatched a refresh, not a skipped/backed-off one.
+ */
+function refreshHarmonicGraphBehindCaller(
+  key: string,
+  stamp: string,
+  options: GraphReadOptions,
+  ttlMs: number,
+  nowMs: number,
+): boolean {
+  const failedAtMs = refreshFailedAtMs.get(key);
+  const backingOff = failedAtMs !== undefined && nowMs - failedAtMs < ttlMs;
+  if (backingOff) return false;
+  // Never stack a second build over one that is already running for this key
+  // (even a previous-stamp one): it is already filling the cache and a parallel
+  // scan would only race it for CPU and the single cache slot.
+  if (graphBuilds.has(key)) return false;
+  startGraphBuild(key, stamp, options).promise.catch((err) => {
+    rememberRefreshFailure(key);
+    log.debug(`harmonic graph refresh failed: ${err}`);
+  });
+  return true;
+}
+
+/**
  * `readProjectedHarmonicGraph` with an opt-in in-memory cache. Every recall used
  * to re-read all nodes, anchors and source memories from disk (about 4.7 s on a
  * 2107 node, 9199 anchor, 4105 source graph). With `useCache` a completed graph is
@@ -868,12 +896,14 @@ function joinGraphBuild(
  * cold-write version sentinels (bumped by every memory write, in any process) and
  * the graph version sentinel (bumped by node and anchor writes). A stamp read is
  * four stats, not a scan of the memories. The TTL bounds the one input a sentinel
- * cannot see, which is wall-clock validity expiry; past it the stale graph is served
- * while one refresh runs (up to GRAPH_CACHE_MAX_STALE_MS). A changed stamp always
- * waits for a fresh build, because a stale graph could carry governed metadata of a
- * memory that left the active set. Concurrent misses share one build. An explicit
- * `nowMs` bypasses the cache so tests stay deterministic. The cached arrays are
- * frozen: callers must not mutate them.
+ * cannot see, which is wall-clock validity expiry. Past the TTL — or when the
+ * stamp changed — the cached graph is served stale while one refresh runs behind
+ * the caller (stale-while-revalidate, issue #15477, up to
+ * GRAPH_CACHE_MAX_STALE_MS and never past `validUntilMs`, so an expired
+ * `invalid_at` still ends the entry at the exact instant). A cold cache, or one
+ * past that stale window, is rebuilt before it is served. Concurrent misses
+ * share one build. An explicit `nowMs` bypasses the cache so tests stay
+ * deterministic. The cached arrays are frozen: callers must not mutate them.
  */
 export async function readProjectedHarmonicGraph(options: {
   memoryDir: string;
@@ -909,24 +939,39 @@ export async function readProjectedHarmonicGraph(options: {
   const nowMs = Date.now();
   const hit = graphCache.get(key);
   // A source's `invalid_at` passing changes the projection without bumping the stamp, so it ends the entry
-  // at the exact instant, however fresh the entry is.
-  if (hit && hit.stamp === stamp && nowMs < hit.validUntilMs && nowMs - hit.builtAtMs < ttlMs + GRAPH_CACHE_MAX_STALE_MS) {
+  // at the exact instant, however fresh the entry is. Past the stale window (TTL +
+  // GRAPH_CACHE_MAX_STALE_MS) the graph is rebuilt before it is served.
+  const withinStaleWindow =
+    hit !== undefined && nowMs < hit.validUntilMs && nowMs - hit.builtAtMs < ttlMs + GRAPH_CACHE_MAX_STALE_MS;
+  if (hit && withinStaleWindow && hit.stamp === stamp) {
     harmonicGraphCacheStats.hits++;
     graphCache.delete(key);
     graphCache.set(key, hit);
-    if (nowMs - hit.builtAtMs >= ttlMs) {
+    if (nowMs - hit.builtAtMs >= ttlMs && refreshHarmonicGraphBehindCaller(key, stamp, options, ttlMs, nowMs)) {
       harmonicGraphCacheStats.stale++;
-      const failedAtMs = refreshFailedAtMs.get(key);
-      const backingOff = failedAtMs !== undefined && nowMs - failedAtMs < ttlMs;
-      if (graphBuilds.get(key)?.stamp !== stamp && !backingOff) {
-        startGraphBuild(key, stamp, options).promise.catch((err) => {
-          rememberRefreshFailure(key);
-          log.debug(`harmonic graph refresh failed: ${err}`);
-        });
-      }
     }
     return hit.graph;
   }
+  // Stale-while-revalidate on a stamp change (issue #15477): every memory write
+  // bumps the corpus sentinel, so the cached graph stopped matching the stamp
+  // and every recall waited for a full rebuild — a 2100-node / 4100-source
+  // projection took seconds, so the harmonic section hit its wait budget and
+  // dropped out of the recall on ~46% of calls under steady write traffic.
+  // Serve the cached graph now and rebuild behind the caller: the same
+  // contract the TTL-stale path above already uses, bounded by the same
+  // `validUntilMs` (an expired `invalid_at` still ends the entry at the exact
+  // instant) and the same stale window. A graph past that window — or no
+  // cached graph at all — is still rebuilt before it is served.
+  if (hit && withinStaleWindow && hit.stamp !== stamp) {
+    harmonicGraphCacheStats.hits++;
+    graphCache.delete(key);
+    graphCache.set(key, hit);
+    if (refreshHarmonicGraphBehindCaller(key, stamp, options, ttlMs, nowMs)) harmonicGraphCacheStats.stale++;
+    return hit.graph;
+  }
+  // Past `validUntilMs` or the stale window the entry can never be served again:
+  // drop it now so the build path does not leave a dead entry in the cache.
+  if (hit && !withinStaleWindow) graphCache.delete(key);
   const running = graphBuilds.get(key);
   if (running?.stamp === stamp) {
     harmonicGraphCacheStats.shared++;

@@ -254,6 +254,7 @@ import {
   tryLoadBenchModule,
 } from "./optional-bench.js";
 import { cmdSecurity } from "./cmd-security.js";
+import { cmdQmd } from "./cmd-qmd.js";
 import {
   LAUNCHD_LABEL,
   LAUNCHD_LABEL_CANDIDATES,
@@ -478,6 +479,7 @@ type CommandName =
   | "who-knows"
   | "promotion-candidates"
   | "security"
+  | "qmd"
   | "wearables"
   | "meetings" | "timeline" | "okf" | "location" | "export" | "standup" | "journal" | "journal-vault" | "activity-privacy" | "activity-export" | "activity-status" | "vault-publish" | "codegraph"
   | "external-wiki"
@@ -12720,6 +12722,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     case "security":
       await cmdSecurity(rest);
       break;
+    case "qmd":
+      await cmdQmd(rest);
+      break;
     case "doctor":
       await cmdDoctor();
       break;
@@ -13509,9 +13514,12 @@ Usage:
   remnic import-lossless-claw --src <path> [--dry-run] [--session-filter <id>]
     Migrate a lossless-claw LCM database into Remnic's LCM mode. Run
     'remnic import-lossless-claw --help' for full usage.
-  remnic backfill [--source <id>] [--dir <path>] [--limit <n>] [--dry-run] [--json]
+  remnic backfill [--source <id>] [--dir <path>] [--limit <n>]
+                  [--since <date>] [--until <date>] [--dry-run] [--json]
     Replay past session histories (Hermes/OpenClaw/Claude/Codex) into Remnic
     memory. Run 'remnic backfill --help' for full usage.
+  remnic backfill status [--dir <path>] [--json]
+    Show imported sessions, turns sent, the live watermark, and remaining work.
   remnic backfill check --questions <file> [--baseline] [--json]
     Score recall before/after a backfill over a multilingual question set.
   remnic capsule fork <archive> --target <dir> --fork-id <id>

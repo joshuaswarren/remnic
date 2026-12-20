@@ -25,7 +25,7 @@ import { log } from "./logger.js";
 import { createMemorySnapshot, loadTimeStamps } from "./memory-snapshot.js";
 import { assertMemoryFrontmatterId, warnProjectionFallback } from "./storage-guards.js";
 import { createTombstoneMigrationSourceContents } from "./storage/tombstone-migration-sources.js";
-import { MemoryReadStore, readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./storage/memory-read-store.js";
+import { MemoryReadStore, clearQuestionsCacheAndRefreshes, invalidateQuestionsCacheEntry, readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./storage/memory-read-store.js";
 import { runCommittedInvalidation } from "./storage/committed-invalidation.js";
 import { renderProfileWithLastUpdated, stripOkfProfileFrontmatter, withOkfProfileFrontmatter } from "./storage/profile-header.js";
 import { appendToProfileSerialized, commitConsolidatedProfileSerialized, type ProfileMutationPorts } from "./storage/profile-mutation.js";
@@ -87,6 +87,7 @@ import {
   updateCacheOnWrite,
   type HotCacheStatsSnapshot,
 } from "./memory-cache.js";
+import { patchRuleCacheAfterSingleFileWrite, ruleCacheEntryWarm } from "./storage/rule-cache-on-write.js";
 import {
   publishCorpusAfterScan,
   readWithStableStat,
@@ -4491,7 +4492,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   static clearAllStaticCaches(): void {
     entityMentionEpoch.reset();
     clearInFlightReads();
-    StorageManager.questionsCache.clear();
+    clearQuestionsCacheAndRefreshes(StorageManager.questionsCache);
     StorageManager.coldMemoriesCache.clear(); // also wipe the cold-scan TTL cache
     StorageManager.artifactWriteVersionByDir.clear();
     StorageManager.memoryStatusVersionByDir.clear();
@@ -4595,21 +4596,15 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     if (scope === "memory-create" || opts.removedPath !== undefined) bumpCorpusMembershipVersion(this.baseDir);
     deleteInFlightReadsForDir(this.baseDir);
     let patchedOk = warm;
-    if (warm && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
-      // Re-read + parse the ONE just-written file so the cached object is
-      // exactly what a fresh disk scan would yield — serialize→parse normalizes
-      // fields (e.g. an empty array becomes undefined), and the in-memory write
-      // object would otherwise diverge from disk truth. This is a single O(1)
-      // read (the file is page-cache-hot), NOT the O(corpus) scan the cache
-      // exists to avoid.
-      // Best-effort re-parse: this cache patch runs AFTER the on-disk write and
-      // corpus-version bump have already persisted, so it must never fail the
-      // completed mutation. If the re-read throws (e.g. setSecureStoreKey(null)
-      // locked the store mid-await → SecureStoreLockedError), treat the entry as
-      // unpatchable — leave it version-invalidated so the next read rescans —
-      // rather than propagating and making writeMemory/updateMemory reject an
-      // already-durable write (which a caller would retry, duplicating memories).
-      // Issue #1902, Codex Medium.
+    let parsedWrite: MemoryFile | undefined;
+    // Also re-parse when only the derived rule view is warm: it is patched in place below (#15477).
+    if ((warm || ruleCacheEntryWarm(this.baseDir, prevVersion, keyId, this.hotCacheTtlMs())) && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
+      // Re-read + parse the ONE just-written file so the cached object is exactly
+      // what a fresh disk scan would yield (serialize→parse normalizes fields);
+      // one page-cache-hot read, NOT the O(corpus) scan the cache exists to avoid.
+      // Best-effort: this runs AFTER the write + bump persisted, so a throw (e.g.
+      // a locked secure store) leaves the entry version-invalidated for the next
+      // read to rescan rather than rejecting an already-durable write (#1902).
       let parsed: MemoryFile | undefined;
       try {
         [parsed] = await this.readParsedMemoriesFromPaths([opts.addedPath], 1);
@@ -4617,7 +4612,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         parsed = undefined;
       }
       if (parsed) {
-        updateCacheOnWrite(this.baseDir, parsed, keyId);
+        parsedWrite = parsed;
+        if (warm) updateCacheOnWrite(this.baseDir, parsed, keyId);
       } else {
         // Could not re-parse the write — don't trust the patched entry; leaving
         // it tagged at prevVersion means the version-bumped read rejects it
@@ -4649,18 +4645,18 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         setCachedMemories(this.baseDir, patched, produced, keyId, this.hotCacheTtlMs(), stats);
       }
     }
-    // Evict the non-hot layers; the hot layer is patched (or intentionally left
-    // to be version-rejected) above, not dropped here. Scope-aware (issue #1904):
-    // a `memory-create` evicts ONLY the derived episode/rule views, keeping the
-    // global QMD result caches and the version-keyed entity cache warm (a create
-    // adds a doc that is not yet in the QMD index and changes no existing doc's
-    // recall visibility). A `memory-mutate` (or scoped-off rollback) still evicts
-    // the derived + global QMD views so a superseded/edited memory cannot resurface
-    // from a stale recall bundle (issue #1535 correctness contract).
-    if (scope === "memory-create" && (StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true)) {
-      invalidateForScopeExceptHot(this.baseDir, "memory-create");
+    // Evict the non-hot layers (scope-aware, #1904): a create clears only the
+    // derived views (global QMD + entity stay warm); a mutate/rollback also
+    // clears the QMD views so a superseded memory cannot resurface (#1535).
+    // `keepLayers` names layers this write patched + re-keyed itself (#15477).
+    const scopedInvalidation = StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true;
+    const keepLayers = scopedInvalidation
+      ? patchRuleCacheAfterSingleFileWrite(this.baseDir, this, prevVersion, { produced, exclusive, keyId, added: parsedWrite, removedPath: opts.removedPath })
+      : undefined;
+    if (scope === "memory-create" && scopedInvalidation) {
+      invalidateForScopeExceptHot(this.baseDir, "memory-create", keepLayers);
     } else {
-      invalidateDerivedAndGlobalForDir(this.baseDir);
+      invalidateDerivedAndGlobalForDir(this.baseDir, keepLayers);
     }
     if (this.tombstoneStore) {
       this.tombstoneStore.invalidate();
@@ -6100,7 +6096,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return id;
   }
 
-  async readQuestions(opts?: { unresolvedOnly?: boolean }): Promise<
+  async readQuestions(opts?: { unresolvedOnly?: boolean; deadlineMs?: number }): Promise<
     Array<{
       id: string;
       question: string;
@@ -6116,7 +6112,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
   /** Invalidate the questions cache (call after writing a question). */
   invalidateQuestionsCache(): void {
-    StorageManager.questionsCache.delete(this.questionsDir);
+    invalidateQuestionsCacheEntry(StorageManager.questionsCache, this.questionsDir);
   }
 
   private parseQuestionFile(raw: string, filePath: string) {

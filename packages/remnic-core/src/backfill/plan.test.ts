@@ -150,3 +150,110 @@ test("planBackfill skips unreadable sessions and sidechain sessions", () => {
     ],
   );
 });
+
+function sessionAt(
+  sessionId: string,
+  startedAt: string,
+  turns: Array<[("user" | "assistant"), string]> = [["user", "hello"]],
+): BackfillSession {
+  return { ...session(sessionId, turns), startedAt };
+}
+
+test("planBackfill skips sessions started after the first import (seen-live lane)", () => {
+  const state = emptyBackfillState();
+  state.firstImportAt = "2026-03-01T00:00:00.000Z";
+  const plan = planBackfill(
+    [
+      sessionAt("s-before", "2026-02-01T00:00:00.000Z"),
+      sessionAt("s-during", "2026-03-01T00:00:00.000Z"),
+      sessionAt("s-after", "2026-03-15T00:00:00.000Z"),
+      session("s-undated", [["user", "no start time"]]),
+    ],
+    state,
+  );
+  assert.deepEqual(
+    plan.sessions.map((planned) => planned.sessionId),
+    ["s-before", "s-undated"],
+  );
+  assert.deepEqual(
+    plan.skippedSessions.map((skipped) => [skipped.sessionId, skipped.reason]),
+    [
+      ["s-during", "seen-live"],
+      ["s-after", "seen-live"],
+    ],
+  );
+});
+
+test("planBackfill includeLiveSessions overrides the seen-live watermark", () => {
+  const state = emptyBackfillState();
+  state.firstImportAt = "2026-03-01T00:00:00.000Z";
+  const plan = planBackfill(
+    [
+      sessionAt("s-before", "2026-02-01T00:00:00.000Z", [["user", "before"]]),
+      sessionAt("s-after", "2026-03-15T00:00:00.000Z", [["user", "after"]]),
+    ],
+    state,
+    { includeLiveSessions: true },
+  );
+  assert.deepEqual(
+    plan.sessions.map((planned) => planned.sessionId),
+    ["s-before", "s-after"],
+  );
+  assert.equal(plan.skippedSessions.length, 0);
+});
+
+test("planBackfill bounds the window with since and until", () => {
+  const plan = planBackfill(
+    [
+      sessionAt("s-old", "2026-01-01T00:00:00.000Z"),
+      sessionAt("s-in", "2026-02-01T00:00:00.000Z"),
+      sessionAt("s-edge", "2026-03-01T00:00:00.000Z"),
+      sessionAt("s-new", "2026-04-01T00:00:00.000Z"),
+    ],
+    emptyBackfillState(),
+    { since: "2026-01-15", until: "2026-03-01" },
+  );
+  assert.deepEqual(
+    plan.sessions.map((planned) => planned.sessionId),
+    ["s-in"],
+  );
+  assert.deepEqual(
+    plan.skippedSessions.map((skipped) => skipped.reason),
+    ["date-window", "date-window", "date-window"],
+  );
+});
+
+test("planBackfill applies the window before imported/seen-live skips", () => {
+  const state = emptyBackfillState();
+  state.firstImportAt = "2026-03-01T00:00:00.000Z";
+  state.importedSessions.claude = { "s-old": "2026-03-10T00:00:00.000Z" };
+  // s-old is inside the window (started before until) so it surfaces its real
+  // reason; s-live and s-ancient are cut by the window before either check.
+  const plan = planBackfill(
+    [
+      sessionAt("s-old", "2026-01-01T00:00:00.000Z"),
+      sessionAt("s-live", "2026-04-01T00:00:00.000Z"),
+      sessionAt("s-ancient", "2025-12-01T00:00:00.000Z"),
+    ],
+    state,
+    { since: "2026-01-01", until: "2026-02-01" },
+  );
+  assert.equal(plan.sessions.length, 0);
+  assert.deepEqual(
+    plan.skippedSessions.map((skipped) => skipped.reason),
+    ["already-imported", "date-window", "date-window"],
+  );
+});
+
+test("planBackfill keeps undated sessions regardless of window bounds", () => {
+  const plan = planBackfill(
+    [session("s-undated", [["user", "hi"]]), sessionAt("s-old", "2020-01-01T00:00:00.000Z")],
+    emptyBackfillState(),
+    { since: "2026-01-01", until: "2026-12-31" },
+  );
+  assert.deepEqual(
+    plan.sessions.map((planned) => planned.sessionId),
+    ["s-undated"],
+  );
+  assert.equal(plan.skippedSessions[0].reason, "date-window");
+});

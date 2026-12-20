@@ -33,6 +33,70 @@ import {
 import { rememberRawFrontmatter } from "./memory-frontmatter-metadata.js";
 import { corpusScanWorker } from "../corpus-scan-worker-host.js";
 
+/** One parsed questions/<id>.md record (the readQuestions element shape). */
+type QuestionRecord = {
+  id: string;
+  question: string;
+  context: string;
+  priority: number;
+  resolved: boolean;
+  created: string;
+  filePath: string;
+};
+
+/** In-flight questionsDir scans, one per directory — readQuestions serves a
+ * stale entry while one refresh runs, so a burst of recalls on a huge
+ * questions/ dir never starts a second O(N) filesystem scan. Entries remove
+ * themselves when the scan settles, so the map stays empty at rest. */
+const questionsRefreshPromises = new Map<string, Promise<QuestionRecord[]>>();
+
+/** Per-directory scan generation. invalidateQuestionsCache bumps it so a
+ * scan that started before a write can neither publish its pre-write
+ * snapshot nor be joined by later reads (see retireQuestionsRefresh). */
+const questionsRefreshGenerations = new Map<string, number>();
+
+/** Serve a stale questions entry at most this long past its scan; older
+ * entries fall through to the blocking read so a permanently failing
+ * refresh cannot keep serving deleted questions. */
+const QUESTIONS_STALE_SERVE_MAX_MS = 10 * 60_000;
+
+/** Retire the in-flight questions scan for a directory: bump its generation
+ * (the scan's publish is then dropped) and drop the single-flight entry so
+ * the next read starts a fresh scan instead of joining the pre-write one. */
+export function retireQuestionsRefresh(dir: string): void {
+  questionsRefreshGenerations.set(dir, (questionsRefreshGenerations.get(dir) ?? 0) + 1);
+  questionsRefreshPromises.delete(dir);
+}
+
+/** Retire every in-flight questions scan (clearAllStaticCaches). */
+export function clearQuestionsRefreshes(): void {
+  for (const dir of questionsRefreshPromises.keys()) {
+    questionsRefreshGenerations.set(dir, (questionsRefreshGenerations.get(dir) ?? 0) + 1);
+  }
+  questionsRefreshPromises.clear();
+}
+
+type QuestionsCacheEntry = { questions: QuestionRecord[]; loadedAt: number };
+
+/** Drop one directory's completed questions entry and retire its scan —
+ * the whole invalidation writeQuestion/resolveQuestion need. */
+export function invalidateQuestionsCacheEntry(
+  questionsCache: Map<string, QuestionsCacheEntry>,
+  dir: string,
+): void {
+  questionsCache.delete(dir);
+  retireQuestionsRefresh(dir);
+}
+
+/** Drop every completed questions entry and retire every in-flight scan
+ * (clearAllStaticCaches). */
+export function clearQuestionsCacheAndRefreshes(
+  questionsCache: Map<string, QuestionsCacheEntry>,
+): void {
+  clearQuestionsRefreshes();
+  questionsCache.clear();
+}
+
 export interface MemoryReadStoreDeps {
   /** Live class object of the host instance — shared static caches (see storage.ts storageManagerClass). */
   readonly storageManagerClass: typeof StorageManager;
@@ -765,7 +829,7 @@ export class MemoryReadStore {
   }
 
   async readQuestions(
-    opts?: { unresolvedOnly?: boolean },
+    opts?: { unresolvedOnly?: boolean; deadlineMs?: number },
   ): Promise<
     Array<{
       id: string;
@@ -778,39 +842,135 @@ export class MemoryReadStore {
     }>
   > {
     const cacheKey = this.deps.questionsDir;
-    const cached = this.deps.storageManagerClass.questionsCache.get(cacheKey);
-    if (cached && Date.now() - cached.loadedAt < this.deps.storageManagerClass.QUESTIONS_CACHE_TTL_MS) {
+    const cls = this.deps.storageManagerClass;
+    const filter = (all: QuestionRecord[]) =>
+      opts?.unresolvedOnly ? all.filter((q) => !q.resolved) : all;
+    const cached = cls.questionsCache.get(cacheKey);
+    if (cached && Date.now() - cached.loadedAt < cls.QUESTIONS_CACHE_TTL_MS) {
       // Check dir mtime for cross-process invalidation — if another process
       // wrote/resolved a question, the directory mtime will be newer than loadedAt.
       try {
         const dirStat = await stat(this.deps.questionsDir);
         if (dirStat.mtimeMs <= cached.loadedAt) {
-          const all = cached.questions;
-          return opts?.unresolvedOnly ? all.filter((q) => !q.resolved) : all;
+          return filter(cached.questions);
         }
       } catch {
-        // Dir doesn't exist — fall through to re-read
+        // Dir doesn't exist — fall through to the stale-serve + refresh below.
       }
     }
 
-    try {
-      const files = await readdir(this.deps.questionsDir);
-      const questions = [];
-      for (const file of files) {
-        if (isMacOsReplicationJunkBasename(file) || !file.endsWith(".md")) continue;
-        const filePath = path.join(this.deps.questionsDir, file);
-        const raw = await readMaybeEncryptedFile(filePath, this.deps._secureStoreKey, this.deps.baseDir);
-        const parsed = this.deps.parseQuestionFile(raw, filePath);
-        if (parsed) {
-          questions.push(parsed);
-        }
-      }
-      const sorted = questions.sort((a, b) => b.priority - a.priority);
-      this.deps.storageManagerClass.questionsCache.set(cacheKey, { questions: sorted, loadedAt: Date.now() });
-      return opts?.unresolvedOnly ? sorted.filter((q) => !q.resolved) : sorted;
-    } catch {
-      return [];
+    if (cached && Date.now() - cached.loadedAt < QUESTIONS_STALE_SERVE_MAX_MS) {
+      // Stale entry: serve it now and repopulate in the background. The
+      // serial O(N) scan of a large questions/ dir used to block every recall
+      // inside this await; staleness stays inside the TTL window the cache
+      // contract already tolerates. Past QUESTIONS_STALE_SERVE_MAX_MS the
+      // entry is too old to serve — fall through to the blocking read so a
+      // refresh that keeps failing cannot resurrect deleted questions.
+      void this.questionsRefresh(cacheKey).catch(() => {});
+      return filter(cached.questions);
     }
+
+    // Cold path (or an over-age stale entry): one single-flight scan. A
+    // caller with a deadline gets [] on timeout while the scan keeps filling
+    // the cache for the next call.
+    const deadlineAt =
+      opts?.deadlineMs !== undefined && opts.deadlineMs >= 0
+        ? Date.now() + opts.deadlineMs
+        : undefined;
+    for (;;) {
+      const generation = questionsRefreshGenerations.get(cacheKey) ?? 0;
+      const refresh = this.questionsRefresh(cacheKey);
+      if (deadlineAt !== undefined) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const outcome = await Promise.race([
+          refresh.then(
+            () => "done" as const,
+            () => "error" as const,
+          ),
+          new Promise<"timeout">((resolve) => {
+            timer = setTimeout(() => resolve("timeout"), Math.max(0, deadlineAt - Date.now()));
+          }),
+        ]);
+        clearTimeout(timer);
+        if (outcome !== "done") return [];
+      }
+      try {
+        const questions = await refresh;
+        // A write invalidated the cache while this scan ran: its snapshot
+        // predates the write, so start over on the fresh scan rather than
+        // serve (or cache-publish) pre-write state.
+        if ((questionsRefreshGenerations.get(cacheKey) ?? 0) !== generation) continue;
+        return filter(questions);
+      } catch {
+        return [];
+      }
+    }
+  }
+
+  /** Single-flight questionsDir scan: at most one filesystem pass per
+   * directory at a time, shared by the stale-serve refresh and cold reads. */
+  private questionsRefresh(cacheKey: string): Promise<QuestionRecord[]> {
+    const inflight = questionsRefreshPromises.get(cacheKey);
+    if (inflight) return inflight;
+    const scanStartMs = Date.now();
+    const generation = questionsRefreshGenerations.get(cacheKey) ?? 0;
+    const scan = this.scanQuestions()
+      .then((sorted) => {
+        // loadedAt is the scan START, not completion: a question written or
+        // resolved while the scan ran bumps the directory mtime past it, so
+        // the next read notices the stale entry instead of serving a set the
+        // write never landed in. A generation bump means the cache was
+        // invalidated mid-scan — drop this pre-write snapshot entirely.
+        if ((questionsRefreshGenerations.get(cacheKey) ?? 0) === generation) {
+          this.deps.storageManagerClass.questionsCache.set(cacheKey, { questions: sorted, loadedAt: scanStartMs });
+        }
+        return sorted;
+      })
+      .finally(() => {
+        if (questionsRefreshPromises.get(cacheKey) === scan) {
+          questionsRefreshPromises.delete(cacheKey);
+        }
+      });
+    questionsRefreshPromises.set(cacheKey, scan);
+    return scan;
+  }
+
+  /** Read and parse every question file. Reads run in batches of
+   * normalizeMemoryReadBatchSize() — tens of thousands of files used to be
+   * awaited one at a time here. */
+  private async scanQuestions(): Promise<QuestionRecord[]> {
+    let files: string[];
+    try {
+      files = await readdir(this.deps.questionsDir);
+    } catch (error) {
+      // A missing questions/ dir is authoritative: zero questions, not a
+      // refresh failure that would leave a stale cache serving deleted
+      // records forever.
+      if (isErrnoCode(error, "ENOENT") || isErrnoCode(error, "ENOTDIR")) return [];
+      throw error;
+    }
+    const names = files.filter(
+      (file) => !isMacOsReplicationJunkBasename(file) && file.endsWith(".md"),
+    );
+    const batchSize = this.deps.normalizeMemoryReadBatchSize();
+    const questions: QuestionRecord[] = [];
+    for (let i = 0; i < names.length; i += batchSize) {
+      const batch = await Promise.all(
+        names.slice(i, i + batchSize).map(async (file) => {
+          const filePath = path.join(this.deps.questionsDir, file);
+          const raw = await readMaybeEncryptedFile(
+            filePath,
+            this.deps._secureStoreKey,
+            this.deps.baseDir,
+          );
+          return this.deps.parseQuestionFile(raw, filePath);
+        }),
+      );
+      for (const parsed of batch) {
+        if (parsed) questions.push(parsed);
+      }
+    }
+    return questions.sort((a, b) => b.priority - a.priority);
   }
 }
 export { readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./windowed-memory-read.js";

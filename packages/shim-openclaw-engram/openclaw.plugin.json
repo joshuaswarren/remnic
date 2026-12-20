@@ -5095,8 +5095,8 @@
       },
       "qmdSupportedVersion": {
         "type": "string",
-        "default": "2.8.3",
-        "description": "QMD version this build expects. Auto-upgrade installs only versions below 2.8.3; 2.8.3+ needs the manual install in docs/qmd-2.8.3.md."
+        "default": "2.9.0",
+        "description": "QMD version this build expects. For 2.8.3+ the auto-upgrade path builds the pinned tag plus patches (docs/qmd-2.9.0.md); it never installs stock npm for those versions."
       },
       "qmdTierAutoBackfillEnabled": {
         "type": "boolean",
@@ -8023,12 +8023,12 @@
     "qmdSupportedVersion": {
       "label": "QMD Supported Version",
       "advanced": true,
-      "placeholder": "2.8.3"
+      "placeholder": "2.9.0"
     },
     "qmdAutoUpgradeEnabled": {
       "label": "QMD Auto Upgrade",
       "advanced": true,
-      "help": "Upgrade PATH/fallback QMD installs below 2.8.3; 2.8.3+ needs the manual pinned-build install; explicit qmdPath installs are skipped."
+      "help": "Upgrade PATH/fallback QMD installs to the pinned patched build; 2.8.3+ goes through the autopatcher, never stock npm; explicit qmdPath installs are skipped."
     },
     "qmdAutoUpgradeCheckIntervalMs": {
       "label": "QMD Auto Upgrade Interval",

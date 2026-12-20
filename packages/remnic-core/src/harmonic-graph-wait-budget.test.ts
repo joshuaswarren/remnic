@@ -1,8 +1,8 @@
 // A caller that exceeds the harmonic graph wait budget leaves without the
 // graph. The build it abandoned keeps running and populates the cache, so the
-// next recall does not pay the same wait. Without this bound a write storm —
-// every memory write bumps the version stamp — keeps every recall waiting for
-// a full rebuild until the outer enrichment deadline cuts it off.
+// next recall does not pay the same wait. The wait budget bounds a COLD build
+// (no cached graph, or one past its stale window); a stamp change is served
+// stale-while-revalidating and never reaches this budget (issue #15477).
 
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -56,8 +56,9 @@ test("a caller past the wait budget leaves; the build finishes and warms the cac
   await withDir(async (memoryDir, storage) => {
     const memory = await storage.writeMemory("fact", "bounded wait fact", { source: "test" });
     await recordAbstractionNode({ memoryDir, node: node("n1", "bounded wait fact", [memory.id]) });
-    await read(memoryDir);
-    bumpMemoryCorpusVersionForDir(memoryDir);
+    // A cold cache is what reaches the wait budget: a stamp change over a cached
+    // graph is answered stale-while-revalidating (issue #15477).
+    clearHarmonicGraphCache();
 
     setHarmonicGraphBuildTestHooks({ buildDelayMs: 250 });
     t.after(() => setHarmonicGraphBuildTestHooks(null));

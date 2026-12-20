@@ -317,6 +317,25 @@ export function getCachedRuleMemories(
 }
 
 /** Build and cache the rule memories from the full memory list. */
+export const DERIVED_RULE_MEMORIES_LAYER = "derived-rule-memories";
+
+/**
+ * Cache a rule view that was built incrementally (issue #15477) — the rule
+ * list and its source-memory id map come from the projection index plus the
+ * rules-directory scan instead of a full-corpus scan. Same version/key contract
+ * as {@link setCachedRuleMemories}.
+ */
+export function setCachedRuleMemoriesView(
+  baseDir: string,
+  data: { all: MemoryFile[]; byId: Map<string, MemoryFile> },
+  version: number,
+  cache = true,
+  keyId = "",
+): { all: MemoryFile[]; byId: Map<string, MemoryFile> } {
+  if (cache) ruleMemoriesByDir.set(baseDir, { data, version, keyId, loadedAt: Date.now() });
+  return data;
+}
+
 export function setCachedRuleMemories(
   baseDir: string,
   memories: MemoryFile[],
@@ -339,6 +358,94 @@ export function setCachedRuleMemories(
   const result = { all, byId };
   if (cache) ruleMemoriesByDir.set(baseDir, { data: result, version, keyId, loadedAt: Date.now() });
   return result;
+}
+
+function isRuleMemoriesViewCandidate(memory: MemoryFile): boolean {
+  return (
+    memory.frontmatter.category === "rule" &&
+    memory.frontmatter.status !== "archived" &&
+    memory.frontmatter.status !== "forgotten"
+  );
+}
+
+/**
+ * Incrementally patch the cached rule view for ONE single-file write, instead
+ * of dropping the derived cache on every corpus-version bump (issue #15477).
+ *
+ * A warm daemon wrote a memory, bumped the corpus sentinel, and then the next
+ * recall's `searchVerifiedSemanticRules` missed its version-keyed rule cache
+ * and called `readAllMemories()` — a scan of the whole corpus (140k+ files on a
+ * busy store). The write path already knows the exact MemoryFile it just
+ * parsed, so the rule view can be patched in place and re-keyed to the version
+ * the write produced (exactly how the hot-memories layer is patched).
+ *
+ * Returns true when the entry was patched (and re-keyed). False leaves the
+ * caller to evict as before: the entry is absent, belongs to another secure
+ * key identity, or is not at the version this write started from (a peer bump
+ * landed in between — its changes are unknown here, so a rescan is required).
+ *
+ * `loadedAt` is deliberately NOT refreshed: the TTL is the recovery bound for
+ * edits that bypass the version sentinel, and resetting it would let a write
+ * stream defer that fresh read indefinitely (same contract as
+ * promoteHotCacheVersion / the hot-cache single-file re-key).
+ */
+export function patchCachedRuleMemoriesOnWrite(
+  baseDir: string,
+  change: { added?: MemoryFile; removedPath?: string },
+  prevVersion: number,
+  nextVersion: number,
+  keyId = "",
+): boolean {
+  const entry = ruleMemoriesByDir.get(baseDir);
+  if (!entry || entry.keyId !== keyId || entry.version !== prevVersion) return false;
+
+  // Mutate the view in place: `byId` holds every memory (140k+ on a busy store)
+  // and `all` holds only the rules, so a patch touches O(rules) entries and
+  // never copies the id map.
+  const view = entry.data;
+  const added = change.added;
+  if (added !== undefined) {
+    // The index-built view holds only the rules plus their source memories. A
+    // new rule whose source memory is not in `byId` would verify as
+    // `source-memory-missing` (0.35) and drop out of results, so refuse the
+    // patch and let the caller evict/rebuild from the projection instead.
+    const sourceId = added.frontmatter.sourceMemoryId;
+    if (
+      isRuleMemoriesViewCandidate(added) &&
+      sourceId !== undefined &&
+      sourceId.length > 0 &&
+      sourceId !== added.frontmatter.id &&
+      !view.byId.has(sourceId)
+    ) {
+      return false;
+    }
+  }
+  if (change.removedPath !== undefined) {
+    const removedPath = change.removedPath;
+    // `byId` holds every memory, not only the rules: reverse-look the removed
+    // path up by id so a deleted non-rule (or archived rule) cannot linger as
+    // a resolvable source.
+    for (const [id, memory] of view.byId) {
+      if (memory.path === removedPath) view.byId.delete(id);
+    }
+    view.all = view.all.filter((memory) => memory.path !== removedPath);
+  }
+  if (added !== undefined) {
+    // A frontmatter rewrite can re-key the record id in place: drop every other
+    // id at the same path so the view cannot resolve the previous record
+    // (whether or not that record was a live rule in `all`).
+    for (const [id, memory] of view.byId) {
+      if (memory.path === added.path && id !== added.frontmatter.id) view.byId.delete(id);
+    }
+    view.byId.set(added.frontmatter.id, added);
+    // A changed memory replaces the previous object for the same path/id.
+    view.all = view.all.filter(
+      (memory) => memory.path !== added.path && memory.frontmatter.id !== added.frontmatter.id,
+    );
+    if (isRuleMemoriesViewCandidate(added)) view.all.push(added);
+  }
+  entry.version = nextVersion;
+  return true;
 }
 
 // QMD search result cache — short-lived (60s TTL) to avoid stale results
@@ -534,9 +641,17 @@ export function invalidateForScope(baseDir: string, scope: MemoryMutationScope):
  * episode/rule views (hot patched, QMD/entities/archive kept warm), which is
  * the whole point of #1904 — a create must not evict the QMD result caches.
  */
-export function invalidateForScopeExceptHot(baseDir: string, scope: MemoryMutationScope): void {
+export function invalidateForScopeExceptHot(
+  baseDir: string,
+  scope: MemoryMutationScope,
+  /** Layers the write path patched + re-keyed itself (issue #15477): kept warm
+   *  instead of evicted. `derived-rule-memories` is patched in place by the
+   *  single-file write fast path once the write reported the parsed memory. */
+  keepLayers?: readonly string[],
+): void {
   for (const layer of ALL_CACHE_LAYERS) {
     if (layer.name === "hot-memories") continue;
+    if (keepLayers?.includes(layer.name)) continue;
     if (layer.evictOn[scope]) layer.invalidateForDir(baseDir);
   }
 }
@@ -552,7 +667,11 @@ export function invalidateForScopeExceptHot(baseDir: string, scope: MemoryMutati
  * layer remains reachable for the wholesale `invalidateAllForDir` /
  * `clearMemoryCache` chokepoint used by bulk/ambiguous mutations.
  */
-export function invalidateDerivedAndGlobalForDir(baseDir: string): void {
+export function invalidateDerivedAndGlobalForDir(
+  baseDir: string,
+  /** Layers the write path patched + re-keyed itself (issue #15477). */
+  keepLayers?: readonly string[],
+): void {
   // Preserve the layers a single-file write intentionally keeps warm (issue
   // #1902, Codex Medium): hot-memories is patched + re-keyed in place; the
   // entities layer is keyed on memory-status, which plain create/content writes
@@ -567,6 +686,7 @@ export function invalidateDerivedAndGlobalForDir(baseDir: string): void {
     ) {
       continue;
     }
+    if (keepLayers?.includes(layer.name)) continue;
     layer.invalidateForDir(baseDir);
   }
 }

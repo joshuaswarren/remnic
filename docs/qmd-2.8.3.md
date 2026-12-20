@@ -1,5 +1,9 @@
 # QMD 2.8.3 for Remnic
 
+> Superseded: the supported install is now QMD 2.9.0 — see
+> [qmd-2.9.0.md](qmd-2.9.0.md). This page stays for hosts still running the
+> 2.8.3 pinned build.
+
 Remnic's supported QMD install reports `2.8.3` from `qmd --version`. Stock
 `npm install -g @tobilu/qmd@2.8.3` prints the same string and is not the
 binary this tree expects. The install is one pinned commit of

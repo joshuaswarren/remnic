@@ -6,6 +6,12 @@ import { parseConfig } from "./config.js";
 import { summarizeExtractionLiveness, type ExtractionBufferSource } from "./extraction-liveness.js";
 import { readAggregateExtractionWatermark } from "./orchestration/extraction-watermark.js";
 import type { OperatorDoctorCheck } from "./operator-doctor-types.js";
+import { buildQmdPatchedBuildCheck, probeQmdPatchedBuildSummary } from "./operator-qmd-patch.js";
+import {
+  buildCaptureInstructions,
+  removeManagedCaptureInstructions,
+  upsertManagedCaptureInstructions,
+} from "./operator-capture-instructions.js";
 import { readEnvVar, resolveHomeDir } from "./runtime/env.js";
 import { resolvePluginEntry } from "./plugin-entry-resolver.js";
 import {
@@ -186,6 +192,10 @@ export interface OperatorSetupReport {
     available: boolean;
     collectionState: "present" | "missing" | "unknown" | "skipped";
     debugStatus: string;
+    patchedBuild?: {
+      version: string | null;
+      patched: boolean | null;
+    };
   };
   nativeKnowledge: {
     enabled: boolean;
@@ -685,64 +695,6 @@ async function summarizeNativeKnowledgeStatus(config: PluginConfig): Promise<{
   };
 }
 
-const CAPTURE_INSTRUCTIONS_START = "<!-- BEGIN ENGRAM EXPLICIT CAPTURE INSTRUCTIONS -->";
-const CAPTURE_INSTRUCTIONS_END = "<!-- END ENGRAM EXPLICIT CAPTURE INSTRUCTIONS -->";
-
-function buildCaptureInstructions(): string {
-  return [
-    CAPTURE_INSTRUCTIONS_START,
-    "# Memory",
-    "",
-    "Use this file for explicit memory capture notes when Engram runs in explicit or hybrid mode.",
-    "",
-    "## Suggested format",
-    "",
-    "- Write durable facts, decisions, commitments, or corrections.",
-    "- Keep entries concise and specific.",
-    "- Avoid secrets, tokens, and private credentials.",
-    "",
-    "## Example",
-    "",
-    "- Decision: recall benchmark packs live under `state/evals/benchmarks/`.",
-    "- Commitment: rerun `openclaw engram doctor --json` after changing retrieval settings.",
-    "",
-    CAPTURE_INSTRUCTIONS_END,
-  ].join("\n");
-}
-
-function upsertManagedCaptureInstructions(existing: string | null, snippet: string): { content: string; updated: boolean; installed: boolean } {
-  if (!existing || existing.trim().length === 0) {
-    return { content: `${snippet}\n`, updated: false, installed: true };
-  }
-  if (existing.includes(CAPTURE_INSTRUCTIONS_START) && existing.includes(CAPTURE_INSTRUCTIONS_END)) {
-    const next = existing.replace(
-      new RegExp(`${CAPTURE_INSTRUCTIONS_START}[\\s\\S]*?${CAPTURE_INSTRUCTIONS_END}`),
-      snippet,
-    );
-    return { content: next.endsWith("\n") ? next : `${next}\n`, updated: next !== existing, installed: false };
-  }
-  const trimmed = existing.trimEnd();
-  return {
-    content: `${trimmed}\n\n${snippet}\n`,
-    updated: false,
-    installed: true,
-  };
-}
-
-function removeManagedCaptureInstructions(existing: string): { content: string; removed: boolean } {
-  if (!existing.includes(CAPTURE_INSTRUCTIONS_START) || !existing.includes(CAPTURE_INSTRUCTIONS_END)) {
-    return { content: existing, removed: false };
-  }
-  const stripped = existing
-    .replace(new RegExp(`\\n*${CAPTURE_INSTRUCTIONS_START}[\\s\\S]*?${CAPTURE_INSTRUCTIONS_END}\\n*`), "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  return {
-    content: stripped.length > 0 ? `${stripped}\n` : "",
-    removed: true,
-  };
-}
-
 export async function runOperatorSetup(options: OperatorSetupOptions): Promise<OperatorSetupReport> {
   const now = options.now ?? new Date();
   const configStatus = await loadCliPluginConfig(options.configPath);
@@ -758,6 +710,11 @@ export async function runOperatorSetup(options: OperatorSetupOptions): Promise<O
       )
     : "skipped";
   const nativeKnowledgeStatus = await summarizeNativeKnowledgeStatus(options.orchestrator.config);
+
+  const qmdPatchProbe =
+    qmdAvailable && resolveQmdCapabilities(options.orchestrator.config).qmd
+      ? await probeQmdPatchedBuildSummary(options.orchestrator.config.qmdPath)
+      : null;
 
   const memoryDocPath = path.join(options.orchestrator.config.workspaceDir, "MEMORY.md");
   const captureInstructionsMode =
@@ -810,9 +767,20 @@ export async function runOperatorSetup(options: OperatorSetupOptions): Promise<O
     "Run `openclaw engram inventory --json` to capture a baseline footprint.",
     "If QMD is enabled and the collection is missing, add the collection to `~/.config/qmd/index.yml` and run `qmd update && qmd embed`.",
   ];
+  if (qmdPatchProbe?.patched === false) {
+    nextSteps.push("QMD is a stock npm build without the Remnic patches — run `openclaw engram qmd patch` (idempotent) or follow docs/qmd-2.9.0.md.");
+  }
   if (explicitCaptureEnabled && !memoryDocExists) {
     nextSteps.push("Run `openclaw engram setup --preview-capture-instructions` to review the managed explicit-capture snippet, then `--install-capture-instructions` to write it.");
   }
+
+  const qmdStatus: OperatorSetupReport["qmd"] = {
+    enabled: resolveQmdCapabilities(options.orchestrator.config).qmd,
+    available: qmdAvailable,
+    collectionState,
+    debugStatus: options.orchestrator.qmd.debugStatus(),
+    patchedBuild: qmdPatchProbe ?? undefined,
+  };
 
   return {
     schemaVersion: 1,
@@ -821,12 +789,7 @@ export async function runOperatorSetup(options: OperatorSetupOptions): Promise<O
     memoryDir: options.orchestrator.config.memoryDir,
     workspaceDir: options.orchestrator.config.workspaceDir,
     directories,
-    qmd: {
-      enabled: resolveQmdCapabilities(options.orchestrator.config).qmd,
-      available: qmdAvailable,
-      collectionState,
-      debugStatus: options.orchestrator.qmd.debugStatus(),
-    },
+    qmd: qmdStatus,
     nativeKnowledge: nativeKnowledgeStatus,
     explicitCapture: {
       captureMode: options.orchestrator.config.captureMode,
@@ -1246,6 +1209,12 @@ export async function runOperatorDoctor(options: OperatorDoctorOptions): Promise
       debugStatus: options.orchestrator.qmd.debugStatus(),
     },
   });
+
+  const qmdPatchCheck = await buildQmdPatchedBuildCheck(
+    resolveQmdCapabilities(config).qmd && qmdAvailable,
+    config.qmdPath,
+  );
+  if (qmdPatchCheck) checks.push(qmdPatchCheck);
 
   const conversationIndex = await options.orchestrator.conversationIndexCoordinator.getHealth();
   checks.push({

@@ -25,6 +25,16 @@ const checkJsonSchema = z.looseObject({
   delta: z.looseObject({ hits: z.number(), rate: z.number() }),
 });
 
+const statusJsonSchema = z.looseObject({
+  firstImportAt: z.string(),
+  importedSessions: z.looseObject({
+    total: z.number(),
+    bySource: z.record(z.string(), z.number()),
+  }),
+  turnFingerprints: z.number(),
+  remaining: z.looseObject({ sessionsPlanned: z.number() }),
+});
+
 interface CapturedIo {
   stdout: string;
   stderr: string;
@@ -304,5 +314,185 @@ test("backfill reports usage errors with exit code 1", async () => {
       1,
     );
     assert.match(noQuestions.stderr, /needs --questions/);
+  });
+});
+
+test("backfill import refuses while another import holds the run lock", async () => {
+  await withDir(async (dir) => {
+    const logDir = await writeClaudeDir(dir);
+    const memoryDir = path.join(dir, "memory");
+    const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const firstIo = captureIo();
+    const firstCode = runBackfillCliCommand(
+      {
+        homeDir: dir,
+        memoryDir,
+        io: firstIo.io,
+        ingest: async () => {
+          started.resolve();
+          await gate.promise;
+        },
+      },
+      ["--source", "claude", "--dir", logDir],
+    );
+    try {
+      // The first import has entered ingest → the run lock is held.
+      await started.promise;
+
+      const secondIo = captureIo();
+      const secondCode = await runBackfillCliCommand(
+        {
+          homeDir: dir,
+          memoryDir,
+          io: secondIo.io,
+          ingest: async () => {},
+        },
+        ["--source", "claude", "--dir", logDir],
+      );
+      assert.equal(secondCode, 1);
+      assert.match(secondIo.stderr, /another backfill is already running/);
+    } finally {
+      // Never leave the first command pending on an assertion failure.
+      gate.resolve();
+    }
+    assert.equal(await firstCode, 0);
+    assert.match(firstIo.stdout, /imported 1 session\(s\)/);
+  });
+});
+
+test("backfill skips sessions started after the first import (seen-live)", async () => {
+  await withDir(async (dir) => {
+    const logDir = await writeClaudeDir(dir);
+    const memoryDir = path.join(dir, "memory");
+    const deps = {
+      homeDir: dir,
+      memoryDir,
+      io: captureIo().io,
+      ingest: async () => {},
+      now: () => new Date("2026-06-01T00:00:00.000Z"),
+    };
+    const first = captureIo();
+    assert.equal(
+      await runBackfillCliCommand({ ...deps, io: first.io }, ["--source", "claude", "--dir", logDir]),
+      0,
+    );
+
+    // A session logged while the "live lane" was already active.
+    await writeFile(
+      path.join(logDir, "s-live.jsonl"),
+      JSON.stringify({
+        type: "user",
+        sessionId: "s-live",
+        timestamp: "2026-07-01T00:00:00.000Z",
+        message: { role: "user", content: "a live-era session" },
+      }),
+      "utf8",
+    );
+    const second = captureIo();
+    assert.equal(
+      await runBackfillCliCommand({ ...deps, io: second.io }, ["--source", "claude", "--dir", logDir]),
+      0,
+    );
+    assert.match(second.stdout, /skipped claude s-live: seen-live/);
+    assert.match(second.stdout, /0 session\(s\), 0 turn\(s\) to replay/);
+  });
+});
+
+test("backfill --since/--until bound the replay window", async () => {
+  await withDir(async (dir) => {
+    const logDir = path.join(dir, "claude-logs");
+    await mkdir(logDir, { recursive: true });
+    for (const [id, ts] of [
+      ["s-jan", "2026-01-01T00:00:00.000Z"],
+      ["s-feb", "2026-02-01T00:00:00.000Z"],
+    ] as const) {
+      await writeFile(
+        path.join(logDir, `${id}.jsonl`),
+        JSON.stringify({
+          type: "user",
+          sessionId: id,
+          timestamp: ts,
+          message: { role: "user", content: `message from ${id}` },
+        }),
+        "utf8",
+      );
+    }
+    const memoryDir = path.join(dir, "memory");
+    const captured = captureIo();
+    const code = await runBackfillCliCommand(
+      {
+        homeDir: dir,
+        memoryDir,
+        io: captured.io,
+        ingest: async () => {},
+      },
+      ["--source", "claude", "--dir", logDir, "--since", "2026-01-15", "--dry-run"],
+    );
+    assert.equal(code, 0);
+    assert.match(captured.stdout, /claude s-feb/);
+    assert.match(captured.stdout, /skipped claude s-jan: date-window/);
+
+    const untilIo = captureIo();
+    const untilCode = await runBackfillCliCommand(
+      {
+        homeDir: dir,
+        memoryDir,
+        io: untilIo.io,
+        ingest: async () => {},
+      },
+      ["--source", "claude", "--dir", logDir, "--until", "2026-01-15", "--dry-run"],
+    );
+    assert.equal(untilCode, 0);
+    assert.match(untilIo.stdout, /claude s-jan/);
+    assert.match(untilIo.stdout, /skipped claude s-feb: date-window/);
+  });
+});
+
+test("backfill status reports imported sessions, the live watermark, and remaining work", async () => {
+  await withDir(async (dir) => {
+    const logDir = await writeClaudeDir(dir);
+    const memoryDir = path.join(dir, "memory");
+
+    const beforeIo = captureIo();
+    assert.equal(
+      await runBackfillCliCommand(
+        { homeDir: dir, memoryDir, io: beforeIo.io },
+        ["status", "--dir", logDir],
+      ),
+      0,
+    );
+    assert.match(beforeIo.stdout, /no import yet/);
+    assert.match(beforeIo.stdout, /remaining: 1 session\(s\), 2 turn\(s\)/);
+
+    const importIo = captureIo();
+    assert.equal(
+      await runBackfillCliCommand(
+        {
+          homeDir: dir,
+          memoryDir,
+          io: importIo.io,
+          ingest: async () => {},
+          now: () => new Date("2026-06-01T00:00:00.000Z"),
+        },
+        ["--source", "claude", "--dir", logDir],
+      ),
+      0,
+    );
+
+    const afterIo = captureIo();
+    assert.equal(
+      await runBackfillCliCommand(
+        { homeDir: dir, memoryDir, io: afterIo.io },
+        ["status", "--dir", logDir, "--json"],
+      ),
+      0,
+    );
+    const status = statusJsonSchema.parse(JSON.parse(afterIo.stdout));
+    assert.equal(status.firstImportAt, "2026-06-01T00:00:00.000Z");
+    assert.equal(status.importedSessions.total, 1);
+    assert.equal(status.importedSessions.bySource.claude, 1);
+    assert.equal(status.turnFingerprints, 2);
+    assert.equal(status.remaining.sessionsPlanned, 0);
   });
 });

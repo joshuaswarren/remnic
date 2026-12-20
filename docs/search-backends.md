@@ -19,11 +19,11 @@ QMD provides the highest quality retrieval through hybrid BM25 + vector + LLM re
 
 ### Setup
 
-Install QMD. `qmd --version` must print `2.8.3`. Stock
-`npm install -g @tobilu/qmd@2.8.3` prints that and is not this tree's binary.
-The install is commit `93d211f9ef4a869a9aed0d075ca767dda552627f` plus the two
-patches in `docs/patches/`. Steps, the index backup, and rollback are in
-[QMD 2.8.3](qmd-2.8.3.md). Remnic still detects the installed version at
+Install QMD. `qmd --version` must print `2.9.0`. Stock
+`npm install -g @tobilu/qmd@2.9.0` prints that and is not this tree's binary.
+The install is tag `v2.9.0` (`aa247d0ee2e5dc3b83e1270714c0f06ca94e2514`) plus the
+three patches in `docs/patches/`. Steps, the index backup, and rollback are in
+[QMD 2.9.0](qmd-2.9.0.md). Remnic still detects the installed version at
 runtime and omits flags an older binary does not have.
 
 Add your memory directory to `~/.config/qmd/index.yml`:
@@ -48,8 +48,8 @@ qmd update && qmd embed
   "qmdEnabled": true,
   "qmdCollection": "openclaw-engram",
   "qmdMaxResults": 8,
-  "qmdSupportedVersion": "2.8.3",
-  "qmdAutoUpgradeEnabled": false, // 2.8.3 and later are never auto-installed; see qmd-2.8.3.md
+  "qmdSupportedVersion": "2.9.0",
+  "qmdAutoUpgradeEnabled": false, // 2.8.3+ upgrades run the autopatcher, never stock npm; see qmd-2.9.0.md
   "qmdChunkStrategy": "auto",
   // Leave qmdIndexName unset unless you intentionally use a separate QMD DB.
   // Existing Remnic/OpenClaw installs usually keep data in QMD's default "index".
@@ -91,8 +91,14 @@ the index that contains the current `openclaw-engram*` collections.
 
 Auto-upgrade is intentionally disabled by default. Set
 `qmdAutoUpgradeEnabled: true` to let Remnic upgrade PATH/fallback QMD installs to
-`qmdSupportedVersion` below 2.8.3; 2.8.3 and later are never auto-installed. Remnic does not auto-upgrade an explicitly configured
-`qmdPath`; install the supported package manually for that path.
+`qmdSupportedVersion`. For 2.9.0 the upgrade runs the autopatcher —
+it builds the pinned tag plus the patches and verifies the markers, never
+stock npm (see [QMD 2.9.0](qmd-2.9.0.md#automatic-patching)). The autopatcher
+ships a patch set only for 2.9.0; other targets at the patch floor report
+needs-manual and require a hand install. Remnic does not
+auto-upgrade an explicitly configured `qmdPath`; install the supported build
+manually for that path — `openclaw engram qmd patch` probes the PATH `qmd`,
+not a custom `qmdPath`.
 
 QMD version coverage:
 
@@ -103,20 +109,25 @@ QMD version coverage:
 | `2.1.0` | Enables AST chunk strategy on CLI/embed paths, rerank toggles, candidate limits, per-collection model config compatibility, and JSON line capture. |
 | `2.5.0` | Enables doctor/status diagnostics, version-matched skills, structured MCP `lex`/`vec`/`hyde` searches, absolute snippet lines, scoped embed behavior, and QMD model/GPU env controls. |
 | `2.5.3` | Uses QMD's preferred `--format json` selector for `query`/`search` subprocess calls and inherits QMD's line-range, docid-header, full-path, launcher, and Metal-teardown fixes. Remnic keeps legacy `--json` for older QMD versions. |
-| `2.8.3` | Supported version string. The recall binary is the pinned commit in [QMD 2.8.3](qmd-2.8.3.md), not the stock npm tarball. Same `--format json` gate as 2.5.3. |
+| `2.8.3` | First release that needs the pinned, patched build; still a valid older install ([QMD 2.8.3](qmd-2.8.3.md)). Same `--format json` gate as 2.5.3. |
+| `2.9.0` | Supported version string. The recall binary is tag `v2.9.0` plus patches in [QMD 2.9.0](qmd-2.9.0.md), not the stock npm tarball. Same `--format json` gate as 2.5.3. |
 
 ### Upgrading QMD
 
-QMD `2.8.3` is not a drop-in for a 2.5.3 index. The pinned commit converts
+QMD `2.9.0` is not a drop-in for a 2.5.3 index. The pinned build converts
 the vector table in place the first time it opens the database. Back up the
 sqlite file, the `-wal`, and the `-shm` before that open. Collections and the
-YAML config stay. Document identities that differ only by path casing no longer
-collapse. The install commands, `qmd trust`, and rollback are in
-[QMD 2.8.3](qmd-2.8.3.md).
+YAML config stay. Document identities that differ only by path casing no
+longer collapse. Rolling back to 2.5.3 means restoring that pre-conversion
+index backup — 2.5.3 cannot open the converted vector table; rolling back to
+the 2.8.3 pin only swaps the binary. The install commands, `qmd trust`, and
+rollback are in
+[QMD 2.9.0](qmd-2.9.0.md). The 2.8.3 pin → 2.9.0 tag step is a fast-forward
+with no index migration; the vector table was already converted.
 
 ```bash
 # After the pinned build is on PATH:
-qmd --version        # 2.8.3
+qmd --version        # 2.9.0
 qmd doctor           # available on QMD 2.5+
 qmd status           # existing collections should still list
 qmd cleanup          # repacks the partitioned vector table when occupancy is under 90%
@@ -154,7 +165,7 @@ Remnic automatically prefers the shared MCP session when available and falls bac
 | `qmdDaemonRecheckIntervalMs` | `60000` | Re-probe interval after failure |
 | `qmdIntentHintsEnabled` | `false` | Forward inferred recall intent into QMD unified search when supported |
 | `qmdExplainEnabled` | `false` | Capture QMD explain traces into `memory_qmd_debug` snapshots |
-| `qmdSupportedVersion` | `2.8.3` | Version string Remnic expects. Auto-upgrade skips 2.8.3 and later (stock npm is not the pinned build); install it by hand. |
+| `qmdSupportedVersion` | `2.9.0` | Version string Remnic expects. For 2.8.3+ the auto-upgrade path builds the pinned tag plus patches via the autopatcher; stock npm is never installed for those versions. |
 | `qmdAutoUpgradeEnabled` | `false` | Opt-in auto-upgrade for PATH/fallback QMD installs |
 | `qmdAutoUpgradeCheckIntervalMs` | `86400000` | Minimum interval between auto-upgrade attempts |
 | `qmdChunkStrategy` | `auto` | Forward QMD's AST-aware chunk strategy when supported |
@@ -236,9 +247,11 @@ the process each time.
 Identical in-flight `search()` calls share one daemon query. The shared call is
 cancelled only when every waiter has aborted.
 
-Stopping the worker requires `docs/patches/qmd-2.8.3-mcp-cancel.patch` on the
-pinned commit, not the 2.5.3 patch. Apply steps are in
-[QMD 2.8.3](qmd-2.8.3.md). The patch passes `ctx.signal` from the MCP `query`
+Stopping the worker requires the pinned build's cancel patch —
+`docs/patches/qmd-2.9.0-mcp-cancel.patch` on 2.9.0 hosts
+(`docs/patches/qmd-2.8.3-mcp-cancel.patch` on 2.8.3 hosts; the 2.8.3 patches
+do not apply to 2.9.0). Apply steps are in
+[QMD 2.9.0](qmd-2.9.0.md) (or [QMD 2.8.3](qmd-2.8.3.md) on 2.8.3 hosts). The patch passes `ctx.signal` from the MCP `query`
 tool through `structuredSearch` / `hybridQuery` into the reranker. `rank()` and
 `rankAll()` share one evaluate path, so a document that finishes keeps the same
 score. The loop checks the signal between documents and throws. It does not
@@ -246,7 +259,8 @@ return a partial ranking, and it does not write those scores into QMD's
 `llm_cache`. sqlite-vec cannot be interrupted mid-scan; a cancel that arrives
 during a scan skips the remaining scans and the rerank once that scan returns.
 
-`docs/patches/qmd-2.8.3-stdio-stdout.patch` keeps a JSON-RPC stdout write on
+`docs/patches/qmd-2.9.0-stdio-stdout.patch` (`qmd-2.8.3-stdio-stdout.patch` on
+2.8.3 hosts) keeps a JSON-RPC stdout write on
 fd 1 while `getLlama()` has redirected stdout to stderr (#971). Remnic hits
 that window with `QMD_FORCE_CPU=1` when one call is still loading the model.
 #938 (Metal `qmd mcp` SIGSEGV on vector/rerank) is still open. This VM cannot

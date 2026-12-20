@@ -4846,7 +4846,14 @@ export class RecallInternalCoordinator {
       this.deps.isRecallSectionEnabled("questions", true);
     const surfacedQuestions = questionsEnabled
       ? selectSurfacedQuestions(
-          await phase2Timer.step("Questions", () => profileStorage.readQuestions({ unresolvedOnly: true })),
+          await phase2Timer.step("Questions", () => profileStorage.readQuestions({
+            unresolvedOnly: true,
+            // The questions footer is optional dressing: a cold questions/
+            // scan on a huge store must never hold phase 2. A deadline miss
+            // returns no footer this recall while the scan keeps filling the
+            // cache for the next one.
+            deadlineMs: 250,
+          })),
           this.deps.config.questionLifecycle,
         )
       : [];
