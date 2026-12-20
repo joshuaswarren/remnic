@@ -65,16 +65,28 @@ export function resolveCompositeProfileStorage(
               };
             }
             if (prop === "readQuestions") {
-              return async (...args: unknown[]) => {
+              return async (opts?: { unresolvedOnly?: boolean; deadlineMs?: number }) => {
                 const merged: unknown[] = [];
                 const seen = new Set<string>();
                 const priorityOf = (question: unknown): number => {
                   const priority = Number((question as Record<string, unknown>)?.priority ?? 0);
                   return Number.isFinite(priority) ? priority : 0;
                 };
+                // One absolute deadline for the whole composite read: each
+                // namespace gets only the remaining budget, so N namespaces
+                // cannot multiply a caller's deadlineMs into N separate waits.
+                const deadlineAt =
+                  opts?.deadlineMs !== undefined && opts.deadlineMs >= 0
+                    ? Date.now() + opts.deadlineMs
+                    : undefined;
                 for (const storage of profileStorages) {
                   const readFn = (storage as unknown as Record<string, (...a: unknown[]) => Promise<unknown[]>>).readQuestions;
-                  const questions = await readFn.call(storage, ...args);
+                  const questions = await readFn.call(
+                    storage,
+                    deadlineAt === undefined
+                      ? opts
+                      : { ...opts, deadlineMs: Math.max(0, deadlineAt - Date.now()) },
+                  );
                   for (const question of questions) {
                     const key = typeof question === "string" ? question : JSON.stringify(question);
                     if (seen.has(key)) continue;
