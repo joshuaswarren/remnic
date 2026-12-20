@@ -70,7 +70,7 @@ function probeWith(overrides: Partial<QmdInstallProbe>): QmdInstallProbe {
 
 test("resolveQmdBinary finds an executable on PATH and rejects missing names", async () => {
   const { bin } = await makeQmdPackage({});
-  const env = { PATH: path.dirname(bin) } as NodeJS.ProcessEnv;
+  const env: NodeJS.ProcessEnv = { PATH: path.dirname(bin) };
   assert.equal(await resolveQmdBinary("qmd", env), bin);
   assert.equal(await resolveQmdBinary("qmd-does-not-exist", env), null);
   assert.equal(await resolveQmdBinary(bin, env), bin);

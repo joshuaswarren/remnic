@@ -116,6 +116,7 @@ jobs:
         run: |
           docker run --rm --entrypoint sh remnic-container-smoke -ec '
             qmd --version
+            grep -Fq "QMD_VRAM_PADDING_MB" /usr/local/lib/node_modules/@tobilu/qmd/dist/llm.js
+            grep -Fq "isJsonRpcStdoutChunk" /usr/local/lib/node_modules/@tobilu/qmd/dist/llm.js
             grep -Fq "qmd rerank aborted" /usr/local/lib/node_modules/@tobilu/qmd/dist/llm.js
-            grep -Fq "qmd query aborted" /usr/local/lib/node_modules/@tobilu/qmd/dist/mcp/server.js
           '

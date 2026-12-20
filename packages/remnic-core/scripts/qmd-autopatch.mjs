@@ -25,7 +25,12 @@ async function main() {
   }
 
   const { probeQmdInstall, ensureQmdPatchedBuild, cleanupQmdPatchWorkDir } = mod;
-  if (typeof probeQmdInstall !== "function" || typeof ensureQmdPatchedBuild !== "function") {
+  // Older dist builds predate this module — missing exports mean nothing to do.
+  if (
+    probeQmdInstall === undefined ||
+    ensureQmdPatchedBuild === undefined ||
+    cleanupQmdPatchWorkDir === undefined
+  ) {
     return;
   }
 

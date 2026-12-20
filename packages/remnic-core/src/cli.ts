@@ -3815,7 +3815,8 @@ export function registerCli(
         .description("Probe the installed QMD build and report patch markers")
         .option("--json", "Emit machine-readable JSON only")
         .action(async (...args: unknown[]) => {
-          const options = (args[0] ?? {}) as Record<string, unknown>;
+          // SAFETY: commander passes the parsed options object as the first action argument for commands that declare no positional parameters.
+          const options = (args[0] ?? {}) as { json?: boolean };
           const { probeQmdInstall } = await import("./qmd-patched-build.js");
           const probe = await probeQmdInstall({});
           if (reportHasMachineReadableOutput(options)) {
@@ -3839,7 +3840,8 @@ export function registerCli(
         .description("Build and install the pinned patched QMD build (idempotent; no-op when already patched)")
         .option("--json", "Emit machine-readable JSON only")
         .action(async (...args: unknown[]) => {
-          const options = (args[0] ?? {}) as Record<string, unknown>;
+          // SAFETY: commander passes the parsed options object as the first action argument for commands that declare no positional parameters.
+          const options = (args[0] ?? {}) as { json?: boolean };
           const { ensureQmdPatchedBuild, cleanupQmdPatchWorkDir } = await import(
             "./qmd-patched-build.js"
           );

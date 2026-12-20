@@ -834,6 +834,16 @@ export async function runOperatorSetup(options: OperatorSetupOptions): Promise<O
     nextSteps.push("Run `openclaw engram setup --preview-capture-instructions` to review the managed explicit-capture snippet, then `--install-capture-instructions` to write it.");
   }
 
+  const qmdStatus: OperatorSetupReport["qmd"] = {
+    enabled: resolveQmdCapabilities(options.orchestrator.config).qmd,
+    available: qmdAvailable,
+    collectionState,
+    debugStatus: options.orchestrator.qmd.debugStatus(),
+  };
+  if (qmdPatchProbe) {
+    qmdStatus.patchedBuild = qmdPatchProbe;
+  }
+
   return {
     schemaVersion: 1,
     generatedAt: now.toISOString(),
@@ -841,13 +851,7 @@ export async function runOperatorSetup(options: OperatorSetupOptions): Promise<O
     memoryDir: options.orchestrator.config.memoryDir,
     workspaceDir: options.orchestrator.config.workspaceDir,
     directories,
-    qmd: {
-      enabled: resolveQmdCapabilities(options.orchestrator.config).qmd,
-      available: qmdAvailable,
-      collectionState,
-      debugStatus: options.orchestrator.qmd.debugStatus(),
-      ...(qmdPatchProbe ? { patchedBuild: qmdPatchProbe } : {}),
-    },
+    qmd: qmdStatus,
     nativeKnowledge: nativeKnowledgeStatus,
     explicitCapture: {
       captureMode: options.orchestrator.config.captureMode,

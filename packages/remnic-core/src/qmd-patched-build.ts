@@ -32,7 +32,11 @@ export interface QmdPatchRelease {
 }
 
 /** Patch sets shipped in this package, keyed by the `qmd --version` semver they produce. */
-export const QMD_PATCHED_RELEASES: Record<string, QmdPatchRelease> = {
+export interface QmdPatchReleaseMap {
+  readonly [version: string]: QmdPatchRelease;
+}
+
+export const QMD_PATCHED_RELEASES: QmdPatchReleaseMap = {
   "2.9.0": {
     commit: "aa247d0ee2e5dc3b83e1270714c0f06ca94e2514",
     patches: [
@@ -76,11 +80,11 @@ export type QmdPatchRunner = (
   options: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal },
 ) => Promise<{ code: number; stdout: string; stderr: string }>;
 
-const MARKER_STRINGS: Record<keyof QmdPatchMarkers, { file: string; needle: string }> = {
+const MARKER_STRINGS = {
   vramPadding: { file: "dist/llm.js", needle: "QMD_VRAM_PADDING_MB" },
   stdoutJsonRpc: { file: "dist/llm.js", needle: "isJsonRpcStdoutChunk" },
   cancelCursor: { file: "dist/llm.js", needle: "qmd rerank aborted" },
-};
+} satisfies Record<keyof QmdPatchMarkers, { file: string; needle: string }>;
 const DOCTOR_MARKER = { file: "dist/cli/qmd.js", needle: "QMD_VRAM_PADDING_MB" };
 
 async function pathExists(target: string): Promise<boolean> {
