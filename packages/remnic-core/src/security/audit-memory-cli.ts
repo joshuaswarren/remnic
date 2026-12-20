@@ -9,6 +9,23 @@ import { runAuditMemoryCliCommand } from "../cli.js";
 import type { Orchestrator } from "../orchestrator.js";
 import { auditScreenProfile } from "./audit-memory.js";
 import { formatAuditMemoryReport } from "./audit-memory.js";
+import {
+  formatUntrustedSourceQuarantineReport,
+  healUntrustedSourceQuarantine,
+  sweepUntrustedSourceMemories,
+} from "./untrusted-source-quarantine.js";
+
+interface QuarantineUntrustedCliOptions {
+  write?: boolean;
+  includeUnknown?: boolean;
+  json?: boolean;
+}
+
+interface HealUntrustedCliOptions {
+  write?: boolean;
+  ids?: string;
+  json?: boolean;
+}
 
 export function registerSecurityCommands(
   cmd: CliCommand,
@@ -45,5 +62,54 @@ export function registerSecurityCommands(
         return;
       }
       console.log(formatAuditMemoryReport(report));
+    });
+
+  securityCmd
+    .command("quarantine-untrusted")
+    .description("Quarantine active memories ingested from untrusted external sources (import:*, connector:*, tool_output)")
+    .option("--write", "Apply the quarantine (default is a dry-run report)")
+    .option("--include-unknown", "Also quarantine memories with unknown/absent provenance")
+    .option("--json", "Emit machine-readable JSON only")
+    .action(async (...args: unknown[]) => {
+      // SAFETY: commander invokes the action with the parsed options object
+      // as args[0]; the declared option fields are validated before use below.
+      const options = (args[0] ?? {}) as QuarantineUntrustedCliOptions;
+      const report = await sweepUntrustedSourceMemories({
+        memoryDir: orchestrator.config.memoryDir,
+        storage: orchestrator.storage,
+        includeUnknownOrigins: options.includeUnknown === true,
+        write: options.write === true,
+      });
+      if (options.json === true) {
+        console.log(JSON.stringify(report, null, 2));
+        return;
+      }
+      console.log(formatUntrustedSourceQuarantineReport(report));
+    });
+
+  securityCmd
+    .command("heal-untrusted-quarantine")
+    .description("Restore active status on memories quarantined by `security quarantine-untrusted`")
+    .option("--write", "Apply the heal (default is a dry-run report)")
+    .option("--ids <ids>", "Comma-separated memory IDs to heal (default: all sweep-tagged rows)")
+    .option("--json", "Emit machine-readable JSON only")
+    .action(async (...args: unknown[]) => {
+      // SAFETY: commander invokes the action with the parsed options object
+      // as args[0]; the declared option fields are validated before use below.
+      const options = (args[0] ?? {}) as HealUntrustedCliOptions;
+      const ids = options.ids === undefined
+        ? undefined
+        : options.ids.split(",").map((id) => id.trim()).filter((id) => id.length > 0);
+      const report = await healUntrustedSourceQuarantine({
+        memoryDir: orchestrator.config.memoryDir,
+        storage: orchestrator.storage,
+        memoryIds: ids,
+        write: options.write === true,
+      });
+      if (options.json === true) {
+        console.log(JSON.stringify(report, null, 2));
+        return;
+      }
+      console.log(formatUntrustedSourceQuarantineReport(report));
     });
 }

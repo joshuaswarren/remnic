@@ -19,24 +19,29 @@ import { StorageManager } from "../storage.js";
 import type { Orchestrator } from "../orchestrator.js";
 import { registerSecurityCommands } from "./audit-memory-cli.js";
 
-/** Minimal CliCommand that records the registered `audit-memory` action. */
-function captureAction(): { cmd: CliCommand; run: () => Promise<void> } {
-  let action: ((...args: unknown[]) => Promise<void> | void) | undefined;
+/** Minimal CliCommand that records registered actions by command name. */
+function captureAction() {
+  const actions = new Map<string, (...args: unknown[]) => Promise<void> | void>();
+  let current = "";
   const node: CliCommand = {
     description: () => node,
     option: () => node,
     requiredOption: () => node,
     argument: () => node,
     action: (fn) => {
-      action = fn;
+      actions.set(current, fn);
       return node;
     },
-    command: () => node,
+    command: (name?: string) => {
+      current = name ?? "";
+      return node;
+    },
   };
   return {
     cmd: node,
-    run: async () => {
-      if (!action) throw new Error("no action registered");
+    run: async (name = "audit-memory") => {
+      const action = actions.get(name);
+      if (!action) throw new Error(`no action registered for ${name}`);
       await action({ quarantine: true, json: true });
     },
   };
