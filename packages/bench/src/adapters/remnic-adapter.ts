@@ -1590,24 +1590,17 @@ async function clearBenchTranscriptSession(
     }
     if (!removed) continue;
 
-    const nonEmptyLines = kept.filter((line) => line.trim().length > 0);
-    if (nonEmptyLines.length === 0) {
+    if (kept.every((line) => line.trim().length === 0)) {
       await unlink(filePath).catch(() => undefined);
       continue;
     }
 
     const nextContent = kept.join("\n");
     const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-    await writeFile(
-      tempPath,
-      nextContent.endsWith("\n") ? nextContent : `${nextContent}\n`,
-      "utf8",
-    );
+    await writeFile(tempPath, nextContent.endsWith("\n") ? nextContent : `${nextContent}\n`, "utf8");
     await rename(tempPath, filePath);
   }
-  // The disk rewrite above bypasses TranscriptManager.append, so the process-local
-  // recent-turn ring still holds this session's pre-reset rows and would serve
-  // them into the next recall ("Recent Conversation" leaking across a reset).
+  // The disk rewrite above bypasses TranscriptManager.append; drop the session's stale ring rows so the next recall cannot serve pre-reset turns.
   transcript?.resetRecentRingSession?.(sessionId);
 }
 

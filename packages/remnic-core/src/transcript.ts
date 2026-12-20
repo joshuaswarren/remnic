@@ -9,7 +9,7 @@ import { estimateTokenCount } from "./token-estimate.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
 import { JsonlOwnershipDigestCache } from "./transcript-ownership-digest.js";
 import { WriteDirMemo } from "./transcript-write-dir-memo.js";
-import { RECENT_SKEW_MS, mapLimited, readLinesSince, readNewestFromFiles } from "./transcript-recent.js";
+import { RECENT_SKEW_MS, mapLimited, readLinesSince, readNewestFromFiles, readNewestTranscriptEntries } from "./transcript-recent.js";
 import { RecentTranscriptRing, hydrateRecentRing, readRecentViaRing } from "./transcript-recent-ring.js";
 
 type DirectorySessionStatus = "missing" | "empty" | "matches" | "occupied";
@@ -699,21 +699,10 @@ export class TranscriptManager {
   async readRecent(hours: number, sessionKey?: string, maxEntries?: number): Promise<TranscriptEntry[]> {
     return readRecentViaRing(this.recentRing, {
       readRange: (start, end, skip) => this.readRange(start, end, undefined, skip),
-      readNewest: (start, end, limit) => this.readNewestEntries(start, end, limit),
+      readNewest: async (start, end, limit) =>
+        readNewestTranscriptEntries(this.transcriptsDir, await this.getAllTranscriptFiles(), start, end, limit),
       readSession: (start, end, key) => this.readRecentForSession(start, end, key),
     }, hours, sessionKey, maxEntries);
-  }
-
-  /** Newest `limit` entries in `[start, end)` across every channel; see {@link readRecent}. */
-  private async readNewestEntries(start: Date, end: Date, limit: number): Promise<TranscriptEntry[]> {
-    const minDate = new Date(start.getTime() - 86_400_000).toISOString().slice(0, 10);
-    try {
-      const files = (await this.getAllTranscriptFiles()).filter((f) => !isDailyFileDatedBefore(f, minDate));
-      return await readNewestFromFiles(this.transcriptsDir, files, start, end, limit);
-    } catch (err) {
-      log.error("failed to read newest transcript entries:", err);
-      return [];
-    }
   }
 
   /**
