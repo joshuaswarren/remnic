@@ -3711,7 +3711,7 @@ test("blocked archive failures discard their uncommitted rebuild marker", async 
     class FailingArchiveStorageManager extends StorageManager {
       failArchiveWrites = false;
 
-      protected override writeStorageSecureFile(
+      public override writeStorageSecureFile(
         filePath: string,
         content: string | Buffer,
         forceEncrypt = false
@@ -4078,7 +4078,7 @@ test("blocked write failures clear their uncommitted rebuild marker", async () =
     class FailingStorageManager extends StorageManager {
       failWrites = false;
 
-      protected override writeStorageSecureFile(
+      public override writeStorageSecureFile(
         filePath: string,
         content: string | Buffer,
         forceEncrypt = false
