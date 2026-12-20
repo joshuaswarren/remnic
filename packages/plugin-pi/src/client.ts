@@ -824,6 +824,22 @@ export function isTransientNetworkError(err: unknown): boolean {
   return false;
 }
 
+/**
+ * Retry-budget or per-turn-budget exhaustion inside requestWithRetry / chunked
+ * observe means the daemon is effectively unreachable for this turn, so the
+ * breaker should trip and cool down instead of burning another full budget on
+ * the next hook (codex review). These errors only arise from transient
+ * connection failures, never from a semantic HTTP response.
+ */
+export function isDaemonUnreachableError(err: Error): boolean {
+  if (/Remnic request timed out/.test(err.message)) return true;
+  if (/Remnic request exceeded the \d+ms budget before retry/.test(err.message)) return true;
+  // Multi-chunk observe throws its own budget-exceeded message when the shared
+  // per-turn deadline is exhausted across chunks (cursor).
+  if (/Remnic observe exceeded the per-turn budget of \d+ms/.test(err.message)) return true;
+  return isTransientNetworkError(err);
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(new RemnicRequestAbortedError());
   return new Promise<void>((resolve, reject) => {

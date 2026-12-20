@@ -6,6 +6,7 @@ import {
   RemnicClient,
   RemnicHttpError,
   RemnicRequestAbortedError,
+  isDaemonUnreachableError,
   isTransientNetworkError,
   type McpTool,
   type RequestOptions,
@@ -40,6 +41,7 @@ import {
   rememberObservedHash,
 } from "./observe-flow.js";
 export type { DaemonProbeResult } from "./status-label.js";
+export { isDaemonUnreachableError } from "./client.js";
 
 export type PiApi = {
   on(event: string, handler: (event: any, ctx: any) => unknown | Promise<unknown>): void;
@@ -270,7 +272,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
               }
             } catch (err) {
               if (recallTimeoutBreaker.isTripped()) return;
-              if (isDaemonUnreachableError(err)) client.markUnreachableIfGeneration(reachabilityGeneration, config.daemonCooldownMs);
+              if (err instanceof Error && isDaemonUnreachableError(err)) client.markUnreachableIfGeneration(reachabilityGeneration, config.daemonCooldownMs);
               session.notify(`Remnic recall unavailable: ${errorMessage(err)}`, "warning");
             }
           })();
@@ -301,7 +303,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
       const { state } = getSessionState(session.sessionKey, sessionStates);
       // Observe is a first-turn daemon call gated on isReachable(): join the in-flight probe first.
       await joinStartupProbe(state, config);
-      await observeMessagesForSession(session, client, [event.message], state.observedHashes, state.liveObservedReplayKeys, config, false, observeOutbox, state, recallTimeoutBreaker, sessionStates);
+      await observeMessagesForSession(session, client, [event.message], state.observedHashes, state.liveObservedReplayKeys, config, false, observeOutbox, state, recallTimeoutBreaker, sessionStates, state.liveObservedRawMessages);
     });
 
     pi.on("turn_end", async (event, ctx) => {
@@ -311,7 +313,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
       const messages = [event.message, ...(Array.isArray(event.toolResults) ? event.toolResults : [])];
       const { state } = getSessionState(session.sessionKey, sessionStates);
       await joinStartupProbe(state, config);
-      await observeMessagesForSession(session, client, messages, state.observedHashes, state.liveObservedReplayKeys, config, false, observeOutbox, state, recallTimeoutBreaker, sessionStates);
+      await observeMessagesForSession(session, client, messages, state.observedHashes, state.liveObservedReplayKeys, config, false, observeOutbox, state, recallTimeoutBreaker, sessionStates, state.liveObservedRawMessages);
     });
 
     pi.on("session_shutdown", async (_event, ctx) => {
@@ -325,7 +327,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
           liveObservedRawMessages: state.liveObservedRawMessages,
         });
         if (unobservedBranchMessages.length > 0) {
-          await observeMessagesForSession(session, client, unobservedBranchMessages, state.observedHashes, undefined, config, true, observeOutbox, state, recallTimeoutBreaker, sessionStates);
+          await observeMessagesForSession(session, client, unobservedBranchMessages, state.observedHashes, state.liveObservedReplayKeys, config, true, observeOutbox, state, recallTimeoutBreaker, sessionStates);
         }
       }
       persistObservedState(pi, state.observedHashes);
@@ -902,7 +904,7 @@ async function probeDaemonHealth(
     // Startup just proved the daemon is unreachable, so trip the fast-skip
     // breaker — otherwise the first live hook spends the full turn budget on a
     // doomed request before the breaker would trip on its own.
-    return { result: "unreachable", breaker: isDaemonUnreachableError(err) ? "unreachable" : "none" };
+    return { result: "unreachable", breaker: err instanceof Error && isDaemonUnreachableError(err) ? "unreachable" : "none" };
   }
 }
 
@@ -1020,23 +1022,6 @@ function trimContext(value: string, budget: number): string {
   if (value.length <= budget) return value;
   if (budget <= TRUNCATION_NOTICE.length) return TRUNCATION_NOTICE.slice(0, budget);
   return `${value.slice(0, budget - TRUNCATION_NOTICE.length)}${TRUNCATION_NOTICE}`;
-}
-
-export function isDaemonUnreachableError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (/Remnic request timed out/.test(err.message)) return true;
-  // Retry-budget exhaustion means transient failures ate the whole per-turn
-  // deadline inside requestWithRetry — the daemon is effectively unreachable
-  // for this turn, so trip the breaker and cool down instead of burning another
-  // full budget on the next hook (codex review). This error only arises from
-  // transient connection failures, never from a semantic HTTP response.
-  if (/Remnic request exceeded the \d+ms budget before retry/.test(err.message)) return true;
-  // Multi-chunk observe throws its own budget-exceeded message when the shared
-  // per-turn deadline is exhausted across chunks; that is also an effectively-
-  // unreachable condition for the turn, so trip the breaker and fast-skip
-  // subsequent turns instead of piling on more doomed chunked observes (cursor).
-  if (/Remnic observe exceeded the per-turn budget of \d+ms/.test(err.message)) return true;
-  return isTransientNetworkError(err);
 }
 
 function errorMessage(err: unknown): string {

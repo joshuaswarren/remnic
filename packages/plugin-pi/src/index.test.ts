@@ -4684,6 +4684,38 @@ test("session_shutdown replays only the unobserved tail of a huge branch without
   assert.deepEqual(sentContents, ["unseen 0", "unseen 1", "unseen 2"]);
 });
 
+test("collectUnobservedBranchMessages skips more than 2000 observed raws through the uncapped cursor (#14859)", async () => {
+  const { collectUnobservedBranchMessages, rememberLiveObservedRawMessage } = await import("./observe-flow.js");
+  const OBSERVED = 2100;
+  let observedReads = 0;
+  const branch: Array<{ id: string; message: { role: string; content: string } }> = [];
+  const cursor = new Map<object, number>();
+  for (let i = 0; i < OBSERVED; i++) {
+    const message = {
+      get role() {
+        observedReads += 1;
+        return "assistant";
+      },
+      get content() {
+        observedReads += 1;
+        return `observed ${i}`;
+      },
+    };
+    rememberLiveObservedRawMessage(cursor, message);
+    branch.push({ id: `entry-${i}`, message });
+  }
+  branch.push({ id: "tail-0", message: { role: "user", content: "unseen" } });
+
+  const unobserved = await collectUnobservedBranchMessages("k", branch, {
+    enrich: (entry: any) => entry.message,
+    liveObservedReplayKeys: new Map<string, number>(),
+    liveObservedRawMessages: cursor,
+  });
+  assert.deepEqual(unobserved, [{ role: "user", content: "unseen" }]);
+  assert.equal(observedReads, 0);
+  assert.equal(cursor.size, 0);
+});
+
 test("collectUnobservedBranchMessages yields to the event loop inside its sync budget (#14859)", async () => {
   const { collectUnobservedBranchMessages } = await import("./observe-flow.js");
   const branch = Array.from({ length: 64 }, (_, i) => ({ id: `e-${i}`, message: { role: "user", content: `m${i}` } }));

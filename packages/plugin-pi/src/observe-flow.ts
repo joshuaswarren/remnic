@@ -49,12 +49,9 @@ export function rememberLiveObservedReplayKey(liveObservedReplayKeys: Map<string
 export const OBSERVE_SYNC_BUDGET_MS = 5;
 
 export function rememberLiveObservedRawMessage(liveObservedRawMessages: Map<object, number>, raw: any): void {
+  // Uncapped on purpose: keys are the same message objects pi's branch already
+  // retains, so the map adds no object retention of its own (#14859 review).
   liveObservedRawMessages.set(raw, (liveObservedRawMessages.get(raw) ?? 0) + 1);
-  while (liveObservedRawMessages.size > MAX_OBSERVED_HASHES) {
-    const oldest = liveObservedRawMessages.keys().next();
-    if (oldest.done) break;
-    liveObservedRawMessages.delete(oldest.value);
-  }
 }
 
 function consumeLiveObservedRawMessage(liveObservedRawMessages: Map<object, number> | undefined, raw: any): boolean {

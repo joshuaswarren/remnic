@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import type { RemnicClient, ObserveMessage, ObserveOptions } from "./client.js";
+import { isDaemonUnreachableError, type RemnicClient, type ObserveMessage, type ObserveOptions } from "./client.js";
 import type { RemnicPiConfig } from "./config.js";
 import { boundedReplayMessages, observedMessageDedupeKey, toObserveMessage } from "./messages.js";
 import { classifyObserveFailure, type ObserveOutbox } from "./outbox.js";
@@ -15,7 +15,7 @@ import {
   rememberLiveObservedReplayKey,
   rememberObservedHash,
 } from "./observe-flow.js";
-import { isDaemonUnreachableError, type PiContextSnapshot } from "./index.js";
+import type { PiContextSnapshot } from "./index.js";
 
 export async function observeMessagesForSession(
   session: PiContextSnapshot,
@@ -29,6 +29,9 @@ export async function observeMessagesForSession(
   state?: PiSessionState,
   recallTimeoutBreaker?: RecallTimeoutBreaker,
   sessionStates?: Map<string, PiSessionState>,
+  // Records the raw objects the branch itself holds so a later scan can match
+  // them by identity; callers passing enriched copies must leave this unset.
+  liveObservedRawMessages?: Map<object, number>,
 ): Promise<void> {
   const messages: ObserveMessage[] = [];
   const messageHashes: Array<string | null> = [];
@@ -90,9 +93,9 @@ export async function observeMessagesForSession(
         rememberLiveObservedReplayKey(liveObservedReplayKeys, liveReplayKey(message, session.sessionKey));
       }
     }
-    if (state) {
+    if (liveObservedRawMessages) {
       for (const raw of rawByMessage) {
-        rememberLiveObservedRawMessage(state.liveObservedRawMessages, raw);
+        rememberLiveObservedRawMessage(liveObservedRawMessages, raw);
       }
     }
     // Successful contact is the drain trigger: replay anything queued while the
@@ -105,7 +108,7 @@ export async function observeMessagesForSession(
       if (forceAttempt) await drain;
     }
   } catch (err) {
-    if (config && isDaemonUnreachableError(err)) client.markUnreachable(config.daemonCooldownMs);
+    if (config && err instanceof Error && isDaemonUnreachableError(err)) client.markUnreachable(config.daemonCooldownMs);
     const failureClass = outbox && config && err instanceof Error ? classifyObserveFailure(err) : "permanent";
     if (failureClass === "permanent" && (!outbox || !config)) {
       session.notify(`Remnic observe failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
