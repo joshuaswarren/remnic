@@ -25,7 +25,7 @@ import { log } from "./logger.js";
 import { createMemorySnapshot, loadTimeStamps } from "./memory-snapshot.js";
 import { assertMemoryFrontmatterId, warnProjectionFallback } from "./storage-guards.js";
 import { createTombstoneMigrationSourceContents } from "./storage/tombstone-migration-sources.js";
-import { MemoryReadStore, readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./storage/memory-read-store.js";
+import { MemoryReadStore, clearQuestionsCacheAndRefreshes, invalidateQuestionsCacheEntry, readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./storage/memory-read-store.js";
 import { runCommittedInvalidation } from "./storage/committed-invalidation.js";
 import { renderProfileWithLastUpdated, stripOkfProfileFrontmatter, withOkfProfileFrontmatter } from "./storage/profile-header.js";
 import { appendToProfileSerialized, commitConsolidatedProfileSerialized, type ProfileMutationPorts } from "./storage/profile-mutation.js";
@@ -4491,7 +4491,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   static clearAllStaticCaches(): void {
     entityMentionEpoch.reset();
     clearInFlightReads();
-    StorageManager.questionsCache.clear();
+    clearQuestionsCacheAndRefreshes(StorageManager.questionsCache);
     StorageManager.coldMemoriesCache.clear(); // also wipe the cold-scan TTL cache
     StorageManager.artifactWriteVersionByDir.clear();
     StorageManager.memoryStatusVersionByDir.clear();
@@ -6116,7 +6116,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
   /** Invalidate the questions cache (call after writing a question). */
   invalidateQuestionsCache(): void {
-    StorageManager.questionsCache.delete(this.questionsDir);
+    invalidateQuestionsCacheEntry(StorageManager.questionsCache, this.questionsDir);
   }
 
   private parseQuestionFile(raw: string, filePath: string) {
