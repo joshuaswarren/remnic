@@ -1,6 +1,7 @@
 import path from "node:path";
 import { realpath } from "node:fs/promises";
 import { listJsonFileStats, readJsonFile, type JsonFileStat } from "./json-store.js";
+import type { JsonValue } from "./extraction-reply-diagnostic.js";
 import { raceAbort, throwIfAborted } from "./abort-error.js";
 import { log } from "./logger.js";
 import { readHarmonicGraphStamp, readHarmonicNodeStoreVersion } from "./harmonic-graph-version.js";
@@ -501,13 +502,14 @@ function sameFileStats(left: JsonFileStat[] | undefined, right: JsonFileStat[]):
 
 async function parseJsonStoreFiles<T>(
   files: JsonFileStat[],
-  validate: (raw: unknown) => T,
+  validate: (raw: JsonValue) => T,
 ): Promise<{ items: T[]; cacheable: boolean }> {
   let cacheable = true;
   const parsed = await mapInBatches(files, async (fileStat) => {
-    let raw: unknown;
+    let raw: JsonValue;
     try {
-      raw = await readJsonFile(fileStat.filePath);
+      // SAFETY: readJsonFile returns the JSON.parse result of a store file, which is always a JSON value; the validator narrows it to the domain type.
+      raw = (await readJsonFile(fileStat.filePath)) as JsonValue;
     } catch {
       cacheable = false;
       return null;
