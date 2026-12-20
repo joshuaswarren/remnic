@@ -807,7 +807,7 @@ export async function listPairsAsync(
       return [];
     }
     const reviewPrefix = realReviewDir.endsWith(path.sep) ? realReviewDir : `${realReviewDir}${path.sep}`;
-    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 
     let seenEntries = 0;
     try {

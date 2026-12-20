@@ -432,7 +432,7 @@ export async function readContainedFileUtf8(
     await hooks.beforeOpen();
   }
   try {
-    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
     const fh = await open(containedPath, flags);
     try {
       const openedStat = await fh.stat();
