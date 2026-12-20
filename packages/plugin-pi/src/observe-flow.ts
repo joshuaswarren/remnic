@@ -45,6 +45,37 @@ export function rememberLiveObservedReplayKey(liveObservedReplayKeys: Map<string
   liveObservedReplayKeys.set(key, (liveObservedReplayKeys.get(key) ?? 0) + 1);
 }
 
+/** Longest synchronous stretch inside a branch scan before yielding to the event loop (#14859). */
+export const OBSERVE_SYNC_BUDGET_MS = 5;
+
+/** One identity-cursor slot: how many deliveries share the raw object + which replay key each spent. */
+export type RawObservation = { count: number; replayKey?: string };
+
+export function rememberLiveObservedRawMessage(
+  liveObservedRawMessages: WeakMap<object, RawObservation>,
+  raw: any,
+  replayKey?: string,
+): void {
+  // Uncapped and weak-keyed on purpose: keys are the same message objects
+  // pi's branch already retains, so the map adds no object retention of its
+  // own — dropped objects release their slots without a manual purge.
+  if (!(raw instanceof Object)) return;
+  const existing = liveObservedRawMessages.get(raw);
+  liveObservedRawMessages.set(raw, { count: (existing?.count ?? 0) + 1, replayKey });
+}
+
+function consumeLiveObservedRawMessage(
+  liveObservedRawMessages: WeakMap<object, RawObservation> | undefined,
+  raw: any,
+): RawObservation | false {
+  if (liveObservedRawMessages === undefined) return false;
+  const observation = liveObservedRawMessages.get(raw);
+  if (!observation || observation.count <= 0) return false;
+  if (observation.count === 1) liveObservedRawMessages.delete(raw);
+  else observation.count -= 1;
+  return observation;
+}
+
 function consumeLiveObservedReplayKey(liveObservedReplayKeys: Map<string, number>, key: string): boolean {
   const count = liveObservedReplayKeys.get(key) ?? 0;
   if (count <= 0) return false;
@@ -72,6 +103,80 @@ export function skipLiveObservedReplayMessages(
 
 export function liveReplayKey(message: ObserveMessage, sessionKey: string): string {
   return hashObservedMessage(message, sessionKey, "live-replay");
+}
+
+export type CollectUnobservedBranchOptions = {
+  /** Enriches a branch entry into the raw message sent to observe (entry identity copy). */
+  enrich: (entry: any) => any;
+  liveObservedReplayKeys: Map<string, number>;
+  liveObservedRawMessages?: WeakMap<object, RawObservation>;
+  syncBudgetMs?: number;
+};
+
+/**
+ * Incremental branch scan for the shutdown replay (#14859). Each entry is first
+ * checked against the identity cursor of raw message objects already observed
+ * live — an O(1) Map lookup — so a huge session file never pays a full
+ * `toObserveMessage` re-parse per entry. Cursor misses fall back to the
+ * replay-key check, preserving the old dedupe semantics. Identity hits run as a
+ * first pass so a live delivery spends its own linked replay credit before any
+ * replay-key hit can consume it (an earlier same-content entry that was never
+ * delivered must not spend a later delivery's credit). Both loops yield to the
+ * event loop whenever a synchronous stretch exceeds `syncBudgetMs` (default
+ * `OBSERVE_SYNC_BUDGET_MS`), keeping the main thread responsive.
+ */
+export async function collectUnobservedBranchMessages(
+  sessionKey: string,
+  branch: readonly any[],
+  options: CollectUnobservedBranchOptions,
+): Promise<unknown[]> {
+  const { enrich, liveObservedRawMessages } = options;
+  // Scan against the replay credits present at scan start: a background drain
+  // can record a credit during the budget yields below, and that credit must
+  // not suppress an earlier same-content entry the scan already retained.
+  const liveObservedReplayKeys = new Map(options.liveObservedReplayKeys);
+  const syncBudgetMs = options.syncBudgetMs ?? OBSERVE_SYNC_BUDGET_MS;
+  const unobserved: unknown[] = [];
+  let sliceStart = Date.now();
+  // Pass 1 — identity-cursor hits. A live delivery spends its own linked
+  // replay-key credit here, before pass 2's replay-key fallback can take it
+  // for a same-content entry that was never delivered (#3855 review).
+  const replayCandidates: unknown[] = [];
+  for (const entry of branch) {
+    // Budget check on EVERY iteration: skip paths (identity hits, enrich drops,
+    // replay dedupe) dominate a large branch just like the parse path, so they
+    // must surrender the event loop too (review).
+    if (Date.now() - sliceStart >= syncBudgetMs) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sliceStart = Date.now();
+    }
+    const raw = entry?.message;
+    const observation = consumeLiveObservedRawMessage(liveObservedRawMessages, raw);
+    if (observation) {
+      // The same live delivery also holds a replay-key credit — spend it so
+      // one observation suppresses exactly one branch entry. Without this the
+      // identity skip leaves the credit for a same-content lookalike, which is
+      // then wrongly skipped and lost (review).
+      if (observation.replayKey) consumeLiveObservedReplayKey(liveObservedReplayKeys, observation.replayKey);
+      continue;
+    }
+    replayCandidates.push(entry);
+  }
+  // Pass 2 — replay-key dedupe for entries the identity cursor did not claim.
+  for (const entry of replayCandidates) {
+    if (Date.now() - sliceStart >= syncBudgetMs) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sliceStart = Date.now();
+    }
+    const enriched = enrich(entry);
+    if (enriched === null || enriched === undefined) continue;
+    if (liveObservedReplayKeys.size > 0) {
+      const message = toObserveMessage(enriched);
+      if (message && consumeLiveObservedReplayKey(liveObservedReplayKeys, liveReplayKey(message, sessionKey))) continue;
+    }
+    unobserved.push(enriched);
+  }
+  return unobserved;
 }
 
 

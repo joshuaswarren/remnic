@@ -106,24 +106,68 @@ export const MAX_RAW_CONTENT_BYTES = 32 * 1024;
  * rendered `content`, and the dedupe hash was already taken from the
  * original. Small bodies pass through untouched.
  */
-export function boundedReplayMessages(
-  messages: ObserveMessage[],
+type BoundedReplayMessageResult = { bounded: ObserveMessage; omitted: boolean };
+
+function boundReplayMessage(message: ObserveMessage): BoundedReplayMessageResult {
+  if (message.rawContent === undefined) return { bounded: message, omitted: false };
+  if (Buffer.byteLength(JSON.stringify(message.rawContent)) <= MAX_RAW_CONTENT_BYTES) {
+    return { bounded: message, omitted: false };
+  }
+  const { rawContent: _oversized, ...rest } = message;
+  return { bounded: rest, omitted: true };
+}
+
+function notifyOmittedRawBodies(
+  omitted: number,
   notify?: (message: string, level: "info" | "warning" | "error") => void,
-): ObserveMessage[] {
-  let omitted = 0;
-  const bounded = messages.map((message) => {
-    if (message.rawContent === undefined) return message;
-    if (Buffer.byteLength(JSON.stringify(message.rawContent)) <= MAX_RAW_CONTENT_BYTES) return message;
-    omitted += 1;
-    const { rawContent: _oversized, ...rest } = message;
-    return rest;
-  });
+): void {
   if (omitted > 0) {
     notify?.(
       `Remnic observe: omitted ${omitted} raw message bod${omitted === 1 ? "y" : "ies"} over ${MAX_RAW_CONTENT_BYTES / 1024} KiB (the rendered text still reaches the daemon)`,
       "warning"
     );
   }
+}
+
+export function boundedReplayMessages(
+  messages: ObserveMessage[],
+  notify?: (message: string, level: "info" | "warning" | "error") => void,
+): ObserveMessage[] {
+  let omitted = 0;
+  const bounded = messages.map((message) => {
+    const result = boundReplayMessage(message);
+    omitted += result.omitted ? 1 : 0;
+    return result.bounded;
+  });
+  notifyOmittedRawBodies(omitted, notify);
+  return bounded;
+}
+
+/**
+ * Yielding variant of boundedReplayMessages for the observe/shutdown path
+ * (#14859 review): measuring each rawContent serializes it, so one pass over a
+ * large tail is real work that must not freeze the event loop. Yields whenever
+ * a synchronous stretch outruns `syncBudgetMs` — zero-size budgets still yield
+ * once per message so callers can prove the surrender happens.
+ */
+export async function boundedReplayMessagesYielding(
+  messages: ObserveMessage[],
+  notify?: (message: string, level: "info" | "warning" | "error") => void,
+  syncBudgetMs = 5,
+): Promise<ObserveMessage[]> {
+  let omitted = 0;
+  const bounded: ObserveMessage[] = new Array(messages.length);
+  let sliceStart = Date.now();
+  for (let i = 0; i < messages.length; i += 1) {
+    const result = boundReplayMessage(messages[i]);
+    omitted += result.omitted ? 1 : 0;
+    bounded[i] = result.bounded;
+    if (Date.now() - sliceStart >= syncBudgetMs) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sliceStart = Date.now();
+    }
+  }
+  notifyOmittedRawBodies(omitted, notify);
   return bounded;
 }
 
