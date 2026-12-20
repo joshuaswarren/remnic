@@ -126,10 +126,10 @@ export async function rerankCloudOrNoop(opts: RerankCloudOptions): Promise<strin
     opts.apiKeyEnv !== undefined && opts.apiKeyEnv.length > 0
       ? readEnvVar(opts.apiKeyEnv)
       : undefined;
-  const headers =
-    apiKey !== undefined && apiKey.length > 0
-      ? { "content-type": "application/json", authorization: `Bearer ${apiKey}` }
-      : { "content-type": "application/json" };
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (apiKey !== undefined && apiKey.length > 0) {
+    headers.authorization = `Bearer ${apiKey}`;
+  }
 
   const doFetch = opts.fetchImpl ?? fetch;
   const timeoutMs = Math.min(opts.timeoutMs, CLOUD_RERANK_TIMEOUT_CAP_MS);
