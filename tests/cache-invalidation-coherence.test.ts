@@ -159,7 +159,10 @@ function assertOnlyDerivedAndGlobalCleared(dir: string, mutation: string): void 
  * every fact write). hot is not asserted (patched in place, version-dependent).
  */
 function assertCreateScopeCleared(dir: string, mutation: string): void {
-  const keptWarm = ["entities", "archive-memories", "qmd-search", "qmd-recall"];
+  // derived-rule-memories is patched in place + re-keyed by the single-file
+  // write path (issue #15477): a create does not evict the rule view, it adds
+  // the written memory to it, so a warm store never re-scans the corpus for it.
+  const keptWarm = ["entities", "archive-memories", "qmd-search", "qmd-recall", "derived-rule-memories"];
   for (const layer of ALL_CACHE_LAYERS) {
     if (layer.name === "hot-memories") continue;
     if (keptWarm.includes(layer.name)) {

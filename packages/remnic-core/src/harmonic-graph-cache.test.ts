@@ -13,6 +13,7 @@ import {
   readCueAnchors,
   readProjectedHarmonicGraph,
   searchHarmonicRetrieval,
+  setHarmonicGraphBuildTestHooks,
   settleHarmonicGraphBuilds,
 } from "./harmonic-retrieval.js";
 import { bumpMemoryCorpusVersionForDir } from "./memory-corpus-version.js";
@@ -67,7 +68,7 @@ test("a second cached read does no file reads", async () => {
   });
 });
 
-test("a recall after a new memory is saved sees it", async () => {
+test("a recall after a new memory is saved sees it once the background rebuild lands (#15477)", async () => {
   await withDir(async (memoryDir, storage) => {
     const first = await storage.writeMemory("fact", "alpha harmonic", { source: "test" });
     await recordAbstractionNode({ memoryDir, node: node("n1", "alpha harmonic", [first.id]) });
@@ -80,12 +81,19 @@ test("a recall after a new memory is saved sees it", async () => {
 
     const second = await storage.writeMemory("fact", "bravo cache", { source: "test" });
     await recordAbstractionNode({ memoryDir, node: node("n2", "bravo cache", [second.id]) });
+    // The write bumped the stamp. Stale-while-revalidate (issue #15477) serves
+    // the cached graph for this recall and rebuilds behind it, instead of making
+    // the recall wait for a full rebuild; the rebuild's result is what the next
+    // recall sees.
+    const stale = await searchHarmonicRetrieval(query);
+    assert.equal(stale.length, 0, "the recall is answered from the cached graph without waiting");
+    await settleHarmonicGraphBuilds();
     const results = await searchHarmonicRetrieval(query);
     assert.deepEqual(results.map((result) => result.node.nodeId), ["n2"]);
   });
 });
 
-test("an out-of-band corpus bump invalidates, so a source that leaves the active set drops out", async () => {
+test("an out-of-band corpus bump revalidates behind the caller, then drops a source that left the active set", async () => {
   await withDir(async (memoryDir, storage) => {
     const memory = await storage.writeMemory("fact", "gamma status fact", { source: "test" });
     await recordAbstractionNode({ memoryDir, node: node("n1", "gamma status fact", [memory.id]) });
@@ -97,7 +105,45 @@ test("an out-of-band corpus bump invalidates, so a source that leaves the active
     );
     // The documented out-of-band bump: the same call review and governance writers make.
     bumpMemoryCorpusVersionForDir(memoryDir);
+    // Stale-while-revalidate (issue #15477): the bump answers from the cached
+    // graph and rebuilds behind the caller; the rebuild is what applies the
+    // governance change to every later recall.
+    assert.equal((await read(memoryDir)).nodes.length, 1);
+    await settleHarmonicGraphBuilds();
     assert.equal((await read(memoryDir)).nodes.length, 0);
+  });
+});
+
+test("a stamp change answers from the stale graph without waiting for the rebuild (#15477)", async (t) => {
+  await withDir(async (memoryDir, storage) => {
+    const first = await storage.writeMemory("fact", "sigma swr fact", { source: "test" });
+    await recordAbstractionNode({ memoryDir, node: node("n1", "sigma swr fact", [first.id]) });
+    assert.equal((await read(memoryDir)).nodes.length, 1);
+
+    // A memory write bumps the corpus sentinel, so the cached graph stops
+    // matching the stamp. A slow rebuild must not make the recall wait for it.
+    setHarmonicGraphBuildTestHooks({ buildDelayMs: 250 });
+    t.after(() => setHarmonicGraphBuildTestHooks(null));
+    const second = await storage.writeMemory("fact", "sigma swr fact two", { source: "test" });
+    await recordAbstractionNode({ memoryDir, node: node("n2", "sigma swr fact two", [second.id]) });
+
+    const deadlineExitsBefore = harmonicGraphCacheStats.deadlineExits;
+    const staleBefore = harmonicGraphCacheStats.stale;
+    const started = Date.now();
+    const stale = await readProjectedHarmonicGraph({
+      memoryDir,
+      anchorsEnabled: true,
+      useCache: true,
+      waitBudgetMs: 25,
+    });
+    const elapsedMs = Date.now() - started;
+    assert.equal(stale.nodes.length, 1, "the cached graph is served while the rebuild runs behind the caller");
+    assert.ok(elapsedMs < 200, `stale read waited ${elapsedMs}ms for the rebuild`);
+    assert.equal(harmonicGraphCacheStats.deadlineExits, deadlineExitsBefore, "no wait-budget drop-out on a stamp change");
+    assert.equal(harmonicGraphCacheStats.stale, staleBefore + 1, "the stale hit is counted");
+
+    await settleHarmonicGraphBuilds();
+    assert.equal((await read(memoryDir)).nodes.length, 2, "the background rebuild lands for the next recall");
   });
 });
 
@@ -214,8 +260,12 @@ for (const { name, write, expected } of storeWrites) {
 
       await write(memoryDir, { m1: m1.id, m2: m2.id });
       const missesBefore = harmonicGraphCacheStats.misses;
+      // The store write bumped the stamp: this read is answered from the cached
+      // graph while the refresh runs behind it (stale-while-revalidate, #15477).
+      await counts(memoryDir);
+      assert.equal(harmonicGraphCacheStats.misses, missesBefore + 1, "a refresh was started");
+      await settleHarmonicGraphBuilds();
       assert.deepEqual(await counts(memoryDir), expected);
-      assert.equal(harmonicGraphCacheStats.misses, missesBefore + 1);
     });
   });
 }
@@ -229,6 +279,10 @@ test("pruneOrphanCueAnchors alone invalidates the cached graph", async () => {
     await rm(path.join(memoryDir, "state", "abstraction-nodes", "nodes", new Date().toISOString().slice(0, 10), "n2.json"), { force: true });
     assert.deepEqual(await counts(memoryDir), { nodes: 2, anchors: 2 });
     assert.equal(await pruneOrphanCueAnchors({ memoryDir }), 1);
+    // Stale-while-revalidate (#15477): the prune serves the cached graph, then
+    // its background rebuild drops the orphaned node and anchor.
+    await counts(memoryDir);
+    await settleHarmonicGraphBuilds();
     assert.deepEqual(await counts(memoryDir), { nodes: 1, anchors: 1 });
   });
 });
