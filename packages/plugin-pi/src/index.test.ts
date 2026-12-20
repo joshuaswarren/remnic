@@ -4848,3 +4848,26 @@ test("session_before_compact clears the identity cursor; the replay keys still d
   const sentContents = (observeBodies[0].messages ?? []).map((m) => m.content);
   assert.deepEqual(sentContents, ["unseen"]);
 });
+
+test("a replay credit recorded by a drain mid-scan does not suppress an earlier same-content entry (review cursor)", async () => {
+  const { collectUnobservedBranchMessages, liveReplayKey, rememberLiveObservedReplayKey } = await import("./observe-flow.js");
+  const { toObserveMessage } = await import("./messages.js");
+
+  const rawA = { role: "user", content: "same text" };
+  const pad = { role: "user", content: "pad" };
+  const rawB = { role: "user", content: "same text" };
+  const keys = new Map<string, number>();
+  const pending = collectUnobservedBranchMessages("k", [{ id: "a", message: rawA }, { id: "pad", message: pad }, { id: "b", message: rawB }], {
+    enrich: (entry: any) => entry.message,
+    liveObservedReplayKeys: keys,
+    syncBudgetMs: 0,
+  });
+  // A background drain delivers rawA during the scan's first yield and records
+  // its replay credit. The scan already retained A, so this credit must not
+  // reach back and suppress B — B was never delivered.
+  setImmediate(() => {
+    rememberLiveObservedReplayKey(keys, liveReplayKey(toObserveMessage(rawA)!, "k"));
+  });
+  const unobserved = await pending;
+  assert.deepEqual(unobserved, [rawA, pad, rawB], "the mid-scan credit stays invisible to the in-flight scan");
+});

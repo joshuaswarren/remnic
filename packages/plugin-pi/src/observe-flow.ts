@@ -125,7 +125,11 @@ export async function collectUnobservedBranchMessages(
   branch: readonly any[],
   options: CollectUnobservedBranchOptions,
 ): Promise<unknown[]> {
-  const { enrich, liveObservedReplayKeys, liveObservedRawMessages } = options;
+  const { enrich, liveObservedRawMessages } = options;
+  // Scan against the replay credits present at scan start: a background drain
+  // can record a credit during the budget yields below, and that credit must
+  // not suppress an earlier same-content entry the scan already retained.
+  const liveObservedReplayKeys = new Map(options.liveObservedReplayKeys);
   const syncBudgetMs = options.syncBudgetMs ?? OBSERVE_SYNC_BUDGET_MS;
   const unobserved: unknown[] = [];
   let sliceStart = Date.now();
