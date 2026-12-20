@@ -98,7 +98,15 @@ test("readProjectedMemoryIdsByCategoryStatus returns null when there is no proje
 
 test("the category+status lookup is served by the composite index", async () => {
   await withProjectedStore(async (memoryDir, storage) => {
-    await storage.writeMemory("rule", "plan probe rule", { source: "test" });
+    // Enough rows that the cost-based planner picks the index on any SQLite
+    // build: with a single row a full scan is just as cheap, so the plan alone
+    // is not a stable signal of the index being chosen.
+    for (let i = 0; i < 24; i++) {
+      await storage.writeMemory("rule", `plan probe rule ${i}`, { source: "test" });
+    }
+    for (let i = 0; i < 24; i++) {
+      await storage.writeMemory("fact", `plan probe fact ${i}`, { source: "test" });
+    }
     await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
 
     const db = openBetterSqlite3(getMemoryProjectionPath(memoryDir));

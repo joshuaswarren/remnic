@@ -403,21 +403,39 @@ export function patchCachedRuleMemoriesOnWrite(
   // and `all` holds only the rules, so a patch touches O(rules) entries and
   // never copies the id map.
   const view = entry.data;
+  const added = change.added;
+  if (added !== undefined) {
+    // The index-built view holds only the rules plus their source memories. A
+    // new rule whose source memory is not in `byId` would verify as
+    // `source-memory-missing` (0.35) and drop out of results, so refuse the
+    // patch and let the caller evict/rebuild from the projection instead.
+    const sourceId = added.frontmatter.sourceMemoryId;
+    if (
+      isRuleMemoriesViewCandidate(added) &&
+      sourceId !== undefined &&
+      sourceId.length > 0 &&
+      sourceId !== added.frontmatter.id &&
+      !view.byId.has(sourceId)
+    ) {
+      return false;
+    }
+  }
   if (change.removedPath !== undefined) {
     const removedPath = change.removedPath;
-    for (const memory of view.all) {
-      if (memory.path === removedPath) view.byId.delete(memory.frontmatter.id);
+    // `byId` holds every memory, not only the rules: reverse-look the removed
+    // path up by id so a deleted non-rule (or archived rule) cannot linger as
+    // a resolvable source.
+    for (const [id, memory] of view.byId) {
+      if (memory.path === removedPath) view.byId.delete(id);
     }
     view.all = view.all.filter((memory) => memory.path !== removedPath);
   }
-  if (change.added !== undefined) {
-    const added = change.added;
-    // A frontmatter rewrite can re-key the record id in place: drop the
-    // previous rule id's byId entry so the view cannot try both.
-    for (const memory of view.all) {
-      if (memory.path === added.path && memory.frontmatter.id !== added.frontmatter.id) {
-        view.byId.delete(memory.frontmatter.id);
-      }
+  if (added !== undefined) {
+    // A frontmatter rewrite can re-key the record id in place: drop every other
+    // id at the same path so the view cannot resolve the previous record
+    // (whether or not that record was a live rule in `all`).
+    for (const [id, memory] of view.byId) {
+      if (memory.path === added.path && id !== added.frontmatter.id) view.byId.delete(id);
     }
     view.byId.set(added.frontmatter.id, added);
     // A changed memory replaces the previous object for the same path/id.

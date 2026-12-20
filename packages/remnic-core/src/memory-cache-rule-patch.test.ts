@@ -133,3 +133,60 @@ test("patchCachedRuleMemoriesOnWrite replaces an updated rule in place without d
   assert.equal(view?.all[0], updated);
   clearMemoryCache();
 });
+
+test("patchCachedRuleMemoriesOnWrite refuses a new rule whose source memory is not in byId", () => {
+  const dir = "/tmp/remnic-rule-patch-source-missing";
+  clearMemoryCache();
+  setCachedRuleMemories(dir, [], 2);
+  const added = memory("r1", `${dir}/rules/r1.md`, { sourceMemoryId: "src-1" });
+  assert.equal(patchCachedRuleMemoriesOnWrite(dir, { added }, 2, 3, ""), false);
+  const view = getCachedRuleMemories(dir, 2, "");
+  assert.deepEqual(view?.all.map((m) => m.frontmatter.id), [], "refused patch leaves the view untouched");
+  assert.equal(view?.byId.has("r1"), false);
+  clearMemoryCache();
+});
+
+test("patchCachedRuleMemoriesOnWrite patches a new rule whose source memory is in byId", () => {
+  const dir = "/tmp/remnic-rule-patch-source-present";
+  clearMemoryCache();
+  const source = memory("src-1", `${dir}/facts/src-1.md`, { category: "fact" });
+  setCachedRuleMemories(dir, [source], 2);
+  const added = memory("r1", `${dir}/rules/r1.md`, { sourceMemoryId: "src-1" });
+  assert.equal(patchCachedRuleMemoriesOnWrite(dir, { added }, 2, 3, ""), true);
+  const view = getCachedRuleMemories(dir, 3, "");
+  assert.deepEqual(view?.all.map((m) => m.frontmatter.id), ["r1"]);
+  assert.equal(view?.byId.get("src-1"), source);
+  clearMemoryCache();
+});
+
+test("patchCachedRuleMemoriesOnWrite drops a removed non-rule memory from byId", () => {
+  const dir = "/tmp/remnic-rule-patch-delete-source";
+  clearMemoryCache();
+  const sourcePath = `${dir}/facts/src-1.md`;
+  setCachedRuleMemories(
+    dir,
+    [memory("src-1", sourcePath, { category: "fact" }), memory("r1", `${dir}/rules/r1.md`, { sourceMemoryId: "src-1" })],
+    9,
+  );
+  assert.equal(patchCachedRuleMemoriesOnWrite(dir, { removedPath: sourcePath }, 9, 10, ""), true);
+  const view = getCachedRuleMemories(dir, 10, "");
+  assert.equal(view?.byId.has("src-1"), false, "a deleted non-rule memory leaves byId");
+  assert.equal(view?.byId.has("r1"), true);
+  assert.deepEqual(view?.all.map((m) => m.frontmatter.id), ["r1"]);
+  clearMemoryCache();
+});
+
+test("patchCachedRuleMemoriesOnWrite drops a previous archived id at the same path on re-key", () => {
+  const dir = "/tmp/remnic-rule-patch-rekey-archived";
+  clearMemoryCache();
+  const rulePath = `${dir}/rules/r1.md`;
+  // An archived rule lives in byId but not in the live-rule list `all`.
+  setCachedRuleMemories(dir, [memory("r1", rulePath, { status: "archived" })], 4);
+  const renamed = memory("r1-new", rulePath);
+  assert.equal(patchCachedRuleMemoriesOnWrite(dir, { added: renamed }, 4, 5, ""), true);
+  const view = getCachedRuleMemories(dir, 5, "");
+  assert.equal(view?.byId.has("r1"), false, "the previous id cannot linger beside the new one");
+  assert.equal(view?.byId.get("r1-new"), renamed);
+  assert.deepEqual(view?.all.map((m) => m.frontmatter.id), ["r1-new"]);
+  clearMemoryCache();
+});
