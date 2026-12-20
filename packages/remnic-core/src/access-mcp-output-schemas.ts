@@ -54,6 +54,21 @@ function navigationResultSchema(): Record<string, unknown> {
   );
 }
 
+/** Console-state snapshot schema — shared by `console_state` and the core `status` verb (Workbook #204). */
+function consoleStateSchema(): Record<string, unknown> {
+  return objectSchema({
+    capturedAt: T_STRING,
+    bufferState: T_OBJECT,
+    extractionQueue: T_OBJECT,
+    dedupRecent: T_ARRAY,
+    maintenanceLedgerTail: T_ARRAY,
+    qmdProbe: T_OBJECT,
+    daemon: T_OBJECT,
+    embeddingIndex: T_OBJECT,
+    errors: T_ARRAY,
+  });
+}
+
 /** MemoryStoreBrowseResult-shaped schema — shared by memory_ls/tree/find. */
 function browseResultSchema(): Record<string, unknown> {
   return objectSchema(
@@ -569,16 +584,16 @@ const TOOL_OUTPUT_SCHEMAS: Readonly<Record<string, Record<string, unknown>>> = {
     },
   }),
   peer_forget: objectSchema({ ok: T_BOOLEAN, purged: T_BOOLEAN }),
-  console_state: objectSchema({
-    capturedAt: T_STRING,
-    bufferState: T_OBJECT,
-    extractionQueue: T_OBJECT,
-    dedupRecent: T_ARRAY,
-    maintenanceLedgerTail: T_ARRAY,
-    qmdProbe: T_OBJECT,
-    daemon: T_OBJECT,
-    embeddingIndex: T_OBJECT,
-    errors: T_ARRAY,
+  console_state: consoleStateSchema(),
+  status: consoleStateSchema(),
+  tools_discover: objectSchema({
+    profile: T_STRING,
+    hiddenToolCount: T_NUMBER,
+    tools: {
+      type: "array",
+      items: objectSchema({ name: T_STRING, description: T_STRING, inputSchema: T_OBJECT }),
+    },
+    note: T_STRING,
   }),
   dreams_status: objectSchema({ phases: T_OBJECT, windowStart: T_STRING, windowEnd: T_STRING }),
   dreams_run: objectSchema({ phase: T_STRING, durationMs: T_NUMBER, itemsProcessed: T_NUMBER }),
