@@ -831,8 +831,11 @@ export function isTransientNetworkError(err: unknown): boolean {
  * the next hook (codex review). These errors only arise from transient
  * connection failures, never from a semantic HTTP response.
  */
-export function isDaemonUnreachableError(err: Error): boolean {
-  // Runtime guard for untyped JS callers that can still pass a non-Error.
+// Moved unchanged from index.ts (re-exported from the package entry): callers
+// may pass an `unknown` catch variable straight in, so the public input
+// contract stays `unknown` and the instanceof guard below classifies it.
+// oxlint-disable-next-line anti-slop/no-unknown-parameters
+export function isDaemonUnreachableError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (/Remnic request timed out/.test(err.message)) return true;
   if (/Remnic request exceeded the \d+ms budget before retry/.test(err.message)) return true;

@@ -116,7 +116,10 @@ export type CollectUnobservedBranchOptions = {
  * checked against the identity cursor of raw message objects already observed
  * live — an O(1) Map lookup — so a huge session file never pays a full
  * `toObserveMessage` re-parse per entry. Cursor misses fall back to the
- * replay-key check, preserving the old dedupe semantics. The loop yields to the
+ * replay-key check, preserving the old dedupe semantics. Identity hits run as a
+ * first pass so a live delivery spends its own linked replay credit before any
+ * replay-key hit can consume it (an earlier same-content entry that was never
+ * delivered must not spend a later delivery's credit). Both loops yield to the
  * event loop whenever a synchronous stretch exceeds `syncBudgetMs` (default
  * `OBSERVE_SYNC_BUDGET_MS`), keeping the main thread responsive.
  */
@@ -133,6 +136,10 @@ export async function collectUnobservedBranchMessages(
   const syncBudgetMs = options.syncBudgetMs ?? OBSERVE_SYNC_BUDGET_MS;
   const unobserved: unknown[] = [];
   let sliceStart = Date.now();
+  // Pass 1 — identity-cursor hits. A live delivery spends its own linked
+  // replay-key credit here, before pass 2's replay-key fallback can take it
+  // for a same-content entry that was never delivered (#3855 review).
+  const replayCandidates: unknown[] = [];
   for (const entry of branch) {
     // Budget check on EVERY iteration: skip paths (identity hits, enrich drops,
     // replay dedupe) dominate a large branch just like the parse path, so they
@@ -150,6 +157,14 @@ export async function collectUnobservedBranchMessages(
       // then wrongly skipped and lost (review).
       if (observation.replayKey) consumeLiveObservedReplayKey(liveObservedReplayKeys, observation.replayKey);
       continue;
+    }
+    replayCandidates.push(entry);
+  }
+  // Pass 2 — replay-key dedupe for entries the identity cursor did not claim.
+  for (const entry of replayCandidates) {
+    if (Date.now() - sliceStart >= syncBudgetMs) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sliceStart = Date.now();
     }
     const enriched = enrich(entry);
     if (enriched === null || enriched === undefined) continue;

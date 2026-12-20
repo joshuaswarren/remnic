@@ -3320,6 +3320,25 @@ test("isDaemonUnreachableError recognizes both budget-exceeded wordings so the b
   assert.ok(!isDaemonUnreachableError(new Error("Internal Server Error")), "HTTP errors stay reachable");
 });
 
+test("isDaemonUnreachableError keeps its public unknown input contract (review)", () => {
+  // Callers pass an unknown catch variable in without narrowing first
+  // (useUnknownInCatchVariables): the classifier must accept it directly.
+  let timedOut = false;
+  try {
+    throw new Error("Remnic request timed out");
+  } catch (err) {
+    timedOut = isDaemonUnreachableError(err);
+  }
+  assert.equal(timedOut, true);
+  let nonErrorClassified = true;
+  try {
+    throw "not an error";
+  } catch (err) {
+    nonErrorClassified = isDaemonUnreachableError(err);
+  }
+  assert.equal(nonErrorClassified, false);
+});
+
 test("an offline startup health probe trips the circuit breaker so the first turn fast-skips (review codex)", async (t) => {
   const originalFetch = globalThis.fetch;
   let recallCalls = 0;
@@ -4756,6 +4775,31 @@ test("an identity-cursor hit also spends the replay key, so one live observation
     liveObservedRawMessages: raws,
   });
   assert.deepEqual(unobserved, [rawB], "the lookalike survives once the credit is spent");
+});
+
+test("an undelivered earlier lookalike keeps its send when a later entry was delivered live (review)", async () => {
+  const { collectUnobservedBranchMessages, liveReplayKey, rememberLiveObservedRawMessage, rememberLiveObservedReplayKey } =
+    await import("./observe-flow.js");
+  const { toObserveMessage } = await import("./messages.js");
+
+  // rawY was delivered live (identity slot + replay credit K). rawX sits
+  // earlier in the branch, was never observed, and has the same content —
+  // the replay pass must not spend Y's credit on X.
+  const rawX = { role: "user", content: "same text" };
+  const rawY = { role: "user", content: "same text" };
+  const keys = new Map<string, number>();
+  const raws = new Map<object, import("./observe-flow.js").RawObservation>();
+  const parsed = toObserveMessage(rawY)!;
+  const key = liveReplayKey(parsed, "k");
+  rememberLiveObservedReplayKey(keys, key);
+  rememberLiveObservedRawMessage(raws, rawY, key);
+
+  const unobserved = await collectUnobservedBranchMessages("k", [{ id: "x", message: rawX }, { id: "y", message: rawY }], {
+    enrich: (entry: any) => entry.message,
+    liveObservedReplayKeys: keys,
+    liveObservedRawMessages: raws,
+  });
+  assert.deepEqual(unobserved, [rawX], "the undelivered lookalike is sent; only the delivered entry is suppressed");
 });
 
 test("collectUnobservedBranchMessages yields on every-skipped scans too (review)", async () => {
