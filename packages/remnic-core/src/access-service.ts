@@ -4046,15 +4046,12 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     // An operator disposition owns the row's quarantine state: drop the sweep
     // marker so a later heal cannot restore a row this path quarantined.
     const tags = withoutUntrustedSourceQuarantineTag(memory.frontmatter.tags);
-    const updated = await storage.writeMemoryFrontmatter(
-      memory,
-      {
-        status: request.status,
-        updated: updatedAt,
-        ...(tags === memory.frontmatter.tags ? {} : { tags }),
-      },
-      lifecycle
-    );
+    const dispositionPatch: Partial<MemoryFile["frontmatter"]> = {
+      status: request.status,
+      updated: updatedAt,
+    };
+    if (tags !== memory.frontmatter.tags) dispositionPatch.tags = tags;
+    const updated = await storage.writeMemoryFrontmatter(memory, dispositionPatch, lifecycle);
     if (!updated) {
       throw new Error(`failed to update memory disposition: ${memoryId}`);
     }

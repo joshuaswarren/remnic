@@ -5436,6 +5436,7 @@ test("reviewDisposition clears the untrusted-source sweep marker (#3870)", async
     );
 
     const storage = new StorageManager(memoryDir);
+    // SAFETY: partial service double; reviewDisposition touches only the stubbed deps below.
     const service = new EngramAccessService({
       config: {
         memoryDir,

@@ -1131,11 +1131,12 @@ export async function runMemoryReviewDispositionCliCommand(
   // An operator disposition owns the row's quarantine state: drop the sweep
   // marker so a later heal cannot restore a row this path quarantined.
   const tags = withoutUntrustedSourceQuarantineTag(memory.frontmatter.tags);
-  const updated = await storage.writeMemoryFrontmatter(memory, {
+  const dispositionPatch: Partial<MemoryFile["frontmatter"]> = {
     status: options.status,
     updated: (options.now ?? new Date()).toISOString(),
-    ...(tags === memory.frontmatter.tags ? {} : { tags }),
-  }, {
+  };
+  if (tags !== memory.frontmatter.tags) dispositionPatch.tags = tags;
+  const updated = await storage.writeMemoryFrontmatter(memory, dispositionPatch, {
     actor: "cli.review-disposition",
     reasonCode: options.reasonCode,
     ruleVersion: "memory-governance.v1",

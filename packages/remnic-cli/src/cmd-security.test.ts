@@ -15,7 +15,7 @@ import test from "node:test";
 
 import { runCli } from "./run-cli.js";
 
-function configRecord(memoryDir: string): Record<string, unknown> {
+function configRecord(memoryDir: string) {
   return {
     openaiApiKey: "sk-test",
     memoryDir,
@@ -72,7 +72,7 @@ async function makeCliEnv(): Promise<CliEnv> {
   return { configPath, memoryDir, home: root };
 }
 
-function cliEnv(env: CliEnv): Record<string, string> {
+function cliEnv(env: CliEnv) {
   return {
     REMNIC_CONFIG_PATH: env.configPath,
     REMNIC_MEMORY_DIR: env.memoryDir,
@@ -110,6 +110,7 @@ test("security quarantine-untrusted is dispatched by the standalone CLI", async 
       env: cliEnv(env),
     });
     assert.equal(result.exitCode, 0, `quarantine-untrusted failed: ${result.stderr}`);
+    // SAFETY: the CLI's --json path prints the quarantine sweep report serialized by the command.
     const report = JSON.parse(result.stdout) as {
       dryRun: boolean;
       untrustedMatches: number;
@@ -138,6 +139,7 @@ test("security heal-untrusted-quarantine --ids narrows the heal to the named mem
       { env: cliEnv(env) },
     );
     assert.equal(heal.exitCode, 0, `heal --ids failed: ${heal.stderr}`);
+    // SAFETY: the CLI's --json path prints the heal report serialized by the command.
     const report = JSON.parse(heal.stdout) as { healedMemoryIds: string[] };
     assert.deepEqual(report.healedMemoryIds, ["connector-row"]);
   } finally {
