@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,7 +9,10 @@ import { writePair } from "./contradiction/contradiction-review.js";
 import {
   collectProactiveSignals,
   formatProactiveSignalsSection,
+  clearProactiveCommitmentsCacheForTest,
   maybeBuildProactiveSignalsSection,
+  readContainedFileUtf8,
+  readRecentCommitmentsFromDir,
   selectTopProactiveSignals,
 } from "./proactive-surfacing.js";
 import type { MemoryFile } from "./types.js";
@@ -237,6 +240,744 @@ test("maybeBuildProactiveSignalsSection honors asOfMs skip, enabled=false, fail-
     assert.match(section, /\*\*\[question\]\*\*/);
     assert.match(section, /default-ON release/);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readRecentCommitmentsFromDir reads only active commitments from commitments/ and maybeBuildProactiveSignalsSection enforces timeout", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-dir-"));
+  try {
+    const commitDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(commitDir, { recursive: true });
+    await writeFile(
+      path.join(commitDir, "c-active.md"),
+      "---\nid: c-active\ncategory: commitment\nstatus: active\nconfidence: 0.92\nupdated: 2026-12-19T12:00:00.000Z\n---\n\nDeploy all 4 Remnic breakthroughs tonight.\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(commitDir, "c-done.md"),
+      "---\nid: c-done\ncategory: commitment\nstatus: superseded\nconfidence: 0.99\n---\n\nOld completed commitment.\n",
+      "utf8",
+    );
+    const items = await readRecentCommitmentsFromDir(dir);
+    assert.equal(items.length, 1);
+    assert.equal(items[0]?.id, "c-active");
+
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    const section = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "default",
+    });
+    assert.ok(section && section.includes("Deploy all 4 Remnic breakthroughs tonight."));
+
+    const timedOut = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      readAllMemories: () => new Promise((resolve) => setTimeout(() => resolve([]), 500)),
+      maxWaitMs: 25,
+    });
+    assert.equal(timedOut, null);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readRecentCommitmentsFromDir handles CRLF, missing confidence default 0.85, and skips non-frontmatter ciphertext", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-crlf-"));
+  try {
+    const commitDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(commitDir, { recursive: true });
+    await writeFile(
+      path.join(commitDir, "c-crlf-active.md"),
+      "---\r\nid: c-crlf-active\r\ncategory: commitment\r\nstatus: active\r\n---\r\n\r\nShip verified release.\r\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(commitDir, "c-crlf-superseded.md"),
+      "---\r\nid: c-crlf-superseded\r\ncategory: commitment\r\nstatus: superseded\r\n---\r\n\r\nSuperseded item.\r\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(commitDir, "c-encrypted.md"),
+      "ENGRAM_ENC_V1:base64ciphertextpayloadwithoutfrontmatter",
+      "utf8",
+    );
+    await writeFile(
+      path.join(commitDir, "c-nocat.md"),
+      "---\nid: c-nocat\nstatus: active\n---\n\nMissing category must be skipped.\n",
+      "utf8",
+    );
+    const items = await readRecentCommitmentsFromDir(dir);
+    assert.equal(items.length, 1);
+    assert.equal(items[0]?.id, "c-crlf-active");
+    assert.equal(items[0]?.score, 0.85);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("maybeBuildProactiveSignalsSection preserves commitments and questions when contradiction queue read hangs past deadline", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-contra-timeout-"));
+  try {
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    const section = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "default",
+      maxWaitMs: 80,
+      readAllMemories: async () => [
+        {
+          path: path.join(dir, "commitments", "c-survive.md"),
+          content: "Keep commitments visible when review queue stalls.",
+          frontmatter: {
+            id: "c-survive",
+            category: "commitment",
+            created: "2026-12-19T12:00:00.000Z",
+            updated: "2026-12-19T12:00:00.000Z",
+            source: "extraction",
+            confidence: 0.95,
+            confidenceTier: "explicit",
+            tags: [],
+            status: "active",
+          },
+        },
+      ],
+      readQuestions: async () => [
+        {
+          id: "q-survive",
+          question: "Should we cut the next default-ON release today?",
+          priority: 0.9,
+          resolved: false,
+          created: new Date().toISOString(),
+        },
+      ],
+      listContradictions: () => new Promise(() => {}),
+    });
+    assert.ok(section, "already-loaded commitments and questions must survive contradiction timeout");
+    assert.match(section, /Keep commitments visible/);
+    assert.match(section, /default-ON release/);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("maybeBuildProactiveSignalsSection preserves loaded commitments when readQuestions stalls past deadline", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-stalled-q-"));
+  try {
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    let questionReadCalls = 0;
+    const opts = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "default",
+      maxWaitMs: 40,
+      readAllMemories: async () => [
+        {
+          path: path.join(dir, "commitments", "c-stalled-q.md"),
+          content: "Commitment must survive when question reader stalls.",
+          frontmatter: {
+            id: "c-stalled-q",
+            category: "commitment" as const,
+            created: "2026-12-19T12:00:00.000Z",
+            updated: "2026-12-19T12:00:00.000Z",
+            source: "extraction",
+            confidence: 0.94,
+            confidenceTier: "explicit" as const,
+            tags: [],
+            status: "active" as const,
+          },
+        },
+      ],
+      readQuestions: () => {
+        questionReadCalls += 1;
+        return new Promise<never>(() => {});
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    };
+    const section = await maybeBuildProactiveSignalsSection({ ...opts, corpusVersion: 1 });
+    const section2 = await maybeBuildProactiveSignalsSection({ ...opts, corpusVersion: 2 });
+    const section3 = await maybeBuildProactiveSignalsSection({ ...opts, corpusVersion: 3 });
+    assert.ok(section, "loaded commitment must survive stalled readQuestions");
+    assert.match(section, /Commitment must survive when question reader stalls/);
+    assert.ok(section2, "repeated recall while readQuestions is stalled must still surface commitments");
+    assert.match(section2, /Commitment must survive when question reader stalls/);
+    assert.ok(section3, "version-bumped recall while readQuestions is stalled must still surface commitments");
+    assert.equal(questionReadCalls, 1, "repeated recalls across corpusVersion bumps must not pile up duplicate stalled readQuestions calls");
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("maybeBuildProactiveSignalsSection preserves contradiction pairs already found before sub-deadline stall", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-partial-contra-"));
+  try {
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: false } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    const section = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "default",
+      maxWaitMs: 60,
+      listContradictions: (_signal, onMatch) => {
+        onMatch?.({
+          pairId: "pair-partial-1",
+          verdict: "contradicts",
+          rationale: "Partial scan found live endpoint conflict before stall",
+          memoryIds: ["m1", "m2"],
+          confidence: 0.94,
+          detectedAt: new Date().toISOString(),
+        });
+        return new Promise(() => {});
+      },
+    });
+    assert.ok(section, "already-matched contradiction must surface when remainder of queue stalls");
+    assert.match(section, /Partial scan found live endpoint conflict before stall/);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("maybeBuildProactiveSignalsSection preserves commitments from a fast store when a second store stalls", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dirA = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-storeA-"));
+  const dirB = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-storeB-"));
+  try {
+    await mkdir(path.join(dirA, "commitments", "2026-12-19"), { recursive: true });
+    await mkdir(path.join(dirB, "commitments", "2026-12-19"), { recursive: true });
+    await writeFile(
+      path.join(dirA, "commitments", "2026-12-19", "c-fast.md"),
+      "---\nid: c-fast\ncategory: commitment\nstatus: active\nconfidence: 0.96\nupdated: 2026-12-19T12:00:00.000Z\n---\n\nFast store commitment survives sibling stall.\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(dirB, "commitments", "2026-12-19", "c-slow.md"),
+      "---\nid: c-slow\ncategory: commitment\nstatus: active\n---\n\nSlow store item.\n",
+      "utf8",
+    );
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    const section = await maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dirA,
+      memoryDirSources: [
+        {
+          dir: dirA,
+          corpusVersion: 1,
+          cacheKeyId: "kA",
+          readMemoryByPath: async (fp) => ({
+            path: fp,
+            content: "Fast store commitment survives sibling stall.",
+            frontmatter: {
+              id: "c-fast",
+              category: "commitment",
+              created: "2026-12-19T12:00:00.000Z",
+              updated: "2026-12-19T12:00:00.000Z",
+              source: "extraction",
+              confidence: 0.96,
+              confidenceTier: "explicit",
+              tags: [],
+              status: "active",
+            },
+          }),
+        },
+        {
+          dir: dirB,
+          corpusVersion: 1,
+          cacheKeyId: "kB",
+          readMemoryByPath: () => new Promise(() => {}),
+        },
+      ],
+      namespace: "default",
+      maxWaitMs: 60,
+      listContradictions: async () => ({ pairs: [] }),
+    });
+    assert.ok(section, "fast store commitment must appear even when second store stalls");
+    assert.match(section, /Fast store commitment survives sibling stall/);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dirA, { recursive: true, force: true });
+    await rm(dirB, { recursive: true, force: true });
+  }
+});
+
+test("maybeBuildProactiveSignalsSection preserves commitments already read within the same store when a later file stalls", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-same-store-"));
+  try {
+    const dayDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(dayDir, { recursive: true });
+    // Reverse lexical scan reads z-fast.md before a-slow.md.
+    await writeFile(path.join(dayDir, "z-fast.md"), "placeholder", "utf8");
+    await writeFile(path.join(dayDir, "a-slow.md"), "placeholder", "utf8");
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: true } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    let slowReads = 0;
+    const opts = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      memoryDirSources: [
+        {
+          dir,
+          corpusVersion: 1,
+          cacheKeyId: "k-same",
+          readMemoryByPath: (fp: string) => {
+            if (fp.endsWith("z-fast.md")) {
+              return Promise.resolve({
+                path: fp,
+                content: "Same-store fast commitment survives later file stall.",
+                frontmatter: {
+                  id: "c-same-fast",
+                  category: "commitment" as const,
+                  created: "2026-12-19T12:00:00.000Z",
+                  updated: "2026-12-19T12:00:00.000Z",
+                  source: "extraction",
+                  confidence: 0.95,
+                  confidenceTier: "explicit" as const,
+                  tags: [],
+                  status: "active" as const,
+                },
+              });
+            }
+            slowReads += 1;
+            return new Promise<never>(() => {});
+          },
+        },
+      ],
+      namespace: "default",
+      maxWaitMs: 60,
+      listContradictions: async () => ({ pairs: [] }),
+    };
+    const section1 = await maybeBuildProactiveSignalsSection(opts);
+    const section2 = await maybeBuildProactiveSignalsSection(opts);
+    assert.ok(section1, "fast commitment in same store must surface when later file read stalls");
+    assert.match(section1, /Same-store fast commitment survives later file stall/);
+    assert.ok(section2, "second recall must also surface fast commitment from shared flight");
+    assert.match(section2, /Same-store fast commitment survives later file stall/);
+    assert.equal(slowReads, 1, "second recall must share pending flight instead of starting duplicate slow read");
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readRecentCommitmentsFromDir bounds stalled scans across hot-cache-disabled recalls and corpusVersion bumps", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-bounded-flight-"));
+  try {
+    const commitDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(commitDir, { recursive: true });
+    await writeFile(path.join(commitDir, "z-fast.md"), "---\nid: c-fast\ncategory: commitment\nstatus: active\n---\nFast commitment\n", "utf8");
+    await writeFile(path.join(commitDir, "a-slow.md"), "---\nid: c-slow\ncategory: commitment\nstatus: active\n---\nSlow commitment\n", "utf8");
+
+    let slowReads = 0;
+    const reader = (fp: string) => {
+      if (fp.endsWith("z-fast.md")) {
+        return Promise.resolve({
+          path: fp,
+          content: "Fast commitment",
+          frontmatter: {
+            id: "c-fast",
+            category: "commitment" as const,
+            created: "2026-12-19T12:00:00.000Z",
+            updated: "2026-12-19T12:00:00.000Z",
+            source: "extraction",
+            confidence: 0.9,
+            confidenceTier: "explicit" as const,
+            tags: [],
+            status: "active" as const,
+          },
+        });
+      }
+      slowReads += 1;
+      return new Promise<never>(() => {});
+    };
+
+    const runWithTimeout = (corpusVersion: number, hotCacheEnabled: boolean) => {
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 30);
+      return readRecentCommitmentsFromDir(
+        dir,
+        Date.now(),
+        ac.signal,
+        corpusVersion,
+        reader,
+        "key-1",
+        { hotCacheEnabled, hotCacheTtlMs: 60_000 },
+      );
+    };
+
+    // Call 1 (hotCacheEnabled=false) stalls on a-slow.md; Call 2 (hotCacheEnabled=false)
+    // and Call 3 (corpusVersion bumped 1 -> 2) must NOT start duplicate scans while stalled.
+    const r1 = await runWithTimeout(1, false);
+    assert.equal(r1.length, 1);
+    const r2 = await runWithTimeout(1, false);
+    assert.equal(r2.length, 0);
+    const r3 = await runWithTimeout(2, true);
+    assert.equal(r3.length, 0);
+    assert.equal(slowReads, 1, "must keep at most one outstanding scan per store across cache-disabled and version-bumped recalls");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("listPairsAsync shares a single in-flight queue scan across concurrent callers", async () => {
+  const { listPairsAsync } = await import("./contradiction/contradiction-review.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-flight-"));
+  try {
+    const reviewDir = path.join(dir, ".review", "contradictions");
+    await mkdir(reviewDir, { recursive: true });
+    await writeFile(
+      path.join(reviewDir, "pair-1.json"),
+      JSON.stringify({
+        pairId: "pair-1",
+        memoryIds: ["m1", "m2"],
+        verdict: "contradicts",
+        reasoning: "Conflict",
+        detectedAt: "2026-12-19T12:00:00.000Z",
+      }),
+      "utf8",
+    );
+    const [a, b] = await Promise.all([
+      listPairsAsync(dir, { filter: "unresolved", limit: 10 }),
+      listPairsAsync(dir, { filter: "unresolved", limit: 10 }),
+    ]);
+    assert.equal(a.pairs.length, 1);
+    assert.equal(b.pairs.length, 1);
+    assert.equal(a.pairs[0]?.pairId, "pair-1");
+    assert.equal(b.pairs[0]?.pairId, "pair-1");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readContainedFileUtf8 blocks reading outside root when an ancestor directory is swapped to a symlink before open", async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), "remnic-contained-swap-"));
+  try {
+    const rootDir = path.join(base, "commitments");
+    const subDir = path.join(rootDir, "2026-12-19");
+    const outsideDir = path.join(base, "outside");
+    await mkdir(subDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    const insideFile = path.join(subDir, "c1.md");
+    const outsideFile = path.join(outsideDir, "c1.md");
+    await writeFile(insideFile, "INSIDE_OK", "utf8");
+    await writeFile(outsideFile, "OUTSIDE_SECRET", "utf8");
+
+    const realRoot = await realpath(rootDir);
+    const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+    const targetPath = path.join(realRoot, "2026-12-19", "c1.md");
+
+    // Simulate an attacker swapping the ancestor directory to a symlink pointing outside root right before open()
+    const res = await readContainedFileUtf8(targetPath, rootPrefix, {
+      beforeOpen: async () => {
+        await rename(path.join(realRoot, "2026-12-19"), path.join(base, "saved-sub"));
+        await symlink(outsideDir, path.join(realRoot, "2026-12-19"));
+      },
+    });
+    assert.equal(res.content, "", "must refuse to read file when ancestor dir was swapped outside root before open");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("readRuleMemoriesFast deduplicates concurrent cold-cache scans and preserves throwOnIoError for promotion", async () => {
+  const { invalidateRuleMemoriesFastCache, readRuleMemoriesFast } = await import("./rule-memories-fast.js");
+  invalidateRuleMemoriesFastCache();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-rules-flight-"));
+  try {
+    const ruleDir = path.join(dir, "rules", "2026-12-19");
+    await mkdir(ruleDir, { recursive: true });
+    const ruleFile = path.join(ruleDir, "rule-1.md");
+    await writeFile(ruleFile, "---\nid: rule-1\ncategory: rule\nstatus: active\n---\nAlways verify before merge.\n", "utf8");
+
+    let readCalls = 0;
+    let releaseRead!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    let failRead = false;
+    let corpusVersion = 1;
+
+    const fakeStorage = {
+      dir,
+      getMemoryCorpusVersion: () => corpusVersion,
+      hotCacheTtlMs: () => 60_000,
+      isHotCacheEnabled: () => true,
+      hotCacheKeyId: () => "key-a",
+      readMemoryByPath: async (fp: string) => {
+        readCalls += 1;
+        await gate;
+        if (failRead) throw new Error("EIO simulated");
+        return {
+          path: fp,
+          content: "Always verify before merge.",
+          frontmatter: {
+            id: "rule-1",
+            category: "rule" as const,
+            created: "2026-12-19T12:00:00.000Z",
+            updated: "2026-12-19T12:00:00.000Z",
+            source: "correction",
+            confidence: 0.95,
+            confidenceTier: "explicit" as const,
+            tags: [],
+            status: "active" as const,
+          },
+        };
+      },
+    };
+
+    const concurrent = Promise.all([
+      readRuleMemoriesFast(fakeStorage),
+      readRuleMemoriesFast(fakeStorage),
+      readRuleMemoriesFast(fakeStorage),
+      readRuleMemoriesFast(fakeStorage),
+      readRuleMemoriesFast(fakeStorage),
+    ]);
+    await new Promise((r) => setTimeout(r, 25));
+    releaseRead();
+    const results = await concurrent;
+    assert.equal(readCalls, 1, "5 concurrent cold-cache recalls must share a single underlying rule file read");
+    for (const batch of results) {
+      assert.equal(batch.length, 1);
+      assert.equal(batch[0]?.frontmatter.id, "rule-1");
+    }
+
+    // Now simulate an I/O error on a new corpus version: recall caller (throwOnIoError=false)
+    // gets [] while concurrent promotion caller (throwOnIoError=true) receives the thrown error.
+    corpusVersion = 2;
+    failRead = true;
+    const [recallRes, promoOutcome] = await Promise.all([
+      readRuleMemoriesFast(fakeStorage, { throwOnIoError: false }),
+      readRuleMemoriesFast(fakeStorage, { throwOnIoError: true }).then(
+        () => "resolved",
+        (err) => (err instanceof Error ? err.message : String(err)),
+      ),
+    ]);
+    assert.equal(recallRes.length, 0);
+    assert.match(promoOutcome, /EIO simulated/);
+    assert.equal(readCalls, 2, "concurrent recall and promotion callers on v2 must still share one scan");
+
+    // Mid-flight invalidation must prevent a joining caller from reusing the invalidated scan.
+    failRead = false;
+    let releaseInv!: () => void;
+    const invGate = new Promise<void>((resolve) => {
+      releaseInv = resolve;
+    });
+    let invPhase = 0;
+    const invStorage = {
+      ...fakeStorage,
+      readMemoryByPath: async (fp: string) => {
+        invPhase += 1;
+        const callNum = invPhase;
+        if (callNum === 1) await invGate;
+        return {
+          path: fp,
+          content: callNum === 1 ? "Stale rule" : "Fresh rule",
+          frontmatter: {
+            id: callNum === 1 ? "rule-stale" : "rule-fresh",
+            category: "rule" as const,
+            created: "2026-12-19T12:00:00.000Z",
+            updated: "2026-12-19T12:00:00.000Z",
+            source: "correction",
+            confidence: 0.95,
+            confidenceTier: "explicit" as const,
+            tags: [],
+            status: "active" as const,
+          },
+        };
+      },
+    };
+    const stalePromise = readRuleMemoriesFast(invStorage);
+    await new Promise((r) => setTimeout(r, 15));
+    invalidateRuleMemoriesFastCache(dir);
+    const freshPromise = readRuleMemoriesFast(invStorage);
+    await new Promise((r) => setTimeout(r, 15));
+    releaseInv();
+    const [staleRes, freshRes] = await Promise.all([stalePromise, freshPromise]);
+    assert.equal(staleRes[0]?.frontmatter.id, "rule-stale");
+    assert.equal(freshRes[0]?.frontmatter.id, "rule-fresh", "caller joining after invalidation must rescan instead of reusing invalidated flight");
+  } finally {
+    invalidateRuleMemoriesFastCache();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("listPairsAsync does not share an in-flight scan across a resolvePair queue mutation", async () => {
+  const { listPairsAsync, resolvePair, writePair } = await import("./contradiction/contradiction-review.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-mutate-"));
+  try {
+    const written = writePair(dir, {
+      memoryIds: ["m-a", "m-b"],
+      verdict: "contradicts",
+      confidence: 0.92,
+      rationale: "Conflicting host config",
+      detectedAt: "2026-12-19T12:00:00.000Z",
+      namespace: "default",
+    });
+    const scanA = listPairsAsync(dir, { filter: "unresolved", namespace: "default", limit: 10 });
+    resolvePair(dir, written.pairId, "both-valid");
+    const streamedB: string[] = [];
+    const scanB = listPairsAsync(dir, {
+      filter: "unresolved",
+      namespace: "default",
+      limit: 10,
+      onMatch: (p) => streamedB.push(p.pairId),
+    });
+    await scanA;
+    const resB = await scanB;
+    assert.equal(resB.pairs.length, 0, "scan started after resolvePair must not return stale unresolved pair");
+    assert.equal(streamedB.length, 0, "scan started after resolvePair must not stream stale unresolved pair");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("listPairsAsync returns valid pairs to a fresh caller immediately after a prior scan is aborted", async () => {
+  const { listPairsAsync, writePair } = await import("./contradiction/contradiction-review.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-aborted-retry-"));
+  try {
+    const written = writePair(dir, {
+      memoryIds: ["m-1", "m-2"],
+      verdict: "contradicts",
+      confidence: 0.91,
+      rationale: "Conflicting port setting",
+      detectedAt: "2026-12-19T12:00:00.000Z",
+      namespace: "default",
+    });
+    const ac = new AbortController();
+    const scanA = listPairsAsync(dir, { filter: "unresolved", namespace: "default", limit: 10, signal: ac.signal });
+    ac.abort();
+    const scanB = listPairsAsync(dir, { filter: "unresolved", namespace: "default", limit: 10 });
+    await scanA;
+    const resB = await scanB;
+    assert.equal(resB.pairs.length, 1, "fresh caller after an aborted scan must still read the queue");
+    assert.equal(resB.pairs[0]?.pairId, written.pairId);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readRecentCommitmentsFromDir serializes concurrent hot-cache-disabled recalls without dropping valid commitments", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-nocache-conc-"));
+  try {
+    const commitDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(commitDir, { recursive: true });
+    await writeFile(
+      path.join(commitDir, "c1.md"),
+      "---\nid: c-conc\ncategory: commitment\nstatus: active\nconfidence: 0.9\nupdated: 2026-12-19T12:00:00.000Z\n---\n\nBoth hot-cache-disabled recalls must receive this commitment.\n",
+      "utf8",
+    );
+    const [a, b] = await Promise.all([
+      readRecentCommitmentsFromDir(dir, Date.now(), undefined, 1, undefined, undefined, { hotCacheEnabled: false }),
+      readRecentCommitmentsFromDir(dir, Date.now(), undefined, 1, undefined, undefined, { hotCacheEnabled: false }),
+    ]);
+    assert.equal(a.length, 1);
+    assert.equal(b.length, 1);
+    assert.equal(a[0]?.id, "c-conc");
+    assert.equal(b[0]?.id, "c-conc");
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("listPairsAsync skips empty JSON files without truncating subsequent valid pairs", async () => {
+  const { listPairsAsync, writePair } = await import("./contradiction/contradiction-review.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-empty-json-"));
+  try {
+    const revDir = path.join(dir, ".review", "contradictions");
+    await mkdir(revDir, { recursive: true });
+    await writeFile(path.join(revDir, "000-empty.json"), "", "utf8");
+    const written = writePair(dir, {
+      memoryIds: ["m-10", "m-20"],
+      verdict: "contradicts",
+      confidence: 0.93,
+      rationale: "Valid pair after empty file",
+      detectedAt: "2026-12-19T12:00:00.000Z",
+      namespace: "default",
+    });
+    const res = await listPairsAsync(dir, { filter: "unresolved", namespace: "default", limit: 10 });
+    assert.equal(res.pairs.length, 1, "empty JSON file must be skipped without aborting scan");
+    assert.equal(res.pairs[0]?.pairId, written.pairId);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("maybeBuildProactiveSignalsSection isolates concurrent readQuestions flights across distinct storage encryption keys", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-qkey-"));
+  try {
+    // SAFETY: unit test exercises only the commitmentLedgerEnabled capability field read by resolveCreationMemoryCapabilities.
+    const cfg = { commitmentLedgerEnabled: false } as Parameters<typeof maybeBuildProactiveSignalsSection>[0]["config"];
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    let callsA = 0;
+    let callsB = 0;
+    const nowIso = new Date().toISOString();
+
+    const pA = maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "default",
+      questionCacheKeyId: "key-a",
+      maxWaitMs: 300,
+      readQuestions: async () => {
+        callsA += 1;
+        await gateA;
+        return [{ id: "q-a", question: "Secret question from key A?", priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    });
+
+    const pB = maybeBuildProactiveSignalsSection({
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "default",
+      questionCacheKeyId: "key-b",
+      maxWaitMs: 300,
+      readQuestions: async () => {
+        callsB += 1;
+        return [{ id: "q-b", question: "Distinct question from key B?", priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    });
+
+    const secB = await pB;
+    releaseA();
+    const secA = await pA;
+
+    assert.equal(callsA, 1);
+    assert.equal(callsB, 1);
+    assert.ok(secA && secA.includes("Secret question from key A?") && !secA.includes("key B"));
+    assert.ok(secB && secB.includes("Distinct question from key B?") && !secB.includes("key A"));
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
     await rm(dir, { recursive: true, force: true });
   }
 });
