@@ -819,3 +819,33 @@ test("readRuleMemoriesFast deduplicates concurrent cold-cache scans and preserve
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("listPairsAsync does not share an in-flight scan across a resolvePair queue mutation", async () => {
+  const { listPairsAsync, resolvePair, writePair } = await import("./contradiction/contradiction-review.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-mutate-"));
+  try {
+    const written = writePair(dir, {
+      memoryIds: ["m-a", "m-b"],
+      verdict: "contradicts",
+      confidence: 0.92,
+      rationale: "Conflicting host config",
+      detectedAt: "2026-12-19T12:00:00.000Z",
+      namespace: "default",
+    });
+    const scanA = listPairsAsync(dir, { filter: "unresolved", namespace: "default", limit: 10 });
+    resolvePair(dir, written.pairId, "both-valid");
+    const streamedB: string[] = [];
+    const scanB = listPairsAsync(dir, {
+      filter: "unresolved",
+      namespace: "default",
+      limit: 10,
+      onMatch: (p) => streamedB.push(p.pairId),
+    });
+    await scanA;
+    const resB = await scanB;
+    assert.equal(resB.pairs.length, 0, "scan started after resolvePair must not return stale unresolved pair");
+    assert.equal(streamedB.length, 0, "scan started after resolvePair must not stream stale unresolved pair");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

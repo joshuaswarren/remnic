@@ -293,6 +293,7 @@ function writePairFile(filePath: string, pair: ContradictionPair): void {
   try {
     fs.writeFileSync(tmpPath, JSON.stringify(pair, null, 2), "utf-8");
     fs.renameSync(tmpPath, filePath);
+    bumpContradictionQueueGeneration(path.dirname(filePath));
   } catch (error) {
     try {
       fs.rmSync(tmpPath, { force: true });
@@ -449,6 +450,7 @@ export function readPair(memoryDir: string, pairId: string): ContradictionPair |
  * List pairs in the review queue, optionally filtered by verdict.
  */
 interface InFlightContradictionQueueScan {
+  generation: number;
   rawPairs: ContradictionPair[];
   listeners: Set<(pair: ContradictionPair) => void>;
   completionListeners: Set<(pairs: ContradictionPair[]) => void>;
@@ -460,6 +462,42 @@ interface InFlightContradictionQueueScan {
 
 const ASYNC_YIELD_BATCH_SIZE = 64;
 const inFlightContradictionQueueScans = new Map<string, InFlightContradictionQueueScan>();
+const contradictionQueueGenerations = new Map<string, number>();
+
+function getContradictionQueueGeneration(queueKey: string): number {
+  return contradictionQueueGenerations.get(queueKey) ?? 0;
+}
+
+function bumpContradictionQueueGeneration(queueDir: string): void {
+  const key = path.resolve(queueDir);
+  contradictionQueueGenerations.set(key, getContradictionQueueGeneration(key) + 1);
+}
+
+function waitForQueueScanSettlement(
+  scan: InFlightContradictionQueueScan,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (scan.settled) return Promise.resolve(true);
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const cleanup = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      scan.completionListeners.delete(onDone);
+    };
+    const onDone = () => {
+      cleanup();
+      resolve(true);
+    };
+    const onAbort = () => {
+      cleanup();
+      resolve(false);
+    };
+    scan.completionListeners.add(onDone);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
 
 function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -701,29 +739,39 @@ export async function listPairsAsync(
   }
 
   // Strictly bound outstanding filesystem scans to at most one per review queue directory.
-  const existingScan = inFlightContradictionQueueScans.get(queueKey);
-  if (existingScan) {
-    // If an earlier scan was abandoned while stalled on a slow file, do not stack a
-    // second concurrent scan on the same stalled queue directory.
+  // If a queue mutation occurred after an in-flight scan started, do not share its stale
+  // snapshot; wait (abort-aware) for it to settle and then start a fresh scan.
+  while (true) {
+    const currentGen = getContradictionQueueGeneration(queueKey);
+    const existingScan = inFlightContradictionQueueScans.get(queueKey);
+    if (!existingScan) break;
     if (existingScan.abandoned) {
       return { pairs: [], total: 0, durationMs: Date.now() - startTime };
     }
-    return awaitContradictionQueueScan(
-      existingScan,
-      filter,
-      namespace,
-      includeUnscopedForNamespace,
-      limit,
-      startTime,
-      signal,
-      onMatch,
-    );
+    if (existingScan.generation === currentGen) {
+      return awaitContradictionQueueScan(
+        existingScan,
+        filter,
+        namespace,
+        includeUnscopedForNamespace,
+        limit,
+        startTime,
+        signal,
+        onMatch,
+      );
+    }
+    const settled = await waitForQueueScanSettlement(existingScan, signal);
+    if (!settled || signal?.aborted) {
+      return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+    }
   }
 
+  const startGeneration = getContradictionQueueGeneration(queueKey);
   const rawPairs: ContradictionPair[] = [];
   const listeners = new Set<(pair: ContradictionPair) => void>();
   const completionListeners = new Set<(pairs: ContradictionPair[]) => void>();
   const scan: InFlightContradictionQueueScan = {
+    generation: startGeneration,
     rawPairs,
     listeners,
     completionListeners,
@@ -924,6 +972,7 @@ export function migrateUnscopedPairsToNamespace(memoryDir: string, namespace: st
     }
   }
 
+  if (migrated > 0) bumpContradictionQueueGeneration(reviewDir(memoryDir));
   return migrated;
 }
 
