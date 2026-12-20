@@ -45,8 +45,17 @@ export function parseOriginClass(value: unknown): OriginClass {
 
 /** Fold an importer/connector label into a suffix parseOriginClass accepts. */
 function sanitizeOriginSuffix(label: string): string | null {
-  const slug = label.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, MAX_ORIGIN_SUFFIX_LENGTH);
-  return slug.length > 0 ? slug : null;
+  const slug = label
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .slice(0, MAX_ORIGIN_SUFFIX_LENGTH);
+  // Trim edge dashes without a regex — a `^-+|-+$` pattern on dash-heavy
+  // input is polynomial (CodeQL).
+  let start = 0;
+  let end = slug.length;
+  while (start < end && slug[start] === "-") start += 1;
+  while (end > start && slug[end - 1] === "-") end -= 1;
+  const trimmed = slug.slice(start, end);
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 /** Classify a write origin. Import and connector identity outrank turn role. */
@@ -58,13 +67,15 @@ export function classifyOrigin(input: {
   // Sanitize labels so a value like "Team Notes" stores as `import:Team-Notes`
   // instead of being rewritten to `unknown` by parseOriginClass downstream —
   // otherwise import provenance silently loses its `import:*` classification.
+  // A provided label that sanitizes to nothing is still external data: return
+  // `unknown`, never fall through to a trusted turn role.
   if (input.importAdapter) {
     const suffix = sanitizeOriginSuffix(input.importAdapter);
-    if (suffix) return `import:${suffix}`;
+    return suffix ? `import:${suffix}` : "unknown";
   }
   if (input.connectorId) {
     const suffix = sanitizeOriginSuffix(input.connectorId);
-    if (suffix) return `connector:${suffix}`;
+    return suffix ? `connector:${suffix}` : "unknown";
   }
   if (input.turnRole === "user" || input.turnRole === "assistant") return input.turnRole;
   if (input.turnRole === "tool") return "tool_output";

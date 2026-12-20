@@ -47,9 +47,10 @@ test("classifyOrigin sanitizes import and connector labels into parseable suffix
   assert.equal(classifyOrigin({ importAdapter: "Team Notes" }), "import:Team-Notes");
   assert.equal(classifyOrigin({ connectorId: "my calendar!" }), "connector:my-calendar");
   assert.equal(parseOriginClass(classifyOrigin({ importAdapter: "Team Notes" })), "import:Team-Notes");
-  // A label with no usable characters falls through instead of minting a
-  // meaningless origin.
-  assert.equal(classifyOrigin({ importAdapter: "!!!", turnRole: "user" }), "user");
+  // A provided label with no usable characters stays least-privilege
+  // `unknown` — it must never promote the row to a trusted turn role.
+  assert.equal(classifyOrigin({ importAdapter: "!!!", turnRole: "user" }), "unknown");
+  assert.equal(classifyOrigin({ connectorId: "!!!", turnRole: "assistant" }), "unknown");
 });
 
 test("isUntrustedOrigin supports exact and connector/import wildcard patterns", () => {
