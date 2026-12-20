@@ -1,0 +1,89 @@
+# Session-history backfill
+
+When a host starts using Remnic mid-life, its earlier conversations still live
+in local session logs that Remnic has never seen. `remnic backfill` replays
+those logs into Remnic's memory and scores, before and after, whether recall
+over a multilingual question set actually improved.
+
+## Supported session sources
+
+| Source | Where it reads from |
+|--------|---------------------|
+| Hermes | `~/.hermes/state.db` (sessions + messages tables), `~/.hermes/sessions/*.jsonl`, and `~/.hermes/profiles/<name>/` equivalents |
+| OpenClaw | `~/.openclaw/agents/<agent>/sessions/<session>.jsonl` |
+| Claude Code | `~/.claude/projects/<project>/<session>.jsonl` |
+| Codex CLI | `~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-<uuid>.jsonl` |
+
+Only human turns (`user` / `assistant` text) are replayed — tool calls, tool
+results, thinking blocks, compaction markers, and system prompts are skipped.
+Hermes `cron`, `subagent`, `delegate`, and `batch` sessions are skipped by
+default; pass `--include-system-sources` to include them.
+
+## Preview, import, and resume
+
+```bash
+remnic backfill --dry-run              # show what would be imported; changes nothing
+remnic backfill                         # replay the planned sessions into memory
+remnic backfill --source claude --limit 2
+remnic backfill --source hermes,codex --dir /path/to/logs --json
+```
+
+- `--source <id>` limits to one source (`hermes`, `openclaw`, `claude`,
+  `codex`); repeat the flag or comma-separate to pick several (default: all).
+- `--dir <path>` scans an explicit directory instead of the host defaults.
+- `--limit <n>` imports at most `n` sessions this run; run again to continue.
+- `--dry-run` prints the plan and writes neither memory nor state.
+
+### Safety
+
+- **Read-only logs.** Session files and Hermes's `state.db` are opened
+  read-only and never modified.
+- **No double imports.** State lives at
+  `<memoryDir>/state/backfill/state.json` and records the imported session ids
+  plus a 16-character fingerprint of every turn already sent (never the text).
+  A turn seen again — a re-run, or a copied turn inside a `/branch` — is
+  skipped.
+- **Resumable.** A session counts as imported only after the ingest call
+  resolves; state is saved after each session, so an interrupted run continues
+  where it stopped.
+- **Secrets stay out.** Turn text goes only into your local Remnic memory
+  store through the same bulk-import ingest path used by `remnic import`.
+
+## Recall check (before/after delta)
+
+Write a question set in any language — a JSON array of `{question, answer}`
+entries (an optional `language` is inferred from the script when omitted):
+
+```json
+[
+  { "question": "Which editor do I use for coding?", "answer": "Neovim" },
+  { "question": "Какие ответы я предпочитаю?", "answer": "короткие" },
+  { "question": "我喜欢用什么写数据分析脚本？", "answer": "Python" }
+]
+```
+
+Record the baseline **before** importing, then score again **after**:
+
+```bash
+remnic backfill check --questions ./backfill-questions.json --baseline
+remnic backfill
+remnic backfill check --questions ./backfill-questions.json
+```
+
+The second run prints the before → after hit count, the rate change, and a
+per-language breakdown, for example:
+
+```
+backfill check: recall 2/12 → 11/12 (+9 hits, +75 pts) over 12 question(s) [a1b2c3d4e5f60718]
+  en: 2/6 → 6/6
+  ru: 0/3 → 2/3
+  zh: 0/3 → 3/3
+```
+
+`--json` returns the same report as structured data
+(`{questionsHash, baseline, current, delta}`). Without `--baseline` the check
+still scores the current recall and tells you how to record a baseline.
+
+Answers match after Unicode NFKC normalization, case folding, and
+whitespace-tolerant comparison, so `6am` matches `6 am` and Cyrillic/CJK
+answers match regardless of case.

@@ -1,0 +1,175 @@
+/**
+ * Multi-language recall-delta scorer for session-history backfill.
+ *
+ * A question set is a JSON array of `{ question, answer, language? }` entries
+ * written in any language (English, Russian, Chinese, …). For every question
+ * the caller runs one recall and returns the recalled text corpus; the
+ * question counts as a hit when the expected answer appears in that corpus
+ * after Unicode-normalized, case-folded, whitespace-tolerant matching.
+ *
+ * The score is recorded as a baseline before the backfill (`--baseline`) and
+ * compared against the post-import score so the recall gain is measurable:
+ * before/after hits, rate, and a per-language breakdown.
+ */
+
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+
+import { z } from "zod";
+
+import type {
+  BackfillQuestion,
+  BackfillQuestionResult,
+  BackfillRecallBaseline,
+  BackfillRecallDeltaReport,
+  BackfillRecallLanguageTally,
+  BackfillRecallScore,
+} from "./types.js";
+
+const questionSchema = z.looseObject({
+  question: z.string().trim().min(1),
+  answer: z.string().trim().min(1),
+  language: z.string().trim().min(1).optional(),
+});
+
+const questionFileSchema = z.array(questionSchema);
+
+export async function loadBackfillQuestions(filePath: string): Promise<BackfillQuestion[]> {
+  let text: string;
+  try {
+    text = await readFile(filePath, "utf8");
+  } catch (error) {
+    throw new Error(
+      `cannot read questions file ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    throw new Error(`questions file ${filePath} is not valid JSON`);
+  }
+  const parsed = questionFileSchema.safeParse(payload);
+  if (!parsed.success) {
+    const detail = parsed.error.issues
+      .map((issue) => `${issue.path.join(".") || "(root)"} ${issue.message}`)
+      .join("; ");
+    throw new Error(
+      `questions file ${filePath} must be a JSON array of {question, answer, language?}: ${detail}`,
+    );
+  }
+  return parsed.data;
+}
+
+const SCRIPT_LANGUAGE_PATTERNS: ReadonlyArray<{ language: string; pattern: RegExp }> = [
+  { language: "ru", pattern: /[\u0400-\u04FF]/u },
+  { language: "ja", pattern: /[\u3040-\u30FF]/u },
+  { language: "zh", pattern: /[\u4E00-\u9FFF]/u },
+  { language: "ko", pattern: /[\uAC00-\uD7AF]/u },
+  { language: "ar", pattern: /[\u0600-\u06FF]/u },
+  { language: "he", pattern: /[\u0590-\u05FF]/u },
+];
+
+/** Script-based language guess used when a question has no explicit `language`. */
+export function inferQuestionLanguage(question: string): string {
+  for (const { language, pattern } of SCRIPT_LANGUAGE_PATTERNS) {
+    if (pattern.test(question)) return language;
+  }
+  return "en";
+}
+
+export function normalizeRecallText(text: string): string {
+  return text.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+}
+
+function answerInText(answer: string, corpus: string): boolean {
+  const normalizedAnswer = normalizeRecallText(answer);
+  if (normalizedAnswer.length === 0) return false;
+  const normalizedCorpus = normalizeRecallText(corpus);
+  if (normalizedCorpus.includes(normalizedAnswer)) return true;
+  const compactAnswer = normalizedAnswer.replace(/\s+/gu, "");
+  if (compactAnswer.length === 0) return false;
+  return normalizedCorpus.replace(/\s+/gu, "").includes(compactAnswer);
+}
+
+export function hashBackfillQuestions(questions: readonly BackfillQuestion[]): string {
+  const canonical = questions
+    .map((question) => ({
+      question: question.question,
+      answer: question.answer,
+      language: question.language ?? inferQuestionLanguage(question.question),
+    }))
+    .sort((left, right) =>
+      `${left.question}\u0000${left.answer}`.localeCompare(`${right.question}\u0000${right.answer}`),
+    );
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 16);
+}
+
+export type BackfillRecallTexts = (question: string) => Promise<readonly string[]>;
+
+export async function scoreBackfillRecall(
+  questions: readonly BackfillQuestion[],
+  recall: BackfillRecallTexts,
+): Promise<BackfillRecallScore> {
+  const results: BackfillQuestionResult[] = [];
+  const byLanguage: Record<string, BackfillRecallLanguageTally> = {};
+  let hits = 0;
+  for (const question of questions) {
+    const language = question.language ?? inferQuestionLanguage(question.question);
+    const texts = await recall(question.question);
+    const corpus = texts.join("\n");
+    const hit = answerInText(question.answer, corpus);
+    let matchedResultIndex: number | undefined;
+    if (hit) {
+      hits += 1;
+      const index = texts.findIndex((text) => answerInText(question.answer, text));
+      if (index >= 0) matchedResultIndex = index;
+    }
+    const result: BackfillQuestionResult = {
+      question: question.question,
+      answer: question.answer,
+      language,
+      hit,
+    };
+    if (matchedResultIndex !== undefined) result.matchedResultIndex = matchedResultIndex;
+    results.push(result);
+    const tally = byLanguage[language] ?? { hits: 0, total: 0 };
+    tally.total += 1;
+    if (hit) tally.hits += 1;
+    byLanguage[language] = tally;
+  }
+  const total = questions.length;
+  return {
+    questionsHash: hashBackfillQuestions(questions),
+    total,
+    hits,
+    rate: total === 0 ? 0 : hits / total,
+    byLanguage,
+    results,
+  };
+}
+
+export function baselineFromScore(
+  score: BackfillRecallScore,
+  recordedAt: string,
+): BackfillRecallBaseline {
+  return {
+    recordedAt,
+    hits: score.hits,
+    total: score.total,
+    byLanguage: score.byLanguage,
+  };
+}
+
+export function computeRecallDelta(
+  questionsHash: string,
+  baseline: BackfillRecallBaseline | undefined,
+  current: BackfillRecallScore,
+): BackfillRecallDeltaReport {
+  const report: BackfillRecallDeltaReport = { questionsHash, current };
+  if (baseline === undefined) return report;
+  report.baseline = baseline;
+  const beforeRate = baseline.total === 0 ? 0 : baseline.hits / baseline.total;
+  report.delta = { hits: current.hits - baseline.hits, rate: current.rate - beforeRate };
+  return report;
+}
