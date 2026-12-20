@@ -12,8 +12,9 @@ import type { PluginConfig } from "./types.js";
  *
  * `recallMaxConcurrentPerPrincipal` accepts only finite integers >= 0 so `0`
  * means "unlimited" deliberately. A fractional typo like `0.5` must NOT floor to
- * `0` (which would silently disable the cap); it falls back to the default 4
- * (AGENTS.md #1/#17).
+ * `0` (which would silently disable the cap); it falls back to the default 24
+ * (issue #3867: 4 serialized concurrent recalls for principals running
+ * parallel agents; raise the cap, keep the knob).
  */
 export function parseRecallConcurrencyConfig(
   cfg: Record<string, unknown>,
@@ -21,7 +22,7 @@ export function parseRecallConcurrencyConfig(
   return {
     recallMaxConcurrentPerPrincipal: (() => {
       const n = coerceNumber(cfg.recallMaxConcurrentPerPrincipal);
-      return n !== undefined && Number.isInteger(n) && n >= 0 ? n : 4;
+      return n !== undefined && Number.isInteger(n) && n >= 0 ? n : 24;
     })(),
     recallSingleFlightEnabled: coerceBool(cfg.recallSingleFlightEnabled) ?? true,
   };

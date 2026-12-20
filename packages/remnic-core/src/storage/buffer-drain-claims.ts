@@ -482,7 +482,7 @@ export class BufferDrainClaims {
    * skips them), then the summary, then the inbox delete. Callers hold the
    * claim lock, so no append can land between the read and the delete.
    */
-  private async writeClaimBody(
+  protected async writeClaimBody(
     key: string,
     claim: DrainClaimFile,
     consumed: readonly string[] = [],
@@ -649,21 +649,16 @@ export class BufferDrainClaims {
         // No claim exists, so an inbox here is an orphan from a crash between
         // a release's deletes: the new claim must not replay it.
         await unlink(this.inboxFor(key)).catch(() => {});
-        try {
-          await rename(sessionPath, this.fileFor(key));
-        } catch (err) {
-          // The session file is gone: either it never existed, or another
+        const claim = await this.stageSessionClaimContent(key);
+        if (claim === null) {
+          // The session content is gone: either it never existed, or another
           // drainer claimed it first.
-          if (!existsSync(sessionPath)) {
-            if (this.isClaimed(key)) return "already_claimed";
-            return "empty";
-          }
-          throw err;
+          return this.isClaimed(key) ? "already_claimed" : "empty";
         }
-        const claim = await this.readClaimBody(key);
-        if (!claim || pendingTurns(claim.entry) === 0) {
-          // Empty content: nothing to drain. Delete the moved file so the
-          // empty entry keeps living with its owner, not as a stale claim.
+        if (pendingTurns(claim.entry) === 0) {
+          // Empty content: nothing to drain. Delete the moved claim file so
+          // the empty entry keeps living with its owner, not as a stale
+          // claim.
           await unlink(this.fileFor(key)).catch(() => {});
           return "empty";
         }
@@ -672,6 +667,24 @@ export class BufferDrainClaims {
         return "claimed";
       },
     );
+  }
+
+  /**
+   * Under the claim lock: make the session's persisted content the claim
+   * body at `fileFor(key)` and return it — `null` when no content existed.
+   * The file backend renames the session file into the drain dir; a
+   * row-backed session store (issue #3867) overrides this to write the
+   * claim from its row and retire the row once the claim is durable.
+   */
+  protected async stageSessionClaimContent(key: string): Promise<DrainClaimFile | null> {
+    const sessionPath = path.join(this.stateDir, "buffer", bufferSessionFileName(key));
+    try {
+      await rename(sessionPath, this.fileFor(key));
+    } catch (err) {
+      if (!existsSync(sessionPath)) return null;
+      throw err;
+    }
+    return await this.readClaimBody(key);
   }
 
   /**

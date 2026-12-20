@@ -93,6 +93,12 @@
       "graduationCriterion": "Write-path behavior runs clean in the extraction and lifecycle-matrix suites, and a 7-day beta soak shows no store-corruption, dedup, or reindex regression across 2 consecutive stable releases."
     },
     {
+      "flag": "bufferSessionWalEnabled",
+      "addedIn": "10.0.243",
+      "issue": 3867,
+      "graduationCriterion": "A production host runs the WAL buffer for two weeks with observe-path save p99 at or below the file backend's, zero lost buffered turns across restarts and drains, and no open regression issue names the flag."
+    },
+    {
       "flag": "calibrationEnabled",
       "addedIn": "<=9.69.55",
       "issue": 3032,

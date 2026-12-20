@@ -1,0 +1,311 @@
+/**
+ * SQLite-WAL session buffer backend (issue #3867, opt-in
+ * `bufferSessionWalEnabled`).
+ *
+ * Why: `BufferSessionFiles` rewrites a session's ENTIRE turn array on every
+ * observe-path save; at tens of MB per hot session that was the dominant
+ * per-turn write cost. `BufferSessionWal` persists each save as one WAL
+ * commit row instead — no whole-file rewrite exists.
+ *
+ * Bounds pinned here:
+ *   - save/load round-trips entries and no `s-*.json` files appear under
+ *     `state/buffer/`;
+ *   - leftover session files fold into rows once (rows win) and are retired;
+ *   - the drain-claim protocol still works against row content (claim body
+ *     durable BEFORE the row retires; claimed saves hand over);
+ *   - `reconcile` prunes rows whose keys left the state, atomically;
+ *   - sealed rows refuse to read without the key (Locked/Decrypt propagate);
+ *   - `saveAdmissionIdempotency` round-trips keys + order through `meta`.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { BufferSessionFiles, bufferSessionFileName } from "./buffer-session-files.js";
+import { BufferSessionWal, type BufferSessionWalCrypto } from "./buffer-session-wal.js";
+import {
+  decryptFileBody,
+  encryptFileBody,
+  filePathAad,
+  isEncryptedFile,
+  SecureStoreLockedError,
+} from "../secure-store/secure-fs.js";
+import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
+import type { BufferEntryState, BufferTurn } from "../types.js";
+import type { DrainLease } from "./buffer-drain-claims.js";
+
+const plaintextCrypto: BufferSessionWalCrypto = {
+  seal: (content) => Buffer.from(content),
+  open: (blob) => Buffer.from(blob),
+};
+
+function keyedCrypto(key: Buffer | null, baseDir: string): BufferSessionWalCrypto {
+  return {
+    seal: (content, aadPath) =>
+      key === null ? Buffer.from(content) : encryptFileBody(content, key, filePathAad(aadPath, baseDir)),
+    open: (blob, aadPath) => {
+      if (!isEncryptedFile(blob)) return Buffer.from(blob);
+      if (key === null) throw new SecureStoreLockedError("test: keyless reader");
+      return decryptFileBody(blob, key, filePathAad(aadPath, baseDir));
+    },
+  };
+}
+
+/** Plain-fs io mirroring RecordingIo's contract without the streaming. */
+const io = {
+  async read(filePath: string): Promise<string> {
+    const { readFile } = await import("node:fs/promises");
+    return readFile(filePath, "utf8");
+  },
+  async write(filePath: string, content: string): Promise<void> {
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, content);
+  },
+  async append(filePath: string, content: string): Promise<void> {
+    const { appendFile, mkdir } = await import("node:fs/promises");
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await appendFile(filePath, content);
+  },
+};
+
+function turn(content: string, sessionKey = "pi:wal"): BufferTurn {
+  return { role: "user", content, timestamp: "2026-12-20T00:00:00.000Z", sessionKey };
+}
+
+function entry(turns: BufferTurn[]): BufferEntryState {
+  return { turns, lastExtractionAt: null, extractionCount: 1 };
+}
+
+function newWal(crypto: BufferSessionWalCrypto = plaintextCrypto) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-"));
+  return {
+    wal: BufferSessionWal.open(stateDir, io, crypto),
+    stateDir,
+    bufferDir: path.join(stateDir, "buffer"),
+    cleanup: () => rmSync(stateDir, { recursive: true, force: true }),
+  };
+}
+
+function lease(ownerId = "drain-1"): DrainLease {
+  return {
+    ownerId,
+    pid: process.pid,
+    host: "test-host",
+    acquiredAt: new Date().toISOString(),
+    heartbeatAt: new Date().toISOString(),
+    leaseMs: 60_000,
+  };
+}
+
+function jsonFilesUnder(dir: string): string[] {
+  try {
+    return readdirSync(dir).filter((n) => n.endsWith(".json"));
+  } catch {
+    return [];
+  }
+}
+
+test("save/load round-trips entries with no per-session .json files", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  try {
+    await wal.save("pi:alpha", entry([turn("a1", "pi:alpha"), turn("a2", "pi:alpha")]));
+    await wal.save("pi:beta", entry([turn("b1", "pi:beta")]));
+
+    const loaded = await wal.load();
+    assert.equal(loaded.entries?.["pi:alpha"]?.turns.length, 2);
+    assert.equal(loaded.entries?.["pi:beta"]?.turns.length, 1);
+    assert.equal(
+      loaded.entries?.["pi:alpha"]?.turns[0]?.content,
+      "a1",
+      "round trip must preserve turn order and content",
+    );
+
+    const leftovers = jsonFilesUnder(bufferDir);
+    assert.deepEqual(leftovers, [], `no session .json files may remain; saw ${leftovers.join(",")}`);
+    assert.ok(statSync(path.join(bufferDir, "sessions.sqlite")).isFile());
+  } finally {
+    cleanup();
+  }
+});
+
+test("repeated saves stay row-only (the append-only contract)", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  try {
+    for (let i = 0; i < 5; i++) {
+      await wal.save("pi:grow", entry(Array.from({ length: i + 1 }, (_, j) => turn(`t${j}`, "pi:grow"))));
+    }
+    const loaded = await wal.load();
+    assert.equal(loaded.entries?.["pi:grow"]?.turns.length, 5);
+    assert.deepEqual(jsonFilesUnder(bufferDir), []);
+  } finally {
+    cleanup();
+  }
+});
+
+test("leftover session files fold into rows once and are retired", async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-mig-"));
+  try {
+    // Seed the legacy file backend's state.
+    const files = new BufferSessionFiles(stateDir, io);
+    await files.save("pi:legacy", entry([turn("old1", "pi:legacy")]));
+    await files.save("pi:both", entry([turn("file-version", "pi:both")]));
+
+    const wal = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    // A row predating the migration wins over a same-key file (crash-safe).
+    await wal.save("pi:both", entry([turn("row-version", "pi:both")]));
+
+    const loaded = await wal.load();
+    assert.equal(loaded.entries?.["pi:legacy"]?.turns[0]?.content, "old1");
+    assert.equal(
+      loaded.entries?.["pi:both"]?.turns[0]?.content,
+      "row-version",
+      "the row must win over the leftover file for the same key",
+    );
+
+    const leftovers = jsonFilesUnder(path.join(stateDir, "buffer"));
+    assert.deepEqual(leftovers, [], `imported files must be retired; saw ${leftovers.join(",")}`);
+
+    // Second load: rows are authoritative, fold never re-runs.
+    const again = await wal.load();
+    assert.equal(again.entries?.["pi:legacy"]?.turns.length, 1);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("claim stages row content into a durable claim before retiring the row", async () => {
+  const { wal, stateDir, bufferDir, cleanup } = newWal();
+  try {
+    await wal.save("pi:claim", entry([turn("c1", "pi:claim"), turn("c2", "pi:claim")]));
+
+    const outcome = await wal.claims.claimFromSessionFile("pi:claim", lease());
+    assert.equal(outcome, "claimed");
+
+    const claim = await wal.claims.load("pi:claim");
+    assert.ok(claim, "the claim body must be durable in state/buffer/drain/");
+    assert.equal(claim.entry.turns.length, 2);
+    assert.equal(claim.claimedAt.length > 0, true);
+
+    // The row is retired: a fresh load no longer surfaces the session.
+    const loaded = await wal.load();
+    assert.equal(loaded.entries?.["pi:claim"], undefined);
+    // And no session file leaked into the buffer dir.
+    assert.equal(
+      readdirSync(bufferDir).includes(bufferSessionFileName("pi:claim")),
+      false,
+      "the WAL claim path must not materialize a session file",
+    );
+    // The claim files live under drain/ — the shared protocol dir.
+    assert.equal(wal.isClaimed("pi:claim"), true);
+    void stateDir;
+  } finally {
+    cleanup();
+  }
+});
+
+test("saving a claimed session hands over into the claim, not a new row", async () => {
+  const { wal, cleanup } = newWal();
+  try {
+    await wal.save("pi:hand", entry([turn("h1", "pi:hand")]));
+    assert.equal(await wal.claims.claimFromSessionFile("pi:hand", lease()), "claimed");
+
+    const outcome = await wal.save("pi:hand", entry([turn("h2", "pi:hand")]));
+    assert.equal(outcome.status, "handed_over");
+
+    const claim = await wal.claims.load("pi:hand");
+    const contents = (claim?.entry.turns ?? []).map((t) => t.content);
+    assert.ok(contents.includes("h1") && contents.includes("h2"), `claim must hold both turns; saw ${contents}`);
+  } finally {
+    cleanup();
+  }
+});
+
+test("reconcile upserts live keys and prunes stale rows in one transaction", async () => {
+  const { wal, cleanup } = newWal();
+  try {
+    await wal.save("pi:keep", entry([turn("k1", "pi:keep")]));
+    await wal.save("pi:stale", entry([turn("s1", "pi:stale")]));
+
+    await wal.reconcile({
+      turns: [turn("k1", "pi:keep"), turn("k2", "pi:keep")],
+      lastExtractionAt: null,
+      extractionCount: 2,
+      entries: { "pi:keep": entry([turn("k1", "pi:keep"), turn("k2", "pi:keep")]) },
+    });
+
+    const loaded = await wal.load();
+    assert.equal(loaded.entries?.["pi:keep"]?.turns.length, 2);
+    assert.equal(loaded.entries?.["pi:stale"], undefined, "stale row must be pruned");
+  } finally {
+    cleanup();
+  }
+});
+
+test("remove deletes a session row idempotently", async () => {
+  const { wal, cleanup } = newWal();
+  try {
+    await wal.save("pi:gone", entry([turn("g1", "pi:gone")]));
+    await wal.remove("pi:gone");
+    await wal.remove("pi:gone");
+    const loaded = await wal.load();
+    assert.equal(loaded.entries?.["pi:gone"], undefined);
+  } finally {
+    cleanup();
+  }
+});
+
+test("admission idempotency round-trips keys and order through the meta table", async () => {
+  const { wal, cleanup } = newWal();
+  try {
+    await wal.saveAdmissionIdempotency({
+      turns: [],
+      lastExtractionAt: null,
+      extractionCount: 0,
+      admissionIdempotency: { "sess-a": 3, "sess-b": 1 },
+      admissionIdempotencyOrder: ["sess-a", "sess-b"],
+    });
+    const loaded = await wal.load();
+    assert.deepEqual(
+      loaded.admissionIdempotency ? { ...loaded.admissionIdempotency } : undefined,
+      { "sess-a": 3, "sess-b": 1 },
+    );
+    assert.deepEqual(loaded.admissionIdempotencyOrder, ["sess-a", "sess-b"]);
+
+    // Clearing persists as a meta delete, not an empty row.
+    await wal.saveAdmissionIdempotency({ turns: [], lastExtractionAt: null, extractionCount: 0 });
+    const cleared = await wal.load();
+    assert.equal(cleared.admissionIdempotency, undefined);
+  } finally {
+    cleanup();
+  }
+});
+
+test("sealed rows store ciphertext on disk and refuse a keyless reader", async () => {
+  const key = Buffer.alloc(32, 7);
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-seal-"));
+  try {
+    const wal = BufferSessionWal.open(stateDir, io, keyedCrypto(key, stateDir));
+    await wal.save("pi:sealed", entry([turn("secret-body", "pi:sealed")]));
+
+    // The persisted blob is ciphertext: no plaintext turn bytes in the db.
+    const db = openBetterSqlite3(path.join(stateDir, "buffer", "sessions.sqlite"));
+    // SAFETY: better-sqlite3 .get returns unknown; the prepared statement
+    // selects only `body`, so the row is exactly { body }.
+    const row = db.prepare("SELECT body FROM sessions WHERE key = ?").get("pi:sealed") as { body: Buffer };
+    assert.ok(isEncryptedFile(row.body), "the row blob must carry the sealed magic header");
+    assert.equal(row.body.includes(Buffer.from("secret-body")), false);
+    db.close();
+
+    // Same key: readable. No key: the sealed row must fail loudly, never
+    // read as "empty" (a keyless reader must not flatten live state).
+    const reopened = BufferSessionWal.open(stateDir, io, keyedCrypto(key, stateDir));
+    assert.equal((await reopened.load()).entries?.["pi:sealed"]?.turns[0]?.content, "secret-body");
+    const keyless = BufferSessionWal.open(stateDir, io, keyedCrypto(null, stateDir));
+    await assert.rejects(() => keyless.load(), SecureStoreLockedError);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

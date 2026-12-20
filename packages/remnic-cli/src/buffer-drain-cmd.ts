@@ -22,7 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { defaultNamespaceForPrincipal, parseConfig, resolvePrincipal, resolveRemnicConfigRecord, StorageManager } from "@remnic/core";
+import { defaultNamespaceForPrincipal, parseConfig, registerBufferSessionStoreMode, resolvePrincipal, resolveRemnicConfigRecord, StorageManager } from "@remnic/core";
 import { z } from "zod";
 import type { BufferEntryState } from "@remnic/core/types.js";
 
@@ -193,6 +193,9 @@ export async function runBufferDrain(argv: readonly string[], deps: BufferDrainD
 
   let storage: StorageManager;
   try {
+    // Register the operator's buffer backend for this dir BEFORE constructing
+    // the store so a WAL deployment's sessions are visible here too (#3867).
+    registerBufferSessionStoreMode(deps.memoryDir, loadDrainConfig(deps.configPath).bufferSessionWalEnabled);
     storage = new StorageManager(deps.memoryDir);
   } catch (err) {
     deps.stderr(`remnic buffer drain: cannot open the memory store: ${err instanceof Error ? err.message : String(err)}`);

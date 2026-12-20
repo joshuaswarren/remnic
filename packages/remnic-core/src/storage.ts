@@ -128,8 +128,7 @@ import {
   probeEncryptedRegularFileHeader,
   readMaybeEncryptedFileBuffer,
   readMaybeEncryptedFile,
-  readMaybeEncryptedFileChunks,
-  writeMaybeEncryptedFile, writeMaybeEncryptedFileChunks,
+  writeMaybeEncryptedFile,
 } from "./secure-store/secure-fs.js";
 import {
   isConsolidationOperator,
@@ -158,7 +157,7 @@ import {
   type TombstoneStats,
 } from "./lifecycle/tombstones.js";
 import { supersessionKeysForFact } from "./temporal-supersession.js";
-import { BufferSessionFiles } from "./storage/buffer-session-files.js";
+import { createBufferSessionStore, type BufferSessionStore } from "./storage/buffer-session-store.js";
 import { BufferDrainClaims, type BufferSessionSaveOutcome } from "./storage/buffer-drain-claims.js";
 import { runSupersessionSideEffects, type SupersessionAuditOptions } from "./storage/supersession-side-effects.js";
 import { saveDroppedExtractionChunk as saveDroppedChunk } from "./storage/dropped-extraction-chunk.js";
@@ -1959,7 +1958,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * OUTSIDE `stateDir`, so a data write always touches; a write under `stateDir`
    * is a pure state write and is skipped unless `touchStateWrites` is enabled.
    */
-  protected notifyCatalogWriteForPath(filePath: string): void {
+  notifyCatalogWriteForPath(filePath: string): void {
     if (!this.touchStateWrites && this.isStateFilePath(filePath)) return;
     this.notifyCatalogWrite();
   }
@@ -2001,7 +2000,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * Set by the orchestrator after init/unlock; cleared on lock.
    * The key buffer is NEVER logged or serialized.
    */
-  private _secureStoreKey: Buffer | null = null;
+  _secureStoreKey: Buffer | null = null;
 
   /**
    * When true (and `_secureStoreKey` is non-null), new writes are
@@ -2157,7 +2156,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * (optional) or throws (required), so a keyless caller can never fabricate an
    * encrypted write.
    */
-  private resolveWriteKey(forceEncrypt = false): Buffer | null {
+  resolveWriteKey(forceEncrypt = false): Buffer | null {
     if (!forceEncrypt && !this._secureStoreEncryptOnWrite) return null;
     if (this._secureStoreKey !== null) return this._secureStoreKey;
     if (this._secureStoreRequired) {
@@ -2230,7 +2229,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   private readonly hotMemoriesCacheEnabled: boolean;
 
   constructor(
-    private readonly baseDir: string,
+    readonly baseDir: string,
     private readonly entitySchemas?: PluginConfig["entitySchemas"],
     /**
      * Hot-memories result cache gate (issue #1902). When omitted, resolves to
@@ -2909,7 +2908,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     );
   }
 
-  private async appendStorageSecureFile(filePath: string, content: string): Promise<void> {
+  async appendStorageSecureFile(filePath: string, content: string): Promise<void> {
     const previous = this.secureAppendChains.get(filePath) ?? Promise.resolve();
     const current = previous.catch(() => undefined).then(() => this.appendStorageSecureFileUnlocked(filePath, content));
     const next = current.catch(() => undefined);
@@ -3006,7 +3005,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     await writeMaybeEncryptedFile(filePath, `${existing}${content}`, writeKey, {}, this.baseDir);
     this.notifyCatalogWriteForPath(filePath);
   }
-  private get stateDir(): string {
+  get stateDir(): string {
     return path.join(this.baseDir, "state");
   }
   private get offlineSyncDigestCachePath(): string {
@@ -5484,17 +5483,11 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return deleted;
   }
 
-  // Buffer persistence: one file per session (storage/buffer-session-files.ts).
-  private bufferFiles?: BufferSessionFiles;
-  private bufferSessionFiles(): BufferSessionFiles {
-    const io = {
-      read: (p: string) => this.readStorageSecureFile(p),
-      write: (p: string, c: string) => this.writeStorageSecureFile(p, c),
-      append: (p: string, c: string) => this.appendStorageSecureFile(p, c),
-      readChunks: (p: string, onChunk: (chunk: string) => void | Promise<void>) => readMaybeEncryptedFileChunks(p, this._secureStoreKey, this.baseDir, onChunk),
-      writeChunks: (p: string, chunks: Iterable<string>) => writeMaybeEncryptedFileChunks(p, chunks, this.resolveWriteKey(), this.baseDir).then(() => this.notifyCatalogWriteForPath(p)),
-    };
-    return (this.bufferFiles ??= new BufferSessionFiles(this.stateDir, io));
+  // Buffer persistence: per-session files or the WAL store (#3867); the
+  // backend is chosen by the per-dir registration in buffer-session-store.ts.
+  private bufferFiles?: BufferSessionStore;
+  private bufferSessionFiles(): BufferSessionStore {
+    return (this.bufferFiles ??= createBufferSessionStore(this));
   }
   async loadBuffer(): Promise<BufferState> { return this.bufferSessionFiles().load(); }
   async saveBuffer(state: BufferState): Promise<void> { await this.bufferSessionFiles().reconcile(state); }
