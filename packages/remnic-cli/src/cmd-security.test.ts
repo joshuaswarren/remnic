@@ -99,6 +99,36 @@ test("security heal-untrusted-quarantine rejects an option token as the --ids op
   }
 });
 
+test("security heal-untrusted-quarantine rejects repeated --ids flags", async () => {
+  const env = await makeCliEnv();
+  try {
+    const result = await runCli(
+      ["security", "heal-untrusted-quarantine", "--ids", "a", "--ids", "b", "--write", "--json"],
+      { env: cliEnv(env) },
+    );
+    assert.equal(result.exitCode, 1, "repeated --ids must fail fast");
+    assert.match(result.stderr, /--ids may be given only once/);
+    assert.equal(result.stdout, "");
+  } finally {
+    await rm(env.home, { recursive: true, force: true });
+  }
+});
+
+test("security audit-memory rejects repeated --since flags", async () => {
+  const env = await makeCliEnv();
+  try {
+    const result = await runCli(
+      ["security", "audit-memory", "--since", "2026-01-01", "--since", "2026-02-01", "--json"],
+      { env: cliEnv(env) },
+    );
+    assert.equal(result.exitCode, 1, "repeated --since must fail fast");
+    assert.match(result.stderr, /--since may be given only once/);
+    assert.equal(result.stdout, "");
+  } finally {
+    await rm(env.home, { recursive: true, force: true });
+  }
+});
+
 test("security quarantine-untrusted is dispatched by the standalone CLI", async () => {
   const env = await makeCliEnv();
   try {

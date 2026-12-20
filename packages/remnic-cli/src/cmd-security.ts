@@ -34,12 +34,26 @@ const SECURITY_OPTION_TOKENS = new Set([
   "--json",
 ]);
 
+/** Indexes of every occurrence of `flag` in `args`. */
+function flagIndexes(args: string[], flag: string): number[] {
+  const indexes: number[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] === flag) indexes.push(index);
+  }
+  return indexes;
+}
+
 /** True when `flag`'s operand is missing or is itself a recognized option token. */
 function missingFlagOperand(args: string[], flag: string): boolean {
-  const index = args.indexOf(flag);
-  if (index < 0) return false;
-  const value = args[index + 1];
-  return value === undefined || SECURITY_OPTION_TOKENS.has(value);
+  return flagIndexes(args, flag).some((index) => {
+    const value = args[index + 1];
+    return value === undefined || SECURITY_OPTION_TOKENS.has(value);
+  });
+}
+
+/** True when `flag` is repeated; the command resolves a flag's operand only once. */
+function repeatedFlag(args: string[], flag: string): boolean {
+  return flagIndexes(args, flag).length > 1;
 }
 
 export async function cmdSecurity(rest: string[]): Promise<void> {
@@ -55,18 +69,30 @@ export async function cmdSecurity(rest: string[]): Promise<void> {
   // Validate operands before booting the orchestrator: a missing value (or an
   // option token in operand position, e.g. `--ids --write`) fails fast.
   let ids: string[] | undefined;
-  if (action === "audit-memory" && missingFlagOperand(args, "--since")) {
-    console.error("--since requires a value");
-    process.exitCode = 1;
-    return;
+  if (action === "audit-memory") {
+    if (repeatedFlag(args, "--since")) {
+      console.error("--since may be given only once");
+      process.exitCode = 1;
+      return;
+    }
+    if (missingFlagOperand(args, "--since")) {
+      console.error("--since requires a value");
+      process.exitCode = 1;
+      return;
+    }
   }
   if (action === "heal-untrusted-quarantine") {
+    if (repeatedFlag(args, "--ids")) {
+      console.error("--ids may be given only once");
+      process.exitCode = 1;
+      return;
+    }
     if (missingFlagOperand(args, "--ids")) {
       console.error("--ids requires a comma-separated value");
       process.exitCode = 1;
       return;
     }
-    const idsFlag = args.indexOf("--ids");
+    const idsFlag = flagIndexes(args, "--ids")[0] ?? -1;
     ids = idsFlag >= 0
       ? args[idsFlag + 1].split(",").map((id) => id.trim()).filter((id) => id.length > 0)
       : undefined;
