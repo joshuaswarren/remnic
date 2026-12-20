@@ -90,25 +90,35 @@ const PROJECTED_PATH_CENSUS_MAX_ENTRIES = 8;
 type ProjectedPathCensusEntry = { signature: string; paths: Set<string> };
 const projectedPathCensuses = new Map<string, ProjectedPathCensusEntry>();
 
-function projectionCensusSignature(dbPath: string): string | null {
+function projectionFileSignature(filePath: string): string {
   try {
-    const stat = statSync(dbPath);
+    const stat = statSync(filePath);
     return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   } catch {
-    return null;
+    return "-";
   }
+}
+
+function projectionCensusSignature(dbPath: string): string | null {
+  const main = projectionFileSignature(dbPath);
+  if (main === "-") return null;
+  // WAL: a writer with auto-checkpoint disabled commits into `-wal` while the
+  // main file's stat stays unchanged, so the sidecars are part of the signature.
+  return `${main}|${projectionFileSignature(`${dbPath}-wal`)}|${projectionFileSignature(`${dbPath}-shm`)}`;
 }
 
 /**
  * Path-only census used to avoid parsing already-projected files during a fallback lookup.
  *
- * The census is memoized per projection database file and revalidated with a single
- * `statSync`. The harmonic graph rebuilds after every memory write (the corpus version
- * bump), while `memory_current` only changes when the projection is rebuilt or a path
- * row is repaired — so without the memo a write storm re-opened SQLite and scanned
- * every row (hundreds of ms on a 100k+ corpus) synchronously on the main thread for
- * each graph build. The signature is taken before the scan, so a projection write that
- * lands mid-scan cannot be vouched for by the entry that scan produces.
+ * The census is memoized per projection database file and revalidated with `stat` of
+ * the database file plus its `-wal`/`-shm` sidecars (a WAL-mode writer with
+ * auto-checkpoint off commits into `-wal` while the main file's stat stays unchanged).
+ * The harmonic graph rebuilds after every memory write (the corpus version bump),
+ * while `memory_current` only changes when the projection is rebuilt or a path row is
+ * repaired — so without the memo a write storm re-opened SQLite and scanned every row
+ * (hundreds of ms on a 100k+ corpus) synchronously on the main thread for each graph
+ * build. The signature is taken before the scan, so a projection write that lands
+ * mid-scan cannot be vouched for by the entry that scan produces.
  *
  * The returned set is shared memo state: callers must only read it.
  */

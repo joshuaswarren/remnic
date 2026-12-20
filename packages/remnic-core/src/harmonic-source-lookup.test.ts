@@ -242,3 +242,45 @@ test("a content-only write keeps cached misses and skips the corpus walk; member
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("a frontmatter ID re-key invalidates cached harmonic misses; a confidence-only edit keeps them", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-harmonic-rekey-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const created = await storage.writeMemory("fact", "rekeyed harmonic source", { source: "test" });
+    const nowMs = Date.now();
+    const options = {
+      storage,
+      rootReal: await realpath(memoryDir),
+      rebuiltAt: new Date(nowMs).toISOString(),
+      nowMs,
+      sourceMemoryIds: ["renamed-id"],
+    };
+    // Cache the negative lookup for the ID that does not exist yet.
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0);
+
+    const memory = await storage.getMemoryById(created.id);
+    assert.ok(memory);
+    const membershipBefore = getCorpusMembershipVersion(memoryDir);
+    await storage.writeMemoryFrontmatter(memory, { confidence: 0.85 });
+    assert.equal(
+      getCorpusMembershipVersion(memoryDir),
+      membershipBefore,
+      "a confidence-only edit is not a membership change",
+    );
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0, "the cached miss survives a confidence-only edit");
+
+    const reread = await storage.getMemoryById(created.id);
+    assert.ok(reread);
+    await storage.writeMemoryFrontmatter(reread, { id: "renamed-id" });
+    assert.ok(
+      getCorpusMembershipVersion(memoryDir) > membershipBefore,
+      "an ID re-key bumps the corpus membership sentinel",
+    );
+    const found = await readUnresolvedHarmonicSources(options);
+    assert.equal(found.get("renamed-id")?.frontmatter.id, "renamed-id", "the re-keyed record resolves after invalidation");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});

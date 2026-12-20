@@ -2362,9 +2362,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return this._identityContinuityStore;
   }
 
-  get dir(): string {
-    return this.baseDir;
-  }
+  get dir(): string { return this.baseDir; }
 
   private identityFilePath(workspaceDir: string, namespace?: string): string {
     const rawNamespace = typeof namespace === "string" ? namespace.trim() : "";
@@ -2412,9 +2410,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     invalidateAllForDir(this.baseDir);
   }
 
-  getMemoryStatusVersion(): number {
-    return this.readSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir);
-  }
+  getMemoryStatusVersion(): number { return this.readSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir); }
 
   /**
    * Entity content revision used by migration discovery and entity-page cache coherence.
@@ -5389,6 +5385,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         this.invalidateColdMemoriesCache();
       }
     });
+    // A frontmatter ID re-key changes which IDs a corpus path resolves to, so
+    // cached harmonic-source misses for the new ID must not stay valid.
+    if (updated.id !== memory.frontmatter.id) bumpCorpusMembershipVersion(this.baseDir);
     const rawMergedRef = typeof patch.entityRef === "string" ? patch.entityRef : memory.frontmatter.entityRef;
     if (refIds && typeof rawMergedRef === "string") {
       await this.entityRefRepair.repair(memory.path, updated, rawMergedRef, refIds, memory.content, {

@@ -106,3 +106,46 @@ test("the projected path census is memoized until the projection database change
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("the census memo sees uncheckpointed WAL commits from an open writer", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-projection-census-wal-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const source = await storage.writeMemory("fact", "wal census payload", { source: "test" });
+    await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+    const state = readProjectedMemoryState(memoryDir, source.id);
+    assert.ok(state);
+    const originalPath = path.resolve(memoryDir, state.pathRel);
+
+    const writer = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+    try {
+      assert.equal(writer.pragma("journal_mode = WAL", { simple: true }), "wal");
+      writer.pragma("wal_autocheckpoint = 0");
+
+      const warmed = readProjectedMemoryPaths(memoryDir);
+      assert.equal(warmed?.has(originalPath), true);
+
+      // Commit through the still-open writer: with auto-checkpoint off the page
+      // lands in -wal and the main database file's stat does not move.
+      const movedRel = "facts/2026-12-20/wal-moved.md";
+      writer.prepare("UPDATE memory_current SET path_rel = ? WHERE memory_id = ?").run(movedRel, source.id);
+      // SAFETY: path_rel is NOT NULL in the projection schema and the row was just updated under
+      // this memory_id, so the SELECT returns exactly this row's string path.
+      const visible = writer.prepare("SELECT path_rel FROM memory_current WHERE memory_id = ?").get(source.id) as {
+        path_rel: string;
+      };
+      assert.equal(visible.path_rel, movedRel);
+
+      // Before any checkpoint or close: the memo must revalidate from the WAL
+      // sidecar stats and re-read the committed census.
+      const after = readProjectedMemoryPaths(memoryDir);
+      assert.equal(after?.has(path.resolve(memoryDir, movedRel)), true);
+      assert.equal(after?.has(originalPath), false);
+    } finally {
+      writer.close();
+    }
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
