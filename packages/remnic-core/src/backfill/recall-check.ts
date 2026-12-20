@@ -78,8 +78,28 @@ export function inferQuestionLanguage(question: string): string {
   return "en";
 }
 
+const CASE_FOLD_EXPANSIONS: ReadonlyArray<{ pattern: RegExp; replacement: string }> = [
+  { pattern: /ß/g, replacement: "ss" },
+  { pattern: /ς/g, replacement: "σ" },
+  { pattern: /ϐ/g, replacement: "β" },
+  { pattern: /ϑ/g, replacement: "θ" },
+  { pattern: /ϕ/g, replacement: "φ" },
+  { pattern: /ϖ/g, replacement: "π" },
+  { pattern: /ϰ/g, replacement: "κ" },
+  { pattern: /ϱ/g, replacement: "ρ" },
+  { pattern: /ϵ/g, replacement: "ε" },
+  { pattern: /ẛ/g, replacement: "ṡ" },
+];
+
 export function normalizeRecallText(text: string): string {
-  return text.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+  // NFKC folds compatibility forms (full-width letters, ligatures) and
+  // toLowerCase handles ordinary case; the expansions above add the Unicode
+  // full-case-fold mappings toLowerCase omits (ß → ss, final sigma → σ, …).
+  let folded = text.normalize("NFKC").toLowerCase();
+  for (const { pattern, replacement } of CASE_FOLD_EXPANSIONS) {
+    folded = folded.replace(pattern, replacement);
+  }
+  return folded.replace(/\s+/gu, " ").trim();
 }
 
 function answerInText(answer: string, corpus: string): boolean {

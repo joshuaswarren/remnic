@@ -214,9 +214,14 @@ export function parseCodexSessionFile(text: string, filePath: string): ParsedSes
 // OpenClaw session JSONL
 // ---------------------------------------------------------------------------
 
+// Out-of-range numeric timestamps fail the schema (and count as one malformed
+// line) instead of throwing a RangeError out of a zod transform.
 const openclawTimestampSchema = z.union([
   z.string(),
-  z.number().transform((value) => new Date(value).toISOString()),
+  z
+    .number()
+    .refine((value) => Number.isFinite(new Date(value).getTime()), "timestamp out of range")
+    .transform((value) => new Date(value).toISOString()),
 ]);
 
 const openclawLineSchema = z.looseObject({
@@ -312,7 +317,10 @@ export function parseHermesTranscriptFile(text: string, filePath: string): Parse
 // ---------------------------------------------------------------------------
 
 const sqliteSecondsSchema = z.union([
-  z.number().transform((value) => new Date(value * 1000).toISOString()),
+  z
+    .number()
+    .refine((value) => Number.isFinite(new Date(value * 1000).getTime()), "timestamp out of range")
+    .transform((value) => new Date(value * 1000).toISOString()),
   z.string(),
 ]);
 
@@ -351,16 +359,16 @@ export function readHermesStateDb(dbPath: string, options: HermesStateDbOptions 
     const tables = new Set(tableRows.data.map((row) => row.name));
     if (!tables.has("sessions") || !tables.has("messages")) return [];
 
-    const sessionRows = z
-      .array(hermesSessionRowSchema)
-      .safeParse(db.prepare("SELECT * FROM sessions").all());
-    if (!sessionRows.success) return [];
+    const rawSessionRows = db.prepare("SELECT * FROM sessions").all();
 
     const messagesStatement = db.prepare(
       "SELECT * FROM messages WHERE session_id = ? ORDER BY id ASC",
     );
     const sessions: BackfillSession[] = [];
-    for (const sessionRow of sessionRows.data) {
+    for (const rawSessionRow of rawSessionRows) {
+      const parsedSessionRow = hermesSessionRowSchema.safeParse(rawSessionRow);
+      if (!parsedSessionRow.success) continue;
+      const sessionRow = parsedSessionRow.data;
       if (
         options.includeSystemSources !== true &&
         sessionRow.source !== undefined &&
@@ -368,13 +376,15 @@ export function readHermesStateDb(dbPath: string, options: HermesStateDbOptions 
       ) {
         continue;
       }
-      const messageRows = z
-        .array(hermesMessageRowSchema)
-        .safeParse(messagesStatement.all(sessionRow.id));
-      if (!messageRows.success) continue;
+      const rawMessageRows = messagesStatement.all(sessionRow.id);
       const turns: BackfillTurn[] = [];
       let startedAt = sessionRow.started_at ?? undefined;
-      for (const row of messageRows.data) {
+      for (const rawMessageRow of rawMessageRows) {
+        // Per-row parse: one bad row (e.g. an out-of-range timestamp) is
+        // skipped without discarding the rest of the session or database.
+        const parsedMessageRow = hermesMessageRowSchema.safeParse(rawMessageRow);
+        if (!parsedMessageRow.success) continue;
+        const row = parsedMessageRow.data;
         if (row.active === 0) continue;
         if (!isReplayableRole(row.role ?? undefined)) continue;
         const turnText = contentToText(row.content);
@@ -491,15 +501,66 @@ function detectSourceFromPath(filePath: string): BackfillSourceId | undefined {
   return undefined;
 }
 
-function detectSourceFromContent(filePath: string, text: string): BackfillSourceId {
-  let best: BackfillSourceId = "claude";
-  let bestTurns = -1;
-  const candidates: BackfillSourceId[] = ["hermes", "openclaw", "claude", "codex"];
-  for (const candidate of candidates) {
-    const parsed = sessionFromFile(candidate, filePath, text);
-    if (parsed.turns.length > bestTurns) {
+/**
+ * Pick the host format from format-specific record markers rather than from
+ * how many turns each parser happens to yield: the OpenClaw parser also
+ * accepts Claude envelopes (without Claude's sidechain/meta exclusions), so a
+ * raw turn-count tie would misclassify Claude files. Only `allowedSources`
+ * are considered; `undefined` means no allowed format matched.
+ */
+function detectSourceFromContent(
+  text: string,
+  allowedSources: readonly BackfillSourceId[],
+): BackfillSourceId | undefined {
+  const { values } = scanJsonLines(text);
+  const counts = { codex: 0, claude: 0, openclaw: 0, hermes: 0 } satisfies Record<
+    BackfillSourceId,
+    number
+  >;
+  for (const value of values) {
+    const codexLine = codexLineSchema.safeParse(value);
+    if (
+      codexLine.success &&
+      (codexLine.data.type === "session_meta" || codexLine.data.type === "response_item")
+    ) {
+      counts.codex += 1;
+      continue;
+    }
+    const claudeLine = claudeLineSchema.safeParse(value);
+    if (
+      claudeLine.success &&
+      (claudeLine.data.type === "user" || claudeLine.data.type === "assistant") &&
+      claudeLine.data.message !== undefined
+    ) {
+      counts.claude += 1;
+      continue;
+    }
+    const openclawLine = openclawLineSchema.safeParse(value);
+    if (
+      openclawLine.success &&
+      ((openclawLine.data.type === "session" && openclawLine.data.id !== undefined) ||
+        (openclawLine.data.type === "message" && openclawLine.data.message !== undefined))
+    ) {
+      counts.openclaw += 1;
+      continue;
+    }
+    const hermesLine = hermesTranscriptLineSchema.safeParse(value);
+    if (
+      hermesLine.success &&
+      hermesLine.data.role !== undefined &&
+      hermesLine.data.content !== undefined
+    ) {
+      counts.hermes += 1;
+    }
+  }
+  const preference: readonly BackfillSourceId[] = ["codex", "claude", "openclaw", "hermes"];
+  let best: BackfillSourceId | undefined;
+  let bestCount = 0;
+  for (const candidate of preference) {
+    if (!allowedSources.includes(candidate)) continue;
+    if (counts[candidate] > bestCount) {
       best = candidate;
-      bestTurns = parsed.turns.length;
+      bestCount = counts[candidate];
     }
   }
   return best;
@@ -588,18 +649,18 @@ export async function discoverBackfillSessions(
     const root = path.resolve(options.dir);
     const files = await listJsonlFilesRecursive(root);
     for (const filePath of files) {
-      let source: BackfillSourceId;
-      if (options.sources.length === 1) {
-        source = options.sources[0];
+      let source: BackfillSourceId | undefined;
+      const byPath = detectSourceFromPath(filePath);
+      if (byPath !== undefined) {
+        // A path that names an excluded host is skipped, never reinterpreted
+        // as another host's format.
+        if (!options.sources.includes(byPath)) continue;
+        source = byPath;
       } else {
-        const byPath = detectSourceFromPath(filePath);
-        if (byPath !== undefined && options.sources.includes(byPath)) {
-          source = byPath;
-        } else {
-          const text = await readFile(filePath, "utf8").catch(() => "");
-          source = detectSourceFromContent(filePath, text);
-        }
+        const text = await readFile(filePath, "utf8").catch(() => "");
+        source = detectSourceFromContent(text, options.sources);
       }
+      if (source === undefined) continue;
       const session = await readSessionFile(source, filePath, malformedSessionFiles);
       if (session !== undefined) sessions.push(session);
     }

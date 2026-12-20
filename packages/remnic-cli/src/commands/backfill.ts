@@ -58,9 +58,11 @@ export async function runBackfillBinaryCommand(rest: string[]): Promise<void> {
   const ensureOrchestrator = async (): Promise<Orchestrator> => {
     if (orchestrator !== undefined) return orchestrator;
     const next = new Orchestrator(config);
+    // Assign before the first await so the finally block can tear the
+    // instance down even if initialize() or deferredReady rejects.
+    orchestrator = next;
     await next.initialize();
     await next.deferredReady;
-    orchestrator = next;
     return next;
   };
 
@@ -75,7 +77,10 @@ export async function runBackfillBinaryCommand(rest: string[]): Promise<void> {
         },
         ingest: async (turns) => {
           const active = await ensureOrchestrator();
-          await active.ingestBulkImportBatch(turns);
+          // Fail-closed: an explicit extraction failure rejects so the replay
+          // leaves the session unrecorded and the next run retries it instead
+          // of checkpointing a session that was never extracted.
+          await active.ingestBulkImportBatch(turns, { failOnExtractionFailure: true });
         },
         recall: async (question) => {
           const active = await ensureOrchestrator();

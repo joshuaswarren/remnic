@@ -45,9 +45,20 @@ remnic backfill --source hermes,codex --dir /path/to/logs --json
   skipped.
 - **Resumable.** A session counts as imported only after the ingest call
   resolves; state is saved after each session, so an interrupted run continues
-  where it stopped.
-- **Secrets stay out.** Turn text goes only into your local Remnic memory
-  store through the same bulk-import ingest path used by `remnic import`.
+  where it stopped. Each turn also carries its fingerprint into bulk ingestion,
+  so if a run dies between a successful ingest and the state write, the retry's
+  re-sent turns are deduplicated by the extraction fingerprint instead of being
+  extracted twice.
+- **Where turn text goes.** Replayed turns enter your Remnic memory store
+  through the same bulk-import ingest path used by `remnic import`, which runs
+  the configured extraction model. If extraction is configured to use a remote
+  provider (or a remote fallback), conversation text is sent to that provider —
+  check your provider configuration before importing.
+- **`--json` output contains turn text.** The `--json` plan (and `--dry-run
+  --json`) prints each planned turn's text to stdout; treat captured or shared
+  output as transcript data.
+- **Secrets stay out of state.** The backfill state file records session ids
+  and 16-character turn fingerprints only — never turn text.
 
 ## Recall check (before/after delta)
 

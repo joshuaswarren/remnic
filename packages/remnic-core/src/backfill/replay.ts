@@ -60,6 +60,11 @@ export function buildBackfillImportTurns(
       sourceConnector: sourceLabel,
       originRole: turn.role,
       importProvenance,
+      // Stable per-turn fingerprint lets bulk ingestion key its batch session
+      // deterministically and skip already-extracted turns on a retry (e.g.
+      // after a crash between a successful ingest and the state write).
+      turnFingerprint: turnFingerprint(turn),
+      persistProcessedFingerprint: true,
     };
   });
 }

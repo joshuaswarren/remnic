@@ -38,6 +38,8 @@ test("buildBackfillImportTurns attaches backfill provenance to each turn", () =>
   });
   assert.equal(second.role, "assistant");
   assert.equal(second.content, "hi");
+  assert.equal(first.turnFingerprint, turnFingerprint({ role: "user", text: "hello" }));
+  assert.equal(first.persistProcessedFingerprint, true);
 });
 
 test("buildBackfillImportTurns falls back to startedAt then now for timestamps", () => {

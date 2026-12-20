@@ -116,6 +116,15 @@ test("scoreBackfillRecall treats a miss when recall returns nothing relevant", a
   assert.equal(score.results.every((result) => result.hit === false), true);
 });
 
+test("scoreBackfillRecall applies full Unicode case folding (ß matches SS)", async () => {
+  assert.equal(normalizeRecallText("Straße"), "strasse");
+  const score = await scoreBackfillRecall(
+    [{ question: "Which street name?", answer: "Straße" }],
+    async () => ["the street is STRASSE"],
+  );
+  assert.equal(score.hits, 1);
+});
+
 test("scoreBackfillRecall matches answers that differ only in case or spacing", async () => {
   const score = await scoreBackfillRecall(
     [

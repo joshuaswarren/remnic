@@ -328,6 +328,58 @@ test("discoverBackfillSessions walks each host's default locations", async () =>
   });
 });
 
+test("parseOpenClawSessionFile counts an out-of-range timestamp as malformed, not a crash", () => {
+  const text = [
+    JSON.stringify({ type: "session", id: "s-bad-ts", timestamp: 1e100 }),
+    JSON.stringify({ type: "message", message: { role: "user", content: "hi", timestamp: 1e100 } }),
+    JSON.stringify({ type: "message", message: { role: "assistant", content: "hello" } }),
+  ].join("\n");
+  const parsed = parseOpenClawSessionFile(text, "/tmp/s-bad-ts.jsonl");
+  assert.equal(parsed.malformedLines, 2);
+  assert.deepEqual(
+    parsed.turns.map((turn) => turn.text),
+    ["hello"],
+  );
+});
+
+test("readHermesStateDb skips a message whose timestamp is out of range", async () => {
+  await withDir(async (dir) => {
+    const dbPath = path.join(dir, "state.db");
+    const db = openBetterSqlite3(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, started_at REAL NOT NULL);
+        CREATE TABLE messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          role TEXT NOT NULL,
+          content TEXT,
+          timestamp REAL NOT NULL,
+          active INTEGER NOT NULL DEFAULT 1
+        );
+      `);
+      db.prepare("INSERT INTO sessions (id, source, started_at) VALUES (?, ?, ?)").run(
+        "chat-1",
+        "cli",
+        1760000000,
+      );
+      const insertMessage = db.prepare(
+        "INSERT INTO messages (session_id, role, content, timestamp, active) VALUES (?, ?, ?, ?, ?)",
+      );
+      insertMessage.run("chat-1", "user", "valid question", 1760000001, 1);
+      insertMessage.run("chat-1", "assistant", "out-of-range row", 1e100, 1);
+    } finally {
+      db.close();
+    }
+    const sessions = readHermesStateDb(dbPath);
+    assert.equal(sessions.length, 1);
+    assert.deepEqual(
+      sessions[0].turns.map((turn) => turn.text),
+      ["valid question"],
+    );
+  });
+});
+
 test("discoverBackfillSessions scans an explicit --dir override", async () => {
   await withDir(async (dir) => {
     const sub = path.join(dir, "nested");
@@ -341,5 +393,49 @@ test("discoverBackfillSessions scans an explicit --dir override", async () => {
     assert.equal(result.sessions.length, 1);
     assert.equal(result.sessions[0].sessionId, "s-1");
     assert.equal(result.sessions[0].source, "claude");
+  });
+});
+
+test("discoverBackfillSessions --dir detects Claude by markers even with sidechain lines", async () => {
+  await withDir(async (dir) => {
+    await writeFile(
+      path.join(dir, "mixed.jsonl"),
+      [
+        JSON.stringify({
+          type: "user",
+          isSidechain: true,
+          message: { role: "user", content: "subagent chatter" },
+        }),
+        JSON.stringify({ type: "user", sessionId: "s-c", message: { role: "user", content: "real" } }),
+      ].join("\n"),
+      "utf8",
+    );
+    const result = await discoverBackfillSessions({
+      homeDir: dir,
+      sources: ["claude", "openclaw"],
+      dir,
+    });
+    assert.equal(result.sessions.length, 1);
+    assert.equal(result.sessions[0].source, "claude");
+    assert.deepEqual(
+      result.sessions[0].turns.map((turn) => turn.text),
+      ["real"],
+    );
+  });
+});
+
+test("discoverBackfillSessions --dir keeps discovery within the requested sources", async () => {
+  await withDir(async (dir) => {
+    await writeFile(path.join(dir, "claude.jsonl"), CLAUDE_SAMPLE, "utf8");
+    await writeFile(path.join(dir, "openclaw.jsonl"), OPENCLAW_SAMPLE, "utf8");
+    const result = await discoverBackfillSessions({
+      homeDir: dir,
+      sources: ["openclaw"],
+      dir,
+    });
+    assert.deepEqual(
+      result.sessions.map((session) => session.source),
+      ["openclaw"],
+    );
   });
 });
