@@ -10,6 +10,7 @@ import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.j
 import { JsonlOwnershipDigestCache } from "./transcript-ownership-digest.js";
 import { WriteDirMemo } from "./transcript-write-dir-memo.js";
 import { RECENT_SKEW_MS, mapLimited, readLinesSince, readNewestFromFiles } from "./transcript-recent.js";
+import { RecentTranscriptRing, hydrateRecentRing, readRecentViaRing } from "./transcript-recent-ring.js";
 
 type DirectorySessionStatus = "missing" | "empty" | "matches" | "occupied";
 
@@ -88,6 +89,7 @@ export class TranscriptManager {
   private ownershipDigests = new JsonlOwnershipDigestCache();
   /** Per-session verified write dir: only a session's first append pays the directory ownership read. */
   private writeDirs = new WriteDirMemo();
+  private recentRing = new RecentTranscriptRing();
 
   /** Default checkpoint TTL in hours */
   private static readonly DEFAULT_CHECKPOINT_TTL_HOURS = 24;
@@ -147,6 +149,7 @@ export class TranscriptManager {
     await mkdir(this.transcriptsDir, { recursive: true });
     await mkdir(this.stateDir, { recursive: true });
     await mkdir(this.toolUsageDir, { recursive: true });
+    await hydrateRecentRing(this.recentRing, (s, e, skip) => this.readRange(s, e, undefined, skip));
     log.info("transcript manager initialized");
   }
 
@@ -555,6 +558,7 @@ export class TranscriptManager {
 
         const line = JSON.stringify(entry) + "\n";
         await appendFile(filePath, line, "utf-8");
+        this.recentRing.record(entry, line.slice(0, -1));
         log.debug(`appended transcript entry for ${entry.sessionKey}: ${entry.turnId}`);
       });
     } catch (err) {
@@ -677,25 +681,11 @@ export class TranscriptManager {
    * 48 applies per channel-type directory, not globally.
    */
   async readRecent(hours: number, sessionKey?: string, maxEntries?: number): Promise<TranscriptEntry[]> {
-    const now = new Date();
-    // The recent-read window is inclusive of "now": a turn that is buffered and
-    // then immediately read back can carry the same millisecond timestamp as
-    // this read, so a half-open [start, now) filter would drop it. Extend the
-    // upper bound by 1ms so the exclusive [start, end) filters in
-    // readRecentForSession / readRange (which stay half-open for
-    // caller-specified ranges, CLAUDE.md rule #35) still capture an entry
-    // stamped at exactly "now". This is the only place the "up to now" boundary
-    // is widened; explicit ranges are unaffected.
-    const end = new Date(now.getTime() + 1);
-    const start = new Date(now.getTime() - hours * 60 * 60 * 1000);
-
-    if (sessionKey) {
-      return this.readRecentForSession(start, end, sessionKey);
-    }
-    if (maxEntries !== undefined && Number.isInteger(maxEntries) && maxEntries >= 1) {
-      return this.readNewestEntries(start, end, maxEntries);
-    }
-    return this.readRange(start.toISOString(), end.toISOString(), undefined, new Date(start.getTime() - 86_400_000).toISOString().slice(0, 10));
+    return readRecentViaRing(this.recentRing, {
+      readRange: (start, end, skip) => this.readRange(start, end, undefined, skip),
+      readNewest: (start, end, limit) => this.readNewestEntries(start, end, limit),
+      readSession: (start, end, key) => this.readRecentForSession(start, end, key),
+    }, hours, sessionKey, maxEntries);
   }
 
   /** Newest `limit` entries in `[start, end)` across every channel; see {@link readRecent}. */
@@ -873,6 +863,7 @@ export class TranscriptManager {
       }
 
       if (processed > 0) {
+        this.recentRing.clear();
         log.info(`cleaned up ${processed} transcript file(s) older than ${retentionDays} days`);
       }
 
