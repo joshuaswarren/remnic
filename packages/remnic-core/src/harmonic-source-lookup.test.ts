@@ -11,6 +11,7 @@ import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection
 import { StorageManager } from "./storage.js";
 import { readUnresolvedHarmonicSources } from "./harmonic-source-lookup.js";
 import { bumpMemoryCorpusVersionForDir } from "./memory-corpus-version.js";
+import { getCorpusMembershipVersion } from "./projected-path-cache.js";
 
 async function seed(memoryDir: string) {
   const storage = new StorageManager(memoryDir);
@@ -194,14 +195,14 @@ test("a content-only write keeps cached misses and skips the corpus walk; member
     const memory = await storage.getMemoryById(real.id);
     assert.ok(memory);
     const contentVersionBefore = storage.getMemoryCorpusVersion();
-    const membershipBefore = storage.getCorpusMembershipVersion();
+    const membershipBefore = getCorpusMembershipVersion(memoryDir);
     await storage.writeMemoryFrontmatter(memory, { confidence: 0.85 });
     assert.ok(
       storage.getMemoryCorpusVersion() > contentVersionBefore,
       "a content edit bumps the corpus content sentinel",
     );
     assert.equal(
-      storage.getCorpusMembershipVersion(),
+      getCorpusMembershipVersion(memoryDir),
       membershipBefore,
       "a content edit adds, removes and moves no file",
     );
@@ -232,7 +233,7 @@ test("a content-only write keeps cached misses and skips the corpus walk; member
     // cache republishes at the new membership version).
     await storage.writeMemory("fact", "a brand new fact", { source: "test" });
     assert.ok(
-      storage.getCorpusMembershipVersion() > membershipBefore,
+      getCorpusMembershipVersion(memoryDir) > membershipBefore,
       "a create bumps the corpus membership sentinel",
     );
     assert.equal((await readUnresolvedHarmonicSources(options)).size, 0);

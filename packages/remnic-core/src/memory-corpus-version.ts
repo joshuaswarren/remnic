@@ -3,6 +3,7 @@ import path from "node:path";
 import { entityMentionEpoch } from "./entity-mention-epoch.js";
 import { deleteInFlightReadsForDir } from "./in-flight-reads.js";
 import { invalidateDerivedAndGlobalForDir } from "./memory-cache.js";
+import { bumpCorpusMembershipVersion } from "./projected-path-cache.js";
 
 /**
  * Filename of the memory-corpus version sentinel (issue #1902). MUST stay in
@@ -11,15 +12,6 @@ import { invalidateDerivedAndGlobalForDir } from "./memory-cache.js";
  * version-keyed hot-memories result cache keys on it.
  */
 export const MEMORY_CORPUS_VERSION_SENTINEL = ".memory-corpus-version.log";
-
-/**
- * Filename of the corpus-MEMBERSHIP sentinel. MUST stay in sync with
- * `StorageManager.versionFilePath("corpus-membership")` in storage.ts. Bumped
- * only when the set of memory file paths changes (create / remove / move), so
- * path-resolution caches (harmonic source path cache) don't re-walk the corpus
- * on every content write.
- */
-export const CORPUS_MEMBERSHIP_VERSION_SENTINEL = ".corpus-membership-version.log";
 
 /**
  * Out-of-band corpus-version bump (issue #1902) for code paths that write or
@@ -43,7 +35,7 @@ export function bumpMemoryCorpusVersionForDir(
     appendFileSync(path.join(stateDir, MEMORY_CORPUS_VERSION_SENTINEL), "x");
     // Out-of-band writers (imports, migrations, governance restore) can add or
     // move files without going through StorageManager: membership moves too.
-    appendFileSync(path.join(stateDir, CORPUS_MEMBERSHIP_VERSION_SENTINEL), "x");
+    bumpCorpusMembershipVersion(memoryDir);
   } catch {
     /* fail-open: never let a cache-coherence bump crash the primary operation */
   }

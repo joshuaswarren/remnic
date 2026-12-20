@@ -105,6 +105,7 @@ import {
 import { entityMentionEpoch } from "./entity-mention-epoch.js";
 import { holdMentionNeutralFrontmatter } from "./storage/entity-mention-frontmatter-hold.js";
 import * as archive from "./archive-mutation-version.js";
+import { bumpCorpusMembershipVersion } from "./projected-path-cache.js";
 import { rotateMarkdownFileToArchive } from "./hygiene.js";
 import { sanitizeMemoryContent } from "./sanitize.js";
 import { withholdToolScopedFromSharedNamespace } from "./tool-scoped-memory.js";
@@ -273,7 +274,7 @@ import {
   type SealedMemoryEnvelope,
 } from "./write-envelope.js";
 import { isDirectorySidecarsEnabledForDir, refreshDirectorySidecarsAfterWrite } from "./directory-sidecars.js";
-type SharedVersionKind = "memory-status" | "artifact-write" | "cold-write" | "memory-corpus" | "corpus-membership" | "entity-mutation";
+type SharedVersionKind = "memory-status" | "artifact-write" | "cold-write" | "memory-corpus" | "entity-mutation";
 
 export interface ReextractJobRequest {
   memoryId: string;
@@ -1773,14 +1774,6 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   // every plain create). In-process fallback when the on-disk sentinel is
   // unavailable; canonical source is state/.memory-corpus-version.log.
   private static readonly memoryCorpusVersionByDir = new Map<string, number>();
-  // Corpus MEMBERSHIP sentinel: bumped only when the set of memory FILE PATHS
-  // changes (a file is created, removed, moved between tiers/categories) —
-  // content-only mutations leave it alone. Path-resolution caches (the
-  // harmonic source path cache) key on this instead of the content version,
-  // which bumps on every memory write and made every cached miss stale under
-  // observe traffic. In-process fallback when the on-disk sentinel is
-  // unavailable; canonical source is state/.corpus-membership-version.log.
-  private static readonly corpusMembershipVersionByDir = new Map<string, number>();
   // Entity-mutation sentinel: see getEntityMutationVersion.
   private static readonly entityMutationVersionByDir = new Map<string, number>();
   private static readonly secureStoreEntityCacheKeyIds = new WeakMap<Buffer, number>();
@@ -2380,9 +2373,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return path.join(workspaceDir, `IDENTITY.${safeNamespace}.md`);
   }
 
-  private versionFilePath(kind: SharedVersionKind): string {
-    return path.join(this.stateDir, `.${kind}-version.log`);
-  }
+  private versionFilePath(kind: SharedVersionKind): string { return path.join(this.stateDir, `.${kind}-version.log`); }
 
   private bumpSharedVersion(kind: SharedVersionKind, fallbackMap: Map<string, number>): number {
     const filePath = this.versionFilePath(kind);
@@ -2443,24 +2434,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * version-keyed hot cache stays coherent across processes, WITHOUT
    * invalidating the version-keyed entity cache on every plain fact create.
    */
-  getMemoryCorpusVersion(): number {
-    return this.readSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir);
-  }
-
-  /**
-   * Corpus-membership version: changes only when a memory FILE is added,
-   * removed, or moved to another path — NOT on content edits, status changes
-   * or access-metadata writes (which bump getMemoryCorpusVersion instead).
-   * A cached "this id has no path" answer can only become wrong when a file
-   * appears, which is what this sentinel tracks.
-   */
-  getCorpusMembershipVersion(): number {
-    return this.readSharedVersion("corpus-membership", StorageManager.corpusMembershipVersionByDir);
-  }
-
-  protected bumpCorpusMembershipVersion(): void {
-    this.bumpSharedVersion("corpus-membership", StorageManager.corpusMembershipVersionByDir);
-  }
+  getMemoryCorpusVersion(): number { return this.readSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir); }
 
   /**
    * Bump only — NOT invalidateAllForDir (that would drop the very hot
@@ -4624,13 +4598,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // memory-status is deliberately NOT bumped here so plain creates/content
     // edits don't invalidate the entity cache (issue #1902).
     const { produced, exclusive } = this.bumpMemoryCorpusVersionExclusive();
-    // A create (scope memory-create) and a delete (removedPath) change the set of
-    // corpus files; a plain content edit (default scope) does not. The harmonic
-    // source path cache keys on membership so observe/edit traffic does not throw
-    // away its negative entries and re-walk the corpus on every graph build.
-    if (scope === "memory-create" || opts.removedPath !== undefined) {
-      this.bumpCorpusMembershipVersion();
-    }
+    if (scope === "memory-create" || opts.removedPath !== undefined) bumpCorpusMembershipVersion(this.baseDir);
     deleteInFlightReadsForDir(this.baseDir);
     let patchedOk = warm;
     if (warm && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
@@ -5092,8 +5060,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     if (this.isColdOrArchiveTierPath(memory.path) || this.isColdOrArchiveTierPath(targetPath)) {
       this.invalidateColdMemoriesCache();
     }
-    // A move changes which path holds this id: path-resolution caches revalidate.
-    if (changed) this.bumpCorpusMembershipVersion();
+    if (changed) bumpCorpusMembershipVersion(this.baseDir);
     return changed;
   }
 
@@ -5289,8 +5256,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
           markDurable();
           markProjectedMemoryPathInvalid(this.baseDir, id);
           this.invalidateAllMemoriesCache();
-          // A deleted memory leaves the corpus membership: path caches revalidate.
-          this.bumpCorpusMembershipVersion();
+          bumpCorpusMembershipVersion(this.baseDir);
           if (this.isColdOrArchiveTierPath(current.path)) this.invalidateColdMemoriesCache();
           await this.rebuildTombstoneBlockedCaptureAfterInvalidation(rebuildMarker);
           this.bumpMemoryStatusVersion();
