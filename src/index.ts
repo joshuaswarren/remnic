@@ -4716,7 +4716,10 @@ const pluginDefinition = {
           // first prompt-memory injection instead of blocking session start.
           if (orchestrator.config.identityContinuityEnabled) {
             try {
-              const storage = await orchestrator.getStorageForNamespace(undefined);
+              const watchdogNamespace = orchestrator.config.namespacesEnabled
+                ? orchestrator.resolveSelfNamespace?.(sessionKey)
+                : undefined;
+              const storage = await orchestrator.getStorageForNamespace(watchdogNamespace);
               const report = await runStandingWatchdogScan(storage);
               const section = report.findings.length > 0 ? renderWatchdogMarkdownSection(report) : "";
               if (section) pendingWatchdogLinesBySession.set(sessionKey, [section]);

@@ -233,6 +233,52 @@ test("growth rules flag stalled row counts and roll the baseline forward", async
   );
 });
 
+test("growth rules re-baseline on a shrunk target instead of reporting stalled", async () => {
+  const now = new Date("2026-01-02T12:00:00.000Z");
+  const baselineAt = "2026-01-01T00:00:00.000Z"; // 36h before now, > 24h window
+  const statFile = async () => ({ mtimeMs: now.getTime(), size: 100, isFile: () => true });
+  // Log rotation / truncation / atomic rewrite: the file now has fewer rows
+  // than the recorded high-water mark.
+  const readFileBytes = async () => Buffer.from("a\nb\n");
+
+  const { report, baselineUpdates } = await evaluateWatchdogRules(
+    [
+      rule({
+        id: "rotated",
+        kind: "growth",
+        target: "rotated.jsonl",
+        lastCount: 40,
+        lastCountAt: baselineAt,
+      }),
+    ],
+    { now, memoryDir: "/mem", statFile: statFile, readFileBytes: readFileBytes },
+  );
+
+  assert.deepEqual(report.findings, []);
+  assert.deepEqual(
+    baselineUpdates.map((u) => [u.id, u.lastCount]),
+    [["rotated", 2]],
+  );
+});
+
+test("recordWatchdogBaselineInMarkdown matches normalized section titles", () => {
+  // A hand-edited heading can carry extra whitespace; parse/upsert normalize
+  // it via normalizeField, so the baseline write must too — otherwise the
+  // update is silently dropped and the rule re-baselines every scan.
+  const seeded = `## my  rule
+kind: growth
+target: a.jsonl
+maxAgeHours: 24
+status: active
+`;
+  const next = recordWatchdogBaselineInMarkdown(seeded, "my rule", 7, "2026-01-02T03:00:00.000Z");
+  assert.ok(next);
+  const [parsed] = parseStandingWatchdogRegister(next);
+  assert.equal(parsed.id, "my rule");
+  assert.equal(parsed.lastCount, 7);
+  assert.equal(parsed.lastCountAt, "2026-01-02T03:00:00.000Z");
+});
+
 test("oversize growth targets report unreadable instead of reading", async () => {
   const now = new Date("2026-01-02T12:00:00.000Z");
   let reads = 0;

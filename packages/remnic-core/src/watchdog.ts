@@ -211,7 +211,10 @@ export function recordWatchdogBaselineInMarkdown(
   const parsed = splitWatchdogMarkdown(raw);
   let touched = false;
   const nextSections = parsed.sections.map((section) => {
-    if (section.title !== id) return section;
+    // Parse/upsert normalize section titles via normalizeField (collapses
+    // whitespace); the baseline write must compare the same way or a
+    // hand-formatted heading silently drops the update.
+    if (normalizeField(section.title) !== normalizeField(id)) return section;
     const rule = parseRuleFromSection(section);
     if (!rule || rule.kind !== "growth") return section;
     touched = true;
@@ -304,7 +307,12 @@ export async function evaluateWatchdogRules(
       baselineUpdates.push({ id: rule.id, lastCount: count, lastCountAt: nowIso });
       continue;
     }
-    if (count > rule.lastCount) {
+    // Any count move re-baselines: growth means new rows, and a shrink
+    // (log rotation, truncation, atomic rewrite) means the old high-water
+    // mark no longer describes the file. Treating a shrink as "unchanged"
+    // would report growth-stalled on every scan until the file regrows
+    // past the stale count.
+    if (count !== rule.lastCount) {
       baselineUpdates.push({ id: rule.id, lastCount: count, lastCountAt: nowIso });
       continue;
     }
