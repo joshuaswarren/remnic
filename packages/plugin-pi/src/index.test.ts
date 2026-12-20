@@ -4947,7 +4947,7 @@ test("session_before_compact with compaction disabled still protects a same-text
   await emit("session_shutdown", {}, ctx);
 
   assert.equal(observeBodies.length, 1);
-  const sentIds = (observeBodies[0].messages ?? []).map((m) => (m.rawContent as { id?: string } | undefined)?.id);
+  const sentIds = (observeBodies[0].messages ?? []).map((m) => m.rawContent?.id);
   assert.deepEqual(sentIds, ["x"], "the undelivered lookalike X sends; only the delivered Y is suppressed");
 });
 
