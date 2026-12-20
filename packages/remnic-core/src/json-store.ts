@@ -435,7 +435,21 @@ export async function withJsonStoreMutationLock<T>(key: string, operation: () =>
   }
 }
 
+type JsonStoreReadTestHooks = {
+  /** Return false once to simulate a transient read failure without changing file metadata. */
+  shouldReadJsonFile?: (filePath: string) => boolean;
+};
+
+let jsonStoreReadTestHooks: JsonStoreReadTestHooks | null = null;
+
+export function setJsonStoreReadTestHooks(hooks: JsonStoreReadTestHooks | null): void {
+  jsonStoreReadTestHooks = hooks;
+}
+
 export async function readJsonFile(filePath: string): Promise<unknown> {
+  if (jsonStoreReadTestHooks?.shouldReadJsonFile?.(filePath) === false) {
+    throw new Error("injected transient read failure");
+  }
   return JSON.parse(await readFile(filePath, "utf8")) as unknown;
 }
 

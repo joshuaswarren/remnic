@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { mock, test, type TestContext } from "node:test";
+import test, { type TestContext } from "node:test";
 import { recordAbstractionNode, upsertAbstractionNodes, type AbstractionNode } from "./abstraction-nodes.js";
 import { pruneOrphanCueAnchors, recordCueAnchor, upsertCueAnchors, type CueAnchor } from "./cue-anchors.js";
 import {
@@ -16,7 +16,7 @@ import {
   settleHarmonicGraphBuilds,
 } from "./harmonic-retrieval.js";
 import { bumpMemoryCorpusVersionForDir } from "./memory-corpus-version.js";
-import * as jsonStore from "./json-store.js";
+import { setJsonStoreReadTestHooks } from "./json-store.js";
 import { StorageManager } from "./storage.js";
 
 function node(nodeId: string, title: string, sourceMemoryIds: string[]): AbstractionNode {
@@ -723,14 +723,18 @@ test("a transient per-file read failure is not memoized", async () => {
     await pinIntegralMtime(nodePath);
     clearHarmonicGraphCache();
 
-    const originalReadJsonFile = jsonStore.readJsonFile;
     let injectReject = true;
-    const readJsonFileMock = mock.method(jsonStore, "readJsonFile", async (filePath: string) => {
-      if (injectReject && filePath === nodePath) {
-        injectReject = false;
-        throw new Error("injected transient read failure");
-      }
-      return originalReadJsonFile(filePath);
+    let readAttempts = 0;
+    setJsonStoreReadTestHooks({
+      shouldReadJsonFile(filePath) {
+        if (filePath !== nodePath) return true;
+        readAttempts += 1;
+        if (injectReject) {
+          injectReject = false;
+          return false;
+        }
+        return true;
+      },
     });
     try {
       assert.equal((await readAbstractionNodes({ memoryDir })).length, 0);
@@ -738,12 +742,9 @@ test("a transient per-file read failure is not memoized", async () => {
       assert.equal(nodes.length, 1);
       assert.equal(nodes[0]?.title, "phi transient fact");
       assert.equal((await readAbstractionNodes({ memoryDir })).length, 1);
-      assert.ok(
-        readJsonFileMock.mock.callCount() >= 2,
-        "reject once then at least one successful read without chmod/stat changes",
-      );
+      assert.equal(readAttempts, 2, "reject once then one successful read; third hit uses cache");
     } finally {
-      readJsonFileMock.mock.restore();
+      setJsonStoreReadTestHooks(null);
     }
   });
 });
