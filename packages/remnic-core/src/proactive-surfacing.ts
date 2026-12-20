@@ -522,13 +522,16 @@ export async function readRecentCommitmentsFromDir(
   const listeners = new Set<(item: ProactiveSignalInput) => void>();
   if (cacheOptions?.onItem) listeners.add(cacheOptions.onItem);
   const loadPromise = (async (): Promise<ProactiveSignalInput[]> => {
-    const commitmentsRoot = path.resolve(getCategoryDir(memoryDir, "commitment"));
+    let realMemoryDir: string;
     let realRoot: string;
     let hadIoError = false;
     try {
-      const rootStat = await lstat(commitmentsRoot);
+      realMemoryDir = await realpath(memoryDir);
+      const expectedCommitmentsRoot = path.resolve(getCategoryDir(realMemoryDir, "commitment"));
+      const rootStat = await lstat(expectedCommitmentsRoot);
       if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
-      realRoot = await realpath(commitmentsRoot);
+      realRoot = await realpath(expectedCommitmentsRoot);
+      if (realRoot !== expectedCommitmentsRoot) return [];
     } catch (err) {
       if (err instanceof Error && hasEnoentErrorCode(err) && canShareCache) {
         setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items: [] });
@@ -550,7 +553,7 @@ export async function readRecentCommitmentsFromDir(
     const dirs: string[] = [];
     const topFiles: string[] = [];
     try {
-      const rootHandle = await opendir(commitmentsRoot);
+      const rootHandle = await opendir(realRoot);
       let inspected = 0;
       for await (const e of rootHandle) {
         if (inspected >= MAX_COMMITMENT_DIR_ENTRIES_INSPECTED) break;

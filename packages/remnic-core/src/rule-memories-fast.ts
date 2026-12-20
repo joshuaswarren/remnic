@@ -6,7 +6,7 @@
  * full 100k+ memory corpus) with 32-way bounded concurrency, symlink checks,
  * and at most one concurrent scan per store directory.
  */
-import { lstat, readdir } from "node:fs/promises";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { StorageManager } from "./storage.js";
 
@@ -34,6 +34,7 @@ interface RuleScanResult {
 interface InFlightRuleScan {
   cacheKey: string;
   version: number;
+  cacheEnabled: boolean;
   generation: number;
   promise: Promise<RuleScanResult>;
 }
@@ -79,11 +80,20 @@ async function runRuleDirScan(
   cacheEnabled: boolean,
   startGeneration: number,
 ): Promise<RuleScanResult> {
-  const rulesRoot = path.resolve(getCategoryDir(storage.dir, "rule"));
-  const rootPrefix = rulesRoot.endsWith(path.sep) ? rulesRoot : `${rulesRoot}${path.sep}`;
+  let realMemoryDir: string;
   try {
-    const st = await lstat(rulesRoot);
+    realMemoryDir = await realpath(storage.dir);
+  } catch (err) {
+    if (err instanceof Error && hasEnoentCode(err)) return { rules: [], ioError: null };
+    return { rules: [], ioError: err instanceof Error ? err : new Error(String(err)) };
+  }
+  const expectedRulesRoot = path.resolve(getCategoryDir(realMemoryDir, "rule"));
+  let rulesRoot: string;
+  try {
+    const st = await lstat(expectedRulesRoot);
     if (st.isSymbolicLink() || !st.isDirectory()) return { rules: [], ioError: null };
+    rulesRoot = await realpath(expectedRulesRoot);
+    if (rulesRoot !== expectedRulesRoot) return { rules: [], ioError: null };
   } catch (err) {
     if (err instanceof Error && hasEnoentCode(err)) {
       if (cacheEnabled && cacheGeneration === startGeneration && storage.getMemoryCorpusVersion() === version) {
@@ -94,6 +104,7 @@ async function runRuleDirScan(
     return { rules: [], ioError: err instanceof Error ? err : new Error(String(err)) };
   }
 
+  const rootPrefix = rulesRoot.endsWith(path.sep) ? rulesRoot : `${rulesRoot}${path.sep}`;
   let firstIoError: Error | null = null;
   let entries;
   try {
@@ -199,7 +210,7 @@ export async function readRuleMemoriesFast(
 
     const existing = inFlightRuleScans.get(storeKey);
     if (existing) {
-      if (existing.cacheKey === cacheKey && existing.version === version && existing.generation === cacheGeneration) {
+      if (cacheEnabled && existing.cacheEnabled && existing.cacheKey === cacheKey && existing.version === version && existing.generation === cacheGeneration) {
         const result = await existing.promise;
         if (options.throwOnIoError && result.ioError) {
           throw result.ioError;
@@ -217,6 +228,7 @@ export async function readRuleMemoriesFast(
     const flight: InFlightRuleScan = {
       cacheKey,
       version,
+      cacheEnabled,
       generation: startGeneration,
       promise: scanPromise,
     };
