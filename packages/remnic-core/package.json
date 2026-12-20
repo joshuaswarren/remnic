@@ -1505,6 +1505,11 @@
       "remnic-source": "./src/local-llm.ts",
       "import": "./dist/local-llm.js"
     },
+    "./backfill": {
+      "types": "./dist/backfill/index.d.ts",
+      "remnic-source": "./src/backfill/index.ts",
+      "import": "./dist/backfill/index.js"
+    },
     "./location": {
       "types": "./dist/location/index.d.ts",
       "remnic-source": "./src/location/index.ts",

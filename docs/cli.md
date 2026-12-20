@@ -135,12 +135,24 @@ remnic capsule lineage --fork-id <id> --root <memory-dir>
 |---------|--------------|
 | `remnic import --adapter <name> --file <path> [--dry-run] [--batch-size <n>]` | Import from a supported export file |
 | `remnic import-lossless-claw --src <path> [--dry-run] [--session-filter <id>]` | Migrate a lossless-claw LCM database into Remnic's LCM mode |
+| `remnic backfill [--source <id>] [--dir <path>] [--limit <n>] [--dry-run] [--json]` | Replay past session histories (Hermes, OpenClaw, Claude Code, Codex) into memory |
+| `remnic backfill check --questions <file> [--baseline] [--json]` | Score recall before/after a backfill over a multilingual question set |
 | `remnic training:export --format <name> --output <path>` | Export memories as a fine-tuning dataset |
 
 `remnic import --adapter` supports exactly these adapters: `chatgpt`, `claude`, `gemini`, `mem0`, and `supermemory`. WeClone is not an import adapter — it is hosted-only via `openclaw engram bulk-import --source weclone`. Lossless-claw has its own dedicated `remnic import-lossless-claw` command above.
 
 ```bash
 remnic import --adapter chatgpt --file ./conversations.json --dry-run
+```
+
+`remnic backfill` replays host session logs directly (no export file needed)
+and measures the recall gain. See [Session-history backfill](backfill.md).
+
+```bash
+remnic backfill --dry-run
+remnic backfill check --questions ./backfill-questions.json --baseline
+remnic backfill
+remnic backfill check --questions ./backfill-questions.json
 ```
 
 ## Advanced & research
