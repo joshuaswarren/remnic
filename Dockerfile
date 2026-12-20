@@ -9,18 +9,18 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/* \
   && npm install -g "pnpm@$(node -p 'require("./package.json").packageManager.split("@")[1]')"
 
-# Stock `npm install -g @tobilu/qmd@2.8.3` prints the same version and lacks the
-# per-collection vector index plus these patches. Pin the commit.
-COPY docs/patches/qmd-2.8.3-mcp-cancel.patch docs/patches/qmd-2.8.3-stdio-stdout.patch docs/patches/qmd-2.8.3-rerank-mocks.patch /tmp/qmd-patches/
+# Stock `npm install -g @tobilu/qmd@2.9.0` prints the same version and lacks the
+# cancel/stdout/VRAM-padding patches. Pin the v2.9.0 tag commit.
+COPY docs/patches/qmd-2.9.0-mcp-cancel.patch docs/patches/qmd-2.9.0-stdio-stdout.patch docs/patches/qmd-2.9.0-vram-padding.patch /tmp/qmd-patches/
 # Opt in with --build-arg QMD_EXPLICIT_BUILD=true; prepare already builds by default.
 ARG QMD_EXPLICIT_BUILD=false
 RUN git init /tmp/qmd \
   && git -C /tmp/qmd remote add origin https://github.com/tobi/qmd.git \
-  && git -C /tmp/qmd fetch --depth 1 origin 93d211f9ef4a869a9aed0d075ca767dda552627f \
+  && git -C /tmp/qmd fetch --depth 1 origin aa247d0ee2e5dc3b83e1270714c0f06ca94e2514 \
   && git -C /tmp/qmd checkout --detach FETCH_HEAD \
-  && git -C /tmp/qmd apply /tmp/qmd-patches/qmd-2.8.3-mcp-cancel.patch \
-  && git -C /tmp/qmd apply /tmp/qmd-patches/qmd-2.8.3-stdio-stdout.patch \
-  && git -C /tmp/qmd apply /tmp/qmd-patches/qmd-2.8.3-rerank-mocks.patch \
+  && git -C /tmp/qmd apply /tmp/qmd-patches/qmd-2.9.0-stdio-stdout.patch \
+  && git -C /tmp/qmd apply /tmp/qmd-patches/qmd-2.9.0-vram-padding.patch \
+  && git -C /tmp/qmd apply /tmp/qmd-patches/qmd-2.9.0-mcp-cancel.patch \
   && npm install --prefix /tmp/qmd \
   && mkdir /tmp/qmd-pack \
   && case "$QMD_EXPLICIT_BUILD" in true) npm --prefix /tmp/qmd run build ;; false) ;; *) echo "QMD_EXPLICIT_BUILD must be true or false" >&2; exit 1 ;; esac \

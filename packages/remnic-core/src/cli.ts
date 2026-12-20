@@ -20,6 +20,7 @@ import { registerMeetingsCommands } from "./cli/meetings-commands.js"; import { 
 import { registerExportOkfCommand, registerOkfCommands } from "./cli/okf-commands.js";
 import { registerSkillsCommands } from "./cli/skills-commands.js";
 import { registerResearchStatusCommands } from "./cli/research-status-commands.js";
+import { registerQmdMaintenanceCommands } from "./cli/qmd-maintenance-commands.js";
 import { registerCreationLedgerCommands } from "./cli/creation-ledger-commands.js"; import { registerTimelineCommands } from "./cli/timeline-publish-commands.js";
 import type {
   BehaviorSignalEvent,
@@ -3806,6 +3807,8 @@ export function registerCli(
           }
           if (!reportHasMachineReadableOutput(options)) console.log("OK");
         });
+
+      registerQmdMaintenanceCommands(cmd);
 
       // Tier visibility (issue #686 PR 5/6) — operator-facing read-only
       // surfaces for inspecting hot↔cold tier distribution and

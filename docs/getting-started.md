@@ -183,14 +183,22 @@ Everything else has sensible defaults. For a curated starting point, set
 ## Set up QMD (optional, recommended)
 
 [QMD](https://github.com/tobi/qmd) gives Remnic hybrid BM25 + vector + reranking
-search — the highest-quality backend. The supported install reports **2.8.3**
-from `qmd --version`. That string is also what stock npm `@tobilu/qmd@2.8.3`
-prints. Install the pinned commit and the two patches in
-[QMD 2.8.3](qmd-2.8.3.md), then confirm:
+search — the highest-quality backend. The supported install reports **2.9.0**
+from `qmd --version`. That string is also what stock npm `@tobilu/qmd@2.9.0`
+prints, but stock npm lacks the three Remnic patches. Easiest path: install
+QMD any way you like, then run the autopatcher —
 
 ```bash
-qmd --version                                 # 2.8.3
+openclaw engram qmd patch    # or `remnic qmd patch`; idempotent, no-op when already patched
+qmd --version                # 2.9.0
 ```
+
+It builds the pinned `v2.9.0` tag plus the patches and installs the tarball
+globally (see [QMD 2.9.0](qmd-2.9.0.md#automatic-patching)). `remnic doctor`
+warns while the markers are missing, and `@remnic/core`'s postinstall runs
+the same check (`REMNIC_QMD_AUTOPATCH=0` opts out). The manual tag+patch
+steps are in [QMD 2.9.0](qmd-2.9.0.md) for hosts where the autopatcher
+cannot run; they still need git/npm network access.
 
 Register your memory directory in `~/.config/qmd/index.yml`. **The `path` must match
 your configured `memoryDir`** — for a standalone install using the config shown above:
