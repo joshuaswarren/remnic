@@ -849,3 +849,28 @@ test("listPairsAsync does not share an in-flight scan across a resolvePair queue
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("listPairsAsync returns valid pairs to a fresh caller immediately after a prior scan is aborted", async () => {
+  const { listPairsAsync, writePair } = await import("./contradiction/contradiction-review.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-aborted-retry-"));
+  try {
+    const written = writePair(dir, {
+      memoryIds: ["m-1", "m-2"],
+      verdict: "contradicts",
+      confidence: 0.91,
+      rationale: "Conflicting port setting",
+      detectedAt: "2026-12-19T12:00:00.000Z",
+      namespace: "default",
+    });
+    const ac = new AbortController();
+    const scanA = listPairsAsync(dir, { filter: "unresolved", namespace: "default", limit: 10, signal: ac.signal });
+    ac.abort();
+    const scanB = listPairsAsync(dir, { filter: "unresolved", namespace: "default", limit: 10 });
+    await scanA;
+    const resB = await scanB;
+    assert.equal(resB.pairs.length, 1, "fresh caller after an aborted scan must still read the queue");
+    assert.equal(resB.pairs[0]?.pairId, written.pairId);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

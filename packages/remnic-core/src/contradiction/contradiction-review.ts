@@ -745,10 +745,7 @@ export async function listPairsAsync(
     const currentGen = getContradictionQueueGeneration(queueKey);
     const existingScan = inFlightContradictionQueueScans.get(queueKey);
     if (!existingScan) break;
-    if (existingScan.abandoned) {
-      return { pairs: [], total: 0, durationMs: Date.now() - startTime };
-    }
-    if (existingScan.generation === currentGen) {
+    if (!existingScan.abandoned && existingScan.generation === currentGen) {
       return awaitContradictionQueueScan(
         existingScan,
         filter,
