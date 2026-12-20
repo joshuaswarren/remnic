@@ -166,3 +166,53 @@ test("ring reports fallback when an evicted record could fall inside the request
     "three"
   );
 });
+
+test("forgetSession drops the session's rows from both rings and re-covers it on the next append", () => {
+  const ring = new RecentTranscriptRing();
+  const start = 1_000;
+  const now = 2_000;
+  ring.hydrate(
+    [
+      entry("agent:a:main", "a-one", now - 500),
+      entry("agent:b:main", "b-one", now - 400),
+      entry("agent:a:main", "a-two", now - 300),
+    ],
+    start
+  );
+
+  ring.forgetSession("agent:a:main");
+
+  // Global reads lose the session's rows — a reset session must not leak into
+  // unkeyed "Recent Conversation" recalls — while other sessions stay served.
+  assert.deepEqual(
+    ring.read(start, now, undefined)?.map((e) => e.turnId),
+    ["b-one"]
+  );
+  // Scoped reads for the forgotten session refuse the ring and fall back to
+  // disk (null), even though hydration coverage still holds globally.
+  assert.equal(ring.read(start, now, "agent:a:main"), null);
+  assert.deepEqual(ring.read(start, now, "agent:b:main")?.map((e) => e.turnId), ["b-one"]);
+
+  // The next append re-covers the session starting at the new record: windows
+  // reaching before it still fall back, windows inside it are served.
+  ring.record(entry("agent:a:main", "a-three", now - 200));
+  assert.equal(ring.read(start, now, "agent:a:main"), null);
+  assert.deepEqual(
+    ring.read(now - 200, now, "agent:a:main")?.map((e) => e.turnId),
+    ["a-three"]
+  );
+  assert.deepEqual(
+    ring.read(start, now, undefined)?.map((e) => e.turnId),
+    ["b-one", "a-three"]
+  );
+});
+
+test("forgetSession on an unknown session is a no-op", () => {
+  const ring = new RecentTranscriptRing();
+  const start = 1_000;
+  ring.hydrate([entry("agent:a:main", "a-one", 1_500)], start);
+  ring.forgetSession("agent:never-seen:main");
+  ring.forgetSession("");
+  assert.deepEqual(ring.read(start, 2_000, undefined)?.map((e) => e.turnId), ["a-one"]);
+  assert.deepEqual(ring.read(start, 2_000, "agent:a:main")?.map((e) => e.turnId), ["a-one"]);
+});

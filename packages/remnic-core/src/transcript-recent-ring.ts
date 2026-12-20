@@ -92,6 +92,36 @@ export class RecentTranscriptRing {
     }
   }
 
+  /**
+   * Forget one session's turns without dropping the whole ring. A session
+   * reset rewrites or removes the session's transcript JSONL on disk, so the
+   * records it left in this process are no longer ground truth: serving them
+   * would leak pre-reset turns into every later recall (see
+   * clearBenchTranscriptSession). The session's records are removed from both
+   * rings — global reads after the reset must not return deleted turns — and
+   * the session joins `evictedSessionKeys` so scoped reads fall back to disk.
+   * A later append recreates the session ring with coverage starting at that
+   * new record, so pre-reset windows keep answering from disk.
+   */
+  forgetSession(sessionKey: string): void {
+    if (!sessionKey) return;
+    const sessionRing = this.sessions.get(sessionKey);
+    if (sessionRing === undefined && !this.global.some((record) => record.entry.sessionKey === sessionKey)
+      && !this.pendingRecords.some((record) => record.entry.sessionKey === sessionKey)) {
+      return;
+    }
+    if (sessionRing !== undefined) {
+      this.sessions.delete(sessionKey);
+      this.sessionCoverageStartMs.delete(sessionKey);
+      this.sessionEvictedMaxMs.delete(sessionKey);
+    }
+    const globalBefore = this.global.length;
+    this.global = this.global.filter((record) => record.entry.sessionKey !== sessionKey);
+    this.pendingRecords = this.pendingRecords.filter((record) => record.entry.sessionKey !== sessionKey);
+    this.hydratedEntryCount = Math.max(0, this.hydratedEntryCount - (globalBefore - this.global.length));
+    this.evictedSessionKeys.add(sessionKey);
+  }
+
   clear(): void {
     this.global = [];
     this.sessions.clear();

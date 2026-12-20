@@ -537,6 +537,14 @@ export class TranscriptManager {
     this.recentRing.clear();
   }
 
+  /** Drop one session's turns from the recent ring: a session reset rewrites or removes its
+   * transcript JSONL out-of-band, and a ring that keeps the old rows serves pre-reset turns
+   * into the next recall. Scoped reads for the session fall back to disk until a new append
+   * re-covers it. */
+  resetRecentRingSession(sessionKey: string): void {
+    this.recentRing.forgetSession(sessionKey);
+  }
+
   /**
    * Append a turn to the appropriate transcript file.
    * Files are stored hierarchically: transcripts/{channelType}/{channelId}.jsonl

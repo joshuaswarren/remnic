@@ -1559,6 +1559,7 @@ async function listTranscriptJsonlFiles(dir: string): Promise<string[]> {
 async function clearBenchTranscriptSession(
   memoryDir: string,
   sessionId: string,
+  transcript?: { resetRecentRingSession?(sessionKey: string): void },
 ): Promise<void> {
   const transcriptFiles = await listTranscriptJsonlFiles(path.join(memoryDir, "transcripts"));
   for (const filePath of transcriptFiles) {
@@ -1604,6 +1605,10 @@ async function clearBenchTranscriptSession(
     );
     await rename(tempPath, filePath);
   }
+  // The disk rewrite above bypasses TranscriptManager.append, so the process-local
+  // recent-turn ring still holds this session's pre-reset rows and would serve
+  // them into the next recall ("Recent Conversation" leaking across a reset).
+  transcript?.resetRecentRingSession?.(sessionId);
 }
 
 function resolveBenchChildPath(root: string, ...segments: string[]): string {
@@ -1813,7 +1818,7 @@ function createAdapterFactory(mode: "lightweight" | "direct") {
           );
           coreSessionMemoryIds.delete(sessionId);
           await Promise.all([
-            clearBenchTranscriptSession(cleanupTempDir, sessionId),
+            clearBenchTranscriptSession(cleanupTempDir, sessionId, cleanupOrchestrator?.transcript),
             clearBenchSummarySession(cleanupTempDir, sessionId),
           ]);
           sessionTurnCounters.delete(sessionId);
@@ -2760,7 +2765,7 @@ function createAdapterFactory(mode: "lightweight" | "direct") {
             );
             coreSessionMemoryIds.delete(normalizedSessionId);
             await withBenchPhaseAbort(
-              clearBenchTranscriptSession(state.tempDir, normalizedSessionId),
+              clearBenchTranscriptSession(state.tempDir, normalizedSessionId, state.orchestrator?.transcript),
               control,
               "reset",
               { waitForCompletionOnAbort: true },
