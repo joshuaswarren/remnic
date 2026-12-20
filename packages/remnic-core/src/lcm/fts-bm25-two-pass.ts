@@ -112,5 +112,8 @@ export function mergeTwoPassRankedResults<T extends FtsRankedHit>(
   return [...byKey.values()]
     .sort((a, b) => b.score - a.score || a.turn_index - b.turn_index)
     .slice(0, limit)
-    .map(({ score: _score, ...rest }) => rest as T);
+    .map(({ score: _score, ...rest }) => {
+      // SAFETY: `rest` is the original hit row with the ephemeral score field removed.
+      return rest as T;
+    });
 }

@@ -392,6 +392,7 @@ export class LcmArchive {
         sessionPrefix,
         (expansionQuery, passLimit) => {
           const expansionParams = [expansionQuery, ...params.slice(1, -1), passLimit];
+          // SAFETY: expansion reuses the first-pass SELECT shape on lcm_messages rows.
           return this.db.prepare(sql).all(...expansionParams) as typeof rows;
         },
       );
@@ -463,12 +464,14 @@ export class LcmArchive {
       params.push(limit);
     }
 
+    // SAFETY: the statement selects the FTS snippet row shape declared in FtsSnippetRow.
     return this.db.prepare(sql).all(...params) as FtsSnippetRow[];
   }
 
   private fetchMessageBodiesByIds(ids: readonly number[]): string[] {
     if (ids.length === 0) return [];
     const placeholders = ids.map(() => "?").join(", ");
+    // SAFETY: the statement selects only `id` and `content` from lcm_messages.
     const rows = this.db
       .prepare(`SELECT id, content FROM lcm_messages WHERE id IN (${placeholders})`)
       .all(...ids) as Array<{ id: number; content: string }>;
