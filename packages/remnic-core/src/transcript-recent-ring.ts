@@ -40,6 +40,7 @@ export class RecentTranscriptRing {
   private readonly maxSessionRings: number;
   private global: RingRecord[] = [];
   private sessions = new Map<string, RingRecord[]>();
+  private sessionCoverageStartMs = new Map<string, number>();
   private evictedSessionKeys = new Set<string>();
   private globalEvictedMaxMs = -Infinity;
   private sessionEvictedMaxMs = new Map<string, number>();
@@ -84,6 +85,7 @@ export class RecentTranscriptRing {
       loadedRaw.add(record.raw);
     }
     for (const record of records) this.storeRecord(record);
+    for (const key of this.sessions.keys()) this.sessionCoverageStartMs.set(key, coverageStartMs);
     this.hydratedEntryCount = this.global.length;
     for (const record of pending) {
       if (!loadedRaw.has(record.raw)) this.storeRecord(record);
@@ -93,6 +95,7 @@ export class RecentTranscriptRing {
   clear(): void {
     this.global = [];
     this.sessions.clear();
+    this.sessionCoverageStartMs.clear();
     this.evictedSessionKeys.clear();
     this.globalEvictedMaxMs = -Infinity;
     this.sessionEvictedMaxMs.clear();
@@ -123,10 +126,10 @@ export class RecentTranscriptRing {
     if (sessionKey && this.evictedSessionKeys.has(sessionKey)) return null;
 
     const records = sessionKey ? this.sessions.get(sessionKey) : this.global;
-    if (!records || records.length === 0) {
-      return this.hydratedEntryCount > 0 ? [] : null;
-    }
+    if (!records || records.length === 0) return null;
     if (sessionKey) {
+      const coverageStart = this.sessionCoverageStartMs.get(sessionKey);
+      if (coverageStart === undefined || startMs < coverageStart) return null;
       if ((this.sessionEvictedMaxMs.get(sessionKey) ?? Number.NEGATIVE_INFINITY) >= startMs) return null;
     } else if (this.globalEvictedMaxMs >= startMs) {
       return null;
@@ -167,18 +170,26 @@ export class RecentTranscriptRing {
     });
     const sessionKey = record.entry.sessionKey;
     if (!sessionKey) return;
-    if (this.evictedSessionKeys.has(sessionKey)) return;
     let sessionRing = this.sessions.get(sessionKey);
     if (!sessionRing) {
       if (this.sessions.size >= this.maxSessionRings) {
         const oldest = this.sessions.keys().next().value;
         if (oldest !== undefined) {
           this.sessions.delete(oldest);
+          this.sessionCoverageStartMs.delete(oldest);
+          this.sessionEvictedMaxMs.delete(oldest);
           this.evictedSessionKeys.add(oldest);
+          while (this.evictedSessionKeys.size > this.maxSessionRings * 4) {
+            const first = this.evictedSessionKeys.values().next().value;
+            if (first === undefined) break;
+            this.evictedSessionKeys.delete(first);
+          }
         }
       }
       sessionRing = [];
       this.sessions.set(sessionKey, sessionRing);
+      const wasEvicted = this.evictedSessionKeys.delete(sessionKey);
+      this.sessionCoverageStartMs.set(sessionKey, wasEvicted ? record.timestampMs : this.coverageStartMs);
     }
     this.push(sessionRing, record, this.maxSessionEntries, (evicted) => {
       const previous = this.sessionEvictedMaxMs.get(sessionKey) ?? Number.NEGATIVE_INFINITY;
