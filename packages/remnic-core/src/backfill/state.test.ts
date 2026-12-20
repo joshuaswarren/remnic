@@ -5,7 +5,10 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  acquireBackfillRunLock,
   BACKFILL_STATE_VERSION,
+  BackfillRunLockedError,
+  backfillRunLockPath,
   backfillStatePath,
   emptyBackfillState,
   loadBackfillState,
@@ -75,5 +78,94 @@ test("loadBackfillState fills defaults for a partial state file", async () => {
     await writeFile(statePath, JSON.stringify({ version: BACKFILL_STATE_VERSION }), "utf8");
     const loaded = await loadBackfillState(memoryDir);
     assert.deepEqual(loaded.state, emptyBackfillState());
+  });
+});
+
+test("acquireBackfillRunLock refuses a second concurrent acquisition and releases cleanly", async () => {
+  await withDir(async (memoryDir) => {
+    const first = await acquireBackfillRunLock(memoryDir);
+    await assert.rejects(
+      () => acquireBackfillRunLock(memoryDir),
+      (error: Error) => error instanceof BackfillRunLockedError && error.lockPid === process.pid,
+    );
+    await first.release();
+    const second = await acquireBackfillRunLock(memoryDir);
+    await second.release();
+  });
+});
+
+test("acquireBackfillRunLock reclaims a lock whose recorded pid is dead", async () => {
+  await withDir(async (memoryDir) => {
+    const lockPath = backfillRunLockPath(memoryDir);
+    await mkdir(path.dirname(lockPath), { recursive: true });
+    // A dead-but-plausible pid: scanning upward for a guaranteed-free pid is
+    // flaky, so use a pid space far above any real allocation (pid reuse is
+    // only a hazard on systems with >2^22 pids).
+    await writeFile(lockPath, JSON.stringify({ pid: 4_194_304, startedAt: "2026-01-01T00:00:00.000Z" }));
+    const lock = await acquireBackfillRunLock(memoryDir);
+    // SAFETY: the lock writer emits {pid, startedAt}; the assertion reads only pid.
+    const meta = JSON.parse(await readFile(lockPath, "utf8")) as { pid: number };
+    assert.equal(meta.pid, process.pid);
+    await lock.release();
+  });
+});
+
+test("acquireBackfillRunLock refuses a lock held by a live foreign pid", async () => {
+  await withDir(async (memoryDir) => {
+    const lockPath = backfillRunLockPath(memoryDir);
+    await mkdir(path.dirname(lockPath), { recursive: true });
+    // pid 1 is always alive (init/launchd) and never ours.
+    await writeFile(lockPath, JSON.stringify({ pid: 1, startedAt: "2026-01-01T00:00:00.000Z" }));
+    await assert.rejects(() => acquireBackfillRunLock(memoryDir), BackfillRunLockedError);
+  });
+});
+
+test("release does not delete a lock that was reclaimed and recreated", async () => {
+  await withDir(async (memoryDir) => {
+    const lockPath = backfillRunLockPath(memoryDir);
+    const first = await acquireBackfillRunLock(memoryDir);
+    // Simulate a foreign takeover: overwrite the file with another pid.
+    await writeFile(lockPath, JSON.stringify({ pid: 1, startedAt: "2026-01-01T00:00:00.000Z" }));
+    await first.release();
+    // SAFETY: the simulated takeover writes {pid, startedAt}; the assertion reads only pid.
+    const meta = JSON.parse(await readFile(lockPath, "utf8")) as { pid: number };
+    assert.equal(meta.pid, 1);
+  });
+});
+
+test("acquireBackfillRunLock refuses an unparseable fresh lock but a dead-pid stale one reclaims", async () => {
+  await withDir(async (memoryDir) => {
+    const lockPath = backfillRunLockPath(memoryDir);
+    await mkdir(path.dirname(lockPath), { recursive: true });
+    await writeFile(lockPath, "not json", "utf8");
+    await assert.rejects(
+      () => acquireBackfillRunLock(memoryDir),
+      (error: Error) => error instanceof BackfillRunLockedError && /unparseable/.test(error.message),
+    );
+    await rm(lockPath);
+    // A dead-pid lock reclaims immediately (no stale-age wait).
+    await writeFile(lockPath, JSON.stringify({ pid: 4_194_304 }));
+    const lock = await acquireBackfillRunLock(memoryDir);
+    await lock.release();
+  });
+});
+
+test("release never throws on an unreadable lock — left for stale reclaim", async () => {
+  await withDir(async (memoryDir) => {
+    const lockPath = backfillRunLockPath(memoryDir);
+    const lock = await acquireBackfillRunLock(memoryDir);
+    // Replace the lock with a directory: readFile fails with EISDIR on every
+    // fs and privilege level (chmod 0o000 is silently ignored under root),
+    // so readRunLockMeta rethrows and release must treat it as "not owned".
+    await rm(lockPath);
+    await mkdir(lockPath);
+    await lock.release();
+    // The unreadable path is left for the stale-lock reclaimer, not removed.
+    const lockIsDir = await readFile(lockPath).then(
+      () => false,
+      () => true,
+    );
+    assert.equal(lockIsDir, true);
+    await rm(lockPath, { recursive: true, force: true });
   });
 });

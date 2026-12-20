@@ -63,7 +63,9 @@ export type BackfillSkipReason =
   | "all-turns-already-sent"
   | "limit-reached"
   | "system-source"
-  | "reserved-session-id";
+  | "reserved-session-id"
+  | "seen-live"
+  | "date-window";
 
 export interface BackfillSessionPlan {
   source: BackfillSourceId;
