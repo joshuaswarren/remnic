@@ -30,6 +30,16 @@ export function turnFingerprint(turn: BackfillTurn): string {
 export interface PlanBackfillOptions {
   /** Maximum number of sessions to plan for this run (resumable via re-run). */
   limit?: number;
+  /** Only sessions started on or after this instant (ISO-8601 or epoch-parseable). */
+  since?: string;
+  /** Only sessions started before this instant — e.g. the provider-switch date. */
+  until?: string;
+}
+
+function parseInstant(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? undefined : ms;
 }
 
 export function planBackfill(
@@ -43,6 +53,13 @@ export function planBackfill(
   let turnsPlanned = 0;
   let turnsSkipped = 0;
   const limit = options.limit;
+  const sinceMs = parseInstant(options.since);
+  const untilMs = parseInstant(options.until);
+  // Live-lane watermark (transferred from hermes-backfill): sessions that
+  // started after the first import into this store ran with Remnic already
+  // active — a live ingest lane already saw them, so replaying them would
+  // double-send. `firstImportAt` is recorded by the replay on its first run.
+  const liveSinceMs = parseInstant(state.firstImportAt);
 
   const skip = (session: BackfillSession, reason: BackfillSkippedSession["reason"]): void => {
     skippedSessions.push({
@@ -54,6 +71,15 @@ export function planBackfill(
   };
 
   for (const session of sessions) {
+    const startedMs = parseInstant(session.startedAt);
+    if (
+      startedMs !== undefined &&
+      ((sinceMs !== undefined && startedMs < sinceMs) ||
+        (untilMs !== undefined && startedMs >= untilMs))
+    ) {
+      skip(session, "date-window");
+      continue;
+    }
     if (session.sourceKind !== undefined && session.sourceKind === "sidechain") {
       skip(session, "system-source");
       continue;
@@ -68,6 +94,10 @@ export function planBackfill(
       Object.hasOwn(importedForSource, session.sessionId)
     ) {
       skip(session, "already-imported");
+      continue;
+    }
+    if (liveSinceMs !== undefined && startedMs !== undefined && startedMs >= liveSinceMs) {
+      skip(session, "seen-live");
       continue;
     }
     if (session.turns.length === 0) {

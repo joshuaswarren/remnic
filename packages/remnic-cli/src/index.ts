@@ -13509,9 +13509,12 @@ Usage:
   remnic import-lossless-claw --src <path> [--dry-run] [--session-filter <id>]
     Migrate a lossless-claw LCM database into Remnic's LCM mode. Run
     'remnic import-lossless-claw --help' for full usage.
-  remnic backfill [--source <id>] [--dir <path>] [--limit <n>] [--dry-run] [--json]
+  remnic backfill [--source <id>] [--dir <path>] [--limit <n>]
+                  [--since <date>] [--until <date>] [--dry-run] [--json]
     Replay past session histories (Hermes/OpenClaw/Claude/Codex) into Remnic
     memory. Run 'remnic backfill --help' for full usage.
+  remnic backfill status [--dir <path>] [--json]
+    Show imported sessions, turns sent, the live watermark, and remaining work.
   remnic backfill check --questions <file> [--baseline] [--json]
     Score recall before/after a backfill over a multilingual question set.
   remnic capsule fork <archive> --target <dir> --fork-id <id>

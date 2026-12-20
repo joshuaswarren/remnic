@@ -11,16 +11,21 @@
  */
 
 import type { ImportTurn } from "../bulk-import/types.js";
-import { planBackfill } from "./plan.js";
+import { planBackfill, type PlanBackfillOptions } from "./plan.js";
 import { scoreBackfillRecall, baselineFromScore, computeRecallDelta, loadBackfillQuestions } from "./recall-check.js";
 import { executeBackfillPlan, type BackfillReplayReport } from "./replay.js";
 import { discoverBackfillSessions } from "./sources.js";
-import { loadBackfillState, saveBackfillState } from "./state.js";
+import {
+  acquireBackfillRunLock,
+  loadBackfillState,
+  saveBackfillState,
+} from "./state.js";
 import {
   BACKFILL_SOURCE_IDS,
   isBackfillSourceId,
   type BackfillPlan,
   type BackfillSourceId,
+  type BackfillState,
 } from "./types.js";
 
 export const BACKFILL_USAGE = `remnic backfill [options]
@@ -31,10 +36,18 @@ export const BACKFILL_USAGE = `remnic backfill [options]
                                separated; default: all)
   --dir <path>                 Scan this directory instead of the host default locations
   --limit <n>                  Import at most n sessions this run (re-run to resume)
+  --since <date>               Only sessions started on/after this date (e.g. 2026-01-15)
+  --until <date>               Only sessions started before this date — use with the
+                               provider-switch date to avoid re-importing sessions the
+                               current provider already saw live
   --include-system-sources     Also replay Hermes cron / subagent / delegate / batch sessions
   --dry-run                    Show what would be imported; changes nothing
   --json                       Machine-readable output
   --help                       Show this help
+
+remnic backfill status [--dir <path>] [--json]
+  Show what the backfill knows: sessions imported, turns sent, when the first
+  import started, and what a new run would still replay.
 
 remnic backfill check --questions <file> [--baseline] [--json]
   Score recall over a question set (a JSON array of {question, answer, language?})
@@ -44,6 +57,11 @@ remnic backfill check --questions <file> [--baseline] [--json]
   --baseline                   Record the current score as the before-import baseline
   --json                       Machine-readable output
   --help                       Show this help
+
+Only one backfill mutates state at a time: an import takes the run lock for
+its whole replay, and a \`check --baseline\` takes it for its write. A second
+mutator is refused, never queued — a crashed run's lock is reclaimed once its
+recorded pid is gone.
 `;
 
 export interface BackfillCliIo {
@@ -73,6 +91,8 @@ const IMPORT_VALUE_FLAGS = {
   "--source": true,
   "--dir": true,
   "--limit": true,
+  "--since": true,
+  "--until": true,
 } satisfies Record<string, true>;
 const CHECK_BOOLEAN_FLAGS = {
   "--json": true,
@@ -81,6 +101,12 @@ const CHECK_BOOLEAN_FLAGS = {
   "-h": true,
 } satisfies Record<string, true>;
 const CHECK_VALUE_FLAGS = { "--questions": true } satisfies Record<string, true>;
+const STATUS_BOOLEAN_FLAGS = {
+  "--json": true,
+  "--help": true,
+  "-h": true,
+} satisfies Record<string, true>;
+const STATUS_VALUE_FLAGS = { "--dir": true } satisfies Record<string, true>;
 
 interface ParsedBackfillFlags {
   booleanFlags: Set<string>;
@@ -159,6 +185,14 @@ function parseLimit(raw: string | undefined): number | undefined {
   return value;
 }
 
+function parseDateFlag(flag: string, raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  if (Number.isNaN(Date.parse(raw))) {
+    throw new Error(`${flag} must be a parseable date (got '${raw}' — e.g. 2026-01-15)`);
+  }
+  return raw;
+}
+
 function formatPercent(rate: number): string {
   return `${Math.round(rate * 100)}%`;
 }
@@ -214,6 +248,8 @@ async function runBackfillImportCommand(
   const sources = resolveBackfillSources(parsed.valueFlags.get("--source"));
   const dir = flagValue(parsed, "--dir");
   const limit = parseLimit(flagValue(parsed, "--limit"));
+  const since = parseDateFlag("--since", flagValue(parsed, "--since"));
+  const until = parseDateFlag("--until", flagValue(parsed, "--until"));
   const dryRun = parsed.booleanFlags.has("--dry-run");
   const json = parsed.booleanFlags.has("--json");
   const includeSystemSources = parsed.booleanFlags.has("--include-system-sources");
@@ -233,22 +269,31 @@ async function runBackfillImportCommand(
     deps.io.stderr(`backfill: skipped unreadable session file ${failure.path}: ${failure.error}\n`);
   }
 
-  const plan = planBackfill(discovered.sessions, state, limit === undefined ? {} : { limit });
+  const planOptions: PlanBackfillOptions = {};
+  if (limit !== undefined) planOptions.limit = limit;
+  if (since !== undefined) planOptions.since = since;
+  if (until !== undefined) planOptions.until = until;
+  const plan = planBackfill(discovered.sessions, state, planOptions);
 
   let replay: BackfillReplayReport | undefined;
   if (!dryRun) {
     if (deps.ingest === undefined) {
       throw new Error("this Remnic install cannot write memories — no orchestrator is available");
     }
-    const now = deps.now ?? (() => new Date());
-    replay = await executeBackfillPlan(plan, {
-      ingest: deps.ingest,
-      state,
-      persist: async (nextState) => {
-        await saveBackfillState(deps.memoryDir, nextState);
-      },
-      now,
-    });
+    const runLock = await acquireBackfillRunLock(deps.memoryDir);
+    try {
+      const now = deps.now ?? (() => new Date());
+      replay = await executeBackfillPlan(plan, {
+        ingest: deps.ingest,
+        state,
+        persist: async (nextState) => {
+          await saveBackfillState(deps.memoryDir, nextState);
+        },
+        now,
+      });
+    } finally {
+      await runLock.release();
+    }
   }
 
   if (json) {
@@ -263,6 +308,98 @@ async function runBackfillImportCommand(
     }
   }
   return replay !== undefined && replay.sessionsFailed > 0 ? 1 : 0;
+}
+
+async function runBackfillStatusCommand(
+  deps: BackfillCliDeps,
+  args: readonly string[],
+): Promise<number> {
+  const parsed = parseBackfillFlags(args, STATUS_BOOLEAN_FLAGS, STATUS_VALUE_FLAGS);
+  if (parsed.booleanFlags.has("--help") || parsed.booleanFlags.has("-h")) {
+    deps.io.stdout(BACKFILL_USAGE);
+    return 0;
+  }
+  if (parsed.positional.length > 0) {
+    throw new Error(`unexpected argument '${parsed.positional[0]}' — see \`remnic backfill --help\``);
+  }
+  const json = parsed.booleanFlags.has("--json");
+  const dir = flagValue(parsed, "--dir");
+
+  const loadedState = await loadBackfillState(deps.memoryDir);
+  if (loadedState.warning !== undefined) deps.io.stderr(`backfill: ${loadedState.warning}\n`);
+  const state = loadedState.state;
+
+  const discoveryOptions: Parameters<typeof discoverBackfillSessions>[0] = {
+    homeDir: deps.homeDir,
+    sources: [...BACKFILL_SOURCE_IDS],
+  };
+  if (dir !== undefined) discoveryOptions.dir = dir;
+  const discovered = await discoverBackfillSessions(discoveryOptions);
+  for (const failure of discovered.malformedSessionFiles) {
+    deps.io.stderr(`backfill: skipped unreadable session file ${failure.path}: ${failure.error}\n`);
+  }
+  const plan = planBackfill(discovered.sessions, state);
+
+  const importedBySource: Record<string, number> = {};
+  let importedTotal = 0;
+  let lastImportAt: string | undefined;
+  for (const [source, bucket] of Object.entries(state.importedSessions)) {
+    const stamps = Object.values(bucket);
+    importedBySource[source] = stamps.length;
+    importedTotal += stamps.length;
+    for (const stamp of stamps) {
+      if (lastImportAt === undefined || stamp > lastImportAt) lastImportAt = stamp;
+    }
+  }
+  const totals = plan.totals;
+  const skippedByReason: Record<string, number> = {};
+  for (const skipped of plan.skippedSessions) {
+    skippedByReason[skipped.reason] = (skippedByReason[skipped.reason] ?? 0) + 1;
+  }
+
+  if (json) {
+    deps.io.stdout(
+      `${JSON.stringify(
+        {
+          memoryDir: deps.memoryDir,
+          firstImportAt: state.firstImportAt ?? null,
+          lastImportAt: lastImportAt ?? null,
+          importedSessions: { total: importedTotal, bySource: importedBySource },
+          turnFingerprints: state.turnFingerprints.length,
+          recallBaselines: Object.keys(state.recallBaselines).length,
+          remaining: totals,
+          skippedByReason,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return 0;
+  }
+  deps.io.stdout(`backfill status — ${deps.memoryDir}\n`);
+  deps.io.stdout(
+    `  imported: ${importedTotal} session(s)` +
+      (importedTotal > 0 ? ` (${Object.entries(importedBySource).map(([k, v]) => `${k} ${v}`).join(", ")})` : "") +
+      `, ${state.turnFingerprints.length} turn fingerprint(s)\n`,
+  );
+  if (state.firstImportAt !== undefined) {
+    deps.io.stdout(
+      `  first import started ${state.firstImportAt}` +
+        (lastImportAt !== undefined ? `; last session marked ${lastImportAt}` : "") +
+        " — sessions that began after the first import ran live and are skipped\n",
+    );
+  } else {
+    deps.io.stdout("  no import yet — every replayable session is new\n");
+  }
+  deps.io.stdout(
+    `  remaining: ${totals.sessionsPlanned} session(s), ${totals.turnsPlanned} turn(s) ` +
+      `(${totals.sessionsScanned} scanned, ${totals.sessionsSkipped} skipped` +
+      (Object.keys(skippedByReason).length > 0
+        ? `: ${Object.entries(skippedByReason).map(([k, v]) => `${k} ${v}`).join(", ")}`
+        : "") +
+      ")\n",
+  );
+  return 0;
 }
 
 function renderLanguageTallies(
@@ -302,14 +439,23 @@ async function runBackfillCheckCommand(
   const recordBaseline = parsed.booleanFlags.has("--baseline");
   const questions = await loadBackfillQuestions(questionsPath);
   const score = await scoreBackfillRecall(questions, deps.recall);
-  const loadedState = await loadBackfillState(deps.memoryDir);
-  if (loadedState.warning !== undefined) deps.io.stderr(`backfill: ${loadedState.warning}\n`);
-  const state = loadedState.state;
   const nowIso = (deps.now ?? (() => new Date()))().toISOString();
 
   if (recordBaseline) {
-    state.recallBaselines[score.questionsHash] = baselineFromScore(score, nowIso);
-    await saveBackfillState(deps.memoryDir, state);
+    // The baseline write mutates the same whole-file state an import owns —
+    // take the run lock and load inside it so the merge never clobbers marks
+    // an in-progress replay just made.
+    const runLock = await acquireBackfillRunLock(deps.memoryDir);
+    let state: BackfillState;
+    try {
+      const loadedState = await loadBackfillState(deps.memoryDir);
+      if (loadedState.warning !== undefined) deps.io.stderr(`backfill: ${loadedState.warning}\n`);
+      state = loadedState.state;
+      state.recallBaselines[score.questionsHash] = baselineFromScore(score, nowIso);
+      await saveBackfillState(deps.memoryDir, state);
+    } finally {
+      await runLock.release();
+    }
     if (json) {
       deps.io.stdout(
         `${JSON.stringify(
@@ -328,7 +474,9 @@ async function runBackfillCheckCommand(
     return 0;
   }
 
-  const baseline = state.recallBaselines[score.questionsHash];
+  const loadedState = await loadBackfillState(deps.memoryDir);
+  if (loadedState.warning !== undefined) deps.io.stderr(`backfill: ${loadedState.warning}\n`);
+  const baseline = loadedState.state.recallBaselines[score.questionsHash];
   const report = computeRecallDelta(score.questionsHash, baseline, score);
   if (json) {
     deps.io.stdout(`${JSON.stringify(report, null, 2)}\n`);
@@ -372,6 +520,7 @@ export async function runBackfillCliCommand(
       return 0;
     }
     if (command === "check") return await runBackfillCheckCommand(deps, rest);
+    if (command === "status") return await runBackfillStatusCommand(deps, rest);
     if (command.startsWith("--")) return await runBackfillImportCommand(deps, args);
     throw new Error(`unknown subcommand '${command}' — see \`remnic backfill --help\``);
   } catch (error) {
