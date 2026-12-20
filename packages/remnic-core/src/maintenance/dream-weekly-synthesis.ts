@@ -8,6 +8,7 @@ import { mkdir } from "node:fs/promises";
 
 import { isoWeekId } from "../compounding/iso-week.js";
 import { readAllEdges, type GraphEdge } from "../graph.js";
+import type { GraphConstructionCapabilitySet } from "../capabilities.js";
 import { writeFileAtomically } from "./atomic-file.js";
 
 export type DreamGraphNode = {
@@ -30,6 +31,15 @@ export type CrossDomainMissingLink = {
 };
 
 const DEFAULT_MIN_SHARED_NEIGHBORS = 2;
+
+const DEFAULT_DREAM_GRAPH_CAPS: Pick<
+  GraphConstructionCapabilitySet,
+  "entityGraph" | "timeGraph" | "causalGraph"
+> = {
+  entityGraph: true,
+  timeGraph: true,
+  causalGraph: true,
+};
 
 function buildAdjacency(edges: readonly DreamGraphUndirectedEdge[]): Map<string, Set<string>> {
   const adj = new Map<string, Set<string>>();
@@ -146,10 +156,14 @@ export function weeklyDreamSynthesisReportPath(memoryDir: string, weekId: string
  */
 export async function runWeeklyDreamMissingLinkSynthesis(
   memoryDir: string,
-  options: { weekId?: string; minSharedNeighbors?: number } = {},
+  options: {
+    weekId?: string;
+    minSharedNeighbors?: number;
+    graphCaps?: Pick<GraphConstructionCapabilitySet, "entityGraph" | "timeGraph" | "causalGraph">;
+  } = {},
 ): Promise<{ weekId: string; missingLinks: CrossDomainMissingLink[]; reportPath: string | null }> {
   const weekId = options.weekId ?? isoWeekId(new Date());
-  const edgesRaw = await readAllEdges(memoryDir);
+  const edgesRaw = await readAllEdges(memoryDir, options.graphCaps ?? DEFAULT_DREAM_GRAPH_CAPS);
   const undirected = graphEdgesToUndirected(edgesRaw);
   const nodes = collectNodeIds(undirected);
   const missingLinks = detectCrossDomainMissingLinks(
