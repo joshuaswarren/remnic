@@ -149,7 +149,7 @@ export class TranscriptManager {
     await mkdir(this.transcriptsDir, { recursive: true });
     await mkdir(this.stateDir, { recursive: true });
     await mkdir(this.toolUsageDir, { recursive: true });
-    await hydrateRecentRing(this.recentRing, (s, e, skip) => this.readRange(s, e, undefined, skip));
+    await hydrateRecentRing(this.recentRing, (s, e, skip, onRaw, onError) => this.readRange(s, e, undefined, skip, onRaw, onError));
     log.info("transcript manager initialized");
   }
 
@@ -614,7 +614,7 @@ export class TranscriptManager {
    * readRecent's inclusive-of-now behavior is handled by readRecent itself
    * extending its end, not by relaxing this bound.
    */
-  async readRange(startTime: string, endTime: string, sessionKey?: string, skipFilesDatedBefore?: string): Promise<TranscriptEntry[]> {
+  async readRange(startTime: string, endTime: string, sessionKey?: string, skipFilesDatedBefore?: string, onRawLine?: (entry: TranscriptEntry, rawLine: string) => void, onScanError?: () => void): Promise<TranscriptEntry[]> {
     const start = new Date(startTime);
     const end = new Date(endTime);
     const entries: TranscriptEntry[] = [];
@@ -652,6 +652,7 @@ export class TranscriptManager {
                 if (!sessionKey || entry.sessionKey === sessionKey) {
                   if (keepRawLine && !keepRawLine(line)) continue;
                   entries.push(entry);
+                  onRawLine?.(entry, line);
                 }
               }
             } catch {
@@ -661,6 +662,7 @@ export class TranscriptManager {
           }
         } catch {
           // File doesn't exist or is unreadable - skip
+          onScanError?.();
         }
       }
 
@@ -670,6 +672,7 @@ export class TranscriptManager {
       log.debug(`read ${entries.length} transcript entries from ${transcriptFiles.length} file(s)`);
       return entries;
     } catch (err) {
+      onScanError?.();
       log.error("failed to read transcript range:", err);
       return [];
     }

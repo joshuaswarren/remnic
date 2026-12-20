@@ -4,6 +4,7 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const DEFAULT_MAX_GLOBAL_ENTRIES = 10_000;
 const DEFAULT_MAX_SESSION_ENTRIES = 2_000;
+const DEFAULT_MAX_SESSION_RINGS = 256;
 export const RECENT_RING_HYDRATION_HOURS = 72;
 
 interface RingRecord {
@@ -15,6 +16,7 @@ interface RingRecord {
 interface RingOptions {
   maxGlobalEntries?: number;
   maxSessionEntries?: number;
+  maxSessionRings?: number;
 }
 
 /**
@@ -35,67 +37,77 @@ interface RingOptions {
 export class RecentTranscriptRing {
   private readonly maxGlobalEntries: number;
   private readonly maxSessionEntries: number;
+  private readonly maxSessionRings: number;
   private global: RingRecord[] = [];
   private sessions = new Map<string, RingRecord[]>();
-  private globalEvictedMaxMs = Number.NEGATIVE_INFINITY;
+  private evictedSessionKeys = new Set<string>();
+  private globalEvictedMaxMs = -Infinity;
   private sessionEvictedMaxMs = new Map<string, number>();
-  private coverageStartMs = Number.NEGATIVE_INFINITY;
+  private coverageStartMs = -Infinity;
   private hydrated = false;
   private hydratedEntryCount = 0;
+  private hydrating = false;
+  private pendingRecords: RingRecord[] = [];
 
   constructor(options: RingOptions = {}) {
     this.maxGlobalEntries = options.maxGlobalEntries ?? DEFAULT_MAX_GLOBAL_ENTRIES;
     this.maxSessionEntries = options.maxSessionEntries ?? DEFAULT_MAX_SESSION_ENTRIES;
+    this.maxSessionRings = options.maxSessionRings ?? DEFAULT_MAX_SESSION_RINGS;
     if (!Number.isInteger(this.maxGlobalEntries) || this.maxGlobalEntries < 1) {
       throw new RangeError("maxGlobalEntries must be a positive integer");
     }
     if (!Number.isInteger(this.maxSessionEntries) || this.maxSessionEntries < 1) {
       throw new RangeError("maxSessionEntries must be a positive integer");
     }
+    if (!Number.isInteger(this.maxSessionRings) || this.maxSessionRings < 1) {
+      throw new RangeError("maxSessionRings must be a positive integer");
+    }
   }
 
-  hydrate(entries: TranscriptEntry[], coverageStartMs: number): void {
+  hydrate(entries: TranscriptEntry[], coverageStartMs: number, rawByEntry?: WeakMap<TranscriptEntry, string>): void {
     this.clear();
     this.coverageStartMs = coverageStartMs;
     this.hydrated = true;
+    this.hydrating = true;
+    const loadedRaw = new Set<string>();
+    const records: RingRecord[] = [];
     for (const entry of entries) {
-      this.record(entry, JSON.stringify(entry));
+      const record = this.makeRecord(entry, rawByEntry?.get(entry));
+      if (!record) continue;
+      records.push(record);
+      loadedRaw.add(record.raw);
     }
+    for (const record of records) this.storeRecord(record);
     this.hydratedEntryCount = this.global.length;
+    this.hydrating = false;
+    const pending = this.pendingRecords;
+    this.pendingRecords = [];
+    for (const record of pending) {
+      if (!loadedRaw.has(record.raw)) this.storeRecord(record);
+    }
   }
 
   clear(): void {
     this.global = [];
     this.sessions.clear();
-    this.globalEvictedMaxMs = Number.NEGATIVE_INFINITY;
+    this.evictedSessionKeys.clear();
+    this.globalEvictedMaxMs = -Infinity;
     this.sessionEvictedMaxMs.clear();
-    this.coverageStartMs = Number.NEGATIVE_INFINITY;
+    this.coverageStartMs = -Infinity;
     this.hydrated = false;
     this.hydratedEntryCount = 0;
+    this.hydrating = false;
+    this.pendingRecords = [];
   }
 
   record(entry: TranscriptEntry, rawLine?: string): void {
-    const timestampMs = new Date(entry.timestamp).getTime();
-    if (!Number.isFinite(timestampMs)) return;
-    const record: RingRecord = {
-      entry,
-      raw: rawLine ?? JSON.stringify(entry),
-      timestampMs,
-    };
-    this.push(this.global, record, this.maxGlobalEntries, (evicted) => {
-      if (evicted.timestampMs > this.globalEvictedMaxMs) this.globalEvictedMaxMs = evicted.timestampMs;
-    });
-    if (entry.sessionKey.length > 0) {
-      let sessionRing = this.sessions.get(entry.sessionKey);
-      if (!sessionRing) {
-        sessionRing = [];
-        this.sessions.set(entry.sessionKey, sessionRing);
-      }
-      this.push(sessionRing, record, this.maxSessionEntries, (evicted) => {
-        const previous = this.sessionEvictedMaxMs.get(entry.sessionKey) ?? Number.NEGATIVE_INFINITY;
-        if (evicted.timestampMs > previous) this.sessionEvictedMaxMs.set(entry.sessionKey, evicted.timestampMs);
-      });
+    const record = this.makeRecord(entry, rawLine);
+    if (!record) return;
+    if (this.hydrating) {
+      this.pendingRecords.push(record);
+      return;
     }
+    this.storeRecord(record);
   }
 
   /**
@@ -105,6 +117,7 @@ export class RecentTranscriptRing {
   read(startMs: number, endMs: number, sessionKey?: string, maxEntries?: number): TranscriptEntry[] | null {
     if (!this.hydrated || !Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
     if (startMs < this.coverageStartMs) return null;
+    if (sessionKey && this.evictedSessionKeys.has(sessionKey)) return null;
 
     const records = sessionKey ? this.sessions.get(sessionKey) : this.global;
     if (!records || records.length === 0) {
@@ -139,6 +152,37 @@ export class RecentTranscriptRing {
     return entries;
   }
 
+  private makeRecord(entry: TranscriptEntry, rawLine?: string): RingRecord | null {
+    const timestampMs = new Date(entry.timestamp).getTime();
+    if (!Number.isFinite(timestampMs)) return null;
+    return { entry, raw: rawLine ?? JSON.stringify(entry), timestampMs };
+  }
+
+  private storeRecord(record: RingRecord): void {
+    this.push(this.global, record, this.maxGlobalEntries, (evicted) => {
+      if (evicted.timestampMs > this.globalEvictedMaxMs) this.globalEvictedMaxMs = evicted.timestampMs;
+    });
+    const sessionKey = record.entry.sessionKey;
+    if (!sessionKey) return;
+    if (this.evictedSessionKeys.has(sessionKey)) return;
+    let sessionRing = this.sessions.get(sessionKey);
+    if (!sessionRing) {
+      if (this.sessions.size >= this.maxSessionRings) {
+        const oldest = this.sessions.keys().next().value;
+        if (oldest !== undefined) {
+          this.sessions.delete(oldest);
+          this.evictedSessionKeys.add(oldest);
+        }
+      }
+      sessionRing = [];
+      this.sessions.set(sessionKey, sessionRing);
+    }
+    this.push(sessionRing, record, this.maxSessionEntries, (evicted) => {
+      const previous = this.sessionEvictedMaxMs.get(sessionKey) ?? Number.NEGATIVE_INFINITY;
+      if (evicted.timestampMs > previous) this.sessionEvictedMaxMs.set(sessionKey, evicted.timestampMs);
+    });
+  }
+
   private push(target: RingRecord[], record: RingRecord, max: number, onEvict: (record: RingRecord) => void): void {
     if (target.length >= max) {
       const evicted = target.shift();
@@ -156,14 +200,37 @@ export interface RecentReadFallback {
 
 export async function hydrateRecentRing(
   ring: RecentTranscriptRing,
-  readRange: (startTime: string, endTime: string, skipFilesDatedBefore?: string) => Promise<TranscriptEntry[]>,
+  readRange: (
+    startTime: string,
+    endTime: string,
+    skipFilesDatedBefore?: string,
+    onRawLine?: (entry: TranscriptEntry, rawLine: string) => void,
+    onScanError?: () => void
+  ) => Promise<TranscriptEntry[]>,
   now: Date = new Date()
 ): Promise<void> {
-  const end = new Date(now.getTime() + 1);
   const start = new Date(now.getTime() - RECENT_RING_HYDRATION_HOURS * HOUR_MS);
+  const end = new Date(8_640_000_000_000_000);
   const skipBefore = new Date(start.getTime() - DAY_MS).toISOString().slice(0, 10);
-  const entries = await readRange(start.toISOString(), end.toISOString(), skipBefore).catch(() => []);
-  ring.hydrate(entries, start.getTime());
+  let complete = true;
+  const rawByEntry = new WeakMap<TranscriptEntry, string>();
+  const entries = await readRange(
+    start.toISOString(),
+    end.toISOString(),
+    skipBefore,
+    (entry, rawLine) => rawByEntry.set(entry, rawLine),
+    () => {
+      complete = false;
+    }
+  ).catch(() => {
+    complete = false;
+    return [];
+  });
+  if (!complete) {
+    ring.clear();
+    return;
+  }
+  ring.hydrate(entries, start.getTime(), rawByEntry);
 }
 
 export async function readRecentViaRing(
