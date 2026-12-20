@@ -3190,6 +3190,16 @@
       "remnic-source": "./src/types.ts",
       "import": "./dist/types.js"
     },
+    "./types-watchdog": {
+      "types": "./dist/types-watchdog.d.ts",
+      "remnic-source": "./src/types-watchdog.ts",
+      "import": "./dist/types-watchdog.js"
+    },
+    "./types-watchdog.js": {
+      "types": "./dist/types-watchdog.d.ts",
+      "remnic-source": "./src/types-watchdog.ts",
+      "import": "./dist/types-watchdog.js"
+    },
     "./user-message-cleaning": {
       "types": "./dist/user-message-cleaning.d.ts",
       "remnic-source": "./src/user-message-cleaning.ts",
@@ -3289,6 +3299,16 @@
       "types": "./dist/whitespace.d.ts",
       "remnic-source": "./src/whitespace.ts",
       "import": "./dist/whitespace.js"
+    },
+    "./watchdog": {
+      "types": "./dist/watchdog.d.ts",
+      "remnic-source": "./src/watchdog.ts",
+      "import": "./dist/watchdog.js"
+    },
+    "./watchdog.js": {
+      "types": "./dist/watchdog.d.ts",
+      "remnic-source": "./src/watchdog.ts",
+      "import": "./dist/watchdog.js"
     },
     "./work-product-ledger": {
       "types": "./dist/work-product-ledger.d.ts",

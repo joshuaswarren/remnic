@@ -13,6 +13,8 @@ import {
 } from "./capabilities.js";
 import type { Orchestrator } from "./orchestrator.js";
 import { EngramAccessInputError } from "./access-service.js";
+import { runStandingWatchdogScan, upsertStandingWatchdogRuleForStorage } from "./watchdog.js";
+import type { WatchdogRuleUpsertInput, WatchdogRuleUpsertResult, WatchdogScanResult } from "./types-watchdog.js";
 
 export interface AccessIdentityContinuitySurfaceDeps {
   readonly orchestrator: Orchestrator;
@@ -184,6 +186,48 @@ export class AccessIdentityContinuitySurface {
     });
     if (!reviewed) return { reviewed: false, reason: `Continuity loop not found: ${id}` };
     return { reviewed: true, loop: reviewed };
+  }
+
+  /**
+   * Standing Obligation & Staleness Watchdog. Same config gate as the
+   * continuity family: `identityContinuityEnabled: false` makes every
+   * operation a typed `{enabled:false}` refusal and performs zero file IO.
+   */
+  async watchdogScan(request: { namespace?: string; principal?: string }): Promise<WatchdogScanResult> {
+    if (!resolveIdentityContinuityCapabilities(this.deps.orchestrator.config).identityContinuity) {
+      return { enabled: false, reason: "Identity continuity is disabled. Enable `identityContinuityEnabled: true`." };
+    }
+    const resolvedNs = this.deps.resolveReadableNamespace(request.namespace, request.principal);
+    const storage = await this.deps.orchestrator.getStorage(resolvedNs);
+    const report = await runStandingWatchdogScan(storage);
+    return { enabled: true, report };
+  }
+
+  async watchdogRuleAddOrUpdate(request: {
+    id: string;
+    kind: "mtime" | "growth";
+    target: string;
+    maxAgeHours: number;
+    note?: string;
+    status?: "active" | "paused" | "retired";
+    namespace?: string;
+    principal?: string;
+  }): Promise<WatchdogRuleUpsertResult> {
+    if (!resolveIdentityContinuityCapabilities(this.deps.orchestrator.config).identityContinuity) {
+      return { enabled: false, reason: "Identity continuity is disabled. Enable `identityContinuityEnabled: true`." };
+    }
+    const resolvedNs = this.deps.writableNamespaceFor(request.namespace, undefined, request.principal);
+    const storage = await this.deps.orchestrator.getStorage(resolvedNs);
+    const input: WatchdogRuleUpsertInput = {
+      id: request.id?.trim() ?? "",
+      kind: request.kind,
+      target: request.target?.trim() ?? "",
+      maxAgeHours: request.maxAgeHours,
+      note: request.note?.trim() || undefined,
+      status: request.status,
+    };
+    const rule = await upsertStandingWatchdogRuleForStorage(storage, input);
+    return { enabled: true, saved: true, rule };
   }
 
   async identityAnchorGet(request: {

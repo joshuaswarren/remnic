@@ -96,6 +96,8 @@
       "shared_context_write_output",
       "shared_feedback_record",
       "shared_priorities_append",
+      "watchdog_rule_upsert",
+      "watchdog_scan",
       "work_board",
       "work_project",
       "work_task"
