@@ -522,11 +522,9 @@ export class RecallInternalCoordinator {
     });
 
     if (recallMode === "no_recall") {
-      const intentSnapshot = buildIntentDebugSnapshot();
-      // Detached (#3867): the write rides the background drain, never the response.
       this.deps.trackRecallBackgroundWrite(this.deps.recordLastIntentSnapshotForNamespace({
         namespace: selfNamespace,
-        snapshot: intentSnapshot,
+        snapshot: buildIntentDebugSnapshot(),
       }), "intent snapshot");
       // Clean up workspace selection before early return to prevent Map leaks.
       const earlySessionKey = sessionKey ?? "default";
@@ -4752,10 +4750,8 @@ export class RecallInternalCoordinator {
         graphDecisionReason = graphSnapshotReason;
       }
       const persistedGraphSnapshotStatus = graphSnapshotStatus;
-      // Snapshot writes are detached (#3867): the step records the kickoff;
-      // the write rides the background drain destroy() awaits.
-      await phase2Timer.step("GraphSnapshot", async () => {
-        this.deps.trackRecallBackgroundWrite(this.deps.recordLastGraphRecallSnapshot({
+      await phase2Timer.step("GraphSnapshot", async () => this.deps.trackRecallBackgroundWrite(
+        this.deps.recordLastGraphRecallSnapshot({
           storage: profileStorage,
           prompt: retrievalQuery,
           recallMode,
@@ -4769,17 +4765,15 @@ export class RecallInternalCoordinator {
           seedResults: graphSnapshotSeedResults,
           finalResults: graphSnapshotFinalResults,
           shadowComparison: graphSnapshotShadowComparison,
-        }), "graph recall snapshot");
-      });
+        }), "graph recall snapshot"));
     } else {
       phase2Timer.skipped("GraphSnapshot");
     }
-    await phase2Timer.step("IntentSnapshot", async () => {
-      this.deps.trackRecallBackgroundWrite(this.deps.recordLastIntentSnapshot({
+    await phase2Timer.step("IntentSnapshot", async () => this.deps.trackRecallBackgroundWrite(
+      this.deps.recordLastIntentSnapshot({
         storage: profileStorage,
         snapshot: buildIntentDebugSnapshot(),
-      }), "intent snapshot");
-    });
+      }), "intent snapshot"));
     // 2.5. Compression guideline recall section (v8.11 Task 5)
     const compressionEnabled = this.deps.isRecallSectionEnabled(
       "compression-guidelines",

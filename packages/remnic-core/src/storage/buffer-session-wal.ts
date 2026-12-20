@@ -468,7 +468,13 @@ export class BufferSessionWal {
         imported = true;
       }
     }
-    if (imported) await this.retireSessionFiles();
+    // Retire leftover session files whenever their content is durable —
+    // rows for unclaimed keys, drain claims for claimed ones. Gating on
+    // `imported` alone misses the crash-after-putRow and rollback cases
+    // (every key already had a row), which would re-read the same files
+    // on every load.
+    const leftovers = await this.sessionFileNames();
+    if (imported || leftovers.length > 0) await this.retireSessionFiles(leftovers);
     const out: NonNullable<BufferState["entries"]> = Object.create(null);
     for (const [key, entry] of entries) out[key] = entry;
     const def = entries.get("default");
@@ -481,19 +487,23 @@ export class BufferSessionWal {
     };
   }
 
-  /** Delete retired per-session files after a successful import — `*.json`
-   *  under `state/buffer/` only; the drain/ subdirectory (claims) is never
-   *  touched. */
-  private async retireSessionFiles(): Promise<void> {
-    let names: string[];
+  /** Names of `*.json` files directly under `state/buffer/` — the drain/
+   *  subdirectory (claims) is a directory and never matches. */
+  private async sessionFileNames(): Promise<string[]> {
     try {
-      names = (await readdir(this.dir, { withFileTypes: true }))
+      return (await readdir(this.dir, { withFileTypes: true }))
         .filter((d) => d.isFile() && d.name.endsWith(".json"))
         .map((d) => d.name);
     } catch (err) {
-      if (err instanceof Error && isMissing(err)) return;
+      if (err instanceof Error && isMissing(err)) return [];
       throw err;
     }
+  }
+
+  /** Delete retired per-session files after a successful import — `*.json`
+   *  under `state/buffer/` only; the drain/ subdirectory (claims) is never
+   *  touched. */
+  private async retireSessionFiles(names: string[]): Promise<void> {
     for (const name of names) {
       try {
         await unlink(path.join(this.dir, name));

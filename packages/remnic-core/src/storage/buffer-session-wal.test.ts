@@ -176,6 +176,38 @@ test("leftover session files fold into rows once and are retired", async () => {
   }
 });
 
+test("stale session files retire even when every key already has a row", async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-stale-"));
+  try {
+    const files = new BufferSessionFiles(stateDir, io);
+    await files.save("pi:stale", entry([turn("file-version", "pi:stale")]));
+
+    const wal = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    // A row already exists (crash after putRow but before retire, or a
+    // rollback): the fold imports nothing, yet the files must still retire.
+    await wal.save("pi:stale", entry([turn("row-version", "pi:stale")]));
+    await files.save("pi:stale", entry([turn("file-version", "pi:stale")]));
+
+    const loaded = await wal.load();
+    assert.equal(
+      loaded.entries?.["pi:stale"]?.turns[0]?.content,
+      "row-version",
+      "the row must win over the stale file",
+    );
+    assert.deepEqual(
+      jsonFilesUnder(path.join(stateDir, "buffer")),
+      [],
+      "leftover files must retire even when nothing was imported",
+    );
+
+    // A second load must not re-read them either.
+    await wal.load();
+    assert.deepEqual(jsonFilesUnder(path.join(stateDir, "buffer")), []);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 test("claim stages row content into a durable claim before retiring the row", async () => {
   const { wal, stateDir, bufferDir, cleanup } = newWal();
   try {
