@@ -435,7 +435,7 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 | `recallDirectAnswerImportanceFloor` | `0.7` | Minimum calibrated importance score required for direct-answer eligibility. Set to `0` to disable the gate. `verificationState: "user_confirmed"` bypasses this check. |
 | `recallDirectAnswerAmbiguityMargin` | `0.15` | If the second-best candidate scores within this ratio of the top, direct-answer defers to the hybrid tier. |
 | `recallDirectAnswerEligibleTaxonomyBuckets` | `["decisions","principles","conventions","runbooks","entities"]` | Taxonomy category IDs eligible for direct-answer routing. Set to `[]` to disable the gate without unsetting `enabled`. |
-| `recallStateViews` | `false` | Opt in to state-aware recall views (issue #1952). On change-intent queries ("when did", "used to", "switched", "changed" and conjugations), recall admits a superseded memory when its successor is also in the candidate set, labels rows `current`/`historical`/`transition`, and renders historical rows with a `[superseded <date> by <id>]` prefix. A superseded row never renders without its successor. Exact `false`/`0`/`"false"` disable; non-change queries and the disabled flag keep output byte-identical. The MCP `recall` tool also accepts a per-call `stateView` boolean that ORs with this flag. #2859 pair semantics: pairs reconcile before the user cap/MMR (orphan removal never underfills; a predecessor admitted with its successor counts as ONE evidence packet toward the cap), reverse chains derive from the successor `supersedes` back-pointer, chain identities are namespace-qualified (identical ids across namespaces never cross-anchor), and asOf labels use the temporal validity boundary (`invalidAt`, `supersededAt` only as legacy fallback), not the write-time stamp. |
+| `recallStateViews` | `true` | State-aware recall views (issue #1952; enabled by default). On change-intent queries ("when did", "used to", "switched", "changed" and conjugations), recall admits a superseded memory when its successor is also in the candidate set, labels rows `current`/`historical`/`transition`, and renders historical rows with a `[superseded <date> by <id>]` prefix. A superseded row never renders without its successor. Set `false` to disable in OpenClaw config (the core parser also accepts `0` and `"false"`); non-change queries and the disabled flag keep output byte-identical. The MCP `recall` tool also accepts a per-call `stateView` boolean that ORs with this flag. #2859 pair semantics: pairs reconcile before the user cap/MMR (orphan removal never underfills; a predecessor admitted with its successor counts as ONE evidence packet toward the cap), reverse chains derive from the successor `supersedes` back-pointer, chain identities are namespace-qualified (identical ids across namespaces never cross-anchor), and asOf labels use the temporal validity boundary (`invalidAt`, `supersededAt` only as legacy fallback), not the write-time stamp. |
 | `recallStandingBlock` | `false` | Opt in to the prefix-cache-stable standing memory block (issue #2971/#3089): a byte-stable index over pinned/high-value memories injected before per-turn recall so the LLM prefix cache can stay warm. The builder refuses clock/date/counter content at build time. Exact `false`/`0`/`"false"` disable. Default false keeps recall output byte-identical. Namespaced, historical (`asOf`), and zero-budget recalls omit the block. |
 | `standingBlockFreshDays` | `14` | Days a memory stays in the standing block's full-text fresh band (counted from its last content change) before it compresses to a short recognition hook. |
 | `standingBlockMaxChars` | `2048` | Hard character budget for the standing memory block. Pinned lines that cannot fit refuse the build rather than truncate. |
@@ -1130,7 +1130,7 @@ See [advanced-retrieval.md](advanced-retrieval.md) for guidance.
 | `rerankTimeoutMs` | `8000` | Rerank timeout (ms) |
 | `rerankCacheEnabled` | `true` | Cache reranks in-memory |
 | `rerankCacheTtlMs` | `3600000` | Rerank cache TTL (ms) |
-| `feedbackEnabled` | `false` | Enable `memory_feedback` tool and ranking bias |
+| `feedbackEnabled` | `true` | Enable `memory_feedback` tool and ranking bias |
 | `negativeExamplesEnabled` | `false` | Track and penalize not-useful recalls |
 | `recencyWeight` | `0.2` | Recency weight in retrieval ranking (0–1) |
 | `boostAccessCount` | `true` | Boost frequently accessed memories in ranking |
@@ -1212,10 +1212,10 @@ FAISS notes:
 | `verifiedRecallEnabled` | `false` | Inject prompt-relevant memory boxes only when their cited source memories verify as non-archived episodes |
 | `semanticRulePromotionEnabled` | `false` | Enable deterministic promotion of explicit `IF ... THEN ...` rules from verified episodic memories via `openclaw engram semantic-rule-promote` |
 | `semanticRuleVerificationEnabled` | `false` | Verify promoted semantic rules against their cited source episodes at recall time and inject a dedicated `Verified Rules` section via `openclaw engram semantic-rule-verify` |
-| `creationMemoryEnabled` | `false` | Enable the creation-memory foundation, including the typed work-product ledger and its operator-facing write/status commands |
+| `creationMemoryEnabled` | `true` | Enable the creation-memory foundation, including the typed work-product ledger and its operator-facing write/status commands |
 | `memoryUtilityLearningEnabled` | `false` | Enable typed utility-learning telemetry storage, the offline learner commands `openclaw engram utility-status`, `openclaw engram utility-record`, `openclaw engram utility-learning-status`, and `openclaw engram utility-learn`, plus runtime loading of the persisted learner snapshot |
 | `promotionByOutcomeEnabled` | `false` | Apply bounded learned utility weights to ranking heuristics and tier-migration thresholds when a learner snapshot is available |
-| `commitmentLedgerEnabled` | `false` | Enable the explicit commitment ledger for promises, follow-ups, deadlines, and unfinished obligations |
+| `commitmentLedgerEnabled` | `true` | Enable the explicit commitment ledger for promises, follow-ups, deadlines, and unfinished obligations |
 | `commitmentLifecycleEnabled` | `false` | Enable commitment lifecycle transitions, stale tracking, and resolved-entry cleanup for the commitment ledger |
 | `commitmentStaleDays` | `14` | Days before an open commitment without a due date is considered stale in lifecycle status |
 | `commitmentLedgerDir` | `{memoryDir}/state/commitment-ledger` | Root directory for commitment ledger entries |
@@ -2235,7 +2235,7 @@ value matches the shipped default.
 | `rerankTimeoutMs` | `8000` | `8000` |
 | `rerankCacheEnabled` | `true` | `true` |
 | `rerankCacheTtlMs` | `3600000` | `3600000` |
-| `feedbackEnabled` | `false` | `false` until operators are actively curating recall quality |
+| `feedbackEnabled` | `true` | `true` |
 | `negativeExamplesEnabled` | `false` | `false` until operators are actively curating negative examples |
 | `negativeExamplesPenaltyPerHit` | `0.05` | `0.05` |
 | `negativeExamplesPenaltyCap` | `0.25` | `0.25` |
@@ -2398,10 +2398,10 @@ value matches the shipped default.
 | `verifiedRecallEnabled` | `false` | `false` |
 | `semanticRulePromotionEnabled` | `false` | `false` |
 | `semanticRuleVerificationEnabled` | `false` | `false` |
-| `creationMemoryEnabled` | `false` | `false` |
+| `creationMemoryEnabled` | `true` | `true` |
 | `memoryUtilityLearningEnabled` | `false` | `false` |
 | `promotionByOutcomeEnabled` | `false` | `false` |
-| `commitmentLedgerEnabled` | `false` | `false` |
+| `commitmentLedgerEnabled` | `true` | `true` |
 | `commitmentLifecycleEnabled` | `false` | `false` |
 | `commitmentStaleDays` | `14` | `14` |
 | `commitmentLedgerDir` | `~/.openclaw/workspace/memory/local/state/commitment-ledger` | `~/.openclaw/workspace/memory/local/state/commitment-ledger` |

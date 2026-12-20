@@ -602,7 +602,7 @@
       "boxTopicShiftThreshold": {
         "type": "number",
         "default": 0.35,
-        "description": "Jaccard overlap threshold below which a topic shift seals the current box (0–1)."
+        "description": "Jaccard overlap threshold below which a topic shift seals the current box (0\u20131)."
       },
       "briefing": {
         "type": "object",
@@ -695,7 +695,7 @@
         "type": "integer",
         "default": 256,
         "minimum": 1,
-        "description": "Max tasks the extraction queue may hold before new non-front enqueues are refused (#10689); concurrency bounds workers, this bounds depth. Refused tasks settle like a stopped queue — only extraction is shed."
+        "description": "Max tasks the extraction queue may hold before new non-front enqueues are refused (#10689); concurrency bounds workers, this bounds depth. Refused tasks settle like a stopped queue \u2014 only extraction is shed."
       },
       "bufferSaveDebounceMs": {
         "type": "integer",
@@ -1199,7 +1199,7 @@
       },
       "commitmentLedgerEnabled": {
         "type": "boolean",
-        "default": false,
+        "default": true,
         "description": "Enable the explicit commitment ledger for promises, follow-ups, deadlines, and unfinished obligations."
       },
       "commitmentLifecycleEnabled": {
@@ -1532,8 +1532,8 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false,
-            "description": "Enable the nightly contradiction scan cron (disabled by default per rule 48)"
+            "default": true,
+            "description": "Enable the nightly contradiction scan cron (enabled by default; set false to disable)"
           },
           "similarityFloor": {
             "type": "number",
@@ -1824,7 +1824,7 @@
           "queue",
           "auto"
         ],
-        "default": "off",
+        "default": "auto",
         "description": "Passive correction capture: off, queue, or guarded auto-apply. Invalid values reject."
       },
       "correction": {
@@ -1869,7 +1869,7 @@
               "queue",
               "auto"
             ],
-            "description": "Implicit capture mode. Default off."
+            "description": "Implicit capture mode. Inherits correctionCaptureMode (default auto); set off to disable."
           },
           "confidenceFloor": {
             "type": "number",
@@ -1922,7 +1922,7 @@
       },
       "creationMemoryEnabled": {
         "type": "boolean",
-        "default": false,
+        "default": true,
         "description": "Enable creation-memory foundations, including the work-product ledger for explicit outputs agents create."
       },
       "cronConversationRecallMode": {
@@ -2651,7 +2651,7 @@
       },
       "feedbackEnabled": {
         "type": "boolean",
-        "default": false,
+        "default": true,
         "description": "Enable feedback capture tool for memory relevance (thumbs up/down)."
       },
       "fileHygiene": {
@@ -3418,7 +3418,7 @@
       "lifecyclePolicyEnabled": {
         "type": "boolean",
         "default": true,
-        "description": "Enable the lifecycle policy engine (hot↔cold tier migration, value scoring, decay). Default true since #686 - flipping enables the year-2 retention story by default. Set to false to opt out."
+        "description": "Enable the lifecycle policy engine (hot\u2194cold tier migration, value scoring, decay). Default true since #686 - flipping enables the year-2 retention story by default. Set to false to opt out."
       },
       "lifecyclePromoteHeatThreshold": {
         "type": "number",
@@ -4600,7 +4600,10 @@
           },
           "scoringMode": {
             "type": "string",
-            "enum": ["baseline", "ttc"],
+            "enum": [
+              "baseline",
+              "ttc"
+            ],
             "default": "baseline",
             "description": "Final ranking: seed scores only (baseline) or training-free TTC multi-hop fusion (ttc)."
           },
@@ -5232,7 +5235,7 @@
       },
       "recallStateViews": {
         "type": "boolean",
-        "default": false,
+        "default": true,
         "description": "State-aware recall views: change-intent queries surface superseded memories as labeled history when the successor is recalled"
       },
       "recallStandingBlock": {
@@ -5339,7 +5342,7 @@
         "minimum": 0,
         "maximum": 1,
         "default": 0.55,
-        "description": "Minimum query↔memory token-overlap ratio for direct-answer eligibility. Set to 0 to disable the gate."
+        "description": "Minimum query\u2194memory token-overlap ratio for direct-answer eligibility. Set to 0 to disable the gate."
       },
       "recallDisclosureEscalation": {
         "type": "string",
@@ -6500,7 +6503,7 @@
       "traceWeaverOverlapThreshold": {
         "type": "number",
         "default": 0.4,
-        "description": "Minimum Jaccard topic overlap to assign the same traceId (0–1)."
+        "description": "Minimum Jaccard topic overlap to assign the same traceId (0\u20131)."
       },
       "transcriptEnabled": {
         "type": "boolean",
@@ -6550,12 +6553,12 @@
       "trustScoreMaxMultiplier": {
         "type": "number",
         "default": 1.25,
-        "description": "Upper bound of the trust multiplier mapping [0,1] → [minMultiplier, maxMultiplier]."
+        "description": "Upper bound of the trust multiplier mapping [0,1] \u2192 [minMultiplier, maxMultiplier]."
       },
       "trustScoreMinMultiplier": {
         "type": "number",
         "default": 0.5,
-        "description": "Lower bound of the trust multiplier mapping [0,1] → [minMultiplier, maxMultiplier]."
+        "description": "Lower bound of the trust multiplier mapping [0,1] \u2192 [minMultiplier, maxMultiplier]."
       },
       "trustScoreQuarantine": {
         "type": "boolean",
