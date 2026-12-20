@@ -10,12 +10,12 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendFile, mkdtemp, readFile, rm, mkdir, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdtemp, readFile, rm, mkdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import { StorageManager } from "../storage.js";
-import { getCorpusMembershipVersion } from "../projected-path-cache.js";
+import { bumpCorpusMembershipVersion, getCorpusMembershipVersion } from "../projected-path-cache.js";
 import { resetStaticCaches } from "./harness.js";
 
 test("cache-coherence: write via instance A, read via fresh instance B → B sees the write", async () => {
@@ -903,6 +903,85 @@ test("offline sync creates and deletes move corpus membership; content writes do
     const afterDelete = getCorpusMembershipVersion(dir);
     await storage.deleteOfflineSyncFile(hotPath);
     assert.equal(getCorpusMembershipVersion(dir), afterDelete, "deleting an absent path is not a membership change");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("offline sync overwrites that change the frontmatter id move corpus membership", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-offline-membership-rekey-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const hotPath = path.join(dir, "facts", "offline-membership-rekey.md");
+    const body = (id: string, content: string) =>
+      Buffer.from(["---", `id: ${id}`, "category: fact", "---", content].join("\n"));
+
+    await storage.writeOfflineSyncFile(hotPath, body("offline-rekey-a", "create"));
+    const afterCreate = getCorpusMembershipVersion(dir);
+    await storage.writeOfflineSyncFile(hotPath, body("offline-rekey-a", "same id edit"));
+    assert.equal(getCorpusMembershipVersion(dir), afterCreate, "a same-id overwrite is not a membership change");
+
+    await storage.writeOfflineSyncFile(hotPath, body("offline-rekey-b", "buffered re-key"));
+    assert.equal(getCorpusMembershipVersion(dir), afterCreate + 1, "a buffered re-key overwrite is a membership change");
+
+    const afterBufferedRekey = getCorpusMembershipVersion(dir);
+    await storage.writeOfflineSyncFile(hotPath, body("offline-rekey-b", "same id after re-key"));
+    assert.equal(getCorpusMembershipVersion(dir), afterBufferedRekey, "a same-id edit after a re-key stays neutral");
+
+    const chunkedRekey = body("offline-rekey-c", "chunked re-key");
+    await storage.writeOfflineSyncFileChunks(hotPath, (async function* () {
+      yield chunkedRekey.subarray(0, 21);
+      yield chunkedRekey.subarray(21);
+    })());
+    assert.equal(getCorpusMembershipVersion(dir), afterBufferedRekey + 1, "a chunked re-key overwrite is a membership change");
+
+    const afterChunkedRekey = getCorpusMembershipVersion(dir);
+    const chunkedSameId = body("offline-rekey-c", "chunked same id edit");
+    await storage.writeOfflineSyncFileChunks(hotPath, (async function* () {
+      yield chunkedSameId;
+    })());
+    assert.equal(getCorpusMembershipVersion(dir), afterChunkedRekey, "a chunked same-id overwrite is not a membership change");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("corpus membership keeps failed sentinel appends visible while the sentinel stays stat-able", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-membership-readonly-"));
+  try {
+    resetStaticCaches();
+    const sentinel = path.join(dir, "state", ".corpus-membership-version.log");
+    await mkdir(path.dirname(sentinel), { recursive: true });
+    await writeFile(sentinel, "x");
+    const before = getCorpusMembershipVersion(dir);
+    assert.equal(before, 1);
+
+    // chmod is a no-op for root and on Windows: only assert the failed-append
+    // path where the filesystem actually enforces the read-only mode.
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    await chmod(sentinel, 0o444);
+    t.after(async () => {
+      await chmod(sentinel, 0o644).catch(() => {});
+    });
+
+    bumpCorpusMembershipVersion(dir);
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      before + 1,
+      "a failed append still moves the observed membership version",
+    );
+
+    await chmod(sentinel, 0o644);
+    bumpCorpusMembershipVersion(dir);
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      before + 2,
+      "the failed append stays counted after a later append succeeds",
+    );
   } finally {
     resetStaticCaches();
     await rm(dir, { recursive: true, force: true });

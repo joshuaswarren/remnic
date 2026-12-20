@@ -315,3 +315,72 @@ test("an offline-sync create bumps membership so a cached harmonic miss resolves
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+function offlineSyncBody(id: string, content: string): Buffer {
+  return Buffer.from(
+    `---\nid: ${id}\ncategory: fact\ncreated: 2000-01-01T00:00:00.000Z\nupdated: 2000-01-01T00:00:00.000Z\n` +
+    `source: test\nconfidence: 0.8\nconfidenceTier: implied\ntags: []\n---\n\n${content}\n`,
+  );
+}
+
+test("an offline-sync overwrite that re-keys the frontmatter id resolves a primed harmonic miss", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-harmonic-offline-rekey-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const dir = path.join(memoryDir, "facts", "2000-01-01");
+    await mkdir(dir, { recursive: true });
+    const target = path.join(dir, "rekey-file.md");
+    await storage.writeOfflineSyncFile(target, offlineSyncBody("rekey-original", "Original body."));
+
+    const nowMs = Date.now();
+    const options = {
+      storage,
+      rootReal: await realpath(memoryDir),
+      rebuiltAt: new Date(nowMs).toISOString(),
+      nowMs,
+      sourceMemoryIds: ["rekeyed-id"],
+    };
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0, "prime the negative for rekeyed-id");
+
+    await storage.writeOfflineSyncFile(target, offlineSyncBody("rekeyed-id", "Rekeyed body."));
+
+    const found = await readUnresolvedHarmonicSources(options);
+    assert.equal(found.get("rekeyed-id")?.frontmatter.id, "rekeyed-id");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a chunked offline-sync overwrite that re-keys the frontmatter id resolves a primed harmonic miss", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-harmonic-offline-chunk-rekey-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const dir = path.join(memoryDir, "facts", "2000-01-01");
+    await mkdir(dir, { recursive: true });
+    const target = path.join(dir, "chunk-rekey-file.md");
+    await storage.writeOfflineSyncFile(target, offlineSyncBody("chunk-rekey-original", "Original chunked body."));
+
+    const nowMs = Date.now();
+    const options = {
+      storage,
+      rootReal: await realpath(memoryDir),
+      rebuiltAt: new Date(nowMs).toISOString(),
+      nowMs,
+      sourceMemoryIds: ["chunk-rekeyed-id"],
+    };
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0, "prime the negative for chunk-rekeyed-id");
+
+    const rekeyed = offlineSyncBody("chunk-rekeyed-id", "Rekeyed chunked body.");
+    await storage.writeOfflineSyncFileChunks(target, (async function* () {
+      yield rekeyed.subarray(0, 24);
+      yield rekeyed.subarray(24);
+    })());
+
+    const found = await readUnresolvedHarmonicSources(options);
+    assert.equal(found.get("chunk-rekeyed-id")?.frontmatter.id, "chunk-rekeyed-id");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});

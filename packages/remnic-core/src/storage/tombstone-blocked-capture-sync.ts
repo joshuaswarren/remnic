@@ -738,11 +738,23 @@ export abstract class TombstoneBlockedCaptureIndexHost {
               log.warn(`storage.offlineSyncFile committed write marker failed: ${err}`);
             }
           }
-          // A write that creates a corpus file (none before) or a delete that removes
-          // one changes membership; a content overwrite leaves the path set alone.
-          const membershipChanged = membershipMutation === "delete"
-            ? current !== null && changed !== false
-            : current === null;
+          // A write that creates a corpus file (none before), a durable overwrite
+          // that re-keys its frontmatter id (a cached negative for the new id goes
+          // stale), or a delete that removes one changes membership; a same-id
+          // content overwrite leaves the path set alone.
+          let membershipChanged: boolean;
+          if (membershipMutation === "delete") {
+            membershipChanged = current !== null && changed !== false;
+          } else if (current === null) {
+            membershipChanged = true;
+          } else if (changed === false) {
+            membershipChanged = false;
+          } else {
+            // Buffered callers pass the parsed `after`; chunked writes stream the
+            // body without parsing it, so read the durable record back for its id.
+            const written = after ?? (await this.readMemoryByPath(target));
+            membershipChanged = written !== null && written.frontmatter.id !== current.frontmatter.id;
+          }
           await this.invalidateAfterOfflineSyncMutation(
             target,
             marker,

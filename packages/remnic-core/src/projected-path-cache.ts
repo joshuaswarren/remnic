@@ -17,12 +17,18 @@ import path from "node:path";
 
 const CORPUS_MEMBERSHIP_VERSION_SENTINEL = ".corpus-membership-version.log";
 const fallbackVersionByDir = new Map<string, number>();
+// Appends that failed (e.g. a read-only sentinel) must still invalidate cached
+// misses. They are counted here and added to the stat size so a stat-able but
+// unwritable sentinel cannot hide them, and they stay counted after a later
+// append succeeds so the version never goes backwards.
+const failedAppendCountByDir = new Map<string, number>();
 
 export function getCorpusMembershipVersion(memoryDir: string): number {
+  const failedAppends = failedAppendCountByDir.get(memoryDir) ?? 0;
   try {
-    return statSync(path.join(memoryDir, "state", CORPUS_MEMBERSHIP_VERSION_SENTINEL)).size;
+    return statSync(path.join(memoryDir, "state", CORPUS_MEMBERSHIP_VERSION_SENTINEL)).size + failedAppends;
   } catch {
-    return fallbackVersionByDir.get(memoryDir) ?? 0;
+    return (fallbackVersionByDir.get(memoryDir) ?? 0) + failedAppends;
   }
 }
 
@@ -33,6 +39,6 @@ export function bumpCorpusMembershipVersion(memoryDir: string): void {
     appendFileSync(filePath, "x");
     fallbackVersionByDir.set(memoryDir, statSync(filePath).size);
   } catch {
-    fallbackVersionByDir.set(memoryDir, (fallbackVersionByDir.get(memoryDir) ?? 0) + 1);
+    failedAppendCountByDir.set(memoryDir, (failedAppendCountByDir.get(memoryDir) ?? 0) + 1);
   }
 }
