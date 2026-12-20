@@ -11,7 +11,7 @@ import {
   appendFile,
   open,
 } from "node:fs/promises";
-import { appendFileSync, createReadStream, mkdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { computeLegacyContentHash, normalizeContent } from "./content-hash.js";
 import { parseDriftProvenance, serializeDriftProvenance } from "./preferences/drift-types.js";
@@ -5378,6 +5378,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
 
     const fileContent = `${serializeFrontmatter(this.withOkfType(updated))}\n\n${memory.content}\n`;
+    const existedBeforeWrite = existsSync(memory.path); // absent file + same id = restored path
     await this.writeTombstoneBlockedFrontmatter(memory, fileContent, updated, async () => {
       this.invalidateAllMemoriesCache();
       // Rebuild the blocked index from the post-write cold-tier cache.
@@ -5385,9 +5386,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         this.invalidateColdMemoriesCache();
       }
     });
-    // A frontmatter ID re-key changes which IDs a corpus path resolves to, so
-    // cached harmonic-source misses for the new ID must not stay valid.
-    if (updated.id !== memory.frontmatter.id) bumpCorpusMembershipVersion(this.baseDir);
+    // A re-key, or a write restoring a deleted path, changes which IDs resolve where.
+    if (updated.id !== memory.frontmatter.id || !existedBeforeWrite) bumpCorpusMembershipVersion(this.baseDir);
     const rawMergedRef = typeof patch.entityRef === "string" ? patch.entityRef : memory.frontmatter.entityRef;
     if (refIds && typeof rawMergedRef === "string") {
       await this.entityRefRepair.repair(memory.path, updated, rawMergedRef, refIds, memory.content, {
@@ -6895,7 +6895,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         }
         // Keep the version-keyed hot-memories cache coherent with the new chunk
         // file (issue #1902) — same single-file patch path writeMemory uses.
-        await this.patchHotMemoriesCache({ addedPath: filePath }, "memory-create");
+        await this.patchHotMemoriesCache({ addedPath: filePath }, priorChunk ? "memory-mutate" : "memory-create");
         log.debug(`wrote chunk ${id} (${chunkIndex + 1}/${chunkTotal}) to ${filePath}`);
       }
     );

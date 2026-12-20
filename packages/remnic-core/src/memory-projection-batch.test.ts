@@ -119,6 +119,14 @@ test("the census memo sees uncheckpointed WAL commits from an open writer", asyn
     const originalPath = path.resolve(memoryDir, state.pathRel);
 
     const writer = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+    let opens = 0;
+    // SAFETY: the callback passes through to openBetterSqlite3 with the same
+    // `(file, options)` call shape the readonly seam holds; the cast only bridges
+    // the seam's parameter typing and restore() puts the previous opener back.
+    const restore = __setProjectionReadonlyOpenerForTest(((dbPath: string, options: never) => {
+      opens += 1;
+      return openBetterSqlite3(dbPath, options);
+    }) as never);
     try {
       assert.equal(writer.pragma("journal_mode = WAL", { simple: true }), "wal");
       writer.pragma("wal_autocheckpoint = 0");
@@ -137,12 +145,17 @@ test("the census memo sees uncheckpointed WAL commits from an open writer", asyn
       };
       assert.equal(visible.path_rel, movedRel);
 
-      // Before any checkpoint or close: the memo must revalidate from the WAL
-      // sidecar stats and re-read the committed census.
+      // Before any checkpoint or close: WAL databases bypass the census memo (sidecar
+      // stats are not a commit token), so this read re-reads the committed census.
       const after = readProjectedMemoryPaths(memoryDir);
       assert.equal(after?.has(path.resolve(memoryDir, movedRel)), true);
       assert.equal(after?.has(originalPath), false);
+      // No change since the last read: a memoized database would answer without an
+      // open, but WAL census reads always come from the database.
+      assert.equal(readProjectedMemoryPaths(memoryDir)?.has(path.resolve(memoryDir, movedRel)), true);
+      assert.equal(opens, 3, "WAL reads open the database; the census memo stays off");
     } finally {
+      restore();
       writer.close();
     }
   } finally {

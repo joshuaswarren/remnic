@@ -26,10 +26,24 @@ const failedAppendCountByDir = new Map<string, number>();
 export function getCorpusMembershipVersion(memoryDir: string): number {
   const failedAppends = failedAppendCountByDir.get(memoryDir) ?? 0;
   try {
-    return statSync(path.join(memoryDir, "state", CORPUS_MEMBERSHIP_VERSION_SENTINEL)).size + failedAppends;
+    const size = statSync(path.join(memoryDir, "state", CORPUS_MEMBERSHIP_VERSION_SENTINEL)).size;
+    // Remember what this process observed so a later stat error (EACCES/EIO on an
+    // existing sentinel) falls back to the last observed size, not to zero.
+    fallbackVersionByDir.set(memoryDir, Math.max(size, fallbackVersionByDir.get(memoryDir) ?? 0));
+    return size + failedAppends;
   } catch {
     return (fallbackVersionByDir.get(memoryDir) ?? 0) + failedAppends;
   }
+}
+
+/**
+ * Cache key for the membership version. A process whose sentinel appends failed
+ * carries a process-local increment no peer can see; the `local:` prefix keeps
+ * that epoch from colliding with the durable disk version a peer may publish.
+ */
+export function getCorpusMembershipVersionKey(memoryDir: string): string {
+  const version = getCorpusMembershipVersion(memoryDir);
+  return (failedAppendCountByDir.get(memoryDir) ?? 0) > 0 ? `local:${version}` : String(version);
 }
 
 export function bumpCorpusMembershipVersion(memoryDir: string): void {
@@ -37,7 +51,8 @@ export function bumpCorpusMembershipVersion(memoryDir: string): void {
   try {
     mkdirSync(path.dirname(filePath), { recursive: true });
     appendFileSync(filePath, "x");
-    fallbackVersionByDir.set(memoryDir, statSync(filePath).size);
+    const size = statSync(filePath).size;
+    fallbackVersionByDir.set(memoryDir, Math.max(size, fallbackVersionByDir.get(memoryDir) ?? 0));
   } catch {
     failedAppendCountByDir.set(memoryDir, (failedAppendCountByDir.get(memoryDir) ?? 0) + 1);
   }

@@ -90,35 +90,29 @@ const PROJECTED_PATH_CENSUS_MAX_ENTRIES = 8;
 type ProjectedPathCensusEntry = { signature: string; paths: Set<string> };
 const projectedPathCensuses = new Map<string, ProjectedPathCensusEntry>();
 
-function projectionFileSignature(filePath: string): string {
+function projectionCensusSignature(dbPath: string): string | null {
   try {
-    const stat = statSync(filePath);
+    const stat = statSync(dbPath);
     return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   } catch {
-    return "-";
+    return null;
   }
-}
-
-function projectionCensusSignature(dbPath: string): string | null {
-  const main = projectionFileSignature(dbPath);
-  if (main === "-") return null;
-  // WAL: a writer with auto-checkpoint disabled commits into `-wal` while the
-  // main file's stat stays unchanged, so the sidecars are part of the signature.
-  return `${main}|${projectionFileSignature(`${dbPath}-wal`)}|${projectionFileSignature(`${dbPath}-shm`)}`;
 }
 
 /**
  * Path-only census used to avoid parsing already-projected files during a fallback lookup.
  *
  * The census is memoized per projection database file and revalidated with `stat` of
- * the database file plus its `-wal`/`-shm` sidecars (a WAL-mode writer with
- * auto-checkpoint off commits into `-wal` while the main file's stat stays unchanged).
- * The harmonic graph rebuilds after every memory write (the corpus version bump),
- * while `memory_current` only changes when the projection is rebuilt or a path row is
- * repaired — so without the memo a write storm re-opened SQLite and scanned every row
- * (hundreds of ms on a 100k+ corpus) synchronously on the main thread for each graph
- * build. The signature is taken before the scan, so a projection write that lands
- * mid-scan cannot be vouched for by the entry that scan produces.
+ * the database file. The harmonic graph rebuilds after every memory write (the corpus
+ * version bump), while `memory_current` only changes when the projection is rebuilt or
+ * a path row is repaired — so without the memo a write storm re-opened SQLite and
+ * scanned every row (hundreds of ms on a 100k+ corpus) synchronously on the main
+ * thread for each graph build. The signature is taken before the scan, so a projection
+ * write that lands mid-scan cannot be vouched for by the entry that scan produces.
+ *
+ * WAL databases are never memoized: a writer publishes the `-wal`/`-shm` sidecar stats
+ * before the commit is visible through the WAL-index, so no file stamp is a commit
+ * token and a cached census could be stale. They re-read on every call instead.
  *
  * The returned set is shared memo state: callers must only read it.
  */
@@ -143,6 +137,10 @@ export function readProjectedMemoryPaths(memoryDir: string): Set<string> | null 
     for (const row of db.prepare("SELECT path_rel FROM memory_current").iterate()) {
       const relative = isRecord(row) ? row.path_rel : undefined;
       if (typeof relative === "string") paths.add(path.resolve(memoryDir, relative));
+    }
+    if (db.pragma("journal_mode", { simple: true }) === "wal") {
+      projectedPathCensuses.delete(dbPath);
+      return paths;
     }
     projectedPathCensuses.set(dbPath, { signature, paths });
     while (projectedPathCensuses.size > PROJECTED_PATH_CENSUS_MAX_ENTRIES) {

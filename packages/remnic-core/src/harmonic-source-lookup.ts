@@ -8,7 +8,7 @@ import { readProjectedMemoryPaths } from "./memory-projection-batch.js";
 import { SecureStoreLockedError } from "./secure-store/secure-fs.js";
 import { isPathInsideStorageRoot, isSafeLegacyPathSegment } from "./storage-paths.js";
 import { isRecord } from "./store-contract.js";
-import { getCorpusMembershipVersion } from "./projected-path-cache.js";
+import { getCorpusMembershipVersionKey } from "./projected-path-cache.js";
 import type { StorageManager } from "./storage.js";
 import type { MemoryFile } from "./types.js";
 import { RECALL_FALLBACK_DIRS } from "./utils/category-dir.js";
@@ -80,7 +80,7 @@ export async function readUnresolvedHarmonicSources(options: {
   // graph build after a write re-walked the corpus (and re-ran the expensive
   // projected-path census). Only an added/removed/moved file can turn a cached
   // miss into a hit, and that is what the membership sentinel tracks.
-  const corpusVersion = String(getCorpusMembershipVersion(storage.dir));
+  const corpusVersion = getCorpusMembershipVersionKey(storage.dir);
   const stateDir = path.join(storage.dir, "state");
   const cachePath = path.join(stateDir, "harmonic-source-paths.json");
   const stateReal = await realpath(stateDir).catch(() => null);
@@ -135,7 +135,7 @@ export async function readUnresolvedHarmonicSources(options: {
   }
   throwIfAborted(abortSignal, "harmonic retrieval aborted");
   // A concurrent membership change must not publish absence for a different epoch.
-  if (String(getCorpusMembershipVersion(storage.dir)) === corpusVersion) {
+  if (getCorpusMembershipVersionKey(storage.dir) === corpusVersion) {
     try {
       await mkdir(stateDir, { recursive: true });
       if (isPathInsideStorageRoot(rootReal, await realpath(stateDir))) {

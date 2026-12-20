@@ -1,4 +1,5 @@
 import { createHash, randomUUID, type Hash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -10,6 +11,7 @@ import { withRawEntityPageMutation } from "./entity-canonical-id-lock.js";
 import { readMaybeEncryptedFileFromChunks, writeMaybeEncryptedFileFromChunks } from "../secure-store/secure-fs.js";
 import * as archiveMutation from "../archive-mutation-version.js";
 import { bumpCorpusMembershipVersion } from "../projected-path-cache.js";
+import { RECALL_FALLBACK_DIRS } from "../utils/category-dir.js";
 import { invalidationCommitFingerprint, isSemanticFrontmatterChange } from "./deletion-revision-store.js";
 import { CasRevisionHost } from "./cas-revision-host.js";
 import type { CasRevisionTransaction } from "./cas-revision-store.js";
@@ -190,6 +192,14 @@ export function parseTombstoneBlockedOfflineSyncMemory(
     frontmatter: normalizeFrontmatterForPath(parsed.frontmatter, toMemoryPathRel(memoryDir, filePath), parsed.content),
     content: parsed.content,
   };
+}
+
+/** Corpus paths whose file set the corpus-membership sentinel tracks (mirrors harmonic-source-lookup). */
+function isCorpusMembershipPath(memoryDir: string, filePath: string): boolean {
+  const relative = path.relative(memoryDir, filePath);
+  if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) return false;
+  const [dir] = relative.split(path.sep);
+  return dir === "cold" || RECALL_FALLBACK_DIRS.includes(dir);
 }
 
 export abstract class TombstoneBlockedCaptureIndexHost {
@@ -726,6 +736,9 @@ export abstract class TombstoneBlockedCaptureIndexHost {
         const affectsBlockedIndex =
           coordinate || this.isTombstoneBlockedMemory(current) || this.isTombstoneBlockedMemory(after);
         const marker = affectsBlockedIndex ? await this.getTombstoneBlockedCaptureIndex().prepareWrite() : undefined;
+        // readMemoryByPath also returns null for an existing file it could not parse;
+        // existsSync separates a brand-new corpus path from a parse failure.
+        const existedBeforeWrite = current !== null || existsSync(target);
         let durable = false;
         try {
           const changed = await write();
@@ -738,22 +751,29 @@ export abstract class TombstoneBlockedCaptureIndexHost {
               log.warn(`storage.offlineSyncFile committed write marker failed: ${err}`);
             }
           }
-          // A write that creates a corpus file (none before), a durable overwrite
-          // that re-keys its frontmatter id (a cached negative for the new id goes
-          // stale), or a delete that removes one changes membership; a same-id
-          // content overwrite leaves the path set alone.
-          let membershipChanged: boolean;
-          if (membershipMutation === "delete") {
-            membershipChanged = current !== null && changed !== false;
-          } else if (current === null) {
-            membershipChanged = true;
-          } else if (changed === false) {
-            membershipChanged = false;
-          } else {
-            // Buffered callers pass the parsed `after`; chunked writes stream the
-            // body without parsing it, so read the durable record back for its id.
-            const written = after ?? (await this.readMemoryByPath(target));
-            membershipChanged = written !== null && written.frontmatter.id !== current.frontmatter.id;
+          // Only corpus paths affect corpus membership. A write that makes a corpus
+          // file appear, a durable overwrite that re-keys its frontmatter id (a cached
+          // negative for the new id goes stale), or a delete that removes one changes
+          // membership; same-id content overwrites and non-corpus paths stay neutral.
+          let membershipChanged = false;
+          if (isCorpusMembershipPath(this.tombstoneBlockedCaptureIndexOptions().memoryDir, target)) {
+            if (membershipMutation === "delete") {
+              membershipChanged = current !== null && changed !== false;
+            } else if (current === null) {
+              // An existing file that could not be parsed is not a new corpus file.
+              membershipChanged = changed !== false && (!existedBeforeWrite || after !== null);
+            } else if (changed !== false) {
+              // Buffered callers pass the parsed `after`; chunked writes stream the
+              // body without parsing it, so read the durable record back for its id.
+              try {
+                const written = after ?? (await this.readMemoryByPath(target));
+                membershipChanged = written !== null && written.frontmatter.id !== current.frontmatter.id;
+              } catch (readbackError) {
+                // The write already landed; an unknown re-key must not skip invalidation.
+                membershipChanged = true;
+                log.warn(`storage.offlineSyncFile membership readback failed: ${readbackError}`);
+              }
+            }
           }
           await this.invalidateAfterOfflineSyncMutation(
             target,
