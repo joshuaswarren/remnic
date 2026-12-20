@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -154,12 +154,18 @@ test("release never throws on an unreadable lock — left for stale reclaim", as
   await withDir(async (memoryDir) => {
     const lockPath = backfillRunLockPath(memoryDir);
     const lock = await acquireBackfillRunLock(memoryDir);
-    await writeFile(lockPath, "corrupt", "utf8");
-    // Make the lock unreadable: readRunLockMeta rethrows EACCES, and release
-    // must treat that as "not owned" instead of masking the caller's result.
-    await chmod(lockPath, 0o000);
+    // Replace the lock with a directory: readFile fails with EISDIR on every
+    // fs and privilege level (chmod 0o000 is silently ignored under root),
+    // so readRunLockMeta rethrows and release must treat it as "not owned".
+    await rm(lockPath);
+    await mkdir(lockPath);
     await lock.release();
-    await chmod(lockPath, 0o600);
-    await rm(lockPath, { force: true });
+    // The unreadable path is left for the stale-lock reclaimer, not removed.
+    const lockIsDir = await readFile(lockPath).then(
+      () => false,
+      () => true,
+    );
+    assert.equal(lockIsDir, true);
+    await rm(lockPath, { recursive: true, force: true });
   });
 });
