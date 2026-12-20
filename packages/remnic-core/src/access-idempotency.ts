@@ -16,6 +16,8 @@ type AccessIdempotencyTestHooks = {
   lockHeartbeatMs?: number;
   beforeLockOwnerWrite?: (lockPath: string, ownerToken: string) => Promise<void> | void;
   beforeStaleLockUnlink?: () => Promise<void> | void;
+  /** Test seam: called immediately before reload() actually reads the state file. */
+  onReloadRead?: () => void;
 };
 
 let testHooks: AccessIdempotencyTestHooks | null = null;
@@ -47,6 +49,7 @@ export class AccessIdempotencyStore {
   private readonly lockPath: string;
   private readonly keyLockDir: string;
   private loadedMtimeMs = 0;
+  private loadedSize = 0;
   private state: Record<string, AccessIdempotencyEntry> = {};
   private writeQueue: Promise<void> = Promise.resolve();
 
@@ -90,24 +93,31 @@ export class AccessIdempotencyStore {
   }
 
   private async reload(options: { forceRefresh?: boolean } = {}): Promise<void> {
-    if (options.forceRefresh === true) {
-      try {
-        const fileStat = await stat(this.statePath);
-        if (fileStat.mtimeMs < this.loadedMtimeMs) {
-          return;
-        }
-      } catch {
-        this.state = {};
-        this.loadedMtimeMs = 0;
-        return;
-      }
+    const fileStat = await this.readStat();
+    if (fileStat === null) {
+      this.state = {};
+      this.loadedMtimeMs = 0;
+      this.loadedSize = 0;
+      return;
+    }
+    // An unchanged file (same mtime AND size) keeps the in-memory snapshot:
+    // every keyed observe used to re-read and JSON.parse the whole state file
+    // here, which is what pegged the event loop on jarvis-ml (P0 2026-12-20,
+    // 382 KB / 512 entries, ~16 ms of synchronous parse per request). A write
+    // by this process updates loadedMtimeMs/loadedSize in flush(), so only a
+    // DIFFERENT process's write re-reads; an external write that lands in the
+    // same millisecond at the same size is the one case this can miss.
+    if (options.forceRefresh === true && fileStat.mtimeMs <= this.loadedMtimeMs && fileStat.size === this.loadedSize) {
+      return;
     }
     try {
+      testHooks?.onReloadRead?.();
       const raw = await readFile(this.statePath, "utf-8");
       const parsed = JSON.parse(raw) as Record<string, AccessIdempotencyEntry>;
       if (parsed && typeof parsed === "object") {
         this.state = parsed;
-        this.loadedMtimeMs = await this.readMtimeMs();
+        this.loadedMtimeMs = fileStat.mtimeMs;
+        this.loadedSize = fileStat.size;
         return;
       }
     } catch {
@@ -115,6 +125,7 @@ export class AccessIdempotencyStore {
     }
     this.state = {};
     this.loadedMtimeMs = 0;
+    this.loadedSize = 0;
   }
 
   private async prune(): Promise<void> {
@@ -154,15 +165,18 @@ export class AccessIdempotencyStore {
       } finally {
         await unlink(tempPath).catch(() => undefined);
       }
-      this.loadedMtimeMs = await this.readMtimeMs();
+      const written = await this.readStat();
+      this.loadedMtimeMs = written?.mtimeMs ?? 0;
+      this.loadedSize = written?.size ?? 0;
     });
   }
 
-  private async readMtimeMs(): Promise<number> {
+  private async readStat(): Promise<{ mtimeMs: number; size: number } | null> {
     try {
-      return (await stat(this.statePath)).mtimeMs;
+      const fileStat = await stat(this.statePath);
+      return { mtimeMs: fileStat.mtimeMs, size: fileStat.size };
     } catch {
-      return 0;
+      return null;
     }
   }
 

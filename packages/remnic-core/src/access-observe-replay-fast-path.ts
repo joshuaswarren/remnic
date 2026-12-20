@@ -7,7 +7,9 @@
  * ballooning remnic-server RSS and stalling the event loop. Entries mirror
  * store entries handleIdempotentWrite just replayed; the TTL bounds
  * staleness if the store prunes the key first, and the 512-key cap matches
- * the store's own prune ceiling. Insertion-ordered eviction.
+ * the store's own prune ceiling. Least-recently-used eviction: a hit or a
+ * re-seed re-inserts its entry, so churn evicts cold keys instead of the hot
+ * ones that keep replaying.
  */
 import type { EngramAccessObserveResponse } from "./access-service.js";
 import { log } from "./logger.js";
@@ -15,10 +17,24 @@ import { log } from "./logger.js";
 const MAX_ENTRIES = 512;
 const TTL_MS = 120_000;
 
-const entries = new Map<
-  string,
-  { requestHash: string; response: EngramAccessObserveResponse; expiresAtMs: number; hits: number }
->();
+type FastEntry = {
+  requestHash: string;
+  response: EngramAccessObserveResponse;
+  expiresAtMs: number;
+  hits: number;
+};
+
+const entries = new Map<string, FastEntry>();
+
+// Recency: a hit re-inserts its entry so eviction (oldest key first) drops the
+// least-recently-USED key. Insertion order alone evicted hot keys first under
+// churn — jarvis-ml 2026-12-20 cycled 310 distinct keys per minute through a
+// 512-entry map, so the keys that kept replaying were the ones evicted and
+// every request fell back to the store's full-state reload.
+function touch(key: string, entry: FastEntry): void {
+  entries.delete(key);
+  entries.set(key, entry);
+}
 
 /**
  * True when `key` has a live fast entry whose requestHash matches (the same
@@ -34,6 +50,7 @@ export function observeReplayFastPathHas(key: string, requestHash: string): bool
     entries.delete(key);
     return false;
   }
+  touch(key, fast);
   return true;
 }
 
@@ -49,6 +66,7 @@ export function observeReplayFastPathHas(key: string, requestHash: string): bool
 export function observeReplayFastPathReplay(key: string): EngramAccessObserveResponse {
   const fast = entries.get(key);
   if (fast === undefined) throw new Error("observe replay fast path: missing entry");
+  touch(key, fast);
   fast.hits += 1;
   if (fast.hits === 2) {
     log.warn(
@@ -77,6 +95,8 @@ export function observeReplayFastPathSeed(
     const oldest = entries.keys().next().value;
     if (oldest !== undefined) entries.delete(oldest);
   }
+  // delete first so a re-seed of a live key also refreshes its recency.
+  entries.delete(key);
   entries.set(key, { requestHash, response, expiresAtMs: Date.now() + TTL_MS, hits: 1 });
 }
 
