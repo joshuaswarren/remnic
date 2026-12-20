@@ -6,11 +6,7 @@ import { log } from "./logger.js";
 import { clearQmdResultCaches, getCachedQmdSearch, setCachedQmdSearch } from "./memory-cache.js";
 import { QmdDaemonSession } from "./qmd-daemon-session.js";
 import { createInflightJoiner } from "./qmd-mcp-cancel.js";
-import {
-  cleanupQmdPatchWorkDir,
-  ensureQmdPatchedBuild,
-  probeQmdInstall,
-} from "./qmd-patched-build.js";
+import { qmdCurrentInstallStatus, runQmdSupportedInstall } from "./qmd-patched-build.js";
 import {
   QMD_PROBE_RETRY_BACKOFF_MS,
   QMD_PROBE_TIMEOUT_MS,
@@ -1293,31 +1289,17 @@ export class QmdClient
       log.warn(`QMD auto-upgrade skipped: ${status}`);
       return;
     }
-    const installedCurrent = compareQmdVersions(installed, supported) >= 0;
-    const needsPatchedBuild = !autoUpgradeInstallsStockPackage(this.qmdSupportedVersion);
-
-    if (installedCurrent) {
-      if (!needsPatchedBuild) {
-        recordAutoUpgradeStatus(
-          state,
-          targetKey,
-          `current: installed=${qmdVersionToString(installed)} supported=${qmdVersionToString(supported)}`
-        );
-        return;
-      }
-      // Stock npm at the supported version lacks the Remnic patches; the
-      // version string alone cannot prove the build is usable.
-      const probe = await probeQmdInstall({ qmdPath: this.qmdPath });
-      if (probe.patched !== false) {
-        const status =
-          probe.patched === true
-            ? `current: installed=${qmdVersionToString(installed)} supported=${qmdVersionToString(supported)} patched`
-            : `current: installed=${qmdVersionToString(installed)} supported=${qmdVersionToString(supported)} (patch markers unverifiable)`;
-        recordAutoUpgradeStatus(state, targetKey, status);
-        return;
-      }
-      // patched === false: same version, stock build — fall through and rebuild.
+    const currentStatus = await qmdCurrentInstallStatus({
+      installed,
+      supported,
+      supportedVersion: this.qmdSupportedVersion,
+      qmdPath: this.qmdPath,
+    });
+    if (currentStatus !== null) {
+      recordAutoUpgradeStatus(state, targetKey, currentStatus);
+      return;
     }
+    const needsPatchedBuild = !autoUpgradeInstallsStockPackage(this.qmdSupportedVersion);
     if (this.qmdPathSource === "configured") {
       const status = `skipped: configured qmdPath=${this.qmdPath}`;
       recordAutoUpgradeStatus(state, targetKey, status);
@@ -1330,25 +1312,20 @@ export class QmdClient
     if (signal?.aborted) return;
     const packageSpec = `${QMD_PACKAGE_NAME}@${this.qmdSupportedVersion}`;
     try {
-      if (needsPatchedBuild) {
-        const patched = await ensureQmdPatchedBuild({
-          qmdPath: this.qmdPath,
-          supportedVersion: this.qmdSupportedVersion,
-          signal,
-        });
-        await cleanupQmdPatchWorkDir(patched.workDir);
-        if (!patched.ok) {
-          const status = `failed: ${patched.message}`;
-          recordAutoUpgradeStatus(state, targetKey, status);
-          log.warn(`QMD patched-build autopatch failed: ${status}`);
-          return;
-        }
-        log.warn(`QMD autopatch: ${patched.message}`);
-      } else {
-        log.warn(
-          `QMD auto-upgrade: installed=${qmdVersionToString(installed)} supported=${qmdVersionToString(supported)}; running npm install -g ${packageSpec}`
-        );
-        await runProcessCommand("npm", ["install", "-g", packageSpec], QMD_AUTO_UPGRADE_TIMEOUT_MS, signal);
+      const install = await runQmdSupportedInstall({
+        needsPatchedBuild,
+        qmdPath: this.qmdPath,
+        supportedVersion: this.qmdSupportedVersion,
+        packageSpec,
+        installedLabel: qmdVersionToString(installed),
+        supportedLabel: qmdVersionToString(supported),
+        installStock: (spec) =>
+          runProcessCommand("npm", ["install", "-g", spec], QMD_AUTO_UPGRADE_TIMEOUT_MS, signal),
+        signal,
+      });
+      if (!install.ok) {
+        recordAutoUpgradeStatus(state, targetKey, install.status);
+        return;
       }
       if (signal?.aborted) return;
       const postInstall = await this.probePostInstallQmdVersion(supported, signal);
@@ -1396,13 +1373,7 @@ export class QmdClient
     for (const candidate of getQmdPostInstallProbeTargets(this.qmdPath, this.qmdPathSource)) {
       if (signal?.aborted) throw new Error("QMD auto-upgrade post-install probe aborted");
       try {
-        const result = await runQmd(
-          ["--version"],
-          QMD_PROBE_TIMEOUT_MS,
-          candidate.qmdPath,
-          signal,
-          this.qmdRuntimeEnv
-        );
+        const result = await runQmd(["--version"], QMD_PROBE_TIMEOUT_MS, candidate.qmdPath, signal, this.qmdRuntimeEnv);
         const postInstall = {
           ...candidate,
           version: parseQmdVersionOutput(result.stdout, result.stderr),

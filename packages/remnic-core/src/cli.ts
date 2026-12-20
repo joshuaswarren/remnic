@@ -20,6 +20,7 @@ import { registerMeetingsCommands } from "./cli/meetings-commands.js"; import { 
 import { registerExportOkfCommand, registerOkfCommands } from "./cli/okf-commands.js";
 import { registerSkillsCommands } from "./cli/skills-commands.js";
 import { registerResearchStatusCommands } from "./cli/research-status-commands.js";
+import { registerQmdMaintenanceCommands } from "./cli/qmd-maintenance-commands.js";
 import { registerCreationLedgerCommands } from "./cli/creation-ledger-commands.js"; import { registerTimelineCommands } from "./cli/timeline-publish-commands.js";
 import type {
   BehaviorSignalEvent,
@@ -3807,57 +3808,7 @@ export function registerCli(
           if (!reportHasMachineReadableOutput(options)) console.log("OK");
         });
 
-      const qmdCmd = cmd
-        .command("qmd")
-        .description("QMD patched-build maintenance (docs/qmd-2.9.0.md)");
-      qmdCmd
-        .command("status")
-        .description("Probe the installed QMD build and report patch markers")
-        .option("--json", "Emit machine-readable JSON only")
-        .action(async (...args: unknown[]) => {
-          // SAFETY: commander passes the parsed options object as the first action argument for commands that declare no positional parameters.
-          const options = (args[0] ?? {}) as { json?: boolean };
-          const { probeQmdInstall } = await import("./qmd-patched-build.js");
-          const probe = await probeQmdInstall({});
-          if (reportHasMachineReadableOutput(options)) {
-            console.log(JSON.stringify(probe, null, 2));
-          } else {
-            console.log(`qmd path:      ${probe.qmdPath}`);
-            console.log(`binary:        ${probe.binaryPath ?? "not found"}`);
-            console.log(`version:       ${probe.version ?? "unknown"}`);
-            console.log(`package dir:   ${probe.packageDir ?? "unresolved"}`);
-            if (probe.markers) {
-              console.log(`markers:       vram-padding=${probe.markers.vramPadding} stdout-jsonrpc=${probe.markers.stdoutJsonRpc} cancel-cursor=${probe.markers.cancelCursor}`);
-            } else {
-              console.log("markers:       unknown (package layout unresolved)");
-            }
-            console.log(`patched:       ${probe.patched === null ? "unknown" : probe.patched ? "yes" : "NO — run `openclaw engram qmd patch`"}`);
-          }
-          if (probe.patched === false) process.exitCode = 1;
-        });
-      qmdCmd
-        .command("patch")
-        .description("Build and install the pinned patched QMD build (idempotent; no-op when already patched)")
-        .option("--json", "Emit machine-readable JSON only")
-        .action(async (...args: unknown[]) => {
-          // SAFETY: commander passes the parsed options object as the first action argument for commands that declare no positional parameters.
-          const options = (args[0] ?? {}) as { json?: boolean };
-          const { ensureQmdPatchedBuild, cleanupQmdPatchWorkDir } = await import(
-            "./qmd-patched-build.js"
-          );
-          const result = await ensureQmdPatchedBuild({});
-          await cleanupQmdPatchWorkDir(result.workDir);
-          if (reportHasMachineReadableOutput(options)) {
-            console.log(JSON.stringify(result, null, 2));
-          } else {
-            console.log(result.message);
-          }
-          if (!result.ok) {
-            process.exitCode = 1;
-            return;
-          }
-          if (!reportHasMachineReadableOutput(options)) console.log("OK");
-        });
+      registerQmdMaintenanceCommands(cmd);
 
       // Tier visibility (issue #686 PR 5/6) — operator-facing read-only
       // surfaces for inspecting hot↔cold tier distribution and

@@ -7,6 +7,7 @@ import { launchProcess } from "./runtime/child-process.js";
 import type { QmdVersionTuple } from "./qmd.js";
 import {
   QMD_SUPPORTED_VERSION,
+  autoUpgradeInstallsStockPackage,
   compareQmdVersions,
   parseQmdVersion,
   parseQmdVersionOutput,
@@ -550,4 +551,77 @@ export async function ensureQmdPatchedBuild(
 export async function cleanupQmdPatchWorkDir(workDir: string | undefined): Promise<void> {
   if (!workDir) return;
   await rm(workDir, { recursive: true, force: true }).catch(() => {});
+}
+
+/**
+ * Auto-upgrade "already current" verdict for QmdClient.maybeAutoUpgradeQmd.
+ * Returns the status string to record when the installed build can be
+ * treated as current, or null when an install/rebuild must proceed.
+ * Stock npm at the supported version is current by version alone; a
+ * patched-build release additionally requires the patch markers.
+ */
+export async function qmdCurrentInstallStatus(options: {
+  installed: QmdVersionTuple;
+  supported: QmdVersionTuple;
+  supportedVersion: string;
+  qmdPath: string;
+}): Promise<string | null> {
+  if (compareQmdVersions(options.installed, options.supported) < 0) return null;
+  const base = `current: installed=${qmdVersionToString(options.installed)} supported=${qmdVersionToString(options.supported)}`;
+  if (autoUpgradeInstallsStockPackage(options.supportedVersion)) return base;
+  // Stock npm at the supported version lacks the Remnic patches; the
+  // version string alone cannot prove the build is usable.
+  const probe = await probeQmdInstall({ qmdPath: options.qmdPath });
+  if (probe.patched !== false) {
+    return probe.patched === true ? `${base} patched` : `${base} (patch markers unverifiable)`;
+  }
+  // patched === false: same version, stock build — fall through and rebuild.
+  return null;
+}
+
+export interface QmdStockInstallOutput {
+  stdout: string;
+  stderr: string;
+}
+
+export type QmdStockInstaller = (packageSpec: string) => Promise<QmdStockInstallOutput>;
+
+export type QmdSupportedInstallResult = { ok: true } | { ok: false; status: string };
+
+/**
+ * Run the install step of QmdClient.maybeAutoUpgradeQmd: the pinned patched
+ * build when the supported release needs one, otherwise the caller's stock
+ * npm installer. Failure statuses are already logged; the caller only needs
+ * to record `status` and stop.
+ */
+export async function runQmdSupportedInstall(options: {
+  needsPatchedBuild: boolean;
+  qmdPath: string;
+  supportedVersion: string;
+  packageSpec: string;
+  installedLabel: string;
+  supportedLabel: string;
+  installStock: QmdStockInstaller;
+  signal?: AbortSignal;
+}): Promise<QmdSupportedInstallResult> {
+  if (options.needsPatchedBuild) {
+    const patched = await ensureQmdPatchedBuild({
+      qmdPath: options.qmdPath,
+      supportedVersion: options.supportedVersion,
+      signal: options.signal,
+    });
+    await cleanupQmdPatchWorkDir(patched.workDir);
+    if (!patched.ok) {
+      const status = `failed: ${patched.message}`;
+      log.warn(`QMD patched-build autopatch failed: ${status}`);
+      return { ok: false, status };
+    }
+    log.warn(`QMD autopatch: ${patched.message}`);
+    return { ok: true };
+  }
+  log.warn(
+    `QMD auto-upgrade: installed=${options.installedLabel} supported=${options.supportedLabel}; running npm install -g ${options.packageSpec}`,
+  );
+  await options.installStock(options.packageSpec);
+  return { ok: true };
 }

@@ -6,6 +6,12 @@ import { parseConfig } from "./config.js";
 import { summarizeExtractionLiveness, type ExtractionBufferSource } from "./extraction-liveness.js";
 import { readAggregateExtractionWatermark } from "./orchestration/extraction-watermark.js";
 import type { OperatorDoctorCheck } from "./operator-doctor-types.js";
+import { buildQmdPatchedBuildCheck, probeQmdPatchedBuildSummary } from "./operator-qmd-patch.js";
+import {
+  buildCaptureInstructions,
+  removeManagedCaptureInstructions,
+  upsertManagedCaptureInstructions,
+} from "./operator-capture-instructions.js";
 import { readEnvVar, resolveHomeDir } from "./runtime/env.js";
 import { resolvePluginEntry } from "./plugin-entry-resolver.js";
 import {
@@ -689,64 +695,6 @@ async function summarizeNativeKnowledgeStatus(config: PluginConfig): Promise<{
   };
 }
 
-const CAPTURE_INSTRUCTIONS_START = "<!-- BEGIN ENGRAM EXPLICIT CAPTURE INSTRUCTIONS -->";
-const CAPTURE_INSTRUCTIONS_END = "<!-- END ENGRAM EXPLICIT CAPTURE INSTRUCTIONS -->";
-
-function buildCaptureInstructions(): string {
-  return [
-    CAPTURE_INSTRUCTIONS_START,
-    "# Memory",
-    "",
-    "Use this file for explicit memory capture notes when Engram runs in explicit or hybrid mode.",
-    "",
-    "## Suggested format",
-    "",
-    "- Write durable facts, decisions, commitments, or corrections.",
-    "- Keep entries concise and specific.",
-    "- Avoid secrets, tokens, and private credentials.",
-    "",
-    "## Example",
-    "",
-    "- Decision: recall benchmark packs live under `state/evals/benchmarks/`.",
-    "- Commitment: rerun `openclaw engram doctor --json` after changing retrieval settings.",
-    "",
-    CAPTURE_INSTRUCTIONS_END,
-  ].join("\n");
-}
-
-function upsertManagedCaptureInstructions(existing: string | null, snippet: string): { content: string; updated: boolean; installed: boolean } {
-  if (!existing || existing.trim().length === 0) {
-    return { content: `${snippet}\n`, updated: false, installed: true };
-  }
-  if (existing.includes(CAPTURE_INSTRUCTIONS_START) && existing.includes(CAPTURE_INSTRUCTIONS_END)) {
-    const next = existing.replace(
-      new RegExp(`${CAPTURE_INSTRUCTIONS_START}[\\s\\S]*?${CAPTURE_INSTRUCTIONS_END}`),
-      snippet,
-    );
-    return { content: next.endsWith("\n") ? next : `${next}\n`, updated: next !== existing, installed: false };
-  }
-  const trimmed = existing.trimEnd();
-  return {
-    content: `${trimmed}\n\n${snippet}\n`,
-    updated: false,
-    installed: true,
-  };
-}
-
-function removeManagedCaptureInstructions(existing: string): { content: string; removed: boolean } {
-  if (!existing.includes(CAPTURE_INSTRUCTIONS_START) || !existing.includes(CAPTURE_INSTRUCTIONS_END)) {
-    return { content: existing, removed: false };
-  }
-  const stripped = existing
-    .replace(new RegExp(`\\n*${CAPTURE_INSTRUCTIONS_START}[\\s\\S]*?${CAPTURE_INSTRUCTIONS_END}\\n*`), "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  return {
-    content: stripped.length > 0 ? `${stripped}\n` : "",
-    removed: true,
-  };
-}
-
 export async function runOperatorSetup(options: OperatorSetupOptions): Promise<OperatorSetupReport> {
   const now = options.now ?? new Date();
   const configStatus = await loadCliPluginConfig(options.configPath);
@@ -763,18 +711,10 @@ export async function runOperatorSetup(options: OperatorSetupOptions): Promise<O
     : "skipped";
   const nativeKnowledgeStatus = await summarizeNativeKnowledgeStatus(options.orchestrator.config);
 
-  let qmdPatchProbe: { version: string | null; patched: boolean | null } | null = null;
-  if (qmdAvailable && resolveQmdCapabilities(options.orchestrator.config).qmd) {
-    try {
-      const { probeQmdInstall } = await import("./qmd-patched-build.js");
-      const probe = await probeQmdInstall({});
-      if (probe.binaryPath) {
-        qmdPatchProbe = { version: probe.version, patched: probe.patched };
-      }
-    } catch {
-      // Patch-marker probing is advisory; never fail setup on it.
-    }
-  }
+  const qmdPatchProbe =
+    qmdAvailable && resolveQmdCapabilities(options.orchestrator.config).qmd
+      ? await probeQmdPatchedBuildSummary()
+      : null;
 
   const memoryDocPath = path.join(options.orchestrator.config.workspaceDir, "MEMORY.md");
   const captureInstructionsMode =
@@ -839,10 +779,8 @@ export async function runOperatorSetup(options: OperatorSetupOptions): Promise<O
     available: qmdAvailable,
     collectionState,
     debugStatus: options.orchestrator.qmd.debugStatus(),
+    patchedBuild: qmdPatchProbe ?? undefined,
   };
-  if (qmdPatchProbe) {
-    qmdStatus.patchedBuild = qmdPatchProbe;
-  }
 
   return {
     schemaVersion: 1,
@@ -1272,33 +1210,10 @@ export async function runOperatorDoctor(options: OperatorDoctorOptions): Promise
     },
   });
 
-  if (resolveQmdCapabilities(config).qmd && qmdAvailable) {
-    const { probeQmdInstall } = await import("./qmd-patched-build.js");
-    const qmdProbe = await probeQmdInstall({});
-    if (qmdProbe.binaryPath) {
-      checks.push({
-        key: "qmd_patched_build",
-        status: qmdProbe.patched === true ? "ok" : "warn",
-        summary:
-          qmdProbe.patched === true
-            ? `QMD ${qmdProbe.version ?? ""} carries the Remnic patches.`.replace("  ", " ")
-            : qmdProbe.patched === false
-            ? `QMD ${qmdProbe.version ?? "unknown"} is a stock npm build and lacks the Remnic patches.`
-            : `QMD ${qmdProbe.version ?? "unknown"} patch markers could not be verified.`,
-        remediation:
-          qmdProbe.patched === true
-            ? undefined
-            : "Run `openclaw engram qmd patch` to build and install the pinned patched QMD (idempotent), or follow docs/qmd-2.9.0.md.",
-        details: {
-          version: qmdProbe.version,
-          binaryPath: qmdProbe.binaryPath,
-          packageDir: qmdProbe.packageDir,
-          markers: qmdProbe.markers,
-          patched: qmdProbe.patched,
-        },
-      });
-    }
-  }
+  const qmdPatchCheck = await buildQmdPatchedBuildCheck(
+    resolveQmdCapabilities(config).qmd && qmdAvailable,
+  );
+  if (qmdPatchCheck) checks.push(qmdPatchCheck);
 
   const conversationIndex = await options.orchestrator.conversationIndexCoordinator.getHealth();
   checks.push({
