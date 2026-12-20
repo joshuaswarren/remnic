@@ -14,6 +14,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { SmartBuffer } from "../buffer.js";
+import { preemptedExtractionError } from "../abort-error.js";
 import {
   ExtractionDeadlineError,
   ExtractionRunCoordinator,
@@ -2287,6 +2288,66 @@ test("chunked extraction keeps the single-call failure surface when a chunk fail
     assert.equal(result.status, "skipped");
     assert.equal(result.retainedBuffer, true, "a failed chunk retains the claim for retry");
   } finally {
+    await h.cleanup();
+  }
+});
+
+test("an abort that lands inside the retry gate does not orphan the extract promise (no unhandledRejection)", async () => {
+  const h = await makeHarness();
+  const unhandled: Error[] = [];
+  const onUnhandled = (reason: Error): void => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    // Park the in-flight extraction inside the retry gate's meta load (the
+    // gate catches non-deadline errors fail-open and continues).
+    const storage = await h.storageForNs("default");
+    const originalLoadMeta = storage.loadMeta.bind(storage);
+    const entered = Promise.withResolvers<void>();
+    const releaseMeta = Promise.withResolvers<void>();
+    let blocked = false;
+    storage.loadMeta = async () => {
+      if (!blocked) {
+        blocked = true;
+        entered.resolve();
+        await releaseMeta.promise;
+      }
+      return originalLoadMeta();
+    };
+    // A force-flush preemption aborts the running task's signal; the real
+    // ExtractionEngine.extract throws the abort reason once the signal is
+    // aborted (throwIfExtractionAborted).
+    const abortController = new AbortController();
+    h.setRespond(() => {
+      throw abortController.signal.reason;
+    });
+    const coord = h.newCoordinator();
+    // SAFETY: plain BufferTurn rows; makeTurns pins persistProcessedFingerprint
+    // which would take the during_load_meta path instead of the retry gate.
+    const turns = [
+      { role: "user", content: "u:preempt inside the retry gate", timestamp: "2026-07-15T00:00:00Z" },
+      { role: "assistant", content: "a:preempt inside the retry gate", timestamp: "2026-07-15T00:00:01Z" },
+    ] as BufferTurn[];
+    const run = coord.runExtraction(turns, {
+      skipCharThreshold: true,
+      skipUserTurnThreshold: true,
+      clearBufferAfterExtraction: false,
+      bufferKey: "preempt-retry-gate",
+      abortSignal: abortController.signal,
+    });
+    await entered.promise;
+    abortController.abort(preemptedExtractionError());
+    releaseMeta.resolve();
+    await assert.rejects(run);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.deepEqual(
+      unhandled.map(String),
+      [],
+      `preempted extraction must not leave an unhandled rejection; got: ${unhandled.map(String).join("; ")}`,
+    );
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
     await h.cleanup();
   }
 });

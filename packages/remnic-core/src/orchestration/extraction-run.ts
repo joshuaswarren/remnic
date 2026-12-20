@@ -27,6 +27,7 @@ import {
 } from "../capabilities.js";
 import { parseFlexibleIsoTimestamp } from "../utils/iso-timestamp.js";
 import { tagPersistedMemories } from "../location/tagging.js";
+import { isAbortError } from "../abort-error.js";
 import { log } from "../logger.js";
 import { emitExtractionLlmFailureError, recordExtractionLlmFailure, recordExtractionLlmSuccess } from "../extraction-llm-health.js";
 import type { PluginConfig, BufferTurn, ExtractionResult, MetaState, ExtractionFailureClass } from "../types.js";
@@ -420,8 +421,8 @@ export class ExtractionRunCoordinator {
         throw new ExtractionDeadlineError(stage);
       }
     };
-    const throwIfAborted = (stage: string): void => {
-      throwIfRecallAborted(options.abortSignal, `extraction aborted (${stage})`);
+    const throwIfAborted = (stage: string, signal: AbortSignal | undefined = options.abortSignal): void => {
+      throwIfRecallAborted(signal, `extraction aborted (${stage})`);
     };
     const runPassiveCapture = async (
       captureTurns: readonly BufferTurn[],
@@ -691,7 +692,11 @@ export class ExtractionRunCoordinator {
           throwIfDeadlineExceeded(phase);
         }
         if (operationSignal?.aborted) {
-          throwIfAborted(phase);
+          // Throw for the signal this guard just tested (extractionAbortSignal,
+          // which also carries the deadline/shutdown signals), not only the
+          // caller's raw signal — otherwise an aborted run proceeds and starts
+          // the phase's operation anyway.
+          throwIfAborted(phase, operationSignal);
         }
         return await raceRecallAbort(
           operation(),
@@ -796,6 +801,9 @@ export class ExtractionRunCoordinator {
         }
       } catch (err) {
         if (err instanceof ExtractionDeadlineError) throw err;
+        // An aborted run (force-flush preemption, shutdown) stops here instead
+        // of continuing fail-open into the extract call with a dead signal.
+        if (isAbortError(err)) throw err;
         // Fail-open: a gate error must never block extraction.
         log.warn("runExtraction: extraction retry gate check failed; proceeding (fail-open)", err);
       }

@@ -61,7 +61,12 @@ export function raceAbort<T>(
   message = "operation aborted",
 ): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(abortError(message));
+  if (signal.aborted) {
+    // `promise` was evaluated by the caller before this race; abandoning it
+    // without a handler lets its later abort rejection go unhandled.
+    void promise.catch(() => undefined);
+    return Promise.reject(abortError(message));
+  }
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<never>((_resolve, reject) => {
     onAbort = () => reject(abortError(message));
