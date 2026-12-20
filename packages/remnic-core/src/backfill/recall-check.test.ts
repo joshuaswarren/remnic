@@ -58,6 +58,18 @@ test("loadBackfillQuestions reads a JSON question set and rejects bad shapes", a
   });
 });
 
+test("loadBackfillQuestions rejects reserved prototype keys as language", async () => {
+  await withDir(async (dir) => {
+    const badPath = path.join(dir, "bad-language.json");
+    await writeFile(
+      badPath,
+      JSON.stringify([{ question: "Which editor?", answer: "Neovim", language: "__proto__" }]),
+      "utf8",
+    );
+    await assert.rejects(() => loadBackfillQuestions(badPath), /reserved prototype key/);
+  });
+});
+
 test("inferQuestionLanguage detects scripts and defaults to English", () => {
   assert.equal(inferQuestionLanguage("Which editor do I use?"), "en");
   assert.equal(inferQuestionLanguage("Какие ответы я предпочитаю?"), "ru");

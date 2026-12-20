@@ -17,6 +17,7 @@ import { readFile } from "node:fs/promises";
 
 import { z } from "zod";
 
+import { RESERVED_PROTO_KEYS } from "../access-errors.js";
 import type {
   BackfillQuestion,
   BackfillQuestionResult,
@@ -29,7 +30,15 @@ import type {
 const questionSchema = z.looseObject({
   question: z.string().trim().min(1),
   answer: z.string().trim().min(1),
-  language: z.string().trim().min(1).optional(),
+  language: z
+    .string()
+    .trim()
+    .min(1)
+    .refine(
+      (value) => !RESERVED_PROTO_KEYS.includes(value),
+      "language must not be a reserved prototype key (__proto__/constructor/prototype)",
+    )
+    .optional(),
 });
 
 const questionFileSchema = z.array(questionSchema);
