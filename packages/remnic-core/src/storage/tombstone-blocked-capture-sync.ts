@@ -328,7 +328,8 @@ export abstract class TombstoneBlockedCaptureIndexHost {
     updateIndex: (rebuildMarker?: string, current?: MemoryFile | null) => Promise<void>,
     beforeIndexUpdate?: () => Promise<void>,
     coordinate = false,
-    shouldMintRevision?: (current: MemoryFile | null) => boolean
+    shouldMintRevision?: (current: MemoryFile | null) => boolean,
+    onLockedCurrent?: (current: MemoryFile | null) => void
   ): Promise<string | undefined> {
     const host: TombstoneBlockedMutationHost = {
       readCurrent: () => this.readMemoryByPath(pathname),
@@ -354,6 +355,7 @@ export abstract class TombstoneBlockedCaptureIndexHost {
       beforeIndexUpdate,
       coordinate,
       shouldMintRevision,
+      onLockedCurrent,
     });
   }
 
@@ -476,7 +478,8 @@ export abstract class TombstoneBlockedCaptureIndexHost {
     before: MemoryFile,
     fileContent: string,
     frontmatter: MemoryFrontmatter,
-    beforeIndexUpdate?: () => Promise<void>
+    beforeIndexUpdate?: () => Promise<void>,
+    onLockedCurrent?: (current: MemoryFile | null) => void
   ): Promise<string | undefined> {
     return await this.writeTombstoneBlockedMutation(
       tombstoneBlocked(before.frontmatter) || tombstoneBlocked(frontmatter),
@@ -491,7 +494,8 @@ export abstract class TombstoneBlockedCaptureIndexHost {
         this.getTombstoneBlockedCaptureIndex().syncUpdatedFrontmatter(current ?? before, frontmatter, rebuildMarker),
       beforeIndexUpdate,
       true,
-      (current) => isSemanticFrontmatterChange((current ?? before).frontmatter, frontmatter)
+      (current) => isSemanticFrontmatterChange((current ?? before).frontmatter, frontmatter),
+      onLockedCurrent
     );
   }
 
@@ -760,8 +764,18 @@ export abstract class TombstoneBlockedCaptureIndexHost {
             if (membershipMutation === "delete") {
               membershipChanged = current !== null && changed !== false;
             } else if (current === null) {
-              // An existing file that could not be parsed is not a new corpus file.
-              membershipChanged = changed !== false && (!existedBeforeWrite || after !== null);
+              // An existing file that could not be parsed is not a new corpus file —
+              // unless a streamed write landed a valid record the staged parse missed.
+              if (changed !== false && (!existedBeforeWrite || after !== null)) {
+                membershipChanged = true;
+              } else if (changed !== false) {
+                try {
+                  membershipChanged = (await this.readMemoryByPath(target)) !== null;
+                } catch (readbackError) {
+                  membershipChanged = true;
+                  log.warn(`storage.offlineSyncFile membership readback failed: ${readbackError}`);
+                }
+              }
             } else if (changed !== false) {
               // Buffered callers pass the parsed `after`; chunked writes stream the
               // body without parsing it, so read the durable record back for its id.

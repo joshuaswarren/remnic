@@ -39,11 +39,12 @@ export function getCorpusMembershipVersion(memoryDir: string): number {
 /**
  * Cache key for the membership version. A process whose sentinel appends failed
  * carries a process-local increment no peer can see; the `local:` prefix keeps
- * that epoch from colliding with the durable disk version a peer may publish.
+ * that epoch from colliding with the durable disk version a peer may publish,
+ * and the pid keeps it from colliding with another process's local epoch.
  */
 export function getCorpusMembershipVersionKey(memoryDir: string): string {
   const version = getCorpusMembershipVersion(memoryDir);
-  return (failedAppendCountByDir.get(memoryDir) ?? 0) > 0 ? `local:${version}` : String(version);
+  return (failedAppendCountByDir.get(memoryDir) ?? 0) > 0 ? `local:${process.pid}:${version}` : String(version);
 }
 
 export function bumpCorpusMembershipVersion(memoryDir: string): void {

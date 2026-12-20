@@ -14,6 +14,7 @@ import { appendFile, chmod, mkdtemp, readFile, rm, mkdir, writeFile } from "node
 import os from "node:os";
 import path from "node:path";
 
+import type { MemoryFile, MemoryFrontmatter } from "../types.js";
 import { StorageManager } from "../storage.js";
 import {
   bumpCorpusMembershipVersion,
@@ -954,6 +955,76 @@ test("offline sync overwrites that change the frontmatter id move corpus members
   }
 });
 
+test("a chunked overwrite that turns an unparseable corpus file into a memory is a membership change", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-offline-unparsed-to-memory-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const hotPath = path.join(dir, "facts", "offline-unparsed.md");
+    await mkdir(path.dirname(hotPath), { recursive: true });
+    await writeFile(hotPath, "not a memory (no frontmatter)");
+    const before = getCorpusMembershipVersion(dir);
+
+    // Over 1 MiB forces the staged (unparsed) chunk path; CRLF frontmatter defeats
+    // the staged "\n---\n" delimiter scan, so the staged parse yields no `after` record.
+    const frontmatter = ["---", "id: offline-unparsed", "category: fact", "---", ""].join("\r\n");
+    const body = Buffer.concat([Buffer.from(`${frontmatter}\r\n`), Buffer.alloc(1_100_000, "x")]);
+    await storage.writeOfflineSyncFileChunks(hotPath, (async function* () {
+      for (let i = 0; i < body.length; i += 64 * 1024) yield body.subarray(i, i + 64 * 1024);
+    })());
+    assert.ok(await storage.readMemoryByPath(hotPath), "the durable file parses as a memory");
+    assert.equal(getCorpusMembershipVersion(dir), before + 1, "the path became a parseable memory");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+type TombstoneFrontmatterWriteSeam = {
+  writeTombstoneBlockedFrontmatter: (
+    this: StorageManager,
+    before: MemoryFile,
+    fileContent: string,
+    frontmatter: MemoryFrontmatter,
+    beforeIndexUpdate?: () => Promise<void>,
+    onLockedCurrent?: (current: MemoryFile | null) => void
+  ) => Promise<string | undefined>;
+};
+
+test("writeMemoryFrontmatter bumps membership when the file vanishes before the locked write", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-frontmatter-vanished-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const written = await storage.writeMemory("fact", "vanishing fact", { source: "test" });
+    const memory = await storage.getMemoryById(written.id);
+    assert.ok(memory);
+    const before = getCorpusMembershipVersion(dir);
+
+    // SAFETY: the instance exposes the protected tombstone-blocked frontmatter write
+    // that writeMemoryFrontmatter calls; the wrapper keeps the same signature and is
+    // restored in the finally block.
+    // oxlint-disable-next-line anti-slop/no-chained-type-assertions
+    const internals = storage as unknown as TombstoneFrontmatterWriteSeam;
+    const original = internals.writeTombstoneBlockedFrontmatter;
+    internals.writeTombstoneBlockedFrontmatter = async function (this: StorageManager, ...args) {
+      await rm(memory.path); // another invalidation deletes the path after the existence read
+      return await original.apply(this, args);
+    };
+    try {
+      await storage.writeMemoryFrontmatter(memory, { entityRef: "person:vanished" });
+    } finally {
+      internals.writeTombstoneBlockedFrontmatter = original;
+    }
+    assert.equal(getCorpusMembershipVersion(dir), before + 1, "recreating the vanished path is a membership change");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("corpus membership keeps failed sentinel appends visible while the sentinel stays stat-able", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-membership-readonly-"));
   try {
@@ -980,7 +1051,7 @@ test("corpus membership keeps failed sentinel appends visible while the sentinel
     );
     assert.equal(
       getCorpusMembershipVersionKey(dir),
-      `local:${before + 1}`,
+      `local:${process.pid}:${before + 1}`,
       "a process-local epoch is tagged so it cannot collide with a durable disk version",
     );
 
@@ -993,7 +1064,7 @@ test("corpus membership keeps failed sentinel appends visible while the sentinel
     );
     assert.equal(
       getCorpusMembershipVersionKey(dir),
-      `local:${before + 2}`,
+      `local:${process.pid}:${before + 2}`,
       "the local epoch stays distinct from durable versions once appends recover",
     );
   } finally {

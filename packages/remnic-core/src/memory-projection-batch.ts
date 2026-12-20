@@ -90,10 +90,18 @@ const PROJECTED_PATH_CENSUS_MAX_ENTRIES = 8;
 type ProjectedPathCensusEntry = { signature: string; paths: Set<string> };
 const projectedPathCensuses = new Map<string, ProjectedPathCensusEntry>();
 
-function projectionCensusSignature(dbPath: string): string | null {
+// Filesystem clocks can round mtime: two same-size commits inside one tick share
+// a stamp. Only memoize a census taken from a stamp older than the coarsest tick
+// we expect to observe; a recently-written database re-reads until it settles.
+const PROJECTED_PATH_CENSUS_SETTLE_MS = 2_000;
+
+function projectionCensusSignature(dbPath: string): { signature: string; settled: boolean } | null {
   try {
     const stat = statSync(dbPath);
-    return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    return {
+      signature: `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`,
+      settled: Date.now() - stat.mtimeMs > PROJECTED_PATH_CENSUS_SETTLE_MS,
+    };
   } catch {
     return null;
   }
@@ -118,13 +126,13 @@ function projectionCensusSignature(dbPath: string): string | null {
  */
 export function readProjectedMemoryPaths(memoryDir: string): Set<string> | null {
   const dbPath = path.resolve(getMemoryProjectionPath(memoryDir));
-  const signature = projectionCensusSignature(dbPath);
-  if (signature === null) {
+  const stamp = projectionCensusSignature(dbPath);
+  if (stamp === null) {
     projectedPathCensuses.delete(dbPath);
     return null;
   }
   const cached = projectedPathCensuses.get(dbPath);
-  if (cached !== undefined && cached.signature === signature) {
+  if (cached !== undefined && cached.signature === stamp.signature) {
     // Re-insert to keep the most recently used entry at the tail (bounded LRU).
     projectedPathCensuses.delete(dbPath);
     projectedPathCensuses.set(dbPath, cached);
@@ -142,7 +150,11 @@ export function readProjectedMemoryPaths(memoryDir: string): Set<string> | null 
       projectedPathCensuses.delete(dbPath);
       return paths;
     }
-    projectedPathCensuses.set(dbPath, { signature, paths });
+    if (!stamp.settled) {
+      projectedPathCensuses.delete(dbPath);
+      return paths;
+    }
+    projectedPathCensuses.set(dbPath, { signature: stamp.signature, paths });
     while (projectedPathCensuses.size > PROJECTED_PATH_CENSUS_MAX_ENTRIES) {
       const oldest = projectedPathCensuses.keys().next().value;
       if (oldest === undefined) break;

@@ -384,3 +384,37 @@ test("a chunked offline-sync overwrite that re-keys the frontmatter id resolves 
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("writeChunk over a chunk re-keyed to another frontmatter id resolves a primed harmonic miss", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-harmonic-writechunk-rekey-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const chunkId = await storage.writeChunk("chunk-rekey-parent", 0, 1, "fact", "first chunk body", { source: "test" });
+    const chunk = await storage.getMemoryById(chunkId);
+    assert.ok(chunk);
+    // Re-key the chunk file in place to a different frontmatter ID.
+    await storage.writeMemoryFrontmatter(chunk, { id: "chunk-rekeyed-away" });
+
+    const nowMs = Date.now();
+    const options = {
+      storage,
+      rootReal: await realpath(memoryDir),
+      rebuiltAt: new Date(nowMs).toISOString(),
+      nowMs,
+      sourceMemoryIds: [chunkId],
+    };
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0, "prime the negative for the original chunk id");
+
+    const membershipBefore = getCorpusMembershipVersion(memoryDir);
+    await storage.writeChunk("chunk-rekey-parent", 0, 1, "fact", "second chunk body", { source: "test" });
+    assert.ok(
+      getCorpusMembershipVersion(memoryDir) > membershipBefore,
+      "a writeChunk overwrite that changes the frontmatter id back is a membership change",
+    );
+    const found = await readUnresolvedHarmonicSources(options);
+    assert.equal(found.get(chunkId)?.frontmatter.id, chunkId, "the re-written chunk resolves after invalidation");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
