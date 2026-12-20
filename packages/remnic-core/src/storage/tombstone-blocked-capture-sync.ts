@@ -9,6 +9,7 @@ import { pathMayCarryEntityRefs, requestEntityCanonicalIdReconcile } from "./ent
 import { withRawEntityPageMutation } from "./entity-canonical-id-lock.js";
 import { readMaybeEncryptedFileFromChunks, writeMaybeEncryptedFileFromChunks } from "../secure-store/secure-fs.js";
 import * as archiveMutation from "../archive-mutation-version.js";
+import { bumpCorpusMembershipVersion } from "../projected-path-cache.js";
 import { invalidationCommitFingerprint, isSemanticFrontmatterChange } from "./deletion-revision-store.js";
 import { CasRevisionHost } from "./cas-revision-host.js";
 import type { CasRevisionTransaction } from "./cas-revision-store.js";
@@ -532,7 +533,8 @@ export abstract class TombstoneBlockedCaptureIndexHost {
     filePath: string,
     ownedMarker?: string,
     archiveChanged = true,
-    blockedKeySetMayHaveChanged = true
+    blockedKeySetMayHaveChanged = true,
+    membershipChanged = false
   ): Promise<void> {
     this.invalidateAllMemoriesCache();
     this.invalidateKnowledgeIndexCache();
@@ -561,6 +563,9 @@ export abstract class TombstoneBlockedCaptureIndexHost {
     }
     const memoryDir = this.tombstoneBlockedCaptureIndexOptions().memoryDir;
     archiveMutation.bumpArchiveMutationForPath(memoryDir, archiveChanged, filePath);
+    // Offline sync creates and deletes corpus paths; only those moves change
+    // membership (content writes are the traffic the membership cache ignores).
+    if (membershipChanged) bumpCorpusMembershipVersion(memoryDir);
     this.bumpMemoryStatusVersion();
   }
 
@@ -688,7 +693,8 @@ export abstract class TombstoneBlockedCaptureIndexHost {
     after: MemoryFile | null,
     write: () => Promise<boolean | void>,
     coordinate = false,
-    streamedIdentity?: StreamedOfflineSyncIdentity
+    streamedIdentity?: StreamedOfflineSyncIdentity,
+    membershipMutation: "write" | "delete" = "write"
   ): Promise<void> {
     for (;;) {
       const before = await this.readMemoryByPath(target);
@@ -732,11 +738,17 @@ export abstract class TombstoneBlockedCaptureIndexHost {
               log.warn(`storage.offlineSyncFile committed write marker failed: ${err}`);
             }
           }
+          // A write that creates a corpus file (none before) or a delete that removes
+          // one changes membership; a content overwrite leaves the path set alone.
+          const membershipChanged = membershipMutation === "delete"
+            ? current !== null && changed !== false
+            : current === null;
           await this.invalidateAfterOfflineSyncMutation(
             target,
             marker,
             changed !== false,
-            this.isTombstoneBlockedMemory(current) || this.isTombstoneBlockedMemory(after)
+            this.isTombstoneBlockedMemory(current) || this.isTombstoneBlockedMemory(after),
+            membershipChanged
           );
         } catch (err) {
           if (marker && !durable) {
@@ -1001,7 +1013,7 @@ export abstract class TombstoneBlockedCaptureIndexHost {
     await withRawEntityPageMutation(path.dirname(stateDir), target, async () => {
       await this.runTombstoneBlockedOfflineSyncMutation(target, null, async () => {
         return await this.deleteManagedStorageFile(target, deletionMtimeMs);
-      });
+      }, false, undefined, "delete");
     });
   }
 

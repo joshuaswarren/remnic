@@ -15,6 +15,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { StorageManager } from "../storage.js";
+import { getCorpusMembershipVersion } from "../projected-path-cache.js";
 import { resetStaticCaches } from "./harness.js";
 
 test("cache-coherence: write via instance A, read via fresh instance B → B sees the write", async () => {
@@ -865,6 +866,43 @@ test("archive mutation version advances once for an offline archive delete", asy
     await storage.deleteOfflineSyncFile(archivePath);
     assert.equal(storage.getArchiveMutationVersion() - initial, 1);
     assert.ok(storage.getMemoryStatusVersion() > statusBeforeRetry);
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("offline sync creates and deletes move corpus membership; content writes do not", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-offline-membership-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const hotPath = path.join(dir, "facts", "offline-membership.md");
+    const frontmatter = ["---", "id: offline-membership", "category: fact", "---"];
+
+    const initial = getCorpusMembershipVersion(dir);
+    await storage.writeOfflineSyncFile(
+      hotPath, Buffer.from([...frontmatter, "offline membership create"].join("\n")));
+    assert.equal(getCorpusMembershipVersion(dir), initial + 1, "a synced-in file is a membership change");
+
+    const afterCreate = getCorpusMembershipVersion(dir);
+    await storage.writeOfflineSyncFile(
+      hotPath, Buffer.from([...frontmatter, "offline membership content edit"].join("\n")));
+    assert.equal(getCorpusMembershipVersion(dir), afterCreate, "an offline sync content write is not a membership change");
+    const chunked = Buffer.from([...frontmatter, "offline membership chunked edit"].join("\n"));
+    await storage.writeOfflineSyncFileChunks(hotPath, (async function* () {
+      yield chunked.subarray(0, 21);
+      yield chunked.subarray(21);
+    })());
+    assert.equal(getCorpusMembershipVersion(dir), afterCreate, "a chunked overwrite is not a membership change");
+
+    await storage.deleteOfflineSyncFile(hotPath);
+    assert.equal(getCorpusMembershipVersion(dir), afterCreate + 1, "an offline sync delete is a membership change");
+
+    const afterDelete = getCorpusMembershipVersion(dir);
+    await storage.deleteOfflineSyncFile(hotPath);
+    assert.equal(getCorpusMembershipVersion(dir), afterDelete, "deleting an absent path is not a membership change");
   } finally {
     resetStaticCaches();
     await rm(dir, { recursive: true, force: true });

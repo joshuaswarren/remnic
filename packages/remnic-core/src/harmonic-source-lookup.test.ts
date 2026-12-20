@@ -284,3 +284,34 @@ test("a frontmatter ID re-key invalidates cached harmonic misses; a confidence-o
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("an offline-sync create bumps membership so a cached harmonic miss resolves the synced source", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-harmonic-offline-sync-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const nowMs = Date.now();
+    const options = {
+      storage,
+      rootReal: await realpath(memoryDir),
+      rebuiltAt: new Date(nowMs).toISOString(),
+      nowMs,
+      sourceMemoryIds: ["synced-in"],
+    };
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0);
+
+    const membershipBefore = getCorpusMembershipVersion(memoryDir);
+    const dir = path.join(memoryDir, "facts", "2000-01-01");
+    await mkdir(dir, { recursive: true });
+    const body =
+      "---\nid: synced-in\ncategory: fact\ncreated: 2000-01-01T00:00:00.000Z\nupdated: 2000-01-01T00:00:00.000Z\n" +
+      "source: test\nconfidence: 0.8\nconfidenceTier: implied\ntags: []\n---\n\nSynced-in body.\n";
+    await storage.writeOfflineSyncFile(path.join(dir, "synced-in-file.md"), Buffer.from(body));
+    assert.ok(getCorpusMembershipVersion(memoryDir) > membershipBefore, "offline-sync create bumps membership");
+
+    const found = await readUnresolvedHarmonicSources(options);
+    assert.equal(found.get("synced-in")?.frontmatter.id, "synced-in");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
