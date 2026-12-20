@@ -176,3 +176,68 @@ test("cached import paths reread source status without another walk (#3188)", as
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("a content-only write keeps cached misses and skips the corpus walk; membership change revalidates", async (t) => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-harmonic-content-bump-"));
+  try {
+    const { storage, real } = await seed(memoryDir);
+    const nowMs = Date.now();
+    const options = {
+      storage,
+      rootReal: await realpath(memoryDir),
+      rebuiltAt: new Date(nowMs).toISOString(),
+      nowMs,
+      sourceMemoryIds: ["restored-id"],
+    };
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0);
+
+    const memory = await storage.getMemoryById(real.id);
+    assert.ok(memory);
+    const contentVersionBefore = storage.getMemoryCorpusVersion();
+    const membershipBefore = storage.getCorpusMembershipVersion();
+    await storage.writeMemoryFrontmatter(memory, { confidence: 0.85 });
+    assert.ok(
+      storage.getMemoryCorpusVersion() > contentVersionBefore,
+      "a content edit bumps the corpus content sentinel",
+    );
+    assert.equal(
+      storage.getCorpusMembershipVersion(),
+      membershipBefore,
+      "a content edit adds, removes and moves no file",
+    );
+
+    let walks = 0;
+    const active = StorageManager.prototype.collectActiveMemoryPaths;
+    const cold = StorageManager.prototype.collectColdMemoryPaths;
+    t.mock.method(StorageManager.prototype, "collectActiveMemoryPaths", async function (
+      this: StorageManager, ...args: Parameters<typeof active>
+    ) {
+      walks += 1;
+      return active.apply(this, args);
+    });
+    t.mock.method(StorageManager.prototype, "collectColdMemoryPaths", async function (
+      this: StorageManager, ...args: Parameters<typeof cold>
+    ) {
+      walks += 1;
+      return cold.apply(this, args);
+    });
+
+    // Observe traffic bumps the corpus content sentinel many times a minute.
+    // The path cache keys on membership, so the cached miss stays valid and no
+    // graph build re-walks the corpus.
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0);
+    assert.equal(walks, 0, "a content write must not re-walk the corpus for a cached miss");
+
+    // Adding a file is a membership change: the miss revalidates once (and the
+    // cache republishes at the new membership version).
+    await storage.writeMemory("fact", "a brand new fact", { source: "test" });
+    assert.ok(
+      storage.getCorpusMembershipVersion() > membershipBefore,
+      "a create bumps the corpus membership sentinel",
+    );
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0);
+    assert.ok(walks > 0, "a membership change revalidates cached misses");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});

@@ -1,7 +1,9 @@
+import { statSync } from "node:fs";
 import path from "node:path";
 import type { MemoryProjectionCurrentState } from "./types.js";
 import { isRecord } from "./store-contract.js";
 import {
+  getMemoryProjectionPath,
   memoryCurrentSelectExpressions,
   openProjectionReadonly,
   parseCurrentRow,
@@ -83,8 +85,47 @@ export function readProjectedMemoryStates(
   }
 }
 
-/** Path-only census used to avoid parsing already-projected files during a fallback lookup. */
+/** Bounded in-process memo for the projected path census (see readProjectedMemoryPaths). */
+const PROJECTED_PATH_CENSUS_MAX_ENTRIES = 8;
+type ProjectedPathCensusEntry = { signature: string; paths: Set<string> };
+const projectedPathCensuses = new Map<string, ProjectedPathCensusEntry>();
+
+function projectionCensusSignature(dbPath: string): string | null {
+  try {
+    const stat = statSync(dbPath);
+    return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Path-only census used to avoid parsing already-projected files during a fallback lookup.
+ *
+ * The census is memoized per projection database file and revalidated with a single
+ * `statSync`. The harmonic graph rebuilds after every memory write (the corpus version
+ * bump), while `memory_current` only changes when the projection is rebuilt or a path
+ * row is repaired — so without the memo a write storm re-opened SQLite and scanned
+ * every row (hundreds of ms on a 100k+ corpus) synchronously on the main thread for
+ * each graph build. The signature is taken before the scan, so a projection write that
+ * lands mid-scan cannot be vouched for by the entry that scan produces.
+ *
+ * The returned set is shared memo state: callers must only read it.
+ */
 export function readProjectedMemoryPaths(memoryDir: string): Set<string> | null {
+  const dbPath = path.resolve(getMemoryProjectionPath(memoryDir));
+  const signature = projectionCensusSignature(dbPath);
+  if (signature === null) {
+    projectedPathCensuses.delete(dbPath);
+    return null;
+  }
+  const cached = projectedPathCensuses.get(dbPath);
+  if (cached !== undefined && cached.signature === signature) {
+    // Re-insert to keep the most recently used entry at the tail (bounded LRU).
+    projectedPathCensuses.delete(dbPath);
+    projectedPathCensuses.set(dbPath, cached);
+    return cached.paths;
+  }
   const db = openProjectionReadonly(memoryDir);
   if (!db) return null;
   try {
@@ -92,6 +133,12 @@ export function readProjectedMemoryPaths(memoryDir: string): Set<string> | null 
     for (const row of db.prepare("SELECT path_rel FROM memory_current").iterate()) {
       const relative = isRecord(row) ? row.path_rel : undefined;
       if (typeof relative === "string") paths.add(path.resolve(memoryDir, relative));
+    }
+    projectedPathCensuses.set(dbPath, { signature, paths });
+    while (projectedPathCensuses.size > PROJECTED_PATH_CENSUS_MAX_ENTRIES) {
+      const oldest = projectedPathCensuses.keys().next().value;
+      if (oldest === undefined) break;
+      projectedPathCensuses.delete(oldest);
     }
     return paths;
   } catch {

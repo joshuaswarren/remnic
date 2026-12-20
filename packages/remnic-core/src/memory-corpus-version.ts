@@ -13,6 +13,15 @@ import { invalidateDerivedAndGlobalForDir } from "./memory-cache.js";
 export const MEMORY_CORPUS_VERSION_SENTINEL = ".memory-corpus-version.log";
 
 /**
+ * Filename of the corpus-MEMBERSHIP sentinel. MUST stay in sync with
+ * `StorageManager.versionFilePath("corpus-membership")` in storage.ts. Bumped
+ * only when the set of memory file paths changes (create / remove / move), so
+ * path-resolution caches (harmonic source path cache) don't re-walk the corpus
+ * on every content write.
+ */
+export const CORPUS_MEMBERSHIP_VERSION_SENTINEL = ".corpus-membership-version.log";
+
+/**
  * Out-of-band corpus-version bump (issue #1902) for code paths that write or
  * modify memory files WITHOUT going through a StorageManager mutation method
  * — review approval, governance restore, migration. Appends one byte to the
@@ -32,6 +41,9 @@ export function bumpMemoryCorpusVersionForDir(
     const stateDir = path.join(memoryDir, "state");
     mkdirSync(stateDir, { recursive: true });
     appendFileSync(path.join(stateDir, MEMORY_CORPUS_VERSION_SENTINEL), "x");
+    // Out-of-band writers (imports, migrations, governance restore) can add or
+    // move files without going through StorageManager: membership moves too.
+    appendFileSync(path.join(stateDir, CORPUS_MEMBERSHIP_VERSION_SENTINEL), "x");
   } catch {
     /* fail-open: never let a cache-coherence bump crash the primary operation */
   }
