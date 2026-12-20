@@ -291,6 +291,7 @@ interface InFlightCommitments {
 }
 
 interface InFlightQuestionRead {
+  version: number | undefined;
   completionListeners: Set<(questions: readonly ProactiveQuestionRecord[]) => void>;
   settled: boolean;
   result: readonly ProactiveQuestionRecord[];
@@ -873,16 +874,46 @@ export async function maybeBuildProactiveSignalsSection(
         (s) => path.resolve(s.dir) === resolvedMemoryDir && Boolean(s.cacheKeyId),
       )?.cacheKeyId;
       const securityKeyId = options.questionCacheKeyId ?? sourceKeyId ?? "default";
-      const questionKey = `${resolvedMemoryDir}::${options.namespace ?? ""}::${securityKeyId}::${options.corpusVersion ?? ""}`;
-      let flight = inFlightQuestionReads.get(questionKey);
-      if (!flight) {
+      const questionKey = `${resolvedMemoryDir}::${options.namespace ?? ""}::${securityKeyId}`;
+      const waitFlight = (
+        target: InFlightQuestionRead,
+      ): Promise<{ settled: boolean; questions: readonly ProactiveQuestionRecord[] }> => {
+        if (target.settled) return Promise.resolve({ settled: true, questions: target.result });
+        if (controller.signal.aborted) return Promise.resolve({ settled: false, questions: [] });
+        return new Promise((resolve) => {
+          const onDone = (loaded: readonly ProactiveQuestionRecord[]) => {
+            controller.signal.removeEventListener("abort", onAbort);
+            target.completionListeners.delete(onDone);
+            resolve({ settled: true, questions: loaded });
+          };
+          const onAbort = () => {
+            target.completionListeners.delete(onDone);
+            resolve({ settled: false, questions: [] });
+          };
+          target.completionListeners.add(onDone);
+          controller.signal.addEventListener("abort", onAbort, { once: true });
+        });
+      };
+
+      while (true) {
+        if (controller.signal.aborted) return;
+        const existing = inFlightQuestionReads.get(questionKey);
+        if (existing) {
+          const outcome = await waitFlight(existing);
+          if (!outcome.settled || controller.signal.aborted) return;
+          if (existing.version === options.corpusVersion) {
+            questionCandidates = outcome.questions;
+            return;
+          }
+          continue;
+        }
         const created: InFlightQuestionRead = {
+          version: options.corpusVersion,
           completionListeners: new Set<(questions: readonly ProactiveQuestionRecord[]) => void>(),
           settled: false,
           result: [],
         };
         inFlightQuestionReads.set(questionKey, created);
-        flight = created;
         const settleQuestions = (loaded: readonly ProactiveQuestionRecord[]) => {
           created.settled = true;
           created.result = loaded;
@@ -900,25 +931,12 @@ export async function maybeBuildProactiveSignalsSection(
             (loaded) => settleQuestions(loaded),
             () => settleQuestions([]),
           );
-      }
-      if (flight.settled) {
-        questionCandidates = flight.result;
+        const outcome = await waitFlight(created);
+        if (outcome.settled) {
+          questionCandidates = outcome.questions;
+        }
         return;
       }
-      if (controller.signal.aborted) return;
-      questionCandidates = await new Promise<readonly ProactiveQuestionRecord[]>((resolve) => {
-        const onDone = (loaded: readonly ProactiveQuestionRecord[]) => {
-          controller.signal.removeEventListener("abort", onAbort);
-          flight.completionListeners.delete(onDone);
-          resolve(loaded);
-        };
-        const onAbort = () => {
-          flight.completionListeners.delete(onDone);
-          resolve([]);
-        };
-        flight.completionListeners.add(onDone);
-        controller.signal.addEventListener("abort", onAbort, { once: true });
-      });
     })();
 
     const contradictionsTask: Promise<void> = (async () => {

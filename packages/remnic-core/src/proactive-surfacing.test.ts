@@ -409,13 +409,15 @@ test("maybeBuildProactiveSignalsSection preserves loaded commitments when readQu
       },
       listContradictions: async () => ({ pairs: [] }),
     };
-    const section = await maybeBuildProactiveSignalsSection(opts);
-    const section2 = await maybeBuildProactiveSignalsSection(opts);
+    const section = await maybeBuildProactiveSignalsSection({ ...opts, corpusVersion: 1 });
+    const section2 = await maybeBuildProactiveSignalsSection({ ...opts, corpusVersion: 2 });
+    const section3 = await maybeBuildProactiveSignalsSection({ ...opts, corpusVersion: 3 });
     assert.ok(section, "loaded commitment must survive stalled readQuestions");
     assert.match(section, /Commitment must survive when question reader stalls/);
     assert.ok(section2, "repeated recall while readQuestions is stalled must still surface commitments");
     assert.match(section2, /Commitment must survive when question reader stalls/);
-    assert.equal(questionReadCalls, 1, "repeated recalls must not pile up duplicate stalled readQuestions calls");
+    assert.ok(section3, "version-bumped recall while readQuestions is stalled must still surface commitments");
+    assert.equal(questionReadCalls, 1, "repeated recalls across corpusVersion bumps must not pile up duplicate stalled readQuestions calls");
   } finally {
     clearProactiveCommitmentsCacheForTest();
     await rm(dir, { recursive: true, force: true });
