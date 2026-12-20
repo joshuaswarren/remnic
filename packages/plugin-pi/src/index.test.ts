@@ -4895,7 +4895,7 @@ test("session_before_compact keeps the weak identity cursor; retained entries st
 
 test("session_before_compact with compaction disabled still protects a same-text undelivered entry (wB review)", async (t) => {
   const originalFetch = globalThis.fetch;
-  const observeBodies: Array<{ messages?: Array<{ content?: string }> }> = [];
+  const observeBodies: Array<{ messages?: Array<{ content?: string; rawContent?: { id?: string } }> }> = [];
   globalThis.fetch = async (input, init) => {
     if (String(input).endsWith("/engram/v1/observe")) {
       observeBodies.push(JSON.parse(String(init?.body ?? "{}")));
@@ -4923,8 +4923,10 @@ test("session_before_compact with compaction disabled still protects a same-text
   // Branch [X, Y] carries identical user text. Only Y was delivered live, so
   // Y holds the identity slot + the single replay credit. A before_compact
   // hook that wiped the cursor would let X consume Y's credit and lose X.
-  const rawX = { role: "user", content: "same text" };
-  const rawY = { role: "user", content: "same text" };
+  // Distinct message ids keep the observedHash dedupe from collapsing X and
+  // Y, so the shutdown send must name X (content alone cannot tell them apart).
+  const rawX = { role: "user", content: "same text", id: "x" };
+  const rawY = { role: "user", content: "same text", id: "y" };
   const branch = [
     { id: "x", message: rawX },
     { id: "y", message: rawY },
@@ -4945,8 +4947,8 @@ test("session_before_compact with compaction disabled still protects a same-text
   await emit("session_shutdown", {}, ctx);
 
   assert.equal(observeBodies.length, 1);
-  const sentContents = (observeBodies[0].messages ?? []).map((m) => m.content);
-  assert.deepEqual(sentContents, ["same text"], "the undelivered lookalike X sends; only the delivered Y is suppressed");
+  const sentIds = (observeBodies[0].messages ?? []).map((m) => (m.rawContent as { id?: string } | undefined)?.id);
+  assert.deepEqual(sentIds, ["x"], "the undelivered lookalike X sends; only the delivered Y is suppressed");
 });
 
 test("a replay credit recorded by a drain mid-scan does not suppress an earlier same-content entry (review cursor)", async () => {
