@@ -4780,3 +4780,71 @@ test("collectUnobservedBranchMessages yields on every-skipped scans too (review)
   assert.equal(interleaved, true, "identity-skip iterations still surrender the event loop");
   assert.equal(unobserved.length, 0);
 });
+
+test("session_before_compact clears the identity cursor; the replay keys still dedupe the kept tail (review)", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const observeBodies: Array<{ messages?: Array<{ content?: string }> }> = [];
+  globalThis.fetch = async (input, init) => {
+    if (String(input).endsWith("/engram/v1/observe")) {
+      observeBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const { pi, emit } = makePiHarness();
+  const extension = createRemnicPiExtension({
+    config: {
+      ...baseConfig(),
+      authToken: "test-token",
+      recallEnabled: false,
+      compactionEnabled: false,
+      mcpToolsEnabled: false,
+      statusEnabled: false,
+    },
+  });
+  // SAFETY: the harness implements the PiApi surface the extension uses.
+  await extension(pi as any);
+
+  let observedReads = 0;
+  const observed = Array.from({ length: 4 }, (_, i) => ({
+    get role() {
+      observedReads += 1;
+      return "assistant";
+    },
+    get content() {
+      observedReads += 1;
+      return `observed ${i}`;
+    },
+  }));
+  const branch = [
+    ...observed.map((message, i) => ({ id: `e-${i}`, message })),
+    { id: "tail-0", message: { role: "user", content: "unseen" } },
+  ];
+  const ctx = {
+    cwd: "/tmp/remnic-pi",
+    sessionManager: {
+      getSessionId: () => "compact-cursor-test",
+      getEntries: () => [],
+      getBranch: () => branch,
+    },
+  };
+
+  for (const message of observed) {
+    await emit("turn_end", { message }, ctx);
+  }
+  const readsAfterTurns = observedReads;
+  observeBodies.length = 0;
+
+  await emit("session_before_compact", { preparation: {} }, ctx);
+  await emit("session_shutdown", {}, ctx);
+
+  // The cleared cursor cost a re-parse of the kept entries, but the replay
+  // keys still suppressed every delivered message — only the tail sent.
+  assert.ok(observedReads > readsAfterTurns, "identity coverage was dropped, forcing a re-parse");
+  assert.equal(observeBodies.length, 1);
+  const sentContents = (observeBodies[0].messages ?? []).map((m) => m.content);
+  assert.deepEqual(sentContents, ["unseen"]);
+});

@@ -338,6 +338,12 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
     pi.on("session_before_compact", async (event, ctx) => {
       const session = snapshotPiContext(ctx);
       if (!session) return;
+      // Compaction replaces the branch: pre-compaction message objects stay
+      // alive through the identity cursor otherwise, negating the memory win.
+      // The post-compaction branch is small, so losing O(1) coverage for the
+      // dropped entries costs a bounded re-parse at shutdown while replay keys
+      // keep dedupe intact for whatever the branch retains (kilo review).
+      sessionStates.get(session.sessionKey)?.liveObservedRawMessages.clear();
       if (!config.compactionEnabled || !config.authToken) return;
       const preparation = event.preparation ?? {};
       // omp aborts this hook at ~30s. One deadline covers all three calls and none retries, so a

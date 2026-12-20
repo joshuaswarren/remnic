@@ -831,7 +831,8 @@ export function isTransientNetworkError(err: unknown): boolean {
  * the next hook (codex review). These errors only arise from transient
  * connection failures, never from a semantic HTTP response.
  */
-export function isDaemonUnreachableError(err: Error): boolean {
+export function isDaemonUnreachableError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
   if (/Remnic request timed out/.test(err.message)) return true;
   if (/Remnic request exceeded the \d+ms budget before retry/.test(err.message)) return true;
   // Multi-chunk observe throws its own budget-exceeded message when the shared
