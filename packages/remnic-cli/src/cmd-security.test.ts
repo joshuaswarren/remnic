@@ -1,0 +1,159 @@
+/**
+ * Standalone-CLI wiring for `remnic security quarantine-untrusted` and
+ * `remnic security heal-untrusted-quarantine` (#1955, review follow-up).
+ *
+ * Drives the real `remnic` dispatcher through `runCli` against a temp memory
+ * store and config, proving both subcommands resolve (instead of falling into
+ * the unknown-subcommand error) and honour their flags end to end.
+ */
+
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { runCli } from "./run-cli.js";
+
+function configRecord(memoryDir: string): Record<string, unknown> {
+  return {
+    openaiApiKey: "sk-test",
+    memoryDir,
+    workspaceDir: path.join(memoryDir, "workspace"),
+    qmdEnabled: false,
+    embeddingFallbackEnabled: false,
+    chunkingEnabled: false,
+    namespacesEnabled: false,
+  };
+}
+
+function memoryMarkdown(id: string, origin: string, tags: string[] = []): string {
+  const timestamp = "2026-12-20T12:00:00.000Z";
+  return [
+    "---",
+    `id: ${id}`,
+    "category: fact",
+    `created: ${timestamp}`,
+    `updated: ${timestamp}`,
+    "source: test",
+    "confidence: 0.8",
+    "confidenceTier: explicit",
+    `tags: [${tags.map((tag) => `"${tag}"`).join(", ")}]`,
+    `origin: ${origin}`,
+    "---",
+    `content for ${id}`,
+    "",
+  ].join("\n");
+}
+
+async function writeMemoryFile(
+  memoryDir: string,
+  id: string,
+  origin: string,
+  tags: string[] = [],
+): Promise<void> {
+  const filePath = path.join(memoryDir, "facts", "2026-12-20", `${id}.md`);
+  await mkdir(path.dirname(filePath), { recursive: true });
+  await writeFile(filePath, memoryMarkdown(id, origin, tags), "utf8");
+}
+
+interface CliEnv {
+  configPath: string;
+  memoryDir: string;
+  home: string;
+}
+
+async function makeCliEnv(): Promise<CliEnv> {
+  const root = await mkdtemp(path.join(tmpdir(), "remnic-cli-security-"));
+  const memoryDir = path.join(root, "memories");
+  await mkdir(memoryDir, { recursive: true });
+  const configPath = path.join(root, "remnic.config.json");
+  await writeFile(configPath, JSON.stringify(configRecord(memoryDir)), "utf8");
+  return { configPath, memoryDir, home: root };
+}
+
+function cliEnv(env: CliEnv): Record<string, string> {
+  return {
+    REMNIC_CONFIG_PATH: env.configPath,
+    REMNIC_MEMORY_DIR: env.memoryDir,
+    HOME: env.home,
+    USERPROFILE: env.home,
+  };
+}
+
+test("security heal-untrusted-quarantine rejects an option token as the --ids operand", async () => {
+  const env = await makeCliEnv();
+  try {
+    for (const rest of [
+      ["--ids", "--write"],
+      ["--ids", "--json"],
+    ]) {
+      const result = await runCli(["security", "heal-untrusted-quarantine", ...rest], {
+        env: cliEnv(env),
+      });
+      assert.equal(result.exitCode, 1, `${rest.join(" ")} must fail fast`);
+      assert.match(result.stderr, /--ids requires a comma-separated value/);
+    }
+  } finally {
+    await rm(env.home, { recursive: true, force: true });
+  }
+});
+
+test("security quarantine-untrusted is dispatched by the standalone CLI", async () => {
+  const env = await makeCliEnv();
+  try {
+    await writeMemoryFile(env.memoryDir, "connector-row", "connector:calendar");
+    await writeMemoryFile(env.memoryDir, "import-row", "import:documents");
+    await writeMemoryFile(env.memoryDir, "user-row", "user");
+
+    const result = await runCli(["security", "quarantine-untrusted", "--write", "--json"], {
+      env: cliEnv(env),
+    });
+    assert.equal(result.exitCode, 0, `quarantine-untrusted failed: ${result.stderr}`);
+    const report = JSON.parse(result.stdout) as {
+      dryRun: boolean;
+      untrustedMatches: number;
+      quarantinedMemoryIds: string[];
+    };
+    assert.equal(report.dryRun, false);
+    assert.equal(report.untrustedMatches, 2);
+    assert.deepEqual([...report.quarantinedMemoryIds].sort(), ["connector-row", "import-row"]);
+  } finally {
+    await rm(env.home, { recursive: true, force: true });
+  }
+});
+
+test("security heal-untrusted-quarantine --ids narrows the heal to the named memory", async () => {
+  const env = await makeCliEnv();
+  try {
+    await writeMemoryFile(env.memoryDir, "connector-row", "connector:calendar");
+    await writeMemoryFile(env.memoryDir, "import-row", "import:documents");
+    const sweep = await runCli(["security", "quarantine-untrusted", "--write", "--json"], {
+      env: cliEnv(env),
+    });
+    assert.equal(sweep.exitCode, 0, `sweep failed: ${sweep.stderr}`);
+
+    const heal = await runCli(
+      ["security", "heal-untrusted-quarantine", "--write", "--ids", "connector-row", "--json"],
+      { env: cliEnv(env) },
+    );
+    assert.equal(heal.exitCode, 0, `heal --ids failed: ${heal.stderr}`);
+    const report = JSON.parse(heal.stdout) as { healedMemoryIds: string[] };
+    assert.deepEqual(report.healedMemoryIds, ["connector-row"]);
+  } finally {
+    await rm(env.home, { recursive: true, force: true });
+  }
+});
+
+test("security rejects an unknown subcommand with usage", async () => {
+  const env = await makeCliEnv();
+  try {
+    const unknown = await runCli(["security", "not-a-subcommand"], { env: cliEnv(env) });
+    assert.equal(unknown.exitCode, 1);
+    for (const subcommand of ["audit-memory", "quarantine-untrusted", "heal-untrusted-quarantine"]) {
+      assert.ok(unknown.stderr.includes(subcommand), `usage should mention ${subcommand}`);
+    }
+  } finally {
+    await rm(env.home, { recursive: true, force: true });
+  }
+});

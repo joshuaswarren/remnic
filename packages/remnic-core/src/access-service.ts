@@ -34,6 +34,7 @@ import { readAggregateExtractionWatermark } from "./orchestration/extraction-wat
 import { ReplicaDivergenceMonitor } from "./replica-divergence.js";
 import type { ResolveSecretRefFn } from "./resolve-auth-token.js";
 import { buildAccessWriteRequestFingerprint, buildObserveRequestFingerprint } from "./write-envelope.js";
+import { withoutUntrustedSourceQuarantineTag } from "./security/untrusted-source-quarantine.js";
 import { UNATTRIBUTED_ACCESS_WRITE_ORIGIN } from "./shared-context/envelope-io.js";
 import { isSharedContextWriteInputError } from "./shared-context/write-output-controls.js";
 import { daySummaryAutoOptions, type LocationContextRequestOptions } from "./location/tagging.js";
@@ -4042,11 +4043,15 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       };
     }
 
+    // An operator disposition owns the row's quarantine state: drop the sweep
+    // marker so a later heal cannot restore a row this path quarantined.
+    const tags = withoutUntrustedSourceQuarantineTag(memory.frontmatter.tags);
     const updated = await storage.writeMemoryFrontmatter(
       memory,
       {
         status: request.status,
         updated: updatedAt,
+        ...(tags === memory.frontmatter.tags ? {} : { tags }),
       },
       lifecycle
     );

@@ -78,6 +78,7 @@ import {
   type AuditMemoryStoreOptions,
 } from "./security/audit-memory.js";
 import { registerSecurityCommands } from "./security/audit-memory-cli.js";
+import { withoutUntrustedSourceQuarantineTag } from "./security/untrusted-source-quarantine.js";
 import {
   rebuildMemoryProjection,
   repairMemoryProjection,
@@ -1127,9 +1128,13 @@ export async function runMemoryReviewDispositionCliCommand(
   const storage = new (await import("./storage.js")).StorageManager(options.memoryDir);
   const memory = await storage.getMemoryById(options.memoryId);
   if (!memory) throw new Error(`memory not found: ${options.memoryId}`);
+  // An operator disposition owns the row's quarantine state: drop the sweep
+  // marker so a later heal cannot restore a row this path quarantined.
+  const tags = withoutUntrustedSourceQuarantineTag(memory.frontmatter.tags);
   const updated = await storage.writeMemoryFrontmatter(memory, {
     status: options.status,
     updated: (options.now ?? new Date()).toISOString(),
+    ...(tags === memory.frontmatter.tags ? {} : { tags }),
   }, {
     actor: "cli.review-disposition",
     reasonCode: options.reasonCode,

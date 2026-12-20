@@ -12,6 +12,7 @@ import {
   type UntrustedSourceQuarantineStorage,
   healUntrustedSourceQuarantine,
   sweepUntrustedSourceMemories,
+  withoutUntrustedSourceQuarantineTag,
 } from "./untrusted-source-quarantine.js";
 
 // Authority disabled: recall fences nothing, so heal restores every tagged row.
@@ -354,4 +355,14 @@ test("heal skips tagged rows the active recall fence does not cover", async () =
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("withoutUntrustedSourceQuarantineTag strips only the sweep marker", () => {
+  const untagged = ["ops", "keep-me"];
+  assert.equal(withoutUntrustedSourceQuarantineTag(untagged), untagged);
+  assert.equal(withoutUntrustedSourceQuarantineTag(undefined), undefined);
+  assert.deepEqual(
+    withoutUntrustedSourceQuarantineTag(["ops", UNTRUSTED_SOURCE_QUARANTINE_TAG, "keep-me"]),
+    ["ops", "keep-me"],
+  );
 });

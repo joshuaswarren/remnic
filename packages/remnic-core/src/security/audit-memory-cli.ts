@@ -4,6 +4,7 @@
  * Behaviour is identical to the inline registration it replaces.
  */
 
+import { resolveSecurityCapabilities } from "../capabilities.js";
 import type { CliCommand } from "../cli.js";
 import { runAuditMemoryCliCommand } from "../cli.js";
 import type { Orchestrator } from "../orchestrator.js";
@@ -107,7 +108,7 @@ export function registerSecurityCommands(
         // Heal only restores rows the active recall fence still covers, so a
         // healed memory re-enters recall fenced — never promoted to trusted.
         recallFence: {
-          enabled: orchestrator.config.originAuthorityEnabled,
+          enabled: resolveSecurityCapabilities(orchestrator.config).originAuthority,
           untrustedOrigins: orchestrator.config.untrustedOrigins,
         },
         write: options.write === true,

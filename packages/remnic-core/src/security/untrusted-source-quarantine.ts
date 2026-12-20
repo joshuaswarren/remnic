@@ -32,6 +32,17 @@ export const UNTRUSTED_SOURCE_QUARANTINE_TAG = "quarantine:untrusted-source";
 export const UNTRUSTED_SOURCE_QUARANTINE_RULE_VERSION = "untrusted-source-quarantine.v1";
 
 /**
+ * Remove the sweep marker from a tags list. Non-sweep operator disposition
+ * paths call this when they write a status: the disposition takes ownership
+ * of the row's quarantine state, so a later heal must not restore a row that
+ * another path quarantined. Returns the same array when the marker is absent.
+ */
+export function withoutUntrustedSourceQuarantineTag(tags: string[] | undefined): string[] | undefined {
+  if (tags === undefined || !tags.includes(UNTRUSTED_SOURCE_QUARANTINE_TAG)) return tags;
+  return tags.filter((tag) => tag !== UNTRUSTED_SOURCE_QUARANTINE_TAG);
+}
+
+/**
  * Origins the sweep treats as external/untrusted by default. `unknown` is
  * intentionally excluded: legacy rows without provenance are ambiguous, and
  * quarantining the whole legacy corpus by default would be destructive. Pass
@@ -186,7 +197,9 @@ export interface UntrustedSourceHealRecallFence {
 /**
  * Restore memories the sweep tagged. Only rows carrying
  * UNTRUSTED_SOURCE_QUARANTINE_TAG and still `status: quarantined` are
- * eligible — operator-quarantined or injection-screen rows are untouched.
+ * eligible — operator-quarantined or injection-screen rows are untouched,
+ * because the disposition paths strip the sweep marker when they write a
+ * status (`withoutUntrustedSourceQuarantineTag`).
  * `memoryIds` optionally narrows the heal to a subset.
  *
  * `recallFence` is the resolved recall fence configuration. With authority
