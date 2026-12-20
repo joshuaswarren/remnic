@@ -3807,6 +3807,56 @@ export function registerCli(
           if (!reportHasMachineReadableOutput(options)) console.log("OK");
         });
 
+      const qmdCmd = cmd
+        .command("qmd")
+        .description("QMD patched-build maintenance (docs/qmd-2.9.0.md)");
+      qmdCmd
+        .command("status")
+        .description("Probe the installed QMD build and report patch markers")
+        .option("--json", "Emit machine-readable JSON only")
+        .action(async (...args: unknown[]) => {
+          const options = (args[0] ?? {}) as Record<string, unknown>;
+          const { probeQmdInstall } = await import("./qmd-patched-build.js");
+          const probe = await probeQmdInstall({});
+          if (reportHasMachineReadableOutput(options)) {
+            console.log(JSON.stringify(probe, null, 2));
+          } else {
+            console.log(`qmd path:      ${probe.qmdPath}`);
+            console.log(`binary:        ${probe.binaryPath ?? "not found"}`);
+            console.log(`version:       ${probe.version ?? "unknown"}`);
+            console.log(`package dir:   ${probe.packageDir ?? "unresolved"}`);
+            if (probe.markers) {
+              console.log(`markers:       vram-padding=${probe.markers.vramPadding} stdout-jsonrpc=${probe.markers.stdoutJsonRpc} cancel-cursor=${probe.markers.cancelCursor}`);
+            } else {
+              console.log("markers:       unknown (package layout unresolved)");
+            }
+            console.log(`patched:       ${probe.patched === null ? "unknown" : probe.patched ? "yes" : "NO — run `openclaw engram qmd patch`"}`);
+          }
+          if (probe.patched === false) process.exitCode = 1;
+        });
+      qmdCmd
+        .command("patch")
+        .description("Build and install the pinned patched QMD build (idempotent; no-op when already patched)")
+        .option("--json", "Emit machine-readable JSON only")
+        .action(async (...args: unknown[]) => {
+          const options = (args[0] ?? {}) as Record<string, unknown>;
+          const { ensureQmdPatchedBuild, cleanupQmdPatchWorkDir } = await import(
+            "./qmd-patched-build.js"
+          );
+          const result = await ensureQmdPatchedBuild({});
+          await cleanupQmdPatchWorkDir(result.workDir);
+          if (reportHasMachineReadableOutput(options)) {
+            console.log(JSON.stringify(result, null, 2));
+          } else {
+            console.log(result.message);
+          }
+          if (!result.ok) {
+            process.exitCode = 1;
+            return;
+          }
+          if (!reportHasMachineReadableOutput(options)) console.log("OK");
+        });
+
       // Tier visibility (issue #686 PR 5/6) — operator-facing read-only
       // surfaces for inspecting hot↔cold tier distribution and
       // explaining why a single memory ended up where it did.

@@ -1,0 +1,133 @@
+diff --git a/src/llm.ts b/src/llm.ts
+index f76b31f..e17fd2a 100644
+--- a/src/llm.ts
++++ b/src/llm.ts
+@@ -2103,13 +2137,18 @@ export class LlamaCpp implements LLM {
+       });
+     }
+     if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
+-    return this.withOperationLease(() => this.rerankOnContexts(query, documents));
++    return this.withOperationLease(() => this.rerankOnContexts(query, documents, options));
+   }
+ 
+   /** Body of rerank(), run under an operation lease. */
+-  private async rerankOnContexts(query: string, documents: RerankDocument[]): Promise<RerankResult> {
++  private async rerankOnContexts(query: string, documents: RerankDocument[], options: RerankOptions = {}): Promise<RerankResult> {
+     // Ping activity at start to keep models alive during this operation
+     this.touchActivity();
++    if (options.signal?.aborted) {
++      const err = new Error("qmd rerank aborted");
++      err.name = "AbortError";
++      throw err;
++    }
+     const contexts = await this.ensureRerankContexts();
+ 
+     if (contexts.length === 0) {
+@@ -2169,17 +2208,29 @@ export class LlamaCpp implements LLM {
+       )
+     );
+     const activeContexts = contexts.slice(0, activeContextCount);
+-    const chunkSize = Math.ceil(texts.length / activeContexts.length);
+-    const chunks = Array.from({ length: activeContexts.length }, (_, i) =>
+-      texts.slice(i * chunkSize, (i + 1) * chunkSize)
+-    ).filter(chunk => chunk.length > 0);
+-
+-    const allScores = await Promise.all(
+-      chunks.map((chunk, i) => activeContexts[i]!.rankAll(query, chunk))
+-    );
++    // context.rank() shares _evaluateRankingForInput with rankAll(), so a
++    // document that finishes has the same score. The cursor lets an MCP
++    // cancel stop between documents instead of waiting for the whole chunk.
++    // A cancelled call throws and does not publish a partial ranking.
++    const signal = options.signal;
++    const scores = new Array<number>(texts.length);
++    let cursor = 0;
++    await Promise.all(activeContexts.map(async (ctx) => {
++      while (true) {
++        if (signal?.aborted) return;
++        const index = cursor++;
++        if (index >= texts.length) return;
++        scores[index] = await ctx.rank(query, texts[index]!);
++      }
++    }));
++    if (signal?.aborted) {
++      const err = new Error("qmd rerank aborted");
++      err.name = "AbortError";
++      throw err;
++    }
+ 
+     // Reassemble scores in original order and sort
+-    const flatScores = allScores.flat();
++    const flatScores = scores;
+     const ranked = texts
+       .map((text, i) => ({ document: text, score: flatScores[i]! }))
+       .sort((a, b) => b.score - a.score);
+diff --git a/test/llm.test.ts b/test/llm.test.ts
+index eb35c35..b4c4400 100644
+--- a/test/llm.test.ts
++++ b/test/llm.test.ts
+@@ -779,12 +779,16 @@ describe("LlamaCpp rerank deduping", () => {
+   test("deduplicates identical document texts before scoring", async () => {
+     const llm = new LlamaCpp({}) as any;
+     llm._ciMode = false; // allow unit test even in CI (mocked, no real models)
+-    const rankAll = vi.fn(async (_query: string, docs: string[]) =>
+-      docs.map((doc) => doc === "shared chunk" ? 0.9 : 0.2)
+-    );
++    // rank() is one document. Dedup still means each distinct text is scored
++    // once, then the score is copied onto every file that shared that text.
++    const scored: string[] = [];
++    const rank = vi.fn(async (_query: string, doc: string) => {
++      scored.push(doc);
++      return doc === "shared chunk" ? 0.9 : 0.2;
++    });
+ 
+     llm.touchActivity = vi.fn();
+-    llm.ensureRerankContexts = vi.fn().mockResolvedValue([{ rankAll }]);
++    llm.ensureRerankContexts = vi.fn().mockResolvedValue([{ rank }]);
+     llm.ensureRerankModel = vi.fn().mockResolvedValue({
+       tokenize: (text: string) => Array.from(text),
+       detokenize: (tokens: string[]) => tokens.join(""),
+@@ -796,8 +800,10 @@ describe("LlamaCpp rerank deduping", () => {
+       { file: "c.md", text: "different chunk" },
+     ]);
+ 
+-    expect(rankAll).toHaveBeenCalledTimes(1);
+-    expect(rankAll).toHaveBeenCalledWith("query", ["shared chunk", "different chunk"]);
++    expect(rank).toHaveBeenCalledTimes(2);
++    expect(scored).toEqual(["shared chunk", "different chunk"]);
++    expect(rank).toHaveBeenNthCalledWith(1, "query", "shared chunk");
++    expect(rank).toHaveBeenNthCalledWith(2, "query", "different chunk");
+     expect(result.results).toHaveLength(3);
+ 
+     const scoreByFile = new Map(result.results.map((item) => [item.file, item.score]));
+@@ -1231,9 +1237,9 @@ describe.skipIf(!!process.env.CI)("LlamaCpp Integration", () => {
+         detokenize: (tokens: string[]) => tokens.join(""),
+       };
+       const fakeContexts = Array.from({ length: 4 }, (_, idx) => ({
+-        rankAll: async (_query: string, docs: string[]) => {
++        rank: async (_query: string, _doc: string) => {
+           calls.push(idx);
+-          return docs.map(() => 0.5);
++          return 0.5;
+         },
+       }));
+ 
+@@ -1248,7 +1254,17 @@ describe.skipIf(!!process.env.CI)("LlamaCpp Integration", () => {
+       const result = await freshLlm.rerank("topic 1", documents);
+ 
+       expect(result.results).toHaveLength(20);
+-      expect(calls).toEqual([0, 1]);
++      // 20 unique docs and a target of 10 per context → 2 contexts, not 4.
++      // rank() is one document, so each active context records one call per
++      // document it scores. Contexts 2 and 3 must stay idle, and both active
++      // contexts must take work.
++      expect(calls).toHaveLength(20);
++      expect(new Set(calls)).toEqual(new Set([0, 1]));
++      expect(calls.filter((idx) => idx === 0).length).toBeGreaterThan(0);
++      expect(calls.filter((idx) => idx === 1).length).toBeGreaterThan(0);
++      for (const doc of result.results) {
++        expect(doc.score).toBe(0.5);
++      }
+     });
+ 
+     test("truncates and reranks document exceeding 2048 token context size", async () => {

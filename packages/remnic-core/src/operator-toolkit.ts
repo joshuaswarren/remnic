@@ -186,6 +186,10 @@ export interface OperatorSetupReport {
     available: boolean;
     collectionState: "present" | "missing" | "unknown" | "skipped";
     debugStatus: string;
+    patchedBuild?: {
+      version: string | null;
+      patched: boolean | null;
+    };
   };
   nativeKnowledge: {
     enabled: boolean;
@@ -759,6 +763,19 @@ export async function runOperatorSetup(options: OperatorSetupOptions): Promise<O
     : "skipped";
   const nativeKnowledgeStatus = await summarizeNativeKnowledgeStatus(options.orchestrator.config);
 
+  let qmdPatchProbe: { version: string | null; patched: boolean | null } | null = null;
+  if (qmdAvailable && resolveQmdCapabilities(options.orchestrator.config).qmd) {
+    try {
+      const { probeQmdInstall } = await import("./qmd-patched-build.js");
+      const probe = await probeQmdInstall({});
+      if (probe.binaryPath) {
+        qmdPatchProbe = { version: probe.version, patched: probe.patched };
+      }
+    } catch {
+      // Patch-marker probing is advisory; never fail setup on it.
+    }
+  }
+
   const memoryDocPath = path.join(options.orchestrator.config.workspaceDir, "MEMORY.md");
   const captureInstructionsMode =
     options.captureInstructionsMode
@@ -810,6 +827,9 @@ export async function runOperatorSetup(options: OperatorSetupOptions): Promise<O
     "Run `openclaw engram inventory --json` to capture a baseline footprint.",
     "If QMD is enabled and the collection is missing, add the collection to `~/.config/qmd/index.yml` and run `qmd update && qmd embed`.",
   ];
+  if (qmdPatchProbe?.patched === false) {
+    nextSteps.push("QMD is a stock npm build without the Remnic patches — run `openclaw engram qmd patch` (idempotent) or follow docs/qmd-2.9.0.md.");
+  }
   if (explicitCaptureEnabled && !memoryDocExists) {
     nextSteps.push("Run `openclaw engram setup --preview-capture-instructions` to review the managed explicit-capture snippet, then `--install-capture-instructions` to write it.");
   }
@@ -826,6 +846,7 @@ export async function runOperatorSetup(options: OperatorSetupOptions): Promise<O
       available: qmdAvailable,
       collectionState,
       debugStatus: options.orchestrator.qmd.debugStatus(),
+      ...(qmdPatchProbe ? { patchedBuild: qmdPatchProbe } : {}),
     },
     nativeKnowledge: nativeKnowledgeStatus,
     explicitCapture: {
@@ -1246,6 +1267,34 @@ export async function runOperatorDoctor(options: OperatorDoctorOptions): Promise
       debugStatus: options.orchestrator.qmd.debugStatus(),
     },
   });
+
+  if (resolveQmdCapabilities(config).qmd && qmdAvailable) {
+    const { probeQmdInstall } = await import("./qmd-patched-build.js");
+    const qmdProbe = await probeQmdInstall({});
+    if (qmdProbe.binaryPath) {
+      checks.push({
+        key: "qmd_patched_build",
+        status: qmdProbe.patched === true ? "ok" : "warn",
+        summary:
+          qmdProbe.patched === true
+            ? `QMD ${qmdProbe.version ?? ""} carries the Remnic patches.`.replace("  ", " ")
+            : qmdProbe.patched === false
+            ? `QMD ${qmdProbe.version ?? "unknown"} is a stock npm build and lacks the Remnic patches.`
+            : `QMD ${qmdProbe.version ?? "unknown"} patch markers could not be verified.`,
+        remediation:
+          qmdProbe.patched === true
+            ? undefined
+            : "Run `openclaw engram qmd patch` to build and install the pinned patched QMD (idempotent), or follow docs/qmd-2.9.0.md.",
+        details: {
+          version: qmdProbe.version,
+          binaryPath: qmdProbe.binaryPath,
+          packageDir: qmdProbe.packageDir,
+          markers: qmdProbe.markers,
+          patched: qmdProbe.patched,
+        },
+      });
+    }
+  }
 
   const conversationIndex = await options.orchestrator.conversationIndexCoordinator.getHealth();
   checks.push({

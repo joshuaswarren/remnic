@@ -2065,6 +2065,16 @@
       "remnic-source": "./src/qmd.ts",
       "import": "./dist/qmd.js"
     },
+    "./qmd-patched-build": {
+      "types": "./dist/qmd-patched-build.d.ts",
+      "remnic-source": "./src/qmd-patched-build.ts",
+      "import": "./dist/qmd-patched-build.js"
+    },
+    "./qmd-patched-build.js": {
+      "types": "./dist/qmd-patched-build.d.ts",
+      "remnic-source": "./src/qmd-patched-build.ts",
+      "import": "./dist/qmd-patched-build.js"
+    },
     "./reasoning-trace-recall": {
       "types": "./dist/reasoning-trace-recall.d.ts",
       "remnic-source": "./src/reasoning-trace-recall.ts",
@@ -3420,8 +3430,10 @@
     "src",
     "dist",
     "skills",
+    "patches",
     "scripts/build-with-heap.mjs",
     "scripts/ensure-better-sqlite3.mjs",
+    "scripts/qmd-autopatch.mjs",
     "scripts/faiss_index.py",
     "scripts/faiss_requirements.txt"
   ],
@@ -3433,7 +3445,7 @@
     "build": "node ./scripts/build-with-heap.mjs",
     "check-types": "tsc --noEmit",
     "test": "tsx --test 'src/**/*.test.ts'",
-    "postinstall": "node ./scripts/ensure-better-sqlite3.mjs",
+    "postinstall": "node ./scripts/ensure-better-sqlite3.mjs && node ./scripts/qmd-autopatch.mjs",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {

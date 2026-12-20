@@ -491,7 +491,7 @@ test("QmdClient auto-upgrade throttle key is scoped by qmd target", async () => 
 
 test("parseConfig exposes qmd 2.5 integration defaults and opt-in auto upgrade", () => {
   const defaults = parseConfig({});
-  assert.equal(defaults.qmdSupportedVersion, "2.8.3");
+  assert.equal(defaults.qmdSupportedVersion, "2.9.0");
   assert.equal(defaults.qmdAutoUpgradeEnabled, false);
   assert.equal(defaults.qmdChunkStrategy, "auto");
   assert.equal(defaults.qmdQueryRerankEnabled, true);

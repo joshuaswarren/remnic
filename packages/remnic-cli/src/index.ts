@@ -254,6 +254,7 @@ import {
   tryLoadBenchModule,
 } from "./optional-bench.js";
 import { cmdSecurity } from "./cmd-security.js";
+import { cmdQmd } from "./cmd-qmd.js";
 import {
   LAUNCHD_LABEL,
   LAUNCHD_LABEL_CANDIDATES,
@@ -478,6 +479,7 @@ type CommandName =
   | "who-knows"
   | "promotion-candidates"
   | "security"
+  | "qmd"
   | "wearables"
   | "meetings" | "timeline" | "okf" | "location" | "export" | "standup" | "journal" | "journal-vault" | "activity-privacy" | "activity-export" | "activity-status" | "vault-publish" | "codegraph"
   | "external-wiki"
@@ -12719,6 +12721,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       break;
     case "security":
       await cmdSecurity(rest);
+      break;
+    case "qmd":
+      await cmdQmd(rest);
       break;
     case "doctor":
       await cmdDoctor();

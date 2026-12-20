@@ -7,6 +7,11 @@ import { clearQmdResultCaches, getCachedQmdSearch, setCachedQmdSearch } from "./
 import { QmdDaemonSession } from "./qmd-daemon-session.js";
 import { createInflightJoiner } from "./qmd-mcp-cancel.js";
 import {
+  cleanupQmdPatchWorkDir,
+  ensureQmdPatchedBuild,
+  probeQmdInstall,
+} from "./qmd-patched-build.js";
+import {
   QMD_PROBE_RETRY_BACKOFF_MS,
   QMD_PROBE_TIMEOUT_MS,
   QMD_SUPPORTED_VERSION,
@@ -1288,13 +1293,30 @@ export class QmdClient
       log.warn(`QMD auto-upgrade skipped: ${status}`);
       return;
     }
-    if (compareQmdVersions(installed, supported) >= 0) {
-      recordAutoUpgradeStatus(
-        state,
-        targetKey,
-        `current: installed=${qmdVersionToString(installed)} supported=${qmdVersionToString(supported)}`
-      );
-      return;
+    const installedCurrent = compareQmdVersions(installed, supported) >= 0;
+    const needsPatchedBuild = !autoUpgradeInstallsStockPackage(this.qmdSupportedVersion);
+
+    if (installedCurrent) {
+      if (!needsPatchedBuild) {
+        recordAutoUpgradeStatus(
+          state,
+          targetKey,
+          `current: installed=${qmdVersionToString(installed)} supported=${qmdVersionToString(supported)}`
+        );
+        return;
+      }
+      // Stock npm at the supported version lacks the Remnic patches; the
+      // version string alone cannot prove the build is usable.
+      const probe = await probeQmdInstall({ qmdPath: this.qmdPath });
+      if (probe.patched !== false) {
+        const status =
+          probe.patched === true
+            ? `current: installed=${qmdVersionToString(installed)} supported=${qmdVersionToString(supported)} patched`
+            : `current: installed=${qmdVersionToString(installed)} supported=${qmdVersionToString(supported)} (patch markers unverifiable)`;
+        recordAutoUpgradeStatus(state, targetKey, status);
+        return;
+      }
+      // patched === false: same version, stock build — fall through and rebuild.
     }
     if (this.qmdPathSource === "configured") {
       const status = `skipped: configured qmdPath=${this.qmdPath}`;
@@ -1305,22 +1327,29 @@ export class QmdClient
       return;
     }
 
-    if (!autoUpgradeInstallsStockPackage(this.qmdSupportedVersion)) {
-      const status = `skipped: ${this.qmdSupportedVersion} needs the pinned patched build, not stock npm`;
-      recordAutoUpgradeStatus(state, targetKey, status);
-      log.warn(
-        `QMD auto-upgrade skipped: ${QMD_PACKAGE_NAME}@${this.qmdSupportedVersion} from npm lacks the patches Remnic needs and would migrate the index before a backup; follow docs/qmd-2.8.3.md.`
-      );
-      return;
-    }
-
     if (signal?.aborted) return;
     const packageSpec = `${QMD_PACKAGE_NAME}@${this.qmdSupportedVersion}`;
     try {
-      log.warn(
-        `QMD auto-upgrade: installed=${qmdVersionToString(installed)} supported=${qmdVersionToString(supported)}; running npm install -g ${packageSpec}`
-      );
-      await runProcessCommand("npm", ["install", "-g", packageSpec], QMD_AUTO_UPGRADE_TIMEOUT_MS, signal);
+      if (needsPatchedBuild) {
+        const patched = await ensureQmdPatchedBuild({
+          qmdPath: this.qmdPath,
+          supportedVersion: this.qmdSupportedVersion,
+          signal,
+        });
+        await cleanupQmdPatchWorkDir(patched.workDir);
+        if (!patched.ok) {
+          const status = `failed: ${patched.message}`;
+          recordAutoUpgradeStatus(state, targetKey, status);
+          log.warn(`QMD patched-build autopatch failed: ${status}`);
+          return;
+        }
+        log.warn(`QMD autopatch: ${patched.message}`);
+      } else {
+        log.warn(
+          `QMD auto-upgrade: installed=${qmdVersionToString(installed)} supported=${qmdVersionToString(supported)}; running npm install -g ${packageSpec}`
+        );
+        await runProcessCommand("npm", ["install", "-g", packageSpec], QMD_AUTO_UPGRADE_TIMEOUT_MS, signal);
+      }
       if (signal?.aborted) return;
       const postInstall = await this.probePostInstallQmdVersion(supported, signal);
       if (signal?.aborted) return;
