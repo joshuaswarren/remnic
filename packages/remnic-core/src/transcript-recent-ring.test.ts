@@ -6,16 +6,17 @@ import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
+import { parseConfig } from "./config.js";
 import { RecentTranscriptRing } from "./transcript-recent-ring.js";
 import { TranscriptManager } from "./transcript.js";
 import type { PluginConfig, TranscriptEntry } from "./types.js";
 
 function makeConfig(memoryDir: string): PluginConfig {
-  return { memoryDir, transcriptSkipChannelTypes: [] } as unknown as PluginConfig;
+  return parseConfig({ memoryDir, transcriptSkipChannelTypes: [] });
 }
 
 function entry(sessionKey: string, turnId: string, at: number, content = `content-${turnId}`): TranscriptEntry {
-  return { sessionKey, turnId, role: "user", content, timestamp: new Date(at).toISOString() } as TranscriptEntry;
+  return { sessionKey, turnId, role: "user", content, timestamp: new Date(at).toISOString() };
 }
 
 async function writeSession(memoryDir: string, sessionKey: string, entries: TranscriptEntry[]): Promise<void> {

@@ -80,7 +80,7 @@ export class RecentTranscriptRing {
     this.push(this.global, record, this.maxGlobalEntries, (evicted) => {
       if (evicted.timestampMs > this.globalEvictedMaxMs) this.globalEvictedMaxMs = evicted.timestampMs;
     });
-    if (typeof entry.sessionKey === "string" && entry.sessionKey.length > 0) {
+    if (entry.sessionKey.length > 0) {
       let sessionRing = this.sessions.get(entry.sessionKey);
       if (!sessionRing) {
         sessionRing = [];
