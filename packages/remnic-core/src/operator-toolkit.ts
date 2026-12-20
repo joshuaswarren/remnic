@@ -713,7 +713,7 @@ export async function runOperatorSetup(options: OperatorSetupOptions): Promise<O
 
   const qmdPatchProbe =
     qmdAvailable && resolveQmdCapabilities(options.orchestrator.config).qmd
-      ? await probeQmdPatchedBuildSummary()
+      ? await probeQmdPatchedBuildSummary(options.orchestrator.config.qmdPath)
       : null;
 
   const memoryDocPath = path.join(options.orchestrator.config.workspaceDir, "MEMORY.md");
@@ -1212,6 +1212,7 @@ export async function runOperatorDoctor(options: OperatorDoctorOptions): Promise
 
   const qmdPatchCheck = await buildQmdPatchedBuildCheck(
     resolveQmdCapabilities(config).qmd && qmdAvailable,
+    config.qmdPath,
   );
   if (qmdPatchCheck) checks.push(qmdPatchCheck);
 

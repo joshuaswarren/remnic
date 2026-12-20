@@ -1294,6 +1294,7 @@ export class QmdClient
       supported,
       supportedVersion: this.qmdSupportedVersion,
       qmdPath: this.qmdPath,
+      signal,
     });
     if (currentStatus !== null) {
       recordAutoUpgradeStatus(state, targetKey, currentStatus);

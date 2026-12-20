@@ -138,6 +138,7 @@ export async function resolveQmdBinary(
 export async function resolveQmdPackageDir(
   binaryPath: string,
   run: QmdPatchRunner = defaultRunner,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   let real = binaryPath;
   try {
@@ -180,7 +181,7 @@ export async function resolveQmdPackageDir(
 
   // npm global layout fallback: <prefix>/lib/node_modules/@tobilu/qmd
   try {
-    const { stdout } = await run("npm", ["root", "-g"], { timeoutMs: 15_000 });
+    const { stdout } = await run("npm", ["root", "-g"], { timeoutMs: 15_000, signal });
     const root = stdout.trim();
     if (root) {
       const pkg = path.join(root, "@tobilu", "qmd");
@@ -219,6 +220,7 @@ export async function probeQmdInstall(options: {
   qmdPath?: string;
   env?: NodeJS.ProcessEnv;
   run?: QmdPatchRunner;
+  signal?: AbortSignal;
 } = {}): Promise<QmdInstallProbe> {
   const env = options.env ?? process.env;
   const run = options.run ?? defaultRunner;
@@ -238,7 +240,7 @@ export async function probeQmdInstall(options: {
   probe.binaryPath = binary;
 
   try {
-    const result = await run(binary, ["--version"], { timeoutMs: 20_000 });
+    const result = await run(binary, ["--version"], { timeoutMs: 20_000, signal: options.signal });
     const combined = `${result.stdout}\n${result.stderr}`;
     probe.version = parseQmdVersionOutput(result.stdout, result.stderr);
     probe.versionTuple = probe.version ? parseQmdVersion(probe.version) : null;
@@ -255,7 +257,7 @@ export async function probeQmdInstall(options: {
     return probe;
   }
 
-  probe.packageDir = await resolveQmdPackageDir(binary, run);
+  probe.packageDir = await resolveQmdPackageDir(binary, run, options.signal);
   if (probe.packageDir) {
     probe.markers = await readMarkers(probe.packageDir);
     probe.patched = probe.markers
@@ -332,7 +334,12 @@ export interface EnsureQmdPatchOptions {
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
   run?: QmdPatchRunner;
-  probe?: (options: { qmdPath?: string; env?: NodeJS.ProcessEnv; run?: QmdPatchRunner }) => Promise<QmdInstallProbe>;
+  probe?: (options: {
+    qmdPath?: string;
+    env?: NodeJS.ProcessEnv;
+    run?: QmdPatchRunner;
+    signal?: AbortSignal;
+  }) => Promise<QmdInstallProbe>;
   log?: (message: string) => void;
 }
 
@@ -448,7 +455,7 @@ export async function ensureQmdPatchedBuild(
   const supportedVersion = options.supportedVersion ?? QMD_SUPPORTED_VERSION;
   const timeoutMs = options.timeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS;
 
-  const before = await probeFn({ qmdPath: options.qmdPath, env, run });
+  const before = await probeFn({ qmdPath: options.qmdPath, env, run, signal: options.signal });
   const plan = planQmdPatch(before, supportedVersion);
   if (plan.action === "noop") {
     return {
@@ -524,11 +531,11 @@ export async function ensureQmdPatchedBuild(
       probe.patched === true &&
       probe.versionTuple !== null &&
       compareQmdVersions(probe.versionTuple, parseQmdVersion(supportedVersion)!) >= 0;
-    let after = await probeFn({ qmdPath: options.qmdPath, env, run });
+    let after = await probeFn({ qmdPath: options.qmdPath, env, run, signal: options.signal });
     if (!installOk(after) && options.qmdPath && options.qmdPath !== "qmd") {
       // `npm install -g` may land in a different prefix than the probed
       // path; verify the binary that actually reached PATH before failing.
-      const pathProbe = await probeFn({ qmdPath: "qmd", env, run });
+      const pathProbe = await probeFn({ qmdPath: "qmd", env, run, signal: options.signal });
       if (installOk(pathProbe)) after = pathProbe;
     }
     if (!installOk(after)) {
@@ -583,13 +590,14 @@ export async function qmdCurrentInstallStatus(options: {
   supported: QmdVersionTuple;
   supportedVersion: string;
   qmdPath: string;
+  signal?: AbortSignal;
 }): Promise<string | null> {
   if (compareQmdVersions(options.installed, options.supported) < 0) return null;
   const base = `current: installed=${qmdVersionToString(options.installed)} supported=${qmdVersionToString(options.supported)}`;
   if (autoUpgradeInstallsStockPackage(options.supportedVersion)) return base;
   // Stock npm at the supported version lacks the Remnic patches; the
   // version string alone cannot prove the build is usable.
-  const probe = await probeQmdInstall({ qmdPath: options.qmdPath });
+  const probe = await probeQmdInstall({ qmdPath: options.qmdPath, signal: options.signal });
   if (probe.patched !== false) {
     return probe.patched === true ? `${base} patched` : `${base} (patch markers unverifiable)`;
   }

@@ -20,11 +20,12 @@ export function registerQmdMaintenanceCommands(cmd: CliCommand): void {
     .command("status")
     .description("Probe the installed QMD build and report patch markers")
     .option("--json", "Emit machine-readable JSON only")
+    .option("--qmd-path <path>", "Probe this QMD binary instead of PATH `qmd` (e.g. a configured qmdPath)")
     .action(async (...args: unknown[]) => {
       // SAFETY: commander passes the parsed options object as the first action argument for commands that declare no positional parameters.
-      const options = (args[0] ?? {}) as { json?: boolean };
+      const options = (args[0] ?? {}) as { json?: boolean; qmdPath?: string };
       const { probeQmdInstall } = await import("../qmd-patched-build.js");
-      const probe = await probeQmdInstall({});
+      const probe = await probeQmdInstall({ qmdPath: options.qmdPath });
       if (options.json === true) {
         console.log(JSON.stringify(probe, null, 2));
       } else {
@@ -46,13 +47,14 @@ export function registerQmdMaintenanceCommands(cmd: CliCommand): void {
     .command("patch")
     .description("Build and install the pinned patched QMD build (idempotent; no-op when already patched)")
     .option("--json", "Emit machine-readable JSON only")
+    .option("--qmd-path <path>", "Patch the install behind this QMD binary instead of PATH `qmd`")
     .action(async (...args: unknown[]) => {
       // SAFETY: commander passes the parsed options object as the first action argument for commands that declare no positional parameters.
-      const options = (args[0] ?? {}) as { json?: boolean };
+      const options = (args[0] ?? {}) as { json?: boolean; qmdPath?: string };
       const { ensureQmdPatchedBuild, cleanupQmdPatchWorkDir } = await import(
         "../qmd-patched-build.js"
       );
-      const result = await ensureQmdPatchedBuild({});
+      const result = await ensureQmdPatchedBuild({ qmdPath: options.qmdPath });
       await cleanupQmdPatchWorkDir(result.workDir);
       if (options.json === true) {
         console.log(JSON.stringify(result, null, 2));

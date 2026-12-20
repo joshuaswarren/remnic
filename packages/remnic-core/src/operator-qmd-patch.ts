@@ -14,10 +14,10 @@ export interface QmdPatchProbeSummary {
 }
 
 /** Setup-report probe: null when qmd is absent or the probe fails. */
-export async function probeQmdPatchedBuildSummary(): Promise<QmdPatchProbeSummary | null> {
+export async function probeQmdPatchedBuildSummary(qmdPath?: string): Promise<QmdPatchProbeSummary | null> {
   try {
     const { probeQmdInstall } = await import("./qmd-patched-build.js");
-    const probe = await probeQmdInstall({});
+    const probe = await probeQmdInstall({ qmdPath });
     if (!probe.binaryPath) return null;
     return { version: probe.version, patched: probe.patched };
   } catch {
@@ -26,11 +26,14 @@ export async function probeQmdPatchedBuildSummary(): Promise<QmdPatchProbeSummar
 }
 
 /** Doctor check: null when qmd is disabled/unavailable or absent. */
-export async function buildQmdPatchedBuildCheck(enabled: boolean): Promise<OperatorDoctorCheck | null> {
+export async function buildQmdPatchedBuildCheck(
+  enabled: boolean,
+  qmdPath?: string,
+): Promise<OperatorDoctorCheck | null> {
   if (!enabled) return null;
   try {
     const { probeQmdInstall } = await import("./qmd-patched-build.js");
-    const probe = await probeQmdInstall({});
+    const probe = await probeQmdInstall({ qmdPath });
     if (!probe.binaryPath) return null;
     const patched = probe.patched;
     return {
