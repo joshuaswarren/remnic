@@ -45,7 +45,7 @@ export const MCP_CORE_TOOL_SUFFIXES: ReadonlySet<string> = new Set([
  * is a validation failure, surfaced as `isError: true`). `null` is accepted
  * for the MCP null-for-absent idiom and normalized to absent by callers.
  */
-export const mcpToolsDiscoverArgsSchema = z.object({ query: z.string().nullish() });
+export const mcpToolsDiscoverArgsSchema = z.object({ query: z.string().nullish() }).strict();
 
 /** Spellings `resolveMcpToolProfile` accepts: the JSON scalars a config file or CLI flag can carry, plus absent. */
 export type McpToolProfileInput = string | number | boolean | null | undefined;
@@ -63,6 +63,18 @@ export function resolveMcpToolProfile(value: McpToolProfileInput): McpToolProfil
   if (normalized === "full") return "full";
   if (normalized === "core") return "core";
   throw new Error(`mcpToolProfile expects "full" or "core"; got ${JSON.stringify(value)}`);
+}
+
+/**
+ * Merge the CLI `--profile` flag over the resolved config value, then apply
+ * the same fail-loud resolution — a bad spelling in either place throws at
+ * startup rather than silently serving the wrong surface (rule 51).
+ */
+export function resolveMcpToolProfileOption(
+  cliValue: McpToolProfileInput | undefined,
+  configured: McpToolProfile | undefined,
+): McpToolProfile {
+  return resolveMcpToolProfile(cliValue ?? configured);
 }
 
 /** Whether a tool name (any supported prefix) is inside the core profile. */

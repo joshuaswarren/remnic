@@ -287,6 +287,8 @@ test("core verbs return isError:true on schema violations (SEP-1303)", async () 
   assert.equal(isError(badStatus), true, "status rejects non-string namespace");
   const badDiscover = await server.handleRequest(toolCall("remnic_tools_discover", { query: 42 }));
   assert.equal(isError(badDiscover), true, "tools_discover rejects non-string query");
+  const extraKey = await server.handleRequest(toolCall("remnic_tools_discover", { query: "recall", bogus: true }));
+  assert.equal(isError(extraKey), true, "tools_discover .strict() rejects unknown keys");
   const badStore = await server.handleRequest(toolCall("remnic_memory_store", { content: 123, sessionKey: "s" }));
   assert.equal(isError(badStore), true, "memory_store rejects malformed content");
 });

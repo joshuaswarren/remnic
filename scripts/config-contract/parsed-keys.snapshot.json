@@ -1536,7 +1536,6 @@
     "location.tagging.backfillEnabled.trim",
     "location.tagging.enabled.trim",
     "location.timezone.length",
-    "mcpToolProfile.trim",
     "meetings.audioOnlyMinMinutes.trim",
     "meetings.autoApproveTrust.trim",
     "meetings.contextDwellSeconds.trim",

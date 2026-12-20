@@ -134,7 +134,7 @@ import {
   type ResolveSecretRefFn,
 } from "./resolve-auth-token.js";
 import { EngramMcpServer } from "./access-mcp.js";
-import { resolveMcpToolProfile, type McpToolProfile, type McpToolProfileInput } from "./mcp-tool-profile.js";
+import { resolveMcpToolProfileOption, type McpToolProfile, type McpToolProfileInput } from "./mcp-tool-profile.js";
 import { runCompatChecks } from "./compat/checks.js";
 import { parseConfig } from "./config.js";
 import type { CompatReport, CompatRunner } from "./compat/types.js";
@@ -6123,7 +6123,6 @@ export function registerCli(
             if (exitCode !== 0) process.exitCode = exitCode;
           });
       }
-
       cmd
         .command("benchmark-validate")
         .description("Validate a benchmark manifest file or pack directory without importing it")
@@ -6852,11 +6851,9 @@ export function registerCli(
           await runAccessMcpServeCliCommand(accessService, {
             principal: resolveAccessPrincipalOverride(options.principal, orchestrator.config.agentAccessHttp.principal),
             emitLegacyTools: orchestrator.config.emitLegacyTools,
-            // SAFETY: options values are untyped CLI args; resolveMcpToolProfile
-            // normalizes scalars via String() and throws on bad spellings (rule 51).
-            toolProfile: resolveMcpToolProfile(
-              (options.profile as McpToolProfileInput | undefined) ?? orchestrator.config.mcpToolProfile
-            ),
+            // SAFETY: options.profile is an untyped CLI arg; the resolver normalizes
+            // scalars via String() and throws on bad spellings (rule 51).
+            toolProfile: resolveMcpToolProfileOption(options.profile as McpToolProfileInput, orchestrator.config.mcpToolProfile),
           });
         });
 
