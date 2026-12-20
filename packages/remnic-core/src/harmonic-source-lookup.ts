@@ -8,6 +8,7 @@ import { readProjectedMemoryPaths } from "./memory-projection-batch.js";
 import { SecureStoreLockedError } from "./secure-store/secure-fs.js";
 import { isPathInsideStorageRoot, isSafeLegacyPathSegment } from "./storage-paths.js";
 import { isRecord } from "./store-contract.js";
+import { getCorpusMembershipVersionKey } from "./projected-path-cache.js";
 import type { StorageManager } from "./storage.js";
 import type { MemoryFile } from "./types.js";
 import { RECALL_FALLBACK_DIRS } from "./utils/category-dir.js";
@@ -73,7 +74,13 @@ export async function readUnresolvedHarmonicSources(options: {
 }): Promise<Map<string, MemoryFile>> {
   const { storage, rootReal, rebuiltAt, nowMs, abortSignal } = options;
   throwIfAborted(abortSignal, "harmonic retrieval aborted");
-  const corpusVersion = storage.getCorpusScanVersion();
+  // Key the path cache on corpus MEMBERSHIP, not the corpus content version:
+  // the content sentinel bumps on every memory write, which under steady
+  // observe traffic discarded the whole cache — negatives included — so every
+  // graph build after a write re-walked the corpus (and re-ran the expensive
+  // projected-path census). Only an added/removed/moved file can turn a cached
+  // miss into a hit, and that is what the membership sentinel tracks.
+  const corpusVersion = getCorpusMembershipVersionKey(storage.dir);
   const stateDir = path.join(storage.dir, "state");
   const cachePath = path.join(stateDir, "harmonic-source-paths.json");
   const stateReal = await realpath(stateDir).catch(() => null);
@@ -127,8 +134,8 @@ export async function readUnresolvedHarmonicSources(options: {
     if (!found.has(id)) cache.set(id, { path: null, expiresAt: nowMs + LOOKUP_TTL_MS });
   }
   throwIfAborted(abortSignal, "harmonic retrieval aborted");
-  // A concurrent mutation must not publish absence for a different corpus epoch.
-  if (storage.getCorpusScanVersion() === corpusVersion) {
+  // A concurrent membership change must not publish absence for a different epoch.
+  if (getCorpusMembershipVersionKey(storage.dir) === corpusVersion) {
     try {
       await mkdir(stateDir, { recursive: true });
       if (isPathInsideStorageRoot(rootReal, await realpath(stateDir))) {

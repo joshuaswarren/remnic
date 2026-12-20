@@ -300,6 +300,9 @@ export type TombstoneBlockedMutation = {
   beforeIndexUpdate?: () => Promise<void>;
   coordinate?: boolean;
   shouldMintRevision?: (current: MemoryFile | null) => boolean;
+  onLockedCurrent?: (current: MemoryFile | null) => void;
+  /** Runs right after the durable file write lands, before receipt publication can throw. */
+  afterDurableWrite?: (current: MemoryFile | null) => void;
 };
 
 export async function runTombstoneBlockedMutation(
@@ -312,6 +315,7 @@ export async function runTombstoneBlockedMutation(
     let mintedRevision: string | undefined;
     const mutate = async (): Promise<void> => {
       const current = await host.readCurrent();
+      mutation.onLockedCurrent?.(current);
       const currentBlocked = host.isBlocked(current);
       const currentQueuedReview = host.isQueuedReview(current);
       if (current !== null && (mutation.coordinate === true || currentBlocked || currentQueuedReview)) {
@@ -361,6 +365,7 @@ export async function runTombstoneBlockedMutation(
         await discardRebuildMarker();
         throw err;
       }
+      mutation.afterDurableWrite?.(current);
       if (transaction) {
         // #2807: record the post-write fingerprint in the PENDING marker
         // BEFORE publishing, so a crash between the durable write and the

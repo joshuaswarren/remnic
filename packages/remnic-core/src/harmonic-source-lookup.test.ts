@@ -11,6 +11,7 @@ import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection
 import { StorageManager } from "./storage.js";
 import { readUnresolvedHarmonicSources } from "./harmonic-source-lookup.js";
 import { bumpMemoryCorpusVersionForDir } from "./memory-corpus-version.js";
+import { getCorpusMembershipVersion } from "./projected-path-cache.js";
 
 async function seed(memoryDir: string) {
   const storage = new StorageManager(memoryDir);
@@ -173,6 +174,247 @@ test("cached import paths reread source status without another walk (#3188)", as
     assert.deepEqual(second.nodes[0]?.sourceMemoryIds, [real.id]);
   } finally {
     t.mock.restoreAll();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a content-only write keeps cached misses and skips the corpus walk; membership change revalidates", async (t) => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-harmonic-content-bump-"));
+  try {
+    const { storage, real } = await seed(memoryDir);
+    const nowMs = Date.now();
+    const options = {
+      storage,
+      rootReal: await realpath(memoryDir),
+      rebuiltAt: new Date(nowMs).toISOString(),
+      nowMs,
+      sourceMemoryIds: ["restored-id"],
+    };
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0);
+
+    const memory = await storage.getMemoryById(real.id);
+    assert.ok(memory);
+    const contentVersionBefore = storage.getMemoryCorpusVersion();
+    const membershipBefore = getCorpusMembershipVersion(memoryDir);
+    await storage.writeMemoryFrontmatter(memory, { confidence: 0.85 });
+    assert.ok(
+      storage.getMemoryCorpusVersion() > contentVersionBefore,
+      "a content edit bumps the corpus content sentinel",
+    );
+    assert.equal(
+      getCorpusMembershipVersion(memoryDir),
+      membershipBefore,
+      "a content edit adds, removes and moves no file",
+    );
+
+    let walks = 0;
+    const active = StorageManager.prototype.collectActiveMemoryPaths;
+    const cold = StorageManager.prototype.collectColdMemoryPaths;
+    t.mock.method(StorageManager.prototype, "collectActiveMemoryPaths", async function (
+      this: StorageManager, ...args: Parameters<typeof active>
+    ) {
+      walks += 1;
+      return active.apply(this, args);
+    });
+    t.mock.method(StorageManager.prototype, "collectColdMemoryPaths", async function (
+      this: StorageManager, ...args: Parameters<typeof cold>
+    ) {
+      walks += 1;
+      return cold.apply(this, args);
+    });
+
+    // Observe traffic bumps the corpus content sentinel many times a minute.
+    // The path cache keys on membership, so the cached miss stays valid and no
+    // graph build re-walks the corpus.
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0);
+    assert.equal(walks, 0, "a content write must not re-walk the corpus for a cached miss");
+
+    // Adding a file is a membership change: the miss revalidates once (and the
+    // cache republishes at the new membership version).
+    await storage.writeMemory("fact", "a brand new fact", { source: "test" });
+    assert.ok(
+      getCorpusMembershipVersion(memoryDir) > membershipBefore,
+      "a create bumps the corpus membership sentinel",
+    );
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0);
+    assert.ok(walks > 0, "a membership change revalidates cached misses");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a frontmatter ID re-key invalidates cached harmonic misses; a confidence-only edit keeps them", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-harmonic-rekey-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const created = await storage.writeMemory("fact", "rekeyed harmonic source", { source: "test" });
+    const nowMs = Date.now();
+    const options = {
+      storage,
+      rootReal: await realpath(memoryDir),
+      rebuiltAt: new Date(nowMs).toISOString(),
+      nowMs,
+      sourceMemoryIds: ["renamed-id"],
+    };
+    // Cache the negative lookup for the ID that does not exist yet.
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0);
+
+    const memory = await storage.getMemoryById(created.id);
+    assert.ok(memory);
+    const membershipBefore = getCorpusMembershipVersion(memoryDir);
+    await storage.writeMemoryFrontmatter(memory, { confidence: 0.85 });
+    assert.equal(
+      getCorpusMembershipVersion(memoryDir),
+      membershipBefore,
+      "a confidence-only edit is not a membership change",
+    );
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0, "the cached miss survives a confidence-only edit");
+
+    const reread = await storage.getMemoryById(created.id);
+    assert.ok(reread);
+    await storage.writeMemoryFrontmatter(reread, { id: "renamed-id" });
+    assert.ok(
+      getCorpusMembershipVersion(memoryDir) > membershipBefore,
+      "an ID re-key bumps the corpus membership sentinel",
+    );
+    const found = await readUnresolvedHarmonicSources(options);
+    assert.equal(found.get("renamed-id")?.frontmatter.id, "renamed-id", "the re-keyed record resolves after invalidation");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("an offline-sync create bumps membership so a cached harmonic miss resolves the synced source", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-harmonic-offline-sync-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const nowMs = Date.now();
+    const options = {
+      storage,
+      rootReal: await realpath(memoryDir),
+      rebuiltAt: new Date(nowMs).toISOString(),
+      nowMs,
+      sourceMemoryIds: ["synced-in"],
+    };
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0);
+
+    const membershipBefore = getCorpusMembershipVersion(memoryDir);
+    const dir = path.join(memoryDir, "facts", "2000-01-01");
+    await mkdir(dir, { recursive: true });
+    const body =
+      "---\nid: synced-in\ncategory: fact\ncreated: 2000-01-01T00:00:00.000Z\nupdated: 2000-01-01T00:00:00.000Z\n" +
+      "source: test\nconfidence: 0.8\nconfidenceTier: implied\ntags: []\n---\n\nSynced-in body.\n";
+    await storage.writeOfflineSyncFile(path.join(dir, "synced-in-file.md"), Buffer.from(body));
+    assert.ok(getCorpusMembershipVersion(memoryDir) > membershipBefore, "offline-sync create bumps membership");
+
+    const found = await readUnresolvedHarmonicSources(options);
+    assert.equal(found.get("synced-in")?.frontmatter.id, "synced-in");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+function offlineSyncBody(id: string, content: string): Buffer {
+  return Buffer.from(
+    `---\nid: ${id}\ncategory: fact\ncreated: 2000-01-01T00:00:00.000Z\nupdated: 2000-01-01T00:00:00.000Z\n` +
+    `source: test\nconfidence: 0.8\nconfidenceTier: implied\ntags: []\n---\n\n${content}\n`,
+  );
+}
+
+test("an offline-sync overwrite that re-keys the frontmatter id resolves a primed harmonic miss", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-harmonic-offline-rekey-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const dir = path.join(memoryDir, "facts", "2000-01-01");
+    await mkdir(dir, { recursive: true });
+    const target = path.join(dir, "rekey-file.md");
+    await storage.writeOfflineSyncFile(target, offlineSyncBody("rekey-original", "Original body."));
+
+    const nowMs = Date.now();
+    const options = {
+      storage,
+      rootReal: await realpath(memoryDir),
+      rebuiltAt: new Date(nowMs).toISOString(),
+      nowMs,
+      sourceMemoryIds: ["rekeyed-id"],
+    };
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0, "prime the negative for rekeyed-id");
+
+    await storage.writeOfflineSyncFile(target, offlineSyncBody("rekeyed-id", "Rekeyed body."));
+
+    const found = await readUnresolvedHarmonicSources(options);
+    assert.equal(found.get("rekeyed-id")?.frontmatter.id, "rekeyed-id");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a chunked offline-sync overwrite that re-keys the frontmatter id resolves a primed harmonic miss", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-harmonic-offline-chunk-rekey-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const dir = path.join(memoryDir, "facts", "2000-01-01");
+    await mkdir(dir, { recursive: true });
+    const target = path.join(dir, "chunk-rekey-file.md");
+    await storage.writeOfflineSyncFile(target, offlineSyncBody("chunk-rekey-original", "Original chunked body."));
+
+    const nowMs = Date.now();
+    const options = {
+      storage,
+      rootReal: await realpath(memoryDir),
+      rebuiltAt: new Date(nowMs).toISOString(),
+      nowMs,
+      sourceMemoryIds: ["chunk-rekeyed-id"],
+    };
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0, "prime the negative for chunk-rekeyed-id");
+
+    const rekeyed = offlineSyncBody("chunk-rekeyed-id", "Rekeyed chunked body.");
+    await storage.writeOfflineSyncFileChunks(target, (async function* () {
+      yield rekeyed.subarray(0, 24);
+      yield rekeyed.subarray(24);
+    })());
+
+    const found = await readUnresolvedHarmonicSources(options);
+    assert.equal(found.get("chunk-rekeyed-id")?.frontmatter.id, "chunk-rekeyed-id");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("writeChunk over a chunk re-keyed to another frontmatter id resolves a primed harmonic miss", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-harmonic-writechunk-rekey-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const chunkId = await storage.writeChunk("chunk-rekey-parent", 0, 1, "fact", "first chunk body", { source: "test" });
+    const chunk = await storage.getMemoryById(chunkId);
+    assert.ok(chunk);
+    // Re-key the chunk file in place to a different frontmatter ID.
+    await storage.writeMemoryFrontmatter(chunk, { id: "chunk-rekeyed-away" });
+
+    const nowMs = Date.now();
+    const options = {
+      storage,
+      rootReal: await realpath(memoryDir),
+      rebuiltAt: new Date(nowMs).toISOString(),
+      nowMs,
+      sourceMemoryIds: [chunkId],
+    };
+    assert.equal((await readUnresolvedHarmonicSources(options)).size, 0, "prime the negative for the original chunk id");
+
+    const membershipBefore = getCorpusMembershipVersion(memoryDir);
+    await storage.writeChunk("chunk-rekey-parent", 0, 1, "fact", "second chunk body", { source: "test" });
+    assert.ok(
+      getCorpusMembershipVersion(memoryDir) > membershipBefore,
+      "a writeChunk overwrite that changes the frontmatter id back is a membership change",
+    );
+    const found = await readUnresolvedHarmonicSources(options);
+    assert.equal(found.get(chunkId)?.frontmatter.id, chunkId, "the re-written chunk resolves after invalidation");
+  } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
