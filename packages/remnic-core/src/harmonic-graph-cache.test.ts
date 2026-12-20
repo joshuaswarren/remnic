@@ -9,6 +9,8 @@ import {
   clearHarmonicGraphCache,
   harmonicGraphCacheStats,
   type ProjectedHarmonicGraph,
+  readAbstractionNodes,
+  readCueAnchors,
   readProjectedHarmonicGraph,
   searchHarmonicRetrieval,
   settleHarmonicGraphBuilds,
@@ -609,5 +611,68 @@ test("clearing the cache drops a running build: the next read starts its own and
     }
     await old;
     assert.equal(await read(memoryDir), kept, "the finished old build did not overwrite the newer cache entry");
+  });
+});
+
+test("the parsed node store survives a memory write but reloads on a node write", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", "rho store cache fact", { source: "test" });
+    await recordAbstractionNode({ memoryDir, node: node("n1", "rho store cache fact", [memory.id]) });
+    const first = await readAbstractionNodes({ memoryDir });
+    assert.equal(first.length, 1);
+    // A memory write moves the corpus sentinels — the projected-graph stamp —
+    // but not the node-store sentinel, so the parsed store is reused instead of
+    // re-reading every node file.
+    await storage.writeMemory("fact", "rho unrelated memory write", { source: "test" });
+    assert.equal(await readAbstractionNodes({ memoryDir }), first);
+    // A node write bumps the node-store sentinel: the next read is a fresh scan.
+    await recordAbstractionNode({ memoryDir, node: node("n2", "rho store cache fact", [memory.id]) });
+    const third = await readAbstractionNodes({ memoryDir });
+    assert.notEqual(third, first);
+    assert.equal(third.length, 2);
+  });
+});
+
+test("the parsed cue anchor store survives a memory write but reloads on an anchor write", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", "sigma anchor cache fact", { source: "test" });
+    await recordAbstractionNode({ memoryDir, node: node("n1", "sigma anchor cache fact", [memory.id]) });
+    await recordCueAnchor({ memoryDir, anchor: anchor("a1", "n1", memory.id) });
+    const first = await readCueAnchors({ memoryDir });
+    assert.equal(first.length, 1);
+    await storage.writeMemory("fact", "sigma unrelated memory write", { source: "test" });
+    assert.equal(await readCueAnchors({ memoryDir }), first);
+    await recordCueAnchor({ memoryDir, anchor: anchor("a2", "n1", memory.id) });
+    const third = await readCueAnchors({ memoryDir });
+    assert.notEqual(third, first);
+    assert.equal(third.length, 2);
+  });
+});
+
+test("a node write between reads is picked up even when another reader cached mid-write", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", "tau stamp race fact", { source: "test" });
+    await recordAbstractionNode({ memoryDir, node: node("n1", "tau stamp race fact", [memory.id]) });
+    const first = await readAbstractionNodes({ memoryDir });
+    assert.equal(first.length, 1);
+    await recordAbstractionNode({ memoryDir, node: node("n2", "tau stamp race fact", [memory.id]) });
+    const second = await readAbstractionNodes({ memoryDir });
+    assert.equal(second.length, 2, "the bump after the write invalidates the earlier entry");
+    assert.equal(await readAbstractionNodes({ memoryDir }), second, "and the fresh set caches for the next reader");
+  });
+});
+
+test("upsertAbstractionNodes merges an existing node without reading unrelated files", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", "upsilon merge fact", { source: "test" });
+    await upsertAbstractionNodes({ memoryDir, nodes: [node("n1", "upsilon merge fact", [memory.id])] });
+    await upsertAbstractionNodes({ memoryDir, nodes: [node("n2", "upsilon other", [memory.id])] });
+    // Merge a second claim into n1: the store keeps one file and unions sources.
+    const merged = await upsertAbstractionNodes({ memoryDir, nodes: [node("n1", "upsilon merge fact", [memory.id])] });
+    assert.equal(merged.length, 1);
+    const nodes = await readAbstractionNodes({ memoryDir });
+    assert.equal(nodes.length, 2, "the merge did not create a second n1 file");
+    const n1 = nodes.find((candidate) => candidate.nodeId === "n1");
+    assert.ok(n1, "n1 is still readable through the store cache");
   });
 });

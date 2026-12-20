@@ -235,7 +235,18 @@ export async function upsertAbstractionNodes(options: {
   if (incomingNodes.length === 0) return [];
   return withJsonStoreMutationLock(rootDir, async () => {
     const nodesDir = path.join(rootDir, "nodes");
-    const nodeFiles = await listJsonFilesStrict(nodesDir, { allowMissingDirectory: true });
+    const incomingById = new Map<string, AbstractionNode[]>();
+    for (const incoming of incomingNodes) {
+      const records = incomingById.get(incoming.nodeId) ?? [];
+      records.push(incoming);
+      incomingById.set(incoming.nodeId, records);
+    }
+    // Only incoming ids are ever looked up, and every node file is named
+    // `${nodeId}.json` — reading the whole store just to find a batch's
+    // existing records scaled O(store size) per upsert.
+    const wantedFileNames = new Set([...incomingById.keys()].map((nodeId) => `${nodeId}.json`));
+    const nodeFiles = (await listJsonFilesStrict(nodesDir, { allowMissingDirectory: true }))
+      .filter((filePath) => wantedFileNames.has(path.basename(filePath)));
     const existingNodes = await Promise.all(
       nodeFiles.map(async (filePath) => ({
         filePath,
@@ -247,12 +258,6 @@ export async function upsertAbstractionNodes(options: {
       const records = existingById.get(existing.node.nodeId) ?? [];
       records.push(existing);
       existingById.set(existing.node.nodeId, records);
-    }
-    const incomingById = new Map<string, AbstractionNode[]>();
-    for (const incoming of incomingNodes) {
-      const records = incomingById.get(incoming.nodeId) ?? [];
-      records.push(incoming);
-      incomingById.set(incoming.nodeId, records);
     }
 
     const filePaths: string[] = [];
