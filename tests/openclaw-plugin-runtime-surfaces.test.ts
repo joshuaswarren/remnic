@@ -65,7 +65,7 @@ const OPENCLAW_PACKAGE_EXPECTATIONS = [
   {
     packageJsonPath: "packages/plugin-openclaw/package.json",
     name: "@remnic/plugin-openclaw",
-    buildVersion: "2026.6.11-beta.1",
+    buildVersion: "2026.12.16",
     install: {
       clawhubSpec: "clawhub:@remnic/plugin-openclaw",
       npmSpec: "@remnic/plugin-openclaw",
@@ -74,7 +74,7 @@ const OPENCLAW_PACKAGE_EXPECTATIONS = [
   {
     packageJsonPath: "packages/shim-openclaw-engram/package.json",
     name: "@joshuaswarren/openclaw-engram",
-    buildVersion: "2026.6.11-beta.1",
+    buildVersion: "2026.12.16",
     install: {
       clawhubSpec: "clawhub:@remnic/plugin-openclaw",
       npmSpec: "@joshuaswarren/openclaw-engram",
@@ -122,6 +122,20 @@ function readSourceToolNames(): string[] {
     }
   }
   return [...names].sort();
+}
+
+// OpenClaw rejects plugin manifests at MAX_PLUGIN_MANIFEST_BYTES = 256 KiB.
+// The committed openclaw.plugin.json files ship compact for exactly this
+// reason; this guard fails the moment schema growth pushes any copy over.
+const OPENCLAW_MANIFEST_HARD_CAP_BYTES = 256 * 1024;
+for (const manifestPath of OPENCLAW_MANIFEST_PATHS) {
+  test(`${manifestPath} stays under the OpenClaw 256 KiB manifest cap`, () => {
+    const bytes = fs.statSync(path.join(ROOT, manifestPath)).size;
+    assert.ok(
+      bytes < OPENCLAW_MANIFEST_HARD_CAP_BYTES,
+      `${manifestPath} is ${bytes} bytes; OpenClaw rejects manifests >= ${OPENCLAW_MANIFEST_HARD_CAP_BYTES} bytes`,
+    );
+  });
 }
 
 for (const manifestPath of OPENCLAW_MANIFEST_PATHS) {
@@ -459,6 +473,7 @@ for (const expectation of OPENCLAW_PACKAGE_EXPECTATIONS) {
       "2026.6.10-beta.1",
       "2026.6.10-beta.2",
       "2026.6.11-beta.1",
+      "2026.12.16",
     ]) {
       assert.equal(
         semver.satisfies(host, peerRange),
@@ -508,6 +523,7 @@ test("OpenClaw support range accepts the stable floor and reviewed prerelease ho
     "2026.6.10-beta.1",
     "2026.6.10-beta.2",
     "2026.6.11-beta.1",
+    "2026.12.16",
   ]) {
     assert.equal(
       semver.satisfies(version, OPENCLAW_SUPPORT_FLOOR_RANGE, { includePrerelease: true }),

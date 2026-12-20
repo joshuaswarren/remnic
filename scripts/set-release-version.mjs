@@ -24,7 +24,12 @@ async function readJson(jsonPath) {
 }
 
 async function writeJson(jsonPath, value) {
-  await writeFile(jsonPath, `${JSON.stringify(value, null, 2)}\n`);
+  // openclaw.plugin.json ships compact: OpenClaw caps it at 256 KiB and the
+  // pretty form exceeds the cap, so version bumps must not re-expand it.
+  const serialized = jsonPath.endsWith("openclaw.plugin.json")
+    ? `${JSON.stringify(value)}\n`
+    : `${JSON.stringify(value, null, 2)}\n`;
+  await writeFile(jsonPath, serialized);
 }
 
 function companionManifestPaths(relativePackageJsonPath) {

@@ -136,10 +136,9 @@ single floor admits stable **and** prerelease hosts (including stable
 explicitly (`>=2026.4.1 || …`), because it is resolved by npm/node-semver, which
 supports `||` but drops prereleases from a bare `>=` range. The two fields are
 intentionally decoupled by resolver (issue #1450). The adapter records
-`2026.6.11-beta.1` as the latest reviewed npm-published target. Stable hosts
-through `2026.6.10` are admitted by the floor; newly reviewed prereleases
-through `2026.6.11-beta.1` are kept in the reviewed prerelease peer range for
-strict npm peer-dependency resolution.
+`2026.12.16` as the latest reviewed npm-published target. Stable hosts are
+admitted by the floor; reviewed prereleases are kept in the reviewed
+prerelease peer range for strict npm peer-dependency resolution.
 
 The Support Passport manifest and gateway route were checked during this
 August 14 sweep. The existing `>=2026.4.1` installer floor remains more
@@ -439,6 +438,31 @@ already satisfy the `>=2026.4.1` npm peer floor. Reviewed on June 26, 2026:
 - The recalculated 60-day window as of June 26, 2026 starts on April 27, 2026;
   `openclaw.install.minHostVersion` stays the more permissive `>=2026.4.1`
   floor with no exception required.
+
+### 2026.12.16 Compatibility Update
+
+`openclaw@2026.12.16` is the current stable host target for the OpenClaw
+v2026.12.x line (the "Sleeper in the Memory" cross-session memory immune
+system release train, including NVIDIA OpenShell sandbox support). Reviewed
+on December 20, 2026:
+
+- `openclaw.build.openclawVersion` and `openclaw.build.pluginSdkVersion` now
+  record `2026.12.16` in both published OpenClaw packages
+  (`@remnic/plugin-openclaw` and the `openclaw-engram` shim).
+- `peerDependencies.openclaw` in both packages explicitly includes
+  `2026.12.16` for strict npm peer-dependency resolution; stable hosts remain
+  covered by the `>=2026.4.1` floor.
+- `openclaw.compat.pluginApi` and `openclaw.install.minHostVersion` stay the
+  single `>=2026.4.1` comparator — more permissive than the recalculated
+  60-day window (October 21, 2026), so no floor raise is required.
+- The plugin SDK surface allow-list
+  (`openclaw-sdk-surface.expected.json`) is version-agnostic: registrar,
+  hook, and manifest-contract names are unchanged between `2026.6.11-beta.1`
+  and `2026.12.16`, so no adapter runtime change was required. The plugin
+  declares `setup.requiresRuntime: false` and consumes the gateway model
+  source, which is unaffected by OpenShell sandboxing; OpenAI-compatible
+  local endpoints (oMLX) continue to work through the existing
+  `providerAuthChoices`/`providerAuthEnvVars` openai api-key path.
 
 ## Reset Flush Contract
 
