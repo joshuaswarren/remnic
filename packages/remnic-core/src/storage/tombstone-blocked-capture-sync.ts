@@ -329,7 +329,8 @@ export abstract class TombstoneBlockedCaptureIndexHost {
     beforeIndexUpdate?: () => Promise<void>,
     coordinate = false,
     shouldMintRevision?: (current: MemoryFile | null) => boolean,
-    onLockedCurrent?: (current: MemoryFile | null) => void
+    onLockedCurrent?: (current: MemoryFile | null) => void,
+    afterDurableWrite?: (current: MemoryFile | null) => void
   ): Promise<string | undefined> {
     const host: TombstoneBlockedMutationHost = {
       readCurrent: () => this.readMemoryByPath(pathname),
@@ -356,6 +357,7 @@ export abstract class TombstoneBlockedCaptureIndexHost {
       coordinate,
       shouldMintRevision,
       onLockedCurrent,
+      afterDurableWrite,
     });
   }
 
@@ -479,7 +481,8 @@ export abstract class TombstoneBlockedCaptureIndexHost {
     fileContent: string,
     frontmatter: MemoryFrontmatter,
     beforeIndexUpdate?: () => Promise<void>,
-    onLockedCurrent?: (current: MemoryFile | null) => void
+    onLockedCurrent?: (current: MemoryFile | null) => void,
+    afterDurableWrite?: (current: MemoryFile | null) => void
   ): Promise<string | undefined> {
     return await this.writeTombstoneBlockedMutation(
       tombstoneBlocked(before.frontmatter) || tombstoneBlocked(frontmatter),
@@ -495,7 +498,8 @@ export abstract class TombstoneBlockedCaptureIndexHost {
       beforeIndexUpdate,
       true,
       (current) => isSemanticFrontmatterChange((current ?? before).frontmatter, frontmatter),
-      onLockedCurrent
+      onLockedCurrent,
+      afterDurableWrite
     );
   }
 

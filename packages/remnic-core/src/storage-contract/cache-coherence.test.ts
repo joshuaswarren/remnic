@@ -1251,3 +1251,59 @@ test("overwriting an existing chunk with a changed id bumps membership; same id 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+type DurableRevisionSeam = {
+  beginDurableMemoryRevision: (
+    pathname: string,
+    expectedContent?: string | Buffer | null
+  ) => Promise<
+    | {
+        pendingRevision: string;
+        writeLanded: () => Promise<void>;
+        commit: () => Promise<void>;
+        abort: () => Promise<void>;
+      }
+    | undefined
+  >;
+};
+
+test("writeMemoryFrontmatter bumps membership before receipt publication can fail", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-frontmatter-receipt-failure-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const written = await storage.writeMemory("fact", "receipt failure fact", { source: "test" });
+    const memory = await storage.getMemoryById(written.id);
+    assert.ok(memory);
+    // SAFETY: the instance exposes the protected revision hook the tombstone-blocked mutation
+    // calls; the replacement returns a transaction whose commit fails so the durable write lands
+    // while receipt publication throws.
+    // oxlint-disable-next-line anti-slop/no-chained-type-assertions
+    const seams = storage as unknown as DurableRevisionSeam;
+    seams.beginDurableMemoryRevision = async () => ({
+      pendingRevision: "pending-test-revision",
+      writeLanded: async () => {},
+      commit: async () => {
+        throw new Error("simulated receipt publication failure");
+      },
+      abort: async () => {},
+    });
+
+    const before = getCorpusMembershipVersion(dir);
+    await assert.rejects(
+      storage.writeMemoryFrontmatter(memory, { id: "receipt-failure-rekeyed-id" }),
+      /simulated receipt publication failure/
+    );
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      before + 1,
+      "the landed re-key bumps membership even when receipt publication fails"
+    );
+    const onDisk = await readFile(memory.path, "utf8");
+    assert.match(onDisk, /id: receipt-failure-rekeyed-id/, "the re-keyed file landed on disk");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

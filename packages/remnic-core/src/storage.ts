@@ -967,9 +967,7 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
   };
 
   const links = parseFrontmatterLinks(fmBlock, parseLinkReasonValue);
-  if (links) {
-    result.frontmatter.links = links;
-  }
+  if (links) result.frontmatter.links = links;
 
   // Enum-like values repeat across nearly every record; share one instance each.
   internFrontmatterValues(result.frontmatter);
@@ -5385,9 +5383,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       if (memory.path.includes(`${path.sep}cold${path.sep}`)) {
         this.invalidateColdMemoriesCache();
       }
-    }, (current) => { existedBeforeWrite = current !== null; lockedId = current?.frontmatter.id; });
-    // Re-key/restore moves membership; compare the locked on-disk id, not the caller's stale copy.
-    if (updated.id !== lockedId || !existedBeforeWrite) bumpCorpusMembershipVersion(this.baseDir);
+    }, (current) => { existedBeforeWrite = current !== null; lockedId = current?.frontmatter.id; }, () => {
+      // Bump after the durable write (receipt publication can throw); the locked id keeps same-id edits neutral.
+      if (updated.id !== lockedId || !existedBeforeWrite) bumpCorpusMembershipVersion(this.baseDir);
+    });
     const rawMergedRef = typeof patch.entityRef === "string" ? patch.entityRef : memory.frontmatter.entityRef;
     if (refIds && typeof rawMergedRef === "string") {
       await this.entityRefRepair.repair(memory.path, updated, rawMergedRef, refIds, memory.content, {

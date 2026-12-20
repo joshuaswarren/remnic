@@ -301,6 +301,8 @@ export type TombstoneBlockedMutation = {
   coordinate?: boolean;
   shouldMintRevision?: (current: MemoryFile | null) => boolean;
   onLockedCurrent?: (current: MemoryFile | null) => void;
+  /** Runs right after the durable file write lands, before receipt publication can throw. */
+  afterDurableWrite?: (current: MemoryFile | null) => void;
 };
 
 export async function runTombstoneBlockedMutation(
@@ -363,6 +365,7 @@ export async function runTombstoneBlockedMutation(
         await discardRebuildMarker();
         throw err;
       }
+      mutation.afterDurableWrite?.(current);
       if (transaction) {
         // #2807: record the post-write fingerprint in the PENDING marker
         // BEFORE publishing, so a crash between the durable write and the
