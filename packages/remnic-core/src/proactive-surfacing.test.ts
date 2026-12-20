@@ -899,3 +899,26 @@ test("readRecentCommitmentsFromDir serializes concurrent hot-cache-disabled reca
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("listPairsAsync skips empty JSON files without truncating subsequent valid pairs", async () => {
+  const { listPairsAsync, writePair } = await import("./contradiction/contradiction-review.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-empty-json-"));
+  try {
+    const revDir = path.join(dir, ".review", "contradictions");
+    await mkdir(revDir, { recursive: true });
+    await writeFile(path.join(revDir, "000-empty.json"), "", "utf8");
+    const written = writePair(dir, {
+      memoryIds: ["m-10", "m-20"],
+      verdict: "contradicts",
+      confidence: 0.93,
+      rationale: "Valid pair after empty file",
+      detectedAt: "2026-12-19T12:00:00.000Z",
+      namespace: "default",
+    });
+    const res = await listPairsAsync(dir, { filter: "unresolved", namespace: "default", limit: 10 });
+    assert.equal(res.pairs.length, 1, "empty JSON file must be skipped without aborting scan");
+    assert.equal(res.pairs[0]?.pairId, written.pairId);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

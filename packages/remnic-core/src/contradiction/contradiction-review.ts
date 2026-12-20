@@ -844,7 +844,8 @@ export async function listPairsAsync(
           } finally {
             await fh.close();
           }
-          if (scan.abandoned || !raw) break;
+          if (scan.abandoned) break;
+          if (!raw) continue;
           const pair: ContradictionPair = JSON.parse(raw);
           if (!pair || !Array.isArray(pair.memoryIds)) continue;
           rawPairs.push(pair);
