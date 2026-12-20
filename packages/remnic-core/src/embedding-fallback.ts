@@ -1015,6 +1015,9 @@ export class EmbeddingFallback {
     }
     this.loaded = index;
     this.loadedFromDisk = true;
+    // Mutations above edit index.entries in place; any ANN graph cached for
+    // this object is now stale, so the next search rebuilds it.
+    this.annIndexByLoadedIndex.delete(index);
     this.identityProbe = {
       stamp: await this.store.identityStamp(),
       identity: { provider: index.provider, model: index.model },

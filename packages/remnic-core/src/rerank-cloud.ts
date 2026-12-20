@@ -10,6 +10,7 @@
  * null to fail open (caller keeps pre-rerank order). Server-side batching is
  * the cross-encoder property; the client never fans out per candidate.
  */
+import type { HeadersInit } from "undici";
 import { log } from "./logger.js";
 import { readEnvVar } from "./runtime/env.js";
 import {
@@ -71,7 +72,11 @@ interface RerankWireRequest {
  *   tail — the same contract reorderByRankedKeys applies downstream.
  * - Returns null on an unusable payload (fail-open, never throws).
  */
-function mapWireResults(parsed: RerankWireResponse, ids: readonly string[]): string[] | null {
+function mapWireResults(parsed: RerankWireResponse | null, ids: readonly string[]): string[] | null {
+  // res.json() resolves to whatever the body was — a 200 carrying `null`
+  // must fail open here, not throw on `.results` access. Non-object
+  // primitives yield `results === undefined` and fail the array check below.
+  if (parsed === null) return null;
   const results = parsed.results;
   if (!Array.isArray(results) || results.length === 0) return null;
   const scored: Array<{ index: number; score: number }> = [];
@@ -126,10 +131,10 @@ export async function rerankCloudOrNoop(opts: RerankCloudOptions): Promise<strin
     opts.apiKeyEnv !== undefined && opts.apiKeyEnv.length > 0
       ? readEnvVar(opts.apiKeyEnv)
       : undefined;
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (apiKey !== undefined && apiKey.length > 0) {
-    headers.authorization = `Bearer ${apiKey}`;
-  }
+  const headers: HeadersInit =
+    apiKey !== undefined && apiKey.length > 0
+      ? { "content-type": "application/json", authorization: `Bearer ${apiKey}` }
+      : { "content-type": "application/json" };
 
   const doFetch = opts.fetchImpl ?? fetch;
   const timeoutMs = Math.min(opts.timeoutMs, CLOUD_RERANK_TIMEOUT_CAP_MS);

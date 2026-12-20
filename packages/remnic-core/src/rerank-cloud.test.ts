@@ -133,6 +133,13 @@ test("malformed payload fails open", async () => {
 
   const { impl: impl3 } = fakeFetch(() => jsonResponse({ results: [] }));
   assert.equal(await rerankCloudOrNoop({ ...baseOpts, fetchImpl: impl3 }), null);
+
+  // HTTP 200 with a `null` JSON body: res.json() resolves to null and the
+  // mapper must fail open rather than throw on `.results` access.
+  const { impl: impl4 } = fakeFetch(
+    () => new Response("null", { status: 200, headers: { "content-type": "application/json" } }),
+  );
+  assert.equal(await rerankCloudOrNoop({ ...baseOpts, fetchImpl: impl4 }), null);
 });
 
 test("out-of-range and duplicate indices are skipped", async () => {
