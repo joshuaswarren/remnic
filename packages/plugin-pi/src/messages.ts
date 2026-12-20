@@ -106,7 +106,9 @@ export const MAX_RAW_CONTENT_BYTES = 32 * 1024;
  * rendered `content`, and the dedupe hash was already taken from the
  * original. Small bodies pass through untouched.
  */
-function boundReplayMessage(message: ObserveMessage) {
+type BoundedReplayMessageResult = { bounded: ObserveMessage; omitted: boolean };
+
+function boundReplayMessage(message: ObserveMessage): BoundedReplayMessageResult {
   if (message.rawContent === undefined) return { bounded: message, omitted: false };
   if (Buffer.byteLength(JSON.stringify(message.rawContent)) <= MAX_RAW_CONTENT_BYTES) {
     return { bounded: message, omitted: false };
