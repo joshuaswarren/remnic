@@ -2676,7 +2676,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
     return filePath;
   }
-  private readStorageSecureFile(filePath: string): Promise<string> {
+  public readStorageSecureFile(filePath: string): Promise<string> {
     return readMaybeEncryptedFile(filePath, this._secureStoreKey, this.baseDir);
   }
   async readDependencyPropagationQueueFile(filePath: string): Promise<string> {
@@ -2699,7 +2699,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     );
     return this.writeStorageSecureFile(target, content);
   }
-  protected writeStorageSecureFile(
+  public writeStorageSecureFile(
     filePath: string,
     content: string | Buffer,
     forceEncrypt = false,

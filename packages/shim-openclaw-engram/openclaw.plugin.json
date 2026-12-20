@@ -3241,7 +3241,7 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false,
+            "default": true,
             "description": "Sweep after each extraction and surface only the top open questions in recall and the questions tool"
           },
           "maxOpen": {

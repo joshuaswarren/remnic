@@ -12,6 +12,7 @@ import {
 } from "./questions-lifecycle.js";
 import { parseQuestionLifecycleConfig } from "./questions-lifecycle-config.js";
 import { persistExtractedQuestions } from "./orchestration/questions-persist.js";
+import { readMaybeEncryptedFile } from "./secure-store/secure-fs.js";
 import { StorageManager } from "./storage.js";
 
 const NOW = Date.parse("2026-12-19T12:00:00.000Z");
@@ -32,7 +33,7 @@ function question(id: string, text: string, over: Partial<LifecycleQuestion> = {
 
 test("config: defaults, zero values, string forms, and rejects bad values", () => {
   assert.deepEqual(parseQuestionLifecycleConfig({}), {
-    enabled: false,
+    enabled: true,
     maxOpen: 50,
     maxAgeDays: 30,
     surfaceLimit: 5,
@@ -71,9 +72,10 @@ test("plan: answered, expired, duplicate and overflow are each retired once, bes
   const questions = [
     question("a", "Which database migration tool does the billing service use?", { priority: 0.9 }),
     question("b", "Is the staging cluster running the new scheduler release?", { priority: 0.8 }),
-    question("c", "Is the staging cluster running the new scheduler release now?", { priority: 0.4 }),
+    question("dup", "Is the staging cluster running the new scheduler release yet?", { priority: 0.75 }),
     question("d", "What is the quarterly export retention policy for invoices?", { priority: 0.7 }),
     question("e", "Why does the nightly sync job skip weekend partitions?", { priority: 0.6 }),
+    question("c", "Is the staging cluster running the new scheduler release now?", { priority: 0.4 }),
     question("f", "Who approved the legacy contract template last year?", { priority: 0.99, created: old }),
     question("g", "Resolved already", { resolved: true }),
   ];
@@ -84,7 +86,9 @@ test("plan: answered, expired, duplicate and overflow are each retired once, bes
     answered: new Set(["a"]),
   });
   const reasons = Object.fromEntries(plan.retire.map((r) => [r.question.id, r.reason]));
-  assert.deepEqual(reasons, { a: "answered", f: "expired", c: "duplicate", e: "overflow" });
+  // `dup` is examined while the cap is still open; `c` ranks past it, so the
+  // bounded planner never tokenizes it — it retires as overflow, not duplicate.
+  assert.deepEqual(reasons, { a: "answered", f: "expired", dup: "duplicate", e: "overflow", c: "overflow" });
   assert.deepEqual(plan.keep.map((q) => q.id), ["b", "d"]);
 });
 
@@ -147,6 +151,36 @@ test("sweep: archives without deleting, keeps archive out of readQuestions, dry-
     assert.match(text, /Who approved the legacy contract template/);
     assert.match(text, /archiveReason: "expired"/);
     assert.match(text, /resolved: false/);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("sweep: encrypted stores re-encrypt archived questions under the archive path AAD", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-questions-enc-"));
+  const key = Buffer.alloc(32, 0x42);
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    await storage.setSecureStoreKeyAndWait(key, true);
+    const idBest = await storage.writeQuestion("Which database migration tool does the billing service use?", "c", 0.9);
+    const idOld = await storage.writeQuestion("Who approved the legacy contract template last year?", "c", 0.5);
+    const dir = path.join(memoryDir, "questions");
+
+    const rawBest = await readFile(path.join(dir, `${idBest}.md`), "utf-8");
+    assert.ok(!rawBest.includes("billing service"), "open question file is ciphertext, not plaintext");
+
+    const result = await sweepQuestions(storage, { maxOpen: 1, maxAgeDays: 0 }, { now: NOW });
+    assert.equal(result.retired, 1);
+    assert.equal(result.byReason.overflow, 1);
+
+    const archivePath = path.join(dir, "archive", `${idOld}.md`);
+    const rawArchived = await readFile(archivePath, "utf-8");
+    assert.ok(!rawArchived.includes("legacy contract"), "archived file is ciphertext, not plaintext");
+    const decrypted = await readMaybeEncryptedFile(archivePath, key, memoryDir);
+    assert.match(decrypted, /legacy contract template/);
+    assert.match(decrypted, /archiveReason: "overflow"/);
+    assert.equal((await storage.readQuestions({ unresolvedOnly: true })).length, 1);
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }
