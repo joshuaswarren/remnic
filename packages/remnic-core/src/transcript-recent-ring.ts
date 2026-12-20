@@ -26,6 +26,11 @@ interface RingOptions {
  * hydration window, or an evicted record could have fallen inside the window,
  * `read` returns null and the caller uses the exact disk path. Appends update
  * both rings after the durable JSONL write succeeds.
+ *
+ * Single-writer assumption: the ring is process-local and updated only by
+ * TranscriptManager.append. If another process writes transcript JSONL for the
+ * same memoryDir, that writer must call TranscriptManager.resetRecentRing() (or
+ * use an isolated memoryDir) so this process does not serve stale ring data.
  */
 export class RecentTranscriptRing {
   private readonly maxGlobalEntries: number;
@@ -53,10 +58,10 @@ export class RecentTranscriptRing {
     this.clear();
     this.coverageStartMs = coverageStartMs;
     this.hydrated = true;
-    this.hydratedEntryCount = entries.length;
     for (const entry of entries) {
       this.record(entry, JSON.stringify(entry));
     }
+    this.hydratedEntryCount = this.global.length;
   }
 
   clear(): void {

@@ -532,6 +532,11 @@ export class TranscriptManager {
     this.writeDirs.clear();
   }
 
+  /** Drop the process-local recent-turn ring (external writers sharing memoryDir must call this). */
+  resetRecentRing(): void {
+    this.recentRing.clear();
+  }
+
   /**
    * Append a turn to the appropriate transcript file.
    * Files are stored hierarchically: transcripts/{channelType}/{channelId}.jsonl
