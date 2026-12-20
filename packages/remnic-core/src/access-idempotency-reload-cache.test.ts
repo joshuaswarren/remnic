@@ -8,7 +8,7 @@
  * mtime AND size are unchanged; a write by another process still re-reads.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -58,6 +58,47 @@ test("a state file another process rewrote is still re-read", async () => {
     assert.equal(got.conflict, false);
     assert.deepEqual(got.response, { ok: "other" }, "the externally written key is visible");
   } finally {
+    rmSync(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("an atomic same-size same-mtime replacement re-reads a warmed cache", async () => {
+  const memoryDir = mkdtempSync(join(tmpdir(), "remnic-idem-atomic-replace-"));
+  let reads = 0;
+  setAccessIdempotencyTestHooks({ onReloadRead: () => { reads += 1; } });
+  try {
+    const store = new AccessIdempotencyStore(memoryDir);
+    await store.put("k", "hash-a", { ok: "aaaaaaaaaa" });
+    const readsAfterPut = reads;
+    await store.get("k", "hash-a");
+    assert.equal(reads, readsAfterPut, "warm get skips disk read when the snapshot is unchanged");
+
+    const statePath = join(memoryDir, "state", "access-idempotency.json");
+    const before = readFileSync(statePath, "utf8");
+    const pinnedMtimeMs = Math.floor(statSync(statePath).mtimeMs / 1000) * 1000;
+    const replacement = before
+      .replaceAll("hash-a", "hash-b")
+      .replaceAll("aaaaaaaaaa", "bbbbbbbbbb");
+    assert.equal(Buffer.byteLength(replacement), Buffer.byteLength(before), "same byte length");
+
+    const tempPath = `${statePath}.${process.pid}.peer.tmp`;
+    writeFileSync(tempPath, replacement, "utf8");
+    utimesSync(tempPath, new Date(pinnedMtimeMs), new Date(pinnedMtimeMs));
+    renameSync(tempPath, statePath);
+
+    const stale = await store.get("k", "hash-a");
+    assert.equal(
+      stale.conflict,
+      true,
+      "peer swap at equal mtime/size must not replay the warmed hash-a response",
+    );
+    assert.ok(reads > readsAfterPut, "dev/ino/ctime change forces a re-read");
+
+    const fresh = await store.get("k", "hash-b");
+    assert.equal(fresh.conflict, false);
+    assert.deepEqual(fresh.response, { ok: "bbbbbbbbbb" });
+  } finally {
+    setAccessIdempotencyTestHooks(null);
     rmSync(memoryDir, { recursive: true, force: true });
   }
 });

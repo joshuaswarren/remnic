@@ -44,12 +44,32 @@ export function setAccessIdempotencyTestHooks(hooks: AccessIdempotencyTestHooks 
   testHooks = hooks;
 }
 
+type AccessIdempotencyFileSnapshot = {
+  mtimeMs: number;
+  size: number;
+  ctimeMs: number;
+  dev: number;
+  ino: string;
+};
+
+function sameAccessIdempotencySnapshot(
+  left: AccessIdempotencyFileSnapshot,
+  right: AccessIdempotencyFileSnapshot,
+): boolean {
+  return (
+    left.mtimeMs === right.mtimeMs &&
+    left.size === right.size &&
+    left.ctimeMs === right.ctimeMs &&
+    left.dev === right.dev &&
+    left.ino === right.ino
+  );
+}
+
 export class AccessIdempotencyStore {
   private readonly statePath: string;
   private readonly lockPath: string;
   private readonly keyLockDir: string;
-  private loadedMtimeMs = 0;
-  private loadedSize = 0;
+  private loadedSnapshot: AccessIdempotencyFileSnapshot | null = null;
   private state: Record<string, AccessIdempotencyEntry> = {};
   private writeQueue: Promise<void> = Promise.resolve();
 
@@ -96,18 +116,20 @@ export class AccessIdempotencyStore {
     const fileStat = await this.readStat();
     if (fileStat === null) {
       this.state = {};
-      this.loadedMtimeMs = 0;
-      this.loadedSize = 0;
+      this.loadedSnapshot = null;
       return;
     }
-    // An unchanged file (same mtime AND size) keeps the in-memory snapshot:
-    // every keyed observe used to re-read and JSON.parse the whole state file
-    // here, which is what pegged the event loop on jarvis-ml (P0 2026-12-20,
-    // 382 KB / 512 entries, ~16 ms of synchronous parse per request). A write
-    // by this process updates loadedMtimeMs/loadedSize in flush(), so only a
-    // DIFFERENT process's write re-reads; an external write that lands in the
-    // same millisecond at the same size is the one case this can miss.
-    if (options.forceRefresh === true && fileStat.mtimeMs <= this.loadedMtimeMs && fileStat.size === this.loadedSize) {
+    // An unchanged on-disk inode (mtime, size, ctime, dev/ino) keeps the in-memory
+    // snapshot: every keyed observe used to re-read and JSON.parse the whole state
+    // file here, which is what pegged the event loop on jarvis-ml (P0 2026-12-20,
+    // 382 KB / 512 entries, ~16 ms of synchronous parse per request). A write by
+    // this process updates loadedSnapshot in flush(); a peer's atomic rename at
+    // equal mtime/size still changes inode/ctime and must re-read.
+    if (
+      options.forceRefresh === true &&
+      this.loadedSnapshot !== null &&
+      sameAccessIdempotencySnapshot(fileStat, this.loadedSnapshot)
+    ) {
       return;
     }
     try {
@@ -116,16 +138,14 @@ export class AccessIdempotencyStore {
       const parsed = JSON.parse(raw) as Record<string, AccessIdempotencyEntry>;
       if (parsed && typeof parsed === "object") {
         this.state = parsed;
-        this.loadedMtimeMs = fileStat.mtimeMs;
-        this.loadedSize = fileStat.size;
+        this.loadedSnapshot = fileStat;
         return;
       }
     } catch {
       // Missing or malformed state should fail open to an empty store.
     }
     this.state = {};
-    this.loadedMtimeMs = 0;
-    this.loadedSize = 0;
+    this.loadedSnapshot = null;
   }
 
   private async prune(): Promise<void> {
@@ -166,15 +186,20 @@ export class AccessIdempotencyStore {
         await unlink(tempPath).catch(() => undefined);
       }
       const written = await this.readStat();
-      this.loadedMtimeMs = written?.mtimeMs ?? 0;
-      this.loadedSize = written?.size ?? 0;
+      this.loadedSnapshot = written;
     });
   }
 
-  private async readStat(): Promise<{ mtimeMs: number; size: number } | null> {
+  private async readStat(): Promise<AccessIdempotencyFileSnapshot | null> {
     try {
       const fileStat = await stat(this.statePath);
-      return { mtimeMs: fileStat.mtimeMs, size: fileStat.size };
+      return {
+        mtimeMs: fileStat.mtimeMs,
+        size: fileStat.size,
+        ctimeMs: fileStat.ctimeMs,
+        dev: fileStat.dev,
+        ino: String(fileStat.ino),
+      };
     } catch {
       return null;
     }
