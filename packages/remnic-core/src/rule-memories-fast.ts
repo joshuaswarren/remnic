@@ -29,6 +29,7 @@ interface CachedInstantRules {
 interface RuleScanResult {
   rules: MemoryFile[];
   ioError: Error | null;
+  lockedError: Error | null;
 }
 
 interface InFlightRuleScan {
@@ -76,6 +77,7 @@ function hasEnoentCode(err: NodeJS.ErrnoException): boolean {
 async function runRuleDirScan(
   storage: RuleMemoryFastStorage,
   cacheKey: string,
+  startKeyId: string,
   version: number,
   cacheEnabled: boolean,
   startGeneration: number,
@@ -84,34 +86,35 @@ async function runRuleDirScan(
   try {
     realMemoryDir = await realpath(storage.dir);
   } catch (err) {
-    if (err instanceof Error && hasEnoentCode(err)) return { rules: [], ioError: null };
-    return { rules: [], ioError: err instanceof Error ? err : new Error(String(err)) };
+    if (err instanceof Error && hasEnoentCode(err)) return { rules: [], ioError: null, lockedError: null };
+    return { rules: [], ioError: err instanceof Error ? err : new Error(String(err)), lockedError: null };
   }
   const expectedRulesRoot = path.resolve(getCategoryDir(realMemoryDir, "rule"));
   let rulesRoot: string;
   try {
     const st = await lstat(expectedRulesRoot);
-    if (st.isSymbolicLink() || !st.isDirectory()) return { rules: [], ioError: null };
+    if (st.isSymbolicLink() || !st.isDirectory()) return { rules: [], ioError: null, lockedError: null };
     rulesRoot = await realpath(expectedRulesRoot);
-    if (rulesRoot !== expectedRulesRoot) return { rules: [], ioError: null };
+    if (rulesRoot !== expectedRulesRoot) return { rules: [], ioError: null, lockedError: null };
   } catch (err) {
     if (err instanceof Error && hasEnoentCode(err)) {
-      if (cacheEnabled && cacheGeneration === startGeneration && storage.getMemoryCorpusVersion() === version) {
+      if (cacheEnabled && cacheGeneration === startGeneration && storage.getMemoryCorpusVersion() === version && storage.hotCacheKeyId() === startKeyId) {
         setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), rules: [] });
       }
-      return { rules: [], ioError: null };
+      return { rules: [], ioError: null, lockedError: null };
     }
-    return { rules: [], ioError: err instanceof Error ? err : new Error(String(err)) };
+    return { rules: [], ioError: err instanceof Error ? err : new Error(String(err)), lockedError: null };
   }
 
   const rootPrefix = rulesRoot.endsWith(path.sep) ? rulesRoot : `${rulesRoot}${path.sep}`;
   let firstIoError: Error | null = null;
+  let firstLockedError: Error | null = null;
   let entries;
   try {
     entries = await readdir(rulesRoot, { withFileTypes: true });
   } catch (err) {
-    if (err instanceof Error && hasEnoentCode(err)) return { rules: [], ioError: null };
-    return { rules: [], ioError: err instanceof Error ? err : new Error(String(err)) };
+    if (err instanceof Error && hasEnoentCode(err)) return { rules: [], ioError: null, lockedError: null };
+    return { rules: [], ioError: err instanceof Error ? err : new Error(String(err)), lockedError: null };
   }
 
   const dirs = entries
@@ -166,13 +169,23 @@ async function runRuleDirScan(
   for (let i = 0; i < filePaths.length; i += READ_CONCURRENCY) {
     const slice = filePaths.slice(i, i + READ_CONCURRENCY);
     const batch = await Promise.all(
-      slice.map((fp) =>
-        storage.readMemoryByPath(fp).catch((err) => {
+      slice.map(async (fp) => {
+        try {
+          const st = await lstat(fp);
+          if (st.isSymbolicLink() || !st.isFile()) return null;
+          const realFile = await realpath(fp);
+          if (!realFile.startsWith(rootPrefix)) return null;
+          return await storage.readMemoryByPath(realFile);
+        } catch (err) {
           if (err instanceof Error && hasEnoentCode(err)) return null;
+          if (err instanceof Error && err.name === "SecureStoreLockedError") {
+            if (!firstLockedError) firstLockedError = err;
+            return null;
+          }
           if (!firstIoError) firstIoError = err instanceof Error ? err : new Error(String(err));
           return null;
-        }),
-      ),
+        }
+      }),
     );
     for (let j = 0; j < batch.length; j += 1) {
       loaded[i + j] = batch[j] ?? null;
@@ -189,12 +202,14 @@ async function runRuleDirScan(
   if (
     cacheEnabled &&
     !firstIoError &&
+    !firstLockedError &&
     cacheGeneration === startGeneration &&
-    storage.getMemoryCorpusVersion() === version
+    storage.getMemoryCorpusVersion() === version &&
+    storage.hotCacheKeyId() === startKeyId
   ) {
     setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), rules });
   }
-  return { rules, ioError: firstIoError };
+  return { rules, ioError: firstIoError, lockedError: firstLockedError };
 }
 
 export async function readRuleMemoriesFast(
@@ -207,7 +222,8 @@ export async function readRuleMemoriesFast(
     const version = storage.getMemoryCorpusVersion();
     const ttlMs = storage.hotCacheTtlMs();
     const cacheEnabled = storage.isHotCacheEnabled() && ttlMs >= 0;
-    const cacheKey = `${storeKey}::${storage.hotCacheKeyId()}`;
+    const startKeyId = storage.hotCacheKeyId();
+    const cacheKey = `${storeKey}::${startKeyId}`;
     if (cacheEnabled) {
       const cached = instantRulesDirCache.get(cacheKey);
       if (
@@ -223,6 +239,7 @@ export async function readRuleMemoriesFast(
     if (existing) {
       if (cacheEnabled && existing.cacheEnabled && existing.cacheKey === cacheKey && existing.version === version && existing.generation === cacheGeneration) {
         const result = await existing.promise;
+        if (result.lockedError) throw result.lockedError;
         if (options.throwOnIoError && result.ioError) {
           throw result.ioError;
         }
@@ -235,7 +252,7 @@ export async function readRuleMemoriesFast(
     }
 
     const startGeneration = cacheGeneration;
-    const scanPromise = runRuleDirScan(storage, cacheKey, version, cacheEnabled, startGeneration);
+    const scanPromise = runRuleDirScan(storage, cacheKey, startKeyId, version, cacheEnabled, startGeneration);
     const flight: InFlightRuleScan = {
       cacheKey,
       version,
@@ -246,6 +263,7 @@ export async function readRuleMemoriesFast(
     inFlightRuleScans.set(storeKey, flight);
     try {
       const result = await scanPromise;
+      if (result.lockedError) throw result.lockedError;
       if (options.throwOnIoError && result.ioError) {
         throw result.ioError;
       }

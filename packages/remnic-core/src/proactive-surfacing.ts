@@ -468,7 +468,12 @@ export async function readRecentCommitmentsFromDir(
   corpusVersion?: number,
   readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null>,
   cacheKeyId?: string,
-  cacheOptions?: { hotCacheEnabled?: boolean; hotCacheTtlMs?: number; onItem?: (item: ProactiveSignalInput) => void },
+  cacheOptions?: {
+    hotCacheEnabled?: boolean;
+    hotCacheTtlMs?: number;
+    getCacheKeyId?: () => string | undefined;
+    onItem?: (item: ProactiveSignalInput) => void;
+  },
 ): Promise<ProactiveSignalInput[]> {
   if (signal?.aborted) return [];
   const ttlMs = cacheOptions?.hotCacheTtlMs ?? COMMITMENTS_CACHE_TTL_MS;
@@ -700,7 +705,8 @@ export async function readRecentCommitmentsFromDir(
       await scanFile(f, path.join(realRoot, f));
     }
 
-    if (canShareCache && !hadIoError) {
+    const keyStable = !cacheOptions?.getCacheKeyId || cacheOptions.getCacheKeyId() === cacheKeyId;
+    if (canShareCache && !hadIoError && keyStable) {
       setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items });
     }
     return items;
@@ -757,7 +763,7 @@ export interface MaybeBuildProactiveSignalsOptions {
   config: PluginConfig;
   memoryDir: string;
   memoryDirs?: readonly string[];
-  memoryDirSources?: ReadonlyArray<{ dir: string; corpusVersion?: number; cacheKeyId?: string; hotCacheEnabled?: boolean; hotCacheTtlMs?: number; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }>;
+  memoryDirSources?: ReadonlyArray<{ dir: string; corpusVersion?: number; cacheKeyId?: string; getCacheKeyId?: () => string | undefined; hotCacheEnabled?: boolean; hotCacheTtlMs?: number; readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null> }>;
   corpusVersion?: number;
   questionCacheKeyId?: string;
   namespace?: string;
@@ -818,6 +824,7 @@ export async function maybeBuildProactiveSignalsSection(
         dir: string;
         corpusVersion?: number;
         cacheKeyId?: string;
+        getCacheKeyId?: () => string | undefined;
         hotCacheEnabled?: boolean;
         hotCacheTtlMs?: number;
         readMemoryByPath?: (filePath: string) => Promise<MemoryFile | null>;
@@ -861,6 +868,7 @@ export async function maybeBuildProactiveSignalsSection(
             {
               hotCacheEnabled: src.hotCacheEnabled,
               hotCacheTtlMs: src.hotCacheTtlMs,
+              getCacheKeyId: src.getCacheKeyId,
               onItem: recordCommitment,
             },
           ).catch(() => []);
