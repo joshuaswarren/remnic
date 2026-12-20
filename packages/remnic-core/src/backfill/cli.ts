@@ -41,6 +41,10 @@ export const BACKFILL_USAGE = `remnic backfill [options]
                                provider-switch date to avoid re-importing sessions the
                                current provider already saw live
   --include-system-sources     Also replay Hermes cron / subagent / delegate / batch sessions
+  --include-live-sessions      Also replay sessions started after the first import —
+                               the seen-live skip assumes live ingestion covered them;
+                               use this when replaying a copied log or a store without
+                               continuous live ingestion
   --dry-run                    Show what would be imported; changes nothing
   --json                       Machine-readable output
   --help                       Show this help
@@ -84,6 +88,7 @@ const IMPORT_BOOLEAN_FLAGS = {
   "--dry-run": true,
   "--json": true,
   "--include-system-sources": true,
+  "--include-live-sessions": true,
   "--help": true,
   "-h": true,
 } satisfies Record<string, true>;
@@ -253,35 +258,42 @@ async function runBackfillImportCommand(
   const dryRun = parsed.booleanFlags.has("--dry-run");
   const json = parsed.booleanFlags.has("--json");
   const includeSystemSources = parsed.booleanFlags.has("--include-system-sources");
+  const includeLiveSessions = parsed.booleanFlags.has("--include-live-sessions");
 
-  const loadedState = await loadBackfillState(deps.memoryDir);
-  if (loadedState.warning !== undefined) deps.io.stderr(`backfill: ${loadedState.warning}\n`);
-  const state = loadedState.state;
-
-  const discoveryOptions: Parameters<typeof discoverBackfillSessions>[0] = {
-    homeDir: deps.homeDir,
-    sources,
-    includeSystemSources,
-  };
-  if (dir !== undefined) discoveryOptions.dir = dir;
-  const discovered = await discoverBackfillSessions(discoveryOptions);
-  for (const failure of discovered.malformedSessionFiles) {
-    deps.io.stderr(`backfill: skipped unreadable session file ${failure.path}: ${failure.error}\n`);
+  if (!dryRun && deps.ingest === undefined) {
+    throw new Error("this Remnic install cannot write memories — no orchestrator is available");
   }
 
-  const planOptions: PlanBackfillOptions = {};
-  if (limit !== undefined) planOptions.limit = limit;
-  if (since !== undefined) planOptions.since = since;
-  if (until !== undefined) planOptions.until = until;
-  const plan = planBackfill(discovered.sessions, state, planOptions);
-
+  // Load, discover, plan and replay inside the run lock: another mutator
+  // finishing between the state load and the replay's persist would leave
+  // this run persisting a stale whole-file snapshot over fresh marks.
+  const runLock = dryRun ? undefined : await acquireBackfillRunLock(deps.memoryDir);
+  let plan: BackfillPlan;
   let replay: BackfillReplayReport | undefined;
-  if (!dryRun) {
-    if (deps.ingest === undefined) {
-      throw new Error("this Remnic install cannot write memories — no orchestrator is available");
+  try {
+    const loadedState = await loadBackfillState(deps.memoryDir);
+    if (loadedState.warning !== undefined) deps.io.stderr(`backfill: ${loadedState.warning}\n`);
+    const state = loadedState.state;
+
+    const discoveryOptions: Parameters<typeof discoverBackfillSessions>[0] = {
+      homeDir: deps.homeDir,
+      sources,
+      includeSystemSources,
+    };
+    if (dir !== undefined) discoveryOptions.dir = dir;
+    const discovered = await discoverBackfillSessions(discoveryOptions);
+    for (const failure of discovered.malformedSessionFiles) {
+      deps.io.stderr(`backfill: skipped unreadable session file ${failure.path}: ${failure.error}\n`);
     }
-    const runLock = await acquireBackfillRunLock(deps.memoryDir);
-    try {
+
+    const planOptions: PlanBackfillOptions = {};
+    if (limit !== undefined) planOptions.limit = limit;
+    if (since !== undefined) planOptions.since = since;
+    if (until !== undefined) planOptions.until = until;
+    if (includeLiveSessions) planOptions.includeLiveSessions = true;
+    plan = planBackfill(discovered.sessions, state, planOptions);
+
+    if (!dryRun && deps.ingest !== undefined) {
       const now = deps.now ?? (() => new Date());
       replay = await executeBackfillPlan(plan, {
         ingest: deps.ingest,
@@ -291,9 +303,9 @@ async function runBackfillImportCommand(
         },
         now,
       });
-    } finally {
-      await runLock.release();
     }
+  } finally {
+    await runLock?.release();
   }
 
   if (json) {

@@ -35,6 +35,9 @@ remnic backfill --source hermes,codex --dir /path/to/logs --json
 - `--since <date>` / `--until <date>` bound the replay by session start date.
   Use `--until` with the date you switched to this Remnic store: sessions it
   already saw live are kept out of the replay.
+- `--include-live-sessions` overrides the `seen-live` skip (below). Use it when
+  replaying a copied log via `--dir` or a store where live ingestion was not
+  running — the watermark assumes coverage that may not exist.
 - `--dry-run` prints the plan and writes neither memory nor state.
 
 `remnic backfill status [--dir <path>] [--json]` reports what the backfill
@@ -73,10 +76,11 @@ and what a new run would still replay.
 - **One state writer at a time.** `state.json` is a whole-file document, so a
   second mutator would silently drop the first's imported-session marks and
   re-send history next run. An import holds
-  `<memoryDir>/state/backfill/run.lock` for its whole replay and `check
-  --baseline` holds it for its write; a second mutator is refused, never
-  queued. A lock left by a crashed run is reclaimed once its recorded pid is
-  gone — stop a stuck run rather than deleting the lock by hand.
+  `<memoryDir>/state/backfill/run.lock` for the whole load–plan–replay–persist
+  sequence and `check --baseline` holds it for its write; a second mutator is
+  refused, never queued. A lock left by a crashed run is reclaimed once its
+  recorded pid is gone — stop a stuck run rather than deleting the lock by
+  hand.
 
 ## Recall check (before/after delta)
 

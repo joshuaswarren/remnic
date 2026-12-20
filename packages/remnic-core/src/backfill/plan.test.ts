@@ -184,6 +184,24 @@ test("planBackfill skips sessions started after the first import (seen-live lane
   );
 });
 
+test("planBackfill includeLiveSessions overrides the seen-live watermark", () => {
+  const state = emptyBackfillState();
+  state.firstImportAt = "2026-03-01T00:00:00.000Z";
+  const plan = planBackfill(
+    [
+      sessionAt("s-before", "2026-02-01T00:00:00.000Z", [["user", "before"]]),
+      sessionAt("s-after", "2026-03-15T00:00:00.000Z", [["user", "after"]]),
+    ],
+    state,
+    { includeLiveSessions: true },
+  );
+  assert.deepEqual(
+    plan.sessions.map((planned) => planned.sessionId),
+    ["s-before", "s-after"],
+  );
+  assert.equal(plan.skippedSessions.length, 0);
+});
+
 test("planBackfill bounds the window with since and until", () => {
   const plan = planBackfill(
     [

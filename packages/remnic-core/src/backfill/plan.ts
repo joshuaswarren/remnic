@@ -34,6 +34,13 @@ export interface PlanBackfillOptions {
   since?: string;
   /** Only sessions started before this instant — e.g. the provider-switch date. */
   until?: string;
+  /**
+   * Re-include sessions the live-lane watermark would skip. The watermark
+   * assumes sessions started after the first import were captured live; on a
+   * store without continuous live ingestion (or when replaying a copied log
+   * with --dir) that assumption fails, so this opt-out exists.
+   */
+  includeLiveSessions?: boolean;
 }
 
 function parseInstant(raw: string | undefined): number | undefined {
@@ -59,7 +66,8 @@ export function planBackfill(
   // started after the first import into this store ran with Remnic already
   // active — a live ingest lane already saw them, so replaying them would
   // double-send. `firstImportAt` is recorded by the replay on its first run.
-  const liveSinceMs = parseInstant(state.firstImportAt);
+  const liveSinceMs =
+    options.includeLiveSessions === true ? undefined : parseInstant(state.firstImportAt);
 
   const skip = (session: BackfillSession, reason: BackfillSkippedSession["reason"]): void => {
     skippedSessions.push({

@@ -322,6 +322,7 @@ test("backfill import refuses while another import holds the run lock", async ()
     const logDir = await writeClaudeDir(dir);
     const memoryDir = path.join(dir, "memory");
     const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
     const firstIo = captureIo();
     const firstCode = runBackfillCliCommand(
       {
@@ -329,28 +330,32 @@ test("backfill import refuses while another import holds the run lock", async ()
         memoryDir,
         io: firstIo.io,
         ingest: async () => {
+          started.resolve();
           await gate.promise;
         },
       },
       ["--source", "claude", "--dir", logDir],
     );
-    // Let the first run reach the ingest call (lock held by then).
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    try {
+      // The first import has entered ingest → the run lock is held.
+      await started.promise;
 
-    const secondIo = captureIo();
-    const secondCode = await runBackfillCliCommand(
-      {
-        homeDir: dir,
-        memoryDir,
-        io: secondIo.io,
-        ingest: async () => {},
-      },
-      ["--source", "claude", "--dir", logDir],
-    );
-    assert.equal(secondCode, 1);
-    assert.match(secondIo.stderr, /another backfill is already running/);
-
-    gate.resolve();
+      const secondIo = captureIo();
+      const secondCode = await runBackfillCliCommand(
+        {
+          homeDir: dir,
+          memoryDir,
+          io: secondIo.io,
+          ingest: async () => {},
+        },
+        ["--source", "claude", "--dir", logDir],
+      );
+      assert.equal(secondCode, 1);
+      assert.match(secondIo.stderr, /another backfill is already running/);
+    } finally {
+      // Never leave the first command pending on an assertion failure.
+      gate.resolve();
+    }
     assert.equal(await firstCode, 0);
     assert.match(firstIo.stdout, /imported 1 session\(s\)/);
   });

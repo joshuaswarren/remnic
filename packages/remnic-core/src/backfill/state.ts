@@ -184,6 +184,12 @@ async function createRunLock(lockPath: string): Promise<BackfillRunLock | undefi
   }
   try {
     await handle.writeFile(meta, "utf8");
+  } catch (error) {
+    // Remove the lock this attempt just created so a half-initialized file
+    // cannot block mutators for the stale window. Unconditional unlink is
+    // safe here: the file still carries this attempt's exclusive create.
+    await unlink(lockPath).catch(() => undefined);
+    throw error;
   } finally {
     await handle.close();
   }
@@ -252,12 +258,35 @@ export async function acquireBackfillRunLock(memoryDir: string): Promise<Backfil
     throw new BackfillRunLockedError("another backfill is running — try again when it finishes");
   }
   try {
+    // Verify the file we moved is the same stale lock we inspected: a delayed
+    // contender can rename a *new* live lock created after our rename, which
+    // would hand it a second hold. Different content → put it back and bow out.
+    const reclaimed = await readRunLockMeta(reclaimPath);
+    const sameLock =
+      reclaimed !== undefined &&
+      reclaimed.mtimeMs === existing.mtimeMs &&
+      reclaimed.meta.pid === existing.meta.pid &&
+      reclaimed.meta.startedAt === existing.meta.startedAt;
+    if (!sameLock || (reclaimed !== undefined && reclaimed.meta.pid !== undefined && processIsRunning(reclaimed.meta.pid))) {
+      await rename(reclaimPath, lockPath).catch(() => undefined);
+      throw new BackfillRunLockedError("another backfill is running — try again when it finishes");
+    }
     const retry = await createRunLock(lockPath);
     if (retry === undefined) {
       throw new BackfillRunLockedError("another backfill is running — try again when it finishes");
     }
     return retry;
   } finally {
-    await unlink(reclaimPath).catch(() => undefined);
+    // Drop only the stale file we set aside: after a rename-back it no
+    // longer exists, and a live lock must never be unlinked from here.
+    const leftover = await readRunLockMeta(reclaimPath).catch(() => undefined);
+    if (
+      leftover !== undefined &&
+      leftover.mtimeMs === existing.mtimeMs &&
+      leftover.meta.pid === existing.meta.pid &&
+      leftover.meta.startedAt === existing.meta.startedAt
+    ) {
+      await unlink(reclaimPath).catch(() => undefined);
+    }
   }
 }
