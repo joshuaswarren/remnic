@@ -197,8 +197,8 @@ It builds the pinned `v2.9.0` tag plus the patches and installs the tarball
 globally (see [QMD 2.9.0](qmd-2.9.0.md#automatic-patching)). `remnic doctor`
 warns while the markers are missing, and `@remnic/core`'s postinstall runs
 the same check (`REMNIC_QMD_AUTOPATCH=0` opts out). The manual tag+patch
-steps are in [QMD 2.9.0](qmd-2.9.0.md) for hosts without git/npm network
-access.
+steps are in [QMD 2.9.0](qmd-2.9.0.md) for hosts where the autopatcher
+cannot run; they still need git/npm network access.
 
 Register your memory directory in `~/.config/qmd/index.yml`. **The `path` must match
 your configured `memoryDir`** — for a standalone install using the config shown above:

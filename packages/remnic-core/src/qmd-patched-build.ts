@@ -100,7 +100,9 @@ async function pathExists(target: string): Promise<boolean> {
 async function isExecutable(target: string): Promise<boolean> {
   try {
     const info = await stat(target);
-    return info.isFile();
+    if (!info.isFile()) return false;
+    if (process.platform !== "win32" && (info.mode & 0o111) === 0) return false;
+    return true;
   } catch {
     return false;
   }
@@ -295,6 +297,12 @@ export function planQmdPatch(
   ) {
     return { action: "noop", reason: `already patched at ${qmdVersionToString(probe.versionTuple)}` };
   }
+  if (compareQmdVersions(probe.versionTuple, supported) > 0) {
+    return {
+      action: "needs-manual",
+      reason: `installed QMD ${qmdVersionToString(probe.versionTuple)} is newer than supported ${supportedVersion} and no patch set ships for it`,
+    };
+  }
   if (probe.patched === null) {
     return {
       action: "needs-manual",
@@ -345,6 +353,9 @@ async function defaultRunner(
   args: string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal },
 ): Promise<{ code: number; stdout: string; stderr: string }> {
+  if (options.signal?.aborted) {
+    return Promise.reject(new Error(`${command} aborted`));
+  }
   return await new Promise((resolvePromise, rejectPromise) => {
     const child = launchProcess(command, args, {
       cwd: options.cwd,
@@ -413,6 +424,7 @@ async function runStep(
   args: string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal },
 ): Promise<void> {
+  if (options.signal?.aborted) throw new Error(`qmd patch ${label} aborted`);
   say(`qmd-patch: ${label}: ${command} ${args.join(" ")}`);
   const result = await run(command, args, options);
   if (result.code !== 0) {
@@ -508,12 +520,18 @@ export async function ensureQmdPatchedBuild(
     }
     await step("npm install -g", "npm", ["install", "-g", path.join(packDir, packs[0]!)], { timeoutMs });
 
-    const after = await probeFn({ qmdPath: options.qmdPath, env, run });
-    const afterOk =
-      after.patched === true &&
-      after.versionTuple !== null &&
-      compareQmdVersions(after.versionTuple, parseQmdVersion(supportedVersion)!) >= 0;
-    if (!afterOk) {
+    const installOk = (probe: QmdInstallProbe): boolean =>
+      probe.patched === true &&
+      probe.versionTuple !== null &&
+      compareQmdVersions(probe.versionTuple, parseQmdVersion(supportedVersion)!) >= 0;
+    let after = await probeFn({ qmdPath: options.qmdPath, env, run });
+    if (!installOk(after) && options.qmdPath && options.qmdPath !== "qmd") {
+      // `npm install -g` may land in a different prefix than the probed
+      // path; verify the binary that actually reached PATH before failing.
+      const pathProbe = await probeFn({ qmdPath: "qmd", env, run });
+      if (installOk(pathProbe)) after = pathProbe;
+    }
+    if (!installOk(after)) {
       return {
         ok: false,
         action: "failed",

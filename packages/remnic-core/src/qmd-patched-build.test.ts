@@ -202,6 +202,19 @@ test("planQmdPatch needs-manual for a supported version with no patch set", () =
   assert.equal(plan.action, "needs-manual");
 });
 
+test("planQmdPatch needs-manual for a newer unpatched build instead of downgrading", () => {
+  const plan = planQmdPatch(
+    probeWith({
+      version: "2.9.1",
+      versionTuple: parseQmdVersion("2.9.1"),
+      markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+      patched: false,
+    }),
+    "2.9.0",
+  );
+  assert.equal(plan.action, "needs-manual");
+});
+
 test("ensureQmdPatchedBuild noops without invoking the build runner", async () => {
   let ran = false;
   const run: QmdPatchRunner = async () => {
@@ -306,6 +319,66 @@ test("ensureQmdPatchedBuild reports needs-manual when a patch file is missing", 
   assert.equal(result.action, "needs-manual");
   assert.match(result.message, /patch file missing/);
   await rm(emptyDir, { recursive: true, force: true });
+});
+
+test("ensureQmdPatchedBuild verifies the PATH binary when npm installs to a different prefix", async () => {
+  const stockProbe = probeWith({
+    qmdPath: "/old/bin/qmd",
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    patched: false,
+  });
+  const staleProbe = probeWith({
+    qmdPath: "/old/bin/qmd",
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    patched: false,
+  });
+  const pathProbe = probeWith({ qmdPath: "qmd" });
+  const probedPaths: (string | undefined)[] = [];
+  const run: QmdPatchRunner = async (command, args) => {
+    if (command === "npm" && args[0] === "pack") {
+      const { writeFile: wf } = await import("node:fs/promises");
+      await wf(path.join(args[args.indexOf("--pack-destination") + 1]!, "qmd-2.9.0.tgz"), "fake");
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const result = await ensureQmdPatchedBuild({
+    qmdPath: "/old/bin/qmd",
+    probe: async (o) => {
+      probedPaths.push(o.qmdPath);
+      if (o.qmdPath === "qmd") return pathProbe;
+      return probedPaths.length === 1 ? stockProbe : staleProbe;
+    },
+    run,
+    cacheDir: await mkdtemp(path.join(os.tmpdir(), "qmd-cache-")),
+    patchDir: defaultQmdPatchDir(),
+    log: () => {},
+  });
+  assert.equal(result.ok, true, result.message);
+  assert.equal(result.action, "built");
+  assert.ok(probedPaths.includes("qmd"), `expected a PATH re-probe, saw ${probedPaths.join(",")}`);
+});
+
+test("ensureQmdPatchedBuild refuses to run build steps on an aborted signal", async () => {
+  const stockProbe = probeWith({
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    patched: false,
+  });
+  let ran = false;
+  const controller = new AbortController();
+  controller.abort();
+  const result = await ensureQmdPatchedBuild({
+    probe: async () => stockProbe,
+    run: async () => {
+      ran = true;
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    signal: controller.signal,
+    cacheDir: await mkdtemp(path.join(os.tmpdir(), "qmd-cache-")),
+    patchDir: defaultQmdPatchDir(),
+    log: () => {},
+  });
+  assert.equal(result.ok, false);
+  assert.equal(ran, false);
 });
 
 test("defaultQmdPatchDir ships the three 2.9.0 patch files", async () => {

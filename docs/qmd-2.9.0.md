@@ -7,8 +7,8 @@ binary this tree expects. The install is the `v2.9.0` tag of
 
 | | |
 | --- | --- |
-| Tag `v2.9.0` | `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` |
-| Release commit | `2ca179db532c7e73071efda43aebab511b328ac5` (`release: v2.9.0`; the tag adds four test-only fixes on top) |
+| Tag `v2.9.0` | `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` — the commit the autopatcher checks out; the shipped patches were verified to apply cleanly on it |
+| Release commit | `2ca179db532c7e73071efda43aebab511b328ac5` (`release: v2.9.0`); the tag adds four test-only commits on top, none of which touch `src/llm.ts` patch context |
 | `package.json` version | `2.9.0` |
 | Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates) |
 
