@@ -3680,6 +3680,12 @@
         "default": 50,
         "description": "Maximum transcript turns to include"
       },
+      "mcpToolProfile": {
+        "type": "string",
+        "enum": ["full", "core"],
+        "default": "full",
+        "description": "MCP tools/list surface profile. \"full\" (default) advertises every registered tool; \"core\" advertises only the core verbs (recall, memory_store, memory_search, observe, entity_get, memory_timeline, memory_feedback, work_board, briefing, status) plus tools_discover for progressive discovery of admin/rare tools. Profile-hidden tools stay callable."
+      },
       "meilisearchApiKey": {
         "type": "string",
         "description": "API key for Meilisearch (when searchBackend=meilisearch)"

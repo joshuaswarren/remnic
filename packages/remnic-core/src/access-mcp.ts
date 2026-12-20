@@ -63,7 +63,16 @@ import {
   toolNameSuffix,
   withToolAliases,
 } from "./access-mcp-tool-names.js";
-import { MCP_READ_ONLY_TOOL_SUFFIXES } from "./mcp-read-only-tools.js";
+import { MCP_READ_ONLY_CORE_TOOL_SUFFIXES, MCP_READ_ONLY_TOOL_SUFFIXES } from "./mcp-read-only-tools.js";
+import {
+  advertisedMcpTools,
+  CORE_SURFACE_MCP_TOOLS,
+  CORE_SURFACE_MIGRATED_OPERATIONS,
+  discoverMcpTools,
+  mcpToolsDiscoverArgsSchema,
+  type McpToolProfile,
+  resolveMcpToolProfile,
+} from "./mcp-tool-profile.js";
 import { MEETINGS_MCP_TOOLS } from "./meetings/mcp-tools.js";
 import { DEEP_RECALL_MCP_TOOLS } from "./deep-recall-mcp-tools.js";
 import { RECALL_NAVIGATION_MCP_TOOLS } from "./recall-navigation-mcp-tools.js";
@@ -85,20 +94,17 @@ type JsonRpcRequest = {
   method?: string;
   params?: Record<string, unknown>;
 };
-
 /** tools/call failure envelope; admission backpressure adds a retryable code. */
 type McpToolErrorResult = {
   content: Array<{ type: string; text: string }>;
   isError: boolean;
   structuredContent?: { code: string; retryable: boolean };
 };
-
 function throwMcpAbort(signal: AbortSignal | undefined, message: string): void {
   if (!signal?.aborted) return;
   if (isAbortError(signal.reason)) throw signal.reason;
   throw abortError(message);
 }
-
 /**
  * Map tools/call failures to a client-safe message. Unexpected backend/fs
  * errors become a stable generic string; detail stays in the server log.
@@ -117,7 +123,6 @@ function mcpToolErrorMessage(err: Error): string {
   log.error("engram MCP tools/call internal error", err);
   return "internal error";
 }
-
 type McpRequestOptions = {
   principalOverride?: string;
   namespaceOverride?: string;
@@ -145,7 +150,6 @@ type McpRequestOptions = {
   /** HTTP request lifetime; absent for the standalone stdio transport. */
   abortSignal?: AbortSignal;
 };
-
 export type McpTool = {
   name: string;
   title?: string;
@@ -155,7 +159,6 @@ export type McpTool = {
   annotations?: Record<string, unknown>;
   _meta?: Record<string, unknown>;
 };
-
 type McpResource = {
   uri: string;
   name: string;
@@ -164,7 +167,6 @@ type McpResource = {
   mimeType: string;
   _meta?: Record<string, unknown>;
 };
-
 /**
  * MCP protocol versions this server understands, ordered newest → oldest.
  * Exported so the HTTP transport can validate the `MCP-Protocol-Version`
@@ -180,9 +182,11 @@ const MCP_DEFAULT_PROTOCOL_VERSION: string = MCP_SUPPORTED_PROTOCOL_VERSIONS[0] 
  */
 function isReadOnlyToolName(name: string): boolean {
   const suffix = toolNameSuffix(name);
-  return suffix !== null && MCP_READ_ONLY_TOOL_SUFFIXES[suffix] === true;
+  return (
+    suffix !== null &&
+    (MCP_READ_ONLY_TOOL_SUFFIXES[suffix] === true || MCP_READ_ONLY_CORE_TOOL_SUFFIXES.has(suffix))
+  );
 }
-
 export const MCP_MIGRATED_OPERATIONS: Readonly<Record<string, OperationName>> = {
   "engram.memory_get": "memory_get",
   "engram.memory_search": "memory_search",
@@ -315,7 +319,10 @@ export const MCP_MIGRATED_OPERATIONS: Readonly<Record<string, OperationName>> = 
   "engram.memory_find": "memory_find",
   "engram.memory_chat": "chat_message",
 };
-
+// Core-surface tools (Workbook #204) dispatch through the same boundary ops;
+// the fragment lives in mcp-tool-profile.ts so the literal above stays
+// byte-identical for the surface-catalog test's static extraction.
+const MCP_ALL_MIGRATED_OPERATIONS = Object.assign({}, MCP_MIGRATED_OPERATIONS, CORE_SURFACE_MIGRATED_OPERATIONS);
 function resolveChatGptInspectorRecallSessionKey(
   explicitSessionKey: string | undefined,
   authenticatedPrincipal: string | undefined
@@ -324,7 +331,6 @@ function resolveChatGptInspectorRecallSessionKey(
   if (!authenticatedPrincipal) return undefined;
   return `remnic:chatgpt-memory-inspector:${randomUUID()}`;
 }
-
 const STRICT_MCP_SCHEMA_KEYS: Partial<Record<SchemaName, readonly string[]>> = {
   daySummary: ["memories", "includeLocation", "sessionKey", "namespace", "timeZone", "cwd", "projectTag"],
   memoryStore: [
@@ -373,7 +379,6 @@ const STRICT_MCP_SCHEMA_KEYS: Partial<Record<SchemaName, readonly string[]>> = {
   capsuleImport: ["archivePath", "namespace", "mode", "passphrase", "cwd", "projectTag"],
   capsuleList: ["namespace", "sessionKey", "cwd", "projectTag"],
 };
-
 // Tools whose envelope parses through the canonical zod wire schema (issue
 // #2482) — the SAME validation the HTTP transport runs. Every other migrated
 // tool passes raw args; its boundary op schema validates them.
@@ -391,7 +396,6 @@ const MCP_WIRE_SCHEMAS: Partial<Record<string, SchemaName>> = {
   extraction_force_flush: "extractionForceFlush",
   lcm_compaction_record: "lcmCompactionRecord",
 };
-
 // Shared JSON-schema fragments for the client-injected git/project context
 // fields (#1434). Declared once to avoid drift across tool definitions.
 // `_SCOPED` is for write tools that resolve a project namespace from these
@@ -409,7 +413,6 @@ const MCP_GIT_CONTEXT_SCHEMA_PROPS_SCOPED: Record<string, unknown> = {
       "Optional project tag for non-git project scoping. When no explicit namespace is given, routes this write to the tagged project namespace.",
   },
 };
-
 function parseMcpRequest<N extends SchemaName>(schemaName: N, args: Record<string, unknown>): SchemaTypeFor<N> {
   const allowedKeys = STRICT_MCP_SCHEMA_KEYS[schemaName];
   if (allowedKeys) {
@@ -428,7 +431,6 @@ function parseMcpRequest<N extends SchemaName>(schemaName: N, args: Record<strin
     details.length > 0 ? `${validation.error.error}: ${details}` : validation.error.error
   );
 }
-
 /**
  * Strict optional-string MCP argument: absent/null/"" → undefined,
  * non-string → loud error (CLAUDE.md rule 51 — no silent coercion).
@@ -512,6 +514,8 @@ export class EngramMcpServer {
    * set false to halve the advertised `tools/list` surface.
    */
   private readonly emitLegacyTools: boolean;
+  /** MCP tools/list surface profile (Workbook #204). Default "full". */
+  private readonly toolProfile: McpToolProfile;
   /**
    * Whether the `coding_decision` tool should appear in `tools/list`. Gated on
    * `codingKnowledge.enabled && codingKnowledge.decisionRecords` (issue #1548
@@ -554,6 +558,7 @@ export class EngramMcpServer {
       citationsEnabled?: boolean;
       citationsAutoDetect?: boolean;
       emitLegacyTools?: boolean;
+      toolProfile?: McpToolProfile;
       codingDecisionVisible?: boolean;
       architectureCardVisible?: boolean;
       codegraphVisible?: boolean;
@@ -565,6 +570,7 @@ export class EngramMcpServer {
     this.citationsEnabled = options.citationsEnabled === true;
     this.citationsAutoDetect = options.citationsAutoDetect !== false;
     this.emitLegacyTools = options.emitLegacyTools !== false;
+    this.toolProfile = resolveMcpToolProfile(options.toolProfile);
     this.codingDecisionVisible = options.codingDecisionVisible === true;
     this.architectureCardVisible = options.architectureCardVisible === true;
     this.codegraphVisible = options.codegraphVisible === true;
@@ -1971,6 +1977,7 @@ export class EngramMcpServer {
         },
       },
     ].flatMap((tool) => withToolAliases(tool, this.emitLegacyTools));
+    this.tools.push(...CORE_SURFACE_MCP_TOOLS.flatMap((tool) => withToolAliases(tool, this.emitLegacyTools)));
     if (this.codingDecisionVisible) {
       const codingDecisionTools = withToolAliases(
         {
@@ -2225,7 +2232,6 @@ export class EngramMcpServer {
     // chatgpt_memory_inspector) are left untouched.
     this.tools = applyToolOutputSchemas(this.tools, CANONICAL_MCP_PREFIX, LEGACY_MCP_PREFIX);
   }
-
   /** Get clientInfo for a specific MCP session. Returns undefined for non-MCP requests. */
   getClientInfo(sessionId?: string): { name: string; version?: string } | undefined {
     if (sessionId) {
@@ -2233,14 +2239,12 @@ export class EngramMcpServer {
     }
     return undefined;
   }
-
   /** Pop the session ID generated during an initialize handshake, keyed by correlation ID. */
   popInitSessionId(correlationId: string): string | undefined {
     const sid = this.initSessionIds.get(correlationId);
     if (sid !== undefined) this.initSessionIds.delete(correlationId);
     return sid;
   }
-
   async handleRequest(request: JsonRpcRequest, options?: McpRequestOptions): Promise<Record<string, unknown> | null> {
     const id = request.id ?? null;
     const method = request.method ?? "";
@@ -2309,10 +2313,7 @@ export class EngramMcpServer {
       // token's ops allow-list via the same map callTool uses. Unrestricted
       // tokens (ops axis absent) see everything; unmapped tool ⇒ "" ⇒ hidden.
       const caps = tokenCapabilityStore.getStore();
-      const tools =
-        caps?.ops === undefined
-          ? this.tools
-          : this.tools.filter((t) => capabilityAllowsOp(caps, MCP_MIGRATED_OPERATIONS[toLegacyToolName(t.name)] ?? ""));
+      const tools = advertisedMcpTools(this.tools, caps, MCP_ALL_MIGRATED_OPERATIONS, this.toolProfile);
       return { jsonrpc: "2.0", id, result: { tools } };
     }
     if (method === "resources/list") {
@@ -2471,7 +2472,6 @@ export class EngramMcpServer {
       },
     };
   }
-
   async runStdio(input: Readable, output: Writable): Promise<void> {
     input.on("data", (chunk) => {
       this.frames.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -2485,7 +2485,6 @@ export class EngramMcpServer {
       await this.flushTask;
     }
   }
-
   private scheduleFlush(output: Writable): void {
     if (this.flushTask) return;
     const task = this.flushBuffer(output)
@@ -2509,7 +2508,6 @@ export class EngramMcpServer {
       });
     this.flushTask = task;
   }
-
   private async flushBuffer(output: Writable): Promise<void> {
     for (let frame = this.frames.next(); frame; frame = this.frames.next()) {
       if (frame.kind === "too-large") {
@@ -2531,7 +2529,6 @@ export class EngramMcpServer {
       }
     }
   }
-
   private writeMessage(output: Writable, payload: Record<string, unknown>): void {
     output.write(this.frameBody(JSON.stringify(payload), this.replyForm));
   }
@@ -2547,7 +2544,6 @@ export class EngramMcpServer {
       ? `${body}\n`
       : `Content-Length: ${Buffer.byteLength(body, "utf-8")}\r\n\r\n${body}`;
   }
-
   private toolAcceptsArgument(name: string, key: string): boolean {
     // Match by canonical name so argument validation resolves whether the
     // caller used `engram.*`, `remnic.*`, or `remnic_*` and regardless of
@@ -2562,7 +2558,6 @@ export class EngramMcpServer {
     }
     return inputSchema?.additionalProperties === true;
   }
-
   /**
    * Whether a tool accepts a `namespace` argument — i.e. it is a
    * namespace-scoped operation whose effective namespace MUST be gated by the
@@ -2606,13 +2601,11 @@ export class EngramMcpServer {
 
     return false;
   }
-
   /** Check whether a clientInfo record identifies a Codex adapter client. */
   private isCodexClient(info: { name: string; version?: string }): boolean {
     const lowerName = info.name.toLowerCase();
     return lowerName === "codex-mcp-client" || lowerName.includes("codex");
   }
-
   /**
    * Build citation metadata for each recall result that has a path.
    * Line range defaults to 1-1 when not determinable from the summary.
@@ -2640,7 +2633,7 @@ export class EngramMcpServer {
     sourceConnector?: string,
     abortSignal?: AbortSignal
   ): Promise<unknown> {
-    const migrated = MCP_MIGRATED_OPERATIONS[toLegacyToolName(name)];
+    const migrated = MCP_ALL_MIGRATED_OPERATIONS[toLegacyToolName(name)];
     if (!migrated) {
       // Teaching rejection (#3035): name the nearest registered tool instead
       // of a bare "unknown tool". Semantics are unchanged — this still throws
@@ -2654,7 +2647,7 @@ export class EngramMcpServer {
       const visible = this.tools
         .filter(
           (t) =>
-            caps?.ops === undefined || capabilityAllowsOp(caps, MCP_MIGRATED_OPERATIONS[toLegacyToolName(t.name)] ?? "")
+            caps?.ops === undefined || capabilityAllowsOp(caps, MCP_ALL_MIGRATED_OPERATIONS[toLegacyToolName(t.name)] ?? "")
         )
         .map((t) => t.name);
       throw new EngramAccessInputError(unknownToolError(name, visible));
@@ -2708,6 +2701,13 @@ export class EngramMcpServer {
         return wireResult;
       }
       return chatResult;
+    } else if (migrated === "tools_discover") {
+      // Marker op (Workbook #204): the transport computes the hidden-tool list
+      // so it sees exactly the capability-filtered set tools/list advertises.
+      assertOperationAllowed(tokenCapabilityStore.getStore(), migrated);
+      const parsedArgs = mcpToolsDiscoverArgsSchema.safeParse(args);
+      if (!parsedArgs.success) throw new EngramAccessInputError("tools_discover: query must be a string when provided");
+      return discoverMcpTools(this.tools, tokenCapabilityStore.getStore(), MCP_ALL_MIGRATED_OPERATIONS, this.toolProfile, parsedArgs.data.query ?? undefined);
     } else {
       envelope = args;
     }

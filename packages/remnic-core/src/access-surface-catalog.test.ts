@@ -178,6 +178,13 @@ function extractMcpDispatchMap(): Map<string, string> {
       new URL("./access-mcp-admin-tools.ts", import.meta.url),
       "MCP_ADMIN_OPS_MIGRATED_OPERATIONS",
     ),
+    // Fourth dispatch home (Workbook #204): the core-profile surface adds
+    // `status`/`tools_discover`, whose map fragment lives in
+    // mcp-tool-profile.ts and is merged into the transport's lookups.
+    ...extractMcpOperationMap(
+      new URL("./mcp-tool-profile.ts", import.meta.url),
+      "CORE_SURFACE_MIGRATED_OPERATIONS",
+    ),
   ]);
 }
 

@@ -175,6 +175,7 @@ export const OPERATION_NAMES = [
   "console_state",
   "dreams_status",
   "dreams_run",
+  "tools_discover",
   "support_passport_memory_preview",
   "support_passport_cards_list",
   "support_passport_draft_create",

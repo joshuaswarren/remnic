@@ -383,6 +383,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       citationsEnabled: options.citationsEnabled,
       citationsAutoDetect: options.citationsAutoDetect,
       emitLegacyTools: options.emitLegacyTools,
+      toolProfile: options.mcpToolProfile,
       codingDecisionVisible: this.service.decisionRecordSurfaceVisible,
       architectureCardVisible: this.service.architectureCardSurfaceVisible,
       codegraphVisible: this.service.codegraphSurfaceVisible,
@@ -1277,7 +1278,6 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       await respondOfflineManifestStream(res, result, currentCorrelationId());
       return;
     }
-
 
     if (
       req.method === "POST" &&
