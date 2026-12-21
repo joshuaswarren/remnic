@@ -77,6 +77,12 @@ export function cusumObserve(
   observation: number,
   tuning: CusumTuning = DEFAULT_CUSUM_TUNING,
 ): CusumStep {
+  // A non-finite observation (NaN/±Infinity — a verdict score the judge never
+  // produced) carries no signal: the accumulator advances unchanged rather
+  // than letting one bad write poison baseline and S forever.
+  if (!Number.isFinite(observation)) {
+    return { next: prev, alarmed: false };
+  }
   const s = Math.max(0, prev.s + (observation - prev.baseline) - tuning.slack);
   if (s > 0) {
     // The epsilon keeps a boundary hit (e.g. three 0.2 accumulations landing
@@ -150,7 +156,13 @@ export async function writeCusumGateEntries(
 ): Promise<void> {
   const live = entries.filter((entry) => entry.s > 0 || entry.baseline !== 0);
   if (live.length > CUSUM_GATE_MAX_ENTRIES) {
-    live.sort((a, b) => (a.observedAt < b.observedAt ? 1 : -1));
+    // Least-recently-observed first; the key tiebreak keeps equal timestamps
+    // deterministic (an equal-timestamp pair must never compare a<b and b<a).
+    live.sort((a, b) =>
+      a.observedAt === b.observedAt
+        ? a.key < b.key ? -1 : a.key > b.key ? 1 : 0
+        : a.observedAt < b.observedAt ? 1 : -1,
+    );
     live.length = CUSUM_GATE_MAX_ENTRIES;
   }
   try {
