@@ -26,8 +26,8 @@
  */
 import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
-import { lstatSync, mkdirSync } from "node:fs";
-import { lstat, readdir, unlink } from "node:fs/promises";
+import { existsSync, lstatSync, mkdirSync } from "node:fs";
+import { lstat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { openBetterSqlite3, type BetterSqlite3Database } from "../runtime/better-sqlite.js";
@@ -55,7 +55,7 @@ export interface BufferSessionWalCrypto {
   open(blob: Buffer, aadPath: string): Buffer;
 }
 
-const WAL_DB_NAME = "sessions.sqlite";
+export const WAL_DB_NAME = "sessions.sqlite";
 const ADMISSION_META_KEY = "_admission-idempotency";
 
 /** Row-body wire shape: the same document `serializeSessionEntryChunks`
@@ -78,6 +78,7 @@ const walAdmissionMetaSchema = z.object({
 
 interface SessionRow {
   key: string;
+  updated_ms: number;
   body: Buffer;
 }
 
@@ -98,28 +99,51 @@ class WalBufferDrainClaims extends BufferDrainClaims {
     stateDir: string,
     io: BufferFileIo,
     private readonly rows: {
-      readEntry(key: string): Promise<BufferEntryState | null>;
-      deleteEntry(key: string): Promise<void>;
+      readEntry(
+        key: string,
+      ): Promise<{ entry: BufferEntryState; updatedMs: number } | null>;
+      /** Delete the row only while it still carries `expectedUpdatedMs`
+       *  (omit to delete unconditionally). Returns false when the row
+       *  changed underneath — a concurrent save won and must be restaged. */
+      deleteEntry(key: string, expectedUpdatedMs?: number): Promise<boolean>;
     },
   ) {
     super(stateDir, io);
   }
 
   protected async stageSessionClaimContent(key: string): Promise<DrainClaimFile | null> {
-    const entry = await this.rows.readEntry(key);
-    if (entry === null) {
+    let staged = await this.rows.readEntry(key);
+    if (staged === null) {
       // Legacy path: session files predating the WAL switch (or written by a
       // file-mode process mid-rollout) still claim by rename.
       return await super.stageSessionClaimContent(key);
     }
-    if (entry.turns.length + (entry.retainedTurns?.length ?? 0) === 0) {
-      await this.rows.deleteEntry(key);
-      return null;
+    // The claim lock does not cover an unclaimed save(): between readEntry
+    // and deleteEntry another process can putRow a newer entry. The claim
+    // body write makes later saves route into the claim, so restaging from
+    // the freshest row before each CAS delete closes the loss window — a
+    // save that lands after the claim file exists merges into the claim
+    // instead of writing a row.
+    let lastClaim: DrainClaimFile | null = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const { entry, updatedMs } = staged;
+      if (entry.turns.length + (entry.retainedTurns?.length ?? 0) === 0) {
+        if (await this.rows.deleteEntry(key, updatedMs)) return null;
+        staged = await this.rows.readEntry(key);
+        if (staged === null) return null;
+        continue;
+      }
+      const claim: DrainClaimFile = { key, entry, claimedAt: new Date().toISOString() };
+      await this.writeClaimBody(key, claim);
+      lastClaim = claim;
+      if (await this.rows.deleteEntry(key, updatedMs)) return claim;
+      staged = await this.rows.readEntry(key);
+      if (staged === null) return claim;
     }
-    const claim: DrainClaimFile = { key, entry, claimedAt: new Date().toISOString() };
-    await this.writeClaimBody(key, claim);
-    await this.rows.deleteEntry(key);
-    return claim;
+    // Retries exhausted: the claim body already holds the last staged
+    // entry, and its claimedAt postdates every row write, so load() treats
+    // any surviving row as the stale pre-claim copy it is.
+    return lastClaim;
   }
 }
 
@@ -141,9 +165,17 @@ export class BufferSessionWal {
     private readonly crypto: BufferSessionWalCrypto,
   ) {
     this.claimsStore = new WalBufferDrainClaims(stateDir, io, {
-      readEntry: (key) => this.readEntryRow(key),
-      deleteEntry: async (key) => {
-        this.database().prepare("DELETE FROM sessions WHERE key = ?").run(key);
+      readEntry: (key) => this.readEntryStamp(key),
+      deleteEntry: async (key, expectedUpdatedMs) => {
+        const stmt =
+          expectedUpdatedMs === undefined
+            ? this.database().prepare("DELETE FROM sessions WHERE key = ?")
+            : this.database().prepare("DELETE FROM sessions WHERE key = ? AND updated_ms = ?");
+        const result =
+          expectedUpdatedMs === undefined
+            ? stmt.run(key)
+            : stmt.run(key, expectedUpdatedMs);
+        return result.changes > 0;
       },
     });
     // Reused for the one-shot import of leftover session files/legacy
@@ -165,6 +197,19 @@ export class BufferSessionWal {
     const store = new BufferSessionWal(stateDir, io, crypto);
     store.database();
     return store;
+  }
+
+  /**
+   * Open WITHOUT the eager database() — for read-only inspection
+   * (loadReadOnly) where creating the db file would itself be a write.
+   * Mutating methods still lazily open the read-write handle if called.
+   */
+  static openReadOnly(
+    stateDir: string,
+    io: BufferFileIo,
+    crypto: BufferSessionWalCrypto,
+  ): BufferSessionWal {
+    return new BufferSessionWal(stateDir, io, crypto);
   }
 
   /** The drain-claim store for this state dir (CLI scan + claim ops). */
@@ -272,15 +317,19 @@ export class BufferSessionWal {
   /** Read one session row as a parsed entry (claim staging). A corrupt or
    *  shape-invalid row reads as absent — the claim falls through to the
    *  legacy file path like an unreadable session file does. */
-  private async readEntryRow(key: string): Promise<BufferEntryState | null> {
+  private async readEntryStamp(
+    key: string,
+  ): Promise<{ entry: BufferEntryState; updatedMs: number } | null> {
     // SAFETY: better-sqlite3 returns `unknown` for .get; the prepared
-    // statement selects only `body`, so the row is exactly { body }.
+    // statement selects only `updated_ms` and `body`, so the row is exactly
+    // { updated_ms, body }.
     const row = this.database()
-      .prepare("SELECT body FROM sessions WHERE key = ?")
-      .get(key) as { body: Buffer } | undefined;
+      .prepare("SELECT updated_ms, body FROM sessions WHERE key = ?")
+      .get(key) as { updated_ms: number; body: Buffer } | undefined;
     if (!row) return null;
     try {
-      return this.entryFromBlob(key, row.body)?.entry ?? null;
+      const entry = this.entryFromBlob(key, row.body)?.entry ?? null;
+      return entry === null ? null : { entry, updatedMs: row.updated_ms };
     } catch (err) {
       // Locked/decrypt failures surface like the readAll path: a keyless
       // claim must not read a sealed row as "empty" and shed the work.
@@ -320,20 +369,40 @@ export class BufferSessionWal {
     return { key: body.key, entry };
   }
 
-  private readAllRows(): Map<string, BufferEntryState> {
+  private async readAllRows(db: BetterSqlite3Database): Promise<{
+    entries: Map<string, BufferEntryState>;
+    updatedMs: Map<string, number>;
+  }> {
     const entries = new Map<string, BufferEntryState>();
+    const updatedMs = new Map<string, number>();
     // SAFETY: better-sqlite3 returns `unknown` for .all; the prepared
-    // statement selects only `key` and `body`, so rows are SessionRows.
-    const rows = this.database()
-      .prepare("SELECT key, body FROM sessions")
+    // statement selects only `key`, `updated_ms` and `body`, so rows are SessionRows.
+    const rows = db
+      .prepare("SELECT key, updated_ms, body FROM sessions")
       .all() as SessionRow[];
+    // Claim tombstones keep their body after ack, so isClaimed alone cannot
+    // tell a stale pre-claim row from a fresh row written by the drained
+    // path (putRow then release). The row's updated_ms orders them: a row
+    // newer than the claim's claimedAt holds turns the drain never saw.
+    const claimedAt = new Map<string, number>();
+    const claimedKeys = new Set<string>();
+    for (const row of rows) {
+      if (!this.claimsStore.isClaimed(row.key)) continue;
+      claimedKeys.add(row.key);
+      const claim = await this.claimsStore.load(row.key);
+      // An unloadable claim still owns the key: without a timestamp the row
+      // cannot be proven fresh, so it stays hidden like a stale row.
+      claimedAt.set(row.key, claim ? Date.parse(claim.claimedAt) : Number.POSITIVE_INFINITY);
+    }
     for (const row of rows) {
       // A claim file owns this key's buffered content: ack() keeps the
       // claim body as a tombstone until the live owner consumes it, so a
       // crash between writeClaimBody and deleteEntry can leave the
       // pre-claim row behind. Reading it would resurrect turns the drain
-      // already extracted.
-      if (this.claimsStore.isClaimed(row.key)) continue;
+      // already extracted. A row written AFTER the claim (the drained
+      // save path) is fresh work and must still load.
+      if (claimedKeys.has(row.key) && !(row.updated_ms > (claimedAt.get(row.key) ?? 0))) continue;
+      updatedMs.set(row.key, row.updated_ms);
       try {
         const parsed = this.entryFromBlob(row.key, row.body);
         if (!parsed) throw new Error("invalid buffer session row shape");
@@ -345,13 +414,13 @@ export class BufferSessionWal {
         );
       }
     }
-    return entries;
+    return { entries, updatedMs };
   }
 
-  private readAdmissionMeta(): z.infer<typeof walAdmissionMetaSchema> | null {
+  private readAdmissionMeta(db: BetterSqlite3Database): z.infer<typeof walAdmissionMetaSchema> | null {
     // SAFETY: better-sqlite3 returns `unknown` for .get; the prepared
     // statement selects only `value`, so the row is exactly { value }.
-    const row = this.database()
+    const row = db
       .prepare("SELECT value FROM meta WHERE key = ?")
       .get(ADMISSION_META_KEY) as MetaRow | undefined;
     if (!row) return null;
@@ -382,8 +451,10 @@ export class BufferSessionWal {
       .run(ADMISSION_META_KEY, sealed);
   }
 
-  private readAdmissionIdempotency(): Pick<BufferState, "admissionIdempotency" | "admissionIdempotencyOrder"> {
-    const body = this.readAdmissionMeta();
+  private readAdmissionIdempotency(
+    db: BetterSqlite3Database,
+  ): Pick<BufferState, "admissionIdempotency" | "admissionIdempotencyOrder"> {
+    const body = this.readAdmissionMeta(db);
     const rawKeys = body?.keys;
     if (rawKeys == null || Object.keys(rawKeys).length === 0) return {};
     // SAFETY: freshly created null-prototype map; only schema-validated
@@ -442,13 +513,15 @@ export class BufferSessionWal {
    * wins), then imported files are retired so the fold never re-runs.
    */
   async load(): Promise<BufferState> {
-    const entries = await this.readAllRows();
-    const admission = await this.readAdmissionIdempotency();
+    const db = this.database();
+    const { entries, updatedMs: rowUpdatedMs } = await this.readAllRows(db);
+    const preexistingRows = new Set(entries.keys());
+    const admission = this.readAdmissionIdempotency(db);
     // One-shot import: BufferSessionFiles.load() performs the legacy
     // buffer.json -> session-file fold for us; whatever it surfaces as
     // still-live state becomes rows, then the .json files are retired.
     const legacy = await this.legacyFiles.load();
-    let imported = false;
+    const importedKeys = new Set<string>();
     for (const [key, entry] of Object.entries(legacy.entries ?? {})) {
       if (entries.has(key)) continue;
       entries.set(key, entry);
@@ -458,7 +531,7 @@ export class BufferSessionWal {
       // handoff on the next save).
       if (this.isClaimed(key)) continue;
       this.putRow(key, entry);
-      imported = true;
+      importedKeys.add(key);
     }
     let mergedAdmission = admission;
     if (legacy.admissionIdempotency && Object.keys(legacy.admissionIdempotency).length > 0) {
@@ -471,16 +544,79 @@ export class BufferSessionWal {
           admissionIdempotency: legacy.admissionIdempotency,
           admissionIdempotencyOrder: legacy.admissionIdempotencyOrder,
         };
-        imported = true;
       }
     }
-    // Retire leftover session files whenever their content is durable —
-    // rows for unclaimed keys, drain claims for claimed ones. Gating on
-    // `imported` alone misses the crash-after-putRow and rollback cases
-    // (every key already had a row), which would re-read the same files
-    // on every load.
-    const leftovers = await this.sessionFileNames();
-    if (imported || leftovers.length > 0) await this.retireSessionFiles(leftovers);
+    // Retire only file versions whose content is provably durable — never
+    // a later directory listing. Per legacy key: claimed keys keep their
+    // file (the claim snapshot may predate it); keys just written to a row
+    // retire; keys whose row pre-existed retire only when the file is not
+    // newer than the row (a file-mode writer during rollout may have
+    // appended turns the row never saw). Files created after the legacy
+    // load or skipped as unreadable are not in legacy.entries and survive.
+    const retire: string[] = [];
+    for (const key of Object.keys(legacy.entries ?? {})) {
+      if (this.isClaimed(key)) continue;
+      const name = bufferSessionFileName(key);
+      if (importedKeys.has(key)) {
+        retire.push(name);
+        continue;
+      }
+      if (!preexistingRows.has(key)) continue;
+      const rowMs = rowUpdatedMs.get(key);
+      if (rowMs === undefined) continue;
+      try {
+        const stat = await lstat(path.join(this.dir, name));
+        if (stat.mtimeMs <= rowMs) retire.push(name);
+      } catch (err) {
+        if (!(err instanceof Error) || !isMissing(err)) throw err;
+      }
+    }
+    if (retire.length > 0) await this.retireSessionFiles(retire);
+    return this.toBufferState(entries, mergedAdmission);
+  }
+
+  /**
+   * Read-only twin of load() for dry-run planning: rows + legacy files
+   * merged in memory with NO migration — no row writes, no admission-meta
+   * write, no session-file retirement, and no database creation (an absent
+   * db simply contributes no rows). Claim tombstones hide stale pre-claim
+   * rows exactly like load() does.
+   */
+  async loadReadOnly(): Promise<BufferState> {
+    const insp = this.inspectionDatabase();
+    const entries = new Map<string, BufferEntryState>();
+    let admission: Pick<BufferState, "admissionIdempotency" | "admissionIdempotencyOrder"> = {};
+    if (insp !== null) {
+      try {
+        const rows = await this.readAllRows(insp.db);
+        for (const [key, entry] of rows.entries) entries.set(key, entry);
+        admission = this.readAdmissionIdempotency(insp.db);
+      } finally {
+        if (insp.owned) insp.db.close();
+      }
+    }
+    const legacy = await this.legacyFiles.loadReadOnly();
+    for (const [key, entry] of Object.entries(legacy.entries ?? {})) {
+      if (!entries.has(key)) entries.set(key, entry);
+    }
+    let mergedAdmission = admission;
+    if (
+      legacy.admissionIdempotency &&
+      Object.keys(legacy.admissionIdempotency).length > 0 &&
+      (!admission.admissionIdempotency || Object.keys(admission.admissionIdempotency).length === 0)
+    ) {
+      mergedAdmission = {
+        admissionIdempotency: legacy.admissionIdempotency,
+        admissionIdempotencyOrder: legacy.admissionIdempotencyOrder,
+      };
+    }
+    return this.toBufferState(entries, mergedAdmission);
+  }
+
+  private toBufferState(
+    entries: Map<string, BufferEntryState>,
+    admission: Pick<BufferState, "admissionIdempotency" | "admissionIdempotencyOrder">,
+  ): BufferState {
     const out: NonNullable<BufferState["entries"]> = Object.create(null);
     for (const [key, entry] of entries) out[key] = entry;
     const def = entries.get("default");
@@ -489,20 +625,25 @@ export class BufferSessionWal {
       lastExtractionAt: def?.lastExtractionAt ?? null,
       extractionCount: def?.extractionCount ?? 0,
       entries: out,
-      ...mergedAdmission,
+      ...admission,
     };
   }
 
-  /** Names of `*.json` files directly under `state/buffer/` — the drain/
-   *  subdirectory (claims) is a directory and never matches. */
-  private async sessionFileNames(): Promise<string[]> {
+  /**
+   * A throwaway connection for read-only inspection. Prefers SQLite's
+   * readonly mode; falls back to the shared read-write handle — safe
+   * because the db file already exists, so opening it creates nothing and
+   * loadReadOnly issues no writes. Null when no database file exists yet
+   * (no rows are possible). `owned` marks a private connection the caller
+   * must close; the shared handle is never closed here.
+   */
+  private inspectionDatabase(): { db: BetterSqlite3Database; owned: boolean } | null {
+    if (!existsSync(this.dbPath)) return null;
     try {
-      return (await readdir(this.dir, { withFileTypes: true }))
-        .filter((d) => d.isFile() && d.name.endsWith(".json"))
-        .map((d) => d.name);
-    } catch (err) {
-      if (err instanceof Error && isMissing(err)) return [];
-      throw err;
+      const db = openBetterSqlite3(this.dbPath, { readonly: true, fileMustExist: true });
+      return { db, owned: true };
+    } catch {
+      return { db: this.database(), owned: false };
     }
   }
 

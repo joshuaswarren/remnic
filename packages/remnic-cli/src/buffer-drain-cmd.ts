@@ -325,8 +325,10 @@ export async function planDrain(
   options: BufferDrainOptions,
   resolveNamespace: (sessionKey: string) => string,
 ): Promise<{ sessions: { key: string; turns: number; claimed: boolean }[]; totalTurns: number }> {
-  const state = await storage.loadBuffer();
-  const claims = storage.bufferDrainClaims();
+  // Read-only inspection: planning must not migrate WAL state, retire
+  // session files, or create the database — `--dry-run` changes nothing.
+  const state = await storage.peekBuffer();
+  const claims = storage.peekBufferClaims();
   const sessions: { key: string; turns: number; claimed: boolean }[] = [];
   for (const [key, entry] of Object.entries(state.entries ?? {})) {
     const turns = entry.turns.length + (entry.retainedTurns?.length ?? 0);

@@ -5490,6 +5490,14 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return (this.bufferFiles ??= createBufferSessionStore(this));
   }
   async loadBuffer(): Promise<BufferState> { return this.bufferSessionFiles().load(); }
+  /** Read-only buffer inspection (dry-run planning): merges rows and legacy
+   *  files in memory — never migrates WAL state, retires session files, or
+   *  creates the WAL database. Builds a fresh store so the mutating backend
+   *  is never opened eagerly. */
+  async peekBuffer(): Promise<BufferState> { return createBufferSessionStore(this, { readOnly: true }).loadReadOnly(); }
+  /** Claims view paired with peekBuffer: file-based claim ops only, so the
+   *  read-only store's claims are identical without opening the WAL db. */
+  peekBufferClaims(): BufferDrainClaims { return createBufferSessionStore(this, { readOnly: true }).claims; }
   async saveBuffer(state: BufferState): Promise<void> { await this.bufferSessionFiles().reconcile(state); }
   async saveBufferSession(key: string, entry: BufferEntryState): Promise<BufferSessionSaveOutcome> { return await this.bufferSessionFiles().save(key, entry); }
   async saveBufferAdmissionIdempotency(state: BufferState): Promise<void> { await this.bufferSessionFiles().saveAdmissionIdempotency(state); }

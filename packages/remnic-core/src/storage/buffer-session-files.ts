@@ -427,6 +427,26 @@ export class BufferSessionFiles {
         if (!(err instanceof Error) || !isMissing(asFsError(err))) throw err;
       }
     }
+    return this.toBufferState(entries);
+  }
+
+  /**
+   * Read-only twin of load() for dry-run planning: merges a legacy
+   * buffer.json in memory WITHOUT writing session files or retiring
+   * buffer.json — the command's "change nothing" promise.
+   */
+  async loadReadOnly(): Promise<BufferState> {
+    const { entries, fileCount } = await this.readAll();
+    const legacy = await this.readLegacy(fileCount > 0);
+    if (legacy !== null) {
+      for (const [key, entry] of legacyStateToEntries(legacy)) {
+        if (!entries.has(key)) entries.set(key, entry);
+      }
+    }
+    return this.toBufferState(entries);
+  }
+
+  private async toBufferState(entries: Map<string, BufferEntryState>): Promise<BufferState> {
     const out: NonNullable<BufferState["entries"]> = Object.create(null);
     for (const [key, entry] of entries) out[key] = entry;
     const def = entries.get("default");

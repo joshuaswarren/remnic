@@ -9,6 +9,7 @@
  * StorageManager over a namespace child dir inherits the root's mode
  * (okfConformance parity); unregistered dirs always get the file backend.
  */
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { log } from "../logger.js";
 import {
@@ -22,7 +23,7 @@ import {
 } from "../secure-store/secure-fs.js";
 import type { BufferDrainClaims, BufferSessionSaveOutcome } from "./buffer-drain-claims.js";
 import { BufferSessionFiles, type BufferFileIo } from "./buffer-session-files.js";
-import { BufferSessionWal, type BufferSessionWalCrypto } from "./buffer-session-wal.js";
+import { BufferSessionWal, WAL_DB_NAME, type BufferSessionWalCrypto } from "./buffer-session-wal.js";
 import type { BufferEntryState, BufferState } from "../types.js";
 
 export interface BufferSessionStore {
@@ -31,6 +32,9 @@ export interface BufferSessionStore {
   save(key: string, entry: BufferEntryState): Promise<BufferSessionSaveOutcome>;
   remove(key: string): Promise<void>;
   load(): Promise<BufferState>;
+  /** Read-only inspection (dry-run planning): never migrates, retires, or
+   *  creates the WAL database. */
+  loadReadOnly(): Promise<BufferState>;
   reconcile(state: BufferState): Promise<void>;
   saveAdmissionIdempotency(state: BufferState): Promise<void>;
 }
@@ -112,14 +116,24 @@ function walCrypto(mgr: BufferSessionStoreHost): BufferSessionWalCrypto {
  * when better-sqlite3 is missing or the db refuses to open — a buffer that
  * cannot persist at all is worse than a slow one.
  */
-export function createBufferSessionStore(mgr: BufferSessionStoreHost): BufferSessionStore {
+export function createBufferSessionStore(
+  mgr: BufferSessionStoreHost,
+  opts?: { readOnly?: boolean },
+): BufferSessionStore {
   const io = bufferFileIo(mgr);
   if (resolveBufferSessionStoreMode(mgr.baseDir) !== "wal") {
     return new BufferSessionFiles(mgr.stateDir, io);
   }
   try {
-    return BufferSessionWal.open(mgr.stateDir, io, walCrypto(mgr));
+    return opts?.readOnly === true
+      ? BufferSessionWal.openReadOnly(mgr.stateDir, io, walCrypto(mgr))
+      : BufferSessionWal.open(mgr.stateDir, io, walCrypto(mgr));
   } catch (err) {
+    // An existing database owns buffered state: file fallback would hide
+    // every WAL row, and writes made through it are discarded as stale on
+    // the next successful WAL open (row wins, file retires). Only a
+    // first-use failure — no db file yet — may degrade to files.
+    if (existsSync(path.join(mgr.stateDir, "buffer", WAL_DB_NAME))) throw err;
     log.warn(
       `buffer: WAL session store unavailable (${err instanceof Error ? err.message : String(err)}); using per-session files`,
     );

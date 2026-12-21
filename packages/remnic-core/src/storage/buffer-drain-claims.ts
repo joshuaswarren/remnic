@@ -651,8 +651,12 @@ export class BufferDrainClaims {
         await unlink(this.inboxFor(key)).catch(() => {});
         const claim = await this.stageSessionClaimContent(key);
         if (claim === null) {
-          // The session content is gone: either it never existed, or another
-          // drainer claimed it first.
+          // Under the lock no other drainer can create a claim, so a claim
+          // file present here is the content this call just staged: the
+          // session file (or row body) existed but did not parse. Leaving it
+          // would pin the key to already_claimed forever — remove it and
+          // report the session empty, like the pre-WAL path did.
+          if (this.isClaimed(key)) await unlink(this.fileFor(key)).catch(() => {});
           return this.isClaimed(key) ? "already_claimed" : "empty";
         }
         if (pendingTurns(claim.entry) === 0) {

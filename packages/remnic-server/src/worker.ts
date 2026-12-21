@@ -46,10 +46,14 @@ export async function startWorker(options?: { configPath?: string }): Promise<Wo
   await orchestrator.initialize();
   orchestrator.maintenanceScheduler.armCompoundingWeeklyCron();
   const scheduler: BacklogScheduler = startBacklogScheduler(orchestrator);
+  // The compounding cron and backlog poll timers are both unref'd; without a
+  // referenced handle the process exits as soon as startup I/O drains.
+  const keepAlive = setInterval(() => undefined, 2 ** 31 - 1);
   log.info("remnic-worker: background plane running (extraction backlog drain + maintenance)");
 
   let stopPromise: Promise<void> | undefined;
   const stop = (): Promise<void> => {
+    clearInterval(keepAlive);
     stopPromise ??= shutdownBacklogDrain(
       scheduler,
       () => orchestrator.destroy(),
@@ -65,7 +69,9 @@ export async function workerCliMain(argv: string[] = process.argv.slice(2)): Pro
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--config") {
-      configPath = argv[i + 1];
+      const next = argv[i + 1];
+      if (next === undefined) throw new Error("--config requires a path");
+      configPath = next;
       i += 1;
     } else if (arg === "--help" || arg === "-h") {
       console.log(`remnic-worker — standalone Remnic background plane
