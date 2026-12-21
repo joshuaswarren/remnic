@@ -6,8 +6,22 @@
  * `BufferSessionFiles` rewrites a session's ENTIRE turn array on every
  * observe-path save: at tens of MB per hot session that is the dominant
  * per-turn write cost and the allocator churn behind recall-path GC spikes.
- * Here each save is a single `INSERT OR REPLACE` inside a WAL commit — the
- * journal append is the durability barrier, no whole-file rewrite exists.
+ * (The first WAL cut still sealed+replaced the whole row body per save —
+ * multi-second stalls on the biggest sessions — and any `UPDATE` on a
+ * sessions row rewrites its BLOB's overflow chain, so mutable bookkeeping
+ * cannot live there.) Here a save that only grows the turn list appends
+ * the NEW turns as small `session_turns` rows and updates the small
+ * `session_state` bookkeeping row only — the sealed body row is write-
+ * once/delete-only, never re-touched. Append eligibility is proven two
+ * ways: the in-memory write-mark (same-process object-identity prefix,
+ * the steady state) or the stored `turn_chain`/`retained_chain` digest
+ * folds (post-restart or another writer). Anything else — divergent
+ * prefix, shrunk turns, changed retainedTurns — falls back to a
+ * whole-body rewrite that compacts the turn rows in the same
+ * transaction. Reads merge body + turn rows via a LEFT JOIN; a session
+ * row with no `session_state` row is a pre-append legacy row, so old
+ * databases read and drain with zero loss until their next save migrates
+ * them.
  *
  * Contract preserved from BufferSessionFiles:
  * - Claims: drain-claim state stays in `state/buffer/drain/` FILES via
@@ -38,6 +52,13 @@ import {
 } from "../secure-store/secure-fs.js";
 import type { BufferEntryState, BufferState, BufferTurn } from "../types.js";
 import { subtractBufferTurnsByMarkers, type BufferEntryCounts } from "../buffer-turn-helpers.js";
+import {
+  appendedTurns,
+  hasSessionState,
+  readAppendStateRow,
+  readEntryStamp,
+  turnChainDigest,
+} from "./buffer-session-wal-turns.js";
 import { BufferDrainClaims, type BufferSessionSaveOutcome, type DrainClaimFile } from "./buffer-drain-claims.js";
 import {
   BufferSessionFiles,
@@ -80,6 +101,9 @@ interface SessionRow {
   key: string;
   updated_ms: number;
   body: Buffer;
+  turn_count: number | null;
+  last_extraction_at: string | null;
+  extraction_count: number | null;
 }
 
 interface MetaRow {
@@ -95,6 +119,19 @@ interface CountRow {
 
 function isMissing(err: NodeJS.ErrnoException | null): boolean {
   return err?.code === "ENOENT";
+}
+
+/** Element-wise object identity for turn arrays (undefined ≡ empty). */
+function sameTurnObjects(
+  a: readonly BufferTurn[] | undefined,
+  b: readonly BufferTurn[] | undefined,
+): boolean {
+  if (a === undefined || a.length === 0) return b === undefined || b.length === 0;
+  if (b === undefined || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 /** Row/claim bridge: WAL-backed claims stage their content from the session
@@ -167,6 +204,24 @@ export class BufferSessionWal {
   private readonly legacyFiles: BufferSessionFiles;
   private dirVerified = false;
   private db: BetterSqlite3Database | null = null;
+  /** Last-write watermark per key: the state this process most recently
+   *  committed for the row. An append save is allowed only while the row
+   *  still carries our revision (`rev` is a global counter, so equality
+   *  proves no other writer touched it) AND the caller's entry extends
+   *  that exact state — verified by object identity on the written turn
+   *  prefix (the buffer appends BufferTurn values in place). Anything
+   *  else falls back to a whole-row rewrite. `retained` is a snapshot
+   *  slice because callers may push to the live retained array without
+   *  replacing it. */
+  private readonly writeMarks = new Map<
+    string,
+    {
+      rev: number;
+      turnCount: number;
+      turns: readonly BufferTurn[];
+      retained: readonly BufferTurn[] | undefined;
+    }
+  >();
 
   private constructor(
     private readonly stateDir: string,
@@ -176,15 +231,32 @@ export class BufferSessionWal {
     this.claimsStore = new WalBufferDrainClaims(stateDir, io, {
       readEntry: (key) => this.readEntryStamp(key),
       deleteEntry: async (key, expectedRev) => {
-        const stmt =
-          expectedRev === undefined
-            ? this.database().prepare("DELETE FROM sessions WHERE key = ?")
-            : this.database().prepare("DELETE FROM sessions WHERE key = ? AND rev = ?");
-        const result =
-          expectedRev === undefined
-            ? stmt.run(key)
-            : stmt.run(key, expectedRev);
-        return result.changes > 0;
+        // Whatever happens, the mark is stale: the row either retired or
+        // moved to a revision we did not write.
+        this.writeMarks.delete(key);
+        const db = this.database();
+        const del = db.transaction(() => {
+          // The CAS compares the EFFECTIVE revision — session_state.rev
+          // bumps on every append save, so a post-staging append still
+          // fails the compare exactly like a rewrite would.
+          if (expectedRev !== undefined) {
+            // SAFETY: better-sqlite3 returns `unknown` for .get; selects
+            // exactly the effective rev.
+            const cur = db
+              .prepare(
+                "SELECT COALESCE(ss.rev, s.rev) AS rev FROM sessions s LEFT JOIN session_state ss ON ss.key = s.key WHERE s.key = ?",
+              )
+              .get(key) as { rev: number } | undefined;
+            if (cur === undefined || cur.rev !== expectedRev) return false;
+          }
+          // Compaction: session row, bookkeeping row and appended turn
+          // rows retire in the same transaction or they would leak.
+          const result = db.prepare("DELETE FROM sessions WHERE key = ?").run(key);
+          db.prepare("DELETE FROM session_state WHERE key = ?").run(key);
+          db.prepare("DELETE FROM session_turns WHERE key = ?").run(key);
+          return result.changes > 0;
+        });
+        return del();
       },
     });
     // Reused for the one-shot import of leftover session files/legacy
@@ -244,6 +316,13 @@ export class BufferSessionWal {
     return path.join(this.dbPath, name);
   }
 
+  /** Per-turn AAD anchor: binds an appended turn row to its session key AND
+   *  its ordinal, so a sealed turn cannot be replayed at another position
+   *  or under another session. */
+  private turnAadPath(key: string, ord: number): string {
+    return this.rowAadPath(`${bufferSessionFileName(key)}.turn.${ord}`);
+  }
+
   private database(): BetterSqlite3Database {
     if (this.db) return this.db;
     // Sync twin of assertDirSafe: the eager open runs before any async op,
@@ -278,6 +357,22 @@ export class BufferSessionWal {
          updated_ms INTEGER NOT NULL,
          rev INTEGER NOT NULL,
          body BLOB NOT NULL
+       );
+       CREATE TABLE IF NOT EXISTS session_turns (
+         key TEXT NOT NULL,
+         ord INTEGER NOT NULL,
+         body BLOB NOT NULL,
+         PRIMARY KEY (key, ord)
+       );
+       CREATE TABLE IF NOT EXISTS session_state (
+         key TEXT PRIMARY KEY,
+         updated_ms INTEGER NOT NULL,
+         rev INTEGER NOT NULL,
+         turn_count INTEGER NOT NULL,
+         turn_chain TEXT NOT NULL,
+         retained_chain TEXT NOT NULL,
+         last_extraction_at TEXT,
+         extraction_count INTEGER NOT NULL DEFAULT 0
        );
        CREATE TABLE IF NOT EXISTS meta (
          key TEXT PRIMARY KEY,
@@ -358,19 +453,161 @@ export class BufferSessionWal {
   }
 
   private putRow(key: string, entry: BufferEntryState): void {
+    const db = this.database();
+    try {
+      if (!this.appendTurnRows(db, key, entry)) {
+        this.rewriteRow(db, key, entry);
+      }
+    } catch (err) {
+      // A failed write leaves the row's true state unknown to this process:
+      // the mark could claim a revision the row no longer holds.
+      this.writeMarks.delete(key);
+      throw err;
+    }
+  }
+
+  /**
+   * Whole-row write: seal the complete session body and stamp the
+   * append-table columns, dropping any appended turn rows first — a row
+   * that moved to new shape writes its entire turn list back into the
+   * body, so stale turn rows must never merge over it.
+   */
+  private rewriteRow(db: BetterSqlite3Database, key: string, entry: BufferEntryState): void {
     // Concat chunks as BUFFERS: never one string of a multi-MB session.
     const chunks: Buffer[] = [];
     for (const chunk of serializeSessionEntryChunks(key, entry)) {
       chunks.push(Buffer.from(chunk, "utf8"));
     }
     const body = this.crypto.seal(Buffer.concat(chunks), this.rowAadPath(bufferSessionFileName(key)));
-    const db = this.database();
+    const turnChain = turnChainDigest(entry.turns);
+    const retainedChain = turnChainDigest(entry.retainedTurns ?? []);
     const write = db.transaction(() => {
+      db.prepare("DELETE FROM session_turns WHERE key = ?").run(key);
+      const rev = this.nextRev(db);
       db.prepare(
+        // The small count columns stay on sessions for the no-decrypt
+        // readRowCounts fast path; the bookkeeping row in session_state is
+        // the append path's CAS target.
         "INSERT OR REPLACE INTO sessions (key, updated_ms, rev, body, turn_count, retained_turn_count) VALUES (?, ?, ?, ?, ?, ?)",
-      ).run(key, Date.now(), this.nextRev(db), body, entry.turns.length, entry.retainedTurns?.length ?? 0);
+      ).run(key, Date.now(), rev, body, entry.turns.length, entry.retainedTurns?.length ?? 0);
+      db.prepare(
+        "INSERT OR REPLACE INTO session_state (key, updated_ms, rev, turn_count, turn_chain, retained_chain, last_extraction_at, extraction_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        key,
+        Date.now(),
+        rev,
+        entry.turns.length,
+        turnChain,
+        retainedChain,
+        entry.lastExtractionAt ?? null,
+        entry.extractionCount ?? 0,
+      );
+      return rev;
     });
-    write();
+    const rev = write();
+    this.writeMarks.set(key, {
+      rev,
+      turnCount: entry.turns.length,
+      turns: entry.turns.slice(),
+      retained: entry.retainedTurns === undefined ? undefined : entry.retainedTurns.slice(),
+    });
+  }
+
+  /**
+   * Observe-path fast write: append only the NEW turn tail. Two proofs
+   * show the caller's entry extends the stored state by appended turns
+   * alone — identical turn objects on the written prefix when this
+   * process's watermark still matches the row's revision (microsecond
+   * object-identity scan, the steady state), or matching identity-digest
+   * chains when the mark is absent or stale (post-restart or another
+   * writer; costs one digest pass, never a body re-seal). Either way the
+   * write is one small sealed row per new turn plus a column update.
+   */
+  private appendTurnRows(
+    db: BetterSqlite3Database,
+    key: string,
+    entry: BufferEntryState,
+  ): boolean {
+    const turns = entry.turns;
+    // The state read, the prefix proofs and the tail write all live INSIDE
+    // the transaction: reading the row outside and writing later would be
+    // a TOCTOU — a concurrent deleteEntry/rewrite could slip between them.
+    const append = db.transaction((): number | null => {
+      // The state row joins sessions so an orphan state row (no body) can
+      // never reach the append path.
+      const row = readAppendStateRow(db, key);
+      const turnCount = row?.turn_count;
+      if (row === undefined || turnCount === undefined || turns.length < turnCount) return null;
+      const mark = this.writeMarks.get(key);
+      let prefixMatches: boolean;
+      if (mark !== undefined && row.rev === mark.rev && turnCount === mark.turnCount) {
+        // Warm path: the row holds exactly what this process last wrote —
+        // identical turn objects on that prefix means pure extension.
+        prefixMatches = sameTurnObjects(mark.retained, entry.retainedTurns);
+        for (let i = 0; prefixMatches && i < turnCount; i += 1) {
+          if (turns[i] !== mark.turns[i]) prefixMatches = false;
+        }
+      } else {
+        // Cold path: the stored digest chains are the content proof — the
+        // caller's first turnCount turns are exactly the stored state iff
+        // the folded digests match (same for retainedTurns).
+        prefixMatches =
+          turnChainDigest(turns.slice(0, turnCount)) === row.turn_chain &&
+          turnChainDigest(entry.retainedTurns ?? []) === row.retained_chain;
+      }
+      if (!prefixMatches) return null;
+      const rev = this.nextRev(db);
+      // CAS the bookkeeping row BEFORE writing the tail: the append may
+      // commit only while the row still holds the rev it was proven
+      // against. A concurrent deleteEntry/rewrite changes rev or removes
+      // the row — .changes 0 aborts the append (rollback leaves no orphan
+      // turn rows) and the caller falls back to a full rewrite, so a
+      // racing delete/rewrite can never lose turns or corrupt
+      // session_state. Mutable bookkeeping lives on this small row: an
+      // UPDATE on the sessions row itself would rewrite the whole sealed
+      // BLOB (the multi-second stall this path exists to remove).
+      const cas = db
+        .prepare(
+          `UPDATE session_state SET turn_count = ?, turn_chain = ?, last_extraction_at = ?, extraction_count = ?, updated_ms = ?, rev = ? WHERE key = ? AND rev = ?`,
+        )
+        .run(
+          turns.length,
+          turnChainDigest(turns.slice(turnCount), row.turn_chain),
+          entry.lastExtractionAt ?? null,
+          entry.extractionCount ?? 0,
+          Date.now(),
+          rev,
+          key,
+          row.rev,
+        );
+      if (cas.changes !== 1) return null;
+      const insert = db.prepare("INSERT INTO session_turns (key, ord, body) VALUES (?, ?, ?)");
+      for (let i = turnCount; i < turns.length; i += 1) {
+        insert.run(
+          key,
+          i,
+          this.crypto.seal(Buffer.from(JSON.stringify(turns[i]), "utf8"), this.turnAadPath(key, i)),
+        );
+      }
+      return rev;
+    });
+    let rev: number | null;
+    try {
+      rev = append();
+    } catch (err) {
+      // A concurrent writer holding the WAL write lock aborts the CAS —
+      // the structural rewrite path re-reads and retries cleanly.
+      if (err instanceof Error && "code" in err && err.code === "SQLITE_BUSY") return false;
+      throw err;
+    }
+    if (rev === null) return false;
+    this.writeMarks.set(key, {
+      rev,
+      turnCount: turns.length,
+      turns: turns.slice(),
+      retained: entry.retainedTurns === undefined ? undefined : entry.retainedTurns.slice(),
+    });
+    return true;
   }
 
   /** Read one session row as a parsed entry (claim staging). A corrupt or
@@ -379,25 +616,15 @@ export class BufferSessionWal {
   private async readEntryStamp(
     key: string,
   ): Promise<{ entry: BufferEntryState; rev: number } | null> {
-    // SAFETY: better-sqlite3 returns `unknown` for .get; the prepared
-    // statement selects only `rev` and `body`, so the row is exactly
-    // { rev, body }.
-    const row = this.database()
-      .prepare("SELECT rev, body FROM sessions WHERE key = ?")
-      .get(key) as { rev: number; body: Buffer } | undefined;
-    if (!row) return null;
-    try {
-      const entry = this.entryFromBlob(key, row.body)?.entry ?? null;
-      return entry === null ? null : { entry, rev: row.rev };
-    } catch (err) {
-      // Locked/decrypt failures surface like the readAll path: a keyless
-      // claim must not read a sealed row as "empty" and shed the work.
-      if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError) throw err;
-      return null;
-    }
+    return readEntryStamp(this.database(), key, (d, k, b, s) => this.entryFromBlob(d, k, b, s));
   }
 
-  private entryFromBlob(key: string, blob: Buffer): { key: string; entry: BufferEntryState } | null {
+  private entryFromBlob(
+    db: BetterSqlite3Database,
+    key: string,
+    blob: Buffer,
+    stamp?: { turnCount: number | null; lastExtractionAt: string | null; extractionCount: number | null },
+  ): { key: string; entry: BufferEntryState } | null {
     const plain = this.crypto.open(blob, this.rowAadPath(bufferSessionFileName(key)));
     let body: z.infer<typeof walEntryBodySchema>;
     try {
@@ -419,12 +646,24 @@ export class BufferSessionWal {
       retained = body.retainedTurns as BufferTurn[];
     }
     // SAFETY: same boundary as turns above (this module writes the row).
+    const baseTurns = body.turns as BufferTurn[];
+    // SAFETY: same boundary as turns above (this module writes the row).
     const entry: BufferEntryState = {
-      turns: body.turns as BufferTurn[],
+      turns: baseTurns,
       lastExtractionAt: body.lastExtractionAt ?? null,
       extractionCount: Number.isFinite(body.extractionCount) ? Number(body.extractionCount) : 0,
     };
     if (retained !== undefined) entry.retainedTurns = retained;
+    // New-shape rows: appended turn rows extend the body's turn list, and
+    // the row's meta columns (which the append path keeps current without
+    // touching the body) outrank the body's embedded meta.
+    if (stamp !== undefined && stamp.turnCount !== null) {
+      const appended = appendedTurns(db, key, baseTurns.length, stamp.turnCount, this.crypto, (k, o) => this.turnAadPath(k, o));
+      if (appended === null) return null;
+      if (appended.length > 0) entry.turns = [...baseTurns, ...appended];
+      entry.lastExtractionAt = stamp.lastExtractionAt;
+      entry.extractionCount = stamp.extractionCount ?? 0;
+    }
     return { key: body.key, entry };
   }
 
@@ -453,11 +692,23 @@ export class BufferSessionWal {
   }> {
     const entries = new Map<string, BufferEntryState>();
     const updatedMs = new Map<string, number>();
-    // SAFETY: better-sqlite3 returns `unknown` for .all; the prepared
-    // statement selects only `key`, `updated_ms` and `body`, so rows are SessionRows.
-    const rows = db
-      .prepare("SELECT key, updated_ms, body FROM sessions")
-      .all() as SessionRow[];
+    // Effective updated_ms is session_state's when the row is
+    // append-shaped — appends bump it without touching the body row, and
+    // it is what must order a post-claim save against the claim's
+    // claimedAt tombstone.
+    // SAFETY: better-sqlite3 returns `unknown` for .all; both prepared
+    // statements select exactly the SessionRow fields (the LEFT JOIN's
+    // bookkeeping columns are NULL for a pre-append row), so rows are
+    // SessionRows.
+    const rows = hasSessionState(db)
+      ? (db
+          .prepare(
+            `SELECT s.key AS key, COALESCE(ss.updated_ms, s.updated_ms) AS updated_ms, s.body AS body,
+                    ss.turn_count AS turn_count, ss.last_extraction_at AS last_extraction_at, ss.extraction_count AS extraction_count
+             FROM sessions s LEFT JOIN session_state ss ON ss.key = s.key`,
+          )
+          .all() as SessionRow[])
+      : (db.prepare("SELECT key, updated_ms, body FROM sessions").all() as SessionRow[]);
     // Claim tombstones keep their body after ack, so isClaimed alone cannot
     // tell a stale pre-claim row from a fresh row written by the drained
     // path (putRow then release). The row's updated_ms orders them: a row
@@ -473,7 +724,11 @@ export class BufferSessionWal {
       if (claimedKeys.has(row.key) && !(row.updated_ms > (claimedAt.get(row.key) ?? 0))) continue;
       updatedMs.set(row.key, row.updated_ms);
       try {
-        const parsed = this.entryFromBlob(row.key, row.body);
+        const parsed = this.entryFromBlob(db, row.key, row.body, {
+          turnCount: row.turn_count ?? null,
+          lastExtractionAt: row.last_extraction_at ?? null,
+          extractionCount: row.extraction_count ?? null,
+        });
         if (!parsed) throw new Error("invalid buffer session row shape");
         entries.set(parsed.key, parsed.entry);
       } catch (err) {
@@ -497,14 +752,23 @@ export class BufferSessionWal {
     // column name string; only `name` is read here.
     const cols = db.pragma("table_info(sessions)") as { name: string }[];
     const hasCounts = cols.some((c) => c.name === "turn_count");
+    // Append-shaped rows leave sessions.turn_count and sessions.updated_ms
+    // stale (the append path updates only session_state) — read the
+    // effective values through the same LEFT JOIN readAllRows uses.
+    // Retained counts stay on s: appends never touch retainedTurns.
+    const joinState = hasCounts && hasSessionState(db);
     // SAFETY: better-sqlite3 returns `unknown` for .all; the prepared
     // statement selects only the columns declared on CountRow (count
     // columns are NULL on pre-migration dbs that lack them).
     const rows = db
       .prepare(
-        hasCounts
-          ? "SELECT key, updated_ms, turn_count, retained_turn_count FROM sessions"
-          : "SELECT key, updated_ms, NULL AS turn_count, NULL AS retained_turn_count FROM sessions",
+        joinState
+          ? `SELECT s.key AS key, COALESCE(ss.updated_ms, s.updated_ms) AS updated_ms,
+                    COALESCE(ss.turn_count, s.turn_count) AS turn_count, s.retained_turn_count AS retained_turn_count
+             FROM sessions s LEFT JOIN session_state ss ON ss.key = s.key`
+          : hasCounts
+            ? "SELECT key, updated_ms, turn_count, retained_turn_count FROM sessions"
+            : "SELECT key, updated_ms, NULL AS turn_count, NULL AS retained_turn_count FROM sessions",
       )
       .all() as CountRow[];
     const { claimedKeys, claimedAt } = await this.claimedRowFreshness(rows);
@@ -524,7 +788,7 @@ export class BufferSessionWal {
       const blob = (bodyProbe.get(row.key) as { body: Buffer } | undefined)?.body;
       if (!blob) continue;
       try {
-        const parsed = this.entryFromBlob(row.key, blob);
+        const parsed = this.entryFromBlob(db, row.key, blob);
         if (!parsed) throw new Error("invalid buffer session row shape");
         counts.set(row.key, {
           turns: parsed.entry.turns.length,
@@ -624,10 +888,18 @@ export class BufferSessionWal {
     return { status: "saved" };
   }
 
-  /** Remove one session's row. Idempotent: an absent row is fine. */
+  /** Remove one session's rows (body, bookkeeping, appended turns).
+   *  Idempotent: an absent row is fine. */
   async remove(key: string): Promise<void> {
     await this.assertDirSafe();
-    this.database().prepare("DELETE FROM sessions WHERE key = ?").run(key);
+    this.writeMarks.delete(key);
+    const db = this.database();
+    const del = db.transaction(() => {
+      db.prepare("DELETE FROM sessions WHERE key = ?").run(key);
+      db.prepare("DELETE FROM session_state WHERE key = ?").run(key);
+      db.prepare("DELETE FROM session_turns WHERE key = ?").run(key);
+    });
+    del();
   }
 
   /**
@@ -844,9 +1116,20 @@ export class BufferSessionWal {
     const upsert = db.prepare(
       "INSERT OR REPLACE INTO sessions (key, updated_ms, rev, body, turn_count, retained_turn_count) VALUES (?, ?, ?, ?, ?, ?)",
     );
+    const upsertState = db.prepare(
+      "INSERT OR REPLACE INTO session_state (key, updated_ms, rev, turn_count, turn_chain, retained_chain, last_extraction_at, extraction_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    );
     const deleteStale = db.prepare(
       "DELETE FROM sessions WHERE key NOT IN (SELECT value FROM json_each(?))",
     );
+    const deleteStaleState = db.prepare(
+      "DELETE FROM session_state WHERE key NOT IN (SELECT value FROM json_each(?))",
+    );
+    const deleteStaleTurns = db.prepare(
+      "DELETE FROM session_turns WHERE key NOT IN (SELECT value FROM json_each(?))",
+    );
+    const deleteTurns = db.prepare("DELETE FROM session_turns WHERE key = ?");
+    const written = new Map<string, { rev: number; entry: BufferEntryState }>();
     const tx = db.transaction(() => {
       const live: string[] = [];
       for (const [key, entry] of entries) {
@@ -855,11 +1138,38 @@ export class BufferSessionWal {
           chunks.push(Buffer.from(chunk, "utf8"));
         }
         const body = this.crypto.seal(Buffer.concat(chunks), this.rowAadPath(bufferSessionFileName(key)));
-        upsert.run(key, Date.now(), this.nextRev(db), body, entry.turns.length, entry.retainedTurns?.length ?? 0);
+        deleteTurns.run(key);
+        const rev = this.nextRev(db);
+        const now = Date.now();
+        upsert.run(key, now, rev, body, entry.turns.length, entry.retainedTurns?.length ?? 0);
+        upsertState.run(
+          key,
+          now,
+          rev,
+          entry.turns.length,
+          turnChainDigest(entry.turns),
+          turnChainDigest(entry.retainedTurns ?? []),
+          entry.lastExtractionAt ?? null,
+          entry.extractionCount ?? 0,
+        );
         live.push(key);
+        written.set(key, { rev, entry });
       }
       deleteStale.run(JSON.stringify(live));
+      deleteStaleState.run(JSON.stringify(live));
+      deleteStaleTurns.run(JSON.stringify(live));
     });
     tx();
+    // Only mark after the transaction committed — a failed reconcile must
+    // not leave marks claiming revisions that were rolled back.
+    this.writeMarks.clear();
+    for (const [key, { rev, entry }] of written) {
+      this.writeMarks.set(key, {
+        rev,
+        turnCount: entry.turns.length,
+        turns: entry.turns.slice(),
+        retained: entry.retainedTurns === undefined ? undefined : entry.retainedTurns.slice(),
+      });
+    }
   }
 }

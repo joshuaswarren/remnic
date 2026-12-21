@@ -264,6 +264,9 @@ test("a session file in the same millisecond tick as its row is kept (ambiguous 
     const db = openBetterSqlite3(path.join(stateDir, "buffer", "sessions.sqlite"));
     try {
       db.prepare("UPDATE sessions SET updated_ms = ? WHERE key = ?").run(tickMs, "pi:tick");
+      // Effective updated_ms lives on session_state for append-shaped
+      // rows — pin it too or the COALESCE read sees the un-pinned stamp.
+      db.prepare("UPDATE session_state SET updated_ms = ? WHERE key = ?").run(tickMs, "pi:tick");
     } finally {
       db.close();
     }
@@ -762,6 +765,534 @@ test("pre-migration rows (no count columns) still count — decrypted once, then
     const counts2 = await peek.peekCounts();
     assert.equal(counts2.get("pi:old")?.turns, 1);
     assert.equal(counter.opens(), 1, "migrated row answers from metadata — no further decrypts");
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Append-only `session_turns` (sub-1s observe blocker #3): observe-path
+ * saves must append the single new turn — never re-seal the whole session
+ * BLOB. Bounds pinned here:
+ *   - a same-array save that only grew appends one sealed row per new turn
+ *     and leaves the base body byte-identical;
+ *   - divergent/shrinking saves fall back to a whole-body rewrite and
+ *     compact stale turn rows in the same transaction;
+ *   - reads merge body + appended rows; gaps/corrupt turn rows read the
+ *     session as corrupt like a bad body does;
+ *   - pre-append rows (turn_count NULL) read as before and migrate on the
+ *     next save; orphaned turn rows can never resurrect;
+ *   - claim staging sees appended turns, and retiring the row compacts
+ *     its turn rows in the same transaction;
+ *   - a second writer's save invalidates the in-memory append watermark
+ *     (rev compare), never mis-appends.
+ */
+
+/** Direct read of the raw sessions.body bytes for a key. */
+function sessionBodyOf(dbPath: string, key: string): Buffer | null {
+  const db = openBetterSqlite3(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    // SAFETY: .get returns unknown; the statement selects only `body`.
+    const row = db.prepare("SELECT body FROM sessions WHERE key = ?").get(key) as { body: Buffer } | undefined;
+    return row?.body ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+/** Count of session_turns rows for a key (0 when the table is absent). */
+function turnRowCount(dbPath: string, key: string): number {
+  const db = openBetterSqlite3(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    // SAFETY: .get returns unknown; the statement selects a single count.
+    const row = db.prepare("SELECT COUNT(*) AS n FROM session_turns WHERE key = ?").get(key) as { n: number };
+    return row.n;
+  } finally {
+    db.close();
+  }
+}
+
+test("observe saves append one turn row per new turn without rewriting the body", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  try {
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    const turns = [turn("t1", "pi:grow")];
+    await wal.save("pi:grow", entry(turns));
+    const bodyAfterFirst = sessionBodyOf(dbPath, "pi:grow");
+    assert.ok(bodyAfterFirst);
+
+    turns.push(turn("t2", "pi:grow"));
+    await wal.save("pi:grow", entry(turns));
+    assert.deepEqual(
+      sessionBodyOf(dbPath, "pi:grow"),
+      bodyAfterFirst,
+      "the append save must not re-seal the whole session body",
+    );
+    assert.equal(turnRowCount(dbPath, "pi:grow"), 1, "exactly the new turn is appended");
+
+    turns.push(turn("t3", "pi:grow"), turn("t4", "pi:grow"));
+    await wal.save("pi:grow", entry(turns));
+    assert.deepEqual(
+      sessionBodyOf(dbPath, "pi:grow"),
+      bodyAfterFirst,
+      "a second append save still must not rewrite the body",
+    );
+    assert.equal(turnRowCount(dbPath, "pi:grow"), 3);
+
+    const loaded = await wal.load();
+    assert.deepEqual(
+      loaded.entries?.["pi:grow"]?.turns.map((t) => t.content),
+      ["t1", "t2", "t3", "t4"],
+      "load must merge body + appended rows in ordinal order",
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("an unchanged-turns save bumps extraction meta on the cheap path", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  try {
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    const turns = [turn("t1", "pi:meta")];
+    await wal.save("pi:meta", { turns, lastExtractionAt: null, extractionCount: 1 });
+    const bodyBefore = sessionBodyOf(dbPath, "pi:meta");
+
+    // Same turn objects, only extraction meta moved (the extraction path's
+    // save shape): must stay off the whole-body rewrite too.
+    await wal.save("pi:meta", { turns, lastExtractionAt: "2026-12-21T01:00:00.000Z", extractionCount: 7 });
+    assert.deepEqual(
+      sessionBodyOf(dbPath, "pi:meta"),
+      bodyBefore,
+      "a meta-only save must not re-seal the session body",
+    );
+
+    const loaded = await wal.load();
+    assert.equal(loaded.entries?.["pi:meta"]?.extractionCount, 7);
+    assert.equal(loaded.entries?.["pi:meta"]?.lastExtractionAt, "2026-12-21T01:00:00.000Z");
+    assert.equal(loaded.entries?.["pi:meta"]?.turns.length, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test("divergent and shrinking saves rewrite the whole body and compact turn rows", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  try {
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    const turns = [turn("t1", "pi:rew"), turn("t2", "pi:rew")];
+    await wal.save("pi:rew", entry(turns));
+    turns.push(turn("t3", "pi:rew"));
+    await wal.save("pi:rew", entry(turns));
+    assert.equal(turnRowCount(dbPath, "pi:rew"), 1, "setup: one appended turn row");
+    const appendedBody = sessionBodyOf(dbPath, "pi:rew");
+
+    // Middle mutation: the new prefix holds DIFFERENT turn objects, so the
+    // append path must refuse and rewrite wholesale.
+    await wal.save("pi:rew", entry([turn("n1", "pi:rew"), turn("n2", "pi:rew")]));
+    const rewrittenBody = sessionBodyOf(dbPath, "pi:rew");
+    assert.ok(rewrittenBody);
+    assert.equal(
+      rewrittenBody!.equals(appendedBody!),
+      false,
+      "a divergent save must rewrite the body",
+    );
+    assert.equal(turnRowCount(dbPath, "pi:rew"), 0, "stale turn rows must compact with the rewrite");
+
+    // Shrinking (drained subtraction shape): also a whole rewrite.
+    const shorter = [turn("only", "pi:rew")];
+    await wal.save("pi:rew", entry(shorter));
+    assert.equal(turnRowCount(dbPath, "pi:rew"), 0);
+
+    const loaded = await wal.load();
+    assert.deepEqual(
+      loaded.entries?.["pi:rew"]?.turns.map((t) => t.content),
+      ["only"],
+      "the rewrite, not a stale merge, is what loads",
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("retainedTurns changes fall back to a rewrite", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  try {
+    const turns = [turn("t1", "pi:ret")];
+    const retained = [turn("r1", "pi:ret")];
+    await wal.save("pi:ret", { turns, retainedTurns: retained, lastExtractionAt: null, extractionCount: 0 });
+    turns.push(turn("t2", "pi:ret"));
+
+    // Same turns prefix + appended tail, but the retained list changed:
+    // retainedTurns live inside the body, so only a rewrite is correct.
+    await wal.save("pi:ret", {
+      turns,
+      retainedTurns: [turn("r-other", "pi:ret")],
+      lastExtractionAt: null,
+      extractionCount: 0,
+    });
+    assert.equal(turnRowCount(path.join(bufferDir, "sessions.sqlite"), "pi:ret"), 0);
+    const loaded = await wal.load();
+    assert.equal(loaded.entries?.["pi:ret"]?.retainedTurns?.[0]?.content, "r-other");
+    assert.equal(loaded.entries?.["pi:ret"]?.turns.length, 2);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a reopened store merges appended turns and keeps appending after restart", async () => {
+  const { wal, stateDir, bufferDir, cleanup } = newWal();
+  try {
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    const turns = [turn("t1", "pi:crash")];
+    await wal.save("pi:crash", entry(turns));
+    turns.push(turn("t2", "pi:crash"));
+    await wal.save("pi:crash", entry(turns));
+    turns.push(turn("t3", "pi:crash"));
+    await wal.save("pi:crash", entry(turns));
+    assert.equal(turnRowCount(dbPath, "pi:crash"), 2);
+
+    // A fresh store = process restart: no in-memory marks, but the stored
+    // digest chain still proves the prefix — so the first post-restart
+    // save appends too, never paying a whole-body rewrite.
+    const restarted = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    const loaded = await restarted.load();
+    assert.deepEqual(
+      loaded.entries?.["pi:crash"]?.turns.map((t) => t.content),
+      ["t1", "t2", "t3"],
+      "a restart must recover body + appended turns",
+    );
+
+    const bodyBefore = sessionBodyOf(dbPath, "pi:crash");
+    const next = loaded.entries!["pi:crash"]!.turns;
+    next.push(turn("t4", "pi:crash"));
+    await restarted.save("pi:crash", { turns: next, lastExtractionAt: null, extractionCount: 0 });
+    assert.deepEqual(
+      sessionBodyOf(dbPath, "pi:crash"),
+      bodyBefore,
+      "a post-restart append must not rewrite the body either",
+    );
+    assert.equal(turnRowCount(dbPath, "pi:crash"), 3, "the new turn lands as a turn row");
+    const again = await restarted.load();
+    assert.deepEqual(again.entries?.["pi:crash"]?.turns.map((t) => t.content), ["t1", "t2", "t3", "t4"]);
+    void wal;
+  } finally {
+    cleanup();
+  }
+});
+
+test("pre-append rows read normally and migrate to append shape on next save", async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-legacy-"));
+  try {
+    const wal = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    const bufferDir = path.join(stateDir, "buffer");
+    // Hand-craft a pre-append-shape row: whole-session body with NO
+    // session_state row — exactly what a db written before this change
+    // looks like.
+    const db = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+    try {
+      db.prepare(
+        "INSERT INTO sessions (key, updated_ms, rev, body) VALUES (?, ?, ?, ?)",
+      ).run(
+        "pi:old",
+        Date.now(),
+        900,
+        Buffer.from(JSON.stringify({ key: "pi:old", turns: [turn("old1", "pi:old")], extractionCount: 3 }), "utf8"),
+      );
+    } finally {
+      db.close();
+    }
+
+    const loaded = await wal.load();
+    assert.equal(
+      loaded.entries?.["pi:old"]?.turns[0]?.content,
+      "old1",
+      "a pre-append row must read through the body alone",
+    );
+    assert.equal(loaded.entries?.["pi:old"]?.extractionCount, 3);
+
+    // Next save migrates it to the append shape; appended turns then work.
+    const turns = loaded.entries!["pi:old"]!.turns;
+    turns.push(turn("new1", "pi:old"));
+    await wal.save("pi:old", { turns, lastExtractionAt: null, extractionCount: 4 });
+    turns.push(turn("new2", "pi:old"));
+    await wal.save("pi:old", { turns, lastExtractionAt: null, extractionCount: 4 });
+
+    const again = await wal.load();
+    assert.deepEqual(
+      again.entries?.["pi:old"]?.turns.map((t) => t.content),
+      ["old1", "new1", "new2"],
+      "the migrated row must hold the base turn plus both appends",
+    );
+    const check = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"), { readonly: true });
+    try {
+      // SAFETY: selects only turn_count.
+      const row = check.prepare("SELECT turn_count FROM session_state WHERE key = ?").get("pi:old") as { turn_count: number };
+      assert.equal(row.turn_count, 3, "the migrated row must stamp its total turn count");
+    } finally {
+      check.close();
+    }
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("orphaned turn rows never resurrect and are compacted by the next write", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  try {
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    // Crash litter: turn rows exist for a key whose session row is gone
+    // (e.g. an older version's unconditional session delete).
+    const db = openBetterSqlite3(dbPath);
+    try {
+      db.prepare("INSERT INTO session_turns (key, ord, body) VALUES (?, ?, ?)").run(
+        "pi:orphan",
+        0,
+        Buffer.from(JSON.stringify(turn("ghost", "pi:orphan")), "utf8"),
+      );
+    } finally {
+      db.close();
+    }
+
+    let loaded = await wal.load();
+    assert.equal(loaded.entries?.["pi:orphan"], undefined, "orphan turn rows must not materialize a session");
+
+    await wal.save("pi:orphan", entry([turn("real", "pi:orphan")]));
+    assert.equal(turnRowCount(dbPath, "pi:orphan"), 0, "the rewrite must compact the orphan rows");
+    loaded = await wal.load();
+    assert.deepEqual(loaded.entries?.["pi:orphan"]?.turns.map((t) => t.content), ["real"]);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a missing or corrupt appended turn reads the session as corrupt", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  try {
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    const turns = [turn("t1", "pi:gap"), turn("t2", "pi:gap")];
+    await wal.save("pi:gap", entry(turns));
+    turns.push(turn("t3", "pi:gap"));
+    await wal.save("pi:gap", entry(turns));
+    assert.equal(turnRowCount(dbPath, "pi:gap"), 1);
+
+    // Simulate a lost tail row (turn_count still claims it): the entry
+    // must drop out of load() rather than silently serve a truncated tail.
+    let db = openBetterSqlite3(dbPath);
+    try {
+      db.prepare("DELETE FROM session_turns WHERE key = ? AND ord = 2").run("pi:gap");
+    } finally {
+      db.close();
+    }
+    let loaded = await wal.load();
+    assert.equal(loaded.entries?.["pi:gap"], undefined, "a turn-ordinal gap must read as corrupt, not truncated");
+
+    // A divergent save repairs via whole-body rewrite (the gap is beside
+    // the point once the body carries the full list again).
+    const repaired = [turn("r1", "pi:gap"), turn("r2", "pi:gap"), turn("r3", "pi:gap")];
+    await wal.save("pi:gap", entry(repaired));
+    loaded = await wal.load();
+    assert.deepEqual(loaded.entries?.["pi:gap"]?.turns.map((t) => t.content), ["r1", "r2", "r3"]);
+
+    // Append once more, then corrupt the TURN ROW's payload: same
+    // corrupt-read posture (plaintext crypto => bad JSON = parse failure).
+    repaired.push(turn("r4", "pi:gap"));
+    await wal.save("pi:gap", entry(repaired));
+    assert.equal(turnRowCount(dbPath, "pi:gap"), 1);
+    db = openBetterSqlite3(dbPath);
+    try {
+      db.prepare("UPDATE session_turns SET body = ? WHERE key = ? AND ord = 3").run(
+        Buffer.from("not-json", "utf8"),
+        "pi:gap",
+      );
+    } finally {
+      db.close();
+    }
+    loaded = await wal.load();
+    assert.equal(loaded.entries?.["pi:gap"], undefined, "an unparsable appended turn must read as corrupt");
+  } finally {
+    cleanup();
+  }
+});
+
+test("claim staging sees appended turns and retiring the row compacts them", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  try {
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    const turns = [turn("c1", "pi:claim"), turn("c2", "pi:claim")];
+    await wal.save("pi:claim", entry(turns));
+    turns.push(turn("c3", "pi:claim"));
+    await wal.save("pi:claim", entry(turns));
+    assert.equal(turnRowCount(dbPath, "pi:claim"), 1);
+
+    const outcome = await wal.claims.claimFromSessionFile("pi:claim", lease());
+    assert.equal(outcome, "claimed");
+
+    const claim = await wal.claims.load("pi:claim");
+    assert.deepEqual(
+      claim?.entry.turns.map((t) => t.content),
+      ["c1", "c2", "c3"],
+      "the staged claim must carry the appended turn too",
+    );
+    // Transactional compaction: the session row AND its turn rows retire
+    // together — no turn rows may leak past the delete.
+    assert.equal(
+      turnRowCount(dbPath, "pi:claim"),
+      0,
+      "retiring the session row must delete its appended turn rows",
+    );
+    assert.equal(sessionBodyOf(dbPath, "pi:claim"), null);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a concurrent delete between append steps falls back to a full rewrite (no lost turns)", async () => {
+  const { wal, stateDir, bufferDir, cleanup } = newWal();
+  try {
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    const turns = [turn("d1", "pi:race")];
+    await wal.save("pi:race", entry(turns));
+
+    // A second writer deletes the session outright. Our stale mark still
+    // points at the old rev; the append must observe the missing state
+    // row inside its transaction and take the full-rewrite path — never
+    // half-append turn rows for a row that no longer exists.
+    const other = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    await other.remove("pi:race");
+
+    turns.push(turn("d2", "pi:race"));
+    await wal.save("pi:race", entry(turns));
+
+    const loaded = await other.load();
+    assert.deepEqual(
+      loaded.entries?.["pi:race"]?.turns.map((t) => t.content),
+      ["d1", "d2"],
+      "the writer's full entry survives a racing delete, last-writer-wins",
+    );
+    assert.equal(turnRowCount(dbPath, "pi:race"), 0, "no orphan turn rows may outlive a deleted row");
+
+    // And appends resume cleanly on the recreated row.
+    turns.push(turn("d3", "pi:race"));
+    await wal.save("pi:race", entry(turns));
+    assert.equal(turnRowCount(dbPath, "pi:race"), 1);
+    assert.deepEqual(
+      (await wal.load()).entries?.["pi:race"]?.turns.map((t) => t.content),
+      ["d1", "d2", "d3"],
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("caller mutation of a saved turns array cannot alias the append watermark", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  try {
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    const t1 = turn("m1", "pi:alias");
+    const t2 = turn("m2", "pi:alias");
+    const live = [t1, t2];
+    await wal.save("pi:alias", entry(live));
+    const bodyBefore = sessionBodyOf(dbPath, "pi:alias");
+
+    // The caller mutates the LIVE array it last saved — a mark holding
+    // that reference would see the mutation; the sliced snapshot must not.
+    live.length = 0;
+    live.push(turn("stale", "pi:alias"));
+
+    // A fresh entry extending the ORIGINAL turn objects still extends the
+    // stored prefix — the mark's snapshot proves it and the save appends.
+    await wal.save("pi:alias", entry([t1, t2, turn("m3", "pi:alias")]));
+    assert.equal(
+      turnRowCount(dbPath, "pi:alias"),
+      1,
+      "the sliced mark still proves the prefix — this must append, not rewrite",
+    );
+    assert.deepEqual(sessionBodyOf(dbPath, "pi:alias"), bodyBefore, "append kept the body untouched");
+    assert.deepEqual(
+      (await wal.load()).entries?.["pi:alias"]?.turns.map((t) => t.content),
+      ["m1", "m2", "m3"],
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("a second store's save invalidates the append watermark (no mis-append)", async () => {
+  const { wal, stateDir, bufferDir, cleanup } = newWal();
+  try {
+    const turns = [turn("a1", "pi:two")];
+    await wal.save("pi:two", entry(turns));
+
+    // A second writer (another process's store) rewrites the row: its rev
+    // moves past our mark, so our next save MUST NOT append onto it.
+    const other = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    await other.save("pi:two", entry([turn("b1", "pi:two"), turn("b2", "pi:two")]));
+
+    // Our stale mark would happily "append" our tail — it must instead
+    // rewrite, or b1/b2 would survive under content we never meant to keep.
+    turns.push(turn("a2", "pi:two"));
+    await wal.save("pi:two", entry(turns));
+
+    const loaded = await other.load();
+    assert.deepEqual(
+      loaded.entries?.["pi:two"]?.turns.map((t) => t.content),
+      ["a1", "a2"],
+      "a stale-writer save must rewrite last-writer-wins, never merge",
+    );
+    assert.equal(
+      turnRowCount(path.join(bufferDir, "sessions.sqlite"), "pi:two"),
+      0,
+      "the rewrite must not leave stray turn rows behind",
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("loadReadOnly serves a pre-upgrade database with no append columns", async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-preup-"));
+  try {
+    const bufferDir = path.join(stateDir, "buffer");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(bufferDir, { recursive: true });
+    // Build a db in the ORIGINAL schema — no session_turns, no columns.
+    const db = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+    try {
+      db.exec(
+        `CREATE TABLE sessions (key TEXT PRIMARY KEY, updated_ms INTEGER NOT NULL, rev INTEGER NOT NULL, body BLOB NOT NULL);
+         CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+         CREATE TABLE wal_seq (seq INTEGER NOT NULL);`,
+      );
+      db.prepare("INSERT INTO wal_seq (seq) VALUES (5)").run();
+      db.prepare("INSERT INTO sessions (key, updated_ms, rev, body) VALUES (?, ?, ?, ?)").run(
+        "pi:old",
+        Date.now(),
+        5,
+        Buffer.from(JSON.stringify({ key: "pi:old", turns: [turn("old1", "pi:old")] }), "utf8"),
+      );
+    } finally {
+      db.close();
+    }
+
+    // Dry-run inspection on the OLD shape must not fail on missing columns.
+    const peek = BufferSessionWal.openReadOnly(stateDir, io, plaintextCrypto);
+    const loaded = await peek.loadReadOnly();
+    assert.equal(loaded.entries?.["pi:old"]?.turns[0]?.content, "old1");
+
+    // And an upgrading open migrates it in place.
+    const wal = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    const again = await wal.load();
+    assert.equal(again.entries?.["pi:old"]?.turns[0]?.content, "old1");
+    const probe = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"), { readonly: true });
+    try {
+      // SAFETY: pragma("table_list") rows carry `name` table-name strings.
+      const tables = (probe.pragma("table_list") as { name: string }[]).map((t) => t.name);
+      assert.ok(tables.includes("session_state"), "open must add the bookkeeping table");
+      assert.ok(tables.includes("session_turns"), "open must add the append table");
+    } finally {
+      probe.close();
+    }
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
   }
