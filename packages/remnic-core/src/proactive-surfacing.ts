@@ -315,6 +315,9 @@ export function clearProactiveCommitmentsCacheForTest(): void {
   commitmentsCache.clear();
   inFlightCommitments.clear();
   inFlightQuestionReads.clear();
+  proactiveSectionCache.clear();
+  proactiveSectionInflight.clear();
+  proactiveSectionRefreshes.clear();
 }
 
 function unquoteYamlScalar(raw: string | undefined): string {
@@ -772,6 +775,91 @@ export interface MaybeBuildProactiveSignalsOptions {
   listContradictions?: (signal: AbortSignal, onMatch?: (pair: ProactiveContradictionPairSummary) => void) => Promise<ProactiveContradictionList>;
   maxWaitMs?: number;
   now?: () => number;
+  /** Stale-while-revalidate window for the assembled section. `0`
+   *  disables the section cache (every call computes). */
+  swrTtlMs?: number;
+}
+
+const DEFAULT_PROACTIVE_SECTION_CACHE_TTL_MS = 30_000;
+const MAX_PROACTIVE_SECTION_CACHE_ENTRIES = 32;
+
+interface CachedProactiveSection {
+  fetchedAtMs: number;
+  section: string | null;
+}
+
+interface ProactiveSectionComputation {
+  section: string | null;
+  /** True when every collector settled inside the wait budget — only a
+   *  settled result is safe to cache (a deadline-cut build is partial). */
+  settled: boolean;
+}
+
+const proactiveSectionCache = new Map<string, CachedProactiveSection>();
+const proactiveSectionInflight = new Map<string, Promise<ProactiveSectionComputation>>();
+const proactiveSectionRefreshes = new Set<string>();
+
+function setProactiveSectionCache(key: string, entry: CachedProactiveSection): void {
+  if (proactiveSectionCache.has(key)) {
+    proactiveSectionCache.delete(key);
+  } else if (proactiveSectionCache.size >= MAX_PROACTIVE_SECTION_CACHE_ENTRIES) {
+    const oldestKey = proactiveSectionCache.keys().next().value;
+    if (oldestKey !== undefined) proactiveSectionCache.delete(oldestKey);
+  }
+  proactiveSectionCache.set(key, entry);
+}
+
+function proactiveSectionCacheKey(options: MaybeBuildProactiveSignalsOptions): string {
+  const caps = resolveCreationMemoryCapabilities(options.config);
+  const normalizeSources = (
+    sources: ReadonlyArray<{
+      dir: string;
+      corpusVersion?: number;
+      cacheKeyId?: string;
+      hotCacheEnabled?: boolean;
+      hotCacheTtlMs?: number;
+      readMemoryByPath?: unknown;
+    }>,
+  ): unknown[] =>
+    sources
+      .map((s) => [
+        path.resolve(s.dir),
+        s.corpusVersion ?? null,
+        s.cacheKeyId ?? null,
+        s.hotCacheEnabled ?? null,
+        s.hotCacheTtlMs ?? null,
+        s.readMemoryByPath !== undefined,
+      ])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  return JSON.stringify({
+    dir: path.resolve(options.memoryDir),
+    dirs: options.memoryDirs ? normalizeSources(options.memoryDirs.map((dir) => ({ dir }))) : null,
+    sources: options.memoryDirSources ? normalizeSources(options.memoryDirSources) : null,
+    corpusVersion: options.corpusVersion ?? null,
+    questionCacheKeyId: options.questionCacheKeyId ?? null,
+    namespace: options.namespace ?? null,
+    caps,
+    hasReadAll: options.readAllMemories !== undefined,
+    hasQuestions: options.readQuestions !== undefined,
+    hasList: options.listContradictions !== undefined,
+  });
+}
+
+function scheduleProactiveSectionRefresh(
+  key: string,
+  options: MaybeBuildProactiveSignalsOptions,
+  clock: () => number,
+): void {
+  if (proactiveSectionRefreshes.has(key)) return;
+  proactiveSectionRefreshes.add(key);
+  void computeProactiveSignalsSection(options)
+    .then((result) => {
+      if (result.settled) {
+        setProactiveSectionCache(key, { fetchedAtMs: clock(), section: result.section });
+      }
+    })
+    .catch(() => {})
+    .finally(() => proactiveSectionRefreshes.delete(key));
 }
 
 export async function maybeBuildProactiveSignalsSection(
@@ -779,6 +867,37 @@ export async function maybeBuildProactiveSignalsSection(
 ): Promise<string | null> {
   if (!options.enabled) return null;
   if (options.asOfMs !== undefined) return null;
+  const clock = options.now ?? Date.now;
+  const ttlMs = options.swrTtlMs ?? DEFAULT_PROACTIVE_SECTION_CACHE_TTL_MS;
+  if (ttlMs <= 0) {
+    return (await computeProactiveSignalsSection(options)).section;
+  }
+  const key = proactiveSectionCacheKey(options);
+  const cached = proactiveSectionCache.get(key);
+  if (cached && clock() - cached.fetchedAtMs < ttlMs) return cached.section;
+  if (cached) {
+    // Stale-while-revalidate: recall never waits on the refresh — the last
+    // settled section serves now and the bounded recompute lands for the
+    // next call. A failed or deadline-cut refresh keeps the stale entry.
+    scheduleProactiveSectionRefresh(key, options, clock);
+    return cached.section;
+  }
+  const pending = proactiveSectionInflight.get(key);
+  if (pending) return (await pending).section;
+  const flight = computeProactiveSignalsSection(options).then((result) => {
+    proactiveSectionInflight.delete(key);
+    if (result.settled) {
+      setProactiveSectionCache(key, { fetchedAtMs: clock(), section: result.section });
+    }
+    return result;
+  });
+  proactiveSectionInflight.set(key, flight);
+  return (await flight).section;
+}
+
+async function computeProactiveSignalsSection(
+  options: MaybeBuildProactiveSignalsOptions,
+): Promise<ProactiveSectionComputation> {
   const clock = options.now ?? Date.now;
   const maxWaitMs = options.maxWaitMs ?? DEFAULT_PROACTIVE_MAX_WAIT_MS;
   const controller = new AbortController();
@@ -972,6 +1091,9 @@ export async function maybeBuildProactiveSignalsSection(
 
     const allDone = Promise.allSettled([commitmentsTask, questionsTask, contradictionsTask]);
     await Promise.race([allDone, deadlinePromise]);
+    // A deadline-cut build assembled partial signals — serve it to this
+    // caller but never cache it as the section's settled value.
+    const settled = !controller.signal.aborted;
     controller.abort();
 
     const rawContradictions: ProactiveContradictionPairSummary[] = [];
@@ -1003,9 +1125,9 @@ export async function maybeBuildProactiveSignalsSection(
       questions: questionCandidates,
       maxItems: DEFAULT_PROACTIVE_SURFACING_LIMIT,
     });
-    return formatProactiveSignalsSection(signals);
+    return { section: formatProactiveSignalsSection(signals), settled };
   } catch {
-    return null;
+    return { section: null, settled: false };
   } finally {
     if (timer) clearTimeout(timer);
   }

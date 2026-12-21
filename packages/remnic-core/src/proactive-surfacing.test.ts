@@ -981,3 +981,84 @@ test("maybeBuildProactiveSignalsSection isolates concurrent readQuestions flight
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("maybeBuildProactiveSignalsSection serves stale-while-revalidate: warm hits skip compute, stale hits refresh in background", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-swr-"));
+  try {
+    const cfg = parseConfig({ creationMemoryEnabled: true, commitmentLedgerEnabled: true });
+    const nowIso = new Date().toISOString();
+    let nowMs = 1_000_000;
+    let questionReads = 0;
+    let currentQuestion = "first proactive question";
+    const options = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "swr",
+      swrTtlMs: 60_000,
+      now: () => nowMs,
+      readQuestions: async () => {
+        questionReads += 1;
+        return [{ id: "q-swr", question: currentQuestion, priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    };
+
+    const first = await maybeBuildProactiveSignalsSection(options);
+    assert.ok(first && first.includes("first proactive question"));
+    assert.equal(questionReads, 1);
+
+    // Fresh hit: served from cache without touching readQuestions.
+    const second = await maybeBuildProactiveSignalsSection(options);
+    assert.equal(second, first);
+    assert.equal(questionReads, 1);
+
+    // Past TTL: the stale section returns immediately while the bounded
+    // background refresh recomputes; the next call sees the new value.
+    currentQuestion = "second proactive question";
+    nowMs += 61_000;
+    const third = await maybeBuildProactiveSignalsSection(options);
+    assert.equal(third, first);
+    for (let i = 0; i < 100 && questionReads < 2; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(questionReads, 2);
+    // Let the refresh's cache write land before the next call.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const fourth = await maybeBuildProactiveSignalsSection(options);
+    assert.ok(fourth && fourth.includes("second proactive question"));
+    assert.equal(questionReads, 2);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("maybeBuildProactiveSignalsSection swrTtlMs 0 disables the section cache", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-swr-off-"));
+  try {
+    const cfg = parseConfig({ creationMemoryEnabled: true, commitmentLedgerEnabled: true });
+    const nowIso = new Date().toISOString();
+    let questionReads = 0;
+    const options = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "swr-off",
+      swrTtlMs: 0,
+      readQuestions: async () => {
+        questionReads += 1;
+        return [{ id: "q-off", question: "uncached question", priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    };
+    await maybeBuildProactiveSignalsSection(options);
+    await maybeBuildProactiveSignalsSection(options);
+    assert.equal(questionReads, 2);
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
