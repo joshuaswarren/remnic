@@ -212,19 +212,20 @@ export async function readBoundedRecentEntries(
   const results = await mapLimited(
     [...visited].sort((a, b) => (orderOf.get(a.filePath) ?? 0) - (orderOf.get(b.filePath) ?? 0)),
     async ({ filePath }) => {
-    const lines = await readLinesSince(filePath, startMs - RECENT_SKEW_MS).catch(() => []);
-    const found: TranscriptEntry[] = [];
-    for (const line of lines) {
-      try {
-        // SAFETY: same cast the full-window read made here; `timestamp` is validated next.
-        const entry = JSON.parse(line) as TranscriptEntry;
-        const entryTime = new Date(entry.timestamp);
-        if (entryTime >= start && entryTime < end) found.push(entry);
-      } catch {
-        log.debug(`skipped malformed transcript line in ${filePath}`);
+      const lines = await readLinesSince(filePath, startMs - RECENT_SKEW_MS).catch(() => []);
+      const found: TranscriptEntry[] = [];
+      for (const line of lines) {
+        try {
+          // SAFETY: same cast the full-window read made here; `timestamp` is validated next.
+          const entry = JSON.parse(line) as TranscriptEntry;
+          const entryTime = new Date(entry.timestamp);
+          if (entryTime >= start && entryTime < end) found.push(entry);
+        } catch {
+          log.debug(`skipped malformed transcript line in ${filePath}`);
+        }
       }
-    }
-    return found;
-  });
+      return found;
+    },
+  );
   return results.flat().sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
 }
