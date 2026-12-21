@@ -68,6 +68,8 @@ export interface RecallInternalDeps {
     onDegradation?: (degradation: SearchDegradation) => void;
     /** Issue #680 — historical recall point in ms-since-epoch. */
     asOfMs?: number;
+    /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+    asOfTsMs?: number;
     requestingConnector?: string;
     /** #1952 state-view admission — resolved by the caller from config/override + change intent. */
     stateViewActive?: boolean;
@@ -125,8 +127,12 @@ export interface RecallInternalDeps {
        * string at the input boundary (CLI / HTTP / MCP).
        */
       asOfMs?: number;
+      /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+      asOfTsMs?: number;
       /** #1952 state-view admission — see RecallSearchPipelineCoordinator. */
       stateViewActive?: boolean;
+      /** Forwarded to filterSearchResultsForRecall — drop hits with no loadable memory (set under an active rewind anchor: fail-closed). */
+      dropUnresolved?: boolean;
       requestingConnector?: string;
     },
   ): Promise<QmdSearchResult[]>;
@@ -223,6 +229,8 @@ export interface RecallInternalDeps {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
       asOfMs?: number;
+      /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+      asOfTsMs?: number;
       deadlineAtMs?: number | null;
       abortSignal?: AbortSignal;
       dropUnresolved?: boolean;
@@ -326,6 +334,8 @@ export interface RecallInternalDeps {
     stateViewActive?: boolean;
     /** #1952 — historical recall pin (epoch ms); asOf-mode annotation. */
     asOfMs?: number;
+    /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+    asOfTsMs?: number;
   }): void;
   readonly qmd: SearchBackend;
   queueEvalShadowRecall(

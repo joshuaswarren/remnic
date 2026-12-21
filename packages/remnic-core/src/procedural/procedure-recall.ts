@@ -8,6 +8,7 @@ import type { StorageManager } from "../storage.js";
 import { inferIntentFromText, intentCompatibilityScore, isTaskInitiationIntent } from "../intent.js";
 import { isActiveMemoryStatus } from "../memory-lifecycle-ledger-utils.js";
 import { canRecallToolScopedMemory } from "../tool-scoped-memory.js";
+import { createdAfterRewindAnchor } from "../temporal-validity.js";
 import { resolveSecurityCapabilities } from "../capabilities.js";
 import { renderAuthorityBoundContent } from "../recall-context-composition.js";
 import {
@@ -67,6 +68,8 @@ export async function buildProcedureRecallSection(
      * when a section is returned.
      */
     injectedMemories?: Array<{ id: string; path: string; namespace?: string }>;
+    /** as_of_ts rewind anchor (epoch ms): procedures created after it are dropped before scoring/capping. */
+    asOfTsMs?: number;
   },
 ): Promise<string | null> {
   if (config.procedural?.enabled !== true) return null;
@@ -98,6 +101,7 @@ export async function buildProcedureRecallSection(
       (m) =>
         m.frontmatter.category === "procedure" &&
         isActiveMemoryStatus(m.frontmatter.status) &&
+        !createdAfterRewindAnchor(m.frontmatter, options?.asOfTsMs) &&
         (options?.partitionToolScoped !== true ||
           canRecallToolScopedMemory(m.frontmatter, options.requestingConnector)),
     )

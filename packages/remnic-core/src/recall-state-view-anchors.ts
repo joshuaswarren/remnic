@@ -10,6 +10,7 @@ import { isChangeOrientedQuery, stateViewKey } from "./recall-state-view.js";
  * ids across namespace fanout never cross-anchor.
  */
 import { shouldFilterSupersededFromRecall } from "./temporal-supersession.js";
+import { createdAfterRewindAnchor } from "./temporal-validity.js";
 import type { MemoryFile } from "./types.js";
 
 export interface StateViewAnchorFrontmatter {
@@ -81,12 +82,16 @@ export interface StateViewRecentAdmissionDeps {
   namespaceOf: (path: string) => string;
   isExcluded: (path: string) => boolean;
   supersessionOptions: { enabled: boolean; includeInRecall: boolean };
+  /** Ingestion rewind anchor (epoch ms); drops memories created after it. */
+  asOfTsMs?: number;
 }
 
 /**
  * #2859 — recent-scan admission: seed the tracker with every memory that
  * survives the supersession gate, then admit superseded rows anchored by
  * an in-set successor (fixpoint — an admitted link anchors the next).
+ * Post-`as_of_ts` rows never seed or extend the tracker — a successor
+ * written after the rewind anchor cannot anchor a pre-anchor row back in.
  */
 export function admitStateViewRecentMemories(
   memories: readonly MemoryFile[],
@@ -95,6 +100,7 @@ export function admitStateViewRecentMemories(
   const tracker = new StateViewAnchorTracker();
   for (const m of memories) {
     if (deps.isExcluded(m.path)) continue;
+    if (createdAfterRewindAnchor(m.frontmatter, deps.asOfTsMs)) continue;
     if (m.frontmatter.status === "superseded") continue;
     if (shouldFilterSupersededFromRecall(m.frontmatter, deps.supersessionOptions)) continue;
     tracker.admit(deps.namespaceOf(m.path), m.frontmatter);
@@ -105,6 +111,7 @@ export function admitStateViewRecentMemories(
       const namespace = deps.namespaceOf(m.path);
       if (tracker.has(namespace, m.frontmatter)) continue;
       if (deps.isExcluded(m.path)) continue;
+      if (createdAfterRewindAnchor(m.frontmatter, deps.asOfTsMs)) continue;
       if (m.frontmatter.status !== "superseded") continue;
       if (!shouldFilterSupersededFromRecall(m.frontmatter, deps.supersessionOptions)) continue;
       if (tracker.anchored(namespace, m.frontmatter)) {
@@ -143,7 +150,11 @@ export function filterRecentScanMemories(
   const asOfActive = typeof deps.asOfMs === "number" && Number.isFinite(deps.asOfMs);
   const stateViewAnchors =
     deps.stateViewActive && !asOfActive ? admitStateViewRecentMemories(memories, deps) : null;
+  const asOfTsMs = deps.asOfTsMs;
   return memories.filter((m) => {
+    // Ingestion rewind (as_of_ts): a memory created after the anchor can
+    // never belong to a replayed corpus view, whatever its status.
+    if (createdAfterRewindAnchor(m.frontmatter, asOfTsMs)) return false;
     if (deps.isExcluded(m.path)) return false;
     const status = m.frontmatter.status;
     if (!status || status === "active") return true;

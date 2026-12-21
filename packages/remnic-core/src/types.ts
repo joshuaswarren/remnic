@@ -2835,7 +2835,7 @@ export interface MemoryFrontmatter extends SourceConnectorProvenance, OriginMeta
   type?: string;
   /** Dominant-script hint (ISO 15924, e.g. `latn`/`jpan`) for cross-lingual recall (#2197). Absent on legacy files. */
   language?: string;
-  created: string;
+  created: string; /** Stored `created` absent → synthesized at parse time; as_of_ts rewind checks must fail closed on it. */ createdSynthesized?: boolean;
   updated: string;
   source: string;
   confidence: number;

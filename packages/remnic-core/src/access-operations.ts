@@ -108,6 +108,10 @@ const memorySearchSchema = z.object({
   // asks for vector or lexical ranking gets the same semantics whether it
   // talks to an embedded orchestrator or a standalone daemon (issue #2120).
   mode: z.enum(["search", "hybrid", "bm25", "vector"]).nullable().optional(),
+  // Ingestion-rewind anchor (`as_of_ts` on the wire): drop every hit whose
+  // `created` is after this ISO 8601 timestamp — checkpoint-replay evals
+  // must never see post-anchor memories.
+  asOfTs: z.string().trim().min(1, "asOfTs must be a non-empty ISO 8601 timestamp").max(64).nullable().optional(),
 });
 
 export interface MemorySearchInput {
@@ -117,6 +121,7 @@ export interface MemorySearchInput {
   readonly maxResults?: number | null;
   readonly collection?: string | null;
   readonly mode?: "search" | "hybrid" | "bm25" | "vector" | null;
+  readonly asOfTs?: string | null;
 }
 
 export interface MemorySearchOutput {
@@ -141,6 +146,7 @@ export const memorySearchOperation = defineOperation<MemorySearchInput, MemorySe
       maxResults: input.maxResults ?? undefined,
       collection: input.collection ?? undefined,
       mode: input.mode ?? undefined,
+      asOfTs: input.asOfTs ?? undefined,
       principal: ctx.authenticatedPrincipal,
     });
     return { result };

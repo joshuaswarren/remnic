@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { allReadableMemorySearchArgs } from "./access-memory-search-fanout.js";
+import { resolveTemporalPin } from "./access-temporal-pins.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -980,26 +981,19 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       // silently overridden by a stale URL.  CLAUDE.md rule 51: invalid
       // query-param values throw, never fall back silently.
       const disclosure = this.resolveRecallDisclosure(body.disclosure, parsed);
-      // Issue #680 — historical recall pin (`asOf`). Body field wins
-      // over `?as_of=` query param. Empty query is rejected only when
-      // the body didn't supply a valid pin (codex P2 + cursor Medium).
-      const asOfQueryRaw = parsed.searchParams.get("as_of");
-      const bodyHasAsOf =
-        typeof body.asOf === "string" && body.asOf.length > 0;
-      if (
-        !bodyHasAsOf &&
-        asOfQueryRaw !== null &&
-        asOfQueryRaw.length === 0
-      ) {
-        throw new EngramAccessInputError(
-          "as_of must be a non-empty timestamp (got empty value)",
-        );
-      }
-      const asOf =
-        body.asOf ??
-        (asOfQueryRaw !== null && asOfQueryRaw.length > 0
-          ? asOfQueryRaw
-          : undefined);
+      // Issue #680 historical recall pin (`asOf`) and `as_of_ts` ingestion
+      // rewind: body field wins over the query param; shared resolution
+      // lives in access-temporal-pins (codex P2 + cursor Medium).
+      const asOf = resolveTemporalPin(
+        parsed.searchParams.get("as_of"),
+        body.asOf,
+        "as_of",
+      );
+      const asOfTs = resolveTemporalPin(
+        parsed.searchParams.get("as_of_ts"),
+        body.asOfTs,
+        "as_of_ts",
+      );
       // Tag filter (issue #689). Body presence wins over query params
       // — explicit `tags: []` in body clears the filter even with
       // stale `?tag=` URLs.
@@ -1068,6 +1062,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       const recallEnvelope = buildRecallTransportEnvelope(body, this.resolveNamespace(req, body.namespace), {
         disclosure,
         asOf,
+        asOfTs,
         tags,
         tagMatch,
         includeLowConfidence,

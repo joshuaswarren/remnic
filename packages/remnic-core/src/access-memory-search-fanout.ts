@@ -6,6 +6,7 @@ import { isNamespaceAllowed, tokenCapabilityStore } from "./access-token-capabil
 import type { NamespaceCatalog } from "./namespaces/catalog.js";
 import { log } from "./logger.js";
 import type { SearchDegradation, SearchExecutionOptions } from "./search/port.js";
+import { parseRewindTimestamp } from "./temporal-validity.js";
 import type { PluginConfig } from "./types.js";
 
 /**
@@ -328,6 +329,12 @@ export async function searchWithGenericExclusion<TResult extends { path: string 
   search(limit: number | undefined): Promise<TResult[]>;
   filterPrivate(results: TResult[]): Promise<TResult[]>;
   isExcluded(memoryPath: string): boolean;
+  /**
+   * Optional async per-hit eligibility gate (e.g. the `as_of_ts` rewind).
+   * Runs inside the replenishment loop so ineligible hits release budget for
+   * eligible hits ranked behind them — never cap before this filter.
+   */
+  isEligible?(hit: TResult): Promise<boolean>;
 }): Promise<TResult[]> {
   const { budget } = options;
   if (budget <= 0) return [];
@@ -341,7 +348,11 @@ export async function searchWithGenericExclusion<TResult extends { path: string 
   let firstPage = true;
   for (;;) {
     const raw = await options.search(limit);
-    const eligible = raw.filter((hit) => !options.isExcluded(hit.path));
+    let eligible = raw.filter((hit) => !options.isExcluded(hit.path));
+    if (options.isEligible) {
+      const keep = await Promise.all(eligible.map((hit) => options.isEligible!(hit)));
+      eligible = eligible.filter((_, i) => keep[i]);
+    }
     results = await options.filterPrivate(eligible);
     if (firstPage) {
       firstPage = false;
@@ -399,6 +410,8 @@ export async function runScopedMemorySearch(options: {
   filterPrivate(
     results: MemorySearchHit[],
   ): Promise<MemorySearchHit[]>;
+  /** `as_of_ts` rewind gate applied per hit inside the replenishment loop. */
+  isEligible?(hit: MemorySearchHit): Promise<boolean>;
   flatCorpus(
     limit: number | undefined,
   ): Promise<MemorySearchHit[]>;
@@ -412,6 +425,7 @@ export async function runScopedMemorySearch(options: {
     sendInitialLimit: options.sendInitialLimit,
     isExcluded: options.isExcluded,
     filterPrivate: options.filterPrivate,
+    isEligible: options.isEligible,
     search: (limit) =>
       options.namespacesEnabled ? options.namespaced(limit) : options.flatCorpus(limit),
   });
@@ -447,6 +461,14 @@ export interface ScopedMemorySearchDeps {
     principal: string | undefined,
     collection: string | undefined,
   ): Promise<string[]>;
+  /** `as_of_ts` post-filter: true when the memory at `path` (in `namespace`,
+   * or the default store) was created at-or-before `anchorMs`. Drop — not
+   * admit — on unreadable/undated memories; fail-closed for replay evals. */
+  memoryCreatedOnOrBefore?(
+    memoryPath: string,
+    namespace: string | undefined,
+    anchorMs: number,
+  ): Promise<boolean>;
   searchAcrossNamespaces(params: {
     query: string;
     namespaces?: string[];
@@ -474,6 +496,7 @@ export async function memorySearchThroughScope(
     maxResults?: number;
     collection?: string;
     mode?: "search" | "hybrid" | "bm25" | "vector";
+    asOfTs?: string;
     principal?: string;
   },
 ): Promise<{
@@ -500,6 +523,21 @@ export async function memorySearchThroughScope(
   let searchNamespaces: string[] = [];
   let inventoryComplete = false;
   const privateVisibilityCache = new Map<string, boolean>();
+  // `as_of_ts` ingestion rewind: validate at the boundary (rule 51) BEFORE any
+  // backend retrieval runs — a malformed anchor must surface as
+  // `EngramAccessInputError`, never a backend error after wasted work.
+  let asOfTsMs: number | undefined;
+  if (request.asOfTs !== undefined && request.asOfTs !== null) {
+    try {
+      asOfTsMs = parseRewindTimestamp(request.asOfTs);
+    } catch (error) {
+      throw new EngramAccessInputError(error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (asOfTsMs !== undefined && !deps.memoryCreatedOnOrBefore) {
+    throw new EngramAccessInputError("as_of_ts requires a memory backend that reports creation time");
+  }
+  const anchorMs = asOfTsMs;
   const results = await runScopedMemorySearch({
     query, collection, mode,
     namespacesEnabled: deps.namespacesEnabled,
@@ -545,6 +583,13 @@ export async function memorySearchThroughScope(
         namespaces: searchNamespaces,
         search: (p) => deps.searchAcrossNamespaces(p),
       }),
+    // The rewind gate runs inside the replenishment loop so post-anchor hits
+    // release budget for eligible hits ranked behind them.
+    isEligible:
+      anchorMs === undefined
+        ? undefined
+        : // SAFETY: memoryCreatedOnOrBefore presence is asserted above whenever anchorMs is set.
+          (hit) => deps.memoryCreatedOnOrBefore!(hit.path, hit.namespace, anchorMs),
   });
   const response = { query, results, count: results.length };
   if (scope !== "all") return response;

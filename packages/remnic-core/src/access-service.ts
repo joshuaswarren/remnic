@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isCreatedOnOrBefore } from "./temporal-validity.js";
 import { readdirSync, unlinkSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import * as nodeFs from "node:fs/promises";
@@ -4815,6 +4816,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     maxResults?: number;
     collection?: string;
     mode?: "search" | "hybrid" | "bm25" | "vector";
+    asOfTs?: string;
     principal?: string;
   }): Promise<{ query: string; results: MemorySearchResult[]; count: number; scope?: "all"; inventoryComplete?: boolean }> {
     const { qmd, config } = this.orchestrator;
@@ -4844,6 +4846,23 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
         searchAcrossNamespaces: (params) => this.orchestrator.searchAcrossNamespaces(params),
         searchGlobal: (query, maxResults) => qmd.searchGlobal(query, maxResults),
         search: (query, collection, maxResults) => qmd.search(query, collection, maxResults),
+        // `as_of_ts` rewind: resolve the hit's namespace store and check its
+        // `created`; unreadable or undated memories drop (fail-closed).
+        memoryCreatedOnOrBefore: async (memoryPath, namespace, anchorMs) => {
+          try {
+            const storage = await this.orchestrator.getStorage(namespace ?? this.resolveNamespace(undefined));
+            // Flat-corpus hits arrive as `qmd://<collection>/...` URIs, which
+            // `readMemoryByPath` cannot open — the resolver unwraps them
+            // (collection, cold store, and namespace ownership) and passes
+            // ordinary paths through unchanged.
+            const resolver = this.orchestrator.qmdResultResolver;
+            const memory = await resolver.readQmdResultMemory(memoryPath, storage, [], namespace);
+            if (!memory) return false;
+            return isCreatedOnOrBefore(memory.frontmatter, anchorMs);
+          } catch {
+            return false;
+          }
+        },
       },
       request
     );

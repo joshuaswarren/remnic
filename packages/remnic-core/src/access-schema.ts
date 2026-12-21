@@ -155,6 +155,12 @@ export const recallRequestSchema = z.object({
    */
   asOf: z.string().trim().min(1, "asOf must be a non-empty ISO 8601 timestamp").max(64).optional(),
   /**
+   * Ingestion-rewind anchor.  ISO 8601 timestamp; drops every memory
+   * whose `created` is after it — the checkpoint-replay corpus view.
+   * Same boundary-validation contract as `asOf`.
+   */
+  asOfTs: z.string().trim().min(1, "asOfTs must be a non-empty ISO 8601 timestamp").max(64).optional(),
+  /**
    * Free-form recall tag filter (issue #689). When provided, recall results
    * whose frontmatter `tags` do not match the filter are removed before the
    * response is returned. Comparison is case-sensitive exact match.

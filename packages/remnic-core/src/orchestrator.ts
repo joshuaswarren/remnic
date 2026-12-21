@@ -3709,6 +3709,8 @@ export class Orchestrator {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
       asOfMs?: number;
+      /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+      asOfTsMs?: number;
       blockedPaths?: Set<string>;
       requestingConnector?: string;
     },
@@ -3727,6 +3729,8 @@ export class Orchestrator {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
       asOfMs?: number;
+      /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+      asOfTsMs?: number;
       deadlineAtMs?: number | null;
       abortSignal?: AbortSignal;
       dropUnresolved?: boolean;
@@ -3757,6 +3761,8 @@ export class Orchestrator {
        * string at the input boundary (CLI / HTTP / MCP).
        */
       asOfMs?: number;
+      /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+      asOfTsMs?: number;
       requestingConnector?: string;
     },
   ): Promise<QmdSearchResult[]> {

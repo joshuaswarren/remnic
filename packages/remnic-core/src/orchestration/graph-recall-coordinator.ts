@@ -28,7 +28,7 @@ import type { GraphIndex } from "../graph.js";
 import type { GraphRecallExpandedEntry } from "../recall-state.js";
 import { clampGraphRecallExpandedEntries } from "../recall-state.js";
 import { scoreEvidencePathDetail, type PathNodeState } from "../graph-path-scoring.js";
-import { isValidAsOf, isValidityExpiredNow } from "../temporal-validity.js";
+import { createdAfterRewindAnchor, isValidAsOf, isValidityExpiredNow } from "../temporal-validity.js";
 import { inferMemoryStatus, toMemoryPathRel } from "../memory-lifecycle-ledger-utils.js";
 import { GraphPathStateLoader } from "./graph-path-state-loader.js";
 import { qmdCollectionPathParts } from "./qmd-result-resolver.js";
@@ -63,6 +63,8 @@ export interface GraphRecallExpansionOptions {
   /** Query-time instant used for graph-path invalidity checks. */
   asOf?: string;
   asOfMs?: number;
+  /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+  asOfTsMs?: number;
   deadlineAtMs?: number | null;
   /** Issue #681 — when true, bypass graphTraversalConfidenceFloor. */
   includeLowConfidence?: boolean;
@@ -225,6 +227,9 @@ export class GraphRecallCoordinator {
         : Date.now();
     const effectiveAsOf = new Date(effectiveAsOfMs).toISOString();
     const isEligibleGraphCandidate = (memory: MemoryFile, storageDir: string): boolean => {
+      if (createdAfterRewindAnchor(memory.frontmatter, options.asOfTsMs)) {
+        return false;
+      }
       if (hasHistoricalAsOf && !isValidAsOf(memory.frontmatter, effectiveAsOfMs)) {
         return false;
       }

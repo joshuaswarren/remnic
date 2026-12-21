@@ -14,7 +14,7 @@ import { lstat, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { toMemoryPathRel } from "../memory-lifecycle-ledger-utils.js";
 import { SecureStoreLockedError, readMaybeEncryptedFile } from "../secure-store/secure-fs.js";
-import { type BufferSurpriseEvent, type CompressionGuidelineOptimizerState, type MemoryFile, type PluginConfig, confidenceTier } from "../types.js";
+import { type BufferSurpriseEvent, type CompressionGuidelineOptimizerState, type MemoryFile, type MemoryFrontmatter, type PluginConfig, confidenceTier } from "../types.js";
 import { RECALL_FALLBACK_DIRS } from "../utils/category-dir.js";
 import { isErrnoCode } from "../utils/errno.js";
 import { isPopulatedUnnamedEntityRecord } from "../utils/malformed-entity-record.js";
@@ -570,20 +570,21 @@ export class MemoryReadStore {
         // parseable timestamp don't appear as "freshly created" and inflate scores.
         const fileMtime = entity.updated
           || await stat(filePath).then((s) => s.mtime.toISOString()).catch(() => new Date(0).toISOString());
-        return {
-          path: filePath,
-          frontmatter: {
-            id: nameWithoutExt,
-            category: "entity",
-            created: fileMtime,
-            updated: fileMtime,
-            source: "entity_extraction",
-            confidence: 0.9,
-            confidenceTier: confidenceTier(0.9),
-            tags: entity.type ? [entity.type] : [],
-          },
-          content: raw,
-        };
+        const frontmatter = {
+          id: nameWithoutExt,
+          category: "entity",
+          created: fileMtime,
+          updated: fileMtime,
+          source: "entity_extraction",
+          confidence: 0.9,
+          confidenceTier: confidenceTier(0.9),
+          tags: entity.type ? [entity.type] : [],
+        } satisfies MemoryFrontmatter;
+        // No stored `Updated:` — `created` is a synthesized mtime/epoch
+        // stand-in, so rewind checks must fail closed (fail-closed marker
+        // added post-construction to avoid an own-key on dated entities).
+        if (!entity.updated) Object.assign(frontmatter, { createdSynthesized: true });
+        return { path: filePath, frontmatter, content: raw };
       }
 
       return null;
