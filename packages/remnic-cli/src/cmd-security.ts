@@ -109,7 +109,8 @@ export async function cmdSecurity(rest: string[]): Promise<void> {
   const raw = fs.existsSync(configPath)
     ? JSON.parse(fs.readFileSync(configPath, "utf8"))
     : {};
-  const config = parseConfig(resolveRemnicConfigRecord(raw));
+  const configRecord = resolveRemnicConfigRecord(raw);
+  const config = parseConfig(configRecord);
   const orchestrator = new Orchestrator(config);
   await orchestrator.initialize();
   try {
@@ -128,9 +129,19 @@ export async function cmdSecurity(rest: string[]): Promise<void> {
       return;
     }
     if (action === "quarantine-untrusted") {
+      // Share the operator's origin list with the sweep when they authored
+      // one (config key or REMNIC/ENGRAM_UNTRUSTED_ORIGINS). Without an
+      // authored list the derived recall-fence default adds `unknown` and
+      // drops `connector:*`, which would sweep legacy unknown rows without
+      // --include-unknown and stop matching connector rows — so fall back to
+      // the sweep's own documented default set.
+      const authoredOrigins =
+        (configRecord.untrustedOrigins !== undefined && configRecord.untrustedOrigins !== null)
+        || Boolean(process.env.REMNIC_UNTRUSTED_ORIGINS || process.env.ENGRAM_UNTRUSTED_ORIGINS);
       const report = await sweepUntrustedSourceMemories({
         memoryDir: config.memoryDir,
         storage: orchestrator.storage,
+        untrustedOrigins: authoredOrigins ? config.untrustedOrigins : undefined,
         includeUnknownOrigins: args.includes("--include-unknown"),
         write: args.includes("--write"),
       });

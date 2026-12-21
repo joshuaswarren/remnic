@@ -154,6 +154,34 @@ test("security quarantine-untrusted is dispatched by the standalone CLI", async 
   }
 });
 
+test("security quarantine-untrusted honors an operator-configured untrustedOrigins list", async () => {
+  const env = await makeCliEnv();
+  try {
+    await writeFile(
+      env.configPath,
+      JSON.stringify({ ...configRecord(env.memoryDir), untrustedOrigins: ["user"] }),
+      "utf8",
+    );
+    await writeMemoryFile(env.memoryDir, "user-row", "user");
+    await writeMemoryFile(env.memoryDir, "connector-row", "connector:calendar");
+
+    const result = await runCli(["security", "quarantine-untrusted", "--write", "--json"], {
+      env: cliEnv(env),
+    });
+    assert.equal(result.exitCode, 0, `quarantine-untrusted failed: ${result.stderr}`);
+    const report = JSON.parse(result.stdout) as {
+      untrustedMatches: number;
+      quarantinedMemoryIds: string[];
+    };
+    // The configured list replaces the sweep default: `user` matches, while
+    // the default `connector:*` row does not.
+    assert.equal(report.untrustedMatches, 1);
+    assert.deepEqual(report.quarantinedMemoryIds, ["user-row"]);
+  } finally {
+    await rm(env.home, { recursive: true, force: true });
+  }
+});
+
 test("security heal-untrusted-quarantine --ids narrows the heal to the named memory", async () => {
   const env = await makeCliEnv();
   try {
