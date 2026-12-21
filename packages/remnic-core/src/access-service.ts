@@ -4850,19 +4850,13 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
         // `created`; unreadable or undated memories drop (fail-closed).
         memoryCreatedOnOrBefore: async (memoryPath, namespace, anchorMs) => {
           try {
-            const storage = await this.orchestrator.getStorage(
-              namespace ?? this.resolveNamespace(undefined),
-            );
+            const storage = await this.orchestrator.getStorage(namespace ?? this.resolveNamespace(undefined));
             // Flat-corpus hits arrive as `qmd://<collection>/...` URIs, which
             // `readMemoryByPath` cannot open — the resolver unwraps them
             // (collection, cold store, and namespace ownership) and passes
             // ordinary paths through unchanged.
-            const memory = await this.orchestrator.qmdResultResolver.readQmdResultMemory(
-              memoryPath,
-              storage,
-              [],
-              namespace,
-            );
+            const resolver = this.orchestrator.qmdResultResolver;
+            const memory = await resolver.readQmdResultMemory(memoryPath, storage, [], namespace);
             if (!memory) return false;
             return isCreatedOnOrBefore(memory.frontmatter, anchorMs);
           } catch {
