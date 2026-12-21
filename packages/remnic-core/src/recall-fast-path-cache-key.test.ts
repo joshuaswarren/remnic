@@ -322,3 +322,36 @@ test("extractNonRecoverableBackendReason: unknown model", async () => {
     /unknown model/i,
   );
 });
+
+test("interactive ceiling follows REMNIC_RECALL_* env overrides with the 130 ms floor", () => {
+  const setEnv = (qmd: string | undefined, local: string | undefined) => {
+    if (qmd === undefined) delete process.env.REMNIC_RECALL_QMD_MS;
+    else process.env.REMNIC_RECALL_QMD_MS = qmd;
+    if (local === undefined) delete process.env.REMNIC_RECALL_LOCAL_READ_MS;
+    else process.env.REMNIC_RECALL_LOCAL_READ_MS = local;
+  };
+  const prevQmd = process.env.REMNIC_RECALL_QMD_MS;
+  const prevLocal = process.env.REMNIC_RECALL_LOCAL_READ_MS;
+  try {
+    setEnv("500", "300");
+    assert.equal(resolveInteractiveBudgetCeilingMs(), 800);
+    setEnv("1", "1");
+    assert.equal(resolveInteractiveBudgetCeilingMs(), 130);
+    setEnv("not-a-number", undefined);
+    assert.equal(resolveInteractiveBudgetCeilingMs(), 650);
+  } finally {
+    setEnv(prevQmd, prevLocal);
+  }
+  const before = Date.now();
+  const { recallEnvelope, interactiveRecall } = buildRecallTransportEnvelope(
+    { query: "launch port", deadlineMs: 4000 },
+    undefined,
+    { includeLowConfidence: false },
+  );
+  assert.equal(interactiveRecall, true);
+  const ceiling = resolveInteractiveBudgetCeilingMs();
+  assert.ok(recallEnvelope.deadlineMs !== undefined);
+  const deadline: number = recallEnvelope.deadlineMs;
+  assert.ok(deadline >= before && deadline <= Date.now() + ceiling);
+  assert.ok(deadline > before + ceiling - 10);
+});
