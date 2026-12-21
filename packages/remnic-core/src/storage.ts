@@ -159,6 +159,7 @@ import {
 import { supersessionKeysForFact } from "./temporal-supersession.js";
 import { createBufferSessionStore, type BufferSessionStore } from "./storage/buffer-session-store.js";
 import { BufferDrainClaims, type BufferSessionSaveOutcome } from "./storage/buffer-drain-claims.js";
+import type { BufferEntryCounts } from "./buffer-turn-helpers.js";
 import { runSupersessionSideEffects, type SupersessionAuditOptions } from "./storage/supersession-side-effects.js";
 import { saveDroppedExtractionChunk as saveDroppedChunk } from "./storage/dropped-extraction-chunk.js";
 import type {
@@ -5486,18 +5487,17 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return deleted;
   }
 
-  // Buffer persistence: per-session files or the WAL store (#3867); the
-  // backend is chosen by the per-dir registration in buffer-session-store.ts.
+  // Buffer persistence: per-session files or the WAL store (#3867), chosen by per-dir registration.
   private bufferFiles?: BufferSessionStore;
   private bufferSessionFiles(): BufferSessionStore {
     return (this.bufferFiles ??= createBufferSessionStore(this));
   }
   async loadBuffer(): Promise<BufferState> { return this.bufferSessionFiles().load(); }
-  /** Read-only buffer inspection (dry-run planning): merges rows and legacy
-   *  files in memory — never migrates WAL state, retires session files, or
-   *  creates the WAL database. Builds a fresh store so the mutating backend
-   *  is never opened eagerly. */
+  /** Read-only buffer inspection (dry-run planning): merges rows and
+   *  legacy files in memory — never migrates, retires, or creates the WAL db. */
   async peekBuffer(): Promise<BufferState> { return createBufferSessionStore(this, { readOnly: true }).loadReadOnly(); }
+  /** Count-only twin of peekBuffer: WAL answers from row metadata, no body decrypt. */
+  async peekBufferCounts(): Promise<Map<string, BufferEntryCounts>> { return createBufferSessionStore(this, { readOnly: true }).peekCounts(); }
   /** Claims view paired with peekBuffer: file-based claim ops only, so the
    *  read-only store's claims are identical without opening the WAL db. */
   peekBufferClaims(): BufferDrainClaims { return createBufferSessionStore(this, { readOnly: true }).claims; }

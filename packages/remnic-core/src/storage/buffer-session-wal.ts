@@ -37,7 +37,7 @@ import {
   SecureStoreLockedError,
 } from "../secure-store/secure-fs.js";
 import type { BufferEntryState, BufferState, BufferTurn } from "../types.js";
-import { subtractBufferTurnsByMarkers } from "../buffer-turn-helpers.js";
+import { subtractBufferTurnsByMarkers, type BufferEntryCounts } from "../buffer-turn-helpers.js";
 import { BufferDrainClaims, type BufferSessionSaveOutcome, type DrainClaimFile } from "./buffer-drain-claims.js";
 import {
   BufferSessionFiles,
@@ -84,6 +84,13 @@ interface SessionRow {
 
 interface MetaRow {
   value: Buffer;
+}
+
+interface CountRow {
+  key: string;
+  updated_ms: number;
+  turn_count: number | null;
+  retained_turn_count: number | null;
 }
 
 function isMissing(err: NodeJS.ErrnoException | null): boolean {
@@ -290,6 +297,13 @@ export class BufferSessionWal {
       db.exec("ALTER TABLE sessions ADD COLUMN rev INTEGER NOT NULL DEFAULT 0");
       db.exec("UPDATE sessions SET rev = rowid");
     }
+    // Count columns back peekCounts() so backlog polling never decrypts a
+    // session body. Pre-migration rows keep NULL until their next write —
+    // peekCounts falls back to decrypting just those rows' bodies.
+    if (!cols.some((c) => c.name === "turn_count")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN turn_count INTEGER");
+      db.exec("ALTER TABLE sessions ADD COLUMN retained_turn_count INTEGER");
+    }
     // Single-row global write counter. It never resets on row delete, so a
     // CAS revision can never be recycled by a delete+recreate cycle — unlike
     // a per-key counter or MAX(rev)+1, which can reissue a staged value.
@@ -353,8 +367,8 @@ export class BufferSessionWal {
     const db = this.database();
     const write = db.transaction(() => {
       db.prepare(
-        "INSERT OR REPLACE INTO sessions (key, updated_ms, rev, body) VALUES (?, ?, ?, ?)",
-      ).run(key, Date.now(), this.nextRev(db), body);
+        "INSERT OR REPLACE INTO sessions (key, updated_ms, rev, body, turn_count, retained_turn_count) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(key, Date.now(), this.nextRev(db), body, entry.turns.length, entry.retainedTurns?.length ?? 0);
     });
     write();
   }
@@ -414,6 +428,25 @@ export class BufferSessionWal {
     return { key: body.key, entry };
   }
 
+  /** Which row keys a live claim tombstone hides, and the claimedAt the
+   *  survivor's updated_ms must beat. An unloadable claim still owns the
+   *  key: without a timestamp the row cannot be proven fresh, so it stays
+   *  hidden like a stale row. */
+  private async claimedRowFreshness(rows: { key: string }[]): Promise<{
+    claimedKeys: Set<string>;
+    claimedAt: Map<string, number>;
+  }> {
+    const claimedAt = new Map<string, number>();
+    const claimedKeys = new Set<string>();
+    for (const row of rows) {
+      if (!this.claimsStore.isClaimed(row.key)) continue;
+      claimedKeys.add(row.key);
+      const claim = await this.claimsStore.load(row.key);
+      claimedAt.set(row.key, claim ? Date.parse(claim.claimedAt) : Number.POSITIVE_INFINITY);
+    }
+    return { claimedKeys, claimedAt };
+  }
+
   private async readAllRows(db: BetterSqlite3Database): Promise<{
     entries: Map<string, BufferEntryState>;
     updatedMs: Map<string, number>;
@@ -429,16 +462,7 @@ export class BufferSessionWal {
     // tell a stale pre-claim row from a fresh row written by the drained
     // path (putRow then release). The row's updated_ms orders them: a row
     // newer than the claim's claimedAt holds turns the drain never saw.
-    const claimedAt = new Map<string, number>();
-    const claimedKeys = new Set<string>();
-    for (const row of rows) {
-      if (!this.claimsStore.isClaimed(row.key)) continue;
-      claimedKeys.add(row.key);
-      const claim = await this.claimsStore.load(row.key);
-      // An unloadable claim still owns the key: without a timestamp the row
-      // cannot be proven fresh, so it stays hidden like a stale row.
-      claimedAt.set(row.key, claim ? Date.parse(claim.claimedAt) : Number.POSITIVE_INFINITY);
-    }
+    const { claimedKeys, claimedAt } = await this.claimedRowFreshness(rows);
     for (const row of rows) {
       // A claim file owns this key's buffered content: ack() keeps the
       // claim body as a tombstone until the live owner consumes it, so a
@@ -460,6 +484,60 @@ export class BufferSessionWal {
       }
     }
     return { entries, updatedMs };
+  }
+
+  /** Per-key pending turn counts WITHOUT touching row bodies: the count
+   *  columns written by putRow/reconcile answer directly, and the claim
+   *  tombstone filter needs only key + updated_ms. A pre-migration row
+   *  (NULL counts, from before the columns existed) is the one exception —
+   *  its body is fetched and decrypted just for the count; the next save
+   *  populates the columns and the row leaves the fallback forever. */
+  private async readRowCounts(db: BetterSqlite3Database): Promise<Map<string, BufferEntryCounts>> {
+    // SAFETY: pragma("table_info") returns row objects whose `name` is the
+    // column name string; only `name` is read here.
+    const cols = db.pragma("table_info(sessions)") as { name: string }[];
+    const hasCounts = cols.some((c) => c.name === "turn_count");
+    // SAFETY: better-sqlite3 returns `unknown` for .all; the prepared
+    // statement selects only the columns declared on CountRow (count
+    // columns are NULL on pre-migration dbs that lack them).
+    const rows = db
+      .prepare(
+        hasCounts
+          ? "SELECT key, updated_ms, turn_count, retained_turn_count FROM sessions"
+          : "SELECT key, updated_ms, NULL AS turn_count, NULL AS retained_turn_count FROM sessions",
+      )
+      .all() as CountRow[];
+    const { claimedKeys, claimedAt } = await this.claimedRowFreshness(rows);
+    const bodyProbe = db.prepare("SELECT body FROM sessions WHERE key = ?");
+    const counts = new Map<string, BufferEntryCounts>();
+    for (const row of rows) {
+      if (claimedKeys.has(row.key) && !(row.updated_ms > (claimedAt.get(row.key) ?? 0))) continue;
+      if (row.turn_count !== null) {
+        counts.set(row.key, {
+          turns: row.turn_count,
+          retainedTurns: row.retained_turn_count ?? 0,
+        });
+        continue;
+      }
+      // SAFETY: better-sqlite3 returns `unknown` for .get; the prepared
+      // statement selects only `body`, so the row is { body } or undefined.
+      const blob = (bodyProbe.get(row.key) as { body: Buffer } | undefined)?.body;
+      if (!blob) continue;
+      try {
+        const parsed = this.entryFromBlob(row.key, blob);
+        if (!parsed) throw new Error("invalid buffer session row shape");
+        counts.set(row.key, {
+          turns: parsed.entry.turns.length,
+          retainedTurns: parsed.entry.retainedTurns?.length ?? 0,
+        });
+      } catch (err) {
+        if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError) throw err;
+        log.warn(
+          `buffer: skipping unreadable WAL session row for key hash ${createHash("sha256").update(row.key).digest("hex").slice(0, 12)}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    return counts;
   }
 
   private readAdmissionMeta(db: BetterSqlite3Database): z.infer<typeof walAdmissionMetaSchema> | null {
@@ -680,6 +758,37 @@ export class BufferSessionWal {
     return this.toBufferState(entries, mergedAdmission);
   }
 
+  /**
+   * Count-only read-only inspection for backlog polling: per-key pending
+   * turn counts with NO row-body decrypt on migrated rows (readAllRows
+   * decrypts every body every call — seconds of CPU + full heap traffic on
+   * a large store, every poll tick). Same read-only contract as
+   * loadReadOnly: no migration, no retirement, no db creation, claim
+   * tombstones hide stale pre-claim rows, and unmigrated legacy files still
+   * contribute keys the WAL does not have.
+   */
+  async peekCounts(): Promise<Map<string, BufferEntryCounts>> {
+    const counts = new Map<string, BufferEntryCounts>();
+    const insp = this.inspectionDatabase();
+    if (insp !== null) {
+      try {
+        for (const [key, c] of await this.readRowCounts(insp)) counts.set(key, c);
+      } finally {
+        insp.close();
+      }
+    }
+    const legacy = await this.legacyFiles.loadReadOnly();
+    for (const [key, entry] of Object.entries(legacy.entries ?? {})) {
+      if (!counts.has(key)) {
+        counts.set(key, {
+          turns: entry.turns.length,
+          retainedTurns: entry.retainedTurns?.length ?? 0,
+        });
+      }
+    }
+    return counts;
+  }
+
   private toBufferState(
     entries: Map<string, BufferEntryState>,
     admission: Pick<BufferState, "admissionIdempotency" | "admissionIdempotencyOrder">,
@@ -733,7 +842,7 @@ export class BufferSessionWal {
     const entries = legacyStateToEntries(state);
     const db = this.database();
     const upsert = db.prepare(
-      "INSERT OR REPLACE INTO sessions (key, updated_ms, rev, body) VALUES (?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO sessions (key, updated_ms, rev, body, turn_count, retained_turn_count) VALUES (?, ?, ?, ?, ?, ?)",
     );
     const deleteStale = db.prepare(
       "DELETE FROM sessions WHERE key NOT IN (SELECT value FROM json_each(?))",
@@ -746,7 +855,7 @@ export class BufferSessionWal {
           chunks.push(Buffer.from(chunk, "utf8"));
         }
         const body = this.crypto.seal(Buffer.concat(chunks), this.rowAadPath(bufferSessionFileName(key)));
-        upsert.run(key, Date.now(), this.nextRev(db), body);
+        upsert.run(key, Date.now(), this.nextRev(db), body, entry.turns.length, entry.retainedTurns?.length ?? 0);
         live.push(key);
       }
       deleteStale.run(JSON.stringify(live));

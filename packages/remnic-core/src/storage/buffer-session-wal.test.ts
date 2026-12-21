@@ -607,3 +607,162 @@ test("loadReadOnly reads existing rows without writes or retirement", async () =
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+function countingCrypto(base: BufferSessionWalCrypto) {
+  let opened = 0;
+  const crypto: BufferSessionWalCrypto = {
+    seal: (content, aadPath) => base.seal(content, aadPath),
+    open: (blob, aadPath) => {
+      opened += 1;
+      return base.open(blob, aadPath);
+    },
+  };
+  return { crypto, opens: () => opened };
+}
+
+test("peekCounts answers pending turn counts without decrypting a single body", async () => {
+  const { wal, stateDir, cleanup } = newWal(plaintextCrypto);
+  try {
+    await wal.save("pi:alpha", entry([turn("a1", "pi:alpha"), turn("a2", "pi:alpha")]));
+    await wal.save("pi:beta", {
+      turns: [turn("b1", "pi:beta")],
+      lastExtractionAt: null,
+      extractionCount: 0,
+      retainedTurns: [turn("r1", "pi:beta"), turn("r2", "pi:beta"), turn("r3", "pi:beta")],
+    });
+
+    // Any body decrypt on the peek path would trip the counter.
+    const counter = countingCrypto(plaintextCrypto);
+    const peek = BufferSessionWal.openReadOnly(stateDir, io, counter.crypto);
+    const counts = await peek.peekCounts();
+    assert.equal(counts.get("pi:alpha")?.turns, 2);
+    assert.equal(counts.get("pi:alpha")?.retainedTurns, 0);
+    assert.equal(counts.get("pi:beta")?.turns, 1);
+    assert.equal(counts.get("pi:beta")?.retainedTurns, 3);
+    assert.equal(counter.opens(), 0, "peekCounts must not decrypt any session body");
+  } finally {
+    cleanup();
+  }
+});
+
+test("peekCounts creates no database and returns empty when none exists", async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-peekc-"));
+  try {
+    const peek = BufferSessionWal.openReadOnly(stateDir, io, plaintextCrypto);
+    const counts = await peek.peekCounts();
+    assert.equal(counts.size, 0);
+    assert.equal(existsSync(path.join(stateDir, "buffer", "sessions.sqlite")), false);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("peekCounts honors claim tombstones like loadReadOnly does", async () => {
+  const { wal, cleanup } = newWal(plaintextCrypto);
+  try {
+    await wal.save("pi:claimed", entry([turn("c1", "pi:claimed")]));
+    await wal.save("pi:fresh", entry([turn("f1", "pi:fresh")]));
+    // Stale pre-claim row: tombstone claimed AFTER the row was written, so
+    // the row's updated_ms loses to claimedAt and the key stays hidden.
+    const outcome = await wal.claims.claimFromSessionFile("pi:claimed", lease());
+    assert.equal(outcome, "claimed");
+
+    const counts = await wal.peekCounts();
+    assert.equal(counts.has("pi:claimed"), false, "claimed stale row must stay hidden");
+    assert.equal(counts.get("pi:fresh")?.turns, 1);
+    await wal.claims.releaseLease("pi:claimed", "drain-1");
+  } finally {
+    cleanup();
+  }
+});
+
+test("peekCounts counts a post-claim rewrite (fresh row beats the tombstone)", async () => {
+  const { wal, cleanup } = newWal(plaintextCrypto);
+  try {
+    await wal.save("pi:cycle", entry([turn("old", "pi:cycle")]));
+    const outcome = await wal.claims.claimFromSessionFile("pi:cycle", lease());
+    assert.equal(outcome, "claimed");
+    // The drained save path writes a NEWER row under the same key before
+    // release; a peek inside that window must count the fresh turns the
+    // drain never saw. SAFETY: reaches the private row write to reproduce
+    // the drained-save window; save() itself would merge into the claim.
+    const priv: { putRow(key: string, entry: BufferEntryState): void } = wal as never;
+    await tick();
+    priv.putRow("pi:cycle", entry([turn("n1", "pi:cycle"), turn("n2", "pi:cycle"), turn("n3", "pi:cycle")]));
+
+    const counts = await wal.peekCounts();
+    assert.equal(counts.get("pi:cycle")?.turns, 3, "post-claim row is fresh work and must count");
+    await wal.claims.releaseLease("pi:cycle", "drain-1");
+  } finally {
+    cleanup();
+  }
+});
+
+test("peekCounts merges legacy session files the WAL has not folded in", async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-peekl-"));
+  try {
+    const wal = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    await wal.save("pi:row", entry([turn("r1", "pi:row")]));
+    // A file-mode writer's session never reached a WAL row.
+    const files = new BufferSessionFiles(stateDir, io);
+    await files.save("pi:file", entry([turn("f1", "pi:file"), turn("f2", "pi:file")]));
+
+    const peek = BufferSessionWal.openReadOnly(stateDir, io, plaintextCrypto);
+    const counts = await peek.peekCounts();
+    assert.equal(counts.get("pi:row")?.turns, 1);
+    assert.equal(counts.get("pi:file")?.turns, 2);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("pre-migration rows (no count columns) still count — decrypted once, then migrated by the next save", async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-migc-"));
+  try {
+    const bufferDir = path.join(stateDir, "buffer");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(bufferDir, { recursive: true });
+    // Build a pre-count-column sessions.db directly: the schema a 1.4.x
+    // writer left behind (key/updated_ms/rev/body, no count columns).
+    const db = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+    db.exec(`CREATE TABLE sessions (
+      key TEXT PRIMARY KEY, updated_ms INTEGER NOT NULL, rev INTEGER NOT NULL, body BLOB NOT NULL);
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+      CREATE TABLE wal_seq (seq INTEGER NOT NULL);
+      INSERT INTO wal_seq (seq) VALUES (1);`);
+    const sealed = plaintextCrypto.seal(
+      Buffer.from(JSON.stringify({
+        key: "pi:old",
+        turns: [turn("o1", "pi:old"), turn("o2", "pi:old"), turn("o3", "pi:old")],
+        lastExtractionAt: null,
+        extractionCount: 0,
+      }), "utf8"),
+      path.join(bufferDir, "sessions.sqlite", "s-old.json"),
+    );
+    db.prepare("INSERT INTO sessions (key, updated_ms, rev, body) VALUES (?, ?, ?, ?)").run("pi:old", Date.now(), 1, sealed);
+    db.close();
+
+    // Read-only peek on the old schema: the row has no count columns, so
+    // peekCounts decrypts just that body's blob to answer.
+    const counter = countingCrypto(plaintextCrypto);
+    const peek = BufferSessionWal.openReadOnly(stateDir, io, counter.crypto);
+    const counts = await peek.peekCounts();
+    assert.equal(counts.get("pi:old")?.turns, 3);
+    assert.equal(counter.opens(), 1, "unmigrated row decrypts once for its count");
+
+    // The next writer open adds the columns; a save then populates them and
+    // the row leaves the decrypt fallback forever.
+    const wal = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    // SAFETY: pragma("table_info") returns row objects whose `name` is the
+    // column name string; only `name` is read here.
+    const cols = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"), { readonly: true, fileMustExist: true })
+      .pragma("table_info(sessions)") as { name: string }[];
+    assert.ok(cols.some((c) => c.name === "turn_count"), "writer open must add the count columns");
+    await wal.save("pi:old", entry([turn("o4", "pi:old")]));
+    const counts2 = await peek.peekCounts();
+    assert.equal(counts2.get("pi:old")?.turns, 1);
+    assert.equal(counter.opens(), 1, "migrated row answers from metadata — no further decrypts");
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

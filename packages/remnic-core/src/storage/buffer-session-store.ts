@@ -24,6 +24,7 @@ import {
 import type { BufferDrainClaims, BufferSessionSaveOutcome } from "./buffer-drain-claims.js";
 import { BufferSessionFiles, type BufferFileIo } from "./buffer-session-files.js";
 import { BufferSessionWal, WAL_DB_NAME, type BufferSessionWalCrypto } from "./buffer-session-wal.js";
+import type { BufferEntryCounts } from "../buffer-turn-helpers.js";
 import type { BufferEntryState, BufferState } from "../types.js";
 
 export interface BufferSessionStore {
@@ -35,6 +36,10 @@ export interface BufferSessionStore {
   /** Read-only inspection (dry-run planning): never migrates, retires, or
    *  creates the WAL database. */
   loadReadOnly(): Promise<BufferState>;
+  /** Count-only read-only inspection for backlog polling: per-key pending
+   *  turn counts. The WAL backend answers without decrypting row bodies;
+   *  the file backend counts the parsed entries. */
+  peekCounts(): Promise<Map<string, BufferEntryCounts>>;
   reconcile(state: BufferState): Promise<void>;
   saveAdmissionIdempotency(state: BufferState): Promise<void>;
 }
