@@ -84,7 +84,9 @@ test("an atomic same-size same-mtime replacement re-reads a warmed cache", async
 
     const statePath = join(memoryDir, "state", "access-idempotency.json");
     const before = readFileSync(statePath, "utf8");
-    const pinnedMtimeMs = Math.floor(statSync(statePath).mtimeMs / 1000) * 1000;
+    // Exact mtime, not a floored second: the swap must keep mtime AND size
+    // identical so only dev/ino/ctime can explain the forced re-read.
+    const pinnedMtimeMs = statSync(statePath).mtimeMs;
     const replacement = before
       .replaceAll("hash-a", "hash-b")
       .replaceAll("aaaaaaaaaa", "bbbbbbbbbb");
