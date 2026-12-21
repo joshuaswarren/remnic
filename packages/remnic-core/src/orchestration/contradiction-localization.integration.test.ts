@@ -898,6 +898,9 @@ test("marginal contradiction verdicts accumulate through the CUSUM gate until su
       contradictionAutoResolve: true,
       contradictionLocalization: { anchorEnabled: false },
       contradictionMinConfidence: 0.4,
+      // The CUSUM gate is beta and ships default-off; this test exercises
+      // the gate, so opt it in explicitly.
+      contradictionCusum: { enabled: true },
     });
     // SAFETY: the fixture only needs the frontmatter and path fields the verdict path reads.
     const settled = {
