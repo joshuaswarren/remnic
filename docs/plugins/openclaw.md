@@ -455,10 +455,11 @@ on December 20, 2026:
 - `openclaw.compat.pluginApi` and `openclaw.install.minHostVersion` stay the
   single `>=2026.4.1` comparator — more permissive than the recalculated
   60-day window (October 21, 2026), so no floor raise is required.
-- The plugin SDK surface allow-list
-  (`openclaw-sdk-surface.expected.json`) is version-agnostic: registrar,
-  hook, and manifest-contract names are unchanged between `2026.6.11-beta.1`
-  and `2026.12.16`, so no adapter runtime change was required. The plugin
+- A version-pinned source fixture and regression test check the schema and
+  hooks against the `v2026.12.16` commit, including the host's split SDK type
+  modules. The adapter retains older registration methods as optional
+  compatibility surfaces; the current host no longer exports all of them.
+  The plugin
   declares `setup.requiresRuntime: false` and consumes the gateway model
   source, which is unaffected by OpenShell sandboxing; OpenAI-compatible
   local endpoints (oMLX) continue to work through the existing
