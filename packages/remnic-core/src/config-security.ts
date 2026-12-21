@@ -173,6 +173,7 @@ export function parseSecurityConfig(
   injectionScreenEnabled: boolean;
   injectionScreenProfile: InjectionScreenProfile;
   untrustedOrigins: string[];
+  untrustedOriginsAuthored: boolean;
 } {
   const memoryInjectionDefenseMode = resolveMemoryInjectionDefenseMode(
     cfg.memoryInjectionDefenseMode,
@@ -203,9 +204,9 @@ export function parseSecurityConfig(
   const injectionScreenProfile: InjectionScreenProfile =
     memoryInjectionDefenseMode === "custom" ? "default" : "hardened";
   const configuredOrigins = resolveUntrustedOrigins(cfg.untrustedOrigins, rawOperatorConfig);
+  const untrustedOriginsAuthored = hasExplicitUntrustedOrigins(cfg, rawOperatorConfig);
   const untrustedOrigins =
-    memoryInjectionDefenseMode !== "custom"
-      && !hasExplicitUntrustedOrigins(cfg, rawOperatorConfig)
+    memoryInjectionDefenseMode !== "custom" && !untrustedOriginsAuthored
       ? [...HARDENED_UNTRUSTED_ORIGINS]
       : configuredOrigins;
   return {
@@ -214,5 +215,6 @@ export function parseSecurityConfig(
     injectionScreenEnabled,
     injectionScreenProfile,
     untrustedOrigins,
+    untrustedOriginsAuthored,
   };
 }

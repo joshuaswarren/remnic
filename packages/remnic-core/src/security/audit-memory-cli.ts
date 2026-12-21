@@ -75,9 +75,17 @@ export function registerSecurityCommands(
       // SAFETY: commander invokes the action with the parsed options object
       // as args[0]; the declared option fields are validated before use below.
       const options = (args[0] ?? {}) as QuarantineUntrustedCliOptions;
+      // Forward the operator's origin list when they authored one (config key
+      // or REMNIC/ENGRAM_UNTRUSTED_ORIGINS), matching cmd-security.ts. Without
+      // an authored list the derived recall default would sweep legacy
+      // unknown rows and stop matching connector:* rows, so let the sweep use
+      // its own documented default set instead.
       const report = await sweepUntrustedSourceMemories({
         memoryDir: orchestrator.config.memoryDir,
         storage: orchestrator.storage,
+        untrustedOrigins: orchestrator.config.untrustedOriginsAuthored === true
+          ? orchestrator.config.untrustedOrigins
+          : undefined,
         includeUnknownOrigins: options.includeUnknown === true,
         write: options.write === true,
       });

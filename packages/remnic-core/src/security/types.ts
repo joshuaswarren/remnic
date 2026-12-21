@@ -17,6 +17,14 @@ export interface SecurityConfig {
   /** Screen-rule weighting: `custom` mode -> "default", named modes -> "hardened". */
   injectionScreenProfile: InjectionScreenProfile;
   untrustedOrigins: string[];
+  /**
+   * True when the operator authored the list (config key or REMNIC/ENGRAM
+   * untrustedOrigins env) rather than inheriting a derived default. The
+   * plugin CLI receives only the parsed config, so downstream surfaces
+   * (quarantine sweep) use this flag to avoid widening the derived recall
+   * default into `unknown` or dropping `connector:*`.
+   */
+  untrustedOriginsAuthored?: boolean;
 }
 
 export interface OriginMetadata {
