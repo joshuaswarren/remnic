@@ -237,6 +237,15 @@ export interface RecallInvocationOptions {
    */
   asOf?: string;
   /**
+   * Ingestion-rewind anchor.  When set, the orchestrator drops every
+   * memory whose `created` is after this timestamp — the corpus view a
+   * checkpoint-replay eval needs, independent of the `asOf` validity
+   * pin: a fact written after the anchor never surfaces even when its
+   * `valid_at` predates it.  ISO 8601 string; same boundary-validation
+   * contract as `asOf`.
+   */
+  asOfTs?: string;
+  /**
    * Issue #681 — when `true`, bypasses `graphTraversalConfidenceFloor`
    * and includes edges below the floor in graph traversal.  Useful for
    * diagnostic recall queries that need to surface results that would

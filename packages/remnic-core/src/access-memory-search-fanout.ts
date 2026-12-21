@@ -6,6 +6,7 @@ import { isNamespaceAllowed, tokenCapabilityStore } from "./access-token-capabil
 import type { NamespaceCatalog } from "./namespaces/catalog.js";
 import { log } from "./logger.js";
 import type { SearchDegradation, SearchExecutionOptions } from "./search/port.js";
+import { parseRewindTimestamp } from "./temporal-validity.js";
 import type { PluginConfig } from "./types.js";
 
 /**
@@ -447,6 +448,14 @@ export interface ScopedMemorySearchDeps {
     principal: string | undefined,
     collection: string | undefined,
   ): Promise<string[]>;
+  /** `as_of_ts` post-filter: true when the memory at `path` (in `namespace`,
+   * or the default store) was created at-or-before `anchorMs`. Drop — not
+   * admit — on unreadable/undated memories; fail-closed for replay evals. */
+  memoryCreatedOnOrBefore?(
+    memoryPath: string,
+    namespace: string | undefined,
+    anchorMs: number,
+  ): Promise<boolean>;
   searchAcrossNamespaces(params: {
     query: string;
     namespaces?: string[];
@@ -474,6 +483,7 @@ export async function memorySearchThroughScope(
     maxResults?: number;
     collection?: string;
     mode?: "search" | "hybrid" | "bm25" | "vector";
+    asOfTs?: string;
     principal?: string;
   },
 ): Promise<{
@@ -546,7 +556,31 @@ export async function memorySearchThroughScope(
         search: (p) => deps.searchAcrossNamespaces(p),
       }),
   });
-  const response = { query, results, count: results.length };
+  // `as_of_ts` ingestion rewind: validate at the boundary (rule 51), then
+  // drop every hit whose `created` postdates the anchor — post-filter so a
+  // replayed eval never sees post-anchor memories regardless of which
+  // backend produced the hit.
+  let asOfTsMs: number | undefined;
+  if (request.asOfTs !== undefined && request.asOfTs !== null) {
+    try {
+      asOfTsMs = parseRewindTimestamp(request.asOfTs);
+    } catch (error) {
+      throw new EngramAccessInputError(error instanceof Error ? error.message : String(error));
+    }
+  }
+  let filteredResults = results;
+  if (asOfTsMs !== undefined) {
+    if (!deps.memoryCreatedOnOrBefore) {
+      throw new EngramAccessInputError("as_of_ts requires a memory backend that reports creation time");
+    }
+    filteredResults = [];
+    for (const hit of results) {
+      if (await deps.memoryCreatedOnOrBefore(hit.path, hit.namespace, asOfTsMs)) {
+        filteredResults.push(hit);
+      }
+    }
+  }
+  const response = { query, results: filteredResults, count: filteredResults.length };
   if (scope !== "all") return response;
   return { ...response, scope, inventoryComplete };
 }

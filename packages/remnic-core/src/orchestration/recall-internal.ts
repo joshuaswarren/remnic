@@ -87,7 +87,7 @@ import { isDisagreementPrompt } from "../signal.js";
 import { buildTargetedFactRecallSection, shouldRecallTargetedFactEvidence } from "../targeted-fact-recall.js";
 import { queryTemporalTimelineAsync } from "../temporal-index.js";
 import { type TrustStageResultItem, projectTrustForXray } from "../trust-score-stage.js";
-import { isValidAsOf } from "../temporal-validity.js";
+import { createdAfterRewindAnchor, isValidAsOf, rewindAnchorMs } from "../temporal-validity.js";
 import { buildTemporalTimelineRecallSection, type TemporalTimelineRecallItem } from "../temporal-timeline-recall.js";
 import { searchTrustZoneRecords } from "../trust-zones.js";
 import type { IdentityInjectionMode, MemoryFile, QmdSearchResult, RecallPlanMode } from "../types.js";
@@ -152,11 +152,10 @@ export class RecallInternalCoordinator {
     // per CLAUDE.md rule 51; if a malformed value sneaks through here,
     // we treat it as "no historical pin" rather than throwing inside
     // recall — the upstream surfaces are the source of truth.
-    let asOfMs: number | undefined;
-    if (typeof options.asOf === "string" && options.asOf.length > 0) {
-      const parsed = Date.parse(options.asOf);
-      if (Number.isFinite(parsed)) asOfMs = parsed;
-    }
+    const asOfMs = rewindAnchorMs(options.asOf);
+    // `as_of_ts` ingestion rewind: same "no pin on malformed" contract —
+    // input surfaces reject bad values with structured errors (rule 51).
+    const asOfTsMs = rewindAnchorMs(options.asOfTs);
     const timings = foldQueueWaitTiming(options.queueWaitMs); // #1906 queue-wait phase
     // Phase-2 await timings (#1830): separate from `timings` so traces and the
     // eval shadow keep their payloads; folded into the recall-timings record only.
@@ -3253,6 +3252,7 @@ export class RecallInternalCoordinator {
               const memory = await storage.readMemoryByPath(event.path);
               if (!memory || !isActiveMemoryStatus(memory.frontmatter.status)) continue;
               if (!isValidAsOf(memory.frontmatter, asOfMs ?? Date.now())) continue;
+              if (createdAfterRewindAnchor(memory.frontmatter, asOfTsMs)) continue;
               timelineItems.push({
                 memory,
                 eventAt: event.eventAt,
@@ -3818,7 +3818,7 @@ export class RecallInternalCoordinator {
             recallNamespaces,
             retrievalQuery,
             qmdBoostInput.memoryByPath,
-            { asOfMs, stateViewActive, requestingConnector: options.sourceConnector },
+            { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector },
           ),
         qmdBoostInput.results,
       );
@@ -4060,7 +4060,7 @@ export class RecallInternalCoordinator {
               recallNamespaces,
               retrievalQuery,
               undefined,
-              { asOfMs, stateViewActive, requestingConnector: options.sourceConnector },
+              { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector },
             );
             xrayBranchPoolSize.hot_embedding = Math.max(
               xrayBranchPoolSize.hot_embedding,
@@ -4278,7 +4278,7 @@ export class RecallInternalCoordinator {
               recallNamespaces,
               retrievalQuery,
               undefined,
-              { asOfMs, stateViewActive, requestingConnector: options.sourceConnector },
+              { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector },
             );
             // MMR runs on the pre-truncation pool (see the hot-embedding branch).
             xrayBranchPoolSize.hot_embedding = Math.max(
@@ -4381,7 +4381,7 @@ export class RecallInternalCoordinator {
         );
         if (memories.length > 0) {
           const activeMemories = filterRecentScanMemories(memories, {
-            stateViewActive, asOfMs,
+            stateViewActive, asOfMs, asOfTsMs,
             namespaceOf: (p) => this.deps.namespaceFromPath(p),
             isExcluded: (p) => isGenericRecallExcludedPath(p, this.deps.config),
             supersessionOptions: {
@@ -4481,7 +4481,7 @@ export class RecallInternalCoordinator {
                     recallNamespaces,
                     retrievalQuery,
                     preloadedMap,
-                    { asOfMs, stateViewActive, requestingConnector: options.sourceConnector },
+                    { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector },
                   )
                 ).sort((a, b) => b.score - a.score);
                 // MMR runs on the pre-truncation pool so diverse candidates just

@@ -32,6 +32,7 @@ export function recallFastPathTokenCapabilitiesKey(): string {
 export type RecallTransportEnvelopeOverlays = {
   disclosure?: RecallDisclosure;
   asOf?: string;
+  asOfTs?: string;
   tags?: string[];
   tagMatch?: RecallRequest["tagMatch"];
   includeLowConfidence: boolean;
@@ -46,6 +47,7 @@ export function buildRecallTransportEnvelope(
   const recallEnvelope: RecallRequest = { ...body, namespace };
   if (overlays.disclosure !== undefined) recallEnvelope.disclosure = overlays.disclosure;
   if (overlays.asOf !== undefined) recallEnvelope.asOf = overlays.asOf;
+  if (overlays.asOfTs !== undefined) recallEnvelope.asOfTs = overlays.asOfTs;
   if (overlays.tags !== undefined) recallEnvelope.tags = overlays.tags;
   if (overlays.tagMatch !== undefined) recallEnvelope.tagMatch = overlays.tagMatch;
   if (overlays.includeLowConfidence) recallEnvelope.includeLowConfidence = true;

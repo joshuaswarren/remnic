@@ -14,6 +14,7 @@
 import { createHash } from "node:crypto";
 import * as nodePath from "node:path";
 import { AccessAuditAdapter, type AccessAuditResult } from "./access-audit.js";
+import { validateTemporalPinField } from "./access-temporal-pins.js";
 import { throwIfAborted } from "./abort-error.js";
 import { resolveNamespaceCapabilities, resolveRecallAuxiliaryCapabilities } from "./capabilities.js";
 import { resolveCodingNamespaceOverlay } from "./coding/coding-namespace.js";
@@ -814,25 +815,12 @@ export class AccessRecallSurface {
       this.deps.budget.gc();
     }
     const topK = Number.isFinite(request.topK) ? Math.max(0, Math.floor(request.topK ?? 0)) : undefined;
-    // Issue #680 — historical recall pin.  Validate at the input boundary so
-    // a malformed `asOf` is rejected with a structured 400 instead of
+    // Issue #680 historical pin + `as_of_ts` rewind — validate at the input
+    // boundary so a malformed value gets a structured 400 instead of
     // silently flooring at NaN inside the orchestrator (rule 51, gotcha #51).
-    // Empty / undefined is fine — means "no pin".
-    let asOf: string | undefined;
-    if (request.asOf !== undefined && request.asOf !== null) {
-      if (typeof request.asOf !== "string" || request.asOf.trim().length === 0) {
-        throw new EngramAccessInputError(
-          "asOf must be a non-empty ISO 8601 timestamp string",
-        );
-      }
-      const parsed = Date.parse(request.asOf);
-      if (!Number.isFinite(parsed)) {
-        throw new EngramAccessInputError(
-          `asOf must be a parseable ISO 8601 timestamp (got: "${request.asOf}")`,
-        );
-      }
-      asOf = request.asOf;
-    }
+    // Empty / undefined / null is fine — means "no pin".
+    const asOf = validateTemporalPinField(request.asOf, "asOf");
+    const asOfTs = validateTemporalPinField(request.asOfTs, "asOfTs");
     let contextComposition: RecallContextComposition | undefined;
     let renderedMemories: RenderedRecallMemories | undefined;
     let snapshot: LastRecallSnapshot | null = null;
@@ -854,6 +842,7 @@ export class AccessRecallSurface {
         ? { queueWaitMs: request.queueWaitMs }
         : {}),
     };
+    if (asOfTs !== undefined) recallOptions.asOfTs = asOfTs;
     if (request.searchOptions) recallOptions.searchOptions = request.searchOptions;
     // Assigned only when opted in, preserving the exact options shape for
     // default and disabled paths. Hook-pinned implicit auto recalls are

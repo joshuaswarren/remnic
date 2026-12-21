@@ -10,6 +10,7 @@ import { isChangeOrientedQuery, stateViewKey } from "./recall-state-view.js";
  * ids across namespace fanout never cross-anchor.
  */
 import { shouldFilterSupersededFromRecall } from "./temporal-supersession.js";
+import { createdAfterRewindAnchor } from "./temporal-validity.js";
 import type { MemoryFile } from "./types.js";
 
 export interface StateViewAnchorFrontmatter {
@@ -119,6 +120,8 @@ export function admitStateViewRecentMemories(
 export interface RecentScanMemoryFilterDeps extends StateViewRecentAdmissionDeps {
   stateViewActive: boolean;
   asOfMs: number | undefined;
+  /** Ingestion rewind anchor (epoch ms); drops memories created after it. */
+  asOfTsMs?: number;
 }
 
 /**
@@ -143,7 +146,11 @@ export function filterRecentScanMemories(
   const asOfActive = typeof deps.asOfMs === "number" && Number.isFinite(deps.asOfMs);
   const stateViewAnchors =
     deps.stateViewActive && !asOfActive ? admitStateViewRecentMemories(memories, deps) : null;
+  const asOfTsMs = deps.asOfTsMs;
   return memories.filter((m) => {
+    // Ingestion rewind (as_of_ts): a memory created after the anchor can
+    // never belong to a replayed corpus view, whatever its status.
+    if (createdAfterRewindAnchor(m.frontmatter, asOfTsMs)) return false;
     if (deps.isExcluded(m.path)) return false;
     const status = m.frontmatter.status;
     if (!status || status === "active") return true;

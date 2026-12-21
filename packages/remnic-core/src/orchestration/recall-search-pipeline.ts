@@ -48,7 +48,7 @@ import {
   type ArtifactRecallOptions,
 } from "./recall-search-prefilter.js";
 import { shouldFilterSupersededFromRecall } from "../temporal-supersession.js";
-import { isValidAsOf, isValidityExpiredNow } from "../temporal-validity.js";
+import { createdAfterRewindAnchor, isValidAsOf, isValidityExpiredNow, type TemporalRecallPins } from "../temporal-validity.js";
 import { StateViewAnchorTracker, stateViewPacketActive } from "../recall-state-view-anchors.js";
 import type { TrustStageResultItem } from "../trust-score-stage.js";
 import type { MemoryFile, PluginConfig, QmdSearchResult, RecallPlanMode } from "../types.js";
@@ -99,7 +99,7 @@ export interface RecallSearchPipelineDeps {
     _recallNamespaces: string[],
     prompt?: string,
     preloadedMemoryMap?: Map<string, MemoryFile>,
-    options?: {
+    options?: TemporalRecallPins & {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
       /**
@@ -109,7 +109,6 @@ export interface RecallSearchPipelineDeps {
        * responsible for parsing/validating the user-supplied ISO
        * string at the input boundary (CLI / HTTP / MCP).
        */
-      asOfMs?: number;
       /** #1952 state-view admission — see filterSearchResultsByRecallSafety. */
       stateViewActive?: boolean;
       requestingConnector?: string;
@@ -163,10 +162,9 @@ export interface RecallSearchPipelineDeps {
   filterSearchResultsByRecallSafety(
     results: QmdSearchResult[],
     memoryByPath: Map<string, MemoryFile>,
-    options?: {
+    options?: TemporalRecallPins & {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
-      asOfMs?: number;
       blockedPaths?: Set<string>;
       requestingConnector?: string;
     },
@@ -174,10 +172,9 @@ export interface RecallSearchPipelineDeps {
   filterSearchResultsForRecall(
     results: QmdSearchResult[],
     preloadedMemoryMap?: Map<string, MemoryFile>,
-    options?: {
+    options?: TemporalRecallPins & {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
-      asOfMs?: number;
       deadlineAtMs?: number | null;
       abortSignal?: AbortSignal;
       dropUnresolved?: boolean;
@@ -567,7 +564,7 @@ export class RecallSearchPipelineCoordinator {
     return searchQueryAwareFallbackHelper(this.deps, prompt, limit, queryAwarePrefilter, abortSignal);
   }
 
-  async applyColdFallbackPipeline(options: {
+  async applyColdFallbackPipeline(options: TemporalRecallPins & {
     prompt: string;
     recallNamespaces: string[];
     recallResultLimit: number;
@@ -586,7 +583,6 @@ export class RecallSearchPipelineCoordinator {
     /** Backend degradation observer — cold-tier QMD must report like hot (#1536). */
     onDegradation?: (degradation: SearchDegradation) => void;
     /** Issue #680 — historical recall point in ms-since-epoch. */
-    asOfMs?: number;
     requestingConnector?: string;
     /**
      * Optional out-parameter that receives the pre-MMR / pre-truncation
@@ -842,7 +838,7 @@ export class RecallSearchPipelineCoordinator {
       undefined,
       {
         allowLifecycleFiltered: true,
-        asOfMs: options.asOfMs,
+        asOfMs: options.asOfMs, asOfTsMs: options.asOfTsMs,
         deadlineAtMs: options.deadlineAtMs,
         abortSignal: options.abortSignal,
         dropUnresolved: true,
@@ -868,7 +864,7 @@ export class RecallSearchPipelineCoordinator {
                 boostInput.memoryByPath,
                 {
                   allowLifecycleFiltered: true,
-                  asOfMs: options.asOfMs,
+                  asOfMs: options.asOfMs, asOfTsMs: options.asOfTsMs,
                   stateViewActive: options.stateViewActive,
                   requestingConnector: options.requestingConnector,
                 },
@@ -887,7 +883,7 @@ export class RecallSearchPipelineCoordinator {
               boostInput.memoryByPath,
               {
                 allowLifecycleFiltered: true,
-                asOfMs: options.asOfMs,
+                asOfMs: options.asOfMs, asOfTsMs: options.asOfTsMs,
                 stateViewActive: options.stateViewActive,
                 requestingConnector: options.requestingConnector,
               },
@@ -1116,10 +1112,9 @@ export class RecallSearchPipelineCoordinator {
   filterSearchResultsByRecallSafety(
     results: QmdSearchResult[],
     memoryByPath: Map<string, MemoryFile>,
-    options?: {
+    options?: TemporalRecallPins & {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
-      asOfMs?: number;
       blockedPaths?: Set<string>;
       requestingConnector?: string;
       /**
@@ -1240,6 +1235,12 @@ export class RecallSearchPipelineCoordinator {
         // running supersession filtering before the as_of check would
         // drop it and break the worked example in docs/temporal-recall.md
         // (codex P1 / cursor High on PR #713).
+        // Ingestion rewind (as_of_ts): independent of the asOf validity pin —
+        // post-anchor writes never enter a replayed corpus view.
+        if (createdAfterRewindAnchor(memory.frontmatter, options?.asOfTsMs)) {
+          temporalSupersededFilteredCount += 1;
+          continue;
+        }
         const asOfActive =
           typeof options?.asOfMs === "number" && Number.isFinite(options.asOfMs);
         if (asOfActive) {
@@ -1408,10 +1409,9 @@ export class RecallSearchPipelineCoordinator {
   async filterSearchResultsForRecall(
     results: QmdSearchResult[],
     preloadedMemoryMap?: Map<string, MemoryFile>,
-    options?: {
+    options?: TemporalRecallPins & {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
-      asOfMs?: number;
       deadlineAtMs?: number | null;
       abortSignal?: AbortSignal;
       dropUnresolved?: boolean;
@@ -1470,7 +1470,7 @@ export class RecallSearchPipelineCoordinator {
     _recallNamespaces: string[],
     prompt?: string,
     preloadedMemoryMap?: Map<string, MemoryFile>,
-    options?: {
+    options?: TemporalRecallPins & {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
       /**
@@ -1480,7 +1480,6 @@ export class RecallSearchPipelineCoordinator {
        * responsible for parsing/validating the user-supplied ISO
        * string at the input boundary (CLI / HTTP / MCP).
        */
-      asOfMs?: number;
       /** #1952 state-view admission — flows into filterSearchResultsForRecall. */
       stateViewActive?: boolean;
       requestingConnector?: string;

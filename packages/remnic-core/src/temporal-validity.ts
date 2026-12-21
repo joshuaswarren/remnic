@@ -166,6 +166,86 @@ const AS_OF_ISO_INSTANT =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 
 /**
+ * Ingestion-rewind filter (`as_of_ts`).
+ *
+ * Returns `true` when the memory's `created` timestamp is at-or-before
+ * `anchorMs` — the corpus view a checkpoint-replay eval must see: nothing
+ * written after the frozen anchor may surface, regardless of its validity
+ * interval. This complements `isValidAsOf`: a fact backdated with
+ * `valid_at < anchor` but only written later would pass the historical pin
+ * and must still be dropped here.
+ *
+ * Unparseable `created` drops the memory (conservative): a replay filter
+ * that keeps records it cannot date would leak exactly what it exists to
+ * exclude.
+ */
+export function isCreatedOnOrBefore(
+  fm: Pick<MemoryFrontmatter, "created">,
+  anchorMs: number,
+): boolean {
+  if (!Number.isFinite(anchorMs)) return true;
+  const createdMs = Date.parse(fm.created);
+  if (!Number.isFinite(createdMs)) return false;
+  return createdMs <= anchorMs;
+}
+
+/** Temporal pins shared by recall filter bags: `asOfMs` is the #680 validity
+ * instant; `asOfTsMs` is the as_of_ts creation-time rewind anchor. */
+export interface TemporalRecallPins {
+  asOfMs?: number;
+  asOfTsMs?: number;
+}
+
+/**
+ * Drop-check used inside candidate loops: true when the rewind anchor is
+ * active (finite) and the memory was created after it.  A missing or
+ * non-finite anchor means "no rewind" — every candidate passes.
+ */
+export function createdAfterRewindAnchor(
+  fm: Pick<MemoryFrontmatter, "created">,
+  anchorMs: number | undefined,
+): boolean {
+  return (
+    anchorMs !== undefined &&
+    Number.isFinite(anchorMs) &&
+    !isCreatedOnOrBefore(fm, anchorMs)
+  );
+}
+
+/**
+ * Lenient in-pipeline form of `parseRewindTimestamp`: input surfaces reject
+ * malformed values with structured errors, so an unparseable or absent value
+ * here means "no rewind" rather than a throw (rule 51 two-layer contract).
+ */
+export function rewindAnchorMs(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.length === 0) return undefined;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/**
+ * Parse and validate an `as_of_ts` rewind anchor supplied at an input
+ * boundary (CLI flag, HTTP query param, MCP field).  Returns parsed
+ * milliseconds on success; throws a `RangeError` with a helpful message
+ * on malformed input — same contract as `parseAsOfTimestamp`, named for
+ * the rewind knob (rule 51).
+ */
+export function parseRewindTimestamp(raw: string | null | undefined): number {
+  if (raw === undefined || raw === null || raw.trim().length === 0) {
+    throw new RangeError(
+      `as_of_ts must be a non-empty ISO 8601 timestamp string (got: ${JSON.stringify(raw) ?? "undefined"})`,
+    );
+  }
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) {
+    throw new RangeError(
+      `as_of_ts must be a parseable ISO 8601 timestamp (got: "${raw}")`,
+    );
+  }
+  return ms;
+}
+
+/**
  * Parse and validate an `as_of` value supplied at an input boundary
  * (CLI flag, HTTP query param, MCP field).  Returns parsed milliseconds
  * on success; throws a `RangeError` with a helpful message on malformed
