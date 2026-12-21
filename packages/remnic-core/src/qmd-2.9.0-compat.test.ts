@@ -40,13 +40,14 @@ test("qmd 2.9.0 compat: crashed embed child releases the lock and the retry reco
   // embed, as upstream 2.9.0 does, recovers the stale lock and exits clean.
   const qmd = writeFakeQmd(
     dir,
-    `if [ "$1" = "embed" ]; then
-  if [ -f "${dir}/embed.lock" ]; then
-    echo "recovered stale embed lock" >> "${dir}/invocations.log"
-    rm -f "${dir}/embed.lock"
+    `qmd_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "$1" = "embed" ]; then
+  if [ -f "$qmd_dir/embed.lock" ]; then
+    echo "recovered stale embed lock" >> "$qmd_dir/invocations.log"
+    rm -f "$qmd_dir/embed.lock"
     exit 0
   fi
-  touch "${dir}/embed.lock"
+  touch "$qmd_dir/embed.lock"
   kill -9 $$
 fi
 exit 0`
@@ -71,10 +72,11 @@ test("qmd 2.9.0 compat: embed blocked by a held lock retries instead of parking 
   // BUSY signature); the retry sees it released and succeeds.
   const qmd = writeFakeQmd(
     dir,
-    `if [ "$1" = "embed" ]; then
-  n=$(cat "${dir}/attempts" 2>/dev/null || echo 0)
+    `qmd_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "$1" = "embed" ]; then
+  n=$(cat "$qmd_dir/attempts" 2>/dev/null || echo 0)
   n=$((n + 1))
-  echo "$n" > "${dir}/attempts"
+  echo "$n" > "$qmd_dir/attempts"
   if [ "$n" -lt 2 ]; then
     echo "Error: database is locked" >&2
     exit 1
@@ -98,8 +100,9 @@ test("qmd 2.9.0 compat: idle-unload reload latency inside the embed budget still
   // success, not a crash or a timeout.
   const qmd = writeFakeQmd(
     dir,
-    `if [ "$1" = "embed" ]; then
-  echo "reloading model after idle unload" >> "${dir}/invocations.log"
+    `qmd_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "$1" = "embed" ]; then
+  echo "reloading model after idle unload" >> "$qmd_dir/invocations.log"
   sleep 1
   exit 0
 fi
