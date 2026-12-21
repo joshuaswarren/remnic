@@ -811,6 +811,9 @@ function setProactiveSectionCache(key: string, entry: CachedProactiveSection): v
 
 function proactiveSectionCacheKey(options: MaybeBuildProactiveSignalsOptions): string {
   const caps = resolveCreationMemoryCapabilities(options.config);
+  // Cache keys use the caller's dir strings verbatim: storage doubles in
+  // tests can leave `dir` unset, and a key only needs to distinguish
+  // contexts — spelling variants of one dir merely occupy separate slots.
   const normalizeSources = (
     sources: ReadonlyArray<{
       dir: string;
@@ -823,7 +826,7 @@ function proactiveSectionCacheKey(options: MaybeBuildProactiveSignalsOptions): s
   ): unknown[] =>
     sources
       .map((s) => [
-        path.resolve(s.dir),
+        s.dir ?? null,
         s.corpusVersion ?? null,
         s.cacheKeyId ?? null,
         s.hotCacheEnabled ?? null,
@@ -832,7 +835,7 @@ function proactiveSectionCacheKey(options: MaybeBuildProactiveSignalsOptions): s
       ])
       .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
   return JSON.stringify({
-    dir: path.resolve(options.memoryDir),
+    dir: options.memoryDir ?? null,
     dirs: options.memoryDirs ? normalizeSources(options.memoryDirs.map((dir) => ({ dir }))) : null,
     sources: options.memoryDirSources ? normalizeSources(options.memoryDirSources) : null,
     corpusVersion: options.corpusVersion ?? null,
