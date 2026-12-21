@@ -25,7 +25,7 @@ import { log } from "./logger.js";
 import { createMemorySnapshot, loadTimeStamps } from "./memory-snapshot.js";
 import { assertMemoryFrontmatterId, warnProjectionFallback } from "./storage-guards.js";
 import { createTombstoneMigrationSourceContents } from "./storage/tombstone-migration-sources.js";
-import { MemoryReadStore, clearQuestionsCacheAndRefreshes, invalidateQuestionsCacheEntry, readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./storage/memory-read-store.js";
+import { MemoryReadStore, applyQuestionRecordToIndex, clearQuestionsCacheAndRefreshes, invalidateQuestionsCacheEntry, removeQuestionRecordFromIndex, readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./storage/memory-read-store.js";
 import { runCommittedInvalidation } from "./storage/committed-invalidation.js";
 import { renderProfileWithLastUpdated, stripOkfProfileFrontmatter, withOkfProfileFrontmatter } from "./storage/profile-header.js";
 import { appendToProfileSerialized, commitConsolidatedProfileSerialized, type ProfileMutationPorts } from "./storage/profile-mutation.js";
@@ -6080,36 +6080,28 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     await mkdir(this.questionsDir, { recursive: true });
 
     const id = this.generateId("q");
-    const frontmatter: Record<string, unknown> = {
-      id,
-      created: new Date().toISOString(),
-      priority,
-      resolved: false,
+    const created = new Date().toISOString();
+    const frontmatter = {
+      id, created, priority, resolved: false,
       ...(this.okfConformanceEnabled() ? { type: OKF_QUESTION_TYPE } : {}),
     };
-
-    const content = `---\n${Object.entries(frontmatter)
-      .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
-      .join("\n")}\n---\n\n${question}\n\n**Context:** ${context}\n`;
+    const content = `---\n${Object.entries(frontmatter).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("\n")}\n---\n\n${question}\n\n**Context:** ${context}\n`;
 
     const filePath = path.join(this.questionsDir, `${id}.md`);
     await this.writeStorageSecureFile(filePath, content);
 
     log.debug(`wrote question ${id} to ${filePath}`);
+    // Write-through: index the parsed bytes (scan-identical normalization);
+    // the post-write stat absorbs our own bump into the mtime fence.
+    const indexRecord = this.parseQuestionFile(content, filePath);
+    const dirStat = await stat(this.questionsDir).catch(() => null);
+    if (indexRecord) applyQuestionRecordToIndex(StorageManager.questionsCache, this.questionsDir, indexRecord, dirStat?.mtimeMs);
     this.invalidateQuestionsCache();
     return id;
   }
 
   async readQuestions(opts?: { unresolvedOnly?: boolean; deadlineMs?: number; onDegraded?: () => void }): Promise<
-    Array<{
-      id: string;
-      question: string;
-      context: string;
-      priority: number;
-      resolved: boolean;
-      created: string;
-      filePath: string;
-    }>
+    Array<{ id: string; question: string; context: string; priority: number; resolved: boolean; created: string; filePath: string }>
   > {
     return this.memoryReadStore.readQuestions(opts);
   }
@@ -6117,6 +6109,11 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   /** Invalidate the questions cache (call after writing a question). */
   invalidateQuestionsCache(): void {
     invalidateQuestionsCacheEntry(StorageManager.questionsCache, this.questionsDir);
+  }
+
+  /** Write-through for archive: drop one file's index record (sweep hook). */
+  removeQuestionFromIndex(filePath: string, dirMtimeMs?: number): void {
+    removeQuestionRecordFromIndex(StorageManager.questionsCache, this.questionsDir, path.basename(filePath), dirMtimeMs);
   }
 
   private parseQuestionFile(raw: string, filePath: string) {
@@ -6128,10 +6125,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const q = questions.find((q) => q.id === id);
     if (!q) return false;
 
-    let raw = await this.readStorageSecureFile(q.filePath);
-    raw = raw.replace(/resolved: false/, "resolved: true");
-    raw = raw.replace(/---\n\n/, `resolvedAt: "${new Date().toISOString()}"\n---\n\n`);
+    const raw = (await this.readStorageSecureFile(q.filePath)).replace(/resolved: false/, "resolved: true").replace(/---\n\n/, `resolvedAt: "${new Date().toISOString()}"\n---\n\n`);
     await this.writeStorageSecureFile(q.filePath, raw);
+    // Write-through: index the parsed updated file, not the stale cached record.
+    const resolvedRecord = this.parseQuestionFile(raw, q.filePath);
+    const resolveDirStat = await stat(this.questionsDir).catch(() => null);
+    if (resolvedRecord) applyQuestionRecordToIndex(StorageManager.questionsCache, this.questionsDir, { ...resolvedRecord, resolved: true }, resolveDirStat?.mtimeMs);
     this.invalidateQuestionsCache();
     log.debug(`resolved question ${id}`);
     return true;

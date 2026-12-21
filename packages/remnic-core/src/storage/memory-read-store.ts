@@ -83,8 +83,79 @@ export function clearQuestionsRefreshes(): void {
 
 type QuestionsCacheEntry = { questions: QuestionRecord[]; loadedAt: number };
 
+/** The in-memory open-questions index for one directory. `records` holds the
+ * full parsed set (including resolved rows) exactly as `readQuestions`
+ * serves it; `dirMtimeMs` is the questions/ directory mtime observed when
+ * the index was built or last verified, so the hot path can skip the
+ * directory walk with a single stat(). `records` is only ever replaced by a full
+ * scan or updated through {@link applyQuestionRecordToIndex} on a write. */
+type OpenQuestionsIndex = {
+  records: Map<string, QuestionRecord>;
+  /** Sorted view of `records`, rebuilt only on write-through. */
+  sorted: QuestionRecord[];
+  dirMtimeMs: number;
+  /** Full-scan completion time. The mtime fence cannot see in-place edits
+   * (an external `resolved:` flip rewrites a file without touching the
+   * directory), so index serves are bounded by QUESTIONS_CACHE_TTL_MS —
+   * past it, reads fall through to the legacy stale-serve path whose
+   * refresh re-reads every file and republishes the index. Write-through
+   * does not extend this: only a full scan resets the staleness bound. */
+  loadedAtMs: number;
+};
+
+const openQuestionsIndexes = new Map<string, OpenQuestionsIndex>();
+
+function rebuildIndexSorted(index: OpenQuestionsIndex): void {
+  index.sorted = [...index.records.values()].sort((a, b) => b.priority - a.priority);
+}
+
+/** Replace one record in the index (write-through for create/update/resolve).
+ *  The record is keyed by its filePath's basename; a record with a different
+ *  resolved state is re-inserted, so a resolve flips the open set without a
+ *  re-scan. `dirMtimeMs` should be the questions/ dir mtime stat-verified
+ *  AFTER the write landed: the write's own rename/move bump is then absorbed
+ *  into the fence so the next read serves the index instead of rescanning,
+ *  while external writes landing after the stat still trip it. */
+export function applyQuestionRecordToIndex(
+  cache: Map<string, QuestionsCacheEntry>,
+  dir: string,
+  record: QuestionRecord,
+  dirMtimeMs?: number,
+): void {
+  const index = openQuestionsIndexes.get(dir);
+  if (!index) return; // No index built yet; the next scan picks the write up.
+  index.records.set(path.basename(record.filePath), record);
+  rebuildIndexSorted(index);
+  if (dirMtimeMs !== undefined) index.dirMtimeMs = Math.max(index.dirMtimeMs, dirMtimeMs);
+  // Drop the legacy completed-entry snapshot so it cannot serve pre-write
+  // state alongside the index, and retire any in-flight scan so it cannot
+  // publish a pre-write snapshot over the updated index.
+  cache.delete(dir);
+  retireQuestionsRefresh(dir);
+}
+
+/** Remove one record from the index by filename (write-through for
+ *  archive/retire, where the file leaves questions/ entirely). `dirMtimeMs`
+ *  is the post-move stat-verified dir mtime — same fence absorption as
+ *  applyQuestionRecordToIndex. */
+export function removeQuestionRecordFromIndex(
+  cache: Map<string, QuestionsCacheEntry>,
+  dir: string,
+  fileName: string,
+  dirMtimeMs?: number,
+): void {
+  const index = openQuestionsIndexes.get(dir);
+  if (!index) return;
+  if (!index.records.delete(fileName)) return;
+  rebuildIndexSorted(index);
+  if (dirMtimeMs !== undefined) index.dirMtimeMs = Math.max(index.dirMtimeMs, dirMtimeMs);
+  cache.delete(dir);
+  retireQuestionsRefresh(dir);
+}
+
 /** Drop one directory's completed questions entry and retire its scan —
- * the whole invalidation writeQuestion/resolveQuestion need. */
+ * the whole invalidation writeQuestion/resolveQuestion need. The in-memory
+ * index is kept: it is refreshed on the next stat-verified read. */
 export function invalidateQuestionsCacheEntry(
   questionsCache: Map<string, QuestionsCacheEntry>,
   dir: string,
@@ -100,6 +171,7 @@ export function clearQuestionsCacheAndRefreshes(
 ): void {
   clearQuestionsRefreshes();
   questionsCache.clear();
+  openQuestionsIndexes.clear();
 }
 
 export interface MemoryReadStoreDeps {
@@ -851,6 +923,38 @@ export class MemoryReadStore {
     const cls = this.deps.storageManagerClass;
     const filter = (all: QuestionRecord[]) =>
       opts?.unresolvedOnly ? all.filter((q) => !q.resolved) : all;
+    // Hot path: a warm index is served from memory after one stat(). The
+    // directory mtime is the fence for external creates/deletes/renames —
+    // in-process writes already updated the index write-through. On a
+    // mtime change, serve the last index while a fresh single-flight scan
+    // repopulates it, so recall never blocks on the directory walk. The
+    // serve is TTL-bounded: in-place external edits move no dir mtime, so
+    // an expired index falls through to the legacy path, whose refresh
+    // re-reads every file and republishes the index.
+    const index = openQuestionsIndexes.get(cacheKey);
+    if (index && Date.now() - index.loadedAtMs < cls.QUESTIONS_CACHE_TTL_MS) {
+      try {
+        const dirStat = await stat(this.deps.questionsDir);
+        if (dirStat.mtimeMs <= index.dirMtimeMs) {
+          return filter(index.sorted);
+        }
+        void this.questionsRefresh(cacheKey).catch(() => {});
+        return filter(index.sorted);
+      } catch {
+        // Dir doesn't exist — the index is stale; fall through to a scan.
+      }
+    }
+
+    // Post-TTL stale-serve from the index: write-through deletes the
+    // legacy questionsCache entry, so an aged index must not fall
+    // through to the blocking cold scan — serve it while a fresh
+    // single-flight scan repopulates, bounded by the same stale-serve
+    // max age as the legacy cache.
+    if (index && Date.now() - index.loadedAtMs < QUESTIONS_STALE_SERVE_MAX_MS) {
+      void this.questionsRefresh(cacheKey).catch(() => {});
+      return filter(index.sorted);
+    }
+
     const cached = cls.questionsCache.get(cacheKey);
     if (cached && Date.now() - cached.loadedAt < cls.QUESTIONS_CACHE_TTL_MS) {
       // Check dir mtime for cross-process invalidation — if another process
@@ -924,15 +1028,39 @@ export class MemoryReadStore {
     if (inflight) return inflight;
     const scanStartMs = Date.now();
     const generation = questionsRefreshGenerations.get(cacheKey) ?? 0;
-    const scan = this.scanQuestions()
-      .then((sorted) => {
+    // Capture the directory mtime BEFORE the scan starts: a write landing
+    // mid-scan advances dirStat.mtimeMs past the fence, so the next read
+    // notices the stale index instead of serving a set the write never
+    // landed in. Stat after the scan would mask that write behind a
+    // post-scan mtime stamped into the index.
+    const preScanStat = stat(this.deps.questionsDir).catch(() => null);
+    const scan = Promise.all([this.scanQuestions(), preScanStat])
+      .then(([sorted, dirStat]) => {
         // loadedAt is the scan START, not completion: a question written or
         // resolved while the scan ran bumps the directory mtime past it, so
         // the next read notices the stale entry instead of serving a set the
         // write never landed in. A generation bump means the cache was
         // invalidated mid-scan — drop this pre-write snapshot entirely.
+        // No await inside this publish block: the generation check and
+        // the index write are atomic, so a write-through during the
+        // scan (which bumps the generation) cannot be overwritten by
+        // this pre-write snapshot.
         if ((questionsRefreshGenerations.get(cacheKey) ?? 0) === generation) {
           this.deps.storageManagerClass.questionsCache.set(cacheKey, { questions: sorted, loadedAt: scanStartMs });
+          // Warm the in-memory index from this scan so later reads skip the
+          // directory walk; the pre-scan dir mtime is the fence the hot
+          // path re-checks. If the dir vanished before the scan, keep the
+          // last index.
+          if (dirStat !== null) {
+            const records = new Map<string, QuestionRecord>();
+            for (const record of sorted) records.set(path.basename(record.filePath), record);
+            openQuestionsIndexes.set(cacheKey, {
+              records,
+              sorted,
+              dirMtimeMs: dirStat.mtimeMs,
+              loadedAtMs: Date.now(),
+            });
+          }
         }
         return sorted;
       })

@@ -15,7 +15,7 @@
  * Planning is pure (`planQuestionLifecycle`); `sweepQuestions` applies a plan.
  */
 
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { QuestionLifecycleConfig } from "./questions-lifecycle-config.js";
@@ -191,6 +191,15 @@ export interface QuestionStore {
   readQuestions(opts?: { unresolvedOnly?: boolean }): Promise<LifecycleQuestion[]>;
   invalidateQuestionsCache(): void;
   /**
+   * Write-through for archive: called after a file is moved to
+   * `questions/archive/` so the in-memory open-questions index drops the
+   * record without a directory re-scan. `dirMtimeMs` is the post-move
+   * stat-verified questions/ dir mtime so the index's external-write
+   * fence absorbs this process's own bump. Optional: stores without an
+   * index keep the existing invalidateQuestionsCache() behavior.
+   */
+  removeQuestionFromIndex?(filePath: string, dirMtimeMs?: number): void;
+  /**
    * Secure-file IO used for the archive move when the store provides it
    * (e.g. StorageManager): the source decrypts under its own path-bound AAD
    * and the annotated plaintext re-encrypts under the archive path's AAD, so
@@ -270,6 +279,11 @@ export async function sweepQuestions(
   let retired = 0;
   for (const { question, reason } of batch) {
     if (!options.dryRun && !(await moveToArchive(store, question, reason, at))) continue;
+    if (!options.dryRun) {
+      // Post-move stat verifies the dir-mtime bump the index fence absorbs.
+      const movedDirStat = await stat(path.dirname(question.filePath)).catch(() => null);
+      store.removeQuestionFromIndex?.(question.filePath, movedDirStat?.mtimeMs);
+    }
     byReason[reason] += 1;
     retired += 1;
   }
