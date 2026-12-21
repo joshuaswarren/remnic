@@ -14,6 +14,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { makeStorage } from "./harness.js";
+import { StorageManager } from "../storage.js";
 
 const QUESTION_COUNT = 33_188;
 const SERVE_BUDGET_MS = 50;
@@ -81,20 +82,54 @@ test("readQuestions serves a warm index under 50ms without re-reading files", as
 test("writeQuestion and resolveQuestion update the index without a re-scan", async () => {
   const { storage, cleanup } = await makeStorage();
   try {
-    await seedQuestions(path.join(storage.dir, "questions"), 12);
+    const questionsDir = path.join(storage.dir, "questions");
+    await seedQuestions(questionsDir, 12);
 
     const initial = await storage.readQuestions({ unresolvedOnly: true });
     assert.equal(initial.length, 12);
 
-    const id = await storage.writeQuestion("New question?", "ctx", 7);
+    const id = await storage.writeQuestion("  New question?  ", "  ctx  ", 7);
     const afterWrite = await storage.readQuestions({ unresolvedOnly: true });
     assert.equal(afterWrite.length, 13, "write-through adds the new question");
-    assert.ok(afterWrite.some((q) => q.id === id));
+    const written = afterWrite.find((q) => q.id === id);
+    assert.ok(written);
+    // The indexed record comes from parseQuestionFile — normalized exactly
+    // like a full scan's output.
+    assert.equal(written.question, "New question?");
+    assert.equal(written.context, "ctx");
+
+    // Zero-rescan proof: write-through deleted the legacy questionsCache
+    // entry and only a real scan republishes it — if the post-write read
+    // had tripped the mtime fence, a 12-file scan lands in milliseconds and
+    // the entry reappears. It must stay absent.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(
+      StorageManager.questionsCache.get(questionsDir),
+      undefined,
+      "a local write-through must not trigger a rescan",
+    );
 
     assert.equal(await storage.resolveQuestion(id), true);
     const afterResolve = await storage.readQuestions({ unresolvedOnly: true });
     assert.equal(afterResolve.length, 12, "resolve-through drops the resolved question");
     assert.ok(!afterResolve.some((q) => q.id === id));
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(
+      StorageManager.questionsCache.get(questionsDir),
+      undefined,
+      "a local resolve-through must not trigger a rescan",
+    );
+
+    // Contrast: an external file create trips the fence — a background scan
+    // runs and republishes the legacy entry.
+    await writeFile(path.join(questionsDir, "q-ext.md"), questionFileBody("q-ext", 1));
+    await storage.readQuestions();
+    const giveUpExt = Date.now() + 5_000;
+    while (StorageManager.questionsCache.get(questionsDir) === undefined) {
+      assert.ok(Date.now() < giveUpExt, "external write never triggered a rescan");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
   } finally {
     await cleanup();
   }

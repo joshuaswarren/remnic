@@ -112,16 +112,21 @@ function rebuildIndexSorted(index: OpenQuestionsIndex): void {
 /** Replace one record in the index (write-through for create/update/resolve).
  *  The record is keyed by its filePath's basename; a record with a different
  *  resolved state is re-inserted, so a resolve flips the open set without a
- *  re-scan. */
+ *  re-scan. `dirMtimeMs` should be the questions/ dir mtime stat-verified
+ *  AFTER the write landed: the write's own rename/move bump is then absorbed
+ *  into the fence so the next read serves the index instead of rescanning,
+ *  while external writes landing after the stat still trip it. */
 export function applyQuestionRecordToIndex(
   cache: Map<string, QuestionsCacheEntry>,
   dir: string,
   record: QuestionRecord,
+  dirMtimeMs?: number,
 ): void {
   const index = openQuestionsIndexes.get(dir);
   if (!index) return; // No index built yet; the next scan picks the write up.
   index.records.set(path.basename(record.filePath), record);
   rebuildIndexSorted(index);
+  if (dirMtimeMs !== undefined) index.dirMtimeMs = Math.max(index.dirMtimeMs, dirMtimeMs);
   // Drop the legacy completed-entry snapshot so it cannot serve pre-write
   // state alongside the index, and retire any in-flight scan so it cannot
   // publish a pre-write snapshot over the updated index.
@@ -130,16 +135,20 @@ export function applyQuestionRecordToIndex(
 }
 
 /** Remove one record from the index by filename (write-through for
- *  archive/retire, where the file leaves questions/ entirely). */
+ *  archive/retire, where the file leaves questions/ entirely). `dirMtimeMs`
+ *  is the post-move stat-verified dir mtime — same fence absorption as
+ *  applyQuestionRecordToIndex. */
 export function removeQuestionRecordFromIndex(
   cache: Map<string, QuestionsCacheEntry>,
   dir: string,
   fileName: string,
+  dirMtimeMs?: number,
 ): void {
   const index = openQuestionsIndexes.get(dir);
   if (!index) return;
   if (!index.records.delete(fileName)) return;
   rebuildIndexSorted(index);
+  if (dirMtimeMs !== undefined) index.dirMtimeMs = Math.max(index.dirMtimeMs, dirMtimeMs);
   cache.delete(dir);
   retireQuestionsRefresh(dir);
 }

@@ -6091,10 +6091,11 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     await this.writeStorageSecureFile(filePath, content);
 
     log.debug(`wrote question ${id} to ${filePath}`);
-    // Write-through into the open-questions index so the next recall serves it from memory.
-    applyQuestionRecordToIndex(StorageManager.questionsCache, this.questionsDir, {
-      id, question, context, priority, resolved: false, created, filePath,
-    });
+    // Write-through: index the parsed bytes (scan-identical normalization);
+    // the post-write stat absorbs our own bump into the mtime fence.
+    const indexRecord = this.parseQuestionFile(content, filePath);
+    const dirStat = await stat(this.questionsDir).catch(() => null);
+    if (indexRecord) applyQuestionRecordToIndex(StorageManager.questionsCache, this.questionsDir, indexRecord, dirStat?.mtimeMs);
     this.invalidateQuestionsCache();
     return id;
   }
@@ -6111,8 +6112,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
 
   /** Write-through for archive: drop one file's index record (sweep hook). */
-  removeQuestionFromIndex(filePath: string): void {
-    removeQuestionRecordFromIndex(StorageManager.questionsCache, this.questionsDir, path.basename(filePath));
+  removeQuestionFromIndex(filePath: string, dirMtimeMs?: number): void {
+    removeQuestionRecordFromIndex(StorageManager.questionsCache, this.questionsDir, path.basename(filePath), dirMtimeMs);
   }
 
   private parseQuestionFile(raw: string, filePath: string) {
@@ -6124,12 +6125,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const q = questions.find((q) => q.id === id);
     if (!q) return false;
 
-    let raw = await this.readStorageSecureFile(q.filePath);
-    raw = raw.replace(/resolved: false/, "resolved: true");
-    raw = raw.replace(/---\n\n/, `resolvedAt: "${new Date().toISOString()}"\n---\n\n`);
+    const raw = (await this.readStorageSecureFile(q.filePath)).replace(/resolved: false/, "resolved: true").replace(/---\n\n/, `resolvedAt: "${new Date().toISOString()}"\n---\n\n`);
     await this.writeStorageSecureFile(q.filePath, raw);
-    // Write-through: drop the resolved record from the open set without a dir walk.
-    applyQuestionRecordToIndex(StorageManager.questionsCache, this.questionsDir, { ...q, resolved: true });
+    // Write-through: index the parsed updated file, not the stale cached record.
+    const resolvedRecord = this.parseQuestionFile(raw, q.filePath);
+    const resolveDirStat = await stat(this.questionsDir).catch(() => null);
+    if (resolvedRecord) applyQuestionRecordToIndex(StorageManager.questionsCache, this.questionsDir, { ...resolvedRecord, resolved: true }, resolveDirStat?.mtimeMs);
     this.invalidateQuestionsCache();
     log.debug(`resolved question ${id}`);
     return true;
