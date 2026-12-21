@@ -895,6 +895,12 @@
       "addedIn": "<=9.69.55",
       "issue": 3032,
       "graduationCriterion": "UNDECIDED: candidate for removal. No graduation criterion has been articulated for this flag; it must either get one or be deleted with its code."
+    },
+    {
+      "flag": "contradictionCusum",
+      "addedIn": "9.74.0",
+      "issue": 218,
+      "graduationCriterion": "Supersession gated by the per-entity frozen-baseline CUSUM shows no recall-quality regression against the ungated path in the published bench suites across 2 consecutive stable releases, and no open `regression` issue names the flag."
     }
   ]
 }

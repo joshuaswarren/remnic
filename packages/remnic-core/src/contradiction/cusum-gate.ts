@@ -219,7 +219,9 @@ export const cusumTuningSchema = z.object({
     .transform((value) => value ?? DEFAULT_CUSUM_TUNING.alarm),
 });
 
-/** `enabled` flag schema shared by both CUSUM gate config blocks. */
+/** `enabled` flag schema for the CUSUM gate config block. Defaults off:
+ * the supersede gate is beta and ships behind this flag (docs/releases.md
+ * rule 2); flipping the default is its own graduation PR. */
 export const cusumEnabledSchema = boolish
   .nullish()
-  .transform((value) => value ?? true);
+  .transform((value) => value ?? false);

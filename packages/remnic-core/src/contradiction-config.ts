@@ -41,7 +41,7 @@ export interface ContradictionLocalizationConfig {
  * eroding settled facts.
  */
 export interface ContradictionCusumConfig extends CusumTuning {
-  /** Master switch for the supersede gate. Default true. */
+  /** Master switch for the supersede gate. Default false (beta, behind this flag). */
   enabled: boolean;
 }
 
