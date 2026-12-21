@@ -23,6 +23,12 @@ import {
 } from "./recall-xray-attribution.js";
 import { buildXraySnapshot, type RecallXrayResult } from "./recall-xray.js";
 import { renderXrayMarkdown, renderXrayText } from "./recall-xray-renderer.js";
+import {
+  applyCounterfactualAttribution,
+  assertRecallXrayAttributionRequest,
+} from "./access-recall-xray-attribution.js";
+import { SecureStoreLockedError } from "./secure-store/index.js";
+import type { MemoryFile } from "./types.js";
 
 const QUERY = "which files hold the rate limiter";
 
@@ -253,4 +259,104 @@ test("renderer: no attribution lines when the fields are absent", () => {
   });
   assert.doesNotMatch(renderXrayText(snapshot), /attribution/);
   assert.doesNotMatch(renderXrayMarkdown(snapshot), /Attribution/);
+});
+
+type FakeStorage = { readMemoryByPath: (path: string) => Promise<MemoryFile | null> };
+
+function memoryFile(path: string, content: string): MemoryFile {
+  // SAFETY: the flow only reads `content` and `path`; the test fixture
+  // omits the rest of MemoryFile's frontmatter contract.
+  return { path, content } as MemoryFile;
+}
+
+function flowOptions(snapshot: ReturnType<typeof buildXraySnapshot>, storage: FakeStorage, request: { abortSignal?: AbortSignal; attributionAnswer?: string } = {}) {
+  return {
+    snapshot,
+    query: QUERY,
+    request,
+    resolveNamespace: (ns: string) => ns,
+    defaultNamespace: "default",
+    getStorage: async () => storage,
+  };
+}
+
+function xrayResult(memoryId: string, path: string, extra?: Partial<RecallXrayResult>): RecallXrayResult {
+  return {
+    memoryId,
+    path,
+    servedBy: "hybrid",
+    scoreDecomposition: { final: 0.5 },
+    admittedBy: ["tier"],
+    ...extra,
+  };
+}
+
+test("assertRecallXrayAttributionRequest: bad mode and orphan answer fail fast", () => {
+  assert.throws(
+    () => assertRecallXrayAttributionRequest({ attribution: "bogus" }),
+    /attribution must be "counterfactual-logprob"/,
+  );
+  assert.throws(
+    () => assertRecallXrayAttributionRequest({ attributionAnswer: "a" }),
+    /attributionAnswer requires attribution/,
+  );
+  assertRecallXrayAttributionRequest({ attribution: "counterfactual-logprob" });
+  assertRecallXrayAttributionRequest({});
+});
+
+test("applyCounterfactualAttribution: rejected rows stay in the snapshot but never score", async () => {
+  const snapshot = buildXraySnapshot({
+    query: QUERY,
+    results: [
+      xrayResult("m1", "p1"),
+      xrayResult("m2", "p2", { rejectedBy: "trust-score:quarantine" }),
+    ],
+  });
+  const storage: FakeStorage = {
+    readMemoryByPath: async (path) =>
+      path === "p1"
+        ? memoryFile(path, "the rate limiter lives in middleware")
+        : memoryFile(path, "rate limiter quarantine bait text"),
+  };
+  await applyCounterfactualAttribution(flowOptions(snapshot, storage));
+  assert.equal(snapshot.results.length, 2);
+  assert.ok(snapshot.results[0]!.counterfactualAttribution);
+  assert.equal(snapshot.results[1]!.counterfactualAttribution, undefined);
+  assert.equal(snapshot.counterfactualAttribution?.scored, 1);
+});
+
+test("applyCounterfactualAttribution: locked secure-store propagates instead of dropping out", async () => {
+  const snapshot = buildXraySnapshot({ query: QUERY, results: [xrayResult("m1", "p1")] });
+  const storage: FakeStorage = {
+    readMemoryByPath: async () => {
+      throw new SecureStoreLockedError();
+    },
+  };
+  await assert.rejects(
+    applyCounterfactualAttribution(flowOptions(snapshot, storage)),
+    SecureStoreLockedError,
+  );
+});
+
+test("applyCounterfactualAttribution: all-unreadable still reports the diagnostic run", async () => {
+  const snapshot = buildXraySnapshot({ query: QUERY, results: [xrayResult("m1", "p1")] });
+  const storage: FakeStorage = { readMemoryByPath: async () => null };
+  await applyCounterfactualAttribution(flowOptions(snapshot, storage));
+  assert.equal(snapshot.results[0]!.counterfactualAttribution, undefined);
+  assert.equal(snapshot.counterfactualAttribution?.scored, 0);
+  assert.equal(snapshot.counterfactualAttribution?.mode, "leave-one-out");
+});
+
+test("applyCounterfactualAttribution: a pre-aborted signal cancels before scoring", async () => {
+  const snapshot = buildXraySnapshot({ query: QUERY, results: [xrayResult("m1", "p1")] });
+  const controller = new AbortController();
+  controller.abort();
+  const storage: FakeStorage = {
+    readMemoryByPath: async () => memoryFile("p1", "the rate limiter lives in middleware"),
+  };
+  await assert.rejects(
+    applyCounterfactualAttribution(flowOptions(snapshot, storage, { abortSignal: controller.signal })),
+    (err: Error) => err.name === "AbortError",
+  );
+  assert.equal(snapshot.counterfactualAttribution, undefined);
 });

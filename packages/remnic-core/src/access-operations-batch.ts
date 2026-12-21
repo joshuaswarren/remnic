@@ -164,12 +164,13 @@ defineOperation({ name: "recall_xray", description: "X-ray recall.", schema: str
       // validates the disclosure enum before applying it.
       xrayRequest.disclosure = dr as RecallDisclosure;
     }
-    if (attr && attr !== "") {
-      // SAFETY: the recall surface rejects any attribution mode outside
-      // the "counterfactual-logprob" enum with an input error.
+    if (attr !== undefined) {
+      // SAFETY: forwarded verbatim — the recall surface rejects any
+      // attribution mode outside the "counterfactual-logprob" enum with an
+      // input error, matching a direct call's semantics.
       xrayRequest.attribution = attr as "counterfactual-logprob";
     }
-    if (attrAnswer && attrAnswer !== "") {
+    if (attrAnswer !== undefined) {
       xrayRequest.attributionAnswer = attrAnswer;
     }
     if (ctx.abortSignal) {
