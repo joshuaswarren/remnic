@@ -185,7 +185,7 @@ import {
   validateCapabilitiesForMint,
 } from "@remnic/core";
 import { PLUGIN_ID as REMNIC_OPENCLAW_PLUGIN_ID, resolveRemnicPluginEntry } from "@remnic/core/plugin-id.js";
-import { summarizeQmdIndexHealth } from "@remnic/core/operator-doctor-qmd-index.js";
+import { buildQmdIndexCheck } from "./doctor-qmd-index.js";
 import { runMeetingsBinaryCommand } from "./commands/meetings.js"; import { runTimelineBinaryCommand } from "./commands/timeline.js"; import { runWearablesBinaryCommand } from "./commands/wearables.js"; import { runLocationBinaryCommand } from "./commands/location.js"; import { runBackfillBinaryCommand } from "./commands/backfill.js";
 import { initCliLogger } from "./cli-logger.js";
 import { joinStartupSyncOrWarn } from "./startup-sync-join.js";
@@ -5963,32 +5963,9 @@ async function cmdDoctor(): Promise<void> {
   if (nsPolicyCheck) checks.push(nsPolicyCheck);
 
   // QMD index fragmentation + sessionless recall-latency probe (Joshua
-  // #15458/#15509): opens the index sqlite READ-ONLY — never mutates it —
-  // times a bounded probe, and flags freelist/dead-doc buildup before recall
-  // crosses the 1 s budget. Sessionless: no daemon or live session needed.
-  if (standaloneConfig !== undefined) {
-    try {
-      const qmdIndexCheck = await summarizeQmdIndexHealth({
-        enabled: standaloneConfig.qmdEnabled === true,
-        indexName: standaloneConfig.qmdIndexName,
-      });
-      checks.push({
-        name: "QMD index",
-        ok: qmdIndexCheck.status !== "error",
-        warn: qmdIndexCheck.status === "warn",
-        detail: qmdIndexCheck.summary,
-        remediation: qmdIndexCheck.remediation,
-      });
-    } catch {
-      // Keep doctor non-failing; surface that the index could not be inspected.
-      checks.push({
-        name: "QMD index",
-        ok: false,
-        warn: true,
-        detail: "unable to inspect QMD index",
-      });
-    }
-  }
+  // #15458/#15509): see doctor-qmd-index.ts.
+  const qmdIndexCheck = await buildQmdIndexCheck(standaloneConfig);
+  if (qmdIndexCheck) checks.push(qmdIndexCheck);
 
   // ── OpenClaw config checks ──────────────────────────────────────────────────
   const openclawConfigPath = resolveOpenclawConfigPath();
