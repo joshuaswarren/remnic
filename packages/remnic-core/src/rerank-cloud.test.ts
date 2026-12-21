@@ -5,7 +5,7 @@ import { RerankCache } from "./rerank.js";
 import { rerankCloudOrNoop } from "./rerank-cloud.js";
 
 interface FakeFetchCall {
-  url: RequestInfo | URL;
+  url: Parameters<typeof fetch>[0];
   init: RequestInit | undefined;
 }
 
@@ -29,12 +29,12 @@ function jsonResponse(body: FakeRerankResponseBody, status = 200): Response {
 }
 
 function fakeFetch(
-  handler: (input: RequestInfo | URL, init: RequestInit | undefined) => Response | Promise<Response>,
+  handler: (input: Parameters<typeof fetch>[0], init: RequestInit | undefined) => Response | Promise<Response>,
 ) {
   const calls: FakeFetchCall[] = [];
   // SAFETY: test double narrows fetch's overloads to the (input, init) call
   // shape rerankCloudOrNoop actually issues; no Request/Response ctor needed.
-  const impl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const impl = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     calls.push({ url: input, init });
     return handler(input, init);
   }) as typeof fetch;

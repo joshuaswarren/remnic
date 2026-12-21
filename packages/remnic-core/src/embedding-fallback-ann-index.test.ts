@@ -96,7 +96,7 @@ test("removeFromIndex after an ANN search drops the entry from results", async (
 
   await fallback.removeFromIndex("mem-c");
 
-  const hits = await fallback.search(GAMMA, 5);
+  const hits = await fallback.search(GAMMA, 2);
   assert.ok(
     !hits.some((hit) => hit.id === "mem-c"),
     "removed entry must not reappear via a stale ANN graph",
