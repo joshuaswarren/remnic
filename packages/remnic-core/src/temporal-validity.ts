@@ -229,9 +229,10 @@ export function hasImpossibleIsoCalendarDate(raw: string): boolean {
   const month = Number(match[2]);
   const day = Number(match[3]);
   if (month < 1 || month > 12) return true;
-  // Day 0 of `month + 1` is the last day of `month` — this is the rollover
-  // check, not a parse, so leap years resolve natively.
-  return day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate();
+  // Proleptic-Gregorian month lengths — Date.UTC maps years 0–99 onto 1900+y,
+  // which would misjudge the leap rule for e.g. "0000-02-29" (year 0 is leap).
+  const monthDays = [31, year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day < 1 || day > (monthDays[month - 1] ?? 0);
 }
 
 /**

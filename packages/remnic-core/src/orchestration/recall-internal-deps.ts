@@ -131,6 +131,8 @@ export interface RecallInternalDeps {
       asOfTsMs?: number;
       /** #1952 state-view admission — see RecallSearchPipelineCoordinator. */
       stateViewActive?: boolean;
+      /** Forwarded to filterSearchResultsForRecall — drop hits with no loadable memory (set under an active rewind anchor: fail-closed). */
+      dropUnresolved?: boolean;
       requestingConnector?: string;
     },
   ): Promise<QmdSearchResult[]>;

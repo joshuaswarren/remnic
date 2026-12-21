@@ -328,13 +328,15 @@ function serializeFrontmatter(fm: MemoryFrontmatter): string {
     "---",
     `id: ${fm.id}`,
     `category: ${fm.category}`,
-    `created: ${fm.created}`,
     `updated: ${fm.updated}`,
     `source: ${fm.source}`,
     `confidence: ${fm.confidence}`,
     `confidenceTier: ${fm.confidenceTier}`,
     `tags: [${fm.tags.map((t) => `"${t}"`).join(", ")}]`,
   ];
+  // A synthesized `created` (stored file was undated) must not be persisted —
+  // writing the parse-time "now" would fabricate a creation timestamp.
+  if (fm.createdSynthesized !== true) lines.splice(3, 0, `created: ${fm.created}`);
   // OKF v0.1 interop (issue #1946): inert presentation metadata; `category` stays canonical.
   if (fm.language) lines.push(`language: ${fm.language}`);
   if (fm.type !== undefined) lines.push(`type: ${fm.type}`);
@@ -877,7 +879,6 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       id: fm.id ?? "",
       category: (fm.category ?? "fact") as MemoryCategory,
       created: fm.created ?? new Date().toISOString(),
-      ...(fm.created === undefined ? { createdSynthesized: true } : {}),
       language: fm.language || undefined,
       type: parseFrontmatterStringValue(fm.type),
       updated: fm.updated ?? new Date().toISOString(),
@@ -967,6 +968,9 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
     },
     content,
   } satisfies { frontmatter: MemoryFrontmatter; content: string };
+
+  // Undated stored file — mark parse-time synthesized `created` so rewind checks fail closed (own-key only when synthesized: deepStrictEqual parity for dated files).
+  if (fm.created === undefined) /* SAFETY: createdSynthesized is an optional MemoryFrontmatter marker field. */ (result.frontmatter as MemoryFrontmatter).createdSynthesized = true;
 
   // Enum-like values repeat across nearly every record; share one instance each.
   internFrontmatterValues(result.frontmatter);

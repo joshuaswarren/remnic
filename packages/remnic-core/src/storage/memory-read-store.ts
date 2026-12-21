@@ -576,6 +576,9 @@ export class MemoryReadStore {
             id: nameWithoutExt,
             category: "entity",
             created: fileMtime,
+            // Entity files carry no stored `created` — fileMtime is a
+            // synthesized stand-in, so rewind checks must fail closed.
+            createdSynthesized: true,
             updated: fileMtime,
             source: "entity_extraction",
             confidence: 0.9,

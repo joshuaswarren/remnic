@@ -1482,7 +1482,7 @@ export class RecallSearchPipelineCoordinator {
        * string at the input boundary (CLI / HTTP / MCP).
        */
       /** #1952 state-view admission — flows into filterSearchResultsForRecall. */
-      stateViewActive?: boolean;
+      stateViewActive?: boolean; /** Forwarded to filterSearchResultsForRecall — callers set it under an active as_of_ts anchor so hits with no loadable memory drop fail-closed. */ dropUnresolved?: boolean;
       requestingConnector?: string;
     },
   ): Promise<QmdSearchResult[]> {
