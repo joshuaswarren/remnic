@@ -164,12 +164,10 @@ test("a 120 ms QMD hybrid search succeeds under the live QMD budget", async (t) 
   orchestrator.config.qmdRecallCacheTtlMs = 0;
   const memory = await orchestrator.storage.getMemoryById(id);
   assert.ok(memory);
-  const { promise, resolve } = Promise.withResolvers<void>();
-  setTimeout(resolve, 120);
   // Overlap-free query: local finds nothing, so the 120 ms QMD result is the
   // deliverable once it lands inside the raised budget.
   orchestrator.qmd.search = async () => {
-    await promise;
+    await new Promise<void>((resolve) => setTimeout(resolve, 120));
     return [{ path: memory.path, docid: id, score: 1, snippet: memory.content }];
   };
   const { result } = await recall("xylophone nebula", undefined, undefined, 2);

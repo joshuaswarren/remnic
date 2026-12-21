@@ -46,7 +46,7 @@ function readEnvMs(name: string): number | undefined {
   const raw = process.env[name];
   if (!raw) return undefined;
   const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
+  return Number.isInteger(value) && value > 0 ? value : undefined;
 }
 const MAX_LOCAL_CANDIDATES = 48;
 const QMD_REPROBE_COOLDOWN_MS = 60_000;
