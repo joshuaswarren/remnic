@@ -61,6 +61,31 @@ interface RerankWireResponse {
   results?: Array<RerankWireResult | null> | null;
 }
 
+/**
+ * Transport rule: query text and candidate snippets leave the process only
+ * over HTTPS. `http:` is allowed for LOOPBACK endpoints only (a same-host
+ * TEI/vLLM sidecar is the documented deployment) — hostname `localhost`,
+ * any `*.localhost` name, an IPv4 `127.0.0.0/8` literal, or `::1`. Every
+ * other scheme and every remote `http:` URL is refused.
+ */
+function isLoopbackHost(hostname: string): boolean {
+  if (hostname === "localhost" || hostname.endsWith(".localhost")) return true;
+  if (hostname === "::1" || hostname === "[::1]") return true;
+  return hostname.startsWith("127.");
+}
+
+function isConfidentialRerankUrl(raw: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === "https:") return true;
+  if (parsed.protocol === "http:") return isLoopbackHost(parsed.hostname);
+  return false;
+}
+
 /** Named owner contract for the `/v1/rerank` request body. */
 interface RerankWireRequest {
   model?: string;
@@ -111,6 +136,12 @@ export async function rerankCloudOrNoop(opts: RerankCloudOptions): Promise<strin
     log.debug("rerankProvider=cloud but rerankCloudUrl is unset; skipping rerank");
     return null;
   }
+  if (!isConfidentialRerankUrl(url)) {
+    log.debug(
+      "rerankProvider=cloud endpoint is not https (loopback http excepted); skipping rerank",
+    );
+    return null;
+  }
   const take = Math.min(opts.maxCandidates, opts.candidates.length);
   const picked = opts.candidates.slice(0, take);
   const ids = picked.map((c) => c.id);
@@ -148,6 +179,9 @@ export async function rerankCloudOrNoop(opts: RerankCloudOptions): Promise<strin
       method: "POST",
       headers,
       body: JSON.stringify(body),
+      // Never let a redirect carry the POST body (query + snippets) to a
+      // host the scheme gate did not validate — a 307/308 to http would.
+      redirect: "manual",
       signal:
         opts.signal !== undefined
           ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)])

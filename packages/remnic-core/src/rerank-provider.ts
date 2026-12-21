@@ -77,7 +77,14 @@ export async function applyRecallRerankProvider(
           signal: opts.signal,
         });
   if (ranked && ranked.length > 0) {
-    return reorderByRankedKeys(opts.results, ranked, rerankId);
+    const reordered = reorderByRankedKeys(opts.results, ranked, rerankId);
+    // Carry the ranking into effectiveScore: downstream MMR and claim-dedup
+    // prefer it over raw `score`, and position alone never reaches them.
+    // Rank-normalized matches the field's documented scale; raw `score`
+    // stays untouched for confidence checks, and a failed rerank leaves
+    // every field unchanged.
+    const n = reordered.length;
+    return reordered.map((r, i) => ({ ...r, effectiveScore: (n - i) / n }));
   }
   return opts.results;
 }

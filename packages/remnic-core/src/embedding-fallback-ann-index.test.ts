@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 
 import { parseConfig } from "./config.js";
 import { EmbeddingFallback } from "./embedding-fallback.js";
+import { HnswIndex } from "./hnsw-index.js";
 import {
   clearHostEmbeddingProvidersForTest,
   registerHostEmbeddingProvider,
@@ -130,7 +131,16 @@ test("mixed-dimension index falls back to the exact scan", async (t) => {
     "namespaces/alpha/facts/b.md",
   );
 
-  const hits = await fallback.search("wide fact about quorum", 5);
+  // The dims guard must bypass the ANN graph outright — a search that only
+  // fails because it cannot collect `limit` candidates would mask its
+  // removal, so assert build/search are never reached.
+  const buildSpy = t.mock.method(HnswIndex, "build");
+  const hits = await fallback.search("wide fact about quorum", 2);
+  assert.equal(
+    buildSpy.mock.callCount(),
+    0,
+    "mixed-dim index must never build the ANN graph",
+  );
   assert.ok(hits.length > 0, "mixed-dim index must still serve results via exact scan");
   assert.equal(hits[0]?.id, "mem-wide", "exact scan ordering must be preserved");
 });

@@ -49,7 +49,7 @@ const baseOpts = {
     { id: "ns|c.md", snippet: "gamma snippet" },
   ],
   enabled: true,
-  url: "http://rerank.example.invalid/v1/rerank",
+  url: "https://rerank.example.invalid/v1/rerank",
   timeoutMs: 8000,
   maxCandidates: 20,
   cacheEnabled: true,
@@ -244,6 +244,39 @@ test("caller signal aborts the in-flight request and fails open", async () => {
     signal: controller.signal,
   });
   controller.abort();
+  // The fetch invocation is synchronous, so the composed signal must already
+  // read aborted — this separates caller cancellation from the 2.5s timeout.
+  assert.equal(sawSignal?.aborted, true, "caller abort must reach the composed signal");
   assert.equal(await pending, null);
   assert.ok(sawSignal instanceof AbortSignal, "fetch must receive a composed abort signal");
+});
+
+test("remote http endpoints are refused before any request; loopback http is allowed", async () => {
+  const { impl, calls } = fakeFetch(() =>
+    jsonResponse({ results: [{ index: 0, relevance_score: 1 }] }),
+  );
+  for (const url of [
+    "http://rerank.example.invalid/v1/rerank",
+    "http://10.0.0.5:8080/v1/rerank",
+    "ftp://rerank.example.invalid/v1/rerank",
+    "not-a-url",
+  ]) {
+    assert.equal(
+      await rerankCloudOrNoop({ ...baseOpts, url, fetchImpl: impl }),
+      null,
+      `${url} must be refused before fetch`,
+    );
+  }
+  assert.equal(calls.length, 0, "refused endpoints must never reach fetch");
+
+  for (const url of [
+    "https://rerank.example.invalid/v1/rerank",
+    "http://127.0.0.1:8080/v1/rerank",
+    "http://localhost:8080/v1/rerank",
+    "http://[::1]:8080/v1/rerank",
+  ]) {
+    const out = await rerankCloudOrNoop({ ...baseOpts, url, fetchImpl: impl });
+    assert.ok(out !== null, `${url} must reach fetch`);
+  }
+  assert.equal(calls.length, 4, "https + loopback http endpoints reached fetch");
 });
