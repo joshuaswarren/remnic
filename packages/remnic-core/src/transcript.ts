@@ -14,6 +14,17 @@ import { RecentTranscriptRing, hydrateRecentRing, readRecentViaRing } from "./tr
 
 type DirectorySessionStatus = "missing" | "empty" | "matches" | "occupied";
 
+// How long a whole-store file-index snapshot stays valid for the cold-window
+// ring fallback. New files this manager writes are patched in via `append`, so
+// the TTL only bounds externally-created files appearing a read late.
+const TRANSCRIPT_FILES_INDEX_TTL_MS = 60_000;
+
+type TranscriptFilesIndexEntry = {
+  files: string[] | null;
+  pending: Promise<string[]>;
+  fetchedAtMs: number;
+};
+
 /**
  * De-duplicate JSONL lines collected across multiple read-back candidate
  * directories. A partially-applied migration (issue #1496) can leave the SAME
@@ -311,6 +322,7 @@ export class TranscriptManager {
     legacyDir?: string,
     alternateDir?: string,
     readbackDirs: string[] = [],
+    keepFileName?: (name: string) => boolean,
   ): Promise<Array<{ cacheKey: string; name: string; path: string }>> {
     const files: Array<{ cacheKey: string; name: string; path: string }> = [];
     const seenDirs = new Set<string>();
@@ -334,6 +346,9 @@ export class TranscriptManager {
       }
 
       for (const name of names) {
+        // `keepFileName` runs before resolveSafeStoragePath so a crowded
+        // read-back dir does not pay an lstat+realpath pair per skipped name.
+        if (keepFileName !== undefined && !keepFileName(name)) continue;
         const filePath = await resolveSafeStoragePath(root, candidateDir, name).catch(() => null);
         if (filePath === null) continue;
         files.push({
@@ -543,6 +558,9 @@ export class TranscriptManager {
    * re-covers it. */
   resetRecentRingSession(sessionKey: string): void {
     this.recentRing.forgetSession(sessionKey);
+    // A session reset can rewrite or remove transcript files out-of-band;
+    // drop the cached index so the next cold fallback re-enumerates.
+    this.transcriptFilesIndex = null;
   }
 
   /**
@@ -571,6 +589,7 @@ export class TranscriptManager {
 
         const line = JSON.stringify(entry) + "\n";
         await appendFile(filePath, line, "utf-8");
+        this.noteTranscriptFile(path.join(writeDir, file));
         this.recentRing.record(entry, line.slice(0, -1));
         log.debug(`appended transcript entry for ${entry.sessionKey}: ${entry.turnId}`);
       });
@@ -611,6 +630,47 @@ export class TranscriptManager {
     return perTop.flat();
   }
 
+  private transcriptFilesIndex: TranscriptFilesIndexEntry | null = null;
+
+  /**
+   * Briefly cache the full file index for the cold-window ring fallback: a
+   * `readRecent` whose lookback precedes ring coverage (or arrives before
+   * hydration) falls back to `readRange`/`readNewest`, which enumerate every
+   * channel directory — seconds on a large store, paid again by each repeated
+   * cold read. Concurrent cold reads share one in-flight walk, and `append`
+   * patches freshly created files into the index so the cache never hides a
+   * file this manager just wrote. {@link resetRecentRingSession} invalidates
+   * because a session reset can rewrite or remove files out-of-band.
+   */
+  private getAllTranscriptFilesCached(): Promise<string[]> {
+    const cached = this.transcriptFilesIndex;
+    if (cached !== null && Date.now() - cached.fetchedAtMs < TRANSCRIPT_FILES_INDEX_TTL_MS) {
+      return cached.files === null ? cached.pending : Promise.resolve(cached.files);
+    }
+    const entry: TranscriptFilesIndexEntry = {
+      files: null,
+      pending: Promise.resolve([]),
+      fetchedAtMs: Date.now(),
+    };
+    entry.pending = this.getAllTranscriptFiles().then((files) => {
+      entry.files = files;
+      return files;
+    });
+    this.transcriptFilesIndex = entry;
+    return entry.pending;
+  }
+
+  private noteTranscriptFile(relativePath: string): void {
+    const index = this.transcriptFilesIndex;
+    if (index === null) return;
+    const add = (files: string[] | null): void => {
+      if (files !== null && !files.includes(relativePath)) files.push(relativePath);
+    };
+    if (index.files === null) void index.pending.then(add);
+    else add(index.files);
+  }
+
+
   /**
    * Read transcript entries for a date range.
    * Returns entries within the time range, optionally filtered by sessionKey.
@@ -639,7 +699,7 @@ export class TranscriptManager {
 
     try {
       // Get all transcript files from the hierarchical structure
-      const transcriptFiles = (await this.getAllTranscriptFiles()).filter((f) => !isDailyFileDatedBefore(f, skipFilesDatedBefore));
+      const transcriptFiles = (await this.getAllTranscriptFilesCached()).filter((f) => !isDailyFileDatedBefore(f, skipFilesDatedBefore));
 
       // Read each relevant file
       for (const relativePath of transcriptFiles) {
@@ -700,7 +760,7 @@ export class TranscriptManager {
     return readRecentViaRing(this.recentRing, {
       readRange: (start, end, skip) => this.readRange(start, end, undefined, skip),
       readNewest: async (start, end, limit) =>
-        readNewestTranscriptEntries(this.transcriptsDir, await this.getAllTranscriptFiles(), start, end, limit),
+        readNewestTranscriptEntries(this.transcriptsDir, await this.getAllTranscriptFilesCached(), start, end, limit),
       readSession: (start, end, key) => this.readRecentForSession(start, end, key),
     }, hours, sessionKey, maxEntries);
   }
@@ -734,15 +794,17 @@ export class TranscriptManager {
       legacyDir,
       alternateDir,
       readbackDirs,
+      // An unseen session resolves to a shared read-back dir (e.g.
+      // `other/default`) that can hold files for thousands of sessions;
+      // only the window-dated names can hold matching rows, so skip the
+      // resolveSafeStoragePath cost for everything else.
+      (name) => dateStrings.has(name.slice(0, 10)),
     );
 
     // Dedup identical raw rows that a partially-applied migration may have left
     // in both the primary dir and a read-back dir (issue #1496, cursor review).
     const keepRawLine = makeRawLineDeduper();
     for (const file of files) {
-      // Only read files whose date is within the window
-      const dateStr = file.name.slice(0, 10);
-      if (!dateStrings.has(dateStr)) continue;
 
       try {
         const content = await readFile(file.path, "utf-8");

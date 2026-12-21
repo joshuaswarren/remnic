@@ -15,12 +15,39 @@
 
 import { parseConfig, Orchestrator, initLogger, log, getCodexSubscriptionRunnerForOwner, beginCodexSubscriptionShutdown } from "@remnic/core";
 import { probeBetterSqlite3Driver } from "@remnic/core/runtime/better-sqlite";
-import { mergeRemnicConfigForServer, resolveEffectiveServerRuntimeConfig } from "./index.js";
+import { mergeRemnicConfigForServer, resolveEffectiveServerRuntimeConfig, type ServerConfig } from "./index.js";
+import { isRecord } from "@remnic/core/store-contract.js";
 import { shutdownBacklogDrain, startBacklogScheduler } from "./backlog-drain-lifecycle.js";
 import type { BacklogScheduler } from "@remnic/core/orchestration/backlog-scheduler.js";
 
 export interface WorkerResult {
   stop(): Promise<void>;
+}
+
+/**
+ * Force the worker's background-plane defaults over the merged `remnic`
+ * config: a worker sharing a host with `remnic-server` must never spawn a
+ * second QMD daemon or a duplicate wearables auto-sync loop. Both stay
+ * available as explicit opt-ins — an operator running the worker as the only
+ * process sets the key to `true` and keeps the current behavior.
+ */
+export function applyWorkerBackgroundPlaneDefaults(mergedRemnic: ServerConfig["remnic"]) {
+  const wearables = mergedRemnic.wearables;
+  let wearablesOut = wearables;
+  if (wearables === undefined || isRecord(wearables)) {
+    const wearablesRecord = wearables ?? {};
+    const autoSync = wearablesRecord.autoSyncEnabled;
+    wearablesOut = {
+      ...wearablesRecord,
+      autoSyncEnabled: autoSync === true || autoSync === "true" || autoSync === 1 || autoSync === "1",
+    };
+  }
+  const qmdDaemon = mergedRemnic.qmdDaemonEnabled;
+  return {
+    ...mergedRemnic,
+    qmdDaemonEnabled: qmdDaemon === true || qmdDaemon === "true" || qmdDaemon === 1 || qmdDaemon === "1",
+    wearables: wearablesOut,
+  };
 }
 
 export async function startWorker(options?: { configPath?: string }): Promise<WorkerResult> {
@@ -37,7 +64,9 @@ export async function startWorker(options?: { configPath?: string }): Promise<Wo
   }
 
   const { resolvedConfigPath, fileConfig, envRemnic } = resolveEffectiveServerRuntimeConfig(options);
-  const config = parseConfig(mergeRemnicConfigForServer(fileConfig.remnic, envRemnic));
+  const config = parseConfig(
+    applyWorkerBackgroundPlaneDefaults(mergeRemnicConfigForServer(fileConfig.remnic, envRemnic)),
+  );
   const codexRunner = getCodexSubscriptionRunnerForOwner(config);
   initLogger(undefined, config.debug);
   log.debug(`debug logging enabled from config (${resolvedConfigPath.source})`);
@@ -90,7 +119,9 @@ Environment:
 
 Runs the extraction backlog drain + maintenance without an HTTP listener.
 Pair with server.backlogDrainEnabled=false on remnic-server for a split
-serve/background deployment.
+serve/background deployment. qmdDaemonEnabled and wearables.autoSyncEnabled
+default to OFF here so the worker never duplicates the server's QMD daemon or
+wearables sync; set either to true in config to opt a worker-only deployment in.
 `);
       return;
     } else {
