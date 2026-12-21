@@ -171,7 +171,9 @@ export async function resolveDedupContradictionOnSurvivor(
       // the old memory under a different replacement, and claiming
       // supersession there would fork the chain.
       try {
-        const retired = await ctx.storage.getMemoryById(contradiction.supersededId);
+        const retired = await ctx.storage.getMemoryByIdIncludingArchived(
+          contradiction.supersededId,
+        );
         survivorIsReplacement =
           retired?.frontmatter.status === "superseded" &&
           retired.frontmatter.supersededBy === existing.frontmatter.id;
@@ -207,7 +209,9 @@ export async function resolveDedupContradictionOnSurvivor(
       links,
       updated: new Date().toISOString(),
     };
-    if (survivorIsReplacement) patch.supersedes = contradiction.supersededId;
+    if (survivorIsReplacement && target.frontmatter.id === existing.frontmatter.id) {
+      patch.supersedes = contradiction.supersededId;
+    }
     return patch;
   };
   try {
@@ -216,7 +220,7 @@ export async function resolveDedupContradictionOnSurvivor(
     if (!wrote) {
       target = await findActiveConnectorDuplicate(ctx.storage, ctx.dedupMatchOpts);
       if (target) {
-        wrote = await ctx.storage.writeMemoryFrontmatter(target, annotate(target));
+        wrote = await ctx.storage.writeMemoryFrontmatterIfUnchanged(target, annotate(target));
       }
     }
     if (!wrote) {

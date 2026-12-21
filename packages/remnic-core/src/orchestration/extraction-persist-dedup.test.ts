@@ -53,7 +53,7 @@ function makeCtx(args: {
   retiredOnLookup?: MemoryFile | null;
   resolveOutcome?: "resolved" | "lost_race" | "supersede_failed" | "not_attempted" | "blocked";
   contradictionAutoResolve?: boolean;
-  unchangedWriteOk?: boolean;
+  unchangedWriteOk?: boolean | boolean[];
 }) {
   const resolveCalls: ResolveCall[] = [];
   const ifUnchangedWrites: AnnotateCall[] = [];
@@ -65,18 +65,20 @@ function makeCtx(args: {
     | "dir"
     | "readAllMemories"
     | "readAllColdMemories"
-    | "getMemoryById"
+    | "getMemoryByIdIncludingArchived"
     | "writeMemoryFrontmatterIfUnchanged"
     | "writeMemoryFrontmatter"
   > = {
     dir: "/synthetic",
     readAllMemories: async () => args.hot ?? [],
     readAllColdMemories: async () => args.cold ?? [],
-    getMemoryById: async (id: string) =>
+    getMemoryByIdIncludingArchived: async (id: string) =>
       id === OLD_ID ? (args.retiredOnLookup ?? null) : null,
     writeMemoryFrontmatterIfUnchanged: async (memory, patch) => {
+      const attempt = ifUnchangedWrites.length;
       ifUnchangedWrites.push({ memory, patch });
-      return args.unchangedWriteOk ?? true;
+      const ok = args.unchangedWriteOk ?? true;
+      return Array.isArray(ok) ? (ok[Math.min(attempt, ok.length - 1)] ?? true) : ok;
     },
     writeMemoryFrontmatter: async (memory, patch) => {
       plainWrites.push({ memory, patch });
@@ -262,12 +264,12 @@ test("no surviving copy leaves nothing behind", async () => {
   assert.equal(h.plainWrites.length, 0);
 });
 
-test("a concurrent change retries the annotation on the fresh snapshot", async () => {
+test("a concurrent change retries the annotation on the fresh snapshot, fingerprint-checked", async () => {
   const survivor = memoryFixture(SURVIVOR_ID);
   const fresh = memoryFixture(SURVIVOR_ID, { updated: "2026-08-02T00:00:00.000Z" });
   const h = makeCtx({
     hot: [survivor],
-    unchangedWriteOk: false,
+    unchangedWriteOk: [false, true],
     resolveOutcome: "resolved",
   });
   // The second find returns the changed copy.
@@ -278,9 +280,57 @@ test("a concurrent change retries the annotation on the fresh snapshot", async (
 
   await resolveDedupContradictionOnSurvivor(h.ctx, verdict({ supersedeAuthorized: false }));
 
-  assert.equal(h.ifUnchangedWrites.length, 1, "fingerprint check rejected the stale snapshot");
-  assert.equal(h.plainWrites.length, 1, "the fresh snapshot is annotated unconditionally");
-  assert.equal(h.plainWrites[0]!.memory, fresh);
+  assert.equal(h.ifUnchangedWrites.length, 2, "both attempts are fingerprint-checked");
+  assert.equal(h.ifUnchangedWrites[1]!.memory, fresh, "the retry annotates the fresh snapshot");
+  assert.equal(h.plainWrites.length, 0, "no unchecked write can clobber a concurrent change");
+});
+
+test("a fingerprint conflict on the retry stops without an unchecked write", async () => {
+  const survivor = memoryFixture(SURVIVOR_ID);
+  const fresh = memoryFixture(SURVIVOR_ID, { updated: "2026-08-02T00:00:00.000Z" });
+  const h = makeCtx({ hot: [survivor], unchangedWriteOk: false, resolveOutcome: "resolved" });
+  let finds = 0;
+  h.ctx.storage.readAllMemories = async () => (finds++ === 0 ? [survivor] : [fresh]);
+
+  await resolveDedupContradictionOnSurvivor(h.ctx, verdict({ supersedeAuthorized: false }));
+
+  assert.equal(h.ifUnchangedWrites.length, 2, "the retry was attempted once");
+  assert.equal(h.plainWrites.length, 0, "a stale retry never falls back to an unchecked write");
+});
+
+test("a retry on a different duplicate keeps contradicts but cannot claim supersedes", async () => {
+  const winner = memoryFixture(SURVIVOR_ID);
+  const otherCopy = memoryFixture("other-copy", {
+    updated: "2026-08-02T00:00:00.000Z",
+  });
+  const retired = memoryFixture(OLD_ID, {
+    status: "superseded",
+    supersededBy: SURVIVOR_ID,
+  });
+  const h = makeCtx({
+    hot: [winner],
+    retiredOnLookup: retired,
+    unchangedWriteOk: [false, true],
+    resolveOutcome: "resolved",
+  });
+  let finds = 0;
+  h.ctx.storage.readAllMemories = async () => (finds++ === 0 ? [winner] : [otherCopy]);
+
+  await resolveDedupContradictionOnSurvivor(h.ctx, verdict({ supersedeAuthorized: true }));
+
+  assert.equal(h.ifUnchangedWrites.length, 2);
+  const patch = h.ifUnchangedWrites[1]!.patch;
+  assert.equal(
+    patch.supersedes,
+    undefined,
+    "supersedes binds to the confirmed replacement id, not any later match",
+  );
+  assert.ok(
+    (patch.links ?? []).some(
+      (l) => l.targetId === OLD_ID && l.linkType === "contradicts",
+    ),
+    "the contradicts link still lands on the retried copy",
+  );
 });
 
 test("null verdict is a no-op", async () => {
