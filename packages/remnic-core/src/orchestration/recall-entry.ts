@@ -30,6 +30,7 @@ import {
   memoriesToStandingEntries,
   prefixStandingMemoryBlock,
   renderStandingMemoryBlock,
+  StandingBlockFreezeCache,
 } from "../standing-memory-recall.js";
 import {
   notifyContextComposition,
@@ -74,6 +75,13 @@ export interface RecallEntryDeps {
 }
 
 export class RecallEntryCoordinator {
+  /**
+   * Workbook #238: the rendered standing block freezes per session for at
+   * most 24h so the upper recall payload stays byte-identical across turns
+   * and per-turn recall appends only to the volatile tail.
+   */
+  private readonly standingBlockFreeze = new StandingBlockFreezeCache();
+
   constructor(
     private readonly deps: RecallEntryDeps,
   ) {}
@@ -200,14 +208,21 @@ export class RecallEntryCoordinator {
       } catch (err) {
         log.warn(`standing-memory plan callback failed: ${err}`);
       }
-      try {
-        const memories = await this.deps.storage.readAllMemories({ abortSignal: abortController.signal });
-        standingText = renderStandingMemoryBlock(
-          this.deps.config,
-          memoriesToStandingEntries(memories, { requestingConnector: options.sourceConnector }),
-        );
-      } catch (err) {
-        log.warn(`standing memory block skipped: ${err}`);
+      const freezeKey = StandingBlockFreezeCache.keyFor(sessionKey, options.sourceConnector);
+      const frozenStanding = this.standingBlockFreeze.get(freezeKey);
+      if (frozenStanding !== null) {
+        standingText = frozenStanding;
+      } else {
+        try {
+          const memories = await this.deps.storage.readAllMemories({ abortSignal: abortController.signal });
+          standingText = renderStandingMemoryBlock(
+            this.deps.config,
+            memoriesToStandingEntries(memories, { requestingConnector: options.sourceConnector }),
+          );
+          this.standingBlockFreeze.set(freezeKey, standingText);
+        } catch (err) {
+          log.warn(`standing memory block skipped: ${err}`);
+        }
       }
     }
     let innerBudget = options.budgetCharsOverride;
