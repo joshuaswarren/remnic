@@ -13,6 +13,7 @@ import type {
   MemoryStatus,
 } from "./types.js";
 import { log } from "./logger.js";
+import { ensureMemoryCurrentCategoryStatusIndex } from "./memory-projection-indexes.js";
 import {
   displayErrorDetail,
   isLikelyBetterSqlite3NativeBindingError,
@@ -124,13 +125,10 @@ function migrateMemoryCurrentTable(db: BetterSqlite3Database): void {
   const columns = listTableColumns(db, "memory_current");
   if (columns.size === 0) return;
 
-  if (!columns.has("tags_json")) {
-    db.exec(`ALTER TABLE memory_current ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'`);
-  }
-  if (!columns.has("preview_text")) {
-    db.exec(`ALTER TABLE memory_current ADD COLUMN preview_text TEXT NOT NULL DEFAULT ''`);
-  }
+  if (!columns.has("tags_json")) db.exec(`ALTER TABLE memory_current ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'`);
+  if (!columns.has("preview_text")) db.exec(`ALTER TABLE memory_current ADD COLUMN preview_text TEXT NOT NULL DEFAULT ''`);
   if (!columns.has("private_record")) db.exec(`ALTER TABLE memory_current ADD COLUMN private_record INTEGER NOT NULL DEFAULT 0; UPDATE memory_current SET private_record = 1 WHERE tags_json LIKE '%support-passport-%'`);
+  ensureMemoryCurrentCategoryStatusIndex(db);
 }
 
 function memoryCurrentRequiresMigration(db: BetterSqlite3Database): boolean {
@@ -202,7 +200,6 @@ export function initializeMemoryProjectionDb(db: BetterSqlite3Database): void {
 
     CREATE INDEX IF NOT EXISTS idx_memory_current_category
       ON memory_current(category);
-
 
     CREATE TABLE IF NOT EXISTS memory_timeline (
       event_id TEXT PRIMARY KEY,
@@ -592,7 +589,7 @@ function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-function resolveProjectedMemoryPath(
+export function resolveProjectedMemoryPath(
   memoryDir: string,
   pathRel: string,
   requireExisting = false,

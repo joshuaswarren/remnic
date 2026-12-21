@@ -1,5 +1,6 @@
 import type { AdapterRegistry } from "./adapters/index.js";
 import type { EngramAccessService } from "./access-service.js";
+import type { McpToolProfile } from "./mcp-tool-profile.js";
 import type { TokenCapabilities } from "./access-token-capabilities.js";
 import type { SupportPassportExternalRequestHandler } from "./support-passport/public-http.js";
 
@@ -74,6 +75,8 @@ export interface EngramAccessHttpServerOptions {
   citationsAutoDetect?: boolean;
   /** Advertise legacy engram.* tool aliases on tools/list (issue #1427). Default true. */
   emitLegacyTools?: boolean;
+  /** MCP tools/list surface profile (Workbook #204). Default "full". */
+  mcpToolProfile?: McpToolProfile;
   /** Optional authenticated admin dashboard/config controls supplied by the host server. */
   adminControls?: RemnicAdminControls;
   /**

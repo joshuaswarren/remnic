@@ -24,7 +24,7 @@
  */
 
 import { inferMemoryStatus, isArchivedMemoryPath, toMemoryPathRel } from "../memory-lifecycle-ledger-utils.js";
-import type { MemoryFile, MemoryFrontmatter } from "../types.js";
+import type { MemoryFile, MemoryFrontmatter, MemoryStatus } from "../types.js";
 import { isUntrustedOrigin, parseOriginClass } from "./origin-authority.js";
 
 /** Frontmatter tag marking rows quarantined by this sweep (heal targets only these). */
@@ -40,6 +40,25 @@ export const UNTRUSTED_SOURCE_QUARANTINE_RULE_VERSION = "untrusted-source-quaran
 export function withoutUntrustedSourceQuarantineTag(tags: string[] | undefined): string[] | undefined {
   if (tags === undefined || !tags.includes(UNTRUSTED_SOURCE_QUARANTINE_TAG)) return tags;
   return tags.filter((tag) => tag !== UNTRUSTED_SOURCE_QUARANTINE_TAG);
+}
+
+/**
+ * Frontmatter patch for an operator disposition: writes the requested status
+ * and timestamp, and drops the sweep marker when present so a later heal
+ * cannot restore a row this path quarantined.
+ */
+export function dispositionFrontmatterPatch(
+  frontmatter: MemoryFrontmatter,
+  status: MemoryStatus,
+  now: Date | undefined,
+): Partial<MemoryFrontmatter> {
+  const tags = withoutUntrustedSourceQuarantineTag(frontmatter.tags);
+  const patch: Partial<MemoryFrontmatter> = {
+    status,
+    updated: (now ?? new Date()).toISOString(),
+  };
+  if (tags !== frontmatter.tags) patch.tags = tags;
+  return patch;
 }
 
 /**

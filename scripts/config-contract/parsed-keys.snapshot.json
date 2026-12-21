@@ -712,6 +712,7 @@
     "maxSummaryCount",
     "maxTranscriptTokens",
     "maxTranscriptTurns",
+    "mcpToolProfile",
     "meetings",
     "meetings.appPatterns",
     "meetings.audioOnlyMinMinutes",

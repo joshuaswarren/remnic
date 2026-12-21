@@ -647,6 +647,41 @@ const TOOL_OUTPUT_SCHEMAS: Readonly<Record<string, Record<string, unknown>>> = {
 };
 
 /**
+ * Output schemas for the core-profile tools (Workbook #204). The
+ * TOOL_OUTPUT_SCHEMAS literal above is frozen for the anti-slop gate, so
+ * `status` (the console_state snapshot shape) and `tools_discover` resolve
+ * here instead of as registry rows. `status` intentionally mirrors the
+ * console_state entry — keep the two in sync.
+ */
+function coreSurfaceToolOutputSchema(suffix: string) {
+  if (suffix === "status") {
+    return objectSchema({
+      capturedAt: T_STRING,
+      bufferState: T_OBJECT,
+      extractionQueue: T_OBJECT,
+      dedupRecent: T_ARRAY,
+      maintenanceLedgerTail: T_ARRAY,
+      qmdProbe: T_OBJECT,
+      daemon: T_OBJECT,
+      embeddingIndex: T_OBJECT,
+      errors: T_ARRAY,
+    });
+  }
+  if (suffix === "tools_discover") {
+    return objectSchema({
+      profile: T_STRING,
+      hiddenToolCount: T_NUMBER,
+      tools: {
+        type: "array",
+        items: objectSchema({ name: T_STRING, description: T_STRING, inputSchema: T_OBJECT }),
+      },
+      note: T_STRING,
+    });
+  }
+  return undefined;
+}
+
+/**
  * Apply outputSchema from the registry to every tool that lacks one.
  * Suffix resolution strips the canonical or legacy prefix so both
  * `remnic_*` and `engram.*` aliases inherit the same schema.
@@ -665,6 +700,8 @@ export function applyToolOutputSchemas<T extends { name: string; outputSchema?: 
       : name.startsWith(legacyPrefix)
         ? name.slice(legacyPrefix.length)
         : name;
-    return { ...tool, outputSchema: TOOL_OUTPUT_SCHEMAS[suffix] ?? { type: "object", additionalProperties: true } };
+    const outputSchema =
+      TOOL_OUTPUT_SCHEMAS[suffix] ?? coreSurfaceToolOutputSchema(suffix) ?? { type: "object", additionalProperties: true };
+    return { ...tool, outputSchema };
   });
 }

@@ -169,6 +169,7 @@ test("security quarantine-untrusted honors an operator-configured untrustedOrigi
       env: cliEnv(env),
     });
     assert.equal(result.exitCode, 0, `quarantine-untrusted failed: ${result.stderr}`);
+    // SAFETY: the CLI's --json path prints the quarantine sweep report serialized by the command.
     const report = JSON.parse(result.stdout) as {
       untrustedMatches: number;
       quarantinedMemoryIds: string[];

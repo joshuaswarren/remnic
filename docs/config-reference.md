@@ -1705,6 +1705,7 @@ retain the guarantee.
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `emitLegacyTools` | conditional (see below) | Advertise legacy `engram_*`/`engram.*` MCP tool aliases alongside canonical `remnic_*` names. On a fresh install the schema default is `false`, so only `remnic_*` is advertised; the value is sticky-`true` when legacy connector entries already exist on disk (so upgrades keep working). Set explicitly to override, or use `REMNIC_EMIT_LEGACY_TOOLS`. Tools stay callable under both names regardless. (issue #1427) |
+| `mcpToolProfile` | `"full"` | MCP `tools/list` surface profile (Workbook #204). `"full"` advertises every registered tool; `"core"` advertises only the core verbs (`recall`, `memory_store`, `memory_search`, `observe`, `entity_get`, `memory_timeline`, `memory_feedback`, `work_board`, `briefing`, `status`) plus `tools_discover`, which returns the hidden admin/rare tools with their input schemas for progressive discovery. Profile-hidden tools stay callable by name. Also settable via `--profile` on `engram access mcp-serve`. |
 | `citationsEnabled` | `false` | Emit oai-mem-citation blocks in recall responses |
 | `citationsAutoDetect` | `true` | Auto-detect Codex citation context |
 
@@ -2592,6 +2593,7 @@ value matches the shipped default.
 | `versioningMaxPerPage` | `50` | `50` |
 | `versioningSidecarDir` | `".versions"` | `".versions"` |
 | `emitLegacyTools` | `false` (fresh install; sticky-`true` when legacy entries exist) | `false` for `remnic_*`-only clients; leave sticky-`true` on upgraded installs |
+| `mcpToolProfile` | `"full"` | `"full"` for the complete surface; `"core"` for the ~10-verb minimal surface + `tools_discover` |
 | `citationsEnabled` | `false` | `false` |
 | `citationsAutoDetect` | `true` | `true` |
 | `taxonomyEnabled` | `false` | `false` |

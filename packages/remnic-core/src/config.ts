@@ -84,6 +84,7 @@ import {
   resolveEmitLegacyTools,
   resolveNamespaceCatalogEnabled,
 } from "./emit-legacy-tools.js";
+import { resolveMcpToolProfile, type McpToolProfileInput } from "./mcp-tool-profile.js";
 import { parseWearablesConfig } from "./wearables/config.js";
 import { parseCaptureCompanionConfigs } from "./location/parse-companions.js";
 import { parseLocationConfig } from "./location/config.js";
@@ -4041,6 +4042,12 @@ export function parseConfig(
     // the REMNIC_/ENGRAM_ env var (gotcha #9); default true for back-compat.
     // Malformed values fail fast rather than silently defaulting (gotcha #51).
     emitLegacyTools: resolveEmitLegacyTools(cfg.emitLegacyTools, rawOperatorConfig, runtimeSet),
+    // MCP tools/list surface profile (Workbook #204). Unknown values fail
+    // fast via resolveMcpToolProfile (rule 51); default "full" keeps the
+    // historical surface for existing installs.
+    // SAFETY: cfg values are untyped JSON; resolveMcpToolProfile normalizes
+    // scalars via String() and throws on unrecognized spellings (rule 51).
+    mcpToolProfile: resolveMcpToolProfile(cfg.mcpToolProfile as McpToolProfileInput),
     // Codex citation parity (issue #379)
     citationsEnabled: cfg.citationsEnabled === true,
     citationsAutoDetect: cfg.citationsAutoDetect !== false,

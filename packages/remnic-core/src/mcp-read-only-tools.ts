@@ -77,3 +77,10 @@ export const MCP_READ_ONLY_TOOL_SUFFIXES: Readonly<Record<string, true>> = {
   support_passport_cards_list: true,
   support_passport_grants_list: true,
 };
+
+/**
+ * Core-surface suffixes (Workbook #204) that are unambiguously read-only:
+ * `status` returns the console state snapshot and `tools_discover` lists
+ * hidden tool descriptors. Neither writes, flushes, or mutates.
+ */
+export const MCP_READ_ONLY_CORE_TOOL_SUFFIXES: ReadonlySet<string> = new Set(["status", "tools_discover"]);
