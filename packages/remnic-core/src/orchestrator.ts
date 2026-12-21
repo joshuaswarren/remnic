@@ -3710,7 +3710,8 @@ export class Orchestrator {
       allowDedicatedSurface?: boolean;
       asOfMs?: number;
       /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
-      asOfTsMs?: number;      blockedPaths?: Set<string>;
+      asOfTsMs?: number;
+      blockedPaths?: Set<string>;
       requestingConnector?: string;
     },
   ): QmdSearchResult[] {
@@ -3729,7 +3730,8 @@ export class Orchestrator {
       allowDedicatedSurface?: boolean;
       asOfMs?: number;
       /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
-      asOfTsMs?: number;      deadlineAtMs?: number | null;
+      asOfTsMs?: number;
+      deadlineAtMs?: number | null;
       abortSignal?: AbortSignal;
       dropUnresolved?: boolean;
       recallNamespaces?: readonly string[];
@@ -3760,7 +3762,8 @@ export class Orchestrator {
        */
       asOfMs?: number;
       /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
-      asOfTsMs?: number;      requestingConnector?: string;
+      asOfTsMs?: number;
+      requestingConnector?: string;
     },
   ): Promise<QmdSearchResult[]> {
     return this.recallSearchPipelineCoordinator.boostSearchResults(

@@ -826,6 +826,7 @@ export class RecallSearchPipelineCoordinator {
         deadlineAtMs: options.deadlineAtMs,
         ...(options.includeLowConfidence === true ? { includeLowConfidence: true } : {}),
         ...(typeof options.asOfMs === "number" ? { asOfMs: options.asOfMs } : {}),
+        asOfTsMs: options.asOfTsMs,
       });
       results = merged;
     }

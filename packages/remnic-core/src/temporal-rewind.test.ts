@@ -9,8 +9,16 @@ import { parseConfig } from "./config.js";
 import { RecallSearchPipelineCoordinator, type RecallSearchPipelineDeps } from "./orchestration/recall-search-pipeline.js";
 import { filterRecentScanMemories } from "./recall-state-view-anchors.js";
 import { memorySearchThroughScope, type ScopedMemorySearchDeps } from "./access-memory-search-fanout.js";
-import type { MemoryFile, MemoryFrontmatter } from "./types.js";
-import type { StorageManager } from "./index.js";
+import type { MemoryFile, MemoryFrontmatter, QmdSearchResult } from "./types.js";
+import { Orchestrator } from "./orchestrator.js";
+import { StorageManager } from "./storage.js";
+import type {
+  GraphRecallExpansionOptions,
+  GraphRecallExpansionResult,
+} from "./orchestration/graph-recall-coordinator.js";
+import type { SearchBackend } from "./search/port.js";
+import type { CapabilitySet } from "./capabilities.js";
+import type { RecallResultPartition } from "./orchestration/recall-rerank-coordinator.js";
 
 const ANCHOR = "2026-08-01T00:00:00.000Z";
 const ANCHOR_MS = Date.parse(ANCHOR);
@@ -216,4 +224,262 @@ test("memory_search without as_of_ts is unchanged; malformed anchor 400s", async
     () => memorySearchThroughScope(deps, { query: "x", asOfTs: "not-a-date" }),
     /as_of_ts must be a parseable ISO 8601/,
   );
+});
+
+
+// ------------------------------------------------- cold fallback pipeline ---
+
+type RecallFilterOptions = NonNullable<
+  Parameters<RecallSearchPipelineDeps["filterSearchResultsForRecall"]>[2]
+>;
+
+test("cold fallback pipeline drops memories created after the as_of_ts anchor", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-rewind-cold-"));
+  try {
+    const config = parseConfig({
+      openaiApiKey: "sk-test",
+      memoryDir,
+      workspaceDir: path.join(memoryDir, "workspace"),
+      namespaces: false,
+    });
+    const createdByPath = new Map<string, string>([
+      ["facts/old.md", "2026-07-01T00:00:00.000Z"],
+      ["facts/new.md", "2026-08-15T00:00:00.000Z"],
+    ]);
+    // SAFETY: partial deps — the recall-safety filter path under test reads
+    // only config and readQmdResultMemory through the preloaded map.
+    const filterDeps = {
+      config,
+      readQmdResultMemory: async (
+        resultPath: string,
+        _fallbackStorage: StorageManager,
+        _recallNamespaces?: readonly string[],
+        _preferredNamespace?: string,
+      ) => {
+        const created = createdByPath.get(resultPath);
+        return created ? memory(resultPath, created) : null;
+      },
+    } as RecallSearchPipelineDeps;
+    const filterCoordinator = new RecallSearchPipelineCoordinator(filterDeps);
+    const results: QmdSearchResult[] = [
+      { docid: "d1", path: "facts/old.md", score: 1, snippet: "old" },
+      { docid: "d2", path: "facts/new.md", score: 2, snippet: "new" },
+    ];
+    // SAFETY: partial deps — the cold pipeline under test exercises only the
+    // query-aware fallback step and delegates filtering to the real safety
+    // filter coordinator above.
+    const partialDeps = {
+      config,
+      qmd: searchBackendReturning([], false),
+      namespaceFromPath: (_p: string) => "default",
+      searchQueryAwareFallback: async (_prompt: string, _limit: number) => results,
+      filterSearchResultsForRecall: async (
+        rs: QmdSearchResult[],
+        preloaded?: Map<string, MemoryFile>,
+        options?: RecallFilterOptions,
+      ) => {
+        const loaded = await filterCoordinator.loadSearchResultMemoryMap(
+          rs,
+          preloaded,
+          options,
+        );
+        const filtered = filterCoordinator.filterSearchResultsByRecallSafety(
+          rs,
+          loaded.memoryByPath,
+          { ...options, blockedPaths: new Set<string>() },
+        );
+        return { results: filtered, memoryByPath: loaded.memoryByPath };
+      },
+      boostSearchResults: async (rs: QmdSearchResult[], _recallNamespaces: string[]) => rs,
+      recallRerankCoordinator: {
+        applyPreferenceDriftStage: async (rs: QmdSearchResult[], _namespaces: string[]) => rs,
+        diversifyRecallResultsWithHeadroom: (
+          _sectionId: string,
+          rs: QmdSearchResult[],
+          _limit: number,
+          _retrievalQuery?: string,
+          _caps?: CapabilitySet,
+          _stateViewActive?: boolean,
+        ): RecallResultPartition => ({ appliedResults: rs, headroomResults: rs }),
+      },
+    } satisfies Partial<RecallSearchPipelineDeps>;
+    // SAFETY: partial deps — the cold pipeline under test dereferences only
+    // the members supplied above.
+    const deps = partialDeps as RecallSearchPipelineDeps;
+    const coordinator = new RecallSearchPipelineCoordinator(deps);
+
+    const rewound = await coordinator.applyColdFallbackPipeline({
+      prompt: "x",
+      recallNamespaces: ["default"],
+      recallResultLimit: 5,
+      recallMode: "full",
+      asOfTsMs: ANCHOR_MS,
+    });
+    assert.deepEqual(
+      rewound.map((r) => r.path),
+      ["facts/old.md"],
+      "a memory created after the anchor must not leak through the cold fallback",
+    );
+    const unanchored = await coordinator.applyColdFallbackPipeline({
+      prompt: "x",
+      recallNamespaces: ["default"],
+      recallResultLimit: 5,
+      recallMode: "full",
+    });
+    assert.deepEqual(
+      unanchored.map((r) => r.path),
+      ["facts/old.md", "facts/new.md"],
+    );
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------- recallInternal call-site wiring ---
+
+type ColdFallbackOptions = Parameters<
+  RecallSearchPipelineCoordinator["applyColdFallbackPipeline"]
+>[0];
+type RecallFilterResult = Awaited<
+  ReturnType<RecallSearchPipelineDeps["filterSearchResultsForRecall"]>
+>;
+
+interface RecallInternalCallSeams {
+  expandResultsViaGraph(
+    options: GraphRecallExpansionOptions,
+  ): Promise<GraphRecallExpansionResult>;
+  applyColdFallbackPipeline(options: ColdFallbackOptions): Promise<QmdSearchResult[]>;
+  filterSearchResultsForRecall(
+    results: QmdSearchResult[],
+    preloadedMemoryMap?: Map<string, MemoryFile>,
+    options?: RecallFilterOptions,
+  ): Promise<RecallFilterResult>;
+}
+
+function searchBackendReturning(results: QmdSearchResult[], available = true): SearchBackend {
+  return {
+    async probe() {
+      return true;
+    },
+    isAvailable() {
+      return available;
+    },
+    debugStatus() {
+      return "rewind-stub";
+    },
+    async search() {
+      return results;
+    },
+    async searchGlobal() {
+      return [];
+    },
+    async bm25Search() {
+      return [];
+    },
+    async vectorSearch() {
+      return [];
+    },
+    async hybridSearch() {
+      return [];
+    },
+    async update() {},
+    async updateCollection() {},
+    async embed() {},
+    async embedCollection() {},
+    async ensureCollection() {
+      return "present";
+    },
+  };
+}
+
+test("recall threads as_of_ts into graph expansion, recall-safety filter, and cold fallback", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-rewind-orchestrator-"));
+  const storage = new StorageManager(memoryDir);
+  await storage.ensureDirectories();
+  await storage.writeMemory("fact", "alpha periscope fact about the harbour", { source: "test" });
+  const seed = (await storage.readAllMemories())[0];
+  assert.ok(seed);
+  const config = parseConfig({
+    openaiApiKey: "sk-test",
+    memoryDir,
+    workspaceDir: path.join(memoryDir, "workspace"),
+    qmdEnabled: true,
+    embeddingFallbackEnabled: false,
+    identityContinuityEnabled: false,
+    transcriptEnabled: false,
+    hourlySummariesEnabled: false,
+    namespacesEnabled: false,
+    recallPlannerEnabled: false,
+    graphRecallEnabled: true,
+    multiGraphMemoryEnabled: true,
+    initGateTimeoutMs: 1,
+  });
+  const orchestrator = new Orchestrator(config);
+  orchestrator.qmd = searchBackendReturning([
+    {
+      docid: seed.frontmatter.id,
+      path: seed.path,
+      score: 0.9,
+      snippet: seed.content,
+    },
+  ]);
+  // SAFETY: Object.getPrototypeOf resolves the runtime prototype, which
+  // carries the private cold-fallback and recall-filter seams this test
+  // observes (not reachable through the public Orchestrator type).
+  const proto: RecallInternalCallSeams = Object.getPrototypeOf(orchestrator);
+  const originalGraph = proto.expandResultsViaGraph;
+  const originalCold = proto.applyColdFallbackPipeline;
+  const originalFilter = proto.filterSearchResultsForRecall;
+  const graphOptions: GraphRecallExpansionOptions[] = [];
+  const coldOptions: ColdFallbackOptions[] = [];
+  const filterOptions: RecallFilterOptions[] = [];
+  proto.expandResultsViaGraph = async (options: GraphRecallExpansionOptions) => {
+    graphOptions.push(options);
+    return originalGraph.call(orchestrator, options);
+  };
+  proto.applyColdFallbackPipeline = async (options: ColdFallbackOptions) => {
+    coldOptions.push(options);
+    return originalCold.call(orchestrator, options);
+  };
+  proto.filterSearchResultsForRecall = async (
+    results: QmdSearchResult[],
+    preloadedMemoryMap?: Map<string, MemoryFile>,
+    options?: RecallFilterOptions,
+  ) => {
+    if (options) filterOptions.push(options);
+    return originalFilter.call(orchestrator, results, preloadedMemoryMap, options);
+  };
+  try {
+    await orchestrator.recall("alpha periscope", "agent:test", {
+      mode: "graph_mode",
+      asOfTs: ANCHOR,
+    });
+    assert.equal(graphOptions.length > 0, true, "graph expansion must run in graph_mode");
+    assert.equal(
+      graphOptions.every((options) => options.asOfTsMs === ANCHOR_MS),
+      true,
+      "every graph-expansion call must carry the rewind anchor",
+    );
+    assert.equal(
+      coldOptions.length > 0,
+      true,
+      "cold fallback must run when hot retrieval yields no results",
+    );
+    assert.equal(
+      coldOptions.every((options) => options.asOfTsMs === ANCHOR_MS),
+      true,
+      "every cold-fallback call must carry the rewind anchor",
+    );
+    assert.equal(
+      filterOptions.length > 0 && filterOptions.every((options) => options.asOfTsMs === ANCHOR_MS),
+      true,
+      "every recall-safety filter call must carry the rewind anchor",
+    );
+  } finally {
+    proto.expandResultsViaGraph = originalGraph;
+    proto.applyColdFallbackPipeline = originalCold;
+    proto.filterSearchResultsForRecall = originalFilter;
+    await orchestrator.destroy();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
 });
