@@ -38,15 +38,18 @@ test("qmd 2.9.0 compat: crashed embed child releases the lock and the retry reco
   const dir = mkdtempSync(join(tmpdir(), "qmd-crash-lock-"));
   // First embed leaves an on-disk lock then SIGKILLs itself (crash); the next
   // embed, as upstream 2.9.0 does, recovers the stale lock and exits clean.
+  // The script resolves its own directory from $0 so a TMPDIR containing a
+  // literal $ expression cannot re-expand inside the generated shell source.
   const qmd = writeFakeQmd(
     dir,
-    `if [ "$1" = "embed" ]; then
-  if [ -f "${dir}/embed.lock" ]; then
-    echo "recovered stale embed lock" >> "${dir}/invocations.log"
-    rm -f "${dir}/embed.lock"
+    `FIXTURE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "$1" = "embed" ]; then
+  if [ -f "$FIXTURE_DIR/embed.lock" ]; then
+    echo "recovered stale embed lock" >> "$FIXTURE_DIR/invocations.log"
+    rm -f "$FIXTURE_DIR/embed.lock"
     exit 0
   fi
-  touch "${dir}/embed.lock"
+  touch "$FIXTURE_DIR/embed.lock"
   kill -9 $$
 fi
 exit 0`
@@ -71,10 +74,11 @@ test("qmd 2.9.0 compat: embed blocked by a held lock retries instead of parking 
   // BUSY signature); the retry sees it released and succeeds.
   const qmd = writeFakeQmd(
     dir,
-    `if [ "$1" = "embed" ]; then
-  n=$(cat "${dir}/attempts" 2>/dev/null || echo 0)
+    `FIXTURE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "$1" = "embed" ]; then
+  n=$(cat "$FIXTURE_DIR/attempts" 2>/dev/null || echo 0)
   n=$((n + 1))
-  echo "$n" > "${dir}/attempts"
+  echo "$n" > "$FIXTURE_DIR/attempts"
   if [ "$n" -lt 2 ]; then
     echo "Error: database is locked" >&2
     exit 1
@@ -98,8 +102,9 @@ test("qmd 2.9.0 compat: idle-unload reload latency inside the embed budget still
   // success, not a crash or a timeout.
   const qmd = writeFakeQmd(
     dir,
-    `if [ "$1" = "embed" ]; then
-  echo "reloading model after idle unload" >> "${dir}/invocations.log"
+    `FIXTURE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "$1" = "embed" ]; then
+  echo "reloading model after idle unload" >> "$FIXTURE_DIR/invocations.log"
   sleep 1
   exit 0
 fi
