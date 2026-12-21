@@ -260,6 +260,11 @@ test("remote http endpoints are refused before any request; loopback http is all
     "http://10.0.0.5:8080/v1/rerank",
     "ftp://rerank.example.invalid/v1/rerank",
     "not-a-url",
+    // A hostname that merely starts with "127." is not the 127/8 loopback
+    // literal; it must not bypass the HTTPS requirement.
+    "http://127.evil.com/v1/rerank",
+    "http://127.0.0.1.evil.com:8080/v1/rerank",
+    "http://1270.0.0.1/v1/rerank",
   ]) {
     assert.equal(
       await rerankCloudOrNoop({ ...baseOpts, url, fetchImpl: impl }),

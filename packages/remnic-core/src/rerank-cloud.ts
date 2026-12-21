@@ -12,6 +12,7 @@
  * null to fail open (caller keeps pre-rerank order). Server-side batching is
  * the cross-encoder property; the client never fans out per candidate.
  */
+import { isIPv4 } from "node:net";
 import { log } from "./logger.js";
 import { readEnvVar } from "./runtime/env.js";
 import {
@@ -71,7 +72,7 @@ interface RerankWireResponse {
 function isLoopbackHost(hostname: string): boolean {
   if (hostname === "localhost" || hostname.endsWith(".localhost")) return true;
   if (hostname === "::1" || hostname === "[::1]") return true;
-  return hostname.startsWith("127.");
+  return isIPv4(hostname) && hostname.startsWith("127.");
 }
 
 function isConfidentialRerankUrl(raw: string): boolean {
