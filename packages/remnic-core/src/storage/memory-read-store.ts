@@ -20,6 +20,7 @@ import { isErrnoCode } from "../utils/errno.js";
 import { isPopulatedUnnamedEntityRecord } from "../utils/malformed-entity-record.js";
 import { isMacOsReplicationJunkBasename } from "../utils/macos-replication-junk.js";
 import { isAbortError } from "../abort-error.js";
+import { invalidateProactiveSignalsSectionCache } from "../proactive-surfacing.js";
 import { checkCorpusReadAbort, type CorpusReadOptions } from "../corpus-read-cancellation.js";
 import { filterWindowPathsByUpdatedAfter, orderWindowPaths } from "./windowed-memory-read.js";
 import { isValidTranscriptDate } from "../wearables/day-store.js";
@@ -66,6 +67,10 @@ const QUESTIONS_STALE_SERVE_MAX_MS = 10 * 60_000;
 export function retireQuestionsRefresh(dir: string): void {
   questionsRefreshGenerations.set(dir, (questionsRefreshGenerations.get(dir) ?? 0) + 1);
   questionsRefreshPromises.delete(dir);
+  // The proactive-signals SWR section caches collector output keyed on
+  // inputs a question write never touches; drop it so a resolved question
+  // cannot resurface for the cache TTL.
+  invalidateProactiveSignalsSectionCache();
 }
 
 /** Retire every in-flight questions scan (clearAllStaticCaches). */
@@ -830,7 +835,7 @@ export class MemoryReadStore {
   }
 
   async readQuestions(
-    opts?: { unresolvedOnly?: boolean; deadlineMs?: number },
+    opts?: { unresolvedOnly?: boolean; deadlineMs?: number; onDegraded?: () => void },
   ): Promise<
     Array<{
       id: string;
@@ -893,7 +898,10 @@ export class MemoryReadStore {
           }),
         ]);
         clearTimeout(timer);
-        if (outcome !== "done") return [];
+        if (outcome !== "done") {
+          opts?.onDegraded?.();
+          return [];
+        }
       }
       try {
         const questions = await refresh;
@@ -903,6 +911,7 @@ export class MemoryReadStore {
         if ((questionsRefreshGenerations.get(cacheKey) ?? 0) !== generation) continue;
         return filter(questions);
       } catch {
+        opts?.onDegraded?.();
         return [];
       }
     }

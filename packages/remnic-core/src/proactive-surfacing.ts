@@ -1,4 +1,5 @@
 import { resolveCreationMemoryCapabilities } from "./capabilities.js";
+import { invalidateProactiveSignalsSectionCache, registerProactiveInvalidationHook, serveProactiveSignalsSection, type ProactiveSectionComputation } from "./proactive-section-cache.js";
 import { log } from "./logger.js";
 import type { PluginConfig } from "./types.js";
 /**
@@ -287,6 +288,11 @@ interface InFlightCommitments {
   listeners: Set<(item: ProactiveSignalInput) => void>;
   completionListeners: Set<(items: ProactiveSignalInput[]) => void>;
   settled: boolean;
+  failed: boolean;
+  /** True when the scan completed but degraded (member I/O errors, unreadable
+   *  root): items may be served fail-soft, but joiners must mark their own
+   *  read unsettled via onFailed so nobody caches it. */
+  degraded: boolean;
   result: ProactiveSignalInput[];
 }
 
@@ -294,12 +300,18 @@ interface InFlightQuestionRead {
   version: number | undefined;
   completionListeners: Set<(questions: readonly ProactiveQuestionRecord[]) => void>;
   settled: boolean;
+  failed: boolean;
   result: readonly ProactiveQuestionRecord[];
 }
 
 const commitmentsCache = new Map<string, CachedCommitments>();
 const inFlightCommitments = new Map<string, InFlightCommitments>();
 const inFlightQuestionReads = new Map<string, InFlightQuestionRead>();
+// A question read that started before a question write/resolution is just as
+// stale as a section build that did — retire it on invalidation so a fresh
+// build cannot join pre-write data. The orphaned flight still settles its own
+// listeners; only new joiners are prevented.
+registerProactiveInvalidationHook(() => inFlightQuestionReads.clear());
 
 function setBoundedCommitmentsCache(dir: string, entry: CachedCommitments): void {
   if (commitmentsCache.has(dir)) {
@@ -315,6 +327,7 @@ export function clearProactiveCommitmentsCacheForTest(): void {
   commitmentsCache.clear();
   inFlightCommitments.clear();
   inFlightQuestionReads.clear();
+  invalidateProactiveSignalsSectionCache();
 }
 
 function unquoteYamlScalar(raw: string | undefined): string {
@@ -473,6 +486,9 @@ export async function readRecentCommitmentsFromDir(
     hotCacheTtlMs?: number;
     getCacheKeyId?: () => string | undefined;
     onItem?: (item: ProactiveSignalInput) => void;
+    /** Called when the read degrades to a partial/empty fail-soft result so
+     *  callers never cache it as settled. */
+    onFailed?: () => void;
   },
 ): Promise<ProactiveSignalInput[]> {
   if (signal?.aborted) return [];
@@ -518,9 +534,19 @@ export async function readRecentCommitmentsFromDir(
         for (const item of existingFlight.items) cacheOptions.onItem(item);
         existingFlight.listeners.add(cacheOptions.onItem);
       }
-      return awaitFlightWithCallerSignal(existingFlight, signal).finally(() => {
+      const joined = await awaitFlightWithCallerSignal(existingFlight, signal).finally(() => {
         if (cacheOptions?.onItem) existingFlight.listeners.delete(cacheOptions.onItem);
       });
+      // A scan that failed mid-flight must not serve its partial items as a
+      // settled read — surface the failure so the caller never caches them.
+      // A degraded scan serves its partial items but this joiner must mark
+      // its own read unsettled: the producer's onFailed only fired for the
+      // producing build, so a joiner would otherwise cache the partial read.
+      if (existingFlight.degraded) cacheOptions?.onFailed?.();
+      if (existingFlight.failed && !signal?.aborted) {
+        throw new Error("commitment scan failed");
+      }
+      return joined;
     }
     const settled = await waitForCommitmentFlightSettlement(existingFlight, signal);
     if (!settled || signal?.aborted) return [];
@@ -529,6 +555,9 @@ export async function readRecentCommitmentsFromDir(
   const items: ProactiveSignalInput[] = [];
   const listeners = new Set<(item: ProactiveSignalInput) => void>();
   if (cacheOptions?.onItem) listeners.add(cacheOptions.onItem);
+  // Degradation observed by the scan body; settleFlight publishes it onto the
+  // flight so joiners can mark their own reads unsettled (see `degraded`).
+  const scanOutcome = { degraded: false };
   const loadPromise = (async (): Promise<ProactiveSignalInput[]> => {
     let realMemoryDir: string;
     let realRoot: string;
@@ -541,8 +570,16 @@ export async function readRecentCommitmentsFromDir(
       realRoot = await realpath(expectedCommitmentsRoot);
       if (realRoot !== expectedCommitmentsRoot) return [];
     } catch (err) {
-      if (err instanceof Error && hasEnoentErrorCode(err) && canShareCache) {
+      const missing = err instanceof Error && hasEnoentErrorCode(err);
+      if (missing && canShareCache) {
         setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items: [] });
+      }
+      if (!missing) {
+        // Non-ENOENT realpath/lstat failures are I/O failures, not an empty
+        // result — mark the flight degraded so concurrent joiners surface
+        // their own failure and nobody caches the scan as settled.
+        cacheOptions?.onFailed?.();
+        scanOutcome.degraded = true;
       }
       return [];
     }
@@ -577,6 +614,10 @@ export async function readRecentCommitmentsFromDir(
         }
       }
     } catch {
+      // An unreadable root is an I/O failure, not an empty result — mark the
+      // flight degraded so joiners never cache a silent empty scan.
+      cacheOptions?.onFailed?.();
+      scanOutcome.degraded = true;
       return [];
     }
 
@@ -624,7 +665,14 @@ export async function readRecentCommitmentsFromDir(
           if (!(err instanceof Error && hasEnoentErrorCode(err))) hadIoError = true;
           mem = null;
         }
-        if (!mem) return;
+        if (!mem) {
+          // A null read of a file that passed lstat as a regular file is a
+          // transient read failure, not a legitimate skip: the file may
+          // hold a commitment. Mark the scan degraded so a partial result
+          // is never cached as settled.
+          hadIoError = true;
+          return;
+        }
         if (mem.frontmatter.category !== "commitment") return;
         const status = (mem.frontmatter.status ?? "").toLowerCase();
         if (status && status !== "active") return;
@@ -705,6 +753,13 @@ export async function readRecentCommitmentsFromDir(
       await scanFile(f, path.join(realRoot, f));
     }
 
+    if (hadIoError) {
+      // Degraded scan: serve the partial items fail-soft but mark the flight
+      // degraded — joiners surface their own failure so nobody caches this
+      // partial read as settled.
+      cacheOptions?.onFailed?.();
+      scanOutcome.degraded = true;
+    }
     const keyStable = !cacheOptions?.getCacheKeyId || cacheOptions.getCacheKeyId() === cacheKeyId;
     if (canShareCache && !hadIoError && keyStable) {
       setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items });
@@ -720,11 +775,14 @@ export async function readRecentCommitmentsFromDir(
     listeners,
     completionListeners: new Set<(loaded: ProactiveSignalInput[]) => void>(),
     settled: false,
+    failed: false,
+    degraded: false,
     result: items,
   };
   inFlightCommitments.set(storeKey, flight);
   const settleFlight = (loaded: ProactiveSignalInput[]) => {
     flight.settled = true;
+    flight.degraded = scanOutcome.degraded;
     flight.result = loaded;
     if (inFlightCommitments.get(storeKey) === flight) {
       inFlightCommitments.delete(storeKey);
@@ -737,11 +795,18 @@ export async function readRecentCommitmentsFromDir(
   };
   void loadPromise.then(
     (loaded) => settleFlight(loaded),
-    () => settleFlight([...flight.items]),
+    () => {
+      flight.failed = true;
+      settleFlight([...flight.items]);
+    },
   );
-  return awaitFlightWithCallerSignal(flight, signal).finally(() => {
+  const owned = await awaitFlightWithCallerSignal(flight, signal).finally(() => {
     if (cacheOptions?.onItem) listeners.delete(cacheOptions.onItem);
   });
+  if (flight.failed && !signal?.aborted) {
+    throw new Error("commitment scan failed");
+  }
+  return owned;
 }
 
 export interface ProactiveContradictionPairSummary {
@@ -769,16 +834,29 @@ export interface MaybeBuildProactiveSignalsOptions {
   namespace?: string;
   readAllMemories?: () => Promise<MemoryFile[]>;
   readQuestions?: () => Promise<ProactiveQuestionRecord[]>;
+  /** Producer-set flag: `readQuestions` resolved `[]` after its own
+   *  internal deadline — report this build unsettled so the truncated
+   *  result is never cached. */
+  readQuestionsTruncated?: { value: boolean };
   listContradictions?: (signal: AbortSignal, onMatch?: (pair: ProactiveContradictionPairSummary) => void) => Promise<ProactiveContradictionList>;
   maxWaitMs?: number;
   now?: () => number;
+  /** Stale-while-revalidate window for the assembled section. `0`
+   *  disables the section cache (every call computes). */
+  swrTtlMs?: number;
 }
+
+export { invalidateProactiveSignalsSectionCache } from "./proactive-section-cache.js";
 
 export async function maybeBuildProactiveSignalsSection(
   options: MaybeBuildProactiveSignalsOptions,
 ): Promise<string | null> {
-  if (!options.enabled) return null;
-  if (options.asOfMs !== undefined) return null;
+  return serveProactiveSignalsSection(options, computeProactiveSignalsSection);
+}
+
+async function computeProactiveSignalsSection(
+  options: MaybeBuildProactiveSignalsOptions,
+): Promise<ProactiveSectionComputation> {
   const clock = options.now ?? Date.now;
   const maxWaitMs = options.maxWaitMs ?? DEFAULT_PROACTIVE_MAX_WAIT_MS;
   const controller = new AbortController();
@@ -796,6 +874,7 @@ export async function maybeBuildProactiveSignalsSection(
     let questionCandidates: readonly ProactiveQuestionRecord[] = [];
     const partialMatches: ProactiveContradictionPairSummary[] = [];
     let finalContradictions: readonly ProactiveContradictionPairSummary[] | undefined;
+    let collectorFailed = false;
 
     const collectMatch = (pair: ProactiveContradictionPairSummary): void => {
       if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") return;
@@ -817,7 +896,11 @@ export async function maybeBuildProactiveSignalsSection(
     const commitmentsTask: Promise<void> = (async () => {
       if (!caps.commitmentLedger) return;
       if (options.readAllMemories) {
-        commitmentMemories = await options.readAllMemories().catch(() => []);
+        commitmentMemories = await options.readAllMemories().catch((err: Error) => {
+          collectorFailed = true;
+          log.warn("proactive-signals: readAllMemories failed; build not settled", { err: err.message });
+          return [];
+        });
         return;
       }
       const sources: Array<{
@@ -870,8 +953,13 @@ export async function maybeBuildProactiveSignalsSection(
               hotCacheTtlMs: src.hotCacheTtlMs,
               getCacheKeyId: src.getCacheKeyId,
               onItem: recordCommitment,
+              onFailed: () => { collectorFailed = true; },
             },
-          ).catch(() => []);
+          ).catch((err: Error) => {
+            collectorFailed = true;
+            log.warn("proactive-signals: readRecentCommitmentsFromDir failed; build not settled", { err: err.message });
+            return [];
+          });
           for (const item of batch) recordCommitment(item);
         }),
       );
@@ -894,13 +982,18 @@ export async function maybeBuildProactiveSignalsSection(
       const waitFlight = (
         target: InFlightQuestionRead,
       ): Promise<{ settled: boolean; questions: readonly ProactiveQuestionRecord[] }> => {
-        if (target.settled) return Promise.resolve({ settled: true, questions: target.result });
+        if (target.settled) {
+          return Promise.resolve({
+            settled: !target.failed,
+            questions: target.failed ? [] : target.result,
+          });
+        }
         if (controller.signal.aborted) return Promise.resolve({ settled: false, questions: [] });
         return new Promise((resolve) => {
           const onDone = (loaded: readonly ProactiveQuestionRecord[]) => {
             controller.signal.removeEventListener("abort", onAbort);
             target.completionListeners.delete(onDone);
-            resolve({ settled: true, questions: loaded });
+            resolve({ settled: !target.failed, questions: target.failed ? [] : loaded });
           };
           const onAbort = () => {
             target.completionListeners.delete(onDone);
@@ -916,7 +1009,12 @@ export async function maybeBuildProactiveSignalsSection(
         const existing = inFlightQuestionReads.get(questionKey);
         if (existing) {
           const outcome = await waitFlight(existing);
-          if (!outcome.settled || controller.signal.aborted) return;
+          if (controller.signal.aborted) return;
+          if (!outcome.settled) {
+            // A rejected or abandoned read must never serve as settled data.
+            collectorFailed = true;
+            return;
+          }
           if (existing.version === options.corpusVersion) {
             questionCandidates = outcome.questions;
             return;
@@ -927,6 +1025,7 @@ export async function maybeBuildProactiveSignalsSection(
           version: options.corpusVersion,
           completionListeners: new Set<(questions: readonly ProactiveQuestionRecord[]) => void>(),
           settled: false,
+          failed: false,
           result: [],
         };
         inFlightQuestionReads.set(questionKey, created);
@@ -944,34 +1043,61 @@ export async function maybeBuildProactiveSignalsSection(
         void Promise.resolve()
           .then(() => options.readQuestions?.() ?? [])
           .then(
-            (loaded) => settleQuestions(loaded),
-            () => settleQuestions([]),
+            (loaded) => {
+              // A truncated read resolves [] without throwing: mark the flight so
+              // joiners, not just the producing call, keep the build out of the settled cache.
+              if (options.readQuestionsTruncated?.value === true) created.failed = true;
+              settleQuestions(loaded);
+            },
+            (err: Error) => {
+              created.failed = true;
+              log.warn("proactive-signals: readQuestions failed; build not settled", { err: err.message });
+              settleQuestions([]);
+            },
           );
         const outcome = await waitFlight(created);
         if (outcome.settled) {
           questionCandidates = outcome.questions;
+        } else if (!controller.signal.aborted) {
+          collectorFailed = true;
         }
         return;
       }
     })();
 
     const contradictionsTask: Promise<void> = (async () => {
+      const onContradictionFailure = (err: Error): null => {
+        collectorFailed = true;
+        log.warn("proactive-signals: contradiction scan failed; build not settled", { err: err.message });
+        return null;
+      };
       const listed = options.listContradictions
-        ? await options.listContradictions(controller.signal, collectMatch).catch(() => null)
+        ? await options.listContradictions(controller.signal, collectMatch).catch(onContradictionFailure)
         : await listPairsAsync(options.memoryDir, {
             filter: "unresolved",
             namespace: options.namespace,
             limit: 16,
             signal: controller.signal,
             onMatch: collectMatch,
-          }).catch(() => null);
+            onFailed: () => { collectorFailed = true; },
+          }).catch(onContradictionFailure);
       if (listed && !controller.signal.aborted) {
         finalContradictions = listed.pairs;
       }
     })();
 
-    const allDone = Promise.allSettled([commitmentsTask, questionsTask, contradictionsTask]);
+    const allDone = Promise.allSettled([commitmentsTask, questionsTask, contradictionsTask]).then(
+      (results) => {
+        if (results.some((r) => r.status === "rejected")) collectorFailed = true;
+      },
+    );
     await Promise.race([allDone, deadlinePromise]);
+    // A deadline-cut or collector-failed build assembled partial signals —
+    // serve it to this caller but never cache it as the settled value. A
+    // questions read resolved `[]` after its own internal deadline is the
+    // same poison: the producer flags it so no truncated list is cached.
+    const settled =
+      !controller.signal.aborted && !collectorFailed && !(options.readQuestionsTruncated?.value ?? false);
     controller.abort();
 
     const rawContradictions: ProactiveContradictionPairSummary[] = [];
@@ -1003,9 +1129,9 @@ export async function maybeBuildProactiveSignalsSection(
       questions: questionCandidates,
       maxItems: DEFAULT_PROACTIVE_SURFACING_LIMIT,
     });
-    return formatProactiveSignalsSection(signals);
+    return { section: formatProactiveSignalsSection(signals), settled };
   } catch {
-    return null;
+    return { section: null, settled: false };
   } finally {
     if (timer) clearTimeout(timer);
   }
