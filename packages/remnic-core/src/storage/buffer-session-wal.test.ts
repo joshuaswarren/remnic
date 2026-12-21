@@ -1147,6 +1147,77 @@ test("claim staging sees appended turns and retiring the row compacts them", asy
   }
 });
 
+test("a concurrent delete between append steps falls back to a full rewrite (no lost turns)", async () => {
+  const { wal, stateDir, bufferDir, cleanup } = newWal();
+  try {
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    const turns = [turn("d1", "pi:race")];
+    await wal.save("pi:race", entry(turns));
+
+    // A second writer deletes the session outright. Our stale mark still
+    // points at the old rev; the append must observe the missing state
+    // row inside its transaction and take the full-rewrite path — never
+    // half-append turn rows for a row that no longer exists.
+    const other = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    await other.remove("pi:race");
+
+    turns.push(turn("d2", "pi:race"));
+    await wal.save("pi:race", entry(turns));
+
+    const loaded = await other.load();
+    assert.deepEqual(
+      loaded.entries?.["pi:race"]?.turns.map((t) => t.content),
+      ["d1", "d2"],
+      "the writer's full entry survives a racing delete, last-writer-wins",
+    );
+    assert.equal(turnRowCount(dbPath, "pi:race"), 0, "no orphan turn rows may outlive a deleted row");
+
+    // And appends resume cleanly on the recreated row.
+    turns.push(turn("d3", "pi:race"));
+    await wal.save("pi:race", entry(turns));
+    assert.equal(turnRowCount(dbPath, "pi:race"), 1);
+    assert.deepEqual(
+      (await wal.load()).entries?.["pi:race"]?.turns.map((t) => t.content),
+      ["d1", "d2", "d3"],
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("caller mutation of a saved turns array cannot alias the append watermark", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  try {
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    const t1 = turn("m1", "pi:alias");
+    const t2 = turn("m2", "pi:alias");
+    const live = [t1, t2];
+    await wal.save("pi:alias", entry(live));
+    const bodyBefore = sessionBodyOf(dbPath, "pi:alias");
+
+    // The caller mutates the LIVE array it last saved — a mark holding
+    // that reference would see the mutation; the sliced snapshot must not.
+    live.length = 0;
+    live.push(turn("stale", "pi:alias"));
+
+    // A fresh entry extending the ORIGINAL turn objects still extends the
+    // stored prefix — the mark's snapshot proves it and the save appends.
+    await wal.save("pi:alias", entry([t1, t2, turn("m3", "pi:alias")]));
+    assert.equal(
+      turnRowCount(dbPath, "pi:alias"),
+      1,
+      "the sliced mark still proves the prefix — this must append, not rewrite",
+    );
+    assert.deepEqual(sessionBodyOf(dbPath, "pi:alias"), bodyBefore, "append kept the body untouched");
+    assert.deepEqual(
+      (await wal.load()).entries?.["pi:alias"]?.turns.map((t) => t.content),
+      ["m1", "m2", "m3"],
+    );
+  } finally {
+    cleanup();
+  }
+});
+
 test("a second store's save invalidates the append watermark (no mis-append)", async () => {
   const { wal, stateDir, bufferDir, cleanup } = newWal();
   try {

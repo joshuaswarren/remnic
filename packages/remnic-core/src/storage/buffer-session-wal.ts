@@ -508,7 +508,7 @@ export class BufferSessionWal {
     this.writeMarks.set(key, {
       rev,
       turnCount: entry.turns.length,
-      turns: entry.turns,
+      turns: entry.turns.slice(),
       retained: entry.retainedTurns === undefined ? undefined : entry.retainedTurns.slice(),
     });
   }
@@ -528,32 +528,59 @@ export class BufferSessionWal {
     key: string,
     entry: BufferEntryState,
   ): boolean {
-    // The state row joins sessions so an orphan state row (no body) can
-    // never reach the append path.
-    const row = readAppendStateRow(db, key);
-    const turnCount = row?.turn_count;
-    if (row === undefined || turnCount === undefined) return false;
     const turns = entry.turns;
-    if (turns.length < turnCount) return false;
-    const mark = this.writeMarks.get(key);
-    let prefixMatches: boolean;
-    if (mark !== undefined && row.rev === mark.rev && turnCount === mark.turnCount) {
-      // Warm path: the row holds exactly what this process last wrote —
-      // identical turn objects on that prefix means pure extension.
-      prefixMatches = sameTurnObjects(mark.retained, entry.retainedTurns);
-      for (let i = 0; prefixMatches && i < turnCount; i += 1) {
-        if (turns[i] !== mark.turns[i]) prefixMatches = false;
+    // The state read, the prefix proofs and the tail write all live INSIDE
+    // the transaction: reading the row outside and writing later would be
+    // a TOCTOU — a concurrent deleteEntry/rewrite could slip between them.
+    const append = db.transaction((): number | null => {
+      // The state row joins sessions so an orphan state row (no body) can
+      // never reach the append path.
+      const row = readAppendStateRow(db, key);
+      const turnCount = row?.turn_count;
+      if (row === undefined || turnCount === undefined || turns.length < turnCount) return null;
+      const mark = this.writeMarks.get(key);
+      let prefixMatches: boolean;
+      if (mark !== undefined && row.rev === mark.rev && turnCount === mark.turnCount) {
+        // Warm path: the row holds exactly what this process last wrote —
+        // identical turn objects on that prefix means pure extension.
+        prefixMatches = sameTurnObjects(mark.retained, entry.retainedTurns);
+        for (let i = 0; prefixMatches && i < turnCount; i += 1) {
+          if (turns[i] !== mark.turns[i]) prefixMatches = false;
+        }
+      } else {
+        // Cold path: the stored digest chains are the content proof — the
+        // caller's first turnCount turns are exactly the stored state iff
+        // the folded digests match (same for retainedTurns).
+        prefixMatches =
+          turnChainDigest(turns.slice(0, turnCount)) === row.turn_chain &&
+          turnChainDigest(entry.retainedTurns ?? []) === row.retained_chain;
       }
-    } else {
-      // Cold path: the stored digest chains are the content proof — the
-      // caller's first turnCount turns are exactly the stored state iff
-      // the folded digests match (same for retainedTurns).
-      prefixMatches =
-        turnChainDigest(turns.slice(0, turnCount)) === row.turn_chain &&
-        turnChainDigest(entry.retainedTurns ?? []) === row.retained_chain;
-    }
-    if (!prefixMatches) return false;
-    const append = db.transaction(() => {
+      if (!prefixMatches) return null;
+      const rev = this.nextRev(db);
+      // CAS the bookkeeping row BEFORE writing the tail: the append may
+      // commit only while the row still holds the rev it was proven
+      // against. A concurrent deleteEntry/rewrite changes rev or removes
+      // the row — .changes 0 aborts the append (rollback leaves no orphan
+      // turn rows) and the caller falls back to a full rewrite, so a
+      // racing delete/rewrite can never lose turns or corrupt
+      // session_state. Mutable bookkeeping lives on this small row: an
+      // UPDATE on the sessions row itself would rewrite the whole sealed
+      // BLOB (the multi-second stall this path exists to remove).
+      const cas = db
+        .prepare(
+          `UPDATE session_state SET turn_count = ?, turn_chain = ?, last_extraction_at = ?, extraction_count = ?, updated_ms = ?, rev = ? WHERE key = ? AND rev = ?`,
+        )
+        .run(
+          turns.length,
+          turnChainDigest(turns.slice(turnCount), row.turn_chain),
+          entry.lastExtractionAt ?? null,
+          entry.extractionCount ?? 0,
+          Date.now(),
+          rev,
+          key,
+          row.rev,
+        );
+      if (cas.changes !== 1) return null;
       const insert = db.prepare("INSERT INTO session_turns (key, ord, body) VALUES (?, ?, ?)");
       for (let i = turnCount; i < turns.length; i += 1) {
         insert.run(
@@ -562,28 +589,22 @@ export class BufferSessionWal {
           this.crypto.seal(Buffer.from(JSON.stringify(turns[i]), "utf8"), this.turnAadPath(key, i)),
         );
       }
-      const rev = this.nextRev(db);
-      // Mutable bookkeeping lives on the small session_state row: an
-      // UPDATE on the sessions row itself would rewrite the whole sealed
-      // BLOB (the multi-second stall this path exists to remove).
-      db.prepare(
-        `UPDATE session_state SET turn_count = ?, turn_chain = ?, last_extraction_at = ?, extraction_count = ?, updated_ms = ?, rev = ? WHERE key = ?`,
-      ).run(
-        turns.length,
-        turnChainDigest(turns.slice(turnCount), row.turn_chain),
-        entry.lastExtractionAt ?? null,
-        entry.extractionCount ?? 0,
-        Date.now(),
-        rev,
-        key,
-      );
       return rev;
     });
-    const rev = append();
+    let rev: number | null;
+    try {
+      rev = append();
+    } catch (err) {
+      // A concurrent writer holding the WAL write lock aborts the CAS —
+      // the structural rewrite path re-reads and retries cleanly.
+      if (err instanceof Error && "code" in err && err.code === "SQLITE_BUSY") return false;
+      throw err;
+    }
+    if (rev === null) return false;
     this.writeMarks.set(key, {
       rev,
       turnCount: turns.length,
-      turns,
+      turns: turns.slice(),
       retained: entry.retainedTurns === undefined ? undefined : entry.retainedTurns.slice(),
     });
     return true;
@@ -1146,7 +1167,7 @@ export class BufferSessionWal {
       this.writeMarks.set(key, {
         rev,
         turnCount: entry.turns.length,
-        turns: entry.turns,
+        turns: entry.turns.slice(),
         retained: entry.retainedTurns === undefined ? undefined : entry.retainedTurns.slice(),
       });
     }
