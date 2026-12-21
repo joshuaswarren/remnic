@@ -40,16 +40,18 @@ export interface WorkerResult {
  */
 export function applyWorkerPlaneDefaults(merged: MergedRemnicRecord): MergedRemnicRecord {
   const next = { ...merged };
-  // Default off only when the operator left the field unset. Any explicit
-  // value (including a truthy string or an invalid type) is preserved so
-  // parseConfig reports it instead of this gate silently masking it.
-  if (next.qmdDaemonEnabled === undefined) next.qmdDaemonEnabled = false;
+  // Default off only when the operator left the field unset. JSON null is
+  // treated as unset too: parseConfig would otherwise read `null !== false`
+  // as enabled. Any other explicit value (including a truthy string or an
+  // invalid type) is preserved so parseConfig reports it instead of this
+  // gate silently masking it.
+  if (next.qmdDaemonEnabled == null) next.qmdDaemonEnabled = false;
   const wearables = next.wearables;
   if (isPlainRecord(wearables)) {
-    if (wearables.autoSyncEnabled === undefined) {
+    if (wearables.autoSyncEnabled == null) {
       next.wearables = { ...wearables, autoSyncEnabled: false };
     }
-  } else if (wearables === undefined) {
+  } else if (wearables == null) {
     next.wearables = { autoSyncEnabled: false };
   }
   return next;

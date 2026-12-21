@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -142,14 +142,21 @@ test("a saturated dated budget stats no undated files at all", async () => {
     );
     const end = new Date(now + 1);
     const start = new Date(now - 12 * 3_600_000);
-    // Dated files = budget = 2: the undated file is never stamped nor
-    // visited — its entry cannot surface.
-    const got = await readBoundedRecentEntries(root, files, start, end, 2);
+    // Count stat calls per path; the legacy file must never be stat'd when
+    // dated files saturate the budget (otherwise its entry could surface).
+    let legacyStats = 0;
+    const countingStat = ((p: string, opts?: { bigint?: boolean }) => {
+      if (p.endsWith("legacy.jsonl")) legacyStats += 1;
+      return stat(p, opts);
+    }) as typeof stat;
+    const got = await readBoundedRecentEntries(root, files, start, end, 2, countingStat);
     assert.deepEqual(got.map((e) => e.turnId), ["t0", "t1"]);
+    assert.equal(legacyStats, 0, "saturated budget must not stat the legacy file at all");
     // And the reverse bound: the undated file IS visited when budget
     // remains — proof the gate only skips it when dated files saturate.
-    const wide = await readBoundedRecentEntries(root, files, start, end, 5);
+    const wide = await readBoundedRecentEntries(root, files, start, end, 5, countingStat);
     assert.deepEqual(wide.map((e) => e.turnId), ["t0", "t1", "legacy"]);
+    assert.ok(legacyStats > 0, "remaining budget must stat the legacy file");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

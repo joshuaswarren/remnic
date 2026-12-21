@@ -169,6 +169,8 @@ export async function readBoundedRecentEntries(
   start: Date,
   end: Date,
   maxFiles: number,
+  // Test seam: lets tests count stat calls without patching node builtins.
+  statFile: typeof stat = stat,
 ): Promise<TranscriptEntry[]> {
   if (!Number.isInteger(maxFiles) || maxFiles < 1) {
     throw new RangeError("readBoundedRecentEntries: maxFiles must be a positive integer");
@@ -190,7 +192,7 @@ export async function readBoundedRecentEntries(
   }
   const stamp = async (f: string) => {
     const filePath = path.join(transcriptsDir, f);
-    return { filePath, mtimeMs: await stat(filePath).then((s) => s.mtimeMs, () => -Infinity) };
+    return { filePath, mtimeMs: await statFile(filePath).then((s) => s.mtimeMs, () => -Infinity) };
   };
   const stampedDated = await mapLimited(dated, stamp);
   // Dated files first, newest-modified first: they are date-partitioned,

@@ -40,6 +40,28 @@ test("worker plane defaults respect explicit false and non-boolean wearables sha
   assert.equal(scalar.wearables, true, "non-object wearables pass through untouched");
 });
 
+test("worker plane defaults treat explicit null as unset and round-trip through parseConfig", () => {
+  // JSON null used to skip the gate (`null !== undefined`) and then read as
+  // enabled inside parseConfig (`null !== false`). It must default off.
+  const merged = applyWorkerPlaneDefaults({
+    qmdDaemonEnabled: null,
+    wearables: null,
+  } as never);
+  assert.equal(merged.qmdDaemonEnabled, false);
+  assert.deepEqual(merged.wearables, { autoSyncEnabled: false });
+  const config = parseConfig(merged);
+  assert.equal(config.qmdDaemonEnabled, false);
+  assert.equal(config.wearables.autoSyncEnabled, false);
+
+  const member = applyWorkerPlaneDefaults({
+    wearables: { enabled: true, autoSyncEnabled: null },
+  } as never);
+  assert.deepEqual(
+    isPlainRecord(member.wearables) ? member.wearables.autoSyncEnabled : undefined,
+    false,
+  );
+});
+
 test("worker plane defaults preserve explicit values verbatim, including truthy strings", () => {
   // A truthy string is not `undefined`: the gate must not clobber it
   // to false or hide it from parseConfig's validation.
