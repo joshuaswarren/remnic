@@ -1,0 +1,85 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import {
+  CUSUM_INITIAL,
+  cusumGateStatePath,
+  cusumObserve,
+  readCusumGateEntries,
+  writeCusumGateEntries,
+} from "./cusum-gate.js";
+
+const TUNING = { baselineAlpha: 0.5, slack: 0.3, alarm: 0.6 };
+
+test("a single strong observation alarms; a marginal one only accumulates", () => {
+  const strong = cusumObserve(CUSUM_INITIAL, 0.9, TUNING);
+  assert.equal(strong.alarmed, true);
+  assert.equal(strong.next.s, 0, "alarm resets the accumulator");
+
+  const marginal = cusumObserve(CUSUM_INITIAL, 0.55, TUNING);
+  assert.equal(marginal.alarmed, false);
+  assert.ok(marginal.next.s > 0 && marginal.next.s < TUNING.alarm);
+});
+
+test("persistent shifts reliably alarm while the frozen baseline cannot drift upward", () => {
+  // Three consecutive 0.55 observations: 0.25, 0.5, then 0.75 >= 0.6 alarm.
+  let acc = CUSUM_INITIAL;
+  assert.equal(cusumObserve(acc, 0.55, TUNING).alarmed, false);
+  acc = cusumObserve(acc, 0.55, TUNING).next;
+  acc = cusumObserve(acc, 0.55, TUNING).next;
+  const third = cusumObserve(acc, 0.55, TUNING);
+  assert.equal(third.alarmed, true);
+  assert.equal(third.next.baseline, 0, "baseline never learned from the out-of-control run");
+});
+
+test("the baseline learns only from in-control observations", () => {
+  // A low observation keeps S at zero, so the baseline EMA absorbs it.
+  const learned = cusumObserve(CUSUM_INITIAL, 0.1, TUNING);
+  assert.equal(learned.next.s, 0);
+  assert.ok(learned.next.baseline > 0, "baseline moved toward the observation");
+
+  // The same low observation while S > 0 decays S but must NOT lift the
+  // baseline — that is the frozen-baseline property.
+  const mid = { baseline: 0, s: 0.5 };
+  const decayed = cusumObserve(mid, 0.1, TUNING);
+  assert.equal(decayed.next.baseline, 0, "frozen while s > 0");
+  assert.ok(decayed.next.s < mid.s);
+});
+
+test("in-control observations decay a partial accumulation back to zero", () => {
+  const partial = { baseline: 0, s: 0.5 };
+  const first = cusumObserve(partial, 0, TUNING);
+  assert.equal(first.next.s, 0.2);
+  const second = cusumObserve(first.next, 0, TUNING);
+  assert.equal(second.next.s, 0);
+});
+
+test("gate state round-trips through the state file; malformed state reads cold", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-cusum-gate-"));
+  try {
+    const file = cusumGateStatePath(dir, "test-gate");
+    assert.equal(file, path.join(dir, "state", "test-gate.json"));
+    assert.deepEqual(await readCusumGateEntries(file), []);
+
+    await writeCusumGateEntries(
+      file,
+      [
+        { key: "entity:alice", baseline: 0.2, s: 0.4, observedAt: "2026-01-01T00:00:00.000Z" },
+        { key: "entity:zero", baseline: 0, s: 0, observedAt: "2026-01-01T00:00:00.000Z" },
+      ],
+      "2026-01-01T00:00:00.000Z",
+    );
+    const loaded = await readCusumGateEntries(file);
+    assert.equal(loaded.length, 1, "pure-zero entries carry no signal and are dropped");
+    assert.equal(loaded[0]?.key, "entity:alice");
+    assert.equal(loaded[0]?.s, 0.4);
+
+    await writeFile(file, "{ not json", "utf-8");
+    assert.deepEqual(await readCusumGateEntries(file), [], "malformed state reads cold");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

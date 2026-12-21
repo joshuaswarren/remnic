@@ -294,6 +294,7 @@
     "continuityAuditEnabled",
     "continuityIncidentLoggingEnabled",
     "contradictionAutoResolve",
+    "contradictionCusum",
     "contradictionDetectionEnabled",
     "contradictionLocalization",
     "contradictionLocalization.anchorCandidates",
