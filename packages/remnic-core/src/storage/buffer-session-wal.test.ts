@@ -766,3 +766,260 @@ test("pre-migration rows (no count columns) still count — decrypted once, then
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test("an appended save writes only the tail row — the session body blob stays byte-identical", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  const db = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+  try {
+    const base = [turn("t1", "pi:hot"), turn("t2", "pi:hot"), turn("t3", "pi:hot")];
+    await wal.save("pi:hot", entry(base));
+    // SAFETY: the prepared statement selects only `body`, so the row is { body }.
+    const before = (db.prepare("SELECT body FROM sessions WHERE key = ?").get("pi:hot") as { body: Buffer }).body;
+
+    await wal.save("pi:hot", entry([...base, turn("t4", "pi:hot")]));
+
+    // SAFETY: same single-column select as above.
+    const after = (db.prepare("SELECT body FROM sessions WHERE key = ?").get("pi:hot") as { body: Buffer }).body;
+    assert.ok(after.equals(before), "a tail append must not rewrite the sealed session blob");
+    // SAFETY: the prepared statement selects only ord/kind, so rows are { ord, kind }.
+    const tails = db
+      .prepare("SELECT ord, kind FROM session_turns WHERE key = ? ORDER BY ord")
+      .all("pi:hot") as { ord: number; kind: string }[];
+    assert.deepEqual(tails, [{ ord: 3, kind: "t" }], "the appended turn lands as one tail row at the next ord");
+
+    const loaded = await wal.load();
+    assert.deepEqual(
+      loaded.entries?.["pi:hot"]?.turns.map((t) => t.content),
+      ["t1", "t2", "t3", "t4"],
+      "reads merge embedded turns with the appended tail in order",
+    );
+    const counts = await wal.peekCounts();
+    assert.equal(counts.get("pi:hot")?.turns, 4, "the count column tracks the appended tail");
+  } finally {
+    db.close();
+    cleanup();
+  }
+});
+
+test("a tail append seals only the new turns, not the whole session body", async () => {
+  const sealedSizes: number[] = [];
+  const spyCrypto: BufferSessionWalCrypto = {
+    seal: (content, aadPath) => {
+      sealedSizes.push(content.length);
+      return plaintextCrypto.seal(content, aadPath);
+    },
+    open: (blob, aadPath) => plaintextCrypto.open(blob, aadPath),
+  };
+  const { wal, cleanup } = newWal(spyCrypto);
+  try {
+    const base = [turn("t1", "pi:spy"), turn("t2", "pi:spy"), turn("t3", "pi:spy")];
+    await wal.save("pi:spy", entry(base));
+    const wholeBodySize = sealedSizes[sealedSizes.length - 1] ?? 0;
+    sealedSizes.length = 0;
+
+    await wal.save("pi:spy", entry([...base, turn("t4", "pi:spy"), turn("t5", "pi:spy")]));
+    assert.equal(sealedSizes.length, 2, "two appended turns = two per-turn seals, no body reseal");
+    assert.ok(
+      sealedSizes.every((n) => n < wholeBodySize),
+      `each tail seal (${sealedSizes}) must be smaller than the whole-body seal (${wholeBodySize})`,
+    );
+    assert.deepEqual(sealedSizes, [
+      Buffer.byteLength(JSON.stringify(turn("t4", "pi:spy")), "utf8"),
+      Buffer.byteLength(JSON.stringify(turn("t5", "pi:spy")), "utf8"),
+    ]);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a non-tail save rewrites the row whole and retires prior tail rows", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  const db = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+  try {
+    await wal.save("pi:edit", entry([turn("a", "pi:edit"), turn("b", "pi:edit")]));
+    await wal.save("pi:edit", entry([turn("a", "pi:edit"), turn("b", "pi:edit"), turn("c", "pi:edit")]));
+    // SAFETY: aggregate selects a single count column.
+    const tailCount = () =>
+      (db.prepare("SELECT COUNT(*) AS n FROM session_turns WHERE key = ?").get("pi:edit") as { n: number }).n;
+    assert.equal(tailCount(), 1);
+    // SAFETY: the prepared statement selects only `body`.
+    const bodyBefore = (db.prepare("SELECT body FROM sessions WHERE key = ?").get("pi:edit") as { body: Buffer }).body;
+
+    // Rewrite mid-prefix (same tail element, different middle): not a
+    // verifiable append — the structural path must take over and the stale
+    // tail row must retire, or its ord would collide on the next append.
+    await wal.save("pi:edit", entry([turn("a", "pi:edit"), turn("B2", "pi:edit"), turn("c", "pi:edit")]));
+
+    // SAFETY: same single-column `body` select as above.
+    const bodyAfter = (db.prepare("SELECT body FROM sessions WHERE key = ?").get("pi:edit") as { body: Buffer }).body;
+    assert.equal(bodyAfter.equals(bodyBefore), false, "a structural save rewrites the blob");
+    assert.equal(tailCount(), 0, "structural rewrite clears superseded tail rows");
+    const loaded = await wal.load();
+    assert.deepEqual(loaded.entries?.["pi:edit"]?.turns.map((t) => t.content), ["a", "B2", "c"]);
+
+    // Shrink also falls to the structural path.
+    await wal.save("pi:edit", entry([turn("a", "pi:edit")]));
+    assert.equal(tailCount(), 0);
+    assert.equal((await wal.load()).entries?.["pi:edit"]?.turns.length, 1);
+  } finally {
+    db.close();
+    cleanup();
+  }
+});
+
+test("retained-turn growth appends tail rows too", async () => {
+  const { wal, cleanup } = newWal();
+  try {
+    const withRetained = (turns: BufferTurn[], retainedTurns: BufferTurn[]): BufferEntryState => ({
+      turns,
+      lastExtractionAt: null,
+      extractionCount: 1,
+      retainedTurns,
+    });
+    const t = [turn("t1", "pi:ret")];
+    const r1 = [turn("r1", "pi:ret")];
+    await wal.save("pi:ret", withRetained(t, r1));
+    await wal.save("pi:ret", withRetained([...t, turn("t2", "pi:ret")], [...r1, turn("r2", "pi:ret")]));
+
+    const loaded = await wal.load();
+    assert.deepEqual(loaded.entries?.["pi:ret"]?.turns.map((x) => x.content), ["t1", "t2"]);
+    assert.deepEqual(loaded.entries?.["pi:ret"]?.retainedTurns?.map((x) => x.content), ["r1", "r2"]);
+    const counts = await wal.peekCounts();
+    assert.equal(counts.get("pi:ret")?.turns, 2);
+    assert.equal(counts.get("pi:ret")?.retainedTurns, 2);
+  } finally {
+    cleanup();
+  }
+});
+
+test("remove, reconcile and claim retirement all clear appended tail rows", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  const db = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+  try {
+    // SAFETY: aggregate selects a single count column.
+    const tailRows = () =>
+      (db.prepare("SELECT COUNT(*) AS n FROM session_turns").get() as { n: number }).n;
+
+    // remove(): row + tail die together.
+    await wal.save("pi:rm", entry([turn("a", "pi:rm")]));
+    await wal.save("pi:rm", entry([turn("a", "pi:rm"), turn("b", "pi:rm")]));
+    assert.equal(tailRows(), 1);
+    await wal.remove("pi:rm");
+    assert.equal(tailRows(), 0, "remove must clear the key's tail rows");
+
+    // reconcile(): whole-state rewrite supersedes every tail.
+    await wal.save("pi:re", entry([turn("a", "pi:re")]));
+    await wal.save("pi:re", entry([turn("a", "pi:re"), turn("b", "pi:re")]));
+    assert.equal(tailRows(), 1);
+    await wal.reconcile({
+      turns: [],
+      lastExtractionAt: null,
+      extractionCount: 0,
+      entries: { "pi:re": entry([turn("z", "pi:re")]) },
+    });
+    assert.equal(tailRows(), 0, "reconcile clears tails for rewritten keys");
+    assert.deepEqual((await wal.load()).entries?.["pi:re"]?.turns.map((t) => t.content), ["z"]);
+
+    // claim retirement: appended turns stage into the claim body and the
+    // row + tail retire together.
+    await wal.save("pi:dr", entry([turn("a", "pi:dr")]));
+    await wal.save("pi:dr", entry([turn("a", "pi:dr"), turn("b", "pi:dr"), turn("c", "pi:dr")]));
+    assert.equal(tailRows(), 2);
+    assert.equal(await wal.claims.claimFromSessionFile("pi:dr", lease()), "claimed");
+    const claim = await wal.claims.load("pi:dr");
+    assert.deepEqual(claim?.entry.turns.map((t) => t.content), ["a", "b", "c"], "claim staging must include appended tail turns");
+    assert.equal(tailRows(), 0, "claim retirement clears the tail rows with the row");
+    await wal.claims.releaseLease("pi:dr", "drain-1");
+  } finally {
+    db.close();
+    cleanup();
+  }
+});
+
+test("a gapped tail row truncates the merge instead of corrupting the prefix", async () => {
+  const { wal, bufferDir, cleanup } = newWal();
+  const db = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+  try {
+    await wal.save("pi:gap", entry([turn("a", "pi:gap"), turn("b", "pi:gap")]));
+    await wal.save("pi:gap", entry([turn("a", "pi:gap"), turn("b", "pi:gap"), turn("c", "pi:gap")]));
+    // Corrupt the tail: renumber the real sealed row from ord 2 to ord 4 —
+    // a genuine tail body at a position that cannot continue the embedded
+    // 2-turn prefix. The merge must stop, not splice.
+    db.prepare("UPDATE session_turns SET ord = 4 WHERE key = ? AND ord = 2").run("pi:gap");
+
+    const loaded = await wal.load();
+    assert.deepEqual(
+      loaded.entries?.["pi:gap"]?.turns.map((t) => t.content),
+      ["a", "b"],
+      "a gapped tail contributes nothing; the embedded prefix stays authoritative",
+    );
+  } finally {
+    db.close();
+    cleanup();
+  }
+});
+
+test("sealed tail rows stay ciphertext on disk and merge under the key", async () => {
+  const key = Buffer.alloc(32, 9);
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-sealt-"));
+  try {
+    const wal = BufferSessionWal.open(stateDir, io, keyedCrypto(key, stateDir));
+    await wal.save("pi:sealt", entry([turn("base", "pi:sealt")]));
+    await wal.save("pi:sealt", entry([turn("base", "pi:sealt"), turn("tail-secret", "pi:sealt")]));
+
+    const db = openBetterSqlite3(path.join(stateDir, "buffer", "sessions.sqlite"));
+    // SAFETY: the prepared statement selects only `body`, so rows are { body }.
+    const tail = db.prepare("SELECT body FROM session_turns WHERE key = ?").get("pi:sealt") as { body: Buffer };
+    assert.ok(isEncryptedFile(tail.body), "tail rows seal like session bodies");
+    assert.equal(tail.body.includes(Buffer.from("tail-secret")), false);
+    db.close();
+
+    const reopened = BufferSessionWal.open(stateDir, io, keyedCrypto(key, stateDir));
+    assert.deepEqual((await reopened.load()).entries?.["pi:sealt"]?.turns.map((t) => t.content), ["base", "tail-secret"]);
+    const keyless = BufferSessionWal.open(stateDir, io, keyedCrypto(null, stateDir));
+    await assert.rejects(() => keyless.load(), SecureStoreLockedError);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("a pre-tail-column database migrates: first save writes whole, next appends", async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-migt-"));
+  try {
+    const bufferDir = path.join(stateDir, "buffer");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(bufferDir, { recursive: true });
+    // The schema a pre-append writer left behind: sessions has the count
+    // columns (#3886) but no tail-hash columns and no session_turns table.
+    const db0 = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+    db0.exec(`CREATE TABLE sessions (
+      key TEXT PRIMARY KEY, updated_ms INTEGER NOT NULL, rev INTEGER NOT NULL, body BLOB NOT NULL,
+      turn_count INTEGER, retained_turn_count INTEGER);
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+      CREATE TABLE wal_seq (seq INTEGER NOT NULL);
+      INSERT INTO wal_seq (seq) VALUES (1);`);
+    db0.close();
+
+    const wal = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    const db = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+    // SAFETY: pragma("table_info") rows carry `name` column-name strings.
+    const cols = db.pragma("table_info(sessions)") as { name: string }[];
+    assert.ok(cols.some((c) => c.name === "turn_tail_sha"), "writer open must add the tail-hash columns");
+    // SAFETY: the sqlite_master probe selects only `name`.
+    const hasTailTable = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_turns'")
+      .get() as { name: string } | undefined;
+    assert.ok(hasTailTable, "writer open must create session_turns");
+
+    await wal.save("pi:mig", entry([turn("a", "pi:mig"), turn("b", "pi:mig")]));
+    await wal.save("pi:mig", entry([turn("a", "pi:mig"), turn("b", "pi:mig"), turn("c", "pi:mig")]));
+    // SAFETY: count-only select.
+    const tails = (db.prepare("SELECT COUNT(*) AS n FROM session_turns WHERE key = ?").get("pi:mig") as { n: number }).n;
+    assert.equal(tails, 1, "the post-migration append writes one tail row");
+    const loaded = await wal.load();
+    assert.deepEqual(loaded.entries?.["pi:mig"]?.turns.map((t) => t.content), ["a", "b", "c"]);
+    db.close();
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

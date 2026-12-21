@@ -93,6 +93,30 @@ interface CountRow {
   retained_turn_count: number | null;
 }
 
+interface TailRow {
+  turn_count: number | null;
+  retained_turn_count: number | null;
+  turn_tail_sha: string | null;
+  retained_tail_sha: string | null;
+}
+
+interface TurnRow {
+  ord: number;
+  kind: string;
+  body: Buffer;
+}
+
+/** Hash one turn's canonical serialization — the boundary proof the append
+ *  gate checks against the persisted tail hash. */
+function turnSha(turn: BufferTurn): string {
+  return createHash("sha256").update(JSON.stringify(turn)).digest("hex");
+}
+
+function listTailSha(list: BufferTurn[]): string | null {
+  const last = list[list.length - 1];
+  return last === undefined ? null : turnSha(last);
+}
+
 function isMissing(err: NodeJS.ErrnoException | null): boolean {
   return err?.code === "ENOENT";
 }
@@ -176,14 +200,14 @@ export class BufferSessionWal {
     this.claimsStore = new WalBufferDrainClaims(stateDir, io, {
       readEntry: (key) => this.readEntryStamp(key),
       deleteEntry: async (key, expectedRev) => {
-        const stmt =
-          expectedRev === undefined
-            ? this.database().prepare("DELETE FROM sessions WHERE key = ?")
-            : this.database().prepare("DELETE FROM sessions WHERE key = ? AND rev = ?");
+        const db = this.database();
         const result =
           expectedRev === undefined
-            ? stmt.run(key)
-            : stmt.run(key, expectedRev);
+            ? db.prepare("DELETE FROM sessions WHERE key = ?").run(key)
+            : db.prepare("DELETE FROM sessions WHERE key = ? AND rev = ?").run(key, expectedRev);
+        // Only clear the append log when the session row actually died — a
+        // rev-guarded miss leaves a live row whose tail stays attached.
+        if (result.changes > 0) db.prepare("DELETE FROM session_turns WHERE key = ?").run(key);
         return result.changes > 0;
       },
     });
@@ -304,6 +328,24 @@ export class BufferSessionWal {
       db.exec("ALTER TABLE sessions ADD COLUMN turn_count INTEGER");
       db.exec("ALTER TABLE sessions ADD COLUMN retained_turn_count INTEGER");
     }
+    // Tail-hash columns + the per-turn append log back the O(1) append path:
+    // a save that only extends a session's tail writes the new turns to
+    // session_turns and refreshes these columns WITHOUT rewriting the whole
+    // session body blob. Pre-migration rows keep NULL hashes — their first
+    // post-migration save takes the structural path, populating them.
+    if (!cols.some((c) => c.name === "turn_tail_sha")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN turn_tail_sha TEXT");
+      db.exec("ALTER TABLE sessions ADD COLUMN retained_tail_sha TEXT");
+    }
+    db.exec(
+      `CREATE TABLE IF NOT EXISTS session_turns (
+         key TEXT NOT NULL,
+         ord INTEGER NOT NULL,
+         kind TEXT NOT NULL,
+         body BLOB NOT NULL,
+         PRIMARY KEY (key, kind, ord)
+       );`,
+    );
     // Single-row global write counter. It never resets on row delete, so a
     // CAS revision can never be recycled by a delete+recreate cycle — unlike
     // a per-key counter or MAX(rev)+1, which can reissue a staged value.
@@ -358,19 +400,141 @@ export class BufferSessionWal {
   }
 
   private putRow(key: string, entry: BufferEntryState): void {
-    // Concat chunks as BUFFERS: never one string of a multi-MB session.
-    const chunks: Buffer[] = [];
-    for (const chunk of serializeSessionEntryChunks(key, entry)) {
-      chunks.push(Buffer.from(chunk, "utf8"));
-    }
-    const body = this.crypto.seal(Buffer.concat(chunks), this.rowAadPath(bufferSessionFileName(key)));
     const db = this.database();
     const write = db.transaction(() => {
+      // SAFETY: better-sqlite3 returns `unknown` for .get; the prepared
+      // statement selects only the count/hash columns of TailRow.
+      const prev = db
+        .prepare("SELECT turn_count, retained_turn_count, turn_tail_sha, retained_tail_sha FROM sessions WHERE key = ?")
+        .get(key) as TailRow | undefined;
+      const retained = entry.retainedTurns ?? [];
+      const prevTurns = prev?.turn_count ?? -1;
+      const prevRetained = prev?.retained_turn_count ?? -1;
+      // A save that only extends the persisted tail (new elements strictly
+      // after the recorded watermark, boundary element hash-matched) writes
+      // JUST the appended turns — the whole-session body blob is untouched.
+      // The tail hash is the append gate's boundary proof: it cannot certify
+      // a mid-prefix rewrite, so any shape the gate cannot verify falls to
+      // the structural rewrite below.
+      const turnsAppend =
+        prev !== undefined &&
+        prevTurns >= 0 &&
+        entry.turns.length >= prevTurns &&
+        (prevTurns === 0 ||
+          (prev.turn_tail_sha !== null && turnSha(entry.turns[prevTurns - 1]) === prev.turn_tail_sha));
+      const retainedAppend =
+        prev !== undefined &&
+        prevRetained >= 0 &&
+        retained.length >= prevRetained &&
+        (prevRetained === 0 ||
+          (prev.retained_tail_sha !== null && turnSha(retained[prevRetained - 1]) === prev.retained_tail_sha));
+      if (prev && turnsAppend && retainedAppend && (entry.turns.length > prevTurns || retained.length > prevRetained)) {
+        const ins = db.prepare("INSERT OR REPLACE INTO session_turns (key, ord, kind, body) VALUES (?, ?, ?, ?)");
+        for (let i = prevTurns; i < entry.turns.length; i++) {
+          ins.run(key, i, "t", this.sealTurn(key, "t", i, entry.turns[i]));
+        }
+        for (let i = prevRetained; i < retained.length; i++) {
+          ins.run(key, i, "r", this.sealTurn(key, "r", i, retained[i]));
+        }
+        db.prepare(
+          "UPDATE sessions SET updated_ms = ?, rev = ?, turn_count = ?, retained_turn_count = ?, turn_tail_sha = ?, retained_tail_sha = ? WHERE key = ?",
+        ).run(
+          Date.now(),
+          this.nextRev(db),
+          entry.turns.length,
+          retained.length,
+          listTailSha(entry.turns),
+          listTailSha(retained),
+          key,
+        );
+        return;
+      }
+      // Concat chunks as BUFFERS: never one string of a multi-MB session.
+      const chunks: Buffer[] = [];
+      for (const chunk of serializeSessionEntryChunks(key, entry)) {
+        chunks.push(Buffer.from(chunk, "utf8"));
+      }
+      const body = this.crypto.seal(Buffer.concat(chunks), this.rowAadPath(bufferSessionFileName(key)));
       db.prepare(
-        "INSERT OR REPLACE INTO sessions (key, updated_ms, rev, body, turn_count, retained_turn_count) VALUES (?, ?, ?, ?, ?, ?)",
-      ).run(key, Date.now(), this.nextRev(db), body, entry.turns.length, entry.retainedTurns?.length ?? 0);
+        "INSERT OR REPLACE INTO sessions (key, updated_ms, rev, body, turn_count, retained_turn_count, turn_tail_sha, retained_tail_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        key,
+        Date.now(),
+        this.nextRev(db),
+        body,
+        entry.turns.length,
+        retained.length,
+        listTailSha(entry.turns),
+        listTailSha(retained),
+      );
+      // The structural write supersedes every appended tail row for the key.
+      db.prepare("DELETE FROM session_turns WHERE key = ?").run(key);
     });
     write();
+  }
+
+  /** Per-turn seal with an ord-scoped AAD — a sealed turn row is bound to
+   *  its session key, list kind and absolute position. */
+  private sealTurn(key: string, kind: "t" | "r", ord: number, turn: BufferTurn): Buffer {
+    return this.crypto.seal(
+      Buffer.from(JSON.stringify(turn), "utf8"),
+      this.rowAadPath(`${bufferSessionFileName(key)}#${kind}${ord}`),
+    );
+  }
+
+  private openTurn(blob: Buffer, key: string, kind: "t" | "r", ord: number): Buffer {
+    return this.crypto.open(blob, this.rowAadPath(`${bufferSessionFileName(key)}#${kind}${ord}`));
+  }
+
+  /** Fold a key's session_turns tail rows into a freshly-parsed body entry.
+   *  Tail ords are absolute positions continuing the embedded lists ('t'
+   *  continues turns, 'r' continues retainedTurns); a stale row below the
+   *  watermark is skipped, and a gap or unreadable row truncates the tail
+   *  there — the embedded prefix stays valid. Locked/decrypt errors
+   *  propagate like the body path. */
+  private mergeTailTurns(db: BetterSqlite3Database, key: string, entry: BufferEntryState): void {
+    // SAFETY: sqlite_master rows are { name } objects here; the probe only
+    // tests existence of the append-log table (absent on pre-migration dbs).
+    if (
+      !(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_turns'").get() as
+        | { name: string }
+        | undefined)
+    ) {
+      return;
+    }
+    // SAFETY: better-sqlite3 returns `unknown` for .all; the prepared
+    // statement selects only ord/kind/body, so rows are TurnRow.
+    const rows = db
+      .prepare("SELECT ord, kind, body FROM session_turns WHERE key = ? ORDER BY ord")
+      .all(key) as TurnRow[];
+    const retainedBase = entry.retainedTurns?.length ?? 0;
+    let turnCursor = entry.turns.length;
+    let retainedCursor = retainedBase;
+    const turnTail: BufferTurn[] = [];
+    const retainedTail: BufferTurn[] = [];
+    for (const row of rows) {
+      const cursor = row.kind === "t" ? turnCursor : row.kind === "r" ? retainedCursor : -1;
+      if (cursor < 0 || row.ord > cursor) {
+        log.warn(`buffer: ignoring ${row.kind === "t" ? "turn" : "retained"} tail rows for key hash ${createHash("sha256").update(key).digest("hex").slice(0, 12)} at ord ${row.ord} (expected ${cursor < 0 ? "no kind" : cursor})`);
+        break;
+      }
+      if (row.ord < cursor) continue;
+      // SAFETY: the tail row was sealed by this module's sealTurn, which
+      // writes JSON.stringify(turn) for a BufferTurn — same boundary the
+      // embedded body's turns array uses.
+      const parsed = JSON.parse(
+        this.openTurn(row.body, key, row.kind === "t" ? "t" : "r", row.ord).toString("utf8"),
+      ) as BufferTurn;
+      if (row.kind === "t") {
+        turnTail.push(parsed);
+        turnCursor += 1;
+      } else {
+        retainedTail.push(parsed);
+        retainedCursor += 1;
+      }
+    }
+    entry.turns.push(...turnTail);
+    if (retainedTail.length > 0) entry.retainedTurns = [...(entry.retainedTurns ?? []), ...retainedTail];
   }
 
   /** Read one session row as a parsed entry (claim staging). A corrupt or
@@ -379,16 +543,19 @@ export class BufferSessionWal {
   private async readEntryStamp(
     key: string,
   ): Promise<{ entry: BufferEntryState; rev: number } | null> {
+    const db = this.database();
     // SAFETY: better-sqlite3 returns `unknown` for .get; the prepared
     // statement selects only `rev` and `body`, so the row is exactly
     // { rev, body }.
-    const row = this.database()
+    const row = db
       .prepare("SELECT rev, body FROM sessions WHERE key = ?")
       .get(key) as { rev: number; body: Buffer } | undefined;
     if (!row) return null;
     try {
       const entry = this.entryFromBlob(key, row.body)?.entry ?? null;
-      return entry === null ? null : { entry, rev: row.rev };
+      if (entry === null) return null;
+      this.mergeTailTurns(db, key, entry);
+      return { entry, rev: row.rev };
     } catch (err) {
       // Locked/decrypt failures surface like the readAll path: a keyless
       // claim must not read a sealed row as "empty" and shed the work.
@@ -475,6 +642,7 @@ export class BufferSessionWal {
       try {
         const parsed = this.entryFromBlob(row.key, row.body);
         if (!parsed) throw new Error("invalid buffer session row shape");
+        this.mergeTailTurns(db, row.key, parsed.entry);
         entries.set(parsed.key, parsed.entry);
       } catch (err) {
         if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError) throw err;
@@ -627,7 +795,12 @@ export class BufferSessionWal {
   /** Remove one session's row. Idempotent: an absent row is fine. */
   async remove(key: string): Promise<void> {
     await this.assertDirSafe();
-    this.database().prepare("DELETE FROM sessions WHERE key = ?").run(key);
+    const db = this.database();
+    const wipe = db.transaction(() => {
+      db.prepare("DELETE FROM sessions WHERE key = ?").run(key);
+      db.prepare("DELETE FROM session_turns WHERE key = ?").run(key);
+    });
+    wipe();
   }
 
   /**
@@ -842,7 +1015,7 @@ export class BufferSessionWal {
     const entries = legacyStateToEntries(state);
     const db = this.database();
     const upsert = db.prepare(
-      "INSERT OR REPLACE INTO sessions (key, updated_ms, rev, body, turn_count, retained_turn_count) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO sessions (key, updated_ms, rev, body, turn_count, retained_turn_count, turn_tail_sha, retained_tail_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     );
     const deleteStale = db.prepare(
       "DELETE FROM sessions WHERE key NOT IN (SELECT value FROM json_each(?))",
@@ -855,10 +1028,22 @@ export class BufferSessionWal {
           chunks.push(Buffer.from(chunk, "utf8"));
         }
         const body = this.crypto.seal(Buffer.concat(chunks), this.rowAadPath(bufferSessionFileName(key)));
-        upsert.run(key, Date.now(), this.nextRev(db), body, entry.turns.length, entry.retainedTurns?.length ?? 0);
+        upsert.run(
+          key,
+          Date.now(),
+          this.nextRev(db),
+          body,
+          entry.turns.length,
+          entry.retainedTurns?.length ?? 0,
+          listTailSha(entry.turns),
+          listTailSha(entry.retainedTurns ?? []),
+        );
         live.push(key);
       }
       deleteStale.run(JSON.stringify(live));
+      // Every live row was just rewritten whole — all appended tails are
+      // superseded, and stale-key rows are gone.
+      db.exec("DELETE FROM session_turns");
     });
     tx();
   }
