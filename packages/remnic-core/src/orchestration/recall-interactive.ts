@@ -46,7 +46,10 @@ function readEnvMs(name: string): number | undefined {
   const raw = process.env[name];
   if (!raw) return undefined;
   const value = Number(raw);
-  return Number.isInteger(value) && value > 0 ? value : undefined;
+  // Node clamps setTimeout delays above 2^31 - 1 to 1 ms; reject them.
+  return Number.isInteger(value) && value > 0 && value <= 2_147_483_647
+    ? value
+    : undefined;
 }
 const MAX_LOCAL_CANDIDATES = 48;
 const QMD_REPROBE_COOLDOWN_MS = 60_000;
