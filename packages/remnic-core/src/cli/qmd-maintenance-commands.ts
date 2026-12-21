@@ -38,33 +38,45 @@ export function registerQmdMaintenanceCommands(cmd: CliCommand): void {
         } else {
           console.log("markers:       unknown (package layout unresolved)");
         }
-        console.log(`patched:       ${probe.patched === null ? "unknown" : probe.patched ? "yes" : "NO — run `openclaw engram qmd patch`"}`);
+        console.log(`patched:       ${probe.patched === null ? "unknown" : probe.patched ? "yes" : "NO — run `openclaw engram qmd upgrade`"}`);
       }
       if (probe.patched === false) process.exitCode = 1;
     });
 
+  const runPatchAction = async (...args: unknown[]) => {
+    // SAFETY: commander passes the parsed options object as the first action argument for commands that declare no positional parameters.
+    const options = (args[0] ?? {}) as { json?: boolean; qmdPath?: string; dryRun?: boolean };
+    const { ensureQmdPatchedBuild, cleanupQmdPatchWorkDir } = await import(
+      "../qmd-patched-build.js"
+    );
+    const result = await ensureQmdPatchedBuild({ qmdPath: options.qmdPath, dryRun: options.dryRun });
+    await cleanupQmdPatchWorkDir(result.workDir);
+    if (options.json === true) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(result.message);
+      if (result.rollback) console.log(`rollback:      ${result.rollback.detail}`);
+    }
+    if (!result.ok) {
+      process.exitCode = 1;
+      return;
+    }
+    if (options.json !== true) console.log("OK");
+  };
+
+  qmdCmd
+    .command("upgrade")
+    .description("Build, install and verify the pinned patched QMD build (idempotent; rolls back on failure)")
+    .option("--json", "Emit machine-readable JSON only")
+    .option("--dry-run", "Print the plan without changing anything")
+    .option("--qmd-path <path>", "Upgrade the install behind this QMD binary instead of PATH `qmd`")
+    .action(runPatchAction);
+
   qmdCmd
     .command("patch")
-    .description("Build and install the pinned patched QMD build (idempotent; no-op when already patched)")
+    .description("Alias of `upgrade` — kept for the original verb")
     .option("--json", "Emit machine-readable JSON only")
+    .option("--dry-run", "Print the plan without changing anything")
     .option("--qmd-path <path>", "Patch the install behind this QMD binary instead of PATH `qmd`")
-    .action(async (...args: unknown[]) => {
-      // SAFETY: commander passes the parsed options object as the first action argument for commands that declare no positional parameters.
-      const options = (args[0] ?? {}) as { json?: boolean; qmdPath?: string };
-      const { ensureQmdPatchedBuild, cleanupQmdPatchWorkDir } = await import(
-        "../qmd-patched-build.js"
-      );
-      const result = await ensureQmdPatchedBuild({ qmdPath: options.qmdPath });
-      await cleanupQmdPatchWorkDir(result.workDir);
-      if (options.json === true) {
-        console.log(JSON.stringify(result, null, 2));
-      } else {
-        console.log(result.message);
-      }
-      if (!result.ok) {
-        process.exitCode = 1;
-        return;
-      }
-      if (options.json !== true) console.log("OK");
-    });
+    .action(runPatchAction);
 }

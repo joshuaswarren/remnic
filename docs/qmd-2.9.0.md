@@ -133,7 +133,12 @@ The autopatcher runs from these surfaces:
 
 - `openclaw engram qmd status` — probe only; prints version, package dir,
   and per-marker state (`--json` for machines). Exit 1 when unpatched.
-- `openclaw engram qmd patch` — run the autopatcher now.
+- `openclaw engram qmd upgrade` — run the autopatcher now; it verifies the
+  post-install markers and rolls back — reverting applied patches on a
+  mismatch, or reinstalling the previous release — when verification fails.
+  `patch` is a kept alias. `--dry-run` prints the plan without changing
+  anything. The standalone CLI exposes the same verbs as
+  `remnic qmd status|upgrade|patch`.
 - `openclaw engram doctor` — a `qmd_patched_build` check warns when the
   installed build lacks the markers and names the fix.
 - `openclaw engram setup` — reports `qmd.patchedBuild` and adds a next

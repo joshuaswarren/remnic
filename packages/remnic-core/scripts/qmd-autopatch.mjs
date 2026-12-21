@@ -50,7 +50,7 @@ async function main() {
       console.log(`[remnic] ${result.message}`);
     } else {
       console.warn(
-        `[remnic] qmd autopatch did not complete: ${result.message} — run \`openclaw engram qmd patch\` later or see docs/qmd-2.9.0.md`,
+        `[remnic] qmd autopatch did not complete: ${result.message} — run \`openclaw engram qmd upgrade\` later or see docs/qmd-2.9.0.md`,
       );
     }
   } catch (err) {

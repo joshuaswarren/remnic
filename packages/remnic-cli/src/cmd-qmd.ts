@@ -14,9 +14,11 @@ import {
 
 function usage(): void {
   console.log(
-    "Usage: remnic qmd <status|patch> [--json]\n" +
-      "  status  Probe the installed QMD build and report patch markers.\n" +
-      "  patch   Build and install the pinned patched QMD (idempotent no-op when already patched).",
+    "Usage: remnic qmd <status|patch|upgrade> [--json] [--dry-run]\n" +
+      "  status   Probe the installed QMD build and report patch markers.\n" +
+      "  upgrade  Build and install the pinned patched QMD, verify the markers, and roll back on failure.\n" +
+      "  patch    Alias of upgrade.\n" +
+      "  --dry-run  Print the plan (commit, patch set, install + verify steps) without changing anything.",
   );
 }
 
@@ -44,19 +46,21 @@ export async function cmdQmd(rest: string[]): Promise<void> {
         console.log("markers:       unknown (package layout unresolved)");
       }
       console.log(
-        `patched:       ${probe.patched === null ? "unknown" : probe.patched ? "yes" : "NO — run `remnic qmd patch`"}`,
+        `patched:       ${probe.patched === null ? "unknown" : probe.patched ? "yes" : "NO — run `remnic qmd upgrade`"}`,
       );
     }
     if (probe.patched === false) process.exitCode = 1;
     return;
   }
-  if (action === "patch") {
-    const result = await ensureQmdPatchedBuild({});
+  if (action === "patch" || action === "upgrade") {
+    const dryRun = rest.includes("--dry-run");
+    const result = await ensureQmdPatchedBuild({ dryRun });
     await cleanupQmdPatchWorkDir(result.workDir);
     if (json) {
       console.log(JSON.stringify(result, null, 2));
     } else {
       console.log(result.message);
+      if (result.rollback) console.log(`rollback:      ${result.rollback.detail}`);
     }
     if (!result.ok) process.exitCode = 1;
     return;
