@@ -27,6 +27,7 @@ export {
   parseIsoOffsetTimestamp,
   parseIsoUtcTimestamp,
 } from "./utils/iso-timestamp.js";
+export { parseAsOfTimestamp } from "./temporal-validity.js";
 export {
   migrateFromEngram,
   rollbackFromEngramMigration,

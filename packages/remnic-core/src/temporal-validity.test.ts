@@ -479,3 +479,14 @@ test("parseAsOfTimestamp: rejects empty strings, non-strings, and malformed time
     Date.parse("2025-01-01T00:00:00.000Z"),
   );
 });
+
+test("parseAsOfTimestamp: rejects calendar overflow and offset-free inputs, accepts explicit offsets (#3880 r2)", () => {
+  assert.throws(() => parseAsOfTimestamp("2026-02-30T00:00:00Z"), RangeError, "Feb 30 overflows");
+  assert.throws(() => parseAsOfTimestamp("2025-01-01T24:00:00Z"), RangeError, "hour 24 overflows");
+  assert.throws(() => parseAsOfTimestamp("2025-01-01T00:00:00"), RangeError, "no offset is host-timezone dependent");
+  assert.throws(() => parseAsOfTimestamp("2025-01-01"), RangeError, "date-only has no instant");
+  assert.equal(
+    parseAsOfTimestamp("2025-01-01T05:30:00+05:30"),
+    Date.parse("2025-01-01T00:00:00Z"),
+  );
+});

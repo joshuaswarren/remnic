@@ -95,7 +95,11 @@ export function driftCusumStep(
   // zero the baseline freezes so the drift regime cannot retrain it away.
   const baselineFrozen = p.s > 0;
   const count = baselineFrozen ? p.count : p.count + 1;
-  const eBar = baselineFrozen ? p.eBar : (p.eBar * p.count + e) / count;
+  // Incremental (Welford) mean: keeps identical samples bit-exact. The naive
+  // `(p.eBar * p.count + e) / count` drifts to 0.09999999999999999 on six
+  // 0.1 inputs, which with slack=threshold=0 lifts `s` to 1.4e-17 and alarms
+  // on a constant series (#3880 r2).
+  const eBar = baselineFrozen ? p.eBar : p.eBar + (e - p.eBar) / count;
   const s = Math.max(0, p.s + e - eBar - slack);
   const alarm = s > threshold;
   return {

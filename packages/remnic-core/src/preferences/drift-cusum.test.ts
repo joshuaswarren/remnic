@@ -133,3 +133,15 @@ test("the persisted-state schema round-trips well-formed state and refuses the r
     assert.equal(driftCusumStateSchema.safeParse(raw).success, false, JSON.stringify(raw));
   }
 });
+
+test("a constant series stays at rest with zero slack and zero threshold (#3880 r2)", () => {
+  // Six identical 1/10 inputs: the naive running mean drifts to
+  // 0.09999999999999999, lifting s to ~1.4e-17 and alarming on a flat series
+  // when both tuning values are zero. The incremental mean keeps eBar exact.
+  const steps = runSeries([0.1, 0.1, 0.1, 0.1, 0.1, 0.1], 0, 0);
+  for (const step of steps) {
+    assert.equal(step.eBar, 0.1, "identical samples keep the baseline bit-exact");
+    assert.equal(step.statistic, 0);
+    assert.equal(step.alarm, false);
+  }
+});

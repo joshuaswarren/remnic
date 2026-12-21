@@ -890,3 +890,49 @@ test("as_of_ts refuses apply mode — a rewound view cannot stamp the present", 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("as_of_ts over-fetches evidence so post-rewind neighbours do not starve the five-hit cap (#3880 r2)", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-drift-asof-overfetch-"));
+  try {
+    const storage = new StorageManager(dir);
+    await writeMemory(storage, "pref-target", "preference", "User prefers tabs over spaces.");
+    const hits: SemanticDedupHit[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      await writeMemory(storage, `ev-future-${i}`, "fact", `Late evidence ${i}.`, [
+        `updated: ${new Date(NOW.getTime() - DAY_MS).toISOString()}`,
+      ]);
+      hits.push({ id: `ev-future-${i}`, score: 0.9 - i * 0.01 });
+    }
+    await writeMemory(storage, "ev-earlier", "fact", "Earlier restatement of the tabs preference.", [
+      `updated: ${new Date(NOW.getTime() - 40 * DAY_MS).toISOString()}`,
+    ]);
+    hits.push({ id: "ev-earlier", score: 0.5 });
+
+    const rewound = await scan(storage, dir, driftConfig(), {
+      asOfTs: NOW.getTime() - 10 * DAY_MS,
+      lookup: async (_content, limit) => hits.slice(0, limit),
+      localLlm: judgeStub({ "ev-earlier": "duplicates" }),
+    });
+    const finding = findingFor(rewound.findings, "pref-target");
+    assert.equal(finding.classification, "corroborated");
+    assert.deepEqual(finding.evidence?.map((e) => e.memoryId), ["ev-earlier"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failed marker write does not claim persisted: true (#3880 r2)", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-drift-marker-fail-"));
+  try {
+    const storage = new StorageManager(dir);
+    await seedFixture(storage);
+    // A directory where the marker file belongs makes writeJsonFileAtomic fail.
+    await mkdir(path.join(dir, "state", "preference-drift.json"), { recursive: true });
+
+    const report = await scan(storage, dir, driftConfig(), { apply: true });
+    assert.ok(report.cusum, "the step was computed for the report");
+    assert.equal(report.cusum.persisted, false, "a failed marker write must not claim persistence");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

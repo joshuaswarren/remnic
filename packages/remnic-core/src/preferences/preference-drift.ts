@@ -63,8 +63,14 @@ const DRIFT_ACTOR = "preference-drift";
 const DRIFT_RULE_VERSION = "preference-drift:1";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Evidence hits fetched per preference. Bounded so one scan cannot fan out. */
+/** Evidence hits kept per preference. Bounded so one scan cannot fan out. */
 const EVIDENCE_LOOKUP_LIMIT = 5;
+// Over-fetch so the window/rewind filters run BEFORE the cap. A rewound run
+// whose top-5 neighbours all postdate `as_of_ts` would otherwise see zero
+// hits and mis-report the preference stale (#3880 r2); the judge still sees
+// at most EVIDENCE_LOOKUP_LIMIT hits because the cap is applied after
+// filtering.
+const EVIDENCE_LOOKUP_FETCH_LIMIT = 25;
 
 export type PreferenceDriftClassification =
   | "corroborated"
@@ -253,7 +259,7 @@ async function gatherEvidence(
 ): Promise<EvidenceResult> {
   let raw: SemanticDedupHit[];
   try {
-    raw = await lookup(preference.content, EVIDENCE_LOOKUP_LIMIT);
+    raw = await lookup(preference.content, EVIDENCE_LOOKUP_FETCH_LIMIT);
   } catch (err) {
     log.debug("[preference-drift] evidence lookup failed", {
       memoryId: preference.frontmatter.id,
@@ -280,6 +286,7 @@ async function gatherEvidence(
       observedAt: memory.frontmatter.updated ?? memory.frontmatter.created ?? "",
     });
     hitMemories.push(memory);
+    if (hits.length >= EVIDENCE_LOOKUP_LIMIT) break;
   }
   return { ok: true, hits, hitMemories };
 }
@@ -593,7 +600,7 @@ export async function runPreferenceDriftScan(
       alarms: step.alarms,
       slack: cfg.cusumSlack,
       threshold: cfg.cusumThreshold,
-      persisted: mode === "apply",
+      persisted: false,
     };
   }
 
@@ -673,6 +680,8 @@ export async function runPreferenceDriftScan(
       // nothing (no step taken) rather than dropping the state.
       cusum: cusumNext ?? (await readPreferenceDriftMarker(deps.memoryDir))?.cusum,
     } satisfies PreferenceDriftMarker);
+    // Only claim persistence once the marker write actually landed (#3880 r2).
+    if (report.cusum) report.cusum.persisted = true;
   } catch (err) {
     log.warn(
       `[preference-drift] failed to persist run marker: ${err instanceof Error ? err.message : String(err)}`,

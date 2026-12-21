@@ -158,6 +158,13 @@ export function isValidityExpiredNow(
   return invalidAtMs <= nowMs;
 }
 
+// Strict ISO shape with an explicit offset: `Date.parse` silently normalizes
+// calendar overflow (`2026-02-30` -> Mar 2) and resolves offset-free strings
+// against the host timezone, both of which would pick an unintended rewind
+// window (#3880 r2).
+const AS_OF_ISO_INSTANT =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
 /**
  * Parse and validate an `as_of` value supplied at an input boundary
  * (CLI flag, HTTP query param, MCP field).  Returns parsed milliseconds
@@ -170,10 +177,29 @@ export function parseAsOfTimestamp(raw: unknown): number {
       `as_of must be a non-empty ISO 8601 timestamp string (got: ${typeof raw === "string" ? `"${raw}"` : typeof raw})`,
     );
   }
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) {
+  const trimmed = raw.trim();
+  const m = AS_OF_ISO_INSTANT.exec(trimmed);
+  if (!m) {
     throw new RangeError(
-      `as_of must be a parseable ISO 8601 timestamp (got: "${raw}")`,
+      `as_of must be an ISO 8601 date-time with an explicit timezone offset (e.g. 2026-07-01T00:00:00Z) (got: "${raw}")`,
+    );
+  }
+  const y = Number(m[1]), mo = Number(m[2]), da = Number(m[3]);
+  const h = Number(m[4]), mi = Number(m[5]), se = Number(m[6]);
+  // Date.UTC normalizes overflow (Feb 30 -> Mar 2, :60 -> next minute); the
+  // component round-trip catches what Date.parse silently accepts.
+  const roundTrip = new Date(Date.UTC(y, mo - 1, da, h, mi, se));
+  const ms = Date.parse(trimmed);
+  const calendarValid =
+    roundTrip.getUTCFullYear() === y &&
+    roundTrip.getUTCMonth() === mo - 1 &&
+    roundTrip.getUTCDate() === da &&
+    roundTrip.getUTCHours() === h &&
+    roundTrip.getUTCMinutes() === mi &&
+    roundTrip.getUTCSeconds() === se;
+  if (!Number.isFinite(ms) || !calendarValid) {
+    throw new RangeError(
+      `as_of must be a valid ISO 8601 calendar timestamp with no overflow (got: "${raw}")`,
     );
   }
   return ms;

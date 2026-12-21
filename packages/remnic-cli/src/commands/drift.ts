@@ -2,6 +2,7 @@ import fs from "node:fs";
 import {
   Orchestrator,
   initLogger,
+  parseAsOfTimestamp,
   parseConfig,
   resolveRemnicConfigRecord,
   runPreferenceDriftScan,
@@ -84,12 +85,12 @@ Resolve a drifted item with the existing review surface:
   }
   let asOfTs: number | undefined;
   if (asOfTsRaw !== undefined && asOfTsRaw !== null) {
-    const parsed = Date.parse(String(asOfTsRaw));
-    if (!Number.isFinite(parsed)) {
-      console.error(`Invalid --as-of-ts "${asOfTsRaw}". Expected an ISO 8601 timestamp (e.g. 2026-07-01T00:00:00Z).`);
+    try {
+      asOfTs = parseAsOfTimestamp(asOfTsRaw);
+    } catch (err) {
+      console.error(`Invalid --as-of-ts "${asOfTsRaw}": ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
     }
-    asOfTs = parsed;
     if (hasFlag(args, "--apply")) {
       console.error("--as-of-ts is a read-only temporal rewind and cannot be combined with --apply.");
       process.exit(1);
