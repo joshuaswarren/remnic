@@ -1310,7 +1310,7 @@ function run(config) {
     }
     try {
       const d = JSON.parse(res.body);
-      const ctx = d.context || "";
+      const ctx = typeof d.context === "string" ? d.context : "";
       const count = d.count || 0;
       if (!ctx.trim()) {
         emit({ continue: true });
