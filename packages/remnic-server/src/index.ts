@@ -64,6 +64,8 @@ export interface ServerConfig {
     readinessDegradedAfterAttempts?: unknown;
     /** OAuth authorization-server facade for ChatGPT dev-mode apps (parsed by oauth.ts). */
     oauth?: unknown;
+    /** When false this process runs no in-process background scheduling — a `remnic-worker` owns it (issue #3867). Default true. */
+    backlogDrainEnabled?: unknown;
   } & AdminConsoleServerFields;
 }
 function parseServerPort(value: unknown, source: string): number {
@@ -127,6 +129,7 @@ export interface ParsedServerConfig extends ParsedAdminConsoleConfig {
   writeRateLimitWindowMs?: number;
   readinessOverride: boolean;
   readinessDegradedAfterAttempts: number;
+  backlogDrainEnabled: boolean;
 }
 
 export function parseServerConfig(
@@ -152,6 +155,7 @@ export function parseServerConfig(
     ),
     ...parseAdminConsoleConfig(raw),
     readinessOverride: parseOptionalBoolean(raw.readinessOverride, "server.readinessOverride") ?? false,
+    backlogDrainEnabled: parseOptionalBoolean(raw.backlogDrainEnabled, "server.backlogDrainEnabled") ?? true,
     readinessDegradedAfterAttempts:
       parseOptionalNonNegativeInteger(
         raw.readinessDegradedAfterAttempts,
@@ -227,7 +231,7 @@ type EffectiveServerRuntimeConfig = {
   parsedServerConfig: ParsedServerConfig;
 };
 
-function resolveEffectiveServerRuntimeConfig(
+export function resolveEffectiveServerRuntimeConfig(
   options?: ServerRuntimeOptions,
 ): EffectiveServerRuntimeConfig {
   const resolvedConfigPath = discoverConfigPath(options?.configPath);
@@ -757,8 +761,8 @@ export interface ServerResult {
   httpServer: EngramAccessHttpServer;
   host: string;
   port: number;
-  /** The daemon-owned extraction backlog scheduler (started, draining claims). */
-  backlogScheduler: BacklogScheduler;
+  /** The daemon-owned extraction backlog scheduler (started, draining claims); undefined when server.backlogDrainEnabled is false. */
+  backlogScheduler: BacklogScheduler | undefined;
   /** Stop HTTP, cancel startup work, abort deferred init, and destroy the orchestrator. */
   stop: () => Promise<void>;
   /** Cancel any pending startup-sync retry timers. Called automatically on shutdown. */
@@ -874,10 +878,9 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
   let port: number;
   let backlogScheduler: BacklogScheduler | undefined;
   try {
-    ({ host, port } = await httpServer.start()); orchestrator.maintenanceScheduler.armCompoundingWeeklyCron(); logListenerBound(host, port);
-    // The daemon owns extraction-backlog draining: the bounded scheduler
-    // starts AFTER the listener and stops before the orchestrator.
-    backlogScheduler = startBacklogScheduler(orchestrator);
+    ({ host, port } = await httpServer.start()); if (parsedServerConfig.backlogDrainEnabled) orchestrator.maintenanceScheduler.armCompoundingWeeklyCron(); logListenerBound(host, port);
+    // server.backlogDrainEnabled=false defers draining to remnic-worker (#3867).
+    backlogScheduler = parsedServerConfig.backlogDrainEnabled ? startBacklogScheduler(orchestrator) : undefined
   } catch (err) {
     await cleanupFailedStartup(orchestrator, httpServer, codexRunner);
     throw err;
@@ -945,9 +948,6 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     return stopPromise;
   };
   httpServer.stop = stop;
-  // SAFETY: assigned inside the try above; the catch rethrows, so past this
-  // point the scheduler exists.
-  const startedBacklogScheduler = backlogScheduler as BacklogScheduler;
 
   orchestrator.deferredReady.then(() => {
     if (startupSyncAbort.signal.aborted) {
@@ -1011,7 +1011,7 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     log.warn(`Deferred init error: ${err}`);
   });
 
-  return { config, service, httpServer, host, port, stop, backlogScheduler: startedBacklogScheduler, cancelStartupSync: () => startupSyncAbort.abort(), abortDeferredInit: () => orchestrator.abortDeferredInit() };
+  return { config, service, httpServer, host, port, stop, backlogScheduler, cancelStartupSync: () => startupSyncAbort.abort(), abortDeferredInit: () => orchestrator.abortDeferredInit() };
 }
 
 const HEALTHCHECK_TIMEOUT_MS = 5_000;

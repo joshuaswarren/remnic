@@ -53,6 +53,7 @@ import { parseDirectorySidecarsEnabled } from "./directory-sidecars.js";
 import { parseOutcomeBoostWeight } from "./rerank-outcome.js";
 import { parseRecognitionIndexMaxEntries, parseRecallRecognitionTier } from "./recall-recognition-tier.js";
 import { parseRecallConcurrencyConfig } from "./recall-concurrency-config.js";
+import { parseBufferSessionStoreConfig } from "./config-buffer-store.js";
 import { parseRecallAuditConfig } from "./recall-audit-config.js";
 import { parseExtractionFields } from "./extraction-span-config.js";
 import { parseReplicaPeersConfig } from "./replica-peers-config.js";
@@ -2042,6 +2043,7 @@ export function parseConfig(
     })(),
     ...parseRecallConcurrencyConfig(cfg),
     ...parseRecallAuditConfig(cfg),
+    ...parseBufferSessionStoreConfig(cfg),
 
     // Memory Worth recall filter (issue #560 PR 4, default flipped in PR 5).
     // Bench result on the seeded fixture: precision@5 lifts from 0.00 to

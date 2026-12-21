@@ -88,6 +88,7 @@ import {
   StorageManager,
   ContentHashIndex,
 } from "./storage.js";
+import { registerBufferSessionStoreMode } from "./storage/buffer-session-store.js";
 import { sanitizeMemoryContent } from "./sanitize.js";
 import { ThreadingManager } from "./threading.js";
 import { extractTopics } from "./topics.js";
@@ -1482,7 +1483,7 @@ export class Orchestrator {
     // — including the ephemeral ones recall sub-stages build over the same dir
     // — honors the operator's setting. Destructured (not `config.<flag>`) so
     // this single access-layer read stays off the scattered-flag ratchet.
-    const { hotMemoriesCacheEnabled, scopedCacheInvalidationEnabled } = config;
+    const { hotMemoriesCacheEnabled, scopedCacheInvalidationEnabled, bufferSessionWalEnabled } = config;
     StorageManager.setHotMemoriesCacheDefault(
       config.memoryDir,
       hotMemoriesCacheEnabled,
@@ -1494,6 +1495,10 @@ export class Orchestrator {
     StorageManager.setScopedCacheInvalidationDefault(config.memoryDir, scopedCacheInvalidationEnabled);
     // OKF conformance gate (issue #1946): child dirs (namespaces, cold roots) inherit via ancestor walk.
     StorageManager.setOkfConformanceDefault(config.memoryDir, config.okf?.conformanceEnabled);
+    // Buffer session-store mode (issue #3867): registered before any
+    // StorageManager is built so every store over this root (and its
+    // namespace/cold children) shares the operator's backend choice.
+    registerBufferSessionStoreMode(config.memoryDir, bufferSessionWalEnabled);
     this.profiler = new ProfilingCollector({
       enabled: resolvePipelineProcessingCapabilities(this.config).profiling,
       storageDir: config.profilingStorageDir || path.join(config.memoryDir, "profiling"),

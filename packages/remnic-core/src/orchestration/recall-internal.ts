@@ -522,11 +522,10 @@ export class RecallInternalCoordinator {
     });
 
     if (recallMode === "no_recall") {
-      const intentSnapshot = buildIntentDebugSnapshot();
-      await this.deps.recordLastIntentSnapshotForNamespace({
+      this.deps.trackRecallBackgroundWrite(this.deps.recordLastIntentSnapshotForNamespace({
         namespace: selfNamespace,
-        snapshot: intentSnapshot,
-      });
+        snapshot: buildIntentDebugSnapshot(),
+      }), "intent snapshot");
       // Clean up workspace selection before early return to prevent Map leaks.
       const earlySessionKey = sessionKey ?? "default";
       this.deps._recallWorkspaceOverrides.delete(earlySessionKey);
@@ -4751,28 +4750,30 @@ export class RecallInternalCoordinator {
         graphDecisionReason = graphSnapshotReason;
       }
       const persistedGraphSnapshotStatus = graphSnapshotStatus;
-      await phase2Timer.step("GraphSnapshot", () => this.deps.recordLastGraphRecallSnapshot({
-        storage: profileStorage,
-        prompt: retrievalQuery,
-        recallMode,
-        recallNamespaces,
-        seedPaths: graphSnapshotSeedPaths,
-        expandedPaths: graphSnapshotExpandedPaths,
-        status: persistedGraphSnapshotStatus,
-        reason: graphSnapshotReason,
-        shadowMode: graphDecisionShadowMode,
-        queryIntent,
-        seedResults: graphSnapshotSeedResults,
-        finalResults: graphSnapshotFinalResults,
-        shadowComparison: graphSnapshotShadowComparison,
-      }));
+      await phase2Timer.step("GraphSnapshot", async () => this.deps.trackRecallBackgroundWrite(
+        this.deps.recordLastGraphRecallSnapshot({
+          storage: profileStorage,
+          prompt: retrievalQuery,
+          recallMode,
+          recallNamespaces,
+          seedPaths: graphSnapshotSeedPaths,
+          expandedPaths: graphSnapshotExpandedPaths,
+          status: persistedGraphSnapshotStatus,
+          reason: graphSnapshotReason,
+          shadowMode: graphDecisionShadowMode,
+          queryIntent,
+          seedResults: graphSnapshotSeedResults,
+          finalResults: graphSnapshotFinalResults,
+          shadowComparison: graphSnapshotShadowComparison,
+        }), "graph recall snapshot"));
     } else {
       phase2Timer.skipped("GraphSnapshot");
     }
-    await phase2Timer.step("IntentSnapshot", () => this.deps.recordLastIntentSnapshot({
-      storage: profileStorage,
-      snapshot: buildIntentDebugSnapshot(),
-    }));
+    await phase2Timer.step("IntentSnapshot", async () => this.deps.trackRecallBackgroundWrite(
+      this.deps.recordLastIntentSnapshot({
+        storage: profileStorage,
+        snapshot: buildIntentDebugSnapshot(),
+      }), "intent snapshot"));
     // 2.5. Compression guideline recall section (v8.11 Task 5)
     const compressionEnabled = this.deps.isRecallSectionEnabled(
       "compression-guidelines",

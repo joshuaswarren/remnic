@@ -168,6 +168,7 @@ test("@remnic/server build verifies declared bin artifacts", async () => {
   assert.deepEqual(packageJson.bin, {
     "remnic-server": "./bin/remnic-server.js",
     "engram-server": "./bin/engram-server.js",
+    "remnic-worker": "./bin/remnic-worker.js",
   });
   await assert.rejects(
     access("package-lock.json"),
@@ -180,10 +181,13 @@ test("@remnic/server build verifies declared bin artifacts", async () => {
   );
   const remnicServerBin = await readFile("packages/remnic-server/bin/remnic-server.js", "utf8");
   const engramServerBin = await readFile("packages/remnic-server/bin/engram-server.js", "utf8");
+  const remnicWorkerBin = await readFile("packages/remnic-server/bin/remnic-worker.js", "utf8");
   const sharedServerBin = await readFile("packages/remnic-server/bin/server-bin.js", "utf8");
   assert.notEqual(remnicServerBin, engramServerBin, "bin wrappers must stay command-specific");
   assert.match(remnicServerBin, /runServerBin\("remnic-server"\)/);
   assert.match(engramServerBin, /runServerBin\("engram-server"\)/);
+  assert.match(remnicWorkerBin, /workerCliMain/, "remnic-worker wrapper must exec the worker entrypoint");
+  assert.match(remnicWorkerBin, /remnic-worker/, "remnic-worker --help must name the command");
   assert.match(sharedServerBin, /export async function runServerBin/);
   assert.match(
     packageJson.scripts.build,

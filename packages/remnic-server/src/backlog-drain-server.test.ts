@@ -141,6 +141,7 @@ test("a booted daemon drains persisted backlog through the real pipeline (actual
     const factSeen = await waitFor(() => hasFactFile(memoryDir, FACT), 45_000);
     assert.ok(factSeen, "a grounded fact file was durably written");
     const scheduler = result.backlogScheduler;
+    assert.ok(scheduler, "backlogDrainEnabled defaults on: the scheduler exists");
     const counted = await waitFor(() => scheduler.snapshot().counters.processed >= 1);
     assert.ok(counted, "the scheduler counted real progress");
     const drainDir = path.join(memoryDir, "state", "buffer", "drain");

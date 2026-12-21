@@ -25,6 +25,7 @@ import type {
 } from "./preferences/drift-types.js";
 import type { DeepRecallSettings } from "./deep-recall-config.js"; import type { QuestionLifecycleSettings } from "./questions-lifecycle-config.js";
 import type { RecallNavigationSettings } from "./recall-navigation-config.js"; import type { RetrievalPlaneConfig } from "./retrieval-plane-config.js"; export type { RetrievalPlaneConfig };
+import type { BufferSessionStoreSettings } from "./config-buffer-store.js";
 import type { RecognitionTierSettings } from "./recall-recognition-tier.js";
 import type { SeedGraduationSettings } from "./lifecycle/seed-graduation-config-types.js";
 import type { ProceduralMaintenanceConfig } from "./procedural/maintenance-config.js";
@@ -710,7 +711,7 @@ export interface PluginConfig
     RecallNavigationSettings,
     RecognitionTierSettings,
     SeedGraduationSettings,
-    LocalLlmConfig, OutcomeBoostConfig, ExtractionDemandConfig, QmdDaemonConfig, QuestionLifecycleSettings, RetrievalPlaneConfig {
+    LocalLlmConfig, OutcomeBoostConfig, ExtractionDemandConfig, QmdDaemonConfig, QuestionLifecycleSettings, RetrievalPlaneConfig, BufferSessionStoreSettings {
   openaiApiKey: string | undefined;
   openaiBaseUrl: string | undefined;
   backgroundGeneration?: BackgroundGenerationConfig;
@@ -2091,11 +2092,10 @@ export interface PluginConfig
   tagRecallMaxMatches: number;
   // v8.2 multi-graph memory (PR 18)
   multiGraphMemoryEnabled: boolean;
-  // Incremental GraphIndex edge cache (issue #1904). When true (default), a
-  // single-writer edge append is pushed into the warm edge cache in place
-  // (revalidated by file size for cross-process coherence) instead of nulling
-  // the 6 MB / 30k-edge cache and re-reading + re-parsing it (2-4 s). Set false
-  // to restore the pre-#1904 behavior of nulling the edge cache on every write.
+  // Incremental GraphIndex edge cache (issue #1904, default true): a
+  // single-writer edge append updates the warm edge cache in place
+  // (file-size revalidation) instead of nulling and re-parsing it. Set false
+  // to restore the pre-#1904 behavior of nulling the cache on every write.
   graphEdgeCacheIncrementalEnabled: boolean;
   // v8.2 PR 19A: graph recall planner gating
   graphRecallEnabled: boolean;
@@ -2932,12 +2932,10 @@ export interface MemoryFrontmatter extends SourceConnectorProvenance, OriginMeta
   /** Last time this memory was accessed (ISO 8601) */
   lastAccessed?: string;
   // Memory Worth counters (issue #560)
-  // Per-fact outcome counters used to derive a dynamic utility score —
-  // `p(success | retrieved)` — as a complement to the static `importance`
-  // field. Absent on legacy memories written before #560; readers must treat
-  // `undefined` as zero observations (uniform Beta(1,1) prior).
-  // Both values must be non-negative integers on write. PR 1 wires only the
-  // schema + storage round-trip — no increments, scoring, or filtering yet.
+  // Per-fact outcome counters deriving a dynamic utility score
+  // `p(success | retrieved)`, complementing static `importance`. Absent on
+  // legacy memories: treat `undefined` as zero observations (uniform prior).
+  // Both values must be non-negative integers on write (PR 1: schema only).
   /** Number of sessions where this memory was retrieved and the outcome was judged a success. */
   mw_success?: number;
   /** Number of sessions where this memory was retrieved and the outcome was judged a failure. */
