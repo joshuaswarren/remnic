@@ -63,8 +63,28 @@ export async function cmdSecurity(rest: string[]): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const args = rest.slice(1);
+  // `--ids=connector-row` and `--ids connector-row` parse alike: split each `--flag=value`
+  // token so the operand checks see the two-token form.
+  const args = rest.slice(1).flatMap((token) => {
+    if (!token.startsWith("--")) return [token];
+    const equalsAt = token.indexOf("=");
+    return equalsAt <= 2 ? [token] : [token.slice(0, equalsAt), token.slice(equalsAt + 1)];
+  });
   const json = args.includes("--json");
+  // Without this, `--ids=connector-row` slipped past `flagIndexes`, left `ids` undefined
+  // and healed every quarantined row; a typo'd option is rejected the same way.
+  const allowedOptions: readonly string[] =
+    action === "audit-memory" ? ["--since", "--quarantine", "--json"]
+    : action === "quarantine-untrusted" ? ["--write", "--include-unknown", "--json"]
+    : ["--write", "--ids", "--json"];
+  const unknownOption = args.find(
+    (token) => token.startsWith("--") && !allowedOptions.includes(token),
+  );
+  if (unknownOption !== undefined) {
+    console.error(`Unknown option for ${action}: ${unknownOption}`);
+    process.exitCode = 1;
+    return;
+  }
 
   // Validate operands before booting the orchestrator: a missing value (or an
   // option token in operand position, e.g. `--ids --write`) fails fast.

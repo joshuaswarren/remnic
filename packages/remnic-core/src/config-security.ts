@@ -164,17 +164,24 @@ function hasExplicitUntrustedOrigins(
   return configAuthored || readEnvVar("REMNIC_UNTRUSTED_ORIGINS") !== undefined;
 }
 
-export function parseSecurityConfig(
-  cfg: Record<string, unknown>,
-  rawOperatorConfig: Record<string, unknown> | null | undefined,
-): {
+/** The security fields `parseConfig` merges into PluginConfig. */
+export interface ParsedSecurityConfig {
   memoryInjectionDefenseMode: MemoryInjectionDefenseMode;
   originAuthorityEnabled: boolean;
   injectionScreenEnabled: boolean;
   injectionScreenProfile: InjectionScreenProfile;
   untrustedOrigins: string[];
   untrustedOriginsAuthored: boolean;
-} {
+}
+
+export function parseSecurityConfig(
+  // Raw plugin config is intentionally open: parseConfig receives arbitrary
+  // operator JSON and coerces key-by-key, same contract as the sibling resolvers.
+  // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
+  cfg: Record<string, unknown>,
+  // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
+  rawOperatorConfig: Record<string, unknown> | null | undefined,
+): ParsedSecurityConfig {
   const memoryInjectionDefenseMode = resolveMemoryInjectionDefenseMode(
     cfg.memoryInjectionDefenseMode,
     rawOperatorConfig,

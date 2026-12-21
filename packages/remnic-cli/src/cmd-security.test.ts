@@ -206,6 +206,50 @@ test("security heal-untrusted-quarantine --ids narrows the heal to the named mem
   }
 });
 
+test("security heal-untrusted-quarantine accepts --ids=value without healing every row", async () => {
+  const env = await makeCliEnv();
+  try {
+    await writeMemoryFile(env.memoryDir, "connector-row", "connector:calendar");
+    await writeMemoryFile(env.memoryDir, "import-row", "import:documents");
+    const sweep = await runCli(["security", "quarantine-untrusted", "--write", "--json"], {
+      env: cliEnv(env),
+    });
+    assert.equal(sweep.exitCode, 0, `sweep failed: ${sweep.stderr}`);
+
+    const heal = await runCli(
+      ["security", "heal-untrusted-quarantine", "--write", "--ids=connector-row", "--json"],
+      { env: cliEnv(env) },
+    );
+    assert.equal(heal.exitCode, 0, `heal --ids= failed: ${heal.stderr}`);
+    // SAFETY: the CLI's --json path prints the heal report serialized by the command.
+    const report = JSON.parse(heal.stdout) as { healedMemoryIds: string[] };
+    assert.deepEqual(report.healedMemoryIds, ["connector-row"]);
+  } finally {
+    await rm(env.home, { recursive: true, force: true });
+  }
+});
+
+test("security rejects an unrecognized option before healing anything", async () => {
+  const env = await makeCliEnv();
+  try {
+    await writeMemoryFile(env.memoryDir, "connector-row", "connector:calendar");
+    const sweep = await runCli(["security", "quarantine-untrusted", "--write", "--json"], {
+      env: cliEnv(env),
+    });
+    assert.equal(sweep.exitCode, 0, `sweep failed: ${sweep.stderr}`);
+
+    const heal = await runCli(
+      ["security", "heal-untrusted-quarantine", "--write", "--id=connector-row", "--json"],
+      { env: cliEnv(env) },
+    );
+    assert.equal(heal.exitCode, 1);
+    assert.match(heal.stderr, /Unknown option/);
+    assert.equal(heal.stdout, "");
+  } finally {
+    await rm(env.home, { recursive: true, force: true });
+  }
+});
+
 test("security rejects an unknown subcommand with usage", async () => {
   const env = await makeCliEnv();
   try {

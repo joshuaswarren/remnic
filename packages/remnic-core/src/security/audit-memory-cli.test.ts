@@ -19,6 +19,14 @@ import { StorageManager } from "../storage.js";
 import type { Orchestrator } from "../orchestrator.js";
 import { registerSecurityCommands } from "./audit-memory-cli.js";
 
+/** Options object a registered security action receives from the commander. */
+interface CliActionOptions {
+  quarantine?: boolean;
+  write?: boolean;
+  includeUnknown?: boolean;
+  json?: boolean;
+}
+
 /** Minimal CliCommand that records registered actions by command name. */
 function captureAction() {
   const actions = new Map<string, (...args: unknown[]) => Promise<void> | void>();
@@ -41,7 +49,7 @@ function captureAction() {
     cmd: node,
     run: async (
       name = "audit-memory",
-      options: Record<string, unknown> = { quarantine: true, json: true },
+      options: CliActionOptions = { quarantine: true, json: true },
     ) => {
       const action = actions.get(name);
       if (!action) throw new Error(`no action registered for ${name}`);
@@ -102,7 +110,7 @@ test("the plugin audit-memory command screens with the configured profile", asyn
  * the given origins. Returns each row's status after the sweep.
  */
 async function quarantineUntrustedWithOrigins(
-  rawConfig: Record<string, unknown>,
+  rawConfig: { untrustedOrigins?: string[] },
   rows: Array<{ content: string; origin?: string }>,
 ): Promise<Array<string | undefined>> {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-quarantine-cli-"));
@@ -117,6 +125,9 @@ async function quarantineUntrustedWithOrigins(
       const written = await storage.writeMemory("fact", row.content, row.origin ? { origin: row.origin } : {});
       ids.push(written.id);
     }
+    // SAFETY: the security commands read only orchestrator.config and
+    // orchestrator.storage; the stub supplies exactly those two fields.
+    // oxlint-disable-next-line anti-slop/no-chained-type-assertions
     const orchestrator = { config, storage } as unknown as Orchestrator;
     const { cmd, run } = captureAction();
     registerSecurityCommands(cmd, orchestrator);
