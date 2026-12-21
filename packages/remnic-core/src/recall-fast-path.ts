@@ -234,7 +234,11 @@ export async function recallWithOptionalFastPath(options: {
     return { hit: true, result };
   }
   const result = await options.runRecall();
-  if (recallFastPathResultIsCacheable(result)) {
+  // An empty deadline miss is worth no TTL slot: caching it would hide a
+  // backend recovery for the whole window. Payload-bearing degradations
+  // (local matches while QMD stalls) still cache — they carry real value —
+  // and content-dependent entries stay selective-invalidation evictable.
+  if (recallFastPathResultIsCacheable(result) && !recallFastPathDegradedIsContentIndependent(result)) {
     options.recallFastPath.storeIfCurrent(fastTurn.key, result, fastTurn.generation, fastTurn.hardGeneration);
   }
   return { hit: false, result };
