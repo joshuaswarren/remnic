@@ -101,11 +101,13 @@ class WalBufferDrainClaims extends BufferDrainClaims {
     private readonly rows: {
       readEntry(
         key: string,
-      ): Promise<{ entry: BufferEntryState; updatedMs: number } | null>;
-      /** Delete the row only while it still carries `expectedUpdatedMs`
-       *  (omit to delete unconditionally). Returns false when the row
-       *  changed underneath — a concurrent save won and must be restaged. */
-      deleteEntry(key: string, expectedUpdatedMs?: number): Promise<boolean>;
+      ): Promise<{ entry: BufferEntryState; rev: number } | null>;
+      /** Delete the row only while it still carries `expectedRev` — a
+       *  monotonic write revision, not a timestamp, so a concurrent
+       *  same-millisecond save still fails the compare (omit to delete
+       *  unconditionally). Returns false when the row changed underneath —
+       *  a concurrent save won and must be restaged. */
+      deleteEntry(key: string, expectedRev?: number): Promise<boolean>;
     },
   ) {
     super(stateDir, io);
@@ -126,9 +128,9 @@ class WalBufferDrainClaims extends BufferDrainClaims {
     // instead of writing a row.
     let lastClaim: DrainClaimFile | null = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      const { entry, updatedMs } = staged;
+      const { entry, rev } = staged;
       if (entry.turns.length + (entry.retainedTurns?.length ?? 0) === 0) {
-        if (await this.rows.deleteEntry(key, updatedMs)) return null;
+        if (await this.rows.deleteEntry(key, rev)) return null;
         staged = await this.rows.readEntry(key);
         if (staged === null) return null;
         continue;
@@ -136,7 +138,7 @@ class WalBufferDrainClaims extends BufferDrainClaims {
       const claim: DrainClaimFile = { key, entry, claimedAt: new Date().toISOString() };
       await this.writeClaimBody(key, claim);
       lastClaim = claim;
-      if (await this.rows.deleteEntry(key, updatedMs)) return claim;
+      if (await this.rows.deleteEntry(key, rev)) return claim;
       staged = await this.rows.readEntry(key);
       if (staged === null) return claim;
     }
@@ -166,15 +168,15 @@ export class BufferSessionWal {
   ) {
     this.claimsStore = new WalBufferDrainClaims(stateDir, io, {
       readEntry: (key) => this.readEntryStamp(key),
-      deleteEntry: async (key, expectedUpdatedMs) => {
+      deleteEntry: async (key, expectedRev) => {
         const stmt =
-          expectedUpdatedMs === undefined
+          expectedRev === undefined
             ? this.database().prepare("DELETE FROM sessions WHERE key = ?")
-            : this.database().prepare("DELETE FROM sessions WHERE key = ? AND updated_ms = ?");
+            : this.database().prepare("DELETE FROM sessions WHERE key = ? AND rev = ?");
         const result =
-          expectedUpdatedMs === undefined
+          expectedRev === undefined
             ? stmt.run(key)
-            : stmt.run(key, expectedUpdatedMs);
+            : stmt.run(key, expectedRev);
         return result.changes > 0;
       },
     });
@@ -267,12 +269,34 @@ export class BufferSessionWal {
       `CREATE TABLE IF NOT EXISTS sessions (
          key TEXT PRIMARY KEY,
          updated_ms INTEGER NOT NULL,
+         rev INTEGER NOT NULL,
          body BLOB NOT NULL
        );
        CREATE TABLE IF NOT EXISTS meta (
          key TEXT PRIMARY KEY,
          value BLOB NOT NULL
+       );
+       CREATE TABLE IF NOT EXISTS wal_seq (
+         seq INTEGER NOT NULL
        );`,
+    );
+    // Pre-rev dbs: add the column and give existing rows their rowid as a
+    // starting revision — only distinctness matters for staged CAS, and the
+    // seeded counter below starts above every backfilled value.
+    // SAFETY: pragma("table_info") returns row objects whose `name` is the
+    // column name string; only `name` is read here.
+    const cols = db.pragma("table_info(sessions)") as { name: string }[];
+    if (!cols.some((c) => c.name === "rev")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN rev INTEGER NOT NULL DEFAULT 0");
+      db.exec("UPDATE sessions SET rev = rowid");
+    }
+    // Single-row global write counter. It never resets on row delete, so a
+    // CAS revision can never be recycled by a delete+recreate cycle — unlike
+    // a per-key counter or MAX(rev)+1, which can reissue a staged value.
+    db.exec(
+      `INSERT INTO wal_seq (seq)
+       SELECT COALESCE(MAX(rev), 0) FROM sessions
+       WHERE NOT EXISTS (SELECT 1 FROM wal_seq);`,
     );
     this.db = db;
     return db;
@@ -302,6 +326,17 @@ export class BufferSessionWal {
     this.dirVerified = stat !== null;
   }
 
+  /** Draw the next write revision from the global `wal_seq` counter. Every
+   *  row write carries a distinct rev, so a staged CAS delete can never
+   *  match a row that was rewritten — not even by a same-millisecond
+   *  concurrent save, which the old `updated_ms` equality compare could
+   *  not tell apart. */
+  private nextRev(db: BetterSqlite3Database): number {
+    db.prepare("UPDATE wal_seq SET seq = seq + 1").run();
+    // SAFETY: wal_seq is seeded with exactly one row at database() init.
+    return (db.prepare("SELECT seq FROM wal_seq").get() as { seq: number }).seq;
+  }
+
   private putRow(key: string, entry: BufferEntryState): void {
     // Concat chunks as BUFFERS: never one string of a multi-MB session.
     const chunks: Buffer[] = [];
@@ -309,9 +344,13 @@ export class BufferSessionWal {
       chunks.push(Buffer.from(chunk, "utf8"));
     }
     const body = this.crypto.seal(Buffer.concat(chunks), this.rowAadPath(bufferSessionFileName(key)));
-    this.database()
-      .prepare("INSERT OR REPLACE INTO sessions (key, updated_ms, body) VALUES (?, ?, ?)")
-      .run(key, Date.now(), body);
+    const db = this.database();
+    const write = db.transaction(() => {
+      db.prepare(
+        "INSERT OR REPLACE INTO sessions (key, updated_ms, rev, body) VALUES (?, ?, ?, ?)",
+      ).run(key, Date.now(), this.nextRev(db), body);
+    });
+    write();
   }
 
   /** Read one session row as a parsed entry (claim staging). A corrupt or
@@ -319,17 +358,17 @@ export class BufferSessionWal {
    *  legacy file path like an unreadable session file does. */
   private async readEntryStamp(
     key: string,
-  ): Promise<{ entry: BufferEntryState; updatedMs: number } | null> {
+  ): Promise<{ entry: BufferEntryState; rev: number } | null> {
     // SAFETY: better-sqlite3 returns `unknown` for .get; the prepared
-    // statement selects only `updated_ms` and `body`, so the row is exactly
-    // { updated_ms, body }.
+    // statement selects only `rev` and `body`, so the row is exactly
+    // { rev, body }.
     const row = this.database()
-      .prepare("SELECT updated_ms, body FROM sessions WHERE key = ?")
-      .get(key) as { updated_ms: number; body: Buffer } | undefined;
+      .prepare("SELECT rev, body FROM sessions WHERE key = ?")
+      .get(key) as { rev: number; body: Buffer } | undefined;
     if (!row) return null;
     try {
       const entry = this.entryFromBlob(key, row.body)?.entry ?? null;
-      return entry === null ? null : { entry, updatedMs: row.updated_ms };
+      return entry === null ? null : { entry, rev: row.rev };
     } catch (err) {
       // Locked/decrypt failures surface like the readAll path: a keyless
       // claim must not read a sealed row as "empty" and shed the work.
@@ -588,11 +627,11 @@ export class BufferSessionWal {
     let admission: Pick<BufferState, "admissionIdempotency" | "admissionIdempotencyOrder"> = {};
     if (insp !== null) {
       try {
-        const rows = await this.readAllRows(insp.db);
+        const rows = await this.readAllRows(insp);
         for (const [key, entry] of rows.entries) entries.set(key, entry);
-        admission = this.readAdmissionIdempotency(insp.db);
+        admission = this.readAdmissionIdempotency(insp);
       } finally {
-        if (insp.owned) insp.db.close();
+        insp.close();
       }
     }
     const legacy = await this.legacyFiles.loadReadOnly();
@@ -630,21 +669,17 @@ export class BufferSessionWal {
   }
 
   /**
-   * A throwaway connection for read-only inspection. Prefers SQLite's
-   * readonly mode; falls back to the shared read-write handle — safe
-   * because the db file already exists, so opening it creates nothing and
-   * loadReadOnly issues no writes. Null when no database file exists yet
-   * (no rows are possible). `owned` marks a private connection the caller
-   * must close; the shared handle is never closed here.
+   * A throwaway connection for read-only inspection, in SQLite's readonly
+   * mode — `loadReadOnly` is the `--dry-run` path, so a readonly-open
+   * failure must surface to the caller rather than fall back to the
+   * read-write handle: `database()` runs schema DDL and could create the
+   * file, either of which is a write a dry run must never perform. Null
+   * when no database file exists yet (no rows are possible). The caller
+   * owns the connection and must close it.
    */
-  private inspectionDatabase(): { db: BetterSqlite3Database; owned: boolean } | null {
+  private inspectionDatabase(): BetterSqlite3Database | null {
     if (!existsSync(this.dbPath)) return null;
-    try {
-      const db = openBetterSqlite3(this.dbPath, { readonly: true, fileMustExist: true });
-      return { db, owned: true };
-    } catch {
-      return { db: this.database(), owned: false };
-    }
+    return openBetterSqlite3(this.dbPath, { readonly: true, fileMustExist: true });
   }
 
   /** Delete retired per-session files after a successful import — `*.json`
@@ -669,7 +704,9 @@ export class BufferSessionWal {
     await this.assertDirSafe();
     const entries = legacyStateToEntries(state);
     const db = this.database();
-    const upsert = db.prepare("INSERT OR REPLACE INTO sessions (key, updated_ms, body) VALUES (?, ?, ?)");
+    const upsert = db.prepare(
+      "INSERT OR REPLACE INTO sessions (key, updated_ms, rev, body) VALUES (?, ?, ?, ?)",
+    );
     const deleteStale = db.prepare(
       "DELETE FROM sessions WHERE key NOT IN (SELECT value FROM json_each(?))",
     );
@@ -681,7 +718,7 @@ export class BufferSessionWal {
           chunks.push(Buffer.from(chunk, "utf8"));
         }
         const body = this.crypto.seal(Buffer.concat(chunks), this.rowAadPath(bufferSessionFileName(key)));
-        upsert.run(key, Date.now(), body);
+        upsert.run(key, Date.now(), this.nextRev(db), body);
         live.push(key);
       }
       deleteStale.run(JSON.stringify(live));

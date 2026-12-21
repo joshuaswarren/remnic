@@ -250,9 +250,10 @@ test("load skips a row whose key is claimed (crash between claim body and row de
     // plaintextCrypto seals as identity, so the row body is plain JSON.
     const db = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
     try {
-      db.prepare("INSERT INTO sessions (key, updated_ms, body) VALUES (?, ?, ?)").run(
+      db.prepare("INSERT INTO sessions (key, updated_ms, rev, body) VALUES (?, ?, ?, ?)").run(
         "pi:claim",
         Date.now() - 60_000,
+        1,
         Buffer.from(
           JSON.stringify({ key: "pi:claim", turns: [turn("ghost", "pi:claim")] }),
           "utf8",
@@ -288,9 +289,10 @@ test("load keeps a row written after its claim (fresh post-drain save)", async (
     // fresh work the drain never saw and must still load.
     const db = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
     try {
-      db.prepare("INSERT INTO sessions (key, updated_ms, body) VALUES (?, ?, ?)").run(
+      db.prepare("INSERT INTO sessions (key, updated_ms, rev, body) VALUES (?, ?, ?, ?)").run(
         "pi:claim",
         Date.now() + 60_000,
+        2,
         Buffer.from(
           JSON.stringify({ key: "pi:claim", turns: [turn("fresh", "pi:claim")] }),
           "utf8",
@@ -308,6 +310,72 @@ test("load keeps a row written after its claim (fresh post-drain save)", async (
     );
   } finally {
     cleanup();
+  }
+});
+
+test("staged CAS never retires a row rewritten by a concurrent same-ms save", async () => {
+  const { wal, stateDir, bufferDir, cleanup } = newWal();
+  try {
+    await wal.save("pi:cas", entry([turn("v1", "pi:cas")]));
+
+    // Stage like the claim path: read the row's revision, then a CONCURRENT
+    // connection (a second process's store) rewrites the row before the CAS
+    // delete lands. updated_ms is forced to the staged millisecond — the
+    // only thing allowed to distinguish the rows is the monotonic rev.
+    const stagedDb = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+    // SAFETY: the prepared statement selects exactly `rev` and `updated_ms`,
+    // so the row is { rev, updated_ms }.
+    const staged = stagedDb
+      .prepare("SELECT rev, updated_ms FROM sessions WHERE key = ?")
+      .get("pi:cas") as { rev: number; updated_ms: number };
+    stagedDb.close();
+
+    const concurrent = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    await concurrent.save("pi:cas", entry([turn("v2", "pi:cas")]));
+
+    // Pin the concurrent row's timestamp onto the staged millisecond: under
+    // the old `updated_ms = ?` compare this row read as identical to the
+    // staged copy and the claim CAS would delete v2's turns.
+    const pin = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+    pin.prepare("UPDATE sessions SET updated_ms = ? WHERE key = ?").run(staged.updated_ms, "pi:cas");
+    const cas = pin
+      .prepare("DELETE FROM sessions WHERE key = ? AND rev = ?")
+      .run("pi:cas", staged.rev);
+    assert.equal(cas.changes, 0, "the rewritten row must survive the staged CAS delete");
+    // SAFETY: the prepared statement selects exactly `rev` and `body`, so
+    // the row is { rev, body }.
+    const row = pin.prepare("SELECT rev, body FROM sessions WHERE key = ?").get("pi:cas") as {
+      rev: number;
+      body: Buffer;
+    };
+    assert.notEqual(row.rev, staged.rev, "every write draws a fresh revision");
+    assert.match(row.body.toString("utf8"), /v2/, "the concurrent save's turns survive");
+    pin.close();
+  } finally {
+    cleanup();
+  }
+});
+
+test("loadReadOnly rejects when the readonly open fails instead of opening read-write", async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-"));
+  const bufferDir = path.join(stateDir, "buffer");
+  try {
+    // A db path that exists but cannot be opened as a database — the
+    // readonly open throws, and the strict-dry-run contract says that
+    // failure surfaces rather than falling back to a read-write handle.
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(path.join(bufferDir, "sessions.sqlite"), { recursive: true });
+    const before = readdirSync(stateDir, { recursive: true }).sort();
+
+    const wal = BufferSessionWal.openReadOnly(stateDir, io, plaintextCrypto);
+    await assert.rejects(wal.loadReadOnly());
+    assert.deepEqual(
+      readdirSync(stateDir, { recursive: true }).sort(),
+      before,
+      "dry-run must not create or write files to recover an unopenable db",
+    );
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
   }
 });
 
