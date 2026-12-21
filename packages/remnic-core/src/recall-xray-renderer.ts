@@ -23,6 +23,7 @@ import type {
   RecallXrayServedBy,
 } from "./recall-xray.js";
 import { summarizeDisclosureTokens } from "./recall-xray.js";
+import type { RecallLooAttribution } from "./recall-loo-attribution.js";
 import { renderTierExplainTextLines } from "./recall-explain-renderer.js";
 import { summarizeRetrievedMemoryProvenance } from "./memory-provenance.js";
 
@@ -142,7 +143,41 @@ export function renderXrayText(snapshot: RecallXraySnapshot | null): string {
     lines.push(line);
   }
 
+  if (snapshot.looAttribution) {
+    lines.push("");
+    lines.push("--- leave-one-out attribution ---");
+    for (const line of renderLooAttributionTextLines(snapshot.looAttribution)) {
+      lines.push(line);
+    }
+  }
+
   return lines.join("\n");
+}
+
+function renderLooAttributionTextLines(
+  report: RecallLooAttribution,
+): string[] {
+  const lines: string[] = [];
+  const baselineScore =
+    report.baseline.score !== null ? ` score=${report.baseline.score}` : "";
+  lines.push(
+    `baseline: "${report.baseline.answer.slice(0, 80)}"${baselineScore} (${report.evaluations} evaluations)`,
+  );
+  if (report.culpritMemoryIndex === null) {
+    lines.push("culprit: none — no single memory is responsible");
+  }
+  for (const entry of report.entries) {
+    const delta =
+      entry.scoreDelta !== null
+        ? ` scoreDelta=${entry.scoreDelta >= 0 ? "+" : ""}${entry.scoreDelta}`
+        : "";
+    const changed = entry.answerChanged ? " answer-changed" : "";
+    const err = entry.error ? ` (${entry.error})` : "";
+    lines.push(
+      `- memory #${entry.memoryIndex} "${entry.memoryPreview}": ${entry.verdict}${delta}${changed}${err}`,
+    );
+  }
+  return lines;
 }
 
 function renderFilterTextLine(f: RecallFilterTrace): string {
@@ -348,6 +383,32 @@ export function renderXrayMarkdown(
           : "";
         lines.push(`- \`${anchor.path}${range}\``);
       }
+    }
+  }
+
+  if (snapshot.looAttribution) {
+    const loo = snapshot.looAttribution;
+    lines.push("");
+    lines.push("## Leave-one-out Attribution");
+    lines.push("");
+    lines.push(
+      `Baseline answer scored over ${loo.evaluations} evaluations${
+        loo.baseline.score !== null ? ` (score ${loo.baseline.score})` : ""
+      }.`,
+    );
+    lines.push("");
+    if (loo.culpritMemoryIndex === null) {
+      lines.push("_No single memory is responsible for the outcome._");
+    } else {
+      lines.push(`**Culprit:** memory #${loo.culpritMemoryIndex}`);
+    }
+    lines.push("");
+    lines.push("| Memory | Preview | Verdict | scoreDelta | Answer changed |");
+    lines.push("| ---: | --- | --- | ---: | --- |");
+    for (const entry of loo.entries) {
+      lines.push(
+        `| #${entry.memoryIndex} | ${mdEscape(entry.memoryPreview)} | ${entry.verdict}${entry.error ? ` (${mdEscape(entry.error)})` : ""} | ${entry.scoreDelta ?? ""} | ${entry.answerChanged ? "yes" : "no"} |`,
+      );
     }
   }
 

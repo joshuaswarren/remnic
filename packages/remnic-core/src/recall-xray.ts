@@ -20,6 +20,10 @@
 import { randomUUID } from "node:crypto";
 
 import { normalizeRetrievedMemoryProvenance, type RetrievedMemoryProvenance } from "./memory-provenance.js";
+import {
+  cloneLooAttribution,
+  type RecallLooAttribution,
+} from "./recall-loo-attribution.js";
 import { estimateTokenCount } from "./token-estimate.js";
 import type { RecallDisclosure, RecallTierExplain } from "./types.js";
 import type { StateLabel } from "./recall-state-view.js";
@@ -295,6 +299,13 @@ export interface RecallXraySnapshot {
    * missing flag as no fallback.
    */
   minimumFallback?: boolean;
+  /**
+   * Leave-one-out counterfactual attribution report (issue #15827).
+   * Absent unless a host ran the diagnostic pass — the LOO pass costs
+   * N+1 scorer calls, so it is never run implicitly. Readers treat a
+   * missing field as "attribution not evaluated".
+   */
+  looAttribution?: RecallLooAttribution;
 }
 
 // ─── Builder ──────────────────────────────────────────────────────────────
@@ -316,6 +327,8 @@ export interface BuildXraySnapshotInput {
   /** Injected-context degradation (#2972). Omit on a healthy recall. */
   degradation?: RecallContextDegradation;
   minimumFallback?: boolean;
+  /** Optional LOO attribution report to carry (issue #15827). */
+  looAttribution?: RecallLooAttribution;
   /** Optional injected timestamp for deterministic tests. */
   now?: () => number;
   /** Optional injected id generator for deterministic tests. */
@@ -392,6 +405,9 @@ export function buildXraySnapshot(
     out.peerProfileInjection = peerProfileInjection;
   }
   if (input.minimumFallback === true) out.minimumFallback = true;
+  if (input.looAttribution !== undefined) {
+    out.looAttribution = cloneLooAttribution(input.looAttribution);
+  }
   if (input.degradation && typeof input.degradation === "object") {
     out.degradation = { ...input.degradation };
     if (input.degradation.budget) {
@@ -418,6 +434,7 @@ export class RecallXrayBuilder {
   private budgetChars = 0;
   private budgetUsed = 0;
   private peerProfileInjection: RecallXrayPeerProfileInjection | null | undefined;
+  private looAttribution: RecallLooAttribution | undefined;
 
   constructor(opts: {
     query: string;
@@ -462,6 +479,15 @@ export class RecallXrayBuilder {
     this.peerProfileInjection = injection;
   }
 
+  /**
+   * Attach a leave-one-out attribution report produced by
+   * `runRecallLooAttribution` (issue #15827). Pass an already-finalized
+   * report; the builder stores a defensive copy.
+   */
+  setLooAttribution(report: RecallLooAttribution): void {
+    this.looAttribution = cloneLooAttribution(report);
+  }
+
   recordResult(result: RecallXrayResult): void {
     this.results.push(cloneResult(result));
   }
@@ -484,6 +510,7 @@ export class RecallXrayBuilder {
       namespace: this.namespace,
       traceId: this.traceId,
       peerProfileInjection: this.peerProfileInjection,
+      looAttribution: this.looAttribution,
       now: opts.now,
       snapshotIdGenerator: opts.snapshotIdGenerator,
     });
