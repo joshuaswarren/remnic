@@ -205,7 +205,13 @@ export async function readBoundedRecentEntries(
     stampedDated.length >= maxFiles ? [] : await mapLimited(undated, stamp);
   stampedUndated.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const visited = [...stampedDated, ...stampedUndated].slice(0, maxFiles);
-  const results = await mapLimited(visited, async ({ filePath }) => {
+  // The budget picks which files are read, not their order: restore the
+  // caller's allFiles order so the timestamp sort below breaks ties exactly
+  // like readRange (which visits allFiles in its original order).
+  const orderOf = new Map(allFiles.map((f, i) => [path.join(transcriptsDir, f), i] as const));
+  const results = await mapLimited(
+    [...visited].sort((a, b) => (orderOf.get(a.filePath) ?? 0) - (orderOf.get(b.filePath) ?? 0)),
+    async ({ filePath }) => {
     const lines = await readLinesSince(filePath, startMs - RECENT_SKEW_MS).catch(() => []);
     const found: TranscriptEntry[] = [];
     for (const line of lines) {
