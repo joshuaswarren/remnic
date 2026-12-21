@@ -25,7 +25,7 @@ import { log } from "./logger.js";
 import { createMemorySnapshot, loadTimeStamps } from "./memory-snapshot.js";
 import { assertMemoryFrontmatterId, warnProjectionFallback } from "./storage-guards.js";
 import { createTombstoneMigrationSourceContents } from "./storage/tombstone-migration-sources.js";
-import { MemoryReadStore, clearQuestionsCacheAndRefreshes, invalidateQuestionsCacheEntry, readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./storage/memory-read-store.js";
+import { MemoryReadStore, applyQuestionRecordToIndex, clearQuestionsCacheAndRefreshes, invalidateQuestionsCacheEntry, removeQuestionRecordFromIndex, readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./storage/memory-read-store.js";
 import { runCommittedInvalidation } from "./storage/committed-invalidation.js";
 import { renderProfileWithLastUpdated, stripOkfProfileFrontmatter, withOkfProfileFrontmatter } from "./storage/profile-header.js";
 import { appendToProfileSerialized, commitConsolidatedProfileSerialized, type ProfileMutationPorts } from "./storage/profile-mutation.js";
@@ -6080,36 +6080,27 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     await mkdir(this.questionsDir, { recursive: true });
 
     const id = this.generateId("q");
-    const frontmatter: Record<string, unknown> = {
-      id,
-      created: new Date().toISOString(),
-      priority,
-      resolved: false,
+    const created = new Date().toISOString();
+    const frontmatter = {
+      id, created, priority, resolved: false,
       ...(this.okfConformanceEnabled() ? { type: OKF_QUESTION_TYPE } : {}),
     };
-
-    const content = `---\n${Object.entries(frontmatter)
-      .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
-      .join("\n")}\n---\n\n${question}\n\n**Context:** ${context}\n`;
+    const content = `---\n${Object.entries(frontmatter).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("\n")}\n---\n\n${question}\n\n**Context:** ${context}\n`;
 
     const filePath = path.join(this.questionsDir, `${id}.md`);
     await this.writeStorageSecureFile(filePath, content);
 
     log.debug(`wrote question ${id} to ${filePath}`);
+    // Write-through into the open-questions index so the next recall serves it from memory.
+    applyQuestionRecordToIndex(StorageManager.questionsCache, this.questionsDir, {
+      id, question, context, priority, resolved: false, created, filePath,
+    });
     this.invalidateQuestionsCache();
     return id;
   }
 
   async readQuestions(opts?: { unresolvedOnly?: boolean; deadlineMs?: number; onDegraded?: () => void }): Promise<
-    Array<{
-      id: string;
-      question: string;
-      context: string;
-      priority: number;
-      resolved: boolean;
-      created: string;
-      filePath: string;
-    }>
+    Array<{ id: string; question: string; context: string; priority: number; resolved: boolean; created: string; filePath: string }>
   > {
     return this.memoryReadStore.readQuestions(opts);
   }
@@ -6117,6 +6108,11 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   /** Invalidate the questions cache (call after writing a question). */
   invalidateQuestionsCache(): void {
     invalidateQuestionsCacheEntry(StorageManager.questionsCache, this.questionsDir);
+  }
+
+  /** Write-through for archive: drop one file's index record (sweep hook). */
+  removeQuestionFromIndex(filePath: string): void {
+    removeQuestionRecordFromIndex(StorageManager.questionsCache, this.questionsDir, path.basename(filePath));
   }
 
   private parseQuestionFile(raw: string, filePath: string) {
@@ -6132,6 +6128,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     raw = raw.replace(/resolved: false/, "resolved: true");
     raw = raw.replace(/---\n\n/, `resolvedAt: "${new Date().toISOString()}"\n---\n\n`);
     await this.writeStorageSecureFile(q.filePath, raw);
+    // Write-through: drop the resolved record from the open set without a dir walk.
+    applyQuestionRecordToIndex(StorageManager.questionsCache, this.questionsDir, { ...q, resolved: true });
     this.invalidateQuestionsCache();
     log.debug(`resolved question ${id}`);
     return true;

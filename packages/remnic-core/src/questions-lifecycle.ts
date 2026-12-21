@@ -191,6 +191,13 @@ export interface QuestionStore {
   readQuestions(opts?: { unresolvedOnly?: boolean }): Promise<LifecycleQuestion[]>;
   invalidateQuestionsCache(): void;
   /**
+   * Write-through for archive: called after a file is moved to
+   * `questions/archive/` so the in-memory open-questions index drops the
+   * record without a directory re-scan. Optional: stores without an
+   * index keep the existing invalidateQuestionsCache() behavior.
+   */
+  removeQuestionFromIndex?(filePath: string): void;
+  /**
    * Secure-file IO used for the archive move when the store provides it
    * (e.g. StorageManager): the source decrypts under its own path-bound AAD
    * and the annotated plaintext re-encrypts under the archive path's AAD, so
@@ -270,6 +277,7 @@ export async function sweepQuestions(
   let retired = 0;
   for (const { question, reason } of batch) {
     if (!options.dryRun && !(await moveToArchive(store, question, reason, at))) continue;
+    if (!options.dryRun) store.removeQuestionFromIndex?.(question.filePath);
     byReason[reason] += 1;
     retired += 1;
   }
