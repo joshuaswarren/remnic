@@ -2333,7 +2333,11 @@ export interface PluginConfig
    * `REMNIC_EMIT_LEGACY_TOOLS` (falls back to `ENGRAM_EMIT_LEGACY_TOOLS`).
    */
   emitLegacyTools: boolean;
-  /** MCP `tools/list` surface profile: `"full"` (default) or `"core"` minimal verbs + `tools_discover` (Workbook #204). */
+  /**
+   * MCP `tools/list` surface profile: `"core"` (default) advertises 17
+   * high-frequency tools; `"full"` advertises every registered tool.
+   * Also settable via `REMNIC_MCP_TOOL_PROFILE` or `--profile`.
+   */
   mcpToolProfile: "full" | "core";
   // Codex citation parity (issue #379)
   /** Enable oai-mem-citation blocks in recall responses. Default false. */
