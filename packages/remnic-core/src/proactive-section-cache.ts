@@ -9,6 +9,11 @@ const DEFAULT_PROACTIVE_MAX_WAIT_MS = 150;
 
 const DEFAULT_PROACTIVE_SECTION_CACHE_TTL_MS = 30_000;
 const MAX_PROACTIVE_SECTION_CACHE_ENTRIES = 32;
+/** Serve a stale section at most this long past its fetch; past it the entry
+ *  is dropped and the recall pays a bounded cold build — matching the
+ *  question reader's QUESTIONS_STALE_SERVE_MAX_MS (memory-read-store.ts) so a
+ *  permanently failing refresh cannot keep serving resolved questions. */
+const PROACTIVE_SECTION_STALE_SERVE_MAX_MS = 10 * 60_000;
 
 interface CachedProactiveSection {
   fetchedAtMs: number;
@@ -25,6 +30,10 @@ export interface ProactiveSectionComputation {
 const proactiveSectionCache = new Map<string, CachedProactiveSection>();
 const proactiveSectionInflight = new Map<string, Promise<ProactiveSectionComputation>>();
 const proactiveSectionRefreshes = new Set<string>();
+/** Collector-level single-flight maps live in proactive-surfacing.ts, which
+ *  imports this module — a registered hook lets invalidation retire them
+ *  without an import cycle. */
+const proactiveSectionInvalidationHooks = new Set<() => void>();
 /** Bumped by invalidateProactiveSignalsSectionCache so a refresh or cold
  *  build that started before a question write cannot publish its
  *  pre-write snapshot into the section cache. */
@@ -38,6 +47,16 @@ export function invalidateProactiveSignalsSectionCache(): void {
   proactiveSectionEpoch += 1;
   proactiveSectionCache.clear();
   proactiveSectionRefreshes.clear();
+  // Drop in-flight cold builds too: a joiner must not receive a section that
+  // started before the write (the epoch guard only blocks its cache publish).
+  proactiveSectionInflight.clear();
+  for (const hook of proactiveSectionInvalidationHooks) hook();
+}
+
+/** Register an extra invalidation action (e.g. a collector's own in-flight
+ *  dedup map) so invalidation drops pre-write reads at every layer. */
+export function registerProactiveInvalidationHook(hook: () => void): void {
+  proactiveSectionInvalidationHooks.add(hook);
 }
 
 function setProactiveSectionCache(key: string, entry: CachedProactiveSection): void {
@@ -125,13 +144,15 @@ export async function serveProactiveSignalsSection(
   const key = proactiveSectionCacheKey(options);
   const cached = proactiveSectionCache.get(key);
   if (cached && clock() - cached.fetchedAtMs < ttlMs) return cached.section;
-  if (cached) {
+  if (cached && clock() - cached.fetchedAtMs < PROACTIVE_SECTION_STALE_SERVE_MAX_MS) {
     // Stale-while-revalidate: recall never waits on the refresh — the last
     // settled section serves now and the bounded recompute lands for the
-    // next call. A failed or deadline-cut refresh keeps the stale entry.
+    // next call. A failed or deadline-cut refresh keeps the stale entry,
+    // bounded by PROACTIVE_SECTION_STALE_SERVE_MAX_MS above.
     scheduleProactiveSectionRefresh(key, options, clock, compute);
     return cached.section;
   }
+  if (cached) proactiveSectionCache.delete(key);
   const pending = proactiveSectionInflight.get(key);
   if (pending) {
     // A shared cold build may outlive this caller's own wait budget: bound
@@ -151,7 +172,9 @@ export async function serveProactiveSignalsSection(
   }
   const epoch = proactiveSectionEpoch;
   const flight = compute(options).then((result) => {
-    proactiveSectionInflight.delete(key);
+    // Clear only this flight's entry: invalidation (or an over-age drop) may
+    // already have replaced it with a newer build.
+    if (proactiveSectionInflight.get(key) === flight) proactiveSectionInflight.delete(key);
     if (result.settled && epoch === proactiveSectionEpoch) {
       setProactiveSectionCache(key, { fetchedAtMs: clock(), section: result.section });
     }

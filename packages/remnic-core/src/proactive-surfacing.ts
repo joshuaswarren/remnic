@@ -1,5 +1,5 @@
 import { resolveCreationMemoryCapabilities } from "./capabilities.js";
-import { invalidateProactiveSignalsSectionCache, serveProactiveSignalsSection, type ProactiveSectionComputation } from "./proactive-section-cache.js";
+import { invalidateProactiveSignalsSectionCache, registerProactiveInvalidationHook, serveProactiveSignalsSection, type ProactiveSectionComputation } from "./proactive-section-cache.js";
 import { log } from "./logger.js";
 import type { PluginConfig } from "./types.js";
 /**
@@ -289,6 +289,10 @@ interface InFlightCommitments {
   completionListeners: Set<(items: ProactiveSignalInput[]) => void>;
   settled: boolean;
   failed: boolean;
+  /** True when the scan completed but degraded (member I/O errors, unreadable
+   *  root): items may be served fail-soft, but joiners must mark their own
+   *  read unsettled via onFailed so nobody caches it. */
+  degraded: boolean;
   result: ProactiveSignalInput[];
 }
 
@@ -303,6 +307,11 @@ interface InFlightQuestionRead {
 const commitmentsCache = new Map<string, CachedCommitments>();
 const inFlightCommitments = new Map<string, InFlightCommitments>();
 const inFlightQuestionReads = new Map<string, InFlightQuestionRead>();
+// A question read that started before a question write/resolution is just as
+// stale as a section build that did — retire it on invalidation so a fresh
+// build cannot join pre-write data. The orphaned flight still settles its own
+// listeners; only new joiners are prevented.
+registerProactiveInvalidationHook(() => inFlightQuestionReads.clear());
 
 function setBoundedCommitmentsCache(dir: string, entry: CachedCommitments): void {
   if (commitmentsCache.has(dir)) {
@@ -530,6 +539,10 @@ export async function readRecentCommitmentsFromDir(
       });
       // A scan that failed mid-flight must not serve its partial items as a
       // settled read — surface the failure so the caller never caches them.
+      // A degraded scan serves its partial items but this joiner must mark
+      // its own read unsettled: the producer's onFailed only fired for the
+      // producing build, so a joiner would otherwise cache the partial read.
+      if (existingFlight.degraded) cacheOptions?.onFailed?.();
       if (existingFlight.failed && !signal?.aborted) {
         throw new Error("commitment scan failed");
       }
@@ -542,6 +555,9 @@ export async function readRecentCommitmentsFromDir(
   const items: ProactiveSignalInput[] = [];
   const listeners = new Set<(item: ProactiveSignalInput) => void>();
   if (cacheOptions?.onItem) listeners.add(cacheOptions.onItem);
+  // Degradation observed by the scan body; settleFlight publishes it onto the
+  // flight so joiners can mark their own reads unsettled (see `degraded`).
+  const scanOutcome = { degraded: false };
   const loadPromise = (async (): Promise<ProactiveSignalInput[]> => {
     let realMemoryDir: string;
     let realRoot: string;
@@ -560,10 +576,10 @@ export async function readRecentCommitmentsFromDir(
       }
       if (!missing) {
         // Non-ENOENT realpath/lstat failures are I/O failures, not an empty
-        // result — reject so the flight marks failed and concurrent joiners
-        // never treat a degraded scan as settled.
+        // result — mark the flight degraded so concurrent joiners surface
+        // their own failure and nobody caches the scan as settled.
         cacheOptions?.onFailed?.();
-        throw err;
+        scanOutcome.degraded = true;
       }
       return [];
     }
@@ -597,11 +613,12 @@ export async function readRecentCommitmentsFromDir(
           insertNewestName(topFiles, e.name, MAX_COMMITMENT_FILES_SCANNED);
         }
       }
-    } catch (err) {
-      // An unreadable root is an I/O failure, not an empty result — reject so
-      // the flight marks failed and joiners never cache a silent empty scan.
+    } catch {
+      // An unreadable root is an I/O failure, not an empty result — mark the
+      // flight degraded so joiners never cache a silent empty scan.
       cacheOptions?.onFailed?.();
-      throw err;
+      scanOutcome.degraded = true;
+      return [];
     }
 
     const pushTopCommitment = (candidate: ProactiveSignalInput): void => {
@@ -730,10 +747,11 @@ export async function readRecentCommitmentsFromDir(
     }
 
     if (hadIoError) {
-      // Degraded scan: reject so the flight marks failed — concurrent joiners
-      // must never receive this partial read as a settled result.
+      // Degraded scan: serve the partial items fail-soft but mark the flight
+      // degraded — joiners surface their own failure so nobody caches this
+      // partial read as settled.
       cacheOptions?.onFailed?.();
-      throw new Error("commitment scan io error");
+      scanOutcome.degraded = true;
     }
     const keyStable = !cacheOptions?.getCacheKeyId || cacheOptions.getCacheKeyId() === cacheKeyId;
     if (canShareCache && !hadIoError && keyStable) {
@@ -751,11 +769,13 @@ export async function readRecentCommitmentsFromDir(
     completionListeners: new Set<(loaded: ProactiveSignalInput[]) => void>(),
     settled: false,
     failed: false,
+    degraded: false,
     result: items,
   };
   inFlightCommitments.set(storeKey, flight);
   const settleFlight = (loaded: ProactiveSignalInput[]) => {
     flight.settled = true;
+    flight.degraded = scanOutcome.degraded;
     flight.result = loaded;
     if (inFlightCommitments.get(storeKey) === flight) {
       inFlightCommitments.delete(storeKey);

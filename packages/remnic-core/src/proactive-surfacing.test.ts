@@ -1499,7 +1499,7 @@ test("a joining caller's own maxWaitMs bounds the shared cold build", async () =
   }
 });
 
-test("readRecentCommitmentsFromDir marks failed flights so concurrent joiners never cache a degraded scan", async () => {
+test("readRecentCommitmentsFromDir marks degraded flights so joiners surface their own failure", async () => {
   clearProactiveCommitmentsCacheForTest();
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-flight-fail-"));
   try {
@@ -1534,19 +1534,28 @@ test("readRecentCommitmentsFromDir marks failed flights so concurrent joiners ne
       return new Promise((resolve) => setTimeout(() => resolve(baseMemory(fp)), 40));
     };
 
-    let onFailedCalls = 0;
+    let ownerFailedCalls = 0;
+    let joinerFailedCalls = 0;
     const owner = readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, failingReader, "key-1", {
-      onFailed: () => { onFailedCalls += 1; },
+      onFailed: () => { ownerFailedCalls += 1; },
     });
-    // Join the same store flight mid-scan: without flight.failed marking this
-    // caller would resolve the degraded partial list as a settled read.
-    const joiner = readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, failingReader, "key-1");
+    // Join the same store flight mid-scan: the producer's onFailed only fires
+    // for the producing build, so without flight.degraded this joiner would
+    // resolve the partial list as a settled read and cache it.
+    const joiner = readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, failingReader, "key-1", {
+      onFailed: () => { joinerFailedCalls += 1; },
+    });
 
-    await assert.rejects(owner, /commitment scan failed/);
-    await assert.rejects(joiner, /commitment scan failed/);
-    assert.equal(onFailedCalls, 1, "exactly one onFailed for the single failed scan");
+    // Fail-soft: both callers still receive the partial scan (z-io.md lost to
+    // the simulated I/O error) — degradation marks unsettled, not unusable.
+    const ownerItems = await owner;
+    const joinerItems = await joiner;
+    assert.equal(ownerItems.length, 1, "owner serves the surviving partial item");
+    assert.equal(joinerItems.length, 1, "joiner serves the same partial read");
+    assert.equal(ownerFailedCalls, 1, "exactly one onFailed for the single degraded scan");
+    assert.equal(joinerFailedCalls, 1, "joiner of a degraded flight must fire its own onFailed");
 
-    // The failed scan must not poison the shared flight map or the cache: a
+    // The degraded scan must not poison the shared flight map or the cache: a
     // healthy reader on the next recall performs a fresh successful scan.
     const goodReader = (fp: string): Promise<MemoryFile | null> =>
       Promise.resolve(baseMemory(fp));
@@ -1558,7 +1567,7 @@ test("readRecentCommitmentsFromDir marks failed flights so concurrent joiners ne
   }
 });
 
-test("readRecentCommitmentsFromDir reports onFailed and rejects when the commitments dir cannot be opened", async () => {
+test("readRecentCommitmentsFromDir reports onFailed and degrades when the commitments dir cannot be opened", async () => {
   clearProactiveCommitmentsCacheForTest();
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-opendir-"));
   try {
@@ -1568,12 +1577,10 @@ test("readRecentCommitmentsFromDir reports onFailed and rejects when the commitm
     await chmod(commitDir, 0o000);
 
     let onFailedCalls = 0;
-    await assert.rejects(
-      readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, undefined, undefined, {
-        onFailed: () => { onFailedCalls += 1; },
-      }),
-      /commitment scan failed/,
-    );
+    const items = await readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, undefined, undefined, {
+      onFailed: () => { onFailedCalls += 1; },
+    });
+    assert.deepEqual(items, [], "unreadable root degrades to an empty fail-soft scan");
     assert.equal(onFailedCalls, 1, "opendir failure must report onFailed instead of silently returning []");
     await chmod(commitDir, 0o700);
   } finally {
@@ -1583,7 +1590,7 @@ test("readRecentCommitmentsFromDir reports onFailed and rejects when the commitm
   }
 });
 
-test("readRecentCommitmentsFromDir reports onFailed and rejects on non-ENOENT root stat errors", async () => {
+test("readRecentCommitmentsFromDir reports onFailed and degrades on non-ENOENT root stat errors", async () => {
   clearProactiveCommitmentsCacheForTest();
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-stat-"));
   try {
@@ -1593,16 +1600,116 @@ test("readRecentCommitmentsFromDir reports onFailed and rejects on non-ENOENT ro
     await chmod(dir, 0o000);
 
     let onFailedCalls = 0;
-    await assert.rejects(
-      readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, undefined, undefined, {
-        onFailed: () => { onFailedCalls += 1; },
-      }),
-      /commitment scan failed/,
-    );
+    const items = await readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, undefined, undefined, {
+      onFailed: () => { onFailedCalls += 1; },
+    });
+    assert.deepEqual(items, [], "unreadable root degrades to an empty fail-soft scan");
     assert.equal(onFailedCalls, 1, "non-ENOENT root stat failure must report onFailed");
     await chmod(dir, 0o700);
   } finally {
     await chmod(dir, 0o700).catch(() => {});
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("invalidateProactiveSignalsSectionCache drops in-flight builds so joiners get post-write output", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-inv-flight-"));
+  try {
+    const cfg = parseConfig({ creationMemoryEnabled: true, commitmentLedgerEnabled: true });
+    const nowIso = new Date().toISOString();
+    let releaseFirst: () => void = () => {};
+    let releaseSecond: () => void = () => {};
+    const gateFirst = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const gateSecond = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    let builds = 0;
+    const options = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "inv-flight",
+      swrTtlMs: 60_000,
+      readQuestions: async () => {
+        builds += 1;
+        const tag = builds === 1 ? "pre-write" : "post-write";
+        await (builds === 1 ? gateFirst : gateSecond);
+        return [{ id: `q-${tag}`, question: `${tag} question`, priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    };
+
+    const first = maybeBuildProactiveSignalsSection(options);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(builds, 1, "cold build is in flight");
+
+    // A question write lands mid-build: the in-flight pre-write build must be
+    // dropped so later recalls cannot join it and receive its stale section.
+    invalidateProactiveSignalsSectionCache();
+    const post = maybeBuildProactiveSignalsSection(options);
+    for (let i = 0; i < 50 && builds < 2; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(builds, 2, "post-write recall must start a fresh build, not join the dropped flight");
+
+    releaseSecond();
+    const postSection = await post;
+    assert.ok(postSection && postSection.includes("post-write question"));
+
+    // When the dropped flight finishes, its cleanup must not evict the newer
+    // flight's in-flight entry nor publish its pre-write snapshot (epoch guard).
+    releaseFirst();
+    await first;
+    const third = await maybeBuildProactiveSignalsSection(options);
+    assert.ok(third && third.includes("post-write question"));
+    assert.equal(builds, 2, "post-write section must serve warm without recompute");
+  } finally {
+    invalidateProactiveSignalsSectionCache();
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a stale proactive section stops serving past the 10-minute stale bound", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-swr-stale-"));
+  try {
+    const cfg = parseConfig({ creationMemoryEnabled: true, commitmentLedgerEnabled: true });
+    const nowIso = new Date().toISOString();
+    let t = Date.now();
+    let questionReads = 0;
+    const options = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "swr-stale",
+      swrTtlMs: 1_000,
+      now: () => t,
+      readQuestions: async () => {
+        questionReads += 1;
+        return [{ id: "q-stale", question: `open question ${questionReads}`, priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    };
+
+    const first = await maybeBuildProactiveSignalsSection(options);
+    assert.equal(questionReads, 1);
+
+    // Past the 1s SWR TTL but inside the 10m stale bound: stale serves while a
+    // bounded refresh recomputes in the background.
+    t += 2_000;
+    const second = await maybeBuildProactiveSignalsSection(options);
+    assert.equal(second, first, "stale entry serves inside the bound");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(questionReads, 2, "background refresh recomputed once");
+
+    // Past the 10-minute bound the stale entry can no longer serve — a
+    // permanently failing refresh must not preserve a section forever.
+    t += 11 * 60_000;
+    const third = await maybeBuildProactiveSignalsSection(options);
+    assert.equal(questionReads, 3, "over-age entry must pay a fresh bounded build");
+    assert.ok(third && third.includes("open question 3"));
+  } finally {
+    invalidateProactiveSignalsSectionCache();
     clearProactiveCommitmentsCacheForTest();
     await rm(dir, { recursive: true, force: true });
   }
