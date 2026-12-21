@@ -166,12 +166,12 @@ export function parseRerankResponse(
   });
 }
 
-function stableKey(query: string, ids: string[]): string {
+export function stableKey(query: string, ids: string[]): string {
   // Keep candidate boundaries explicit; candidate IDs are arbitrary strings.
   return JSON.stringify([query.trim().toLowerCase(), ids]);
 }
 
-function clampSnippet(snippet: string, maxChars: number): string {
+export function clampSnippet(snippet: string, maxChars: number): string {
   const s = snippet.replace(/\s+/g, " ").trim();
   return s.length > maxChars ? s.slice(0, maxChars) : s;
 }

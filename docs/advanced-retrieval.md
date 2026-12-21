@@ -26,12 +26,19 @@ Config:
 - `rerankTimeoutMs` (default `8000`)
 - `rerankCacheEnabled` (default `true`)
 - `rerankCacheTtlMs` (default `3600000`)
+- `rerankCloudUrl` (default unset) — required when `rerankProvider` is `"cloud"`
+- `rerankCloudModel` (default unset)
+- `rerankCloudApiKeyEnv` (default unset) — env var NAME holding the bearer token
 
 Behavior:
 - Sends up to `rerankMaxCandidates` candidates (ID + snippet) to a short ranking prompt.
 - **Fail-open**: on timeout/error, keeps the original ordering.
 - Recommended: `rerankProvider: "local"` so this never forces cloud calls.
-- Note: `rerankProvider: "cloud"` is reserved/experimental and currently behaves as a no-op.
+- `rerankProvider: "cloud"` sends the whole candidate batch in one `POST` to `rerankCloudUrl`, which must serve a Jina/Cohere-compatible `/v1/rerank` cross-encoder API (`{model?, query, documents, top_n}` → `{results: [{index, relevance_score}]}`). Native TEI speaks a different dialect (`{query, texts}` → `[{index, score}]`), so a native TEI endpoint needs a compatibility adapter in front that translates to the `{documents}`/`relevance_score` shape. The request timeout is capped at `min(rerankTimeoutMs, 2500)`; a non-2xx response, network error, or malformed payload is a debug-logged fail-open that keeps the pre-rerank order.
+
+### Embedding-fallback ANN index (opt-in)
+
+- `embeddingAnnIndexEnabled` (default `false`): serves `EmbeddingFallback.search()` through a lazily built, per-index-generation in-memory HNSW graph instead of the O(N) exact cosine scan. ANN candidates are oversampled and rescored with the exact cosine function and path-prefix filters, so `{id, path, score}` ordering is unchanged; a query whose post-filter candidate set comes back short falls back to the exact scan.
 
 ### Feedback loop (thumbs up/down)
 

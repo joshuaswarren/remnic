@@ -77,7 +77,7 @@ import { emitRecallTiming } from "../recall-attempt-timing.js";
 import { createPhase2Timer, type Phase2AwaitStatus } from "../recall-phase2-timing.js";
 import { createEnrichmentAbortHandle, observeEnrichmentPromise, type DeferredEnrichmentOutcome, type EnrichmentAbortHandle, type ObservedDeferredEnrichmentPromise } from "../recall-enrichment-promise.js";
 import { findUnresolvedEntityRefs } from "../reconstruct.js";
-import { rerankLocalOrNoop, reorderByRankedKeys } from "../rerank.js";
+import { applyRecallRerankProvider } from "../rerank-provider.js";
 import { buildResponseGuidanceRecallSection, shouldRecallResponseGuidance } from "../response-guidance-recall.js";
 import { type ParallelSearchResult, mergeDedupedAgentGroups, mergeWithAgentResults, runDirectAgent, runTemporalAgent, shouldRunAgent } from "../retrieval-agents.js";
 import { resolveScopePlan } from "../scopes/scope-plan.js";
@@ -3824,33 +3824,30 @@ export class RecallInternalCoordinator {
         qmdBoostInput.results,
       );
 
-      // Optional LLM reranking (default off). Fail-open if rerank fails/slow.
-      if (caps.rerank && this.deps.config.rerankProvider === "local") {
-        // (namespace, path) id so cross-namespace same-path hits don't collapse; LLM-safe + cache-stable (#2020).
-        const rerankId = (r: QmdSearchResult): string => `${r.namespace ?? ""}|${r.path}`;
-        const ranked = await rerankLocalOrNoop({
-          query: retrievalQuery,
-          candidates: memoryResults
-            .slice(0, this.deps.config.rerankMaxCandidates)
-            .map((r) => ({
-              id: rerankId(r),
-              snippet: r.snippet || r.path,
-            })),
-          local: this.deps.fastLlmForRerank,
-          enabled: true,
-          timeoutMs: this.deps.config.rerankTimeoutMs,
-          maxCandidates: this.deps.config.rerankMaxCandidates,
-          cache: this.deps.rerankCache,
-          cacheEnabled: caps.rerankCache,
-          cacheTtlMs: this.deps.config.rerankCacheTtlMs,
-        });
-        if (ranked && ranked.length > 0) {
-          memoryResults = reorderByRankedKeys(memoryResults, ranked, rerankId);
-        }
-      }
-      if (caps.rerank && this.deps.config.rerankProvider === "cloud") {
-        log.debug(
-          "rerankProvider=cloud is reserved/experimental in v2.2.0; skipping rerank",
+      // Optional reranking (default off). "local" uses the LLM prompt;
+      // "cloud" calls a /v1/rerank cross-encoder endpoint (#3867).
+      // Fail-open if rerank fails/slow; the shared assembly deadline and the
+      // request signal bound the stage like every other assembly step.
+      if (caps.rerank) {
+        memoryResults = await awaitAssemblyStep(
+          "rerank",
+          (stepSignal) =>
+            applyRecallRerankProvider({
+              provider: this.deps.config.rerankProvider,
+              query: retrievalQuery,
+              results: memoryResults,
+              local: this.deps.fastLlmForRerank,
+              cloudUrl: this.deps.config.rerankCloudUrl,
+              cloudModel: this.deps.config.rerankCloudModel,
+              cloudApiKeyEnv: this.deps.config.rerankCloudApiKeyEnv,
+              timeoutMs: this.deps.config.rerankTimeoutMs,
+              maxCandidates: this.deps.config.rerankMaxCandidates,
+              cache: this.deps.rerankCache,
+              cacheEnabled: caps.rerankCache,
+              cacheTtlMs: this.deps.config.rerankCacheTtlMs,
+              signal: stepSignal,
+            }),
+          memoryResults,
         );
       }
 

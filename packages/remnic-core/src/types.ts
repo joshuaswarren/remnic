@@ -24,7 +24,7 @@ import type {
   RecallDriftAnnotation,
 } from "./preferences/drift-types.js";
 import type { DeepRecallSettings } from "./deep-recall-config.js"; import type { QuestionLifecycleSettings } from "./questions-lifecycle-config.js";
-import type { RecallNavigationSettings } from "./recall-navigation-config.js";
+import type { RecallNavigationSettings } from "./recall-navigation-config.js"; import type { RetrievalPlaneConfig } from "./retrieval-plane-config.js"; export type { RetrievalPlaneConfig };
 import type { RecognitionTierSettings } from "./recall-recognition-tier.js";
 import type { SeedGraduationSettings } from "./lifecycle/seed-graduation-config-types.js";
 import type { ProceduralMaintenanceConfig } from "./procedural/maintenance-config.js";
@@ -710,7 +710,7 @@ export interface PluginConfig
     RecallNavigationSettings,
     RecognitionTierSettings,
     SeedGraduationSettings,
-    LocalLlmConfig, OutcomeBoostConfig, ExtractionDemandConfig, QmdDaemonConfig, QuestionLifecycleSettings {
+    LocalLlmConfig, OutcomeBoostConfig, ExtractionDemandConfig, QmdDaemonConfig, QuestionLifecycleSettings, RetrievalPlaneConfig {
   openaiApiKey: string | undefined;
   openaiBaseUrl: string | undefined;
   backgroundGeneration?: BackgroundGenerationConfig;
@@ -861,7 +861,7 @@ export interface PluginConfig
   /** Minimum token length to consider for query expansion. */
   queryExpansionMinTokenLen: number;
   rerankEnabled: boolean;
-  /** Rerank provider. "local" uses Local LLM only; "cloud" uses gateway fallback chain. */
+  /** Rerank provider. "local" uses Local LLM only; "cloud" calls a `/v1/rerank`-compatible cross-encoder endpoint. */
   rerankProvider: "local" | "cloud";
   rerankMaxCandidates: number;
   rerankTimeoutMs: number;

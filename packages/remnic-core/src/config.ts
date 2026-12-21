@@ -1738,6 +1738,10 @@ export function parseConfig(
       typeof cfg.embeddingFallbackModel === "string" && cfg.embeddingFallbackModel.length > 0
         ? cfg.embeddingFallbackModel
         : "",
+    // Opt-in in-memory HNSW index for the embedding-fallback scan (#3867).
+    // coerceBooleanLike accepts the string forms a plugin manifest may carry;
+    // a bare `=== true` would silently disable the flag on "true".
+    embeddingAnnIndexEnabled: coerceBooleanLike(cfg.embeddingAnnIndexEnabled) ?? false,
     qmdPath:
       typeof cfg.qmdPath === "string" && cfg.qmdPath.length > 0
         ? cfg.qmdPath
@@ -1814,6 +1818,10 @@ export function parseConfig(
     rerankCacheEnabled: cfg.rerankCacheEnabled !== false,
     rerankCacheTtlMs:
       typeof cfg.rerankCacheTtlMs === "number" ? cfg.rerankCacheTtlMs : 60 * 60 * 1000,
+    // Cloud rerank endpoint settings (issue #3867; used when rerankProvider=cloud).
+    rerankCloudUrl: parseOptionalNonEmptyString(cfg.rerankCloudUrl),
+    rerankCloudModel: parseOptionalNonEmptyString(cfg.rerankCloudModel),
+    rerankCloudApiKeyEnv: parseOptionalNonEmptyString(cfg.rerankCloudApiKeyEnv),
     feedbackEnabled: cfg.feedbackEnabled === undefined ? true : coerceBool(cfg.feedbackEnabled) === true,
     // v2.2 Negative Examples (safe defaults: off unless enabled)
     negativeExamplesEnabled: cfg.negativeExamplesEnabled === true,

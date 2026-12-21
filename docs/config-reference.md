@@ -412,6 +412,7 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 | `qmdExplainEnabled` | `false` | Capture QMD explain traces in `state/last_qmd_recall.json` and `memory_qmd_debug` |
 | `embeddingFallbackEnabled` | `true` | Use embedding search when QMD is unavailable |
 | `embeddingFallbackProvider` | `auto` | `auto`, `openai`, or `local` — selects embedding API for fallback |
+| `embeddingAnnIndexEnabled` | `false` | In-memory HNSW index for the embedding-fallback vector scan; candidates are rescored exactly so ordering is unchanged (issue #3867) |
 | `recordEmptyRecallImpressions` | `false` | If `true`, write recall impression rows with empty `memoryIds` when no memory context is injected |
 | `knowledgeIndexEnabled` | `true` | Inject entity/topic index into recall context |
 | `knowledgeIndexMaxEntities` | `40` | Max entities included in the knowledge index |
@@ -1125,9 +1126,12 @@ See [advanced-retrieval.md](advanced-retrieval.md) for guidance.
 | `queryExpansionMaxQueries` | `4` | Max expanded queries including original |
 | `queryExpansionMinTokenLen` | `3` | Minimum token length for expansion |
 | `rerankEnabled` | `false` | LLM reranking pass over QMD/embedding results |
-| `rerankProvider` | `local` | `local` only in v2.2 |
+| `rerankProvider` | `local` | `local` uses the local LLM; `cloud` calls the `/v1/rerank` endpoint at `rerankCloudUrl` (issue #3867) |
+| `rerankCloudUrl` | `(none)` | URL of a TEI/Jina/Cohere-compatible `/v1/rerank` cross-encoder endpoint; unset means `cloud` rerank is a fail-open no-op |
+| `rerankCloudModel` | `(none)` | Optional model name sent as `model` in the rerank request body |
+| `rerankCloudApiKeyEnv` | `(none)` | Env var NAME holding the bearer token for the cloud rerank endpoint (never the token itself) |
 | `rerankMaxCandidates` | `20` | Max candidates sent to reranker |
-| `rerankTimeoutMs` | `8000` | Rerank timeout (ms) |
+| `rerankTimeoutMs` | `8000` | Rerank timeout (ms); cloud requests are capped at `min(rerankTimeoutMs, 2500)` |
 | `rerankCacheEnabled` | `true` | Cache reranks in-memory |
 | `rerankCacheTtlMs` | `3600000` | Rerank cache TTL (ms) |
 | `feedbackEnabled` | `true` | Enable `memory_feedback` tool and ranking bias |
@@ -2053,6 +2057,7 @@ value matches the shipped default.
 | `qmdTierAutoBackfillEnabled` | `false` | `false` |
 | `embeddingFallbackEnabled` | `true` | `true` |
 | `embeddingFallbackProvider` | `auto` | `auto` |
+| `embeddingAnnIndexEnabled` | `false` | `false` |
 | `qmdPath` | (unset) | (unset) |
 | `memoryDir` | `~/.openclaw/workspace/memory/local` | `~/.openclaw/workspace/memory/local` |
 | `debug` | `false` | `false` |
@@ -2237,6 +2242,9 @@ value matches the shipped default.
 | `queryExpansionMinTokenLen` | `3` | `3` |
 | `rerankEnabled` | `false` | `true` |
 | `rerankProvider` | `local` | `local` |
+| `rerankCloudUrl` | `(none)` | `(none)` |
+| `rerankCloudModel` | `(none)` | `(none)` |
+| `rerankCloudApiKeyEnv` | `(none)` | `(none)` |
 | `rerankMaxCandidates` | `20` | `20` |
 | `rerankTimeoutMs` | `8000` | `8000` |
 | `rerankCacheEnabled` | `true` | `true` |

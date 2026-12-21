@@ -21,6 +21,7 @@ import {
   type EmbeddingProviderType,
   EmbeddingIndexStoreIo,
 } from "./embedding-index-storage.js";
+import { HnswIndex } from "./hnsw-index.js";
 export {
   EmbeddingIndexCapacityError,
   EmbeddingIndexStorageError,
@@ -175,6 +176,14 @@ export type EmbedMode = "lookup" | "index";
 export class EmbeddingFallback {
   private readonly store: EmbeddingIndexFileStore;
   private loaded: EmbeddingIndexFile | null = null;
+  /**
+   * ANN graphs keyed by loaded-index object identity (issue #3867). The
+   * generation-fence load path materializes a fresh `EmbeddingIndexFile` on
+   * every rebuild, so WeakMap invalidation is automatic — a rebuilt index
+   * simply has no entry.
+   */
+  private readonly annIndexByLoadedIndex = new WeakMap<EmbeddingIndexFile, HnswIndex>();
+  private readonly annIndexDimsByLoadedIndex = new WeakMap<EmbeddingIndexFile, ReadonlySet<number>>();
   /** True when the cached index came from a published generation. */
   private loadedFromDisk = false;
   private identityProbe: { stamp: string; identity: EmbeddingIndexIdentity | null } | null = null;
@@ -347,6 +356,22 @@ export class EmbeddingFallback {
         .map((p) => normalizePathPrefix(p))
         .filter((p): p is string => typeof p === "string");
 
+      // Opt-in ANN path (issue #3867): the in-memory HNSW supplies candidates
+      // that are rescored with the same exact cosine + filters, keeping the
+      // output contract identical. Null → fall back to the exact scan.
+      const { embeddingAnnIndexEnabled } = this.config;
+      if (embeddingAnnIndexEnabled) {
+        const annScored = this.searchAnnIndex(
+          index,
+          ids,
+          active.vector,
+          limit,
+          includePrefix,
+          excludePrefixes,
+        );
+        if (annScored !== null) return annScored;
+      }
+
       const scored = ids
         .map((id) => {
           const entry = index.entries[id];
@@ -380,6 +405,76 @@ export class EmbeddingFallback {
       }
       throw err;
     }
+  }
+
+  /**
+   * ANN candidate scan behind `embeddingAnnIndexEnabled` (issue #3867).
+   *
+   * The HNSW graph is cached per loaded-index object via WeakMap, built
+   * lazily on the first ANN-enabled query. Candidates come back oversampled
+   * (ef = max(64, limit*8)), are restored to `entries` key order so score
+   * ties resolve exactly like the exact scan, then rescored with the same
+   * cosineSimilarity + prefix filters. Returns null when the post-filter
+   * candidate set is smaller than `limit` — an ANN miss may have dropped a
+   * true top-k hit, so the caller falls back to the exact scan for that
+   * query.
+   */
+  private searchAnnIndex(
+    index: EmbeddingIndexFile,
+    ids: readonly string[],
+    queryVector: number[],
+    limit: number,
+    includePrefix: string | undefined,
+    excludePrefixes: readonly string[],
+  ): Array<{ id: string; path: string; score: number }> | null {
+    const needed = Math.max(1, limit);
+    // Zero-norm query: every cosine is 0, so the contract is "first `limit`
+    // ids in index order" — only the exact scan can honor it.
+    if (!hasVectorNorm(queryVector)) return null;
+    // The ANN graph L2-normalizes each vector over its FULL length, while
+    // the exact scan scores cosine over the shared prefix — the metrics
+    // agree only when every compared vector shares the query's dimension.
+    // Mixed or mismatched dims fall back to the exact scan.
+    let dims = this.annIndexDimsByLoadedIndex.get(index);
+    if (dims === undefined) {
+      const collected = new Set<number>();
+      for (const entry of Object.values(index.entries)) {
+        collected.add(entry.vector.length);
+      }
+      dims = collected;
+      this.annIndexDimsByLoadedIndex.set(index, dims);
+    }
+    if (dims.size !== 1 || !dims.has(queryVector.length)) return null;
+    let ann = this.annIndexByLoadedIndex.get(index);
+    if (ann === undefined) {
+      ann = HnswIndex.build(index.entries);
+      this.annIndexByLoadedIndex.set(index, ann);
+    }
+    const ef = Math.max(64, needed * 8);
+    const candidates = ann.search(queryVector, Math.min(ids.length, ef), ef);
+    // Restore index order so score ties resolve exactly like the exact scan.
+    candidates.sort((a, b) => a.order - b.order);
+    const scored: Array<{ id: string; path: string; score: number }> = [];
+    for (const c of candidates) {
+      const entry = index.entries[c.id];
+      if (entry === undefined) continue;
+      const score = cosineSimilarity(queryVector, entry.vector);
+      if (!Number.isFinite(score)) continue;
+      const normalized = normalizeEntryPath(entry.path);
+      if (includePrefix !== undefined && !normalized.startsWith(includePrefix)) continue;
+      let excluded = false;
+      for (const excl of excludePrefixes) {
+        if (normalized.startsWith(excl)) {
+          excluded = true;
+          break;
+        }
+      }
+      if (excluded) continue;
+      scored.push({ id: c.id, path: entry.path, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    if (scored.length < needed) return null;
+    return scored.slice(0, needed);
   }
 
   async indexFile(memoryId: string, content: string, filePath: string): Promise<void> {
@@ -935,6 +1030,10 @@ export class EmbeddingFallback {
     }
     this.loaded = index;
     this.loadedFromDisk = true;
+    // Mutations above edit index.entries in place; any ANN graph cached for
+    // this object is now stale, so the next search rebuilds it.
+    this.annIndexByLoadedIndex.delete(index);
+    this.annIndexDimsByLoadedIndex.delete(index);
     this.identityProbe = {
       stamp: await this.store.identityStamp(),
       identity: { provider: index.provider, model: index.model },
@@ -1009,6 +1108,14 @@ function providerFromIndexIdentity(identity: EmbeddingIndexIdentity): ProviderCo
     type: identity.provider,
     model: identity.model,
   };
+}
+
+/** Any nonzero component — distinguishes a usable query vector from a zero norm. */
+function hasVectorNorm(v: readonly number[]): boolean {
+  for (const x of v) {
+    if (x !== 0) return true;
+  }
+  return false;
 }
 
 function cosineSimilarity(a: number[], b: number[]): number {
