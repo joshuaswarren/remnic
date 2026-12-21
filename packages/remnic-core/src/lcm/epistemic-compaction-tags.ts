@@ -10,7 +10,7 @@ const EPISTEMIC_TAG_PREFIX = "[epistemic:";
 const EPISTEMIC_PRESERVATION_SUFFIX = "[/epistemic-preservation]";
 
 const QUALIFIER_PATTERNS: ReadonlyArray<{ id: string; pattern: RegExp }> = [
-  { id: "provisional", pattern: /\bprovisional\b/i },
+  { id: "provisional", pattern: /\bprovisional(?:ly)?\b/i },
   { id: "draft", pattern: /\bdraft\b/i },
   { id: "tentative", pattern: /\btentative(?:ly)?\b/i },
   { id: "unconfirmed", pattern: /\bunconfirmed\b/i },
@@ -21,7 +21,9 @@ const QUALIFIER_PATTERNS: ReadonlyArray<{ id: string; pattern: RegExp }> = [
 
 export type EpistemicQualifierId = (typeof QUALIFIER_PATTERNS)[number]["id"];
 
-const TAG_LINE_RE = /^\[epistemic:([a-z0-9_-]+)\]\s*$/gm;
+// Bounded qualifier id so a hostile or malformed source cannot copy arbitrary
+// text past the summary output limit through the preservation block.
+const TAG_LINE_RE = /^\[epistemic:([a-z0-9_-]{1,64})\]\s*$/gm;
 
 /** Detect qualifier ids present in source material (deduped, stable order). */
 export function detectEpistemicQualifiers(text: string): EpistemicQualifierId[] {

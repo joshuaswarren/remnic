@@ -291,7 +291,7 @@ export class LcmArchive {
         Math.max(cappedLimit, FTS_BM25_TWO_PASS_SEED_HITS),
       );
       const rows = this.queryFtsSnippetRows(ftsQuery, firstPassLimit, sessionId, sessionPrefix);
-      const merged = this.applyBm25SecondPass(
+      const { rows: merged } = this.applyBm25SecondPass(
         rows,
         queryTermsLower,
         cappedLimit,
@@ -384,7 +384,7 @@ export class LcmArchive {
       }>;
 
       const queryTermsLower = new Set(queryWords);
-      const merged = this.applyBm25SecondPass(
+      const { rows: merged, expansionTerms } = this.applyBm25SecondPass(
         rows,
         queryTermsLower,
         cappedLimit,
@@ -406,7 +406,9 @@ export class LcmArchive {
           id: r.id,
           turn_index: r.turn_index,
           role: r.role,
-          content: extractExcerpt(r.content, queryWords, excerptChars),
+          // Expansion-only hits may contain no original query word; window on
+          // the expansion terms that actually matched the document instead.
+          content: extractExcerpt(r.content, queryWords, excerptChars, expansionTerms),
           session_id: r.session_id,
           score: -r.rank,
         });
@@ -486,8 +488,8 @@ export class LcmArchive {
     _sessionId: string | undefined,
     _sessionPrefix: string | undefined,
     runExpansionQuery: (expansionQuery: string, limit: number) => T[],
-  ): T[] {
-    if (firstPass.length === 0) return [];
+  ) {
+    if (firstPass.length === 0) return { rows: [], expansionTerms: [] };
     const seedRows = firstPass.slice(0, FTS_BM25_TWO_PASS_SEED_HITS);
     const bodies =
       seedRows[0]?.content !== undefined
@@ -500,10 +502,10 @@ export class LcmArchive {
     );
     const expansionQuery = buildSecondPassFtsQuery(expansionTerms);
     if (!expansionQuery) {
-      return mergeTwoPassRankedResults(firstPass, [], cappedLimit);
+      return { rows: mergeTwoPassRankedResults(firstPass, [], cappedLimit), expansionTerms };
     }
     const secondPass = runExpansionQuery(expansionQuery, cappedLimit);
-    return mergeTwoPassRankedResults(firstPass, secondPass, cappedLimit);
+    return { rows: mergeTwoPassRankedResults(firstPass, secondPass, cappedLimit), expansionTerms };
   }
 
   searchStructuredParts(
@@ -644,17 +646,21 @@ export class LcmArchive {
  * Returns a window of ~excerptChars around the first matching term.
  * If content is shorter than excerptChars, returns the full content.
  */
-function extractExcerpt(content: string, queryWords: string[], excerptChars: number): string {
+function extractExcerpt(content: string, queryWords: string[], excerptChars: number, fallbackWords: string[] = []): string {
   if (content.length <= excerptChars) return content;
 
-  // Find the earliest position of any query word in the content
+  // Find the earliest position of any query word in the content; expansion-only
+  // hits match none of them, so fall back to the terms that produced the hit.
   const contentLower = content.toLowerCase();
   let bestPos = -1;
-  for (const word of queryWords) {
-    const pos = contentLower.indexOf(word);
-    if (pos !== -1 && (bestPos === -1 || pos < bestPos)) {
-      bestPos = pos;
+  for (const words of [queryWords, fallbackWords]) {
+    for (const word of words) {
+      const pos = contentLower.indexOf(word);
+      if (pos !== -1 && (bestPos === -1 || pos < bestPos)) {
+        bestPos = pos;
+      }
     }
+    if (bestPos !== -1) break;
   }
 
   // If no match found (shouldn't happen for FTS results), return start

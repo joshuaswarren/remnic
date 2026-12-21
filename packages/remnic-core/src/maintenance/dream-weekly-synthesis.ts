@@ -8,9 +8,10 @@ import path from "node:path";
 import { mkdir, readFile } from "node:fs/promises";
 
 import { isoWeekId } from "../compounding/iso-week.js";
-import { readAllEdges, type GraphEdge } from "../graph.js";
+import { readEdgesStrict, type GraphEdge } from "../graph.js";
 import type { GraphConstructionCapabilitySet } from "../capabilities.js";
 import { writeFileAtomically } from "./atomic-file.js";
+import { isRecord } from "../store-contract.js";
 
 export type DreamGraphNode = {
   id: string;
@@ -159,6 +160,8 @@ export function detectCrossDomainMissingLinks(
   const out: CrossDomainMissingLink[] = [];
   for (const [key, sharedSet] of sharedByPair) {
     if (sharedSet.size < minSharedNeighbors) continue;
+    // SAFETY: keys are built by canonicalUndirectedPairKey as `${a}\0${b}` with
+    // node ids that never contain NUL, so the split always yields exactly two ids.
     const [nodeA, nodeB] = key.split("\0") as [string, string];
     const domainA = domainById.get(nodeA);
     const domainB = domainById.get(nodeB);
@@ -246,15 +249,30 @@ export function fingerprintUndirectedEdges(edges: readonly DreamGraphUndirectedE
   return createHash("sha256").update(keys.join("\n")).digest("hex").slice(0, 32);
 }
 
+const WEEK_ID_RE = /^\d{4}-W\d{2}$/;
+
 async function readWeeklyDreamArtifact(
   reportPath: string,
 ): Promise<WeeklyDreamSynthesisArtifact | null> {
   try {
     const raw = await readFile(reportPath, "utf8");
-    const parsed = JSON.parse(raw) as WeeklyDreamSynthesisArtifact;
-    if (parsed?.schemaVersion !== 1 || typeof parsed.weekId !== "string") return null;
-    return parsed;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return null;
+    // `String(v) === v` holds only for string primitives; combined with the
+    // strict `YYYY-Www` shape this proves weekId is a real string — no typeof.
+    const weekIdText = String(parsed.weekId);
+    if (
+      parsed.schemaVersion !== 1 ||
+      weekIdText !== parsed.weekId ||
+      !WEEK_ID_RE.test(weekIdText)
+    ) {
+      return null;
+    }
+    // SAFETY: isRecord + schemaVersion===1 + the week-id checks above pin the
+    // on-disk contract this module writes; remaining fields are schema-fixed.
+    return parsed as WeeklyDreamSynthesisArtifact;
   } catch (err) {
+    // SAFETY: readFile rejects with a Node ErrnoException carrying `.code`.
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw err;
   }
@@ -280,7 +298,16 @@ export async function runWeeklyDreamMissingLinkSynthesis(
   } = {},
 ): Promise<{ weekId: string; missingLinks: CrossDomainMissingLink[]; reportPath: string | null }> {
   const weekId = options.weekId ?? isoWeekId(new Date());
-  const edgesRaw = await readAllEdges(memoryDir, options.graphCaps ?? DEFAULT_DREAM_GRAPH_CAPS);
+  const caps = options.graphCaps ?? DEFAULT_DREAM_GRAPH_CAPS;
+  // Strict reads: a persisted suggestion must never be derived from an edge
+  // list silently emptied by an I/O error — a hidden edge would fabricate a
+  // "missing" link. ENOENT still reads as an empty graph.
+  const edgeParts: GraphEdge[][] = await Promise.all([
+    caps.entityGraph ? readEdgesStrict(memoryDir, "entity") : Promise.resolve([]),
+    caps.timeGraph ? readEdgesStrict(memoryDir, "time") : Promise.resolve([]),
+    caps.causalGraph ? readEdgesStrict(memoryDir, "causal") : Promise.resolve([]),
+  ]);
+  const edgesRaw = edgeParts.flat();
   const undirected = graphEdgesToUndirected(edgesRaw);
   const graphFingerprint = fingerprintUndirectedEdges(undirected);
   const reportPath =

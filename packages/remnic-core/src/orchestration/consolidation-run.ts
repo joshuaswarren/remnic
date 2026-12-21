@@ -41,6 +41,7 @@ import {
   resolveCapabilities,
   resolveConsolidationCapabilities,
   resolveCreationMemoryCapabilities,
+  resolveGraphConstructionCapabilities,
   resolveIndexingCapabilities,
   resolveMemoryLifecycleCapabilities,
   resolvePipelineProcessingCapabilities,
@@ -882,7 +883,11 @@ export class ConsolidationRunCoordinator {
             const { runWeeklyDreamMissingLinkSynthesis } = await import(
               "../maintenance/dream-weekly-synthesis.js"
             );
-            const dreamWeekly = await runWeeklyDreamMissingLinkSynthesis(config.memoryDir);
+            const dreamWeekly = await runWeeklyDreamMissingLinkSynthesis(config.memoryDir, {
+              // Honor the operator's graph gates: a disabled graph must not be
+              // traversed (or written from) by scheduled REM synthesis either.
+              graphCaps: resolveGraphConstructionCapabilities(config),
+            });
             if (dreamWeekly.missingLinks.length > 0) {
               dreamWeeklyNotes = `; dream weekly synthesis flagged ${dreamWeekly.missingLinks.length} cross-domain missing link(s)`;
             }

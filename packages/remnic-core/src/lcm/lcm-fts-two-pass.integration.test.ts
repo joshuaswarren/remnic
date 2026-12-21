@@ -39,6 +39,8 @@ function firstPassOnlyRows(
     ORDER BY rank
     LIMIT ?
   `;
+  // SAFETY: better-sqlite3 rows map positionally to the SELECT column order,
+  // which the FirstPassRow field list mirrors one-to-one.
   return db.prepare(sql).all(query, sessionId, limit) as FirstPassRow[];
 }
 

@@ -16,6 +16,9 @@ const SECOND_PASS_SCORE_FACTOR = 0.9;
 export type FtsRankedHitKey = {
   session_id: string;
   turn_index: number;
+  /** Message rowid — the true dedupe identity. Two messages may legally share
+   *  (session_id, turn_index), so hits dedupe by `id` whenever it is present. */
+  id?: number;
 };
 
 export type FtsRankedHit = FtsRankedHitKey & {
@@ -23,8 +26,10 @@ export type FtsRankedHit = FtsRankedHitKey & {
 };
 
 function tokenizeExpansionTerms(text: string): string[] {
+  // \w is ASCII-only and would split "caféine" into "caf"+"ine" — terms that
+  // never match the indexed word. Letters/numbers from every script count.
   return text
-    .replace(/[^\w\s]/g, " ")
+    .replace(/[^\p{L}\p{N}_\s]/gu, " ")
     .split(/\s+/)
     .map((w) => w.toLowerCase())
     .filter((w) => w.length >= MIN_EXPANSION_TERM_LENGTH);
@@ -72,7 +77,11 @@ export function buildSecondPassFtsQuery(expansionTerms: readonly string[]): stri
 }
 
 function hitKey(hit: FtsRankedHitKey): string {
-  return `${hit.session_id}\0${hit.turn_index}`;
+  // Two distinct messages may share (session_id, turn_index); the rowid is the
+  // real identity, with the composite turn key as the schema-free fallback.
+  return hit.id !== undefined
+    ? `m${hit.id}`
+    : `${hit.session_id}${hit.turn_index}`;
 }
 
 /**
