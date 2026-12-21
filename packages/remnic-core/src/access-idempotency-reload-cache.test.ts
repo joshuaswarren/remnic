@@ -9,9 +9,9 @@
  * process still re-reads.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import { AccessIdempotencyStore, setAccessIdempotencyTestHooks } from "./access-idempotency.js";
@@ -85,8 +85,17 @@ test("an atomic same-size same-mtime replacement re-reads a warmed cache", async
     const statePath = join(memoryDir, "state", "access-idempotency.json");
     const before = readFileSync(statePath, "utf8");
     // Exact mtime, not a floored second: the swap must keep mtime AND size
-    // identical so only dev/ino/ctime can explain the forced re-read.
-    const pinnedMtimeMs = statSync(statePath).mtimeMs;
+    // identical so only dev/ino/ctime can explain the forced re-read. Pin to
+    // an integer millisecond — new Date() truncates fractions — and re-warm
+    // the cache so the loaded snapshot carries that pinned mtime.
+    const pinnedMtimeMs = Math.floor(statSync(statePath).mtimeMs);
+    const pinnedDate = new Date(pinnedMtimeMs);
+    utimesSync(statePath, pinnedDate, pinnedDate);
+    await store.get("k", "hash-a");
+    const readsAfterPin = reads;
+    await store.get("k", "hash-a");
+    assert.equal(reads, readsAfterPin, "warm get skips disk read when the snapshot is unchanged");
+
     const replacement = before
       .replaceAll("hash-a", "hash-b")
       .replaceAll("aaaaaaaaaa", "bbbbbbbbbb");
@@ -94,8 +103,9 @@ test("an atomic same-size same-mtime replacement re-reads a warmed cache", async
 
     const tempPath = `${statePath}.${process.pid}.peer.tmp`;
     writeFileSync(tempPath, replacement, "utf8");
-    utimesSync(tempPath, new Date(pinnedMtimeMs), new Date(pinnedMtimeMs));
+    utimesSync(tempPath, pinnedDate, pinnedDate);
     renameSync(tempPath, statePath);
+    assert.equal(statSync(statePath).mtimeMs, pinnedMtimeMs, "replacement keeps the pinned mtime");
 
     const stale = await store.get("k", "hash-a");
     assert.equal(
@@ -103,11 +113,59 @@ test("an atomic same-size same-mtime replacement re-reads a warmed cache", async
       true,
       "peer swap at equal mtime/size must not replay the warmed hash-a response",
     );
-    assert.ok(reads > readsAfterPut, "dev/ino/ctime change forces a re-read");
+    assert.ok(reads > readsAfterPin, "dev/ino/ctime change forces a re-read");
 
     const fresh = await store.get("k", "hash-b");
     assert.equal(fresh.conflict, false);
     assert.deepEqual(fresh.response, { ok: "bbbbbbbbbb" });
+  } finally {
+    setAccessIdempotencyTestHooks(null);
+    rmSync(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a failed flush cannot replay unpersisted writes or forget pruned durable keys", async () => {
+  const memoryDir = mkdtempSync(join(tmpdir(), "remnic-idem-flush-fail-"));
+  try {
+    const statePath = join(memoryDir, "state", "access-idempotency.json");
+    mkdirSync(dirname(statePath), { recursive: true });
+    // Seed past the 512-entry cap: the failed put below prunes the two oldest
+    // durable keys from memory while the file on disk keeps all 513.
+    const seed: StoredIdempotencyState = {};
+    for (let i = 0; i < 513; i += 1) {
+      seed[`key-${i}`] = {
+        recordedAt: new Date(1_700_000_000_000 + i * 1_000).toISOString(),
+        requestHash: `hash-${i}`,
+        response: { ok: `durable-${i}` },
+      };
+    }
+    writeFileSync(statePath, JSON.stringify(seed), "utf8");
+
+    const store = new AccessIdempotencyStore(memoryDir);
+    const warm = await store.get("key-0", "hash-0");
+    assert.equal(warm.conflict, false);
+
+    setAccessIdempotencyTestHooks({
+      beforeFlushWrite: () => {
+        throw new Error("disk full");
+      },
+    });
+    await assert.rejects(store.put("unpersisted", "hash-new", { ok: "ghost" }), /disk full/);
+    setAccessIdempotencyTestHooks(null);
+
+    const ghost = await store.get("unpersisted", "hash-new");
+    assert.equal(ghost.conflict, false);
+    assert.equal(
+      ghost.response,
+      undefined,
+      "a key whose flush failed must not replay a response that was never persisted",
+    );
+    const durable = await store.get("key-0", "hash-0");
+    assert.deepEqual(
+      durable.response,
+      { ok: "durable-0" },
+      "the durable key the failed put pruned from memory is re-read from disk",
+    );
   } finally {
     setAccessIdempotencyTestHooks(null);
     rmSync(memoryDir, { recursive: true, force: true });

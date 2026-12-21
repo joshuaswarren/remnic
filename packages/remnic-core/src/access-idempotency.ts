@@ -96,6 +96,12 @@ export class AccessIdempotencyStore {
   async put(key: string, requestHash: string, response: unknown): Promise<void> {
     await this.withWriteQueue(async () => {
       await this.reload({ forceRefresh: true });
+      // Invalidate the snapshot before mutating state: if flush() fails, the
+      // file on disk is unchanged but this.state already holds the new key and
+      // any capacity pruning. A still-warm loadedSnapshot would make the next
+      // forced reload skip the disk read and serve (or drop) entries that were
+      // never persisted.
+      this.loadedSnapshot = null;
       this.state[key] = {
         recordedAt: new Date().toISOString(),
         requestHash,
