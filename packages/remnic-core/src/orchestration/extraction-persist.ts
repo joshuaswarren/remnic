@@ -2009,7 +2009,7 @@ export class ExtractionPersistCoordinator {
         reason: string;
         supersededPath: string;
         supersededCreated: string;
-        supersededTags: string[];
+        supersededTags: string[]; supersedeAuthorized?: boolean;
       } | null | undefined;
 
       // Faithfulness gate (#1576, chatgpt P2): skip contradiction detection
@@ -2040,7 +2040,7 @@ export class ExtractionPersistCoordinator {
           // contradiction link (so the memory is annotated for manual review)
           // but do NOT set `supersedes` on the new write — the old memory
           // remains active until a human resolves it.
-          if (this.deps.config.contradictionAutoResolve) {
+          if (this.deps.config.contradictionAutoResolve && contradiction.supersedeAuthorized !== false) {
             supersedes = contradiction.supersededId;
           }
           links.push({

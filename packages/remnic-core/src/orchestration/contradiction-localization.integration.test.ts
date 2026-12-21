@@ -692,6 +692,7 @@ test("clears a losing supersedes link and removes the raced anchor", async () =>
         supersededPath: `/synthetic/${oldId}.md`,
         supersededCreated: "2026-08-09T00:00:00.000Z",
         supersededTags: [],
+        supersedeAuthorized: true,
       };
     };
 
@@ -819,6 +820,146 @@ test("preserves an active cold anchor when a supersede race sees an inactive hot
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("a verdict the CUSUM gate has not alarmed on returns not_attempted and keeps the settled fact active", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-cusum-gate-"));
+  try {
+    const config = baseConfig(memoryDir, { contradictionAutoResolve: true });
+    // SAFETY: the fixture only needs the frontmatter and path fields the deferred-resolve path reads.
+    const settled = {
+      path: path.join(memoryDir, "old.md"),
+      content: "Alice lives in Austin",
+      frontmatter: {
+        id: "old",
+        category: "fact",
+        created: "2026-08-01T00:00:00.000Z",
+        updated: "2026-08-01T00:00:00.000Z",
+        source: "test",
+        confidence: 0.9,
+        confidenceTier: "explicit",
+        tags: [],
+        status: "active",
+      },
+    } as MemoryFile;
+    let supersedeCalls = 0;
+    const storageStub: Pick<
+      StorageManager,
+      "dir" | "getMemoryById" | "readAllMemories" | "readAllColdMemories" | "supersedeMemory" | "writeMemoryFrontmatter"
+    > = {
+      dir: memoryDir,
+      getMemoryById: async (id: string) => (id === "old" ? settled : null),
+      readAllMemories: async () => [settled],
+      readAllColdMemories: async () => [],
+      supersedeMemory: async () => {
+        supersedeCalls += 1;
+        return true;
+      },
+      writeMemoryFrontmatter: async () => true,
+    };
+    // SAFETY: the coordinator under test only touches the members the Pick names.
+    const storage = storageStub as StorageManager;
+    const coordinator = new ContradictionLinkingCoordinator({
+      getConfig: () => config,
+      isSearchAvailable: () => false,
+      searchAcrossNamespaces: async () => [],
+      extractMemoryIdsFromResults: () => [],
+      namespaceFromPath: () => "default",
+      storageForNamespace: async () => storage,
+      // SAFETY: applyDeferredContradictionResolve never reaches the extraction engine.
+      getExtraction: () => ({}) as ExtractionEngine,
+    });
+
+    const outcome = await coordinator.applyDeferredContradictionResolve(
+      {
+        supersededId: "old",
+        reason: "city changed",
+        supersededPath: settled.path,
+        supersededCreated: settled.frontmatter.created,
+        supersededTags: [],
+        supersedeAuthorized: false,
+      },
+      storage,
+      "new",
+      false,
+    );
+
+    assert.equal(outcome, "not_attempted");
+    assert.equal(supersedeCalls, 0, "an unalarmed verdict must never retire the settled fact");
+    assert.equal(settled.frontmatter.status, "active");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("marginal contradiction verdicts accumulate through the CUSUM gate until supersede is authorized", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-cusum-accum-"));
+  try {
+    const config = baseConfig(memoryDir, {
+      contradictionAutoResolve: true,
+      contradictionLocalization: { anchorEnabled: false },
+      contradictionMinConfidence: 0.4,
+    });
+    // SAFETY: the fixture only needs the frontmatter and path fields the verdict path reads.
+    const settled = {
+      path: path.join(memoryDir, "old.md"),
+      content: "Alice lives in Austin",
+      frontmatter: {
+        id: "old",
+        category: "fact",
+        created: "2026-08-01T00:00:00.000Z",
+        updated: "2026-08-01T00:00:00.000Z",
+        source: "test",
+        confidence: 0.9,
+        confidenceTier: "explicit",
+        tags: [],
+        status: "active",
+      },
+    } as MemoryFile;
+    const storageStub: Pick<
+      StorageManager,
+      "dir" | "getMemoryById" | "readAllMemories" | "readAllColdMemories"
+    > = {
+      dir: memoryDir,
+      getMemoryById: async (id: string) => (id === "old" ? settled : null),
+      readAllMemories: async () => [settled],
+      readAllColdMemories: async () => [],
+    };
+    // SAFETY: the coordinator under test only touches the members the Pick names.
+    const storage = storageStub as StorageManager;
+    const extractionStub: Pick<ExtractionEngine, "verifyContradiction"> = {
+      verifyContradiction: async () => ({
+        isContradiction: true,
+        confidence: 0.5,
+        reasoning: "conflicting city",
+        whichIsNewer: "second",
+      }),
+    };
+    const coordinator = new ContradictionLinkingCoordinator({
+      getConfig: () => config,
+      isSearchAvailable: () => true,
+      // SAFETY: the coordinator reads only score and path before extractMemoryIdsFromResults stubs the id.
+      searchAcrossNamespaces: async () => [{ docid: "d1", snippet: "", score: 0.99, path: settled.path }],
+      extractMemoryIdsFromResults: () => ["old"],
+      namespaceFromPath: () => "default",
+      storageForNamespace: async () => storage,
+      // SAFETY: the coordinator only invokes verifyContradiction, which the Pick names.
+      getExtraction: () => extractionStub as ExtractionEngine,
+    });
+
+    // confidence 0.5 − slack 0.3 = 0.2 per observation: 0.2, 0.4, then
+    // 0.6 >= alarm — a single marginal verdict never authorizes supersession.
+    const first = await coordinator.checkForContradiction("Alice lives in Boston", "fact", "default");
+    assert.equal(first?.supersededId, "old");
+    assert.equal(first?.supersedeAuthorized, false);
+    const second = await coordinator.checkForContradiction("Alice lives in Boston", "fact", "default");
+    assert.equal(second?.supersedeAuthorized, false);
+    const third = await coordinator.checkForContradiction("Alice lives in Boston", "fact", "default");
+    assert.equal(third?.supersedeAuthorized, true);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
 test("cleanup I/O failure with an active target returns supersedes_clear_failed and preserves the anchor", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-active-clear-io-"));
   try {
@@ -1252,6 +1393,7 @@ test("preserves the anchor when supersede I/O throws", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-supersede-io-"));
   try {
     const config = baseConfig(memoryDir, { contradictionAutoResolve: true });
+    // SAFETY: the fixture only needs the frontmatter and path fields the deferred-resolve path reads.
     const old = {
       path: path.join(memoryDir, "old.md"),
       content: "Alice lives in Austin",
@@ -1308,6 +1450,7 @@ test("preserves the anchor when a losing supersedes clear fails", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-clear-io-"));
   try {
     const config = baseConfig(memoryDir, { contradictionAutoResolve: true });
+    // SAFETY: the fixture only needs the frontmatter and path fields the deferred-resolve path reads.
     const old = {
       path: path.join(memoryDir, "old.md"),
       content: "Alice lives in Austin",
@@ -1515,6 +1658,7 @@ test("removes superseded anchors from the same-batch snapshot", async () => {
           supersededPath: old?.path ?? "",
           supersededCreated: "2026-08-09T00:00:00.000Z",
           supersededTags: old?.frontmatter.tags ?? [],
+          supersedeAuthorized: true,
         };
       }
       assert.equal(snapshot.some((memory) => memory.frontmatter.id === oldId), false);
@@ -1730,6 +1874,7 @@ test("anchor-only contradiction verifies an active cold anchor through deferred 
       supersededPath: string;
       supersededCreated: string;
       supersededTags: string[];
+      supersedeAuthorized: boolean;
     } | null = null;
     const storage = await orchestrator.getStorage("default");
     await storage.ensureDirectories();
@@ -1764,6 +1909,7 @@ test("anchor-only contradiction verifies an active cold anchor through deferred 
         supersededPath: old.path,
         supersededCreated: "2026-08-09T00:00:00.000Z",
         supersededTags: old.frontmatter.tags ?? [],
+        supersedeAuthorized: true,
       };
       return detected;
     };
