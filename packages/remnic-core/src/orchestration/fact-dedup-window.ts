@@ -24,7 +24,7 @@ import { log } from "../logger.js";
  * commitConsolidatedProfile.
  */
 
-interface FactDedupMatchOptions {
+export interface FactDedupMatchOptions {
   readonly category: string;
   readonly contentHashDedupKey: string;
   readonly connector?: string;
@@ -45,6 +45,28 @@ function matchesActiveConnectorDuplicate(memory: MemoryFile, opts: FactDedupMatc
   if (normalizeStoredHashSource(stripAttributesSuffix(memory.content ?? ""), opts.citationEnabled, opts.citationTemplate) !==
     ContentHashIndex.normalizeContent(opts.contentHashDedupKey)) return false;
   return (memory.frontmatter.sourceConnector?.trim() || undefined) === opts.connector;
+}
+
+/**
+ * Find the confirmed surviving duplicate — the complete predicate (same
+ * category, active, same normalized content, same connector) that
+ * `confirmActiveFactDuplicate` applies. Shared by the persist-time confirm
+ * and the dedup-path contradiction resolve so the resolve re-targets the
+ * copy the confirm actually matched, never a content-only lookalike.
+ */
+export async function findActiveConnectorDuplicate(
+  storage: StorageManager,
+  opts: FactDedupMatchOptions,
+): Promise<MemoryFile | null> {
+  const [hotMems, coldMems] = await Promise.all([
+    storage.readAllMemories(),
+    storage.readAllColdMemories(),
+  ]);
+  return (
+    hotMems.find((m) => matchesActiveConnectorDuplicate(m, opts)) ??
+    coldMems.find((m) => matchesActiveConnectorDuplicate(m, opts)) ??
+    null
+  );
 }
 
 /**
@@ -73,12 +95,7 @@ export async function confirmActiveFactDuplicate(
     // #2016 cold-tier finding: the authoritative content-hash rebuild unions
     // the HOT and COLD tiers, so a cold-only active copy must still confirm
     // the duplicate and suppress the redundant hot write.
-    const [hotMems, coldMems] = await Promise.all([
-      storage.readAllMemories(),
-      storage.readAllColdMemories(),
-    ]);
-    return hotMems.some((m) => matchesActiveConnectorDuplicate(m, opts)) ||
-      coldMems.some((m) => matchesActiveConnectorDuplicate(m, opts));
+    return (await findActiveConnectorDuplicate(storage, opts)) !== null;
   } catch (err) {
     log.warn(
       `connector-aware dedup scan failed for storage ${storage.dir}; writing fail-open: ${err instanceof Error ? err.message : String(err)}`,

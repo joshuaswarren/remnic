@@ -185,9 +185,12 @@ export class ContradictionLinkingCoordinator {
       const read = await readCusumGateEntries(filePath);
       if (!read.ok) {
         // A read failure on an existing file is not an absent state: do
-        // not replace the unread snapshot with only this entity.
+        // not replace the unread snapshot with only this entity — and do
+        // not authorize supersession from state that was never read.
+        // Fail-safe like the write-failure path: the contradiction link is
+        // still recorded; only the alarm authorization is withheld.
         log.warn(`[contradiction] CUSUM gate read failed at ${filePath}; observation dropped`);
-        return true;
+        return false;
       }
       const entries = read.entries;
       const index = entries.findIndex((entry) => entry.key === key);

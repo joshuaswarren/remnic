@@ -180,6 +180,8 @@ export async function readCusumGateEntries(filePath: string): Promise<CusumGateR
     // intended fallback. ENOENT is the absent-file fallback. Anything else
     // (EACCES, EIO, injected read failures) is a read failure on an
     // existing file: surface it distinctly.
+    // SAFETY: ErrnoException is a structural superset of Error; `.code` is
+    // undefined on non-fsm errors, which fails the ENOENT check cleanly.
     if (err instanceof SyntaxError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
       log.warn(`[cusum-gate] ignoring malformed gate state at ${filePath}`);
       return { ok: true, entries: [] };
