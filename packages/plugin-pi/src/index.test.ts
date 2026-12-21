@@ -3320,6 +3320,25 @@ test("isDaemonUnreachableError recognizes both budget-exceeded wordings so the b
   assert.ok(!isDaemonUnreachableError(new Error("Internal Server Error")), "HTTP errors stay reachable");
 });
 
+test("isDaemonUnreachableError keeps its public unknown input contract (review)", () => {
+  // Callers pass an unknown catch variable in without narrowing first
+  // (useUnknownInCatchVariables): the classifier must accept it directly.
+  let timedOut = false;
+  try {
+    throw new Error("Remnic request timed out");
+  } catch (err) {
+    timedOut = isDaemonUnreachableError(err);
+  }
+  assert.equal(timedOut, true);
+  let nonErrorClassified = true;
+  try {
+    throw "not an error";
+  } catch (err) {
+    nonErrorClassified = isDaemonUnreachableError(err);
+  }
+  assert.equal(nonErrorClassified, false);
+});
+
 test("an offline startup health probe trips the circuit breaker so the first turn fast-skips (review codex)", async (t) => {
   const originalFetch = globalThis.fetch;
   let recallCalls = 0;
@@ -4609,4 +4628,348 @@ test("createRemnicPiExtension rejects malformed direct-config daemon URLs before
     () => createRemnicPiExtension({ config, env: {} }),
     /expected an http or https URL/,
   );
+});
+
+test("session_shutdown replays only the unobserved tail of a huge branch without re-parsing observed messages (#14859)", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const observeBodies: Array<{ messages?: Array<{ content?: string }> }> = [];
+  globalThis.fetch = async (input, init) => {
+    if (String(input).endsWith("/engram/v1/observe")) {
+      observeBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const { pi, emit } = makePiHarness();
+  const extension = createRemnicPiExtension({
+    config: {
+      ...baseConfig(),
+      authToken: "test-token",
+      recallEnabled: false,
+      compactionEnabled: false,
+      mcpToolsEnabled: false,
+      statusEnabled: false,
+    },
+  });
+  // SAFETY: the harness implements the PiApi surface the extension uses.
+  await extension(pi as any);
+
+  const OBSERVED = 400;
+  const TAIL = 3;
+  let observedReads = 0;
+  const branch: Array<{ id: string; message: { role: string; content: string } }> = [];
+  for (let i = 0; i < OBSERVED; i++) {
+    const text = `observed turn ${i}`;
+    const message = {
+      get role() {
+        observedReads += 1;
+        return "assistant";
+      },
+      get content() {
+        observedReads += 1;
+        return text;
+      },
+    };
+    branch.push({ id: `entry-${i}`, message });
+  }
+  for (let i = 0; i < TAIL; i++) {
+    branch.push({ id: `tail-${i}`, message: { role: "user", content: `unseen ${i}` } });
+  }
+  const ctx = {
+    cwd: "/tmp/remnic-pi",
+    sessionManager: {
+      getSessionId: () => "shutdown-delta-cursor-test",
+      getEntries: () => [],
+      getBranch: () => branch,
+    },
+  };
+
+  for (let i = 0; i < OBSERVED; i++) {
+    await emit("turn_end", { message: branch[i].message }, ctx);
+  }
+  observeBodies.length = 0;
+  const readsAfterTurns = observedReads;
+
+  await emit("session_shutdown", {}, ctx);
+
+  // O(1) delta cursor: not a single observed message was touched again — the
+  // pre-fix scan re-parsed every branch entry here.
+  assert.equal(observedReads, readsAfterTurns);
+  assert.equal(observeBodies.length, 1);
+  const sentContents = (observeBodies[0].messages ?? []).map((m) => m.content);
+  assert.deepEqual(sentContents, ["unseen 0", "unseen 1", "unseen 2"]);
+});
+
+test("collectUnobservedBranchMessages skips more than 2000 observed raws through the uncapped cursor (#14859)", async () => {
+  const { collectUnobservedBranchMessages, rememberLiveObservedRawMessage } = await import("./observe-flow.js");
+  const OBSERVED = 2100;
+  let observedReads = 0;
+  const branch: Array<{ id: string; message: { role: string; content: string } }> = [];
+  const cursor = new Map<object, import("./observe-flow.js").RawObservation>();
+  for (let i = 0; i < OBSERVED; i++) {
+    const message = {
+      get role() {
+        observedReads += 1;
+        return "assistant";
+      },
+      get content() {
+        observedReads += 1;
+        return `observed ${i}`;
+      },
+    };
+    rememberLiveObservedRawMessage(cursor, message);
+    branch.push({ id: `entry-${i}`, message });
+  }
+  branch.push({ id: "tail-0", message: { role: "user", content: "unseen" } });
+
+  const unobserved = await collectUnobservedBranchMessages("k", branch, {
+    enrich: (entry: any) => entry.message,
+    liveObservedReplayKeys: new Map<string, number>(),
+    liveObservedRawMessages: cursor,
+  });
+  assert.deepEqual(unobserved, [{ role: "user", content: "unseen" }]);
+  assert.equal(observedReads, 0);
+  assert.equal(cursor.size, 0);
+});
+
+test("collectUnobservedBranchMessages yields to the event loop inside its sync budget (#14859)", async () => {
+  const { collectUnobservedBranchMessages } = await import("./observe-flow.js");
+  const branch = Array.from({ length: 64 }, (_, i) => ({ id: `e-${i}`, message: { role: "user", content: `m${i}` } }));
+  let interleaved = false;
+  const pending = collectUnobservedBranchMessages("k", branch, {
+    enrich: (entry: any) => entry.message,
+    liveObservedReplayKeys: new Map<string, number>(),
+    syncBudgetMs: 0,
+  });
+  setImmediate(() => {
+    interleaved = true;
+  });
+  const unobserved = await pending;
+  assert.equal(interleaved, true);
+  assert.equal(unobserved.length, 64);
+});
+
+test("an identity-cursor hit also spends the replay key, so one live observation suppresses exactly one branch entry", async () => {
+  const { collectUnobservedBranchMessages, liveReplayKey, rememberLiveObservedRawMessage, rememberLiveObservedReplayKey } =
+    await import("./observe-flow.js");
+  const { toObserveMessage } = await import("./messages.js");
+
+  // One live delivery of rawA left a key credit and an identity slot carrying it.
+  const rawA = { role: "user", content: "same text" };
+  const keys = new Map<string, number>();
+  const raws = new Map<object, import("./observe-flow.js").RawObservation>();
+  const parsed = toObserveMessage(rawA)!;
+  const key = liveReplayKey(parsed, "k");
+  rememberLiveObservedReplayKey(keys, key);
+  rememberLiveObservedRawMessage(raws, rawA, key);
+
+  // rawB is a distinct object with identical content — a second, real branch
+  // entry that must NOT inherit rawA's suppression.
+  const rawB = { role: "user", content: "same text" };
+  const unobserved = await collectUnobservedBranchMessages("k", [{ id: "a", message: rawA }, { id: "b", message: rawB }], {
+    enrich: (entry: any) => entry.message,
+    liveObservedReplayKeys: keys,
+    liveObservedRawMessages: raws,
+  });
+  assert.deepEqual(unobserved, [rawB], "the lookalike survives once the credit is spent");
+});
+
+test("an undelivered earlier lookalike keeps its send when a later entry was delivered live (review)", async () => {
+  const { collectUnobservedBranchMessages, liveReplayKey, rememberLiveObservedRawMessage, rememberLiveObservedReplayKey } =
+    await import("./observe-flow.js");
+  const { toObserveMessage } = await import("./messages.js");
+
+  // rawY was delivered live (identity slot + replay credit K). rawX sits
+  // earlier in the branch, was never observed, and has the same content —
+  // the replay pass must not spend Y's credit on X.
+  const rawX = { role: "user", content: "same text" };
+  const rawY = { role: "user", content: "same text" };
+  const keys = new Map<string, number>();
+  const raws = new Map<object, import("./observe-flow.js").RawObservation>();
+  const parsed = toObserveMessage(rawY)!;
+  const key = liveReplayKey(parsed, "k");
+  rememberLiveObservedReplayKey(keys, key);
+  rememberLiveObservedRawMessage(raws, rawY, key);
+
+  const unobserved = await collectUnobservedBranchMessages("k", [{ id: "x", message: rawX }, { id: "y", message: rawY }], {
+    enrich: (entry: any) => entry.message,
+    liveObservedReplayKeys: keys,
+    liveObservedRawMessages: raws,
+  });
+  assert.deepEqual(unobserved, [rawX], "the undelivered lookalike is sent; only the delivered entry is suppressed");
+});
+
+test("collectUnobservedBranchMessages yields on every-skipped scans too (review)", async () => {
+  const { collectUnobservedBranchMessages, rememberLiveObservedRawMessage } = await import("./observe-flow.js");
+
+  const raw = { role: "user", content: "x" };
+  const raws = new Map<object, import("./observe-flow.js").RawObservation>();
+  for (let i = 0; i < 64; i += 1) rememberLiveObservedRawMessage(raws, raw);
+  const branch = Array.from({ length: 64 }, () => ({ message: raw }));
+
+  let interleaved = false;
+  const pending = collectUnobservedBranchMessages("k", branch, {
+    enrich: (entry: any) => entry.message,
+    liveObservedReplayKeys: new Map<string, number>(),
+    liveObservedRawMessages: raws,
+    syncBudgetMs: 0,
+  });
+  setImmediate(() => {
+    interleaved = true;
+  });
+  const unobserved = await pending;
+  assert.equal(interleaved, true, "identity-skip iterations still surrender the event loop");
+  assert.equal(unobserved.length, 0);
+});
+
+test("session_before_compact keeps the weak identity cursor; retained entries stay suppressed without a re-parse (review)", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const observeBodies: Array<{ messages?: Array<{ content?: string }> }> = [];
+  globalThis.fetch = async (input, init) => {
+    if (String(input).endsWith("/engram/v1/observe")) {
+      observeBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const { pi, emit } = makePiHarness();
+  const extension = createRemnicPiExtension({
+    config: {
+      ...baseConfig(),
+      authToken: "test-token",
+      recallEnabled: false,
+      compactionEnabled: false,
+      mcpToolsEnabled: false,
+      statusEnabled: false,
+    },
+  });
+  // SAFETY: the harness implements the PiApi surface the extension uses.
+  await extension(pi as any);
+
+  let observedReads = 0;
+  const observed = Array.from({ length: 4 }, (_, i) => ({
+    get role() {
+      observedReads += 1;
+      return "assistant";
+    },
+    get content() {
+      observedReads += 1;
+      return `observed ${i}`;
+    },
+  }));
+  const branch = [
+    ...observed.map((message, i) => ({ id: `e-${i}`, message })),
+    { id: "tail-0", message: { role: "user", content: "unseen" } },
+  ];
+  const ctx = {
+    cwd: "/tmp/remnic-pi",
+    sessionManager: {
+      getSessionId: () => "compact-cursor-test",
+      getEntries: () => [],
+      getBranch: () => branch,
+    },
+  };
+
+  for (const message of observed) {
+    await emit("turn_end", { message }, ctx);
+  }
+  const readsAfterTurns = observedReads;
+  observeBodies.length = 0;
+
+  await emit("session_before_compact", { preparation: {} }, ctx);
+  await emit("session_shutdown", {}, ctx);
+
+  // The weak-keyed cursor survives the hook: delivered objects keep O(1)
+  // identity coverage (no re-parse) and only the undelivered tail sends.
+  assert.equal(observedReads, readsAfterTurns, "identity coverage survived compaction prep — no re-parse");
+  assert.equal(observeBodies.length, 1);
+  const sentContents = (observeBodies[0].messages ?? []).map((m) => m.content);
+  assert.deepEqual(sentContents, ["unseen"]);
+});
+
+test("session_before_compact with compaction disabled still protects a same-text undelivered entry (wB review)", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const observeBodies: Array<{ messages?: Array<{ content?: string; rawContent?: { id?: string } }> }> = [];
+  globalThis.fetch = async (input, init) => {
+    if (String(input).endsWith("/engram/v1/observe")) {
+      observeBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const { pi, emit } = makePiHarness();
+  const extension = createRemnicPiExtension({
+    config: {
+      ...baseConfig(),
+      authToken: "test-token",
+      recallEnabled: false,
+      compactionEnabled: false,
+      mcpToolsEnabled: false,
+      statusEnabled: false,
+    },
+  });
+  // SAFETY: the harness implements the PiApi surface the extension uses.
+  await extension(pi as any);
+
+  // Branch [X, Y] carries identical user text. Only Y was delivered live, so
+  // Y holds the identity slot + the single replay credit. A before_compact
+  // hook that wiped the cursor would let X consume Y's credit and lose X.
+  // Distinct message ids keep the observedHash dedupe from collapsing X and
+  // Y, so the shutdown send must name X (content alone cannot tell them apart).
+  const rawX = { role: "user", content: "same text", id: "x" };
+  const rawY = { role: "user", content: "same text", id: "y" };
+  const branch = [
+    { id: "x", message: rawX },
+    { id: "y", message: rawY },
+  ];
+  const ctx = {
+    cwd: "/tmp/remnic-pi",
+    sessionManager: {
+      getSessionId: () => "compact-lookalike-test",
+      getEntries: () => [],
+      getBranch: () => branch,
+    },
+  };
+
+  await emit("turn_end", { message: rawY }, ctx);
+  observeBodies.length = 0;
+
+  await emit("session_before_compact", { preparation: {} }, ctx);
+  await emit("session_shutdown", {}, ctx);
+
+  assert.equal(observeBodies.length, 1);
+  const sentIds = (observeBodies[0].messages ?? []).map((m) => m.rawContent?.id);
+  assert.deepEqual(sentIds, ["x"], "the undelivered lookalike X sends; only the delivered Y is suppressed");
+});
+
+test("a replay credit recorded by a drain mid-scan does not suppress an earlier same-content entry (review cursor)", async () => {
+  const { collectUnobservedBranchMessages, liveReplayKey, rememberLiveObservedReplayKey } = await import("./observe-flow.js");
+  const { toObserveMessage } = await import("./messages.js");
+
+  const rawA = { role: "user", content: "same text" };
+  const pad = { role: "user", content: "pad" };
+  const rawB = { role: "user", content: "same text" };
+  const keys = new Map<string, number>();
+  const pending = collectUnobservedBranchMessages("k", [{ id: "a", message: rawA }, { id: "pad", message: pad }, { id: "b", message: rawB }], {
+    enrich: (entry: any) => entry.message,
+    liveObservedReplayKeys: keys,
+    syncBudgetMs: 0,
+  });
+  // A background drain delivers rawA during the scan's first yield and records
+  // its replay credit. The scan already retained A, so this credit must not
+  // reach back and suppress B — B was never delivered.
+  setImmediate(() => {
+    rememberLiveObservedReplayKey(keys, liveReplayKey(toObserveMessage(rawA)!, "k"));
+  });
+  const unobserved = await pending;
+  assert.deepEqual(unobserved, [rawA, pad, rawB], "the mid-scan credit stays invisible to the in-flight scan");
 });

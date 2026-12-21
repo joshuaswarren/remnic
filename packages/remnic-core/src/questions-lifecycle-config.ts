@@ -13,7 +13,7 @@ import { z } from "zod";
 import { coerceBool, coerceNumber } from "./connectors/coerce.js";
 
 export interface QuestionLifecycleConfig {
-  /** Master switch for sweeping, answered-detection and capped surfacing. Default false. */
+  /** Master switch for sweeping, answered-detection and capped surfacing. Default true. */
   enabled: boolean;
   /** Most open questions kept in the active set; the rest go to cold history. 0 = no cap. Default 50. */
   maxOpen: number;
@@ -28,7 +28,7 @@ export interface QuestionLifecycleSettings {
 }
 
 export const QUESTION_LIFECYCLE_DEFAULTS: QuestionLifecycleConfig = {
-  enabled: false,
+  enabled: true,
   maxOpen: 50,
   maxAgeDays: 30,
   surfaceLimit: 5,

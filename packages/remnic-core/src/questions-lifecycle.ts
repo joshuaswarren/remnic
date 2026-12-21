@@ -118,15 +118,21 @@ export function findAnsweredQuestions(
 interface DuplicateSplit<T> {
   keep: T[];
   duplicates: T[];
+  /** Sorted remainder never examined once `keep` filled — not tokenized, not compared. */
+  overflow: T[];
 }
 
-/** Splits open questions into `keep` (best first, no near-duplicates) and `duplicates`. */
+/** Splits open questions into `keep` (best first, no near-duplicates), `duplicates`, and `overflow`. */
 function collapseDuplicates<T extends RankableQuestion>(open: readonly T[], keepLimit?: number): DuplicateSplit<T> {
   const keep: T[] = [];
   const keptTokens: Array<Set<string>> = [];
   const duplicates: T[] = [];
+  const overflow: T[] = [];
   for (const question of [...open].sort(compareQuestions)) {
-    if (keepLimit !== undefined && keep.length >= keepLimit) break;
+    if (keepLimit !== undefined && keep.length >= keepLimit) {
+      overflow.push(question);
+      continue;
+    }
     const tokens = questionTokens(question.question);
     if (keptTokens.some((other) => jaccard(tokens, other) >= DUPLICATE_JACCARD)) {
       duplicates.push(question);
@@ -135,7 +141,7 @@ function collapseDuplicates<T extends RankableQuestion>(open: readonly T[], keep
       keptTokens.push(tokens);
     }
   }
-  return { keep, duplicates };
+  return { keep, duplicates, overflow };
 }
 
 /** Top `limit` genuinely open questions: unresolved, non-blank, near-duplicates collapsed. */
@@ -168,12 +174,9 @@ export function planQuestionLifecycle(
     else fresh.push(question);
   }
 
-  const { keep, duplicates } = collapseDuplicates(fresh);
+  const { keep, duplicates, overflow } = collapseDuplicates(fresh, options.maxOpen > 0 ? options.maxOpen : undefined);
   for (const question of duplicates) retire.push({ question, reason: "duplicate" });
-
-  if (options.maxOpen > 0 && keep.length > options.maxOpen) {
-    for (const question of keep.splice(options.maxOpen)) retire.push({ question, reason: "overflow" });
-  }
+  for (const question of overflow) retire.push({ question, reason: "overflow" });
   return { retire, keep };
 }
 
@@ -187,9 +190,19 @@ export interface QuestionSweepResult {
 export interface QuestionStore {
   readQuestions(opts?: { unresolvedOnly?: boolean }): Promise<LifecycleQuestion[]>;
   invalidateQuestionsCache(): void;
+  /**
+   * Secure-file IO used for the archive move when the store provides it
+   * (e.g. StorageManager): the source decrypts under its own path-bound AAD
+   * and the annotated plaintext re-encrypts under the archive path's AAD, so
+   * archived questions stay readable on encrypted stores. A raw byte copy
+   * would carry an AAD binding a path the file no longer sits at and would
+   * never decrypt again. Stores without these use raw file IO.
+   */
+  readStorageSecureFile?(filePath: string): Promise<string>;
+  writeStorageSecureFile?(filePath: string, content: string): Promise<void>;
 }
 
-function annotate(raw: string, reason: QuestionDisposition, at: string): string {
+function annotateQuestionForArchive(raw: string, reason: QuestionDisposition, at: string): string {
   let text = raw;
   if (reason === "answered") text = text.replace(/^resolved: false$/mu, "resolved: true");
   const lines = [`archivedAt: ${JSON.stringify(at)}`, `archiveReason: ${JSON.stringify(reason)}`];
@@ -198,18 +211,34 @@ function annotate(raw: string, reason: QuestionDisposition, at: string): string 
   return `${text.slice(0, close)}\n${lines.join("\n")}${text.slice(close)}`;
 }
 
-async function moveToArchive(question: LifecycleQuestion, reason: QuestionDisposition, at: string): Promise<boolean> {
+async function moveToArchive(
+  store: QuestionStore,
+  question: LifecycleQuestion,
+  reason: QuestionDisposition,
+  at: string,
+): Promise<boolean> {
   const dir = path.dirname(question.filePath);
   const archiveDir = path.join(dir, "archive");
+  const secureRead = store.readStorageSecureFile?.bind(store);
+  const secureWrite = store.writeStorageSecureFile?.bind(store);
+  const secure = secureRead !== undefined && secureWrite !== undefined;
   let raw: string;
   try {
-    raw = await readFile(question.filePath, "utf-8");
+    raw = secure ? await secureRead(question.filePath) : await readFile(question.filePath, "utf-8");
   } catch (err) {
     if (err instanceof Error && "code" in err && err.code === "ENOENT") return false;
     throw err;
   }
-  await mkdir(archiveDir, { recursive: true });
-  await writeFile(path.join(archiveDir, path.basename(question.filePath)), annotate(raw, reason, at), "utf-8");
+  const target = path.join(archiveDir, path.basename(question.filePath));
+  const annotated = annotateQuestionForArchive(raw, reason, at);
+  if (secure) {
+    // writeMaybeEncryptedFile mkdirs the destination dir itself and binds the
+    // AAD to the archive path — the archived file stays decryptable.
+    await secureWrite(target, annotated);
+  } else {
+    await mkdir(archiveDir, { recursive: true });
+    await writeFile(target, annotated, "utf-8");
+  }
   await unlink(question.filePath);
   return true;
 }
@@ -240,7 +269,7 @@ export async function sweepQuestions(
   const batch = options.maxRetire === undefined ? plan.retire : plan.retire.slice(0, options.maxRetire);
   let retired = 0;
   for (const { question, reason } of batch) {
-    if (!options.dryRun && !(await moveToArchive(question, reason, at))) continue;
+    if (!options.dryRun && !(await moveToArchive(store, question, reason, at))) continue;
     byReason[reason] += 1;
     retired += 1;
   }

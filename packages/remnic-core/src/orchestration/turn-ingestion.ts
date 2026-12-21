@@ -23,7 +23,7 @@ import type { ImportTurn } from "../bulk-import/types.js";
 import { resolveNamespaceCapabilities, resolvePipelineProcessingCapabilities, resolveRecallAuxiliaryCapabilities } from "../capabilities.js";
 import type { CorrectionService } from "../correction/correction-service.js";
 import { type PassiveCaptureConfig, capturePassiveCorrections } from "../correction/passive-capture.js";
-import { detectPassiveCorrections } from "../correction/passive-correction-detector.js";
+import { detectPassiveCorrections } from "../correction/passive-correction-detector.js"; import { promoteInstantRulesForLiveTurns } from "../correction/instant-rule-access.js";
 import { shouldSkipImplicitExtraction } from "../explicit-capture.js";
 import { StorageManager } from "../index.js";
 import { LcmEngine } from "../lcm/index.js";
@@ -218,6 +218,8 @@ export class TurnIngestionCoordinator {
       turnFingerprint: options.turnFingerprint,
       ...(options.sourceConnector ? { sourceConnector: options.sourceConnector } : {}),
     };
+
+    if (role === "user") await promoteInstantRulesForLiveTurns({ turns: [turn], config: this.deps.config, getStorage: (ns) => this.deps.getStorage(ns), dedup: this.deps.passiveCorrectionDedup, sessionKey: sessionKey ?? bufferKey, isLiveSession: true });
 
     const outcome =
       typeof this.deps.buffer.addTurnWithOutcome === "function"
@@ -1075,6 +1077,8 @@ export class TurnIngestionCoordinator {
     if (!resolveRecallAuxiliaryCapabilities(this.deps.config).correction) return;
 
     try {
+      await promoteInstantRulesForLiveTurns({ turns, config: this.deps.config, getStorage: (ns) => this.deps.getStorage(ns), dedup: this.deps.passiveCorrectionDedup, sessionKey: opts.sessionKey, principal: opts.principal, namespace: opts.namespace, isLiveSession: opts.isLiveSession });
+
       const corrections = detectPassiveCorrections(
         turns.map((t) => ({ role: t.role, content: t.content })),
       );

@@ -8,7 +8,7 @@ import { withHeldFileLock } from "@remnic/core/utils/serialize-mutations";
 
 import { RemnicHttpError, RemnicRequestTimeoutError, isTransientNetworkError } from "./client.js";
 import type { ObserveMessage } from "./client.js";
-import { boundedReplayMessages } from "./messages.js";
+import { boundedReplayMessagesYielding } from "./messages.js";
 
 /**
  * Durable local queue for observe batches that the daemon could not accept:
@@ -670,7 +670,7 @@ export class ObserveOutbox {
         id,
         queuedAt: new Date().toISOString(),
         ...input,
-        messages: boundedReplayMessages(input.messages, notify),
+        messages: await boundedReplayMessagesYielding(input.messages, notify),
         replayNonce: input.replayNonce ?? id,
       };
       this.entries.push(entry);

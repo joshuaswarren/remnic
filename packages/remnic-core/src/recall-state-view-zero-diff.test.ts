@@ -162,9 +162,7 @@ function liveEntries(
   // disabled path uses the parsed default — so a parse regression (flag
   // silently ignored) makes the enabled assertions below fail.
   const parsed = parseConfig({ memoryDir: "/tmp/remnic-zero-diff-test" });
-  const config = stateViewsEnabled
-    ? ({ ...parsed, recallStateViews: true } as typeof parsed)
-    : parsed;
+  const config = { ...parsed, recallStateViews: stateViewsEnabled };
   const qmdResults = results.map((result) => ({
     path: `/tmp/remnic-zero-diff-test/facts/${result.memoryId}.md`,
     score: result.score,

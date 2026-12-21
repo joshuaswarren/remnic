@@ -34,6 +34,16 @@ function sentinelSize(filePath: string): number {
   }
 }
 
+/**
+ * One stat; changes only when a node or cue anchor is written. Unlike
+ * `readHarmonicGraphStamp` this does NOT move on memory writes, so the parsed
+ * abstraction node / cue anchor stores can be cached across memory churn —
+ * every node and anchor writer already calls `bumpHarmonicGraphVersion`.
+ */
+export function readHarmonicNodeStoreVersion(abstractionNodeStoreDir: string): number {
+  return sentinelSize(path.join(abstractionNodeStoreDir, HARMONIC_GRAPH_VERSION_SENTINEL));
+}
+
 /** Four stats; changes whenever a memory, a node or a cue anchor is written. */
 export function readHarmonicGraphStamp(memoryDir: string, abstractionNodeStoreDir: string): string {
   const stateDir = path.join(memoryDir, "state");

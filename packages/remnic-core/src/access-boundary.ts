@@ -124,6 +124,8 @@ export const OPERATION_NAMES = [
   "continuity_incident_list",
   "continuity_loop_add_or_update",
   "continuity_loop_review",
+  "watchdog_scan",
+  "watchdog_rule_upsert",
   "identity_anchor_get",
   "identity_anchor_update",
   "memory_identity",

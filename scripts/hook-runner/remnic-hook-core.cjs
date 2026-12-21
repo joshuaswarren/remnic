@@ -1280,6 +1280,23 @@ function run(config) {
     }
     log(`session=${sessionId} words=${wordCount}`);
 
+    // Breakthrough #1: explicit user corrections/directives observe immediately
+    // on UserPromptSubmit (bounded, fail-open) so behavioral rules promote and
+    // become recallable across every agent/harness right away.
+    const CORRECTION_CUE_RE =
+      /\b(?:from now on|going forward|always \S+|never (?!mind\b)\S+|don'?t (?:ever )?(?:use|run|push|commit|suggest|call|mention|store|send|merge|delete|deploy|ask|skip)|stop (?:using|running|pushing|suggesting|calling|mentioning|asking)|remember to \S+|instead of \S+|actually,? (?:it'?s|we|i|our|my|the))\b/i;
+    if (sessionId && CORRECTION_CUE_RE.test(prompt)) {
+      await httpPost(
+        "/engram/v1/observe",
+        token,
+        {
+          sessionKey: sessionId,
+          messages: [{ role: "user", content: prompt }],
+        },
+        1500,
+      ).catch(() => {});
+    }
+
     const res = await httpPost(
       "/engram/v1/recall",
       token,

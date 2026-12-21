@@ -22,6 +22,7 @@ import {
 import { supersessionKeysForFact } from "../temporal-supersession.js";
 import { ContentHashIndex } from "./content-hash-index.js";
 import { rewriteProjectedMemoryEntityReference } from "../memory-projection-mutations.js";
+import { bumpCorpusMembershipVersion } from "../projected-path-cache.js";
 
 export interface EntityRefRepairDeps {
   readonly stateDir: string;
@@ -124,10 +125,13 @@ export class EntityRefRepair {
       });
     } catch (err) {
       if (opts.onFailRestore) {
-        await this.restore(opts.onFailRestore);
+        await this.restore(opts.onFailRestore, fm.id);
       } else if (opts.onFailRemove) {
         await unlink(opts.onFailRemove).catch(() => undefined);
         this.deps.invalidateAllMemoriesCache();
+        // The created file landed before repair failed: bump membership so a lookup that saw it
+        // can neither keep the rolled-back presence nor miss a file whose cleanup unlink failed.
+        bumpCorpusMembershipVersion(this.deps.baseDir);
       }
       throw err;
     }
@@ -138,7 +142,7 @@ export class EntityRefRepair {
    * Restore a record's pre-mutation bytes through the blocked-capture
    * surface when a post-persist repair fails (§14).
    */
-  async restore(before: MemoryFile): Promise<void> {
+  async restore(before: MemoryFile, replacedId?: string): Promise<void> {
     try {
       await this.deps.writeTombstoneBlockedMemory(
         before.path,
@@ -148,6 +152,11 @@ export class EntityRefRepair {
       );
     } catch (restoreErr) {
       log.warn(`failed to restore ${before.frontmatter.id} after repair failure: ${restoreErr}`);
+    }
+    // A rollback that puts a different id back on disk lands after the write's membership bump:
+    // bump again so a lookup that cached absence mid-repair cannot keep the stale miss (same-id restores stay neutral).
+    if (replacedId !== undefined && replacedId !== before.frontmatter.id) {
+      bumpCorpusMembershipVersion(this.deps.baseDir);
     }
     this.deps.invalidateAllMemoriesCache();
   }

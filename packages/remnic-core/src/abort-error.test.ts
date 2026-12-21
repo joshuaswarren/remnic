@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { abortError, isAbortError, throwIfAborted } from "./abort-error.js";
+import { abortError, isAbortError, raceAbort, throwIfAborted } from "./abort-error.js";
 
 test("abortError builds an Error whose name is AbortError", () => {
   const err = abortError("stop");
@@ -46,4 +46,27 @@ test("throwIfAborted uses the caller-provided message", () => {
     () => throwIfAborted(controller.signal, "custom abort message"),
     (err: Error) => err.message === "custom abort message",
   );
+});
+
+test("raceAbort with an already-aborted signal attaches a handler to the already-started promise", async () => {
+  const unhandled: Error[] = [];
+  const onUnhandled = (reason: Error): void => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const controller = new AbortController();
+    controller.abort(abortError("preempted"));
+    const started = Promise.withResolvers<void>();
+    await assert.rejects(
+      raceAbort(started.promise, controller.signal, "operation aborted (during_extract)"),
+      (err: Error) => err.name === "AbortError" && err.message === "operation aborted (during_extract)",
+    );
+    // The abandoned operation later rejects with the abort reason.
+    started.reject(abortError("preempted"));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.deepEqual(unhandled, [], "the abandoned promise must not become an unhandledRejection");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });

@@ -35,6 +35,23 @@ export interface McpTool {
   inputSchema?: Record<string, unknown>;
 }
 
+interface RecordOutcomeBody {
+  memoryId: string;
+  outcome: "success" | "failure";
+  reason?: string;
+  lesson?: string;
+  sessionKey?: string;
+  namespace?: string;
+}
+
+interface RecordFeedbackBody {
+  memoryId: string;
+  vote: "up" | "down";
+  note?: string;
+  sessionKey?: string;
+  namespace?: string;
+}
+
 export interface RequestOptions {
   timeoutMs?: number;
   /** Optional caller abort signal (e.g. shared breaker trip). */
@@ -436,6 +453,58 @@ export class RemnicClient {
     );
   }
 
+  async recordOutcome(
+    input: {
+      memoryId?: string;
+      outcome: "success" | "failure";
+      reason?: string;
+      lesson?: string;
+      sessionKey?: string;
+      namespace?: string;
+    },
+    options: RequestOptions = {},
+  ): Promise<{ ok?: boolean; memoryId?: string; promotedRuleId?: string; reason?: string }> {
+    const body: RecordOutcomeBody = {
+      memoryId: input.memoryId ?? "",
+      outcome: input.outcome,
+      namespace: input.namespace ?? this.config.namespace,
+    };
+    if (input.reason) body.reason = input.reason;
+    if (input.lesson) body.lesson = input.lesson;
+    if (input.sessionKey) body.sessionKey = input.sessionKey;
+    return this.requestWithRetry(
+      "POST",
+      "/engram/v1/memories/outcome",
+      body,
+      { ...options, timeoutMs: options.timeoutMs ?? this.config.turnRequestTimeoutMs, maxRetries: options.maxRetries ?? 0 },
+    );
+  }
+
+  async recordFeedback(
+    input: {
+      memoryId: string;
+      vote: "up" | "down";
+      note?: string;
+      sessionKey?: string;
+      namespace?: string;
+    },
+    options: RequestOptions = {},
+  ): Promise<{ recorded?: boolean; enabled?: boolean; promotedRuleId?: string; reason?: string }> {
+    const body: RecordFeedbackBody = {
+      memoryId: input.memoryId,
+      vote: input.vote,
+      namespace: input.namespace ?? this.config.namespace,
+    };
+    if (input.note) body.note = input.note;
+    if (input.sessionKey) body.sessionKey = input.sessionKey;
+    return this.requestWithRetry(
+      "POST",
+      "/engram/v1/memories/feedback",
+      body,
+      { ...options, timeoutMs: options.timeoutMs ?? this.config.turnRequestTimeoutMs, maxRetries: options.maxRetries ?? 0 },
+    );
+  }
+
   async storeMemory(content: string, sessionKey: string, options: RequestOptions = {}): Promise<Record<string, unknown>> {
     const body = {
       idempotencyKey: randomUUID(),
@@ -610,12 +679,12 @@ export class RemnicClient {
       });
       const text = await response.text();
       let payload: unknown = {};
-      let parseError: unknown;
+      let parseError: Error | undefined;
       if (text) {
         try {
           payload = JSON.parse(text);
         } catch (err) {
-          parseError = err;
+          parseError = err instanceof Error ? err : new Error(String(err));
         }
       }
       if (!response.ok) {
@@ -753,6 +822,27 @@ export function isTransientNetworkError(err: unknown): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Retry-budget or per-turn-budget exhaustion inside requestWithRetry / chunked
+ * observe means the daemon is effectively unreachable for this turn, so the
+ * breaker should trip and cool down instead of burning another full budget on
+ * the next hook (codex review). These errors only arise from transient
+ * connection failures, never from a semantic HTTP response.
+ */
+// Moved unchanged from index.ts (re-exported from the package entry): callers
+// may pass an `unknown` catch variable straight in, so the public input
+// contract stays `unknown` and the instanceof guard below classifies it.
+// oxlint-disable-next-line anti-slop/no-unknown-parameters
+export function isDaemonUnreachableError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (/Remnic request timed out/.test(err.message)) return true;
+  if (/Remnic request exceeded the \d+ms budget before retry/.test(err.message)) return true;
+  // Multi-chunk observe throws its own budget-exceeded message when the shared
+  // per-turn deadline is exhausted across chunks (cursor).
+  if (/Remnic observe exceeded the per-turn budget of \d+ms/.test(err.message)) return true;
+  return isTransientNetworkError(err);
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {

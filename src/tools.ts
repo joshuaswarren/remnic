@@ -9,6 +9,11 @@ import type {
 } from "@remnic/core/types";
 import { indexMemoryAsync, indexesExistAsync } from "@remnic/core/temporal-index";
 import {
+  renderWatchdogMarkdownSection,
+  runStandingWatchdogScan,
+  upsertStandingWatchdogRuleForStorage,
+} from "@remnic/core/watchdog";
+import {
   persistExplicitCapture,
   queueExplicitCaptureForReview,
   validateExplicitCaptureInput,
@@ -903,6 +908,117 @@ export function registerTools(
       },
     },
     { name: "continuity_loop_review" },
+  );
+
+  api.registerTool(
+    {
+      name: "watchdog_scan",
+      label: "Watchdog Scan",
+      description:
+        "Evaluate standing-obligation watchdog rules (file mtime / row-count freshness) and report overdue or stale items.",
+      parameters: Type.Object({
+        namespace: Type.Optional(
+          Type.String({
+            description: "Optional namespace override. Defaults to the default namespace.",
+          }),
+        ),
+      }),
+      async execute(_toolCallId, params) {
+        if (!orchestrator.config.identityContinuityEnabled) {
+          return toolResult(
+            "Identity continuity is disabled. Enable `identityContinuityEnabled: true` to use the watchdog.",
+          );
+        }
+        try {
+          const storage = await orchestrator.getStorageForNamespace(
+            normalizeToolNamespace(params.namespace),
+          );
+          const report = await runStandingWatchdogScan(storage);
+          const section = renderWatchdogMarkdownSection(report);
+          return toolResult(
+            section || "No watchdog rules registered. Add one with watchdog_rule_upsert.",
+          );
+        } catch (err) {
+          return toolResult(`Watchdog scan failed: ${String(err)}`);
+        }
+      },
+    },
+    { name: "watchdog_scan" },
+  );
+
+  api.registerTool(
+    {
+      name: "watchdog_rule_upsert",
+      label: "Upsert Watchdog Rule",
+      description:
+        "Register or update a standing watchdog rule in identity/standing-watchdog.md. kind=mtime requires the target file modified within maxAgeHours; kind=growth requires its row count to grow within the window.",
+      parameters: Type.Object({
+        id: Type.String({
+          description: "Stable rule identifier.",
+        }),
+        kind: Type.String({
+          enum: ["mtime", "growth"],
+          description: "Rule kind: file-modification freshness or row-count growth.",
+        }),
+        target: Type.String({
+          description: "Watched file. Absolute, or resolved against the memory dir.",
+        }),
+        maxAgeHours: Type.Number({
+          description: "Freshness window in hours (must be > 0).",
+        }),
+        namespace: Type.Optional(
+          Type.String({
+            description: "Optional namespace override. Defaults to the default namespace.",
+          }),
+        ),
+        note: Type.Optional(
+          Type.String({
+            description: "Optional operator note shown in findings.",
+          }),
+        ),
+        status: Type.Optional(
+          Type.String({
+            enum: ["active", "paused", "retired"],
+            description: "Optional lifecycle status. Defaults to active.",
+          }),
+        ),
+      }),
+      async execute(_toolCallId, params) {
+        if (!orchestrator.config.identityContinuityEnabled) {
+          return toolResult(
+            "Identity continuity is disabled. Enable `identityContinuityEnabled: true` to manage watchdog rules.",
+          );
+        }
+        try {
+          const storage = await orchestrator.getStorageForNamespace(
+            normalizeToolNamespace(params.namespace),
+          );
+          const kind =
+            params.kind === "mtime" || params.kind === "growth" ? params.kind : null;
+          if (!kind) {
+            return toolResult("Invalid watchdog rule kind: expected 'mtime' or 'growth'.");
+          }
+          const rule = await upsertStandingWatchdogRuleForStorage(storage, {
+            id: asNonEmptyString(params.id) ?? "",
+            kind,
+            target: asNonEmptyString(params.target) ?? "",
+            maxAgeHours: Number(params.maxAgeHours),
+            note: asNonEmptyString(params.note),
+            status:
+              params.status === "active" || params.status === "paused" || params.status === "retired"
+                ? params.status
+                : undefined,
+          });
+          log.info(`watchdog-rule upsert id=${rule.id} kind=${rule.kind}`);
+          return toolResult(
+            `Watchdog rule saved.\n\nid: ${rule.id}\nkind: ${rule.kind}\ntarget: ${rule.target}\nmaxAgeHours: ${rule.maxAgeHours}\nstatus: ${rule.status}`,
+          );
+        } catch (err) {
+          return toolResult(`Failed to save watchdog rule: ${String(err)}`);
+        }
+      },
+    },
+    { name: "watchdog_rule_upsert" },
   );
 
   api.registerTool(

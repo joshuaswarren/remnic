@@ -267,6 +267,8 @@ export const HTTP_ROUTES: readonly HttpRouteEntry[] = [
   { method: "POST", pathname: "/engram/v1/coding/architecture", operation: "coding_architecture" },
   { method: "POST", pathname: "/engram/v1/coding/delta", operation: "coding_delta" },
   { method: "POST", pathname: "/engram/v1/briefing", operation: "briefing" },
+  { method: "POST", pathname: "/engram/v1/watchdog", operation: "watchdog_scan" },
+  { method: "POST", pathname: "/engram/v1/watchdog/rules", operation: "watchdog_rule_upsert" },
   { method: "POST", pathname: "/engram/v1/suggestions", operation: "suggestion_submit" },
   { method: "GET", pathname: "/engram/v1/memories", operation: "memory_list" },
   { method: "GET", pathname: "/engram/v1/recall/timings", operation: "recall_timings" },

@@ -1647,13 +1647,15 @@ export class RecallInternalCoordinator {
 
     const verifiedRulesPromise = (async (): Promise<string | null> => {
       const t0 = Date.now();
-      if (
-        !resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification ||
-        !this.deps.isRecallSectionEnabled(
-          "verified-rules",
-          resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification === true,
-        )
-      ) {
+      const semanticRuleVerificationOn =
+        resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification === true;
+      const instantRulesAllowed =
+        resolveRecallAuxiliaryCapabilities(this.deps.config).correction === true &&
+        this.deps.isRecallSectionEnabled("instant-rules", true);
+      const sectionEnabled = semanticRuleVerificationOn
+        ? this.deps.isRecallSectionEnabled("verified-rules", true) || instantRulesAllowed
+        : instantRulesAllowed;
+      if (!sectionEnabled) {
         recordRecallSectionMetric({
           section: "verifiedRules",
           priority: "core",
@@ -1690,6 +1692,7 @@ export class RecallInternalCoordinator {
               query: retrievalQuery,
               maxResults,
               hotMemoriesCacheEnabled: this.deps.config.hotMemoriesCacheEnabled,
+              instantOnly: !semanticRuleVerificationOn || !this.deps.isRecallSectionEnabled("verified-rules", true), includeInstantRules: instantRulesAllowed,
             }).catch((err) => {
               log.debug(`verified rules directory scan failed: ${err}`);
               return [] as VerifiedSemanticRuleResult[];
@@ -3601,11 +3604,8 @@ export class RecallInternalCoordinator {
     }
 
     if (verifiedRulesSection) {
-      this.deps.appendRecallSection(
-        sectionBuckets,
-        "verified-rules",
-        verifiedRulesSection,
-      );
+      const rulesSectionId = resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification === true && this.deps.isRecallSectionEnabled("verified-rules", true) ? "verified-rules" : "instant-rules";
+      this.deps.appendRecallSection(sectionBuckets, rulesSectionId, verifiedRulesSection);
     }
 
     if (workProductsSection) {
@@ -4818,7 +4818,7 @@ export class RecallInternalCoordinator {
     if (compoundingSection) {
       this.deps.appendRecallSection(sectionBuckets, "compounding", compoundingSection);
     }
-    const proactiveSection = await maybeBuildProactiveSignalsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("proactive-signals", true), config: this.deps.config, memoryDir: profileStorage.dir, namespace: selfNamespace, readAllMemories: () => profileStorage.readAllMemories(), readQuestions: this.deps.config.injectQuestions ? () => profileStorage.readQuestions({ unresolvedOnly: true }) : undefined });
+    const proactiveSection = await maybeBuildProactiveSignalsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("proactive-signals", true), config: this.deps.config, memoryDir: profileStorage.dir, corpusVersion: profileStorage.getMemoryCorpusVersion?.(), questionCacheKeyId: profileStorage.hotCacheKeyId?.(), memoryDirSources: profileStorages.map((s) => ({ dir: s.dir, corpusVersion: s.getMemoryCorpusVersion?.(), cacheKeyId: s.hotCacheKeyId?.(), getCacheKeyId: s.hotCacheKeyId ? () => s.hotCacheKeyId() : undefined, hotCacheEnabled: s.isHotCacheEnabled?.(), hotCacheTtlMs: s.hotCacheTtlMs?.(), readMemoryByPath: s.readMemoryByPath ? (fp: string) => s.readMemoryByPath(fp) : undefined })), namespace: selfNamespace, readQuestions: this.deps.config.injectQuestions ? () => profileStorage.readQuestions({ unresolvedOnly: true }) : undefined });
     if (proactiveSection) this.deps.appendRecallSection(sectionBuckets, "proactive-signals", proactiveSection);
     const preferencesSection = await phase2Timer.enrichment(
       "Preferences",

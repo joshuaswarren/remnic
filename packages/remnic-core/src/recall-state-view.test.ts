@@ -204,8 +204,8 @@ test("formatSupersededPrefix matches the injected-block contract", () => {
   assert.equal(formatSupersededPrefix("2026-03-01", "new-job"), "[superseded 2026-03-01 by new-job]");
 });
 
-test("parseRecallStateViews honors 0/false and defaults off", () => {
-  assert.equal(parseRecallStateViews(undefined), false);
+test("parseRecallStateViews honors 0/false and defaults on", () => {
+  assert.equal(parseRecallStateViews(undefined), true);
   assert.equal(parseRecallStateViews(false), false);
   assert.equal(parseRecallStateViews(0), false);
   assert.equal(parseRecallStateViews("false"), false);

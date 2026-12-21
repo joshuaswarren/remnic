@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { preemptedExtractionError } from "../abort-error.js";
 import {
   DEFAULT_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS,
   qmdStartupCollectionCheckTimeoutMs,
   qmdStartupCollectionCheckWithTimeout,
+  raceRecallAbort,
   type SearchCollectionState,
 } from "./orchestrator-helpers.js";
 import {
@@ -194,5 +196,29 @@ test("rewarmUnknownQmdCollections aborts an in-flight ensure on the per-check ti
     if (original !== undefined) process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = original;
     else delete process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS;
     if (originalLegacy !== undefined) process.env.ENGRAM_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = originalLegacy;
+  }
+});
+
+test("raceRecallAbort with an already-aborted signal handles the already-started promise", async () => {
+  const unhandled: Error[] = [];
+  const onUnhandled = (reason: Error): void => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    // A force-flush preemption aborted the run's signal; the operation the
+    // caller already started (extract()/loadMeta()) rejects with that reason.
+    const controller = new AbortController();
+    controller.abort(preemptedExtractionError());
+    const started = Promise.withResolvers<never>();
+    await assert.rejects(
+      raceRecallAbort(started.promise, controller.signal, "extraction aborted (during_extract)"),
+      (err: Error) => err.name === "AbortError" && err.message === "extraction aborted (during_extract)",
+    );
+    started.reject(controller.signal.reason);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.deepEqual(unhandled, [], "the abandoned promise must not become an unhandledRejection");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
   }
 });

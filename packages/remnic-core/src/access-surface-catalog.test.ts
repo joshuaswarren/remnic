@@ -398,6 +398,25 @@ function extractHttpRouteDispatchMap(): Map<string, Set<string>> {
       }
     }
   }
+
+  // Standing-watchdog routes (issue #14632): access-http.ts is at its line
+  // ratchet, so the route table delegates to respondWatchdogHttp via a
+  // dynamic import; the boundary dispatch markers live in access-http-watchdog.ts.
+  if (/respondWatchdogHttp\(/.test(source)) {
+    const watchdogSource = readFileSync(
+      new URL("./access-http-watchdog.ts", import.meta.url),
+      "utf-8",
+    );
+    const watchdogRoutes = [
+      ["POST", "/engram/v1/watchdog", "watchdog_scan"],
+      ["POST", "/engram/v1/watchdog/rules", "watchdog_rule_upsert"],
+    ] as const;
+    for (const [method, pathname, operation] of watchdogRoutes) {
+      if (watchdogSource.includes(`"${pathname}"`) && watchdogSource.includes(`getOperation("${operation}")`)) {
+        routeOps.set(`${method} ${pathname}`, new Set([operation]));
+      }
+    }
+  }
   for (const [sourcePath, routes] of [
     ["./support-passport/access-http.ts", SUPPORT_PASSPORT_OWNER_HTTP_ROUTES],
     ["./support-passport/public-http.ts", SUPPORT_PASSPORT_PUBLIC_HTTP_ROUTES],

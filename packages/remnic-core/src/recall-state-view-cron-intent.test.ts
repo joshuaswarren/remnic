@@ -255,8 +255,8 @@ test("e2e negative: long cron prompt without intent stays unlabeled even with th
   }
 });
 
-test("e2e negative: long cron prompt with intent stays zero-diff without flags", async () => {
-  const { orchestrator, memoryDir } = await makeOrchestrator(CRON_E2E_CONFIG);
+test("e2e negative: long cron prompt with intent stays zero-diff when recallStateViews is false", async () => {
+  const { orchestrator, memoryDir } = await makeOrchestrator({ ...CRON_E2E_CONFIG, recallStateViews: false });
   try {
     await writePair(memoryDir);
     const out = await orchestrator.recall(LONG_CHANGE, CRON_KEY);

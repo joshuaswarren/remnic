@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import path from "node:path";
 
 import { DEFAULT_CONFIG, gateDirectConfigDaemonUrl, loadConfig, type LoadConfigOptions, type RemnicPiConfig } from "./config.js";
@@ -6,29 +6,26 @@ import {
   RemnicClient,
   RemnicHttpError,
   RemnicRequestAbortedError,
+  isDaemonUnreachableError,
   isTransientNetworkError,
   type McpTool,
-  type ObserveMessage,
-  type ObserveOptions,
   type RequestOptions,
 } from "./client.js";
 import { resolvePiAgentHome } from "./paths.js";
 import { newObserveOutbox } from "./observe-outbox-factory.js";
 import {
-  boundedReplayMessages,
   hashObservedMessage,
-  observedMessageDedupeKey,
   sessionKeyFromContext,
   summarizeMessages,
   textFromMessage,
-  toObserveMessage,
 } from "./messages.js";
 import { RecallTimeoutBreaker, isRecallTimeoutError } from "./recall-timeout-breaker.js";
 import { attachCodingContextSync, maybeSyncSessionCodingContext } from "./coding-context.js";
 import { createMcpRegistration } from "./mcp-registration.js";
 import { joinStartupProbe, runStartupProbeChain, settleWithinBudget, type DaemonHealthVerdict } from "./startup-probe.js";
 import type { PiSessionState } from "./session-state.js";
-import { classifyObserveFailure, ObserveOutbox } from "./outbox.js";
+import { observeMessagesForSession } from "./observe-session.js";
+import { ObserveOutbox } from "./outbox.js";
 import {
   emitRecallTimeoutTrip,
   RECALL_DISABLED_STATUS,
@@ -39,14 +36,13 @@ import {
 
 import {
   MAX_OBSERVED_HASHES,
+  collectUnobservedBranchMessages,
   drainObserveOutboxAtStartup,
-  liveReplayKey,
-  startObserveOutboxDrain,
-  rememberLiveObservedReplayKey,
   rememberObservedHash,
-  skipLiveObservedReplayMessages,
+  type RawObservation,
 } from "./observe-flow.js";
 export type { DaemonProbeResult } from "./status-label.js";
+export { isDaemonUnreachableError } from "./client.js";
 
 export type PiApi = {
   on(event: string, handler: (event: any, ctx: any) => unknown | Promise<unknown>): void;
@@ -277,7 +273,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
               }
             } catch (err) {
               if (recallTimeoutBreaker.isTripped()) return;
-              if (isDaemonUnreachableError(err)) client.markUnreachableIfGeneration(reachabilityGeneration, config.daemonCooldownMs);
+              if (err instanceof Error && isDaemonUnreachableError(err)) client.markUnreachableIfGeneration(reachabilityGeneration, config.daemonCooldownMs);
               session.notify(`Remnic recall unavailable: ${errorMessage(err)}`, "warning");
             }
           })();
@@ -308,7 +304,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
       const { state } = getSessionState(session.sessionKey, sessionStates);
       // Observe is a first-turn daemon call gated on isReachable(): join the in-flight probe first.
       await joinStartupProbe(state, config);
-      await observeMessagesForSession(session, client, [event.message], state.observedHashes, state.liveObservedReplayKeys, config, false, observeOutbox, state, recallTimeoutBreaker, sessionStates);
+      await observeMessagesForSession(session, client, [event.message], state.observedHashes, state.liveObservedReplayKeys, config, false, observeOutbox, state, recallTimeoutBreaker, sessionStates, state.liveObservedRawMessages);
     });
 
     pi.on("turn_end", async (event, ctx) => {
@@ -318,7 +314,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
       const messages = [event.message, ...(Array.isArray(event.toolResults) ? event.toolResults : [])];
       const { state } = getSessionState(session.sessionKey, sessionStates);
       await joinStartupProbe(state, config);
-      await observeMessagesForSession(session, client, messages, state.observedHashes, state.liveObservedReplayKeys, config, false, observeOutbox, state, recallTimeoutBreaker, sessionStates);
+      await observeMessagesForSession(session, client, messages, state.observedHashes, state.liveObservedReplayKeys, config, false, observeOutbox, state, recallTimeoutBreaker, sessionStates, state.liveObservedRawMessages);
     });
 
     pi.on("session_shutdown", async (_event, ctx) => {
@@ -326,10 +322,13 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
       if (!session) return;
       const { sessionKey, state } = getSessionState(session.sessionKey, sessionStates);
       if (config.observeEnabled) {
-        const branchMessages = branchMessagesWithEntryIdentity(session.branch);
-        const unobservedBranchMessages = skipLiveObservedReplayMessages(session.sessionKey, branchMessages, state.liveObservedReplayKeys);
+        const unobservedBranchMessages = await collectUnobservedBranchMessages(session.sessionKey, session.branch, {
+          enrich: messageWithEntryIdentity,
+          liveObservedReplayKeys: state.liveObservedReplayKeys,
+          liveObservedRawMessages: state.liveObservedRawMessages,
+        });
         if (unobservedBranchMessages.length > 0) {
-          await observeMessagesForSession(session, client, unobservedBranchMessages, state.observedHashes, undefined, config, true, observeOutbox, state, recallTimeoutBreaker, sessionStates);
+          await observeMessagesForSession(session, client, unobservedBranchMessages, state.observedHashes, state.liveObservedReplayKeys, config, true, observeOutbox, state, recallTimeoutBreaker, sessionStates);
         }
       }
       persistObservedState(pi, state.observedHashes);
@@ -778,6 +777,7 @@ function getSessionState(sessionKey: string, states: Map<string, PiSessionState>
     state = {
       observedHashes: new Set<string>(),
       liveObservedReplayKeys: new Map<string, number>(),
+      liveObservedRawMessages: new WeakMap<object, RawObservation>(),
       cachedContext: null,
       recallCompleted: false,
       startupProbe: null,
@@ -812,108 +812,6 @@ export async function observeMessages(
   const session = snapshotPiContext(ctx);
   if (!session) return;
   await observeMessagesForSession(session, client, rawMessages, observedHashes, liveObservedReplayKeys, config, false, outbox);
-}
-
-async function observeMessagesForSession(
-  session: PiContextSnapshot,
-  client: RemnicClient,
-  rawMessages: unknown[],
-  observedHashes: Set<string>,
-  liveObservedReplayKeys?: Map<string, number>,
-  config?: RemnicPiConfig,
-  forceAttempt = false,
-  outbox?: ObserveOutbox | null,
-  state?: PiSessionState,
-  recallTimeoutBreaker?: RecallTimeoutBreaker,
-  sessionStates?: Map<string, PiSessionState>,
-): Promise<void> {
-  const messages: ObserveMessage[] = [];
-  const messageHashes: Array<string | null> = [];
-  const pendingHashes = new Set<string>();
-  // Suppress only hashes a drain on THIS daemon would deliver — an entry bound
-  // to another destination never reaches this daemon and must not skip capture here (#3504 review).
-  const outboxPending = outbox ? await outbox.pendingHashes(config?.remnicDaemonUrl) : null;
-  for (const raw of rawMessages) {
-    const message = toObserveMessage(raw);
-    if (!message) continue;
-    const hash = observedMessageDedupeKey(message, session.sessionKey);
-    if (hash && (observedHashes.has(hash) || pendingHashes.has(hash))) continue;
-    // Already durably queued for replay — never re-send it live under a fresh
-    // (different) request identity, or the daemon would ingest it twice.
-    if (outboxPending?.has(hash ?? "")) continue;
-    if (hash) pendingHashes.add(hash);
-    messages.push(message);
-    messageHashes.push(hash);
-  }
-  if (messages.length === 0) return;
-  // Bound oversized raw bodies BEFORE the first send (#3381 item 11): the
-  // daemon dedupes on an idempotency key hashed over the exact body, so the
-  // live body, the persisted outbox entry and its later replay must stay
-  // identical or a lost-response replay ingests twice.
-  const sendMessages = boundedReplayMessages(messages, (message, level) => session.notify(message, level));
-  // Circuit breaker: when config is wired (the live Pi handlers always pass
-  // it), skip observe fast while the daemon is known-down so a dead host
-  // doesn't burn the full per-turn budget on every turn (#1626). Shutdown is
-  // the exception — it is the last chance to observe the branch before the
-  // session tears down, so force the attempt even mid-cooldown; a failure
-  // still trips the breaker normally (codex review).
-  if (config && !forceAttempt && !client.isReachable()) return;
-  // Live turn hooks are bounded by the per-turn budget to protect the host's
-  // ~30s handler window (#1626). Shutdown is teardown with no such constraint,
-  // so the forced replay uses the general request budget — otherwise a large
-  // unobserved branch would time out exactly when forceAttempt tried to save it
-  // (cursor review).
-  // One replay identity per logical observe: the live attempt, any retry of it and a
-  // later outbox replay all send the same key, so the daemon can dedupe a lost response.
-  const replayNonce = randomUUID();
-  const observeOptions: ObserveOptions = { replayNonce };
-  if (config) observeOptions.timeoutMs = forceAttempt ? config.requestTimeoutMs : config.turnRequestTimeoutMs;
-  try {
-    await client.observe(session.sessionKey, session.cwd, sendMessages, observeOptions);
-    if (config) client.markReachable();
-    if (state && config) refreshOfflineStatusLabel(session, state, config, recallTimeoutBreaker?.isTripped() ?? false);
-    for (const hash of pendingHashes) rememberObservedHash(observedHashes, hash);
-    if (liveObservedReplayKeys) {
-      for (const message of sendMessages) {
-        rememberLiveObservedReplayKey(liveObservedReplayKeys, liveReplayKey(message, session.sessionKey));
-      }
-    }
-    // Successful contact is the drain trigger: replay anything queued while the
-    // daemon was refusing work. It runs in the background with its own error
-    // handling, so it can neither delay this hook nor turn a delivered live turn
-    // into a failed (and re-queued) one.
-    if (outbox && config) {
-      const drain = startObserveOutboxDrain(session, client, config, outbox, observedHashes, liveObservedReplayKeys, forceAttempt === true, sessionStates && ((key) => sessionStates.get(key)));
-      // Shutdown is the last chance before teardown: wait for one bounded pass (it never rejects).
-      if (forceAttempt) await drain;
-    }
-  } catch (err) {
-    if (config && isDaemonUnreachableError(err)) client.markUnreachable(config.daemonCooldownMs);
-    const failureClass = outbox && config && err instanceof Error ? classifyObserveFailure(err) : "permanent";
-    if (failureClass === "permanent" && (!outbox || !config)) {
-      session.notify(`Remnic observe failed: ${errorMessage(err)}`, "warning");
-      return;
-    }
-    // Rejected captures and ambiguous failures stay durable until the cause is
-    // fixed or the daemon accepts the replay.
-    try {
-      await outbox?.enqueue(
-        { sessionKey: session.sessionKey, cwd: session.cwd, messages: sendMessages, messageHashes, replayNonce, principal: config?.principal, destination: config?.remnicDaemonUrl },
-        (message, level) => session.notify(message, level),
-      );
-    } catch (enqueueErr) {
-      // A lock timeout or write failure must not lose the turn silently.
-      session.notify(
-        `Remnic observe failed and could not be queued: ${errorMessage(enqueueErr)} (original error: ${errorMessage(err)})`,
-        "error",
-      );
-      return;
-    }
-    session.notify(
-      `Remnic observe deferred: ${messages.length} message(s) queued durably for retry — ${errorMessage(err)}`,
-      "warning",
-    );
-  }
 }
 
 export function buildCompactionSummary(preparation: any): string {
@@ -1007,7 +905,7 @@ async function probeDaemonHealth(
     // Startup just proved the daemon is unreachable, so trip the fast-skip
     // breaker — otherwise the first live hook spends the full turn budget on a
     // doomed request before the breaker would trip on its own.
-    return { result: "unreachable", breaker: isDaemonUnreachableError(err) ? "unreachable" : "none" };
+    return { result: "unreachable", breaker: err instanceof Error && isDaemonUnreachableError(err) ? "unreachable" : "none" };
   }
 }
 
@@ -1098,15 +996,6 @@ function safeBranch(ctx: any): any[] {
   }
 }
 
-function branchMessagesWithEntryIdentity(branch: any[]): unknown[] {
-  const messages: unknown[] = [];
-  for (const entry of branch) {
-    const message = messageWithEntryIdentity(entry);
-    if (message) messages.push(message);
-  }
-  return messages;
-}
-
 function messageWithEntryIdentity(entry: any): unknown | null {
   const message = entry?.message;
   if (!message || typeof message !== "object" || Array.isArray(message)) return message ?? null;
@@ -1134,23 +1023,6 @@ function trimContext(value: string, budget: number): string {
   if (value.length <= budget) return value;
   if (budget <= TRUNCATION_NOTICE.length) return TRUNCATION_NOTICE.slice(0, budget);
   return `${value.slice(0, budget - TRUNCATION_NOTICE.length)}${TRUNCATION_NOTICE}`;
-}
-
-export function isDaemonUnreachableError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (/Remnic request timed out/.test(err.message)) return true;
-  // Retry-budget exhaustion means transient failures ate the whole per-turn
-  // deadline inside requestWithRetry — the daemon is effectively unreachable
-  // for this turn, so trip the breaker and cool down instead of burning another
-  // full budget on the next hook (codex review). This error only arises from
-  // transient connection failures, never from a semantic HTTP response.
-  if (/Remnic request exceeded the \d+ms budget before retry/.test(err.message)) return true;
-  // Multi-chunk observe throws its own budget-exceeded message when the shared
-  // per-turn deadline is exhausted across chunks; that is also an effectively-
-  // unreachable condition for the turn, so trip the breaker and fast-skip
-  // subsequent turns instead of piling on more doomed chunked observes (cursor).
-  if (/Remnic observe exceeded the per-turn budget of \d+ms/.test(err.message)) return true;
-  return isTransientNetworkError(err);
 }
 
 function errorMessage(err: unknown): string {

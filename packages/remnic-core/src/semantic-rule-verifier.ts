@@ -1,7 +1,9 @@
 import { getCachedRuleMemories, setCachedRuleMemories } from "./memory-cache.js";
+import { readRuleMemoriesFast } from "./rule-memories-fast.js";
 import { StorageManager } from "./storage.js";
 import type { MemoryFile } from "./types.js";
 import { countRecallTokenOverlap, normalizeRecallTokens } from "./recall-tokenization.js";
+import { INSTANT_RULE_SOURCE } from "./correction/instant-rule-promoter.js";
 
 export type SemanticRuleVerificationStatus =
   | "verified"
@@ -111,6 +113,7 @@ export function compareVerifiedSemanticRuleResults(
   );
 }
 
+
 export async function searchVerifiedSemanticRules(options: {
   memoryDir: string;
   query: string;
@@ -120,6 +123,9 @@ export async function searchVerifiedSemanticRules(options: {
    *  so a named-namespace root (never registered in the per-dir default map)
    *  honors the owning daemon's config instead of the process-wide default. */
   hotMemoriesCacheEnabled?: boolean;
+  /** When true, return only instant behavioral rules promoted from live corrections/outcomes. */
+  instantOnly?: boolean;
+  includeInstantRules?: boolean;
 }): Promise<VerifiedSemanticRuleResult[]> {
   const queryTokens = new Set(normalizeRecallTokens(options.query, ["what", "which"]));
   if (queryTokens.size === 0 || options.maxResults <= 0) return [];
@@ -130,25 +136,61 @@ export async function searchVerifiedSemanticRules(options: {
   // creates/writeChunk bump only the corpus sentinel. Keying on memory-status
   // would let a peer process serve a stale rule set that omits newly created
   // rule memories.
-  const version = storage.getMemoryCorpusVersion();
-
-  // Use derived rule cache to avoid O(146K) iteration on every call — but honor
-  // the hotMemoriesCacheEnabled opt-out (Codex P2): when disabled, never read or
-  // retain the derived cache, always rebuild from a fresh scan.
-  const cacheEnabled = storage.isHotCacheEnabled();
-  const keyId = storage.hotCacheKeyId();
-  let cachedRules = cacheEnabled ? getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs()) : null;
-  if (!cachedRules) {
-    const allMems = await storage.readAllMemories();
-    cachedRules = setCachedRuleMemories(storage.dir, allMems, version, cacheEnabled, keyId);
+  const instantOnly = options.instantOnly === true;
+  let ruleMemories: readonly MemoryFile[];
+  let memoryById: ReadonlyMap<string, MemoryFile>;
+  if (instantOnly) {
+    ruleMemories = await readRuleMemoriesFast(storage);
+    memoryById = new Map();
+  } else {
+    const version = storage.getMemoryCorpusVersion();
+    const cacheEnabled = storage.isHotCacheEnabled();
+    const keyId = storage.hotCacheKeyId();
+    let cachedRules = cacheEnabled ? getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs()) : null;
+    if (!cachedRules) {
+      const allMems = await storage.readAllMemories();
+      cachedRules = setCachedRuleMemories(storage.dir, allMems, version, cacheEnabled, keyId);
+    }
+    ruleMemories = cachedRules.all;
+    memoryById = cachedRules.byId;
   }
-  const { all: ruleMemories, byId: memoryById } = cachedRules;
   const minEffectiveConfidence = options.minEffectiveConfidence ?? DEFAULT_MIN_EFFECTIVE_CONFIDENCE;
 
   const candidates: VerifiedSemanticRuleResult[] = [];
-  // ruleMemories is pre-filtered to category=rule and recall-hidden statuses.
+  const includeInstantRules = options.includeInstantRules !== false;
   for (const memory of ruleMemories) {
-    if (memory.frontmatter.source !== "semantic-rule-promotion") continue;
+    if (memory.frontmatter.status === "superseded") continue;
+    const isInstantRule = memory.frontmatter.source === INSTANT_RULE_SOURCE;
+    if (isInstantRule && !includeInstantRules) continue;
+    if (instantOnly && !isInstantRule) continue;
+    if (!isInstantRule && memory.frontmatter.source !== "semantic-rule-promotion") continue;
+
+    if (isInstantRule) {
+      const effectiveConfidence = Number.isFinite(memory.frontmatter.confidence)
+        ? Math.max(0, Math.min(1, memory.frontmatter.confidence))
+        : 0.9;
+      if (effectiveConfidence < minEffectiveConfidence) continue;
+      const { score: rawScore, matchedFields } = scoreVerifiedSemanticRuleCandidate(
+        memory,
+        undefined,
+        queryTokens,
+        effectiveConfidence,
+      );
+      const isStandingPinned = (memory.frontmatter.tags ?? []).includes("standing");
+      const score = rawScore > 0 ? rawScore + 2 : isStandingPinned ? effectiveConfidence : 0;
+      if (score <= 0) continue;
+      if (rawScore === 0 && isStandingPinned) matchedFields.add("standing");
+      candidates.push({
+        rule: memory,
+        score,
+        sourceMemoryId: memory.frontmatter.sourceMemoryId ?? memory.frontmatter.id,
+        verificationStatus: "verified",
+        effectiveConfidence,
+        matchedFields: [...matchedFields].sort(),
+      });
+      continue;
+    }
+
     const sourceMemoryId = memory.frontmatter.sourceMemoryId;
     if (!sourceMemoryId) continue;
 

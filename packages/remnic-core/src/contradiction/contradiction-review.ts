@@ -293,6 +293,7 @@ function writePairFile(filePath: string, pair: ContradictionPair): void {
   try {
     fs.writeFileSync(tmpPath, JSON.stringify(pair, null, 2), "utf-8");
     fs.renameSync(tmpPath, filePath);
+    bumpContradictionQueueGeneration(path.dirname(filePath));
   } catch (error) {
     try {
       fs.rmSync(tmpPath, { force: true });
@@ -448,6 +449,436 @@ export function readPair(memoryDir: string, pairId: string): ContradictionPair |
 /**
  * List pairs in the review queue, optionally filtered by verdict.
  */
+interface InFlightContradictionQueueScan {
+  generation: number;
+  rawPairs: ContradictionPair[];
+  listeners: Set<(pair: ContradictionPair) => void>;
+  completionListeners: Set<(pairs: ContradictionPair[]) => void>;
+  waiters: number;
+  abandoned: boolean;
+  settled: boolean;
+  result: ContradictionPair[];
+}
+
+const ASYNC_YIELD_BATCH_SIZE = 64;
+const inFlightContradictionQueueScans = new Map<string, InFlightContradictionQueueScan>();
+const contradictionQueueGenerations = new Map<string, number>();
+
+function getContradictionQueueGeneration(queueKey: string): number {
+  return contradictionQueueGenerations.get(queueKey) ?? 0;
+}
+
+function bumpContradictionQueueGeneration(queueDir: string): void {
+  const key = path.resolve(queueDir);
+  contradictionQueueGenerations.set(key, getContradictionQueueGeneration(key) + 1);
+}
+
+function waitForQueueScanSettlement(
+  scan: InFlightContradictionQueueScan,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (scan.settled) return Promise.resolve(true);
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const cleanup = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      scan.completionListeners.delete(onDone);
+    };
+    const onDone = () => {
+      cleanup();
+      resolve(true);
+    };
+    const onAbort = () => {
+      cleanup();
+      resolve(false);
+    };
+    scan.completionListeners.add(onDone);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function matchesContradictionListFilter(
+  pair: ContradictionPair,
+  filter: ContradictionFilter,
+  namespace?: string,
+  includeUnscopedForNamespace = false,
+): boolean {
+  if (
+    namespace &&
+    pair.namespace !== namespace &&
+    !(includeUnscopedForNamespace && pair.namespace === undefined)
+  ) {
+    return false;
+  }
+  if (filter === "unresolved") {
+    if (isTerminalResolution(pair.resolution)) return false;
+    if (isDeferralActive(pair)) return false;
+    if (pair.resolution === "both-valid") return false;
+    if (pair.verdict === "independent") return false;
+  } else if (filter !== "all" && pair.verdict !== filter) {
+    return false;
+  }
+  return true;
+}
+
+function insertBoundedTopPair(top: ContradictionPair[], pair: ContradictionPair, limit: number): void {
+  if (limit <= 0) return;
+  let pos = top.length;
+  while (pos > 0 && compareReviewPairs(pair, top[pos - 1]!) < 0) {
+    pos -= 1;
+  }
+  if (pos >= limit) return;
+  top.splice(pos, 0, pair);
+  if (top.length > limit) {
+    top.pop();
+  }
+}
+
+async function formatContradictionListResultAsync(
+  rawPairs: readonly ContradictionPair[],
+  filter: ContradictionFilter,
+  namespace: string | undefined,
+  includeUnscopedForNamespace: boolean,
+  limit: number,
+  startTime: number,
+  signal?: AbortSignal,
+): Promise<ContradictionListResult> {
+  const top: ContradictionPair[] = [];
+  let total = 0;
+  for (let i = 0; i < rawPairs.length; i += 1) {
+    if (i > 0 && i % ASYNC_YIELD_BATCH_SIZE === 0) {
+      await yieldToEventLoop();
+      if (signal?.aborted) {
+        return { pairs: top, total, durationMs: Date.now() - startTime };
+      }
+    }
+    const pair = rawPairs[i]!;
+    if (matchesContradictionListFilter(pair, filter, namespace, includeUnscopedForNamespace)) {
+      total += 1;
+      insertBoundedTopPair(top, pair, limit);
+    }
+  }
+  return { pairs: top, total, durationMs: Date.now() - startTime };
+}
+
+async function awaitContradictionQueueScan(
+  scan: InFlightContradictionQueueScan,
+  filter: ContradictionFilter,
+  namespace: string | undefined,
+  includeUnscopedForNamespace: boolean,
+  limit: number,
+  startTime: number,
+  signal?: AbortSignal,
+  onMatch?: (pair: ContradictionPair) => void,
+): Promise<ContradictionListResult> {
+  if (signal?.aborted) {
+    return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+  }
+  const seenPairIds = new Set<string>();
+  const emitIfMatch = (pair: ContradictionPair): void => {
+    if (!onMatch || signal?.aborted) return;
+    if (seenPairIds.has(pair.pairId)) return;
+    if (matchesContradictionListFilter(pair, filter, namespace, includeUnscopedForNamespace)) {
+      seenPairIds.add(pair.pairId);
+      onMatch(pair);
+    }
+  };
+
+  // Track active waiters synchronously so abandoning the last waiter stops the scan
+  // and releases rawPairs immediately instead of continuing an orphan full-queue read.
+  scan.waiters += 1;
+  let released = false;
+  const releaseWaiter = (aborted: boolean) => {
+    if (released) return;
+    released = true;
+    scan.waiters = Math.max(0, scan.waiters - 1);
+    if (aborted && scan.waiters === 0 && !scan.settled) {
+      scan.abandoned = true;
+      scan.rawPairs.length = 0;
+    }
+  };
+
+  // Register live listener before yielding during prefix replay so pairs discovered
+  // while replaying are never missed, deduplicated by pairId.
+  const matchListener = onMatch ? (pair: ContradictionPair) => emitIfMatch(pair) : null;
+  if (matchListener && !scan.settled) {
+    scan.listeners.add(matchListener);
+  }
+
+  let finalPairs: ContradictionPair[] | null = null;
+  try {
+    if (onMatch) {
+      const prefixLen = scan.rawPairs.length;
+      for (let i = 0; i < prefixLen; i += 1) {
+        if (i > 0 && i % ASYNC_YIELD_BATCH_SIZE === 0) {
+          await yieldToEventLoop();
+        }
+        if (signal?.aborted || scan.abandoned) {
+          releaseWaiter(true);
+          return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+        }
+        const pair = scan.rawPairs[i];
+        if (pair) emitIfMatch(pair);
+        // onMatch itself may abort the caller's signal on the final replayed pair.
+        if (signal?.aborted || scan.abandoned) {
+          releaseWaiter(true);
+          return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+        }
+      }
+    }
+
+    if (signal?.aborted || scan.abandoned) {
+      releaseWaiter(true);
+      return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+    }
+
+    if (scan.settled) {
+      releaseWaiter(false);
+      return formatContradictionListResultAsync(
+        scan.result,
+        filter,
+        namespace,
+        includeUnscopedForNamespace,
+        limit,
+        startTime,
+        signal,
+      );
+    }
+
+    finalPairs = await new Promise<ContradictionPair[] | null>((resolve) => {
+      const cleanup = (aborted: boolean) => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        scan.completionListeners.delete(onDone);
+        if (matchListener) scan.listeners.delete(matchListener);
+        releaseWaiter(aborted);
+      };
+      const onDone = (pairs: ContradictionPair[]) => {
+        cleanup(false);
+        resolve(pairs);
+      };
+      const onAbort = () => {
+        cleanup(true);
+        resolve(null);
+      };
+      if (signal?.aborted || scan.abandoned) {
+        cleanup(true);
+        resolve(null);
+        return;
+      }
+      if (scan.settled) {
+        cleanup(false);
+        resolve(scan.result);
+        return;
+      }
+      scan.completionListeners.add(onDone);
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  } finally {
+    if (matchListener) scan.listeners.delete(matchListener);
+    releaseWaiter(Boolean(signal?.aborted || scan.abandoned));
+  }
+
+  if (!finalPairs || signal?.aborted) {
+    if (onMatch) {
+      return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+    }
+    const pairs: ContradictionPair[] = [];
+    for (let i = 0; i < scan.rawPairs.length && pairs.length < limit; i += 1) {
+      const pair = scan.rawPairs[i]!;
+      if (matchesContradictionListFilter(pair, filter, namespace, includeUnscopedForNamespace)) {
+        pairs.push(pair);
+      }
+    }
+    return { pairs, total: pairs.length, durationMs: Date.now() - startTime };
+  }
+
+  return formatContradictionListResultAsync(
+    finalPairs,
+    filter,
+    namespace,
+    includeUnscopedForNamespace,
+    limit,
+    startTime,
+    signal,
+  );
+}
+
+export async function listPairsAsync(
+  memoryDir: string,
+  options?: {
+    filter?: ContradictionFilter;
+    namespace?: string;
+    includeUnscopedForNamespace?: boolean;
+    limit?: number;
+    signal?: AbortSignal;
+    onMatch?: (pair: ContradictionPair) => void;
+  },
+): Promise<ContradictionListResult> {
+  const startTime = Date.now();
+  const dir = reviewDir(memoryDir);
+  const queueKey = path.resolve(dir);
+  const {
+    filter = "all",
+    namespace,
+    includeUnscopedForNamespace = false,
+    limit = 50,
+    signal,
+    onMatch,
+  } = options ?? {};
+
+  if (signal?.aborted) {
+    return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+  }
+
+  // Strictly bound outstanding filesystem scans to at most one per review queue directory.
+  // If a queue mutation occurred after an in-flight scan started, do not share its stale
+  // snapshot; wait (abort-aware) for it to settle and then start a fresh scan.
+  while (true) {
+    const currentGen = getContradictionQueueGeneration(queueKey);
+    const existingScan = inFlightContradictionQueueScans.get(queueKey);
+    if (!existingScan) break;
+    if (!existingScan.abandoned && existingScan.generation === currentGen) {
+      return awaitContradictionQueueScan(
+        existingScan,
+        filter,
+        namespace,
+        includeUnscopedForNamespace,
+        limit,
+        startTime,
+        signal,
+        onMatch,
+      );
+    }
+    const settled = await waitForQueueScanSettlement(existingScan, signal);
+    if (!settled || signal?.aborted) {
+      return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+    }
+  }
+
+  const startGeneration = getContradictionQueueGeneration(queueKey);
+  const rawPairs: ContradictionPair[] = [];
+  const listeners = new Set<(pair: ContradictionPair) => void>();
+  const completionListeners = new Set<(pairs: ContradictionPair[]) => void>();
+  const scan: InFlightContradictionQueueScan = {
+    generation: startGeneration,
+    rawPairs,
+    listeners,
+    completionListeners,
+    waiters: 0,
+    abandoned: false,
+    settled: false,
+    result: rawPairs,
+  };
+  inFlightContradictionQueueScans.set(queueKey, scan);
+
+  const settleScan = (loaded: ContradictionPair[]) => {
+    scan.settled = true;
+    scan.result = loaded;
+    if (inFlightContradictionQueueScans.get(queueKey) === scan) {
+      inFlightContradictionQueueScans.delete(queueKey);
+    }
+    for (const listener of [...scan.completionListeners]) {
+      listener(loaded);
+    }
+    scan.completionListeners.clear();
+    scan.listeners.clear();
+  };
+
+  const scanPromise = (async (): Promise<ContradictionPair[]> => {
+    let realReviewDir: string;
+    let dirHandle: fs.Dir | null = null;
+    try {
+      const realMemoryDir = await fs.promises.realpath(memoryDir);
+      const expectedReviewDir = path.resolve(reviewDir(realMemoryDir));
+      const dirSt = await fs.promises.lstat(expectedReviewDir);
+      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return [];
+      realReviewDir = await fs.promises.realpath(expectedReviewDir);
+      if (realReviewDir !== expectedReviewDir) return [];
+      dirHandle = await fs.promises.opendir(realReviewDir);
+    } catch {
+      return [];
+    }
+    const reviewPrefix = realReviewDir.endsWith(path.sep) ? realReviewDir : `${realReviewDir}${path.sep}`;
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+    let seenEntries = 0;
+    try {
+      for await (const dirent of dirHandle) {
+        if (scan.abandoned) break;
+        seenEntries += 1;
+        if (seenEntries % ASYNC_YIELD_BATCH_SIZE === 0) {
+          await yieldToEventLoop();
+          if (scan.abandoned) break;
+        }
+        if (dirent.isSymbolicLink() || !dirent.isFile()) continue;
+        const entry = dirent.name;
+        if (!entry.endsWith(".json")) continue;
+        try {
+          const filePath = path.join(realReviewDir, entry);
+          if (!filePath.startsWith(reviewPrefix)) continue;
+          const fh = await fs.promises.open(filePath, openFlags);
+          let raw = "";
+          try {
+            const openedStat = await fh.stat();
+            if (!openedStat.isFile()) continue;
+            const realOpened = await fs.promises.realpath(filePath);
+            if (!realOpened.startsWith(reviewPrefix)) continue;
+            const verifiedStat = await fs.promises.lstat(realOpened);
+            if (
+              verifiedStat.isSymbolicLink() ||
+              !verifiedStat.isFile() ||
+              verifiedStat.dev !== openedStat.dev ||
+              verifiedStat.ino !== openedStat.ino
+            ) {
+              continue;
+            }
+            raw = await fh.readFile({ encoding: "utf-8" });
+          } finally {
+            await fh.close();
+          }
+          if (scan.abandoned) break;
+          if (!raw) continue;
+          const pair: ContradictionPair = JSON.parse(raw);
+          if (!pair || !Array.isArray(pair.memoryIds)) continue;
+          rawPairs.push(pair);
+          for (const listener of [...scan.listeners]) {
+            listener(pair);
+          }
+        } catch {
+          continue;
+        }
+      }
+    } catch {
+      // Best-effort streaming scan; keep pairs collected so far.
+    }
+    return rawPairs;
+  })();
+
+  void scanPromise.then(
+    (loaded) => settleScan(loaded),
+    () => settleScan([...scan.rawPairs]),
+  );
+
+  return awaitContradictionQueueScan(
+    scan,
+    filter,
+    namespace,
+    includeUnscopedForNamespace,
+    limit,
+    startTime,
+    signal,
+    onMatch,
+  );
+}
+
 export function listPairs(
   memoryDir: string,
   options?: {
@@ -568,6 +999,7 @@ export function migrateUnscopedPairsToNamespace(memoryDir: string, namespace: st
     }
   }
 
+  if (migrated > 0) bumpContradictionQueueGeneration(reviewDir(memoryDir));
   return migrated;
 }
 
