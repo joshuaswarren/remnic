@@ -9,7 +9,7 @@ import type { RecallRequest } from "./access-schema.js";
 import type { EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
 import { MEMORY_CONTEXT_UNAVAILABLE_NOTE } from "./recall-context-composition.js";
 import { tokenCapabilityStore } from "./access-token-capabilities.js";
-import { INTERACTIVE_RECALL_MS } from "./orchestration/recall-interactive.js";
+import { resolveInteractiveBudgetCeilingMs } from "./orchestration/recall-interactive.js";
 import { resolveRecallStateViewActive } from "./recall-state-view-admission.js";
 import { resolveClientDeadlineAtMs } from "./recall-qos.js";
 import type { ServerResponse } from "node:http";
@@ -56,11 +56,15 @@ export function buildRecallTransportEnvelope(
   );
   const interactiveRecall = !body.includeDebug && body.mode !== "graph_mode" && body.mode !== "no_recall"
     && !stateViewActive && body.topK !== 0;
-  // Interactive HTTP contract: hard 130 ms ceiling (docs/api.md). graph_mode, includeDebug,
+  // Interactive HTTP contract: ceiling = REMNIC_RECALL_QMD_MS + REMNIC_RECALL_LOCAL_READ_MS
+  // (650 ms default, floored at 130 ms; docs/api.md). graph_mode, includeDebug,
   // recallStateViews, or no_recall/topK=0 disable interactiveRecall and keep the client deadline.
   if (interactiveRecall) {
     const now = Date.now();
-    const ceiling = now + INTERACTIVE_RECALL_MS;
+    // The QMD budget must fit inside the interactive ceiling or the entry
+    // abort kills the very search the budget was raised for (#3843 live
+    // regression: real hybrid search takes 44-160 ms vs the old 30 ms).
+    const ceiling = now + resolveInteractiveBudgetCeilingMs();
     recallEnvelope.deadlineMs = Math.min(ceiling, resolveClientDeadlineAtMs(body.deadlineMs, now) ?? ceiling);
   }
   if (overlays.disclosure !== undefined) recallEnvelope.disclosure = overlays.disclosure;

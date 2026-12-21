@@ -23,8 +23,34 @@ import type { RecallSectionBuckets } from "./recall-section-coordinator.js";
 
 // Reserve time for authorization, hydration and the HTTP response inside the 150 ms target.
 export const INTERACTIVE_RECALL_MS = 130;
-const QMD_MS = 30;
-const LOCAL_READ_MS = 65;
+// Live QMD hybrid search on real indexes takes 44-160 ms (issue #3843 regression: 30 ms aborted
+// every live search). Defaults stay overridable per-deploy through config below.
+export const QMD_MS_DEFAULT = 400;
+export const LOCAL_READ_MS_DEFAULT = 250;
+const QMD_MS = readEnvMs("REMNIC_RECALL_QMD_MS") ?? QMD_MS_DEFAULT;
+const LOCAL_READ_MS = readEnvMs("REMNIC_RECALL_LOCAL_READ_MS") ?? LOCAL_READ_MS_DEFAULT;
+
+/**
+ * Live deadline budget for the interactive HTTP ceiling: the env-resolved
+ * QMD + local-read budgets, floored at the interactive reserve. Computed per
+ * call so deploy overrides raised above the defaults still fit inside the
+ * ceiling the envelope advertises.
+ */
+export function resolveInteractiveBudgetCeilingMs(): number {
+  const qmdMs = readEnvMs("REMNIC_RECALL_QMD_MS") ?? QMD_MS_DEFAULT;
+  const localReadMs = readEnvMs("REMNIC_RECALL_LOCAL_READ_MS") ?? LOCAL_READ_MS_DEFAULT;
+  return Math.max(INTERACTIVE_RECALL_MS, qmdMs + localReadMs);
+}
+
+function readEnvMs(name: string): number | undefined {
+  const raw = process.env[name];
+  if (!raw) return undefined;
+  const value = Number(raw);
+  // Node clamps setTimeout delays above 2^31 - 1 to 1 ms; reject them.
+  return Number.isInteger(value) && value > 0 && value <= 2_147_483_647
+    ? value
+    : undefined;
+}
 const MAX_LOCAL_CANDIDATES = 48;
 const QMD_REPROBE_COOLDOWN_MS = 60_000;
 
@@ -62,6 +88,12 @@ function projectedPaths(dir: string, terms: string[]): string[] {
   if (!db) return [];
   try {
     db.pragma("busy_timeout = 0");
+    // A projection built before the FTS migration has no recall_fts table; fall through to the
+    // non-FTS lexical window instead of failing the whole recall (live regression #3843).
+    const hasFts = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='recall_fts'")
+      .get();
+    if (!hasFts) return [];
     const search = db.prepare<[string, number], { path_rel: string }>(`
       SELECT m.path_rel FROM recall_fts f JOIN memory_current m ON m.rowid = f.rowid
       WHERE recall_fts MATCH ? AND m.path_valid = 1 AND m.private_record = 0 LIMIT ?

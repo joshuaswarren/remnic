@@ -167,7 +167,7 @@ field, and `remnic query --json` includes it in the serialized recall response.
 
 - `POST /v1/citations/observed` — record observed citation usage for attribution tracking (note: no `/engram/v1` prefix)
 
-`POST /engram/v1/recall` gives interactive retrieval 130 ms, including up to 30 ms for QMD.
+`POST /engram/v1/recall` gives interactive retrieval a 650 ms ceiling by default — the `REMNIC_RECALL_QMD_MS` (400 ms) + `REMNIC_RECALL_LOCAL_READ_MS` (250 ms) budgets, floored at 130 ms — so env overrides raise it. A shorter client deadline still wins.
 Local search runs in parallel. It uses FTS5 when available and reads a bounded window of files if the index is missing or locked.
 A cached hybrid result can supply a match without overlapping keywords.
 Interactive requests return the memory section without waiting for optional enrichment sections.

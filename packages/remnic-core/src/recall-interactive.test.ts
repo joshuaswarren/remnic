@@ -97,7 +97,7 @@ test("HTTP recall can serve a cached hybrid hit with no lexical overlap when QMD
   assert.equal(stale.cache, "miss");
   assert.deepEqual(stale.result.memoryIds, [id]);
   assert.ok(stale.result.sourcesUsed.includes("qmd_cache"));
-  assert.ok(stale.elapsed < 150, `cached hybrid fallback took ${stale.elapsed} ms`);
+  assert.ok(stale.elapsed < 500, `cached hybrid fallback took ${stale.elapsed} ms`);
 });
 
 test("a stale hybrid entry cannot hide a current local match when QMD stalls", async (t) => {
@@ -154,4 +154,49 @@ test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock 
   } finally {
     writer.close();
   }
+});
+
+// The whole point is a search slower than the old 30 ms abort: a real clock is
+// the system under test here, so a genuine 120 ms delay is deliberate (rule
+// exception: integration test exercising the real deadline path).
+test("a 120 ms QMD hybrid search succeeds under the live QMD budget", async (t) => {
+  const { id, orchestrator, recall } = await fixture(t);
+  orchestrator.config.qmdRecallCacheTtlMs = 0;
+  const memory = await orchestrator.storage.getMemoryById(id);
+  assert.ok(memory);
+  // Overlap-free query: local finds nothing, so the 120 ms QMD result is the
+  // deliverable once it lands inside the raised budget.
+  orchestrator.qmd.search = async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 120));
+    return [{ path: memory.path, docid: id, score: 1, snippet: memory.content }];
+  };
+  const { result } = await recall("xylophone nebula", undefined, undefined, 2);
+  assert.deepEqual(result.memoryIds, [id]);
+  assert.ok(result.sourcesUsed.includes("hot_qmd"));
+  assert.ok(!result.fallbackUsed, "a 120 ms QMD search must not degrade to fallback");
+});
+
+test("a legacy projection without recall_fts still returns real memories", async (t) => {
+  const { id, memoryDir, orchestrator, recall } = await fixture(t);
+  await rebuildMemoryProjection({ memoryDir, storage: orchestrator.storage, dryRun: false });
+  const projectionPath = getMemoryProjectionPath(memoryDir);
+  const writer = openBetterSqlite3(projectionPath);
+  try {
+    // Simulate a pre-migration production DB: no recall_fts at all (the
+    // external-content shadow tables go with it; no triggers exist on it).
+    writer.exec("DROP TABLE recall_fts");
+    writer.prepare("DELETE FROM meta WHERE key = 'recallFts'").run();
+  } finally {
+    writer.close();
+  }
+  orchestrator.qmd.isAvailable = () => false;
+  orchestrator.qmd.probe = async () => new Promise<never>(() => {});
+  const { result } = await recall("Citrine");
+  // The legacy DB must still answer with the real memory through the lexical
+  // window (never backend_unavailable); the projected-FTS label may or may not
+  // appear because the projection source stays lexical here.
+  assert.deepEqual(result.memoryIds, [id]);
+  assert.match(result.context, /8312/);
+  assert.ok(result.sourcesUsed.includes("local_lexical"));
+  assert.ok(!result.sourcesUsed.includes("local_fts5"), "no recall_fts table: no FTS source label");
 });

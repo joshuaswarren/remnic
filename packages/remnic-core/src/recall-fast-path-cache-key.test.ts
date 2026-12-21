@@ -11,6 +11,7 @@ import {
 import type { EngramAccessRecallResponse } from "./access-service.js";
 import { MEMORY_CONTEXT_UNAVAILABLE_NOTE } from "./recall-context-composition.js";
 import { buildRecallTransportEnvelope } from "./recall-fast-path.js";
+import { resolveInteractiveBudgetCeilingMs } from "./orchestration/recall-interactive.js";
 
 test("only interactive HTTP recall caps the deadline; explicit graph and debug calls keep theirs", () => {
   const body = { query: "launch port", deadlineMs: 4000 };
@@ -23,7 +24,7 @@ test("only interactive HTTP recall caps the deadline; explicit graph and debug c
   const before = Date.now();
   const { recallEnvelope, interactiveRecall } = buildRecallTransportEnvelope(body, undefined, overlays);
   assert.equal(interactiveRecall, true);
-  assert.ok(recallEnvelope.deadlineMs && recallEnvelope.deadlineMs >= before && recallEnvelope.deadlineMs <= Date.now() + 130);
+  assert.ok(recallEnvelope.deadlineMs && recallEnvelope.deadlineMs >= before && recallEnvelope.deadlineMs <= Date.now() + resolveInteractiveBudgetCeilingMs());
   const cutoff = before - 50;
   const expired = buildRecallTransportEnvelope({ ...body, deadlineMs: cutoff }, undefined, overlays);
   assert.equal(expired.recallEnvelope.deadlineMs, cutoff);
