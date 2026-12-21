@@ -84,11 +84,12 @@ test("an atomic same-size same-mtime replacement re-reads a warmed cache", async
 
     const statePath = join(memoryDir, "state", "access-idempotency.json");
     const before = readFileSync(statePath, "utf8");
-    // Exact mtime, not a floored second: the swap must keep mtime AND size
-    // identical so only dev/ino/ctime can explain the forced re-read. Pin to
-    // an integer millisecond — new Date() truncates fractions — and re-warm
-    // the cache so the loaded snapshot carries that pinned mtime.
-    const pinnedMtimeMs = Math.floor(statSync(statePath).mtimeMs);
+    // The swap must keep mtime AND size identical so only dev/ino/ctime can
+    // explain the forced re-read. Pin to a whole second: libuv converts
+    // utimesSync's Date to float64 seconds, so sub-second milliseconds can
+    // round to .999 on readback. Re-warm the cache so the loaded snapshot
+    // carries that pinned mtime.
+    const pinnedMtimeMs = Math.floor(statSync(statePath).mtimeMs / 1000) * 1000;
     const pinnedDate = new Date(pinnedMtimeMs);
     utimesSync(statePath, pinnedDate, pinnedDate);
     await store.get("k", "hash-a");
