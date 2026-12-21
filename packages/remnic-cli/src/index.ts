@@ -185,6 +185,7 @@ import {
   validateCapabilitiesForMint,
 } from "@remnic/core";
 import { PLUGIN_ID as REMNIC_OPENCLAW_PLUGIN_ID, resolveRemnicPluginEntry } from "@remnic/core/plugin-id.js";
+import { buildQmdIndexCheck } from "./doctor-qmd-index.js";
 import { runMeetingsBinaryCommand } from "./commands/meetings.js"; import { runTimelineBinaryCommand } from "./commands/timeline.js"; import { runWearablesBinaryCommand } from "./commands/wearables.js"; import { runLocationBinaryCommand } from "./commands/location.js"; import { runBackfillBinaryCommand } from "./commands/backfill.js";
 import { initCliLogger } from "./cli-logger.js";
 import { joinStartupSyncOrWarn } from "./startup-sync-join.js";
@@ -5960,6 +5961,11 @@ async function cmdDoctor(): Promise<void> {
     config: standaloneConfig,
   });
   if (nsPolicyCheck) checks.push(nsPolicyCheck);
+
+  // QMD index fragmentation + sessionless recall-latency probe (Joshua
+  // #15458/#15509): see doctor-qmd-index.ts.
+  const qmdIndexCheck = await buildQmdIndexCheck(standaloneConfig);
+  if (qmdIndexCheck) checks.push(qmdIndexCheck);
 
   // ── OpenClaw config checks ──────────────────────────────────────────────────
   const openclawConfigPath = resolveOpenclawConfigPath();

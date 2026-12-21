@@ -7,6 +7,7 @@ import { summarizeExtractionLiveness, type ExtractionBufferSource } from "./extr
 import { readAggregateExtractionWatermark } from "./orchestration/extraction-watermark.js";
 import type { OperatorDoctorCheck } from "./operator-doctor-types.js";
 import { buildQmdPatchedBuildCheck, probeQmdPatchedBuildSummary } from "./operator-qmd-patch.js";
+import { summarizeQmdIndexHealth } from "./operator-doctor-qmd-index.js";
 import {
   buildCaptureInstructions,
   removeManagedCaptureInstructions,
@@ -1215,6 +1216,13 @@ export async function runOperatorDoctor(options: OperatorDoctorOptions): Promise
     config.qmdPath,
   );
   if (qmdPatchCheck) checks.push(qmdPatchCheck);
+
+  checks.push(
+    await summarizeQmdIndexHealth({
+      enabled: resolveQmdCapabilities(config).qmd,
+      indexName: config.qmdIndexName,
+    }),
+  );
 
   const conversationIndex = await options.orchestrator.conversationIndexCoordinator.getHealth();
   checks.push({
