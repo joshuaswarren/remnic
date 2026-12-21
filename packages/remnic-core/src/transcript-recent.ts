@@ -153,7 +153,7 @@ export async function readNewestTranscriptEntries(
  * coverage from its hydration start; before that, a full `readRange` walk
  * over every transcript file (tens of thousands) is the 4-24s path this
  * replaces. This bounded fallback visits ONLY daily partitions whose date
- * overlaps `[start - 1d, end)` (the same one-day skew margin the rest of
+ * overlaps `[start - 1d, end + 1d]` (the same one-day skew margin the rest of
  * the transcript read uses), reads each file's tail with `readLinesSince`
  * (never the whole file), and stops once `maxFiles` files have been
  * visited. Files are visited newest-modified first so the budget is spent
@@ -176,7 +176,6 @@ export async function readBoundedRecentEntries(
   const minDate = new Date(start.getTime() - 86_400_000).toISOString().slice(0, 10);
   const maxDate = new Date(end.getTime() + 86_400_000).toISOString().slice(0, 10);
   const startMs = start.getTime();
-  const endMs = end.getTime();
   const dated: string[] = [];
   const undated: string[] = [];
   for (const f of allFiles) {
@@ -189,13 +188,18 @@ export async function readBoundedRecentEntries(
     // Dated files outside the window cannot hold a window entry (a file is
     // named for the date it was written on), so they are never visited.
   }
-  const stamped = await mapLimited([...dated, ...undated], async (f) => {
+  const stamp = async (f: string) => {
     const filePath = path.join(transcriptsDir, f);
     return { filePath, mtimeMs: await stat(filePath).then((s) => s.mtimeMs, () => -Infinity) };
-  });
-  // Newest-modified first: the budget goes to the most recent files.
-  stamped.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const visited = stamped.slice(0, maxFiles);
+  };
+  const stampedDated = await mapLimited(dated, stamp);
+  // Dated files first, newest-modified first: they are date-partitioned,
+  // so the budget goes to the most recent files first. Undated files are
+  // appended only after all dated files, and only if budget remains.
+  stampedDated.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const stampedUndated = await mapLimited(undated, stamp);
+  stampedUndated.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const visited = [...stampedDated, ...stampedUndated].slice(0, maxFiles);
   const results = await mapLimited(visited, async ({ filePath }) => {
     const lines = await readLinesSince(filePath, startMs - RECENT_SKEW_MS).catch(() => []);
     const found: TranscriptEntry[] = [];

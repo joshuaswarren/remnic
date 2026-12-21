@@ -38,3 +38,14 @@ test("worker plane defaults respect explicit false and non-boolean wearables sha
   const scalar = applyWorkerPlaneDefaults({ wearables: true });
   assert.equal(scalar.wearables, true, "non-object wearables pass through untouched");
 });
+
+test("worker plane defaults preserve explicit values verbatim, including truthy strings", () => {
+  // A truthy string is not `undefined`: the gate must not clobber it
+  // to false or hide it from parseConfig's validation.
+  const merged = applyWorkerPlaneDefaults({
+    qmdDaemonEnabled: "yes" as never,
+    wearables: { enabled: true, autoSyncEnabled: "yes" as never },
+  });
+  assert.equal(merged.qmdDaemonEnabled, "yes");
+  assert.equal(merged.wearables?.autoSyncEnabled, "yes");
+});

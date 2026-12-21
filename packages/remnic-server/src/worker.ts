@@ -40,10 +40,15 @@ export interface WorkerResult {
  */
 export function applyWorkerPlaneDefaults(merged: MergedRemnicRecord): MergedRemnicRecord {
   const next = { ...merged };
-  if (next.qmdDaemonEnabled !== true) next.qmdDaemonEnabled = false;
+  // Default off only when the operator left the field unset. Any explicit
+  // value (including a truthy string or an invalid type) is preserved so
+  // parseConfig reports it instead of this gate silently masking it.
+  if (next.qmdDaemonEnabled === undefined) next.qmdDaemonEnabled = false;
   const wearables = next.wearables;
   if (isPlainRecord(wearables)) {
-    if (wearables.autoSyncEnabled !== true) next.wearables = { ...wearables, autoSyncEnabled: false };
+    if (wearables.autoSyncEnabled === undefined) {
+      next.wearables = { ...wearables, autoSyncEnabled: false };
+    }
   } else if (wearables === undefined) {
     next.wearables = { autoSyncEnabled: false };
   }

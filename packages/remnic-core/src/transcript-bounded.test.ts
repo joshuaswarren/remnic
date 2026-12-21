@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -65,9 +65,20 @@ test("bounded read stops at the file budget, newest-modified first", async () =>
     // can come back, and the result stays timestamp-sorted.
     const got = await readBoundedRecentEntries(root, files, start, end, 2);
     assert.ok(got.length <= 2, `budget must cap visited files, got ${got.length}`);
-    assert.deepEqual(got.map((e) => e.turnId), [...got].map((e) => e.turnId));
     const stamps = got.map((e) => new Date(e.timestamp).getTime());
     assert.deepEqual(stamps, [...stamps].sort((a, b) => a - b));
+    // mtime ordering: give the files distinct mtimes and confirm the
+    // budget visits the newest-mtime file first (budget of 1 returns
+    // exactly that file's entry).
+    for (let i = 0; i < files.length; i += 1) {
+      await utimes(
+        path.join(root, files[i]),
+        new Date(now - (i + 1) * 60_000),
+        new Date(now - (i + 1) * 60_000),
+      );
+    }
+    const newest = await readBoundedRecentEntries(root, files, start, end, 1);
+    assert.deepEqual(newest.map((e) => e.turnId), ["t0"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
