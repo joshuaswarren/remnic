@@ -1,11 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
 
 import {
+  buildCompoundingRecallSection,
+  buildIrcPreferencesRecallSection,
   PREFERENCE_REFRESH_MS,
   readConsolidatedPreferences,
 } from "./compounding-recall-sections.js";
-import type { MemoryFile } from "../types.js";
+import type { RecallInternalDeps } from "./recall-internal-deps.js";
+import { recordCausalTrajectory } from "../causal-trajectory.js";
+import type { CompoundingEngine } from "../compounding/engine.js";
+import { parseConfig } from "../config.js";
+import { createRecallSectionMetricRecorder, type RecallSectionMetric } from "../recall-qos.js";
+import type { StorageManager } from "../storage.js";
+import type { MemoryFile, PluginConfig, RecallSectionConfig } from "../types.js";
 
 function memory(content: string): MemoryFile {
   // SAFETY: consolidatePreferences reads only path, content and these frontmatter fields.
@@ -226,4 +237,289 @@ test("a slow older read that finishes after a newer one reuses the newer entry i
   assert.equal(store.reads, 2, "the finishing older read must not run a third corpus read");
   assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
   assert.equal(store.reads, 2, "and the cache still holds the newer entry");
+});
+
+// ─── buildCompoundingRecallSection / buildIrcPreferencesRecallSection ────────
+
+interface SectionHarness {
+  deps: RecallInternalDeps;
+  metrics: RecallSectionMetric[];
+  record: ReturnType<typeof createRecallSectionMetricRecorder>;
+  engineCalls: Array<{ query: string; opts?: { maxPatterns?: number; maxRubrics?: number } }>;
+  enabledChecks: Array<[string, boolean | undefined]>;
+  numberLookups: Array<[string, keyof RecallSectionConfig]>;
+}
+
+function sectionHarness(options: {
+  config?: Partial<PluginConfig>;
+  engine?: boolean;
+  sectionEnabled?: boolean;
+  numbers?: Partial<Record<keyof RecallSectionConfig, number>>;
+  engineResult?: string | null;
+}): SectionHarness {
+  const metrics: RecallSectionMetric[] = [];
+  const inner = createRecallSectionMetricRecorder({ logger: { info() {}, debug() {} } });
+  const engineCalls: SectionHarness["engineCalls"] = [];
+  const enabledChecks: SectionHarness["enabledChecks"] = [];
+  const numberLookups: SectionHarness["numberLookups"] = [];
+  const fakeEngine: Pick<CompoundingEngine, "buildRecallSection"> = {
+    async buildRecallSection(query: string, opts?: { maxPatterns?: number; maxRubrics?: number }) {
+      engineCalls.push({ query, opts });
+      return options.engineResult === undefined ? "## Compounding\n- pattern" : options.engineResult;
+    },
+  };
+  const fakeDeps: Pick<
+    RecallInternalDeps,
+    "compounding" | "config" | "isRecallSectionEnabled" | "getRecallSectionNumber"
+  > = {
+    // SAFETY: the section builder only calls buildRecallSection on the engine.
+    compounding: options.engine === false ? undefined : (fakeEngine as CompoundingEngine),
+    config: { ...parseConfig({ memoryDir: "/synthetic/sections" }), ...options.config },
+    isRecallSectionEnabled(sectionId: string, defaultEnabled?: boolean) {
+      enabledChecks.push([sectionId, defaultEnabled]);
+      return options.sectionEnabled ?? true;
+    },
+    getRecallSectionNumber(sectionId: string, key: keyof RecallSectionConfig) {
+      numberLookups.push([sectionId, key]);
+      return options.numbers?.[key];
+    },
+  };
+  return {
+    // SAFETY: both section builders read only the four members fakeDeps defines.
+    deps: fakeDeps as RecallInternalDeps,
+    metrics,
+    record: (metric: RecallSectionMetric) => {
+      metrics.push(metric);
+      return inner(metric);
+    },
+    engineCalls,
+    enabledChecks,
+    numberLookups,
+  };
+}
+
+function preferenceMemory(content: string, category: "preference" | "correction", confidence = 0.8): MemoryFile {
+  const built = memory(content);
+  return { ...built, frontmatter: { ...built.frontmatter, category, confidence } };
+}
+
+function profileStorages(store: FakeStore): StorageManager[] {
+  const view: Pick<
+    StorageManager,
+    "dir" | "hotCacheKeyId" | "isHotCacheEnabled" | "getMemoryStatusVersion" | "readAllMemories"
+  > = store;
+  // SAFETY: readConsolidatedPreferences uses only these five members.
+  return [view as StorageManager];
+}
+
+test("compounding section is skipped without an engine, with compoundingInjectEnabled off, or with the section turned off", async () => {
+  const cases: Array<[string, Parameters<typeof sectionHarness>[0]]> = [
+    ["no engine", { engine: false, config: { compoundingInjectEnabled: true } }],
+    ["inject off", { config: { compoundingInjectEnabled: false } }],
+    ["section off", { config: { compoundingInjectEnabled: true }, sectionEnabled: false }],
+  ];
+  for (const [label, setup] of cases) {
+    const h = sectionHarness(setup);
+    const section = await buildCompoundingRecallSection({
+      deps: h.deps,
+      record: h.record,
+      retrievalQuery: "deploy the api",
+      deadlineMs: 250,
+    });
+    assert.equal(section, null, label);
+    assert.equal(h.engineCalls.length, 0, `${label}: the engine is not asked`);
+    assert.deepEqual(
+      h.metrics,
+      [{ section: "compounding", priority: "enrichment", durationMs: 0, deadlineMs: 250, source: "skip", success: true, timing: "skip" }],
+      label,
+    );
+  }
+});
+
+test("compounding section asks for the compounding section with default-on and skips the engine when both limits are 0", async () => {
+  const h = sectionHarness({
+    config: { compoundingInjectEnabled: true },
+    numbers: { maxPatterns: 0, maxRubrics: 0 },
+  });
+  const section = await buildCompoundingRecallSection({
+    deps: h.deps,
+    record: h.record,
+    retrievalQuery: "deploy the api",
+    deadlineMs: 250,
+  });
+  assert.equal(section, null);
+  assert.deepEqual(h.enabledChecks, [["compounding", true]]);
+  assert.deepEqual(h.numberLookups, [["compounding", "maxPatterns"], ["compounding", "maxRubrics"]]);
+  assert.equal(h.engineCalls.length, 0);
+  assert.equal(h.metrics.length, 1);
+  assert.equal(h.metrics[0].source, "skip");
+  assert.equal(h.metrics[0].timing, "skip(limit=0)");
+});
+
+test("compounding section passes the retrieval query with default limits 40/4 and returns the engine's section", async () => {
+  const h = sectionHarness({ config: { compoundingInjectEnabled: true } });
+  const section = await buildCompoundingRecallSection({
+    deps: h.deps,
+    record: h.record,
+    retrievalQuery: "deploy the api",
+    deadlineMs: 250,
+  });
+  assert.equal(section, "## Compounding\n- pattern");
+  assert.deepEqual(h.engineCalls, [{ query: "deploy the api", opts: { maxPatterns: 40, maxRubrics: 4 } }]);
+  assert.equal(h.metrics.length, 1);
+  const [metric] = h.metrics;
+  assert.equal(metric.section, "compounding");
+  assert.equal(metric.source, "fresh");
+  assert.equal(metric.success, true);
+  assert.equal(metric.deadlineMs, 250);
+  assert.equal(metric.timing, undefined);
+});
+
+test("compounding section forwards configured limits, and one zero limit still builds the section", async () => {
+  const h = sectionHarness({
+    config: { compoundingInjectEnabled: true },
+    numbers: { maxPatterns: 0, maxRubrics: 2 },
+    engineResult: null,
+  });
+  const section = await buildCompoundingRecallSection({
+    deps: h.deps,
+    record: h.record,
+    retrievalQuery: "rubric only",
+    deadlineMs: 100,
+  });
+  assert.equal(section, null, "the engine's null passes through");
+  assert.deepEqual(h.engineCalls, [{ query: "rubric only", opts: { maxPatterns: 0, maxRubrics: 2 } }]);
+  assert.equal(h.metrics[0].source, "fresh");
+});
+
+test("preferences section is skipped with IRC off or the section turned off, without reading the profile stores", async () => {
+  const cases: Array<[string, Parameters<typeof sectionHarness>[0]]> = [
+    ["irc off", { config: { ircEnabled: false } }],
+    ["section off", { config: { ircEnabled: true }, sectionEnabled: false }],
+  ];
+  for (const [label, setup] of cases) {
+    const store = fakeStore(`/irc-skip-${label}`, [preferenceMemory("The user likes React for dashboards.", "preference")]);
+    const h = sectionHarness(setup);
+    const section = await buildIrcPreferencesRecallSection({
+      deps: h.deps,
+      record: h.record,
+      retrievalQuery: "React dashboards",
+      deadlineMs: 300,
+      profileStorages: profileStorages(store),
+    });
+    assert.equal(section, null, label);
+    assert.equal(store.reads, 0, `${label}: no corpus read`);
+    assert.deepEqual(
+      h.metrics,
+      [{ section: "preferences", priority: "enrichment", durationMs: 0, deadlineMs: 300, source: "skip", success: true, timing: "skip" }],
+      label,
+    );
+  }
+});
+
+test("preferences section renders the preferences that match the query from the profile stores", async () => {
+  const store = fakeStore("/irc-query", [
+    preferenceMemory("The user likes React for dashboards.", "preference"),
+    preferenceMemory("The user prefers tabs in Go code.", "preference"),
+  ]);
+  const h = sectionHarness({ config: { ircEnabled: true, cmcBehaviorLearningEnabled: false } });
+  const section = await buildIrcPreferencesRecallSection({
+    deps: h.deps,
+    record: h.record,
+    retrievalQuery: "React dashboards",
+    deadlineMs: 300,
+    profileStorages: profileStorages(store),
+  });
+  assert.ok(section, "a section is built");
+  assert.match(section, /## User Preferences \(Consolidated\)/);
+  assert.match(section, /React for dashboards/);
+  assert.doesNotMatch(section, /Go code/, "a preference that does not match the query is left out");
+  assert.deepEqual(h.enabledChecks, [["preferences", true]]);
+  assert.equal(store.reads, 1);
+  assert.equal(h.metrics.length, 1);
+  assert.equal(h.metrics[0].section, "preferences");
+  assert.equal(h.metrics[0].source, "fresh");
+});
+
+test("preferences section applies ircMinConfidence and ircIncludeCorrections to the corpus", async () => {
+  const corpus = [
+    preferenceMemory("The user likes React for dashboards.", "preference", 0.5),
+    preferenceMemory("Use pnpm, not npm, in the dashboards repo.", "correction", 0.9),
+  ];
+  const strict = sectionHarness({
+    config: { ircEnabled: true, cmcBehaviorLearningEnabled: false, ircMinConfidence: 0.6, ircIncludeCorrections: false },
+  });
+  const strictSection = await buildIrcPreferencesRecallSection({
+    deps: strict.deps,
+    record: strict.record,
+    retrievalQuery: "dashboards",
+    deadlineMs: 300,
+    profileStorages: profileStorages(fakeStore("/irc-strict", corpus)),
+  });
+  assert.equal(strictSection, null, "the low-confidence preference and the correction are both filtered out");
+
+  const loose = sectionHarness({
+    config: { ircEnabled: true, cmcBehaviorLearningEnabled: false, ircMinConfidence: 0.3, ircIncludeCorrections: true },
+  });
+  const looseSection = await buildIrcPreferencesRecallSection({
+    deps: loose.deps,
+    record: loose.record,
+    retrievalQuery: "dashboards",
+    deadlineMs: 300,
+    profileStorages: profileStorages(fakeStore("/irc-loose", corpus)),
+  });
+  assert.ok(looseSection);
+  assert.match(looseSection, /React for dashboards/);
+  assert.match(looseSection, /pnpm/);
+});
+
+test("preferences section adds causal behavior preferences only when cmcBehaviorLearning is on", async (t) => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-irc-behavior-"));
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  for (let i = 0; i < 4; i++) {
+    await recordCausalTrajectory({
+      memoryDir,
+      record: {
+        schemaVersion: 1,
+        trajectoryId: `traj-irc-${i}`,
+        recordedAt: new Date(Date.now() - i * 86_400_000).toISOString(),
+        sessionKey: `session-${i}`,
+        goal: "Fix authentication error handling",
+        actionSummary: "Patched login handler",
+        observationSummary: "Tests pass",
+        outcomeKind: "success",
+        outcomeSummary: "Auth fixed",
+      },
+    });
+  }
+  const behavior = {
+    ircEnabled: true,
+    memoryDir,
+    causalTrajectoryStoreDir: "",
+    cmcBehaviorMinFrequency: 3,
+    cmcBehaviorMinSessions: 2,
+    cmcBehaviorConfidenceThreshold: 0.6,
+  };
+
+  const off = sectionHarness({ config: { ...behavior, cmcBehaviorLearningEnabled: false } });
+  const offSection = await buildIrcPreferencesRecallSection({
+    deps: off.deps,
+    record: off.record,
+    retrievalQuery: "authentication error handling",
+    deadlineMs: 300,
+    profileStorages: profileStorages(fakeStore(`${memoryDir}/off`, [])),
+  });
+  assert.equal(offSection, null, "no corpus preferences and no behavior learning means no section");
+
+  const on = sectionHarness({ config: { ...behavior, cmcBehaviorLearningEnabled: true } });
+  const onSection = await buildIrcPreferencesRecallSection({
+    deps: on.deps,
+    record: on.record,
+    retrievalQuery: "authentication error handling",
+    deadlineMs: 300,
+    profileStorages: profileStorages(fakeStore(`${memoryDir}/on`, [])),
+  });
+  assert.ok(onSection, "the trajectory store yields a behavior preference");
+  assert.match(onSection, /frequently works on/);
+  assert.match(onSection, /Fix authentication error handling/i);
 });
