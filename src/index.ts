@@ -777,8 +777,11 @@ function loadRawConfigFromFile(): Record<string, unknown> | undefined {
 }
 
 /**
- * Read the plugin hooks policy from both the API config and the file-backed
- * config, since the gateway may not pass the full config to the plugin.
+ * Read the plugin hooks policy from the gateway-supplied config snapshot,
+ * falling back to the file-backed config only when the gateway passes no
+ * Remnic entry at all (#3612/#3613) — the same gate register()'s config path
+ * uses, so a gateway-managed entry is never shadowed by a locally-authored
+ * openclaw.json the gateway may not even have loaded.
  */
 function readPluginHooksPolicy(
   apiConfig: unknown,
@@ -789,7 +792,9 @@ function readPluginHooksPolicy(
   const apiEntry = resolveRemnicOpenClawPluginEntry(apiConfig, pluginId);
   const fromApi = apiEntry?.["hooks"] as Record<string, unknown> | undefined;
   if (fromApi && typeof fromApi === "object") return fromApi;
-  // Fall back to file-backed config
+  // File fallback ONLY when the gateway supplied no entry — never when the
+  // gateway's own entry simply omits `hooks`.
+  if (apiEntry !== undefined) return undefined;
   return loadPluginEntryFromFile(pluginId)?.["hooks"] as
     | Record<string, unknown>
     | undefined;
