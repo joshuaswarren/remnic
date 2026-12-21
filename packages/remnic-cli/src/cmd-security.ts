@@ -63,25 +63,37 @@ export async function cmdSecurity(rest: string[]): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  // `--ids=connector-row` and `--ids connector-row` parse alike: split each `--flag=value`
-  // token so the operand checks see the two-token form.
+  // Only the value-carrying flags accept `--flag=value` (`--ids=connector-row` parses as
+  // `--ids connector-row`). Boolean switches must be bare: splitting `--write=false` into
+  // `["--write", "false"]` would enable writes while validation ignored the "false" operand.
   const args = rest.slice(1).flatMap((token) => {
-    if (!token.startsWith("--")) return [token];
+    if (!token.startsWith("--ids=") && !token.startsWith("--since=")) return [token];
     const equalsAt = token.indexOf("=");
-    return equalsAt <= 2 ? [token] : [token.slice(0, equalsAt), token.slice(equalsAt + 1)];
+    return [token.slice(0, equalsAt), token.slice(equalsAt + 1)];
   });
   const json = args.includes("--json");
-  // Without this, `--ids=connector-row` slipped past `flagIndexes`, left `ids` undefined
-  // and healed every quarantined row; a typo'd option is rejected the same way.
   const allowedOptions: readonly string[] =
     action === "audit-memory" ? ["--since", "--quarantine", "--json"]
     : action === "quarantine-untrusted" ? ["--write", "--include-unknown", "--json"]
     : ["--write", "--ids", "--json"];
-  const unknownOption = args.find(
-    (token) => token.startsWith("--") && !allowedOptions.includes(token),
-  );
-  if (unknownOption !== undefined) {
-    console.error(`Unknown option for ${action}: ${unknownOption}`);
+  // Walk the whole sequence: every token must be a known option or the operand consumed
+  // by `--ids`/`--since`. Without this, `heal-untrusted-quarantine -i connector-row
+  // --write` dropped both unrecognized tokens, left `ids` undefined and healed every row.
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index];
+    if (token.startsWith("-")) {
+      if (!allowedOptions.includes(token)) {
+        console.error(`Unknown option for ${action}: ${token}`);
+        process.exitCode = 1;
+        return;
+      }
+      const takesOperand = token === "--ids" || token === "--since";
+      if (takesOperand && args[index + 1] !== undefined && !args[index + 1].startsWith("-")) {
+        index += 1;
+      }
+      continue;
+    }
+    console.error(`Unexpected argument for ${action}: ${token}`);
     process.exitCode = 1;
     return;
   }
