@@ -936,6 +936,16 @@ export class MemoryReadStore {
       }
     }
 
+    // Post-TTL stale-serve from the index: write-through deletes the
+    // legacy questionsCache entry, so an aged index must not fall
+    // through to the blocking cold scan — serve it while a fresh
+    // single-flight scan repopulates, bounded by the same stale-serve
+    // max age as the legacy cache.
+    if (index && Date.now() - index.loadedAtMs < QUESTIONS_STALE_SERVE_MAX_MS) {
+      void this.questionsRefresh(cacheKey).catch(() => {});
+      return filter(index.sorted);
+    }
+
     const cached = cls.questionsCache.get(cacheKey);
     if (cached && Date.now() - cached.loadedAt < cls.QUESTIONS_CACHE_TTL_MS) {
       // Check dir mtime for cross-process invalidation — if another process
@@ -1009,20 +1019,30 @@ export class MemoryReadStore {
     if (inflight) return inflight;
     const scanStartMs = Date.now();
     const generation = questionsRefreshGenerations.get(cacheKey) ?? 0;
-    const scan = this.scanQuestions()
-      .then(async (sorted) => {
+    // Capture the directory mtime BEFORE the scan starts: a write landing
+    // mid-scan advances dirStat.mtimeMs past the fence, so the next read
+    // notices the stale index instead of serving a set the write never
+    // landed in. Stat after the scan would mask that write behind a
+    // post-scan mtime stamped into the index.
+    const preScanStat = stat(this.deps.questionsDir).catch(() => null);
+    const scan = Promise.all([this.scanQuestions(), preScanStat])
+      .then(([sorted, dirStat]) => {
         // loadedAt is the scan START, not completion: a question written or
         // resolved while the scan ran bumps the directory mtime past it, so
         // the next read notices the stale entry instead of serving a set the
         // write never landed in. A generation bump means the cache was
         // invalidated mid-scan — drop this pre-write snapshot entirely.
+        // No await inside this publish block: the generation check and
+        // the index write are atomic, so a write-through during the
+        // scan (which bumps the generation) cannot be overwritten by
+        // this pre-write snapshot.
         if ((questionsRefreshGenerations.get(cacheKey) ?? 0) === generation) {
           this.deps.storageManagerClass.questionsCache.set(cacheKey, { questions: sorted, loadedAt: scanStartMs });
           // Warm the in-memory index from this scan so later reads skip the
-          // directory walk; the dir mtime captured here is the fence the
-          // hot path re-checks. If the dir vanished, keep the last index.
-          try {
-            const dirStat = await stat(this.deps.questionsDir);
+          // directory walk; the pre-scan dir mtime is the fence the hot
+          // path re-checks. If the dir vanished before the scan, keep the
+          // last index.
+          if (dirStat !== null) {
             const records = new Map<string, QuestionRecord>();
             for (const record of sorted) records.set(path.basename(record.filePath), record);
             openQuestionsIndexes.set(cacheKey, {
@@ -1031,8 +1051,6 @@ export class MemoryReadStore {
               dirMtimeMs: dirStat.mtimeMs,
               loadedAtMs: Date.now(),
             });
-          } catch {
-            // Directory vanished mid-scan; the next read re-scans.
           }
         }
         return sorted;

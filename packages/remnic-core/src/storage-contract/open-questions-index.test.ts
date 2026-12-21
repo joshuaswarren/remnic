@@ -119,3 +119,70 @@ test("archived files never reach the index", async () => {
     await cleanup();
   }
 });
+
+test("aged index serves stale-while-revalidate instead of a blocking cold scan", async () => {
+  const { storage, cleanup } = await makeStorage();
+  try {
+    const questionsDir = path.join(storage.dir, "questions");
+    await seedQuestions(questionsDir, 12);
+
+    // Warm the index with one cold scan.
+    const first = await storage.readQuestions();
+    assert.equal(first.length, 12);
+
+    // Age the index beyond the TTL but inside the stale-serve bound:
+    // backdating the directory mtime puts the hot-path stat ahead of
+    // the index fence. The next read must serve the stale index while
+    // a fresh scan repopulates, not block on a cold scan.
+    const aged = new Date(Date.now() - 2 * 60_000);
+    await utimes(questionsDir, aged, aged);
+    await writeFile(path.join(questionsDir, "q-late.md"), questionFileBody("q-late", 8));
+    const t0 = performance.now();
+    const stale = await storage.readQuestions();
+    const ms = performance.now() - t0;
+    assert.equal(stale.length, 12, "stale-serve returns the aged index, not a blocking scan");
+    assert.ok(ms < SERVE_BUDGET_MS, `stale-serve took ${ms.toFixed(1)}ms`);
+
+    let after = await storage.readQuestions();
+    for (let i = 0; i < 200 && !after.some((q) => q.id === "q-late"); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      after = await storage.readQuestions();
+    }
+    assert.ok(after.some((q) => q.id === "q-late"), "external write surfaces after refresh");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("write-through then aged index still serves stale (no 4s cold scan)", async () => {
+  const { storage, cleanup } = await makeStorage();
+  try {
+    const questionsDir = path.join(storage.dir, "questions");
+    await seedQuestions(questionsDir, 8);
+
+    await storage.readQuestions(); // warm the index
+    await storage.writeQuestion("Post-TTL write", "ctx", 6);
+
+    // Age the index beyond the TTL but inside the stale-serve bound:
+    // the read must serve the (write-through-updated) index and refresh
+    // in the background, not block on a full cold scan.
+    const now = new Date(Date.now() - 2 * 60_000);
+    await utimes(questionsDir, now, now);
+    const t0 = performance.now();
+    const served = await storage.readQuestions();
+    const ms = performance.now() - t0;
+    assert.ok(served.length >= 9, "aged index still serves its records");
+    assert.ok(ms < SERVE_BUDGET_MS, `stale-serve after write-through took ${ms.toFixed(1)}ms`);
+    assert.ok(served.some((q) => q.question === "Post-TTL write"), "write-through record is present");
+    // The write-through record must survive the background refresh
+    // (generation-checked publish must not resurrect a pre-write snapshot).
+    let settled = await storage.readQuestions();
+    for (let i = 0; i < 200 && !settled.some((q) => q.question === "Post-TTL write"); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      settled = await storage.readQuestions();
+    }
+    assert.ok(settled.some((q) => q.question === "Post-TTL write"), "write-through record survives refresh");
+  } finally {
+    await cleanup();
+  }
+});
