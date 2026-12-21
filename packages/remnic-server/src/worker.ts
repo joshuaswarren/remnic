@@ -15,9 +15,12 @@
 
 import { parseConfig, Orchestrator, initLogger, log, getCodexSubscriptionRunnerForOwner, beginCodexSubscriptionShutdown } from "@remnic/core";
 import { probeBetterSqlite3Driver } from "@remnic/core/runtime/better-sqlite";
-import { mergeRemnicConfigForServer, resolveEffectiveServerRuntimeConfig } from "./index.js";
+import { isPlainRecord, mergeRemnicConfigForServer, resolveEffectiveServerRuntimeConfig } from "./index.js";
 import { shutdownBacklogDrain, startBacklogScheduler } from "./backlog-drain-lifecycle.js";
 import type { BacklogScheduler } from "@remnic/core/orchestration/backlog-scheduler.js";
+
+/** The raw file+env record `mergeRemnicConfigForServer` hands to parseConfig. */
+type MergedRemnicRecord = ReturnType<typeof mergeRemnicConfigForServer>;
 
 export interface WorkerResult {
   stop(): Promise<void>;
@@ -35,13 +38,12 @@ export interface WorkerResult {
  * or falsy value forces the plane default off. `merged` is the raw
  * file+env record before parseConfig applies its own defaults.
  */
-export function applyWorkerPlaneDefaults(merged: Record<string, unknown>): Record<string, unknown> {
+export function applyWorkerPlaneDefaults(merged: MergedRemnicRecord): MergedRemnicRecord {
   const next = { ...merged };
   if (next.qmdDaemonEnabled !== true) next.qmdDaemonEnabled = false;
   const wearables = next.wearables;
-  if (wearables !== null && typeof wearables === "object" && !Array.isArray(wearables)) {
-    const w = wearables as Record<string, unknown>;
-    if (w.autoSyncEnabled !== true) next.wearables = { ...w, autoSyncEnabled: false };
+  if (isPlainRecord(wearables)) {
+    if (wearables.autoSyncEnabled !== true) next.wearables = { ...wearables, autoSyncEnabled: false };
   } else if (wearables === undefined) {
     next.wearables = { autoSyncEnabled: false };
   }
