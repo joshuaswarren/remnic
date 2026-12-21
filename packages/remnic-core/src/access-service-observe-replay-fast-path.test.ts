@@ -169,3 +169,24 @@ test("a different key is never served from another key's fast entry", async () =
     rmSync(memoryDir, { recursive: true, force: true });
   }
 });
+test("churn evicts the least-recently-used key, not the one still replaying", async () => {
+  try {
+    resetObserveReplayFastPathForTests();
+    // SAFETY: the dummy responses are never read — this test only checks
+    // eviction order, so the assertion just types the placeholder literal.
+    observeReplayFastPathSeed("hot", "hash-hot", { accepted: 0 } as EngramAccessObserveResponse);
+    for (let i = 0; i < 511; i += 1) {
+      // SAFETY: as above — placeholder responses, eviction order only.
+      observeReplayFastPathSeed(`cold-${i}`, `hash-${i}`, { accepted: 0 } as EngramAccessObserveResponse);
+    }
+    // The hot key replays once, which makes it the most recent entry.
+    assert.equal(observeReplayFastPathHas("hot", "hash-hot"), true);
+    // SAFETY: as above — placeholder response, eviction order only.
+    observeReplayFastPathSeed("newest", "hash-newest", { accepted: 0 } as EngramAccessObserveResponse);
+
+    assert.ok(observeReplayFastPathEntry("hot"), "the key that just replayed survived the churn");
+    assert.equal(observeReplayFastPathEntry("cold-0"), undefined, "the least-recently-used key was evicted");
+  } finally {
+    resetObserveReplayFastPathForTests();
+  }
+});
