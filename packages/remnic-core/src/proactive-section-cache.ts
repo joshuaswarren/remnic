@@ -134,7 +134,13 @@ export async function serveProactiveSignalsSection(
   if (!options.enabled) return null;
   if (options.asOfMs !== undefined) return null;
   const clock = options.now ?? Date.now;
-  const ttlMs = options.swrTtlMs ?? DEFAULT_PROACTIVE_SECTION_CACHE_TTL_MS;
+  // A caller-supplied swrTtlMs above the stale-serve bound must not widen
+  // the bound: the fresh-hit check below runs before the stale check, so
+  // an unclamped TTL would serve entries older than the maximum age.
+  const ttlMs = Math.min(
+    options.swrTtlMs ?? DEFAULT_PROACTIVE_SECTION_CACHE_TTL_MS,
+    PROACTIVE_SECTION_STALE_SERVE_MAX_MS,
+  );
   // A contributing store that disabled its hot cache also disables the
   // section cache: `enabled=false` is a compatibility guarantee, not a hint.
   const cacheOptOut = options.memoryDirSources?.some((s) => s.hotCacheEnabled === false) === true;

@@ -665,7 +665,14 @@ export async function readRecentCommitmentsFromDir(
           if (!(err instanceof Error && hasEnoentErrorCode(err))) hadIoError = true;
           mem = null;
         }
-        if (!mem) return;
+        if (!mem) {
+          // A null read of a file that passed lstat as a regular file is a
+          // transient read failure, not a legitimate skip: the file may
+          // hold a commitment. Mark the scan degraded so a partial result
+          // is never cached as settled.
+          hadIoError = true;
+          return;
+        }
         if (mem.frontmatter.category !== "commitment") return;
         const status = (mem.frontmatter.status ?? "").toLowerCase();
         if (status && status !== "active") return;

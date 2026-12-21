@@ -425,6 +425,45 @@ test("maybeBuildProactiveSignalsSection preserves loaded commitments when readQu
   }
 });
 
+test("a swrTtlMs above the 10-minute stale bound cannot serve an over-age entry", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-swr-ttlcap-"));
+  try {
+    const cfg = parseConfig({ creationMemoryEnabled: true, commitmentLedgerEnabled: true });
+    const nowIso = new Date().toISOString();
+    let t = Date.now();
+    let questionReads = 0;
+    const options = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "swr-ttlcap",
+      // 20-minute TTL: without clamping, the fresh-hit check would serve
+      // an 11-minute-old entry instead of paying a fresh bounded build.
+      swrTtlMs: 20 * 60_000,
+      now: () => t,
+      readQuestions: async () => {
+        questionReads += 1;
+        return [{ id: "q-ttlcap", question: `open question ${questionReads}`, priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    };
+
+    const first = await maybeBuildProactiveSignalsSection(options);
+    assert.equal(questionReads, 1);
+
+    t += 11 * 60_000;
+    const second = await maybeBuildProactiveSignalsSection(options);
+    assert.equal(questionReads, 2, "over-age entry must pay a fresh bounded build, not serve from cache");
+    assert.ok(second && second.includes("open question 2"));
+    assert.notEqual(second, first);
+  } finally {
+    invalidateProactiveSignalsSectionCache();
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("maybeBuildProactiveSignalsSection preserves contradiction pairs already found before sub-deadline stall", async () => {
   clearProactiveCommitmentsCacheForTest();
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-partial-contra-"));
@@ -1567,6 +1606,54 @@ test("readRecentCommitmentsFromDir marks degraded flights so joiners surface the
   }
 });
 
+test("readRecentCommitmentsFromDir marks degraded when readMemoryByPath returns null for a regular file", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-null-read-"));
+  try {
+    const commitDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(commitDir, { recursive: true });
+    await writeFile(path.join(commitDir, "a-good.md"), "---\nid: c-a\ncategory: commitment\nstatus: active\n---\nGood commitment\n", "utf8");
+    await writeFile(path.join(commitDir, "z-null.md"), "---\nid: c-z\ncategory: commitment\nstatus: active\n---\nUnreadable commitment\n", "utf8");
+
+    const baseMemory = (fp: string): MemoryFile => ({
+      path: fp,
+      content: "Good commitment",
+      frontmatter: {
+        id: "c-a",
+        category: "commitment",
+        created: "2026-12-19T12:00:00.000Z",
+        updated: "2026-12-19T12:00:00.000Z",
+        source: "extraction",
+        confidence: 0.9,
+        confidenceTier: "explicit",
+        tags: [],
+        status: "active",
+      },
+    });
+    // A null read of a regular file is a transient failure (parse error,
+    // transient fs error swallowed by the store), not a legitimate skip:
+    // the scan must degrade so the partial list is not cached as settled.
+    const nullReader = (fp: string): Promise<MemoryFile | null> =>
+      Promise.resolve(fp.endsWith("z-null.md") ? null : baseMemory(fp));
+
+    let failedCalls = 0;
+    const items = await readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, nullReader, "key-null", {
+      onFailed: () => { failedCalls += 1; },
+    });
+    assert.equal(items.length, 1, "fail-soft: the readable commitment still surfaces");
+    assert.equal(failedCalls, 1, "null read of a regular file must fire onFailed");
+
+    // Recovery: a healthy reader returns both commitments.
+    const goodReader = (fp: string): Promise<MemoryFile | null> =>
+      Promise.resolve(baseMemory(fp));
+    const recovered = await readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, goodReader, "key-null");
+    assert.equal(recovered.length, 2, "fresh scan after a null read returns all commitments");
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("readRecentCommitmentsFromDir reports onFailed and degrades when the commitments dir cannot be opened", async () => {
   clearProactiveCommitmentsCacheForTest();
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-opendir-"));
@@ -1662,6 +1749,65 @@ test("invalidateProactiveSignalsSectionCache drops in-flight builds so joiners g
     const third = await maybeBuildProactiveSignalsSection(options);
     assert.ok(third && third.includes("post-write question"));
     assert.equal(builds, 2, "post-write section must serve warm without recompute");
+  } finally {
+    invalidateProactiveSignalsSectionCache();
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("invalidateProactiveSignalsSectionCache completing the older build first does not evict the newer flight", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-inv-flight-older-first-"));
+  try {
+    const cfg = parseConfig({ creationMemoryEnabled: true, commitmentLedgerEnabled: true });
+    const nowIso = new Date().toISOString();
+    const gateFirst = Promise.withResolvers<void>();
+    const gateSecond = Promise.withResolvers<void>();
+    let builds = 0;
+    const options = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "inv-flight-older-first",
+      swrTtlMs: 60_000,
+      readQuestions: async () => {
+        builds += 1;
+        const tag = builds === 1 ? "pre-write" : "post-write";
+        await (builds === 1 ? gateFirst.promise : gateSecond.promise);
+        return [{ id: `q-${tag}`, question: `${tag} question`, priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    };
+
+    const first = maybeBuildProactiveSignalsSection(options);
+    // Let the cold build reach its gate (microtasks only; no wall clock).
+    for (let i = 0; i < 10 && builds < 1; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(builds, 1, "cold build is in flight");
+
+    // A question write lands mid-build: the in-flight pre-write build must be
+    // dropped so later recalls cannot join it and receive its stale section.
+    invalidateProactiveSignalsSectionCache();
+    const post = maybeBuildProactiveSignalsSection(options);
+    for (let i = 0; i < 10 && builds < 2; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(builds, 2, "post-write recall must start a fresh build, not join the dropped flight");
+
+    // The older (dropped) build completes BEFORE the newer one. Its
+    // cleanup must not evict the newer flight's in-flight entry, so a
+    // caller joining now still receives post-write output.
+    gateFirst.resolve();
+    await first;
+    const joiner = maybeBuildProactiveSignalsSection(options);
+    assert.equal(builds, 2, "joiner must join the still-pending newer flight, not recompute");
+    gateSecond.resolve();
+    const joinerSection = await joiner;
+    assert.ok(joinerSection && joinerSection.includes("post-write question"));
+    const postSection = await post;
+    assert.ok(postSection && postSection.includes("post-write question"));
   } finally {
     invalidateProactiveSignalsSectionCache();
     clearProactiveCommitmentsCacheForTest();
