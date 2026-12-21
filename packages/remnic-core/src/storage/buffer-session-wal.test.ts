@@ -71,6 +71,9 @@ const io = {
   },
 };
 
+/** Cross a millisecond boundary so file-mtime vs row-updated_ms ordering is deterministic. */
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
+
 function turn(content: string, sessionKey = "pi:wal"): BufferTurn {
   return { role: "user", content, timestamp: "2026-12-20T00:00:00.000Z", sessionKey };
 }
@@ -155,6 +158,7 @@ test("leftover session files fold into rows once and are retired", async () => {
 
     const wal = BufferSessionWal.open(stateDir, io, plaintextCrypto);
     // A row predating the migration wins over a same-key file (crash-safe).
+    await tick();
     await wal.save("pi:both", entry([turn("row-version", "pi:both")]));
 
     const loaded = await wal.load();
@@ -186,6 +190,7 @@ test("stale session files retire even when every key already has a row", async (
     // A row already exists (crash after putRow but before retire, or a
     // rollback): the fold imports nothing, yet the stale files must still
     // retire. The file predates the row, so its content is provably durable.
+    await tick();
     await wal.save("pi:stale", entry([turn("row-version", "pi:stale")]));
 
     const loaded = await wal.load();
@@ -218,6 +223,7 @@ test("a session file newer than its row is kept (file-mode writer during rollout
     await wal.save("pi:fresh", entry([turn("row-version", "pi:fresh")]));
     // A file-mode process writes AFTER the row: the file may hold turns the
     // row never saw, so load() must not retire it.
+    await tick();
     await files.save("pi:fresh", entry([turn("file-version-2", "pi:fresh")]));
 
     const loaded = await wal.load();

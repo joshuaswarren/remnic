@@ -588,10 +588,12 @@ export class BufferSessionWal {
     // Retire only file versions whose content is provably durable — never
     // a later directory listing. Per legacy key: claimed keys keep their
     // file (the claim snapshot may predate it); keys just written to a row
-    // retire; keys whose row pre-existed retire only when the file is not
-    // newer than the row (a file-mode writer during rollout may have
-    // appended turns the row never saw). Files created after the legacy
-    // load or skipped as unreadable are not in legacy.entries and survive.
+    // retire; keys whose row pre-existed retire only when the file is
+    // strictly older than the row — same-millisecond writes are
+    // unorderable at ms granularity, so an equal timestamp keeps the
+    // file (a file-mode writer during rollout may have appended turns
+    // the row never saw). Files created after the legacy load or
+    // skipped as unreadable are not in legacy.entries and survive.
     const retire: string[] = [];
     for (const key of Object.keys(legacy.entries ?? {})) {
       if (this.isClaimed(key)) continue;
@@ -605,7 +607,7 @@ export class BufferSessionWal {
       if (rowMs === undefined) continue;
       try {
         const stat = await lstat(path.join(this.dir, name));
-        if (stat.mtimeMs <= rowMs) retire.push(name);
+        if (stat.mtimeMs < rowMs) retire.push(name);
       } catch (err) {
         if (!(err instanceof Error) || !isMissing(err)) throw err;
       }
