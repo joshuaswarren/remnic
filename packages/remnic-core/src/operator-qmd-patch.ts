@@ -48,7 +48,7 @@ export async function buildQmdPatchedBuildCheck(
       remediation:
         patched === true
           ? undefined
-          : "Run `openclaw engram qmd patch` to build and install the pinned patched QMD (idempotent), or follow docs/qmd-2.9.0.md.",
+          : "Run `openclaw engram qmd upgrade` (`--dry-run` to preview) to build, install and verify the pinned patched QMD — idempotent, rolls back on failure — or follow docs/qmd-2.9.0.md.",
       details: {
         version: probe.version,
         binaryPath: probe.binaryPath,

@@ -51,6 +51,9 @@ export const QMD_PATCHED_RELEASES: QmdPatchReleaseMap = {
 /** First QMD release whose stock npm tarball lacks the patches Remnic needs. */
 export const QMD_PATCHED_BUILD_FLOOR: QmdVersionTuple = [2, 8, 3];
 
+/** npm package the autopatcher builds from source and the rollback restores. */
+export const QMD_NPM_PACKAGE = "@tobilu/qmd";
+
 export interface QmdPatchMarkers {
   /** dist/llm.js wires QMD_VRAM_PADDING_MB into getLlama({ vramPadding }). */
   vramPadding: boolean;
@@ -341,19 +344,79 @@ export interface EnsureQmdPatchOptions {
     signal?: AbortSignal;
   }) => Promise<QmdInstallProbe>;
   log?: (message: string) => void;
+  /** Probe and plan only: report what `patch`/`upgrade` would do without mutating anything. */
+  dryRun?: boolean;
+}
+
+/** What the run did to undo its own partial work on failure. */
+export interface QmdPatchRollback {
+  /** True when the failure path reverted work (an applied patch set or a swapped install). */
+  attempted: boolean;
+  /** Null when nothing needed reverting. */
+  ok: boolean | null;
+  detail: string;
 }
 
 export interface QmdPatchResult {
   ok: boolean;
-  action: "noop" | "needs-manual" | "built" | "failed";
+  action: "noop" | "needs-manual" | "planned" | "built" | "failed";
   installedVersion: string | null;
   patched: boolean | null;
   message: string;
+  rollback?: QmdPatchRollback;
   workDir?: string;
 }
 
 const DEFAULT_BUILD_TIMEOUT_MS = 15 * 60 * 1000;
 const STEP_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** Patch-stage failure that already reverted the scratch checkout; carries the rollback receipt. */
+class QmdPatchApplyError extends Error {
+  readonly rollback: QmdPatchRollback;
+  constructor(cause: unknown, rollback: QmdPatchRollback) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.rollback = rollback;
+  }
+}
+
+/**
+ * Restore the previous stock install after the patched build verifies badly:
+ * `npm install -g @tobilu/qmd@<version>` puts the last known-good release
+ * back. Best-effort — the returned receipt records what happened.
+ */
+async function rollbackQmdInstall(
+  before: QmdInstallProbe,
+  run: QmdPatchRunner,
+  env: NodeJS.ProcessEnv,
+  say: (message: string) => void,
+  signal?: AbortSignal,
+): Promise<QmdPatchRollback> {
+  if (!before.versionTuple) {
+    return {
+      attempted: false,
+      ok: null,
+      detail: "no previous version recorded; nothing to roll back to",
+    };
+  }
+  const spec = `${QMD_NPM_PACKAGE}@${qmdVersionToString(before.versionTuple)}`;
+  say(`qmd-patch: rollback: npm install -g ${spec}`);
+  let result: Awaited<ReturnType<QmdPatchRunner>>;
+  try {
+    result = await run("npm", ["install", "-g", spec], {
+      env,
+      timeoutMs: STEP_TIMEOUT_MS,
+      signal,
+    });
+  } catch (error) {
+    result = { code: -1, stdout: "", stderr: error instanceof Error ? error.message : String(error) };
+  }
+  if (result.code !== 0) {
+    const tail = `${result.stdout}\n${result.stderr}`.trim().split("\n").slice(-6).join("\n");
+    return { attempted: true, ok: false, detail: `rollback to ${spec} failed:\n${tail}` };
+  }
+  const note = before.patched === true ? " (stock build — the previous patched markers are gone)" : "";
+  return { attempted: true, ok: true, detail: `restored ${spec}${note}` };
+}
 
 async function defaultRunner(
   command: string,
@@ -492,6 +555,20 @@ export async function ensureQmdPatchedBuild(
     patchPaths.push(p);
   }
 
+  if (options.dryRun === true) {
+    const names = patchPaths.map((p) => path.basename(p)).join(", ");
+    return {
+      ok: true,
+      action: "planned",
+      installedVersion: before.version,
+      patched: before.patched,
+      message:
+        `dry-run: ${plan.reason}; would fetch ${plan.release.commit.slice(0, 8)}, ` +
+        `apply ${patchPaths.length} patch(es) (${names}), npm pack, npm install -g, ` +
+        `then re-probe the patch markers to verify the install`,
+    };
+  }
+
   const cacheDir = options.cacheDir ?? path.join(os.homedir(), ".cache", "remnic", "qmd-patched");
   await mkdir(cacheDir, { recursive: true });
   const workDir = await mkdtemp(path.join(cacheDir, `build-${plan.release.commit.slice(0, 8)}-`));
@@ -515,8 +592,45 @@ export async function ensureQmdPatchedBuild(
     await step("remote", "git", ["-C", srcDir, "remote", "add", "origin", options.upstreamUrl ?? "https://github.com/tobi/qmd.git"]);
     await step("fetch", "git", ["-C", srcDir, "fetch", "--depth", "1", "origin", plan.release.commit], { timeoutMs: STEP_TIMEOUT_MS });
     await step("checkout", "git", ["-C", srcDir, "checkout", "--detach", "FETCH_HEAD"]);
-    for (const patchPath of patchPaths) {
-      await step(`apply ${path.basename(patchPath)}`, "git", ["-C", srcDir, "apply", patchPath]);
+    // Check each patch against the current tree before applying it, then
+    // reverse whatever applied when a later patch mismatches so the scratch
+    // checkout is never left half-patched. The installed qmd is untouched
+    // until `npm install -g` below, so this is the only rollback a patch
+    // mismatch needs.
+    const appliedPatches: string[] = [];
+    try {
+      for (const patchPath of patchPaths) {
+        const name = path.basename(patchPath);
+        await step(`check ${name}`, "git", ["-C", srcDir, "apply", "--check", patchPath]);
+        await step(`apply ${name}`, "git", ["-C", srcDir, "apply", patchPath]);
+        appliedPatches.push(patchPath);
+      }
+    } catch (patchError) {
+      const reversalErrors: string[] = [];
+      for (const appliedPath of [...appliedPatches].reverse()) {
+        const name = path.basename(appliedPath);
+        say(`qmd-patch: rollback: git apply -R ${name}`);
+        try {
+          const reversed = await run("git", ["-C", srcDir, "apply", "-R", appliedPath], {
+            env,
+            timeoutMs: STEP_TIMEOUT_MS,
+            signal: options.signal,
+          });
+          if (reversed.code !== 0) {
+            reversalErrors.push(`${name}: exit ${reversed.code}`);
+          }
+        } catch (error) {
+          reversalErrors.push(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      const attempted = appliedPatches.length > 0;
+      const ok = attempted ? reversalErrors.length === 0 : null;
+      const detail = !attempted
+        ? "no patch had applied; the installed qmd was never touched"
+        : ok
+          ? `reverted ${appliedPatches.length} applied patch(es); the installed qmd was never touched`
+          : `patch reversal failed (${reversalErrors.join("; ")}); the installed qmd was never touched`;
+      throw new QmdPatchApplyError(patchError, { attempted, ok, detail });
     }
     await step("npm install", "npm", ["install"], { cwd: srcDir, timeoutMs });
     await step("npm build", "npm", ["run", "build"], { cwd: srcDir, timeoutMs: STEP_TIMEOUT_MS });
@@ -539,12 +653,16 @@ export async function ensureQmdPatchedBuild(
       if (installOk(pathProbe)) after = pathProbe;
     }
     if (!installOk(after)) {
+      const rollback = await rollbackQmdInstall(before, run, env, say, options.signal);
+      const observed = await probeFn({ qmdPath: options.qmdPath, env, run, signal: options.signal });
       return {
         ok: false,
         action: "failed",
-        installedVersion: after.version,
-        patched: after.patched,
-        message: `post-install probe failed: version=${after.version ?? "unknown"} patched=${after.patched}`,
+        installedVersion: observed.version,
+        patched: observed.patched,
+        message:
+          `post-install probe failed: version=${after.version ?? "unknown"} patched=${after.patched}; ${rollback.detail}`,
+        rollback,
         workDir,
       };
     }
@@ -560,13 +678,15 @@ export async function ensureQmdPatchedBuild(
       workDir,
     };
   } catch (err) {
+    const rollback = err instanceof QmdPatchApplyError ? err.rollback : undefined;
     const message = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
       action: "failed",
       installedVersion: before.version,
       patched: before.patched,
-      message,
+      message: rollback ? `${message}; ${rollback.detail}` : message,
+      rollback,
       workDir,
     };
   }
