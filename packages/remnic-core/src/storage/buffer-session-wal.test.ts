@@ -18,7 +18,7 @@
  *   - `saveAdmissionIdempotency` round-trips keys + order through `meta`.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -236,6 +236,48 @@ test("a session file newer than its row is kept (file-mode writer during rollout
       jsonFilesUnder(path.join(stateDir, "buffer")),
       [bufferSessionFileName("pi:fresh")],
       "a file newer than its row must survive retirement",
+    );
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("a session file in the same millisecond tick as its row is kept (ambiguous ordering)", async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-sametick-"));
+  try {
+    const files = new BufferSessionFiles(stateDir, io);
+    await files.save("pi:tick", entry([turn("file-version-2", "pi:tick")]));
+
+    const wal = BufferSessionWal.open(stateDir, io, plaintextCrypto);
+    await wal.save("pi:tick", entry([turn("row-version", "pi:tick")]));
+
+    // Construct the exact same-tick collapse: filesystems whose mtime quantum
+    // is coarser than Date.now() store a strictly-newer file at the row's own
+    // millisecond, and retirement must read that as ambiguous, not old. A
+    // whole-second Date lands an exact-millisecond mtime (a fractional one
+    // loses sub-microsecond precision through the utimes float conversion);
+    // the row's stamp is pinned to the same tick directly.
+    const tickMs = Math.floor(Date.now() / 1000) * 1000;
+    const fileName = bufferSessionFileName("pi:tick");
+    const stamp = new Date(tickMs);
+    utimesSync(path.join(stateDir, "buffer", fileName), stamp, stamp);
+    const db = openBetterSqlite3(path.join(stateDir, "buffer", "sessions.sqlite"));
+    try {
+      db.prepare("UPDATE sessions SET updated_ms = ? WHERE key = ?").run(tickMs, "pi:tick");
+    } finally {
+      db.close();
+    }
+
+    const loaded = await wal.load();
+    assert.equal(
+      loaded.entries?.["pi:tick"]?.turns[0]?.content,
+      "row-version",
+      "the row still wins the in-memory merge",
+    );
+    assert.deepEqual(
+      jsonFilesUnder(path.join(stateDir, "buffer")),
+      [fileName],
+      "a same-tick file is ambiguous, not provably old — it must survive",
     );
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
