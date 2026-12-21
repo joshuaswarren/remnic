@@ -1436,6 +1436,7 @@
     "driftDetection.minAgeDays.trim",
     "driftDetection.recallDamping.trim",
     "driftDetection.stalePenalty.trim",
+    "embeddingAnnIndexEnabled.trim",
     "embeddingFallbackModel.length",
     "evalStoreDir.trim",
     "eventOrderRecallEnabled.trim",
