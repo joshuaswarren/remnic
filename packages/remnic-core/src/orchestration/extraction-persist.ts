@@ -1,5 +1,6 @@
 import { classifyExtractionOrigin, type ExtractionSourceContext } from "./extraction-origin-context.js";
 import { confirmActiveFactDuplicate, persistUnderFactDedupWindow } from "./fact-dedup-window.js";
+import { backfillDuplicateTemporalBounds, resolveDedupContradictionOnSurvivor, runDedupPostConfirm, type DedupPostConfirmContext } from "./extraction-persist-dedup.js";
 import { writePromotionUnderFactDedupWindow } from "./promotion-dedup-window.js";
 import { CommittedWriteFinalization, rethrowAfterCommittedWriteFinalization } from "./extraction-persist-failure.js";
 import { evaluateInjectionScreen, screenEntityForIndex, screenPersistStrings } from "./extraction-injection-gate.js";
@@ -1724,69 +1725,32 @@ export class ExtractionPersistCoordinator {
       // downstream gate would reject the candidate — a non-durable candidate
       // must not expire an active fact (faithfulness, requireSpans, judge,
       // #372 importance).
-      const backfillDuplicateTemporalBounds = async () => {
-        if (!(biTemporal && writeCategory === "fact" && (biTemporal.validUntil || biTemporal.validFrom))) return;
-        const fr = faithfulnessResultsByFactIndex?.get(factLoopIndex);
-        const faithfulnessWouldPending =
-          faithfulnessMode === "enforce" &&
-          fr?.ok === true &&
-          (fr.verdict === "unsupported" || fr.verdict === "contradicted");
-        const requireSpansWouldPending =
-          this.deps.config.provenance?.requireSpans === true &&
-          fact.requireSpansPending === true;
-        const judgeVerdict = judgeVerdictsByFactIndex?.get(factLoopIndex);
-        const judgeWouldGate =
-          !this.deps.config.extractionJudgeShadow &&
-          judgeVerdict !== undefined &&
-          !judgeVerdict.durable;
-        // Importance gate (cursor PRRT_OvKnS): below-threshold duplicates
-        // would never persist (#372) and carry no judge verdict (the
-        // pre-filter skips them), so they must not expire an active fact.
-        if (
-          !isAboveImportanceThreshold(importance.level, this.deps.config.extractionMinImportanceLevel) ||
-          faithfulnessWouldPending ||
-          requireSpansWouldPending ||
-          judgeWouldGate
-        ) {
-          return;
-        }
-        await this.deps.backfillTemporalBoundsOnDedupHit(
-          targetStorage,
-          contentHashDedupKey,
-          {
-            invalidAt: biTemporal.validUntil,
-            // #1707 thread 2 — carry the corrected start bound too.
-            validFrom: biTemporal.validFrom,
-            observedAt: biTemporal.observedAt,
-            eventTimeSource: biTemporal.eventTimeSource,
-          },
-          fact.entityRef,
-          sourceContext?.sourceConnector,
-        );
-        // #1707 thread 1 — a short-circuited source branch never reaches the
-        // promotion dedup paths, so promoted shared/profile copies written
-        // before the source fact carried resolved bounds stay stale and
-        // cross-namespace recall surfaces an expired fact. Backfill the
-        // promotion targets too (fail-open, backfill-only — never writes a
-        // new promoted copy).
-        await backfillTemporalBoundsOnPromotionCopies({
-          sourceStorage: targetStorage,
-          content: fact.content,
-          category: writeCategory,
-          confidence: fact.confidence,
-          entityRef: fact.entityRef,
-          structuredAttributes: fact.structuredAttributes,
-          sourceConnector: sourceContext?.sourceConnector,
-          bounds: {
-            invalidAt: biTemporal.validUntil,
-            validFrom: biTemporal.validFrom,
-            observedAt: biTemporal.observedAt,
-            eventTimeSource: biTemporal.eventTimeSource,
-          },
-        });
+      const dedupPostConfirmCtx: DedupPostConfirmContext = {
+        deps: this.deps,
+        storage: targetStorage,
+        fact,
+        writeCategory,
+        factLoopIndex,
+        importanceLevel: importance.level,
+        faithfulnessMode,
+        faithfulnessResultsByFactIndex,
+        judgeVerdictsByFactIndex,
+        biTemporal,
+        contentHashDedupKey,
+        dedupMatchOpts: raceDedupOpts(contentHashDedupKey),
+        sourceConnector: sourceContext?.sourceConnector,
+        anchorSnapshots,
+        backfillPromotionCopies: backfillTemporalBoundsOnPromotionCopies,
       };
       if (exactDuplicate && injectionScreenStatus !== "pending_review") {
-        await backfillDuplicateTemporalBounds();
+        // Repeated identical evidence must still advance the CUSUM gate:
+        // the duplicate is evidence the same contradiction persists, and
+        // skipping the check entirely would freeze the accumulator below
+        // alarm forever. Run detection against the surviving copy; the
+        // gate observation happens inside checkForContradiction. When the
+        // alarm fires, resolve against the existing replacement instead
+        // of writing another copy.
+        await runDedupPostConfirm(dedupPostConfirmCtx);
         log.debug(
           `dedup: skipping duplicate fact "${fact.content.slice(0, 60)}…" in storage ${targetStorage.dir}`,
         );
@@ -2009,7 +1973,7 @@ export class ExtractionPersistCoordinator {
         reason: string;
         supersededPath: string;
         supersededCreated: string;
-        supersededTags: string[];
+        supersededTags: string[]; supersedeAuthorized?: boolean;
       } | null | undefined;
 
       // Faithfulness gate (#1576, chatgpt P2): skip contradiction detection
@@ -2040,7 +2004,7 @@ export class ExtractionPersistCoordinator {
           // contradiction link (so the memory is annotated for manual review)
           // but do NOT set `supersedes` on the new write — the old memory
           // remains active until a human resolves it.
-          if (this.deps.config.contradictionAutoResolve) {
+          if (this.deps.config.contradictionAutoResolve && contradiction.supersedeAuthorized !== false) {
             supersedes = contradiction.supersededId;
           }
           links.push({
@@ -2207,8 +2171,14 @@ export class ExtractionPersistCoordinator {
               }),
           ).catch(finalizeOnWindowFailure);
           if (parentWriteOutcome.suppressed) {
+            // The window suppressed this write AFTER contradiction detection
+            // ran: hand the verdict to the winning copy (resolve + annotate).
+            // Discarding it would lose an alarmed CUSUM authorization — the
+            // accumulator already reset, and the winner's own verdict may not
+            // have authorized the retire.
+            await resolveDedupContradictionOnSurvivor(dedupPostConfirmCtx, contradiction);
             // Codex P2: backfill bounds onto the winning copy first.
-            await backfillDuplicateTemporalBounds();
+            await backfillDuplicateTemporalBounds(dedupPostConfirmCtx);
             log.info(`dedup: raced duplicate suppressed in fact-dedup window (chunked parent) for storage ${targetStorage.dir}`);
             dedupedCount++;
             continue;
@@ -2631,8 +2601,14 @@ export class ExtractionPersistCoordinator {
         },
       ).catch(finalizeOnWindowFailure);
       if (factWriteOutcome.suppressed) {
+        // The window suppressed this write AFTER contradiction detection
+        // ran: hand the verdict to the winning copy (resolve + annotate).
+        // Discarding it would lose an alarmed CUSUM authorization — the
+        // accumulator already reset, and the winner's own verdict may not
+        // have authorized the retire.
+        await resolveDedupContradictionOnSurvivor(dedupPostConfirmCtx, contradiction);
         // Codex P2: backfill bounds onto the window's winning copy first.
-        await backfillDuplicateTemporalBounds();
+        await backfillDuplicateTemporalBounds(dedupPostConfirmCtx);
         log.info(`dedup: raced duplicate suppressed in fact-dedup window for storage ${targetStorage.dir}`);
         dedupedCount++;
         continue;

@@ -67,7 +67,7 @@ import { parseQuestionLifecycleConfig } from "./questions-lifecycle-config.js";
 import { parseRecallNavigationConfig } from "./recall-navigation-config.js";
 import { parseSessionExperienceConfig } from "./experience/session-experience-config.js";
 import { parseSeedGraduationConfig } from "./lifecycle/seed-graduation.js";
-import { parseContradictionLocalizationConfig, parseContradictionScanConfig } from "./contradiction-config.js";
+import { parseContradictionCusumConfig, parseContradictionLocalizationConfig, parseContradictionScanConfig } from "./contradiction-config.js";
 import { parseGraphPathScoringConfig } from "./graph-path-scoring-config.js";
 import { parseWritePathDedupConfig } from "./dedup/novelty-gate.js";
 import { parseSemanticMergeConfig } from "./dedup/merge.js";
@@ -1852,6 +1852,8 @@ export function parseConfig(
     contradictionMinConfidence:
       typeof cfg.contradictionMinConfidence === "number" ? cfg.contradictionMinConfidence : 0.9,
     contradictionLocalization: parseContradictionLocalizationConfig(cfg.contradictionLocalization),
+    // Alarm-guarded CUSUM supersede gating (issue #218)
+    contradictionCusum: parseContradictionCusumConfig(cfg.contradictionCusum),
     contradictionAutoResolve: cfg.contradictionAutoResolve !== false,
     // Contradiction Scan cron (issue #520)
     contradictionScan: parseContradictionScanConfig(cfg.contradictionScan),

@@ -39,6 +39,15 @@ import {
   propagateInvalidation,
   type PropagationEvent,
 } from "./dependency-propagation.js";
+import {
+  CUSUM_INITIAL,
+  cusumGateStatePath,
+  cusumObserve,
+  readCusumGateEntries,
+  withCusumGateLock,
+  writeCusumGateEntries,
+  type CusumGateEntry,
+} from "../contradiction/cusum-gate.js";
 import type {
   DependencyPropagationDeliveryPort,
   DependencyPropagationPreparationToken,
@@ -53,6 +62,12 @@ export interface ContradictionResult {
   supersededPath: string;
   supersededCreated: string;
   supersededTags: string[];
+  /**
+   * Whether the CUSUM alarm authorized retiring the settled fact (issue #218).
+   * False means the verdict accumulated without alarming — the contradiction
+   * link is still recorded but auto-resolve must not supersede.
+   */
+  supersedeAuthorized: boolean;
 }
 
 /** Outcome of the post-write contradiction retirement attempt. */
@@ -76,6 +91,8 @@ export interface ContradictionResolveTarget {
   supersededPath: string;
   supersededCreated: string;
   supersededTags: string[];
+  /** Absent is treated as authorized (legacy hand-built targets). */
+  supersedeAuthorized?: boolean;
 }
 
 /**
@@ -137,6 +154,65 @@ export class ContradictionLinkingCoordinator {
   }
 
   /**
+   * Feed one contradiction-verdict signal into the per-entity CUSUM gate and
+   * report whether the accumulated drift now authorizes retiring the settled
+   * fact (issue #218). A single marginal verdict only accumulates — alarm
+   * (and hence supersede authorization) requires persistent signal. Keyed by
+   * the normalized entityRef when the check was anchored, else by the settled
+   * memory's id. With the gate disabled every verdict authorizes.
+   */
+  private async observeContradictionSignal(
+    storageDir: string,
+    entityRef: string | undefined,
+    memoryId: string,
+    signal: number,
+  ): Promise<boolean> {
+    const cusum = this.getConfig().contradictionCusum;
+    if (cusum === undefined || !cusum.enabled) return true;
+    if (!storageDir) {
+      // A storage without a state dir cannot persist observations — keep the
+      // pre-gate semantics rather than throwing inside the verdict path.
+      log.warn("[contradiction] CUSUM gate skipped: storage has no state dir");
+      return true;
+    }
+    const normalized = entityRef === undefined ? "" : entityRef.normalize("NFC").trim().toLowerCase();
+    const key = normalized.length > 0 ? `entity:${normalized}` : `mem:${memoryId}`;
+    const filePath = cusumGateStatePath(storageDir, "entity-contradiction-cusum");
+    // The read-modify-write is serialized per state file: concurrent
+    // extractions must not each read the same snapshot and overwrite the
+    // other call's observation with their own whole-array write.
+    return withCusumGateLock(filePath, async () => {
+      const read = await readCusumGateEntries(filePath);
+      if (!read.ok) {
+        // A read failure on an existing file is not an absent state: do
+        // not replace the unread snapshot with only this entity — and do
+        // not authorize supersession from state that was never read.
+        // Fail-safe like the write-failure path: the contradiction link is
+        // still recorded; only the alarm authorization is withheld.
+        log.warn(`[contradiction] CUSUM gate read failed at ${filePath}; observation dropped`);
+        return false;
+      }
+      const entries = read.entries;
+      const index = entries.findIndex((entry) => entry.key === key);
+      const prev = index >= 0 ? entries[index] : CUSUM_INITIAL;
+      const { next, alarmed } = cusumObserve(prev, signal, cusum);
+      const observedAt = new Date().toISOString();
+      const entry: CusumGateEntry = { key, baseline: next.baseline, s: next.s, observedAt };
+      if (index >= 0) entries[index] = entry;
+      else entries.push(entry);
+      const persisted = await writeCusumGateEntries(filePath, entries, observedAt);
+      if (!persisted) {
+        // The transition was not persisted, so the authorization computed
+        // from it must not fire: the previous accumulator stays on disk
+        // and the next observation re-derives from it.
+        log.warn(`[contradiction] CUSUM gate write failed at ${filePath}; authorization withheld`);
+        return false;
+      }
+      return alarmed;
+    });
+  }
+
+  /**
    * Check if a new memory contradicts an existing one.
    * Uses QMD to find similar memories, then LLM to verify contradiction.
    */
@@ -191,10 +267,23 @@ export class ContradictionLinkingCoordinator {
             log.info(
               `detected contradiction (confidence: ${verification.confidence}): ${existingMemory.frontmatter.id} vs new memory — existing is newer, incoming fact is stale`,
             );
+            // Settled-fact-still-newer is in-control evidence for the gate.
+            await this.observeContradictionSignal(
+              resultStorage.dir,
+              undefined,
+              existingMemory.frontmatter.id,
+              0,
+            );
             continue;
           }
+          const supersedeAuthorized = await this.observeContradictionSignal(
+            resultStorage.dir,
+            undefined,
+            existingMemory.frontmatter.id,
+            verification.confidence,
+          );
           log.info(
-            `detected contradiction (confidence: ${verification.confidence}): ${existingMemory.frontmatter.id} vs new memory${config.contradictionAutoResolve ? " (auto-resolved)" : " (queued for manual review)"}`,
+            `detected contradiction (confidence: ${verification.confidence}): ${existingMemory.frontmatter.id} vs new memory${config.contradictionAutoResolve && supersedeAuthorized ? " (auto-resolved)" : " (queued for manual review)"}`,
           );
           return {
             supersededId: existingMemory.frontmatter.id,
@@ -203,8 +292,16 @@ export class ContradictionLinkingCoordinator {
             supersededPath: existingMemory.path,
             supersededCreated: existingMemory.frontmatter.created,
             supersededTags: existingMemory.frontmatter.tags ?? [],
+            supersedeAuthorized,
           };
         }
+        // A below-threshold or compatible verdict is in-control evidence.
+        await this.observeContradictionSignal(
+          resultStorage.dir,
+          undefined,
+          existingMemory.frontmatter.id,
+          0,
+        );
       }
       return null;
     }
@@ -317,10 +414,23 @@ export class ContradictionLinkingCoordinator {
           log.info(
             `detected contradiction (confidence: ${verification.confidence}): ${existingMemory.frontmatter.id} vs new memory — existing is newer, incoming fact is stale`,
           );
+          // Settled-fact-still-newer is in-control evidence for the gate.
+          await this.observeContradictionSignal(
+            resultStorage.dir,
+            anchor?.entityRef,
+            existingMemory.frontmatter.id,
+            0,
+          );
           continue;
         }
+        const supersedeAuthorized = await this.observeContradictionSignal(
+          resultStorage.dir,
+          anchor?.entityRef,
+          existingMemory.frontmatter.id,
+          verification.confidence,
+        );
         log.info(
-          `detected contradiction (confidence: ${verification.confidence}): ${existingMemory.frontmatter.id} vs new memory${config.contradictionAutoResolve ? " (auto-resolved)" : " (queued for manual review)"}`,
+          `detected contradiction (confidence: ${verification.confidence}): ${existingMemory.frontmatter.id} vs new memory${config.contradictionAutoResolve && supersedeAuthorized ? " (auto-resolved)" : " (queued for manual review)"}`,
         );
         return {
           supersededId: existingMemory.frontmatter.id,
@@ -329,8 +439,16 @@ export class ContradictionLinkingCoordinator {
           supersededPath: existingMemory.path,
           supersededCreated: existingMemory.frontmatter.created,
           supersededTags: existingMemory.frontmatter.tags ?? [],
+          supersedeAuthorized,
         };
       }
+      // A below-threshold or compatible verdict is in-control evidence.
+      await this.observeContradictionSignal(
+        resultStorage.dir,
+        anchor?.entityRef,
+        existingMemory.frontmatter.id,
+        0,
+      );
     }
     return null;
   }
@@ -366,7 +484,10 @@ export class ContradictionLinkingCoordinator {
     if (
       !contradiction ||
       !config.contradictionAutoResolve ||
-      postWriteGuard
+      postWriteGuard ||
+      // The CUSUM gate has not alarmed for this entity — the verdict only
+      // accumulates; the settled fact must not retire yet (issue #218).
+      contradiction.supersedeAuthorized === false
     ) {
       return postWriteGuard ? "blocked" : "not_attempted";
     }

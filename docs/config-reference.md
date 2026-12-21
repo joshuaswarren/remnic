@@ -2269,6 +2269,10 @@ value matches the shipped default.
 | `contradictionLocalization.searchCandidates` | `5` | Maximum QMD search candidates. `0` disables text search |
 | `contradictionLocalization.maxCandidates` | `8` | Maximum merged candidates sent to the verifier |
 | `contradictionAutoResolve` | `true` | `true` |
+| `contradictionCusum.enabled` | `true` | Enable the per-entity supersede CUSUM gate; `false` restores immediate auto-resolve |
+| `contradictionCusum.baselineAlpha` | `0.5` | EMA weight for the in-control contradiction baseline, in `(0, 1]` |
+| `contradictionCusum.slack` | `0.3` | CUSUM slack k: per-verdict signal absorbed before the alarm statistic accumulates |
+| `contradictionCusum.alarm` | `0.6` | CUSUM alarm threshold h: accumulated excess above which auto-resolve may proceed |
 | `memoryLinkingEnabled` | `false` | `false` |
 | `threadingEnabled` | `false` | `false` |
 | `threadingGapMinutes` | `30` | `30` |

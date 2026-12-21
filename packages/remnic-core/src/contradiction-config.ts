@@ -1,5 +1,10 @@
 import { z } from "zod";
 import { coerceBool, coerceNumber } from "./connectors/coerce.js";
+import {
+  cusumEnabledSchema,
+  cusumTuningSchema,
+  type CusumTuning,
+} from "./contradiction/cusum-gate.js";
 
 /** Configuration for the nightly contradiction-scan cron (issue #520). */
 export interface ContradictionScanConfig {
@@ -26,6 +31,32 @@ export interface ContradictionLocalizationConfig {
   searchCandidates: number;
   /** Maximum merged candidates passed to contradiction verification. */
   maxCandidates: number;
+}
+
+/**
+ * Alarm-guarded frozen-baseline CUSUM gating for entity-contradiction
+ * supersession (issue #218): each judge verdict that would retire a settled
+ * fact feeds a per-entity accumulator; auto-resolve only proceeds once the
+ * accumulated signal alarms. One-off marginal verdicts decay instead of
+ * eroding settled facts.
+ */
+export interface ContradictionCusumConfig extends CusumTuning {
+  /** Master switch for the supersede gate. Default true. */
+  enabled: boolean;
+}
+
+export function parseContradictionCusumConfig<Input>(raw: Input): ContradictionCusumConfig {
+  // Field definitions stay single-sourced on cusumTuningSchema.shape; the
+  // literal z.object is what the config-contract extractor statically walks.
+  const schema = z
+    .object({
+      enabled: cusumEnabledSchema,
+      baselineAlpha: cusumTuningSchema.shape.baselineAlpha,
+      slack: cusumTuningSchema.shape.slack,
+      alarm: cusumTuningSchema.shape.alarm,
+    })
+    .strict();
+  return schema.parse(raw ?? {});
 }
 
 export function parseContradictionScanConfig(raw: unknown): ContradictionScanConfig {
