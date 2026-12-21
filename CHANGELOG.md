@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- With `recallStandingBlock` enabled, the rendered standing memory block now freezes per session for at most 24h: the upper recall payload stays byte-identical across turns, dynamic per-turn recall appends strictly to the volatile tail, and the warm KV prefix survives mid-session memory writes. A frozen hit also skips the per-turn corpus scan the block used to pay for.
+
 ### Fixed
 
 - HTTP recall checks local memories when QMD stalls and skips a locked search index. Each result includes its source and scope.
