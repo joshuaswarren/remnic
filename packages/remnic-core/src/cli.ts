@@ -134,6 +134,7 @@ import {
   type ResolveSecretRefFn,
 } from "./resolve-auth-token.js";
 import { EngramMcpServer } from "./access-mcp.js";
+import { resolveMcpToolProfileOption, type McpToolProfile, type McpToolProfileInput } from "./mcp-tool-profile.js";
 import { runCompatChecks } from "./compat/checks.js";
 import { parseConfig } from "./config.js";
 import type { CompatReport, CompatRunner } from "./compat/types.js";
@@ -772,6 +773,7 @@ export interface AccessHttpServeCliCommandOptions {
   citationsEnabled?: boolean;
   citationsAutoDetect?: boolean;
   emitLegacyTools?: boolean;
+  mcpToolProfile?: McpToolProfile;
   createServer?: (options: {
     service: EngramAccessService;
     host?: string;
@@ -785,6 +787,7 @@ export interface AccessHttpServeCliCommandOptions {
     citationsEnabled?: boolean;
     citationsAutoDetect?: boolean;
     emitLegacyTools?: boolean;
+    mcpToolProfile?: McpToolProfile;
   }) => AccessHttpServerLike;
 }
 
@@ -2755,6 +2758,7 @@ export async function runAccessHttpServeCliCommand(
         citationsEnabled: input.citationsEnabled,
         citationsAutoDetect: input.citationsAutoDetect,
         emitLegacyTools: input.emitLegacyTools,
+        mcpToolProfile: input.mcpToolProfile,
       }));
 
     const server = createServer(options);
@@ -2796,9 +2800,10 @@ export async function runAccessMcpServeCliCommand(
   options: {
     principal?: string;
     emitLegacyTools?: boolean;
+    toolProfile?: McpToolProfile;
     createServer?: (
       service: EngramAccessService,
-      options: { principal?: string; emitLegacyTools?: boolean },
+      options: { principal?: string; emitLegacyTools?: boolean; toolProfile?: McpToolProfile },
     ) => EngramMcpServerLike;
     stdin?: Readable;
     stdout?: Writable;
@@ -2808,10 +2813,12 @@ export async function runAccessMcpServeCliCommand(
     options.createServer?.(service, {
       principal: options.principal,
       emitLegacyTools: options.emitLegacyTools,
+      toolProfile: options.toolProfile,
     }) ??
     new EngramMcpServer(service, {
       principal: options.principal,
       emitLegacyTools: options.emitLegacyTools,
+      toolProfile: options.toolProfile,
       codingDecisionVisible: service.decisionRecordSurfaceVisible,
       architectureCardVisible: service.architectureCardSurfaceVisible,
       codegraphVisible: service.codegraphSurfaceVisible,
@@ -6116,7 +6123,6 @@ export function registerCli(
             if (exitCode !== 0) process.exitCode = exitCode;
           });
       }
-
       cmd
         .command("benchmark-validate")
         .description("Validate a benchmark manifest file or pack directory without importing it")
@@ -6804,6 +6810,7 @@ export function registerCli(
             citationsEnabled: resolveConversationContextCapabilities(orchestrator.config).citations,
             citationsAutoDetect: orchestrator.config.citationsAutoDetect,
             emitLegacyTools: orchestrator.config.emitLegacyTools,
+            mcpToolProfile: orchestrator.config.mcpToolProfile,
           });
           console.log(JSON.stringify(status, null, 2));
           console.log("OK");
@@ -6838,11 +6845,15 @@ export function registerCli(
         .command("mcp-serve")
         .description("Run the Engram MCP server over stdio")
         .option("--principal <principal>", "Trusted principal (defaults to config/env)")
+        .option("--profile <profile>", "MCP tools/list surface profile: full|core (defaults to config mcpToolProfile)")
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
           await runAccessMcpServeCliCommand(accessService, {
             principal: resolveAccessPrincipalOverride(options.principal, orchestrator.config.agentAccessHttp.principal),
             emitLegacyTools: orchestrator.config.emitLegacyTools,
+            // SAFETY: options.profile is an untyped CLI arg; the resolver normalizes
+            // scalars via String() and throws on bad spellings (rule 51).
+            toolProfile: resolveMcpToolProfileOption(options.profile as McpToolProfileInput, orchestrator.config.mcpToolProfile),
           });
         });
 

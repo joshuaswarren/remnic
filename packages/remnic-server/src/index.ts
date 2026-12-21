@@ -858,6 +858,7 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     citationsEnabled: config.citationsEnabled,
     citationsAutoDetect: config.citationsAutoDetect,
     emitLegacyTools: config.emitLegacyTools,
+    mcpToolProfile: config.mcpToolProfile,
     externalRequestHandler: supportPassportRuntime.externalRequestHandler,
     ...(oauthConfig.enabled
       ? {

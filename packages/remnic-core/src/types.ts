@@ -2333,12 +2333,13 @@ export interface PluginConfig
    * `REMNIC_EMIT_LEGACY_TOOLS` (falls back to `ENGRAM_EMIT_LEGACY_TOOLS`).
    */
   emitLegacyTools: boolean;
+  /** MCP `tools/list` surface profile: `"full"` (default) or `"core"` minimal verbs + `tools_discover` (Workbook #204). */
+  mcpToolProfile: "full" | "core";
   // Codex citation parity (issue #379)
   /** Enable oai-mem-citation blocks in recall responses. Default false. */
   citationsEnabled: boolean;
   /** Auto-enable citations when the Codex adapter is detected. Default true. */
   citationsAutoDetect: boolean;
-
   // External enrichment pipeline (issue #365)
   /** Enable the external enrichment pipeline. Default false. */
   enrichmentEnabled: boolean;
@@ -2355,7 +2356,6 @@ export interface PluginConfig
    * memoryDir: go up to the Remnic home dir and append memory_extensions.
    */
   memoryExtensionsRoot: string;
-
   // Offline sync excludes (#1786)
   /**
    * Operator-supplied glob patterns (relative to the memory dir, `*` and
