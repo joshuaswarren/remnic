@@ -23,6 +23,31 @@ export interface WorkerResult {
   stop(): Promise<void>;
 }
 
+/**
+ * Worker-plane defaults: the background plane must never spawn duplicate
+ * serving-plane work. The QMD daemon and wearables auto-sync are both
+ * default-on in parseConfig (and, for wearables, gated on an enabled
+ * source), so a split serve/worker deployment would otherwise run two
+ * daemons and two sync loops against one store. startWorker disables
+ * both unless the operator explicitly opts in — the opt-in reads the
+ * *file* config, so a `qmdDaemonEnabled: true` (or wearables
+ * `autoSyncEnabled: true`) in the config file survives, while an absent
+ * or falsy value forces the plane default off. `merged` is the raw
+ * file+env record before parseConfig applies its own defaults.
+ */
+export function applyWorkerPlaneDefaults(merged: Record<string, unknown>): Record<string, unknown> {
+  const next = { ...merged };
+  if (next.qmdDaemonEnabled !== true) next.qmdDaemonEnabled = false;
+  const wearables = next.wearables;
+  if (wearables !== null && typeof wearables === "object" && !Array.isArray(wearables)) {
+    const w = wearables as Record<string, unknown>;
+    if (w.autoSyncEnabled !== true) next.wearables = { ...w, autoSyncEnabled: false };
+  } else if (wearables === undefined) {
+    next.wearables = { autoSyncEnabled: false };
+  }
+  return next;
+}
+
 export async function startWorker(options?: { configPath?: string }): Promise<WorkerResult> {
   initLogger();
   const driverProbe = probeBetterSqlite3Driver();
@@ -37,7 +62,11 @@ export async function startWorker(options?: { configPath?: string }): Promise<Wo
   }
 
   const { resolvedConfigPath, fileConfig, envRemnic } = resolveEffectiveServerRuntimeConfig(options);
-  const config = parseConfig(mergeRemnicConfigForServer(fileConfig.remnic, envRemnic));
+  const merged = mergeRemnicConfigForServer(fileConfig.remnic, envRemnic);
+  const config = parseConfig(applyWorkerPlaneDefaults(merged));
+  log.info(
+    `remnic-worker: qmdDaemonEnabled=${config.qmdDaemonEnabled} wearables.autoSyncEnabled=${config.wearables.autoSyncEnabled} (worker plane defaults off unless explicitly opted in)`,
+  );
   const codexRunner = getCodexSubscriptionRunnerForOwner(config);
   initLogger(undefined, config.debug);
   log.debug(`debug logging enabled from config (${resolvedConfigPath.source})`);

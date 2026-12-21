@@ -6,6 +6,8 @@ const DEFAULT_MAX_GLOBAL_ENTRIES = 10_000;
 const DEFAULT_MAX_SESSION_ENTRIES = 2_000;
 const DEFAULT_MAX_SESSION_RINGS = 256;
 export const RECENT_RING_HYDRATION_HOURS = 72;
+/** Cold-window fallback budget: daily partitions visited per ring-miss read. */
+export const DEFAULT_COLD_WINDOW_MAX_FILES = 64;
 
 interface RingRecord {
   entry: TranscriptEntry;
@@ -240,6 +242,8 @@ export interface RecentReadFallback {
   readRange: (startTime: string, endTime: string, skipFilesDatedBefore?: string) => Promise<TranscriptEntry[]>;
   readNewest: (start: Date, end: Date, limit: number) => Promise<TranscriptEntry[]>;
   readSession: (start: Date, end: Date, sessionKey: string) => Promise<TranscriptEntry[]>;
+  /** Bounded cold-window read: only daily partitions overlapping the window, tail reads, capped file count. */
+  readBounded?: (start: Date, end: Date, maxFiles: number) => Promise<TranscriptEntry[]>;
 }
 
 export async function hydrateRecentRing(
@@ -283,7 +287,8 @@ export async function readRecentViaRing(
   fallback: RecentReadFallback,
   hours: number,
   sessionKey?: string,
-  maxEntries?: number
+  maxEntries?: number,
+  maxBoundedFiles: number = DEFAULT_COLD_WINDOW_MAX_FILES
 ): Promise<TranscriptEntry[]> {
   const now = new Date();
   const end = new Date(now.getTime() + 1);
@@ -293,6 +298,12 @@ export async function readRecentViaRing(
   if (sessionKey) return fallback.readSession(start, end, sessionKey);
   if (maxEntries !== undefined && Number.isInteger(maxEntries) && maxEntries >= 1) {
     return fallback.readNewest(start, end, maxEntries);
+  }
+  // Ring miss in the cold window (first 24h after restart, or a session
+  // the ring has not covered): use the bounded date-partitioned tail read
+  // instead of the full-store walk, so unseen sessions stay sub-200ms.
+  if (fallback.readBounded !== undefined) {
+    return fallback.readBounded(start, end, maxBoundedFiles);
   }
   const skipBefore = new Date(start.getTime() - DAY_MS).toISOString().slice(0, 10);
   return fallback.readRange(start.toISOString(), end.toISOString(), skipBefore);

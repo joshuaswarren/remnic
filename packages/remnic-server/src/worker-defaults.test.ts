@@ -1,0 +1,40 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { parseConfig } from "@remnic/core";
+import { applyWorkerPlaneDefaults } from "./worker.js";
+
+test("worker plane defaults disable the QMD daemon and wearables auto-sync when unset", () => {
+  const merged = applyWorkerPlaneDefaults({});
+  assert.equal(merged.qmdDaemonEnabled, false);
+  assert.deepEqual(merged.wearables, { autoSyncEnabled: false });
+  // The defaults survive parseConfig (which would otherwise flip the
+  // daemon back on and auto-sync back to its default-on).
+  const config = parseConfig(merged);
+  assert.equal(config.qmdDaemonEnabled, false);
+  assert.equal(config.wearables.autoSyncEnabled, false);
+});
+
+test("worker plane defaults preserve explicit opt-ins", () => {
+  const merged = applyWorkerPlaneDefaults({
+    qmdDaemonEnabled: true,
+    wearables: { enabled: true, autoSyncEnabled: true, sources: {} },
+  });
+  assert.equal(merged.qmdDaemonEnabled, true);
+  assert.deepEqual(merged.wearables, { enabled: true, autoSyncEnabled: true, sources: {} });
+  const config = parseConfig(merged);
+  assert.equal(config.qmdDaemonEnabled, true);
+  assert.equal(config.wearables.autoSyncEnabled, true);
+});
+
+test("worker plane defaults respect explicit false and non-boolean wearables shapes", () => {
+  const merged = applyWorkerPlaneDefaults({
+    qmdDaemonEnabled: false,
+    wearables: { enabled: true },
+  });
+  assert.equal(merged.qmdDaemonEnabled, false);
+  assert.deepEqual(merged.wearables, { enabled: true, autoSyncEnabled: false });
+
+  const scalar = applyWorkerPlaneDefaults({ wearables: true });
+  assert.equal(scalar.wearables, true, "non-object wearables pass through untouched");
+});
