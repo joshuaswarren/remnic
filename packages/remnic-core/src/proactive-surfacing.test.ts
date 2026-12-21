@@ -10,6 +10,7 @@ import {
   collectProactiveSignals,
   formatProactiveSignalsSection,
   clearProactiveCommitmentsCacheForTest,
+  invalidateProactiveSignalsSectionCache,
   maybeBuildProactiveSignalsSection,
   readContainedFileUtf8,
   readRecentCommitmentsFromDir,
@@ -1024,9 +1025,14 @@ test("maybeBuildProactiveSignalsSection serves stale-while-revalidate: warm hits
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     assert.equal(questionReads, 2);
-    // Let the refresh's cache write land before the next call.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    const fourth = await maybeBuildProactiveSignalsSection(options);
+    // Poll until the background refresh's cache write lands — a fixed sleep
+    // races slow filesystems.
+    let fourth: string | null = null;
+    for (let i = 0; i < 200; i += 1) {
+      fourth = await maybeBuildProactiveSignalsSection(options);
+      if (fourth && fourth.includes("second proactive question")) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     assert.ok(fourth && fourth.includes("second proactive question"));
     assert.equal(questionReads, 2);
   } finally {
@@ -1373,6 +1379,113 @@ test("maybeBuildProactiveSignalsSection never caches a flight-joiner's view of a
     const third = await maybeBuildProactiveSignalsSection(optionsJoiner);
     assert.equal(joinerReads, 1, "joiner of a truncated flight must recompute, not serve the 30s SWR cache");
     assert.ok(third && third.includes("joiner question after scan"));
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("invalidateProactiveSignalsSectionCache drops warm sections so question writes recompute", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-inv-"));
+  try {
+    const cfg = parseConfig({ creationMemoryEnabled: true, commitmentLedgerEnabled: true });
+    const nowIso = new Date().toISOString();
+    let questionReads = 0;
+    let resolved = false;
+    const options = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "inv",
+      swrTtlMs: 60_000,
+      readQuestions: async () => {
+        questionReads += 1;
+        return resolved
+          ? []
+          : [{ id: "q-inv", question: "still open?", priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    };
+    const first = await maybeBuildProactiveSignalsSection(options);
+    assert.ok(first && first.includes("still open?"));
+    assert.equal(questionReads, 1);
+
+    // A resolve flips collector output without touching any key input; the
+    // storage invalidation must drop the warm section immediately.
+    resolved = true;
+    invalidateProactiveSignalsSectionCache();
+    const second = await maybeBuildProactiveSignalsSection(options);
+    assert.equal(questionReads, 2, "post-write call must recompute, not serve the warm section");
+    assert.ok(!second || !second.includes("still open?"));
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("memoryDirSources hotCacheEnabled=false bypasses the section cache", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-optout-"));
+  try {
+    const cfg = parseConfig({ creationMemoryEnabled: true, commitmentLedgerEnabled: true });
+    const nowIso = new Date().toISOString();
+    let questionReads = 0;
+    const options = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "optout",
+      swrTtlMs: 60_000,
+      memoryDirSources: [{ dir, hotCacheEnabled: false }],
+      readQuestions: async () => {
+        questionReads += 1;
+        return [{ id: "q-oo", question: "uncached?", priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    };
+    await maybeBuildProactiveSignalsSection(options);
+    await maybeBuildProactiveSignalsSection(options);
+    assert.equal(questionReads, 2, "opted-out store must not serve the section cache");
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a joining caller's own maxWaitMs bounds the shared cold build", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-join-"));
+  try {
+    const cfg = parseConfig({ creationMemoryEnabled: true, commitmentLedgerEnabled: true });
+    const nowIso = new Date().toISOString();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const base = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "join",
+      swrTtlMs: 60_000,
+      readQuestions: async () => {
+        await gate;
+        return [{ id: "q-j", question: "slow question", priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    };
+    const first = maybeBuildProactiveSignalsSection({ ...base, maxWaitMs: 5_000 });
+    // Let the first call register its in-flight build, then join with a
+    // 25ms budget — it must not wait out the 5s build.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const started = Date.now();
+    const joined = await maybeBuildProactiveSignalsSection({ ...base, maxWaitMs: 25 });
+    const elapsed = Date.now() - started;
+    release();
+    await first;
+    assert.equal(joined, null, "joiner past its own budget gets no section");
+    assert.ok(elapsed < 1_000, `join waited ${elapsed}ms, past its 25ms budget`);
   } finally {
     clearProactiveCommitmentsCacheForTest();
     await rm(dir, { recursive: true, force: true });

@@ -1,4 +1,5 @@
 import { resolveCreationMemoryCapabilities } from "./capabilities.js";
+import { invalidateProactiveSignalsSectionCache, serveProactiveSignalsSection, type ProactiveSectionComputation } from "./proactive-section-cache.js";
 import { log } from "./logger.js";
 import type { PluginConfig } from "./types.js";
 /**
@@ -317,9 +318,7 @@ export function clearProactiveCommitmentsCacheForTest(): void {
   commitmentsCache.clear();
   inFlightCommitments.clear();
   inFlightQuestionReads.clear();
-  proactiveSectionCache.clear();
-  proactiveSectionInflight.clear();
-  proactiveSectionRefreshes.clear();
+  invalidateProactiveSignalsSectionCache();
 }
 
 function unquoteYamlScalar(raw: string | undefined): string {
@@ -800,122 +799,12 @@ export interface MaybeBuildProactiveSignalsOptions {
   swrTtlMs?: number;
 }
 
-const DEFAULT_PROACTIVE_SECTION_CACHE_TTL_MS = 30_000;
-const MAX_PROACTIVE_SECTION_CACHE_ENTRIES = 32;
-
-interface CachedProactiveSection {
-  fetchedAtMs: number;
-  section: string | null;
-}
-
-interface ProactiveSectionComputation {
-  section: string | null;
-  /** True when every collector settled inside the wait budget — only a
-   *  settled result is safe to cache (a deadline-cut build is partial). */
-  settled: boolean;
-}
-
-const proactiveSectionCache = new Map<string, CachedProactiveSection>();
-const proactiveSectionInflight = new Map<string, Promise<ProactiveSectionComputation>>();
-const proactiveSectionRefreshes = new Set<string>();
-
-function setProactiveSectionCache(key: string, entry: CachedProactiveSection): void {
-  if (proactiveSectionCache.has(key)) {
-    proactiveSectionCache.delete(key);
-  } else if (proactiveSectionCache.size >= MAX_PROACTIVE_SECTION_CACHE_ENTRIES) {
-    const oldestKey = proactiveSectionCache.keys().next().value;
-    if (oldestKey !== undefined) proactiveSectionCache.delete(oldestKey);
-  }
-  proactiveSectionCache.set(key, entry);
-}
-
-function proactiveSectionCacheKey(options: MaybeBuildProactiveSignalsOptions): string {
-  const caps = resolveCreationMemoryCapabilities(options.config);
-  // Cache keys use the caller's dir strings verbatim: storage doubles in
-  // tests can leave `dir` unset, and a key only needs to distinguish
-  // contexts — spelling variants of one dir merely occupy separate slots.
-  const normalizeSources = (
-    sources: ReadonlyArray<{
-      dir: string;
-      corpusVersion?: number;
-      cacheKeyId?: string;
-      hotCacheEnabled?: boolean;
-      hotCacheTtlMs?: number;
-      readMemoryByPath?: unknown;
-    }>,
-  ): unknown[] =>
-    sources
-      .map((s) => [
-        s.dir ?? null,
-        s.corpusVersion ?? null,
-        s.cacheKeyId ?? null,
-        s.hotCacheEnabled ?? null,
-        s.hotCacheTtlMs ?? null,
-        s.readMemoryByPath !== undefined,
-      ])
-      .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
-  return JSON.stringify({
-    dir: options.memoryDir ?? null,
-    dirs: options.memoryDirs ? normalizeSources(options.memoryDirs.map((dir) => ({ dir }))) : null,
-    sources: options.memoryDirSources ? normalizeSources(options.memoryDirSources) : null,
-    corpusVersion: options.corpusVersion ?? null,
-    questionCacheKeyId: options.questionCacheKeyId ?? null,
-    namespace: options.namespace ?? null,
-    caps,
-    hasReadAll: options.readAllMemories !== undefined,
-    hasQuestions: options.readQuestions !== undefined,
-    hasList: options.listContradictions !== undefined,
-  });
-}
-
-function scheduleProactiveSectionRefresh(
-  key: string,
-  options: MaybeBuildProactiveSignalsOptions,
-  clock: () => number,
-): void {
-  if (proactiveSectionRefreshes.has(key)) return;
-  proactiveSectionRefreshes.add(key);
-  void computeProactiveSignalsSection(options)
-    .then((result) => {
-      if (result.settled) {
-        setProactiveSectionCache(key, { fetchedAtMs: clock(), section: result.section });
-      }
-    })
-    .catch(() => {})
-    .finally(() => proactiveSectionRefreshes.delete(key));
-}
+export { invalidateProactiveSignalsSectionCache } from "./proactive-section-cache.js";
 
 export async function maybeBuildProactiveSignalsSection(
   options: MaybeBuildProactiveSignalsOptions,
 ): Promise<string | null> {
-  if (!options.enabled) return null;
-  if (options.asOfMs !== undefined) return null;
-  const clock = options.now ?? Date.now;
-  const ttlMs = options.swrTtlMs ?? DEFAULT_PROACTIVE_SECTION_CACHE_TTL_MS;
-  if (ttlMs <= 0) {
-    return (await computeProactiveSignalsSection(options)).section;
-  }
-  const key = proactiveSectionCacheKey(options);
-  const cached = proactiveSectionCache.get(key);
-  if (cached && clock() - cached.fetchedAtMs < ttlMs) return cached.section;
-  if (cached) {
-    // Stale-while-revalidate: recall never waits on the refresh — the last
-    // settled section serves now and the bounded recompute lands for the
-    // next call. A failed or deadline-cut refresh keeps the stale entry.
-    scheduleProactiveSectionRefresh(key, options, clock);
-    return cached.section;
-  }
-  const pending = proactiveSectionInflight.get(key);
-  if (pending) return (await pending).section;
-  const flight = computeProactiveSignalsSection(options).then((result) => {
-    proactiveSectionInflight.delete(key);
-    if (result.settled) {
-      setProactiveSectionCache(key, { fetchedAtMs: clock(), section: result.section });
-    }
-    return result;
-  });
-  proactiveSectionInflight.set(key, flight);
-  return (await flight).section;
+  return serveProactiveSignalsSection(options, computeProactiveSignalsSection);
 }
 
 async function computeProactiveSignalsSection(
