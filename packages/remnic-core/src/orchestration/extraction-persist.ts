@@ -1,6 +1,6 @@
 import { classifyExtractionOrigin, type ExtractionSourceContext } from "./extraction-origin-context.js";
 import { confirmActiveFactDuplicate, persistUnderFactDedupWindow } from "./fact-dedup-window.js";
-import { backfillDuplicateTemporalBounds, runDedupPostConfirm, type DedupPostConfirmContext } from "./extraction-persist-dedup.js";
+import { backfillDuplicateTemporalBounds, resolveDedupContradictionOnSurvivor, runDedupPostConfirm, type DedupPostConfirmContext } from "./extraction-persist-dedup.js";
 import { writePromotionUnderFactDedupWindow } from "./promotion-dedup-window.js";
 import { CommittedWriteFinalization, rethrowAfterCommittedWriteFinalization } from "./extraction-persist-failure.js";
 import { evaluateInjectionScreen, screenEntityForIndex, screenPersistStrings } from "./extraction-injection-gate.js";
@@ -1984,7 +1984,8 @@ export class ExtractionPersistCoordinator {
         faithfulnessEnforceStatus !== "pending_review"
       ) {
         const targetNamespace = this.deps.storageDirNamespace(targetStorage.dir);
-        const factEntityRef = fact.entityRef;
+        const candidateEntityRef: unknown = fact.entityRef;
+        const factEntityRef = typeof candidateEntityRef === "string" ? candidateEntityRef : undefined;
         contradiction = await this.deps.checkForContradiction(
           fact.content,
           writeCategory,
@@ -2170,6 +2171,12 @@ export class ExtractionPersistCoordinator {
               }),
           ).catch(finalizeOnWindowFailure);
           if (parentWriteOutcome.suppressed) {
+            // The window suppressed this write AFTER contradiction detection
+            // ran: hand the verdict to the winning copy (resolve + annotate).
+            // Discarding it would lose an alarmed CUSUM authorization — the
+            // accumulator already reset, and the winner's own verdict may not
+            // have authorized the retire.
+            await resolveDedupContradictionOnSurvivor(dedupPostConfirmCtx, contradiction);
             // Codex P2: backfill bounds onto the winning copy first.
             await backfillDuplicateTemporalBounds(dedupPostConfirmCtx);
             log.info(`dedup: raced duplicate suppressed in fact-dedup window (chunked parent) for storage ${targetStorage.dir}`);
@@ -2594,6 +2601,12 @@ export class ExtractionPersistCoordinator {
         },
       ).catch(finalizeOnWindowFailure);
       if (factWriteOutcome.suppressed) {
+        // The window suppressed this write AFTER contradiction detection
+        // ran: hand the verdict to the winning copy (resolve + annotate).
+        // Discarding it would lose an alarmed CUSUM authorization — the
+        // accumulator already reset, and the winner's own verdict may not
+        // have authorized the retire.
+        await resolveDedupContradictionOnSurvivor(dedupPostConfirmCtx, contradiction);
         // Codex P2: backfill bounds onto the window's winning copy first.
         await backfillDuplicateTemporalBounds(dedupPostConfirmCtx);
         log.info(`dedup: raced duplicate suppressed in fact-dedup window for storage ${targetStorage.dir}`);

@@ -7,7 +7,14 @@
 //! observe or resolve either.
 
 import type { StorageManager } from "../storage.js";
-import type { ExtractedFact, ImportanceLevel, MemoryCategory, PluginConfig } from "../types.js";
+import type {
+  ExtractedFact,
+  ImportanceLevel,
+  MemoryCategory,
+  MemoryFile,
+  MemoryFrontmatter,
+  PluginConfig,
+} from "../types.js";
 import type { FactEventTime } from "../event-time.js";
 import type { FaithfulnessResult } from "../extraction-faithfulness.js";
 import type { JudgeVerdict } from "../extraction-judge.js";
@@ -84,6 +91,18 @@ export function dedupFactEligibleForResolution(ctx: DedupPostConfirmContext): bo
   );
 }
 
+/** The verdict shape `checkForContradiction` returns — hoisted so the
+ *  window-suppression paths can hand an already-detected verdict back in. */
+export type DedupContradictionVerdict = {
+  supersededId: string;
+  confidence: number;
+  reason: string;
+  supersededPath: string;
+  supersededCreated: string;
+  supersededTags: string[];
+  supersedeAuthorized?: boolean;
+};
+
 /** Repeated identical evidence still advances the per-entity CUSUM gate —
  *  skipping the check would freeze the accumulator below alarm forever.
  *  Detection runs against the surviving copy; when the alarm fires the
@@ -92,18 +111,7 @@ export function dedupFactEligibleForResolution(ctx: DedupPostConfirmContext): bo
  *  confirm matched, never a content-only lookalike), and every detected
  *  verdict records a `contradicts` link on it for review. */
 async function observeAndResolveDedupContradiction(ctx: DedupPostConfirmContext): Promise<void> {
-  let contradiction:
-    | {
-        supersededId: string;
-        confidence: number;
-        reason: string;
-        supersededPath: string;
-        supersededCreated: string;
-        supersededTags: string[];
-        supersedeAuthorized?: boolean;
-      }
-    | null
-    | undefined;
+  let contradiction: DedupContradictionVerdict | null | undefined;
   if (
     resolveRecallEnhancementCapabilities(ctx.deps.config).contradictionDetection &&
     dedupFactEligibleForResolution(ctx)
@@ -120,6 +128,21 @@ async function observeAndResolveDedupContradiction(ctx: DedupPostConfirmContext)
       },
     );
   }
+  await resolveDedupContradictionOnSurvivor(ctx, contradiction);
+}
+
+/** Apply an already-detected verdict to the surviving duplicate: retire the
+ *  old memory under the survivor's id when the gate authorized it, then
+ *  annotate the survivor. Shared by the post-confirm observe path (fresh
+ *  verdict) and the fact-dedup-window suppression paths — a write that
+ *  loses the window race must still land its alarmed verdict on the winner,
+ *  because re-detecting would double-advance the CUSUM accumulator and the
+ *  suppressed caller otherwise discards an authorization the gate already
+ *  consumed. */
+export async function resolveDedupContradictionOnSurvivor(
+  ctx: DedupPostConfirmContext,
+  contradiction: DedupContradictionVerdict | null | undefined,
+): Promise<void> {
   if (!contradiction) return;
   const existing = await findActiveConnectorDuplicate(ctx.storage, ctx.dedupMatchOpts);
   if (!existing) {
@@ -128,6 +151,7 @@ async function observeAndResolveDedupContradiction(ctx: DedupPostConfirmContext)
     );
     return;
   }
+  let survivorIsReplacement = false;
   if (contradiction.supersedeAuthorized && ctx.deps.config.contradictionAutoResolve) {
     // Resolve against the already-persisted copy, not a new write: it is
     // the replacement the gate has now authorized.
@@ -142,20 +166,64 @@ async function observeAndResolveDedupContradiction(ctx: DedupPostConfirmContext)
     // contradiction candidate.
     if (outcome === "resolved" || outcome === "lost_race") {
       await ctx.anchorSnapshots.remove(ctx.storage, contradiction.supersededId);
+      // The forward `supersedes` edge belongs on the survivor only when the
+      // retire actually landed under its id — a lost race may have retired
+      // the old memory under a different replacement, and claiming
+      // supersession there would fork the chain.
+      try {
+        const retired = await ctx.storage.getMemoryById(contradiction.supersededId);
+        survivorIsReplacement =
+          retired?.frontmatter.status === "superseded" &&
+          retired.frontmatter.supersededBy === existing.frontmatter.id;
+      } catch (err) {
+        log.warn(`dedup: supersession state read for ${contradiction.supersededId} failed: ${err}`);
+      }
     }
   }
   // Every detected verdict annotates the surviving copy — alarmed or merely
-  // accumulating, the contradiction link is recorded for review instead of
-  // being discarded with the verdict.
-  try {
-    await ctx.storage.addLinksToMemory(existing.frontmatter.id, [
-      {
+  // accumulating — with the contradiction link recorded for review, plus
+  // `supersedes` when this resolve made the survivor the replacement (the
+  // normal write path persists both on the new write's envelope).
+  // `existing` may live on the cold tier: `findActiveConnectorDuplicate`
+  // unions hot+cold, but `addLinksToMemory` scans hot only and returns
+  // false, so patch the returned MemoryFile by path instead. The write is
+  // fingerprint-checked first; on a concurrent change re-lookup once and
+  // patch the fresh snapshot.
+  const annotate = (target: MemoryFile): Partial<MemoryFrontmatter> => {
+    const links = [...(target.frontmatter.links ?? [])];
+    if (
+      !links.some(
+        (l) => l.targetId === contradiction.supersededId && l.linkType === "contradicts",
+      )
+    ) {
+      links.push({
         targetId: contradiction.supersededId,
         linkType: "contradicts",
         strength: contradiction.confidence,
         reason: contradiction.reason,
-      },
-    ]);
+      });
+    }
+    const patch: Partial<MemoryFrontmatter> = {
+      links,
+      updated: new Date().toISOString(),
+    };
+    if (survivorIsReplacement) patch.supersedes = contradiction.supersededId;
+    return patch;
+  };
+  try {
+    let target: MemoryFile | null = existing;
+    let wrote = await ctx.storage.writeMemoryFrontmatterIfUnchanged(target, annotate(target));
+    if (!wrote) {
+      target = await findActiveConnectorDuplicate(ctx.storage, ctx.dedupMatchOpts);
+      if (target) {
+        wrote = await ctx.storage.writeMemoryFrontmatter(target, annotate(target));
+      }
+    }
+    if (!wrote) {
+      log.warn(
+        `dedup: recording contradiction link on surviving copy ${existing.frontmatter.id} failed`,
+      );
+    }
   } catch (err) {
     log.warn(`dedup: recording contradiction link on surviving copy failed: ${err}`);
   }
