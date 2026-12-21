@@ -183,6 +183,7 @@ export class EmbeddingFallback {
    * simply has no entry.
    */
   private readonly annIndexByLoadedIndex = new WeakMap<EmbeddingIndexFile, HnswIndex>();
+  private readonly annIndexDimsByLoadedIndex = new WeakMap<EmbeddingIndexFile, ReadonlySet<number>>();
   /** True when the cached index came from a published generation. */
   private loadedFromDisk = false;
   private identityProbe: { stamp: string; identity: EmbeddingIndexIdentity | null } | null = null;
@@ -430,6 +431,20 @@ export class EmbeddingFallback {
     // Zero-norm query: every cosine is 0, so the contract is "first `limit`
     // ids in index order" — only the exact scan can honor it.
     if (!hasVectorNorm(queryVector)) return null;
+    // The ANN graph L2-normalizes each vector over its FULL length, while
+    // the exact scan scores cosine over the shared prefix — the metrics
+    // agree only when every compared vector shares the query's dimension.
+    // Mixed or mismatched dims fall back to the exact scan.
+    let dims = this.annIndexDimsByLoadedIndex.get(index);
+    if (dims === undefined) {
+      const collected = new Set<number>();
+      for (const entry of Object.values(index.entries)) {
+        collected.add(entry.vector.length);
+      }
+      dims = collected;
+      this.annIndexDimsByLoadedIndex.set(index, dims);
+    }
+    if (dims.size !== 1 || !dims.has(queryVector.length)) return null;
     let ann = this.annIndexByLoadedIndex.get(index);
     if (ann === undefined) {
       ann = HnswIndex.build(index.entries);
@@ -1018,6 +1033,7 @@ export class EmbeddingFallback {
     // Mutations above edit index.entries in place; any ANN graph cached for
     // this object is now stale, so the next search rebuilds it.
     this.annIndexByLoadedIndex.delete(index);
+    this.annIndexDimsByLoadedIndex.delete(index);
     this.identityProbe = {
       stamp: await this.store.identityStamp(),
       identity: { provider: index.provider, model: index.model },

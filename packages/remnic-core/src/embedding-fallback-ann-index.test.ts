@@ -102,3 +102,35 @@ test("removeFromIndex after an ANN search drops the entry from results", async (
     "removed entry must not reappear via a stale ANN graph",
   );
 });
+
+test("mixed-dimension index falls back to the exact scan", async (t) => {
+  const memoryDir = await newMemoryDir();
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  t.after(() => clearHostEmbeddingProvidersForTest());
+  // Provider returns 4-dim vectors for narrow texts and 8-dim for wide ones,
+  // so the stored index mixes dimensions — the HNSW metric (full-length
+  // normalized cosine) cannot match the exact scan's shared-prefix cosine.
+  const mixedProvider: HostEmbeddingProvider = {
+    id: "mixed-dim-model",
+    model: "mixed-dim-model",
+    embed: async (text: string) => {
+      const dim = text.includes("wide") ? 8 : 4;
+      const vec = new Array<number>(dim).fill(0);
+      for (let i = 0; i < text.length; i++) vec[i % dim] += text.charCodeAt(i) % 13;
+      return vec;
+    },
+  };
+  t.after(registerHostEmbeddingProvider(memoryDir, mixedProvider));
+
+  const fallback = new EmbeddingFallback(annConfig(memoryDir));
+  await fallback.indexFile("mem-narrow", ALPHA, "namespaces/alpha/facts/a.md");
+  await fallback.indexFile(
+    "mem-wide",
+    "wide fact about quorum certificates and wide consensus rounds",
+    "namespaces/alpha/facts/b.md",
+  );
+
+  const hits = await fallback.search("wide fact about quorum", 5);
+  assert.ok(hits.length > 0, "mixed-dim index must still serve results via exact scan");
+  assert.equal(hits[0]?.id, "mem-wide", "exact scan ordering must be preserved");
+});

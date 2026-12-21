@@ -914,22 +914,29 @@ export class RecallSearchPipelineCoordinator {
     }
 
     // Optional reranking (default off). "local" uses the LLM prompt;
-    // "cloud" calls a /v1/rerank cross-encoder endpoint (#3867). Fail-open.
+    // "cloud" calls a /v1/rerank cross-encoder endpoint (#3867). Fail-open;
+    // the shared cold-tier deadline and request signal bound the stage.
     if (caps.rerank) {
-      results = await applyRecallRerankProvider({
-        provider: this.deps.config.rerankProvider,
-        query: options.prompt,
+      results = await runColdStepWithinDeadline(
+        "rerank",
         results,
-        local: this.deps.fastLlmForRerank,
-        cloudUrl: this.deps.config.rerankCloudUrl,
-        cloudModel: this.deps.config.rerankCloudModel,
-        cloudApiKeyEnv: this.deps.config.rerankCloudApiKeyEnv,
-        timeoutMs: this.deps.config.rerankTimeoutMs,
-        maxCandidates: this.deps.config.rerankMaxCandidates,
-        cache: this.deps.rerankCache,
-        cacheEnabled: caps.rerankCache,
-        cacheTtlMs: this.deps.config.rerankCacheTtlMs,
-      });
+        (stepSignal) =>
+          applyRecallRerankProvider({
+            provider: this.deps.config.rerankProvider,
+            query: options.prompt,
+            results,
+            local: this.deps.fastLlmForRerank,
+            cloudUrl: this.deps.config.rerankCloudUrl,
+            cloudModel: this.deps.config.rerankCloudModel,
+            cloudApiKeyEnv: this.deps.config.rerankCloudApiKeyEnv,
+            timeoutMs: this.deps.config.rerankTimeoutMs,
+            maxCandidates: this.deps.config.rerankMaxCandidates,
+            cache: this.deps.rerankCache,
+            cacheEnabled: caps.rerankCache,
+            cacheTtlMs: this.deps.config.rerankCacheTtlMs,
+            signal: stepSignal,
+          }),
+      );
     }
 
     if (caps.recallTrustScore && results.length > 0) {

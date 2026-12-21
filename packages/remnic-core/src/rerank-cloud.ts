@@ -39,6 +39,9 @@ export interface RerankCloudOptions {
   cache?: RerankCache;
   cacheEnabled: boolean;
   cacheTtlMs: number;
+  /** Caller deadline/request signal, composed with the cloud timeout so a
+   *  spent assembly budget or disconnect stops the in-flight request. */
+  signal?: AbortSignal;
   /** Test seam; defaults to the global fetch. */
   fetchImpl?: typeof fetch;
 }
@@ -145,7 +148,10 @@ export async function rerankCloudOrNoop(opts: RerankCloudOptions): Promise<strin
       method: "POST",
       headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal:
+        opts.signal !== undefined
+          ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)])
+          : AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
     log.debug(

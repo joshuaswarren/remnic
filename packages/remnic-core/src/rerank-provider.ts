@@ -40,6 +40,8 @@ export interface RecallRerankProviderOptions {
   cache?: RerankCache;
   cacheEnabled: boolean;
   cacheTtlMs: number;
+  /** Step deadline/request signal forwarded to the cloud transport. */
+  signal?: AbortSignal;
 }
 
 export async function applyRecallRerankProvider(
@@ -72,6 +74,7 @@ export async function applyRecallRerankProvider(
           url: opts.cloudUrl,
           model: opts.cloudModel,
           apiKeyEnv: opts.cloudApiKeyEnv,
+          signal: opts.signal,
         });
   if (ranked && ranked.length > 0) {
     return reorderByRankedKeys(opts.results, ranked, rerankId);

@@ -226,3 +226,24 @@ test("cache hit skips the HTTP call; only successful rankings are cached", async
   assert.deepEqual(recovered, ["ns|c.md", "ns|a.md", "ns|b.md"]);
   assert.equal(badCalls.length, 1);
 });
+
+test("caller signal aborts the in-flight request and fails open", async () => {
+  const controller = new AbortController();
+  let sawSignal: AbortSignal | null | undefined;
+  const { impl } = fakeFetch((_input, init) => {
+    sawSignal = init?.signal;
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () =>
+        reject(new DOMException("The operation was aborted.", "AbortError")),
+      );
+    });
+  });
+  const pending = rerankCloudOrNoop({
+    ...baseOpts,
+    fetchImpl: impl,
+    signal: controller.signal,
+  });
+  controller.abort();
+  assert.equal(await pending, null);
+  assert.ok(sawSignal instanceof AbortSignal, "fetch must receive a composed abort signal");
+});

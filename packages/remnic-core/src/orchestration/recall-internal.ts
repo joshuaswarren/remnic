@@ -3826,22 +3826,29 @@ export class RecallInternalCoordinator {
 
       // Optional reranking (default off). "local" uses the LLM prompt;
       // "cloud" calls a /v1/rerank cross-encoder endpoint (#3867).
-      // Fail-open if rerank fails/slow.
+      // Fail-open if rerank fails/slow; the shared assembly deadline and the
+      // request signal bound the stage like every other assembly step.
       if (caps.rerank) {
-        memoryResults = await applyRecallRerankProvider({
-          provider: this.deps.config.rerankProvider,
-          query: retrievalQuery,
-          results: memoryResults,
-          local: this.deps.fastLlmForRerank,
-          cloudUrl: this.deps.config.rerankCloudUrl,
-          cloudModel: this.deps.config.rerankCloudModel,
-          cloudApiKeyEnv: this.deps.config.rerankCloudApiKeyEnv,
-          timeoutMs: this.deps.config.rerankTimeoutMs,
-          maxCandidates: this.deps.config.rerankMaxCandidates,
-          cache: this.deps.rerankCache,
-          cacheEnabled: caps.rerankCache,
-          cacheTtlMs: this.deps.config.rerankCacheTtlMs,
-        });
+        memoryResults = await awaitAssemblyStep(
+          "rerank",
+          (stepSignal) =>
+            applyRecallRerankProvider({
+              provider: this.deps.config.rerankProvider,
+              query: retrievalQuery,
+              results: memoryResults,
+              local: this.deps.fastLlmForRerank,
+              cloudUrl: this.deps.config.rerankCloudUrl,
+              cloudModel: this.deps.config.rerankCloudModel,
+              cloudApiKeyEnv: this.deps.config.rerankCloudApiKeyEnv,
+              timeoutMs: this.deps.config.rerankTimeoutMs,
+              maxCandidates: this.deps.config.rerankMaxCandidates,
+              cache: this.deps.rerankCache,
+              cacheEnabled: caps.rerankCache,
+              cacheTtlMs: this.deps.config.rerankCacheTtlMs,
+              signal: stepSignal,
+            }),
+          memoryResults,
+        );
       }
 
       // Trust-reweighting stage. TrustScore (issue #1577) SUBSUMES the Memory
