@@ -30,6 +30,18 @@ export const LOCAL_READ_MS_DEFAULT = 250;
 const QMD_MS = readEnvMs("REMNIC_RECALL_QMD_MS") ?? QMD_MS_DEFAULT;
 const LOCAL_READ_MS = readEnvMs("REMNIC_RECALL_LOCAL_READ_MS") ?? LOCAL_READ_MS_DEFAULT;
 
+/**
+ * Live deadline budget for the interactive HTTP ceiling: the env-resolved
+ * QMD + local-read budgets, floored at the interactive reserve. Computed per
+ * call so deploy overrides raised above the defaults still fit inside the
+ * ceiling the envelope advertises.
+ */
+export function resolveInteractiveBudgetCeilingMs(): number {
+  const qmdMs = readEnvMs("REMNIC_RECALL_QMD_MS") ?? QMD_MS_DEFAULT;
+  const localReadMs = readEnvMs("REMNIC_RECALL_LOCAL_READ_MS") ?? LOCAL_READ_MS_DEFAULT;
+  return Math.max(INTERACTIVE_RECALL_MS, qmdMs + localReadMs);
+}
+
 function readEnvMs(name: string): number | undefined {
   const raw = process.env[name];
   if (!raw) return undefined;

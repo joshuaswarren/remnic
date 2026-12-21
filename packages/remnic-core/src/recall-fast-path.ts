@@ -9,7 +9,7 @@ import type { RecallRequest } from "./access-schema.js";
 import type { EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
 import { MEMORY_CONTEXT_UNAVAILABLE_NOTE } from "./recall-context-composition.js";
 import { tokenCapabilityStore } from "./access-token-capabilities.js";
-import { INTERACTIVE_RECALL_MS, LOCAL_READ_MS_DEFAULT, QMD_MS_DEFAULT } from "./orchestration/recall-interactive.js";
+import { resolveInteractiveBudgetCeilingMs } from "./orchestration/recall-interactive.js";
 import { resolveRecallStateViewActive } from "./recall-state-view-admission.js";
 import { resolveClientDeadlineAtMs } from "./recall-qos.js";
 import type { ServerResponse } from "node:http";
@@ -63,7 +63,7 @@ export function buildRecallTransportEnvelope(
     // The QMD budget must fit inside the interactive ceiling or the entry
     // abort kills the very search the budget was raised for (#3843 live
     // regression: real hybrid search takes 44-160 ms vs the old 30 ms).
-    const ceiling = now + Math.max(INTERACTIVE_RECALL_MS, QMD_MS_DEFAULT + LOCAL_READ_MS_DEFAULT);
+    const ceiling = now + resolveInteractiveBudgetCeilingMs();
     recallEnvelope.deadlineMs = Math.min(ceiling, resolveClientDeadlineAtMs(body.deadlineMs, now) ?? ceiling);
   }
   if (overlays.disclosure !== undefined) recallEnvelope.disclosure = overlays.disclosure;
