@@ -197,7 +197,10 @@ export async function readBoundedRecentEntries(
   // so the budget goes to the most recent files first. Undated files are
   // appended only after all dated files, and only if budget remains.
   stampedDated.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const stampedUndated = await mapLimited(undated, stamp);
+  // When the dated files already fill the budget the slice below drops
+  // every undated file, so stat'ing them at all would be wasted I/O.
+  const stampedUndated =
+    stampedDated.length >= maxFiles ? [] : await mapLimited(undated, stamp);
   stampedUndated.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const visited = [...stampedDated, ...stampedUndated].slice(0, maxFiles);
   const results = await mapLimited(visited, async ({ filePath }) => {

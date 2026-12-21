@@ -84,6 +84,108 @@ test("bounded read stops at the file budget, newest-modified first", async () =>
   }
 });
 
+test("dated partitions win the budget over newer-modified legacy files", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "remnic-bounded-legacy-"));
+  try {
+    const now = Date.now();
+    const today = new Date(now).toISOString().slice(0, 10);
+    const dated = await writeDaily(root, "a", today, [entry("a", "dated", now - 60_000)]);
+    const legacy = path.join("main", "a", "legacy.jsonl");
+    await writeFile(
+      path.join(root, legacy),
+      `${JSON.stringify(entry("a", "legacy", now - 30_000))}\n`,
+    );
+    // The legacy file carries the NEWER mtime: without dated-first
+    // ordering a budget of 1 would spend the whole visit on it.
+    await utimes(path.join(root, dated), new Date(now - 3_600_000), new Date(now - 3_600_000));
+    await utimes(path.join(root, legacy), new Date(now), new Date(now));
+    const got = await readBoundedRecentEntries(
+      root,
+      [dated, legacy],
+      new Date(now - 12 * 3_600_000),
+      new Date(now + 1),
+      1,
+    );
+    assert.deepEqual(
+      got.map((e) => e.turnId),
+      ["dated"],
+      "the dated partition must claim the single visit, not the newer legacy file",
+    );
+    // Budget left over visits the legacy file too; the result is
+    // timestamp-sorted, so the older dated entry leads.
+    const wide = await readBoundedRecentEntries(
+      root,
+      [dated, legacy],
+      new Date(now - 12 * 3_600_000),
+      new Date(now + 1),
+      2,
+    );
+    assert.deepEqual(wide.map((e) => e.turnId), ["dated", "legacy"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a saturated dated budget stats no undated files at all", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "remnic-bounded-nostat-"));
+  try {
+    const now = Date.now();
+    const today = new Date(now).toISOString().slice(0, 10);
+    const files = [
+      await writeDaily(root, "a", today, [entry("a", "t0", now - 60_000)]),
+      await writeDaily(root, "b", today, [entry("b", "t1", now - 30_000)]),
+      path.join("main", "a", "legacy.jsonl"),
+    ];
+    await writeFile(
+      path.join(root, files[2]),
+      `${JSON.stringify(entry("a", "legacy", now - 15_000))}\n`,
+    );
+    const end = new Date(now + 1);
+    const start = new Date(now - 12 * 3_600_000);
+    // Dated files = budget = 2: the undated file is never stamped nor
+    // visited — its entry cannot surface.
+    const got = await readBoundedRecentEntries(root, files, start, end, 2);
+    assert.deepEqual(got.map((e) => e.turnId), ["t0", "t1"]);
+    // And the reverse bound: the undated file IS visited when budget
+    // remains — proof the gate only skips it when dated files saturate.
+    const wide = await readBoundedRecentEntries(root, files, start, end, 5);
+    assert.deepEqual(wide.map((e) => e.turnId), ["t0", "t1", "legacy"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the budget spends exactly maxFiles visits, newest-mtime first", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "remnic-bounded-exact-"));
+  try {
+    const now = Date.now();
+    const today = new Date(now).toISOString().slice(0, 10);
+    const files: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      files.push(await writeDaily(root, `ch${i}`, today, [entry(`s${i}`, `t${i}`, now - (i + 1) * 60_000)]));
+    }
+    // Newest-mtime first: t0 is the most recently modified file.
+    for (let i = 0; i < files.length; i += 1) {
+      const at = new Date(now - i * 60_000);
+      await utimes(path.join(root, files[i]), at, at);
+    }
+    const got = await readBoundedRecentEntries(
+      root,
+      files,
+      new Date(now - 12 * 3_600_000),
+      new Date(now + 1),
+      2,
+    );
+    assert.deepEqual(
+      got.map((e) => e.turnId),
+      ["t1", "t0"],
+      "exactly the two newest-modified files are visited, result timestamp-sorted",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("bounded read rejects a non-positive budget", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "remnic-bounded-bad-"));
   try {
