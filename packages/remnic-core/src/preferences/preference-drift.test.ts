@@ -834,6 +834,45 @@ test("as_of_ts filters candidates by temporal validity at the rewound instant", 
   }
 });
 
+test("as_of_ts keeps a superseded preference that was still valid at the rewound instant (#3880)", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-drift-asof-superseded-"));
+  try {
+    const storage = new StorageManager(dir);
+    await seedFixture(storage);
+    // Legacy supersession: status flipped and supersededAt written, no invalid_at.
+    await writeMemory(storage, "pref-superseded", "preference", "User prefers vim keybindings.", [
+      "status: superseded",
+      `supersededAt: ${new Date(NOW.getTime() - 5 * DAY_MS).toISOString()}`,
+    ]);
+
+    const present = await scan(storage, dir, driftConfig(), { lookup: async () => [] });
+    assert.equal(present.eligible, 3, "superseded preferences stay excluded at the present instant");
+    assert.equal(
+      present.findings.find((f) => f.memoryId === "pref-superseded"),
+      undefined,
+    );
+
+    const beforeSupersession = await scan(storage, dir, driftConfig(), {
+      asOfTs: NOW.getTime() - 10 * DAY_MS,
+      lookup: async () => [],
+    });
+    assert.equal(beforeSupersession.eligible, 4, "still valid at the rewound instant → candidate");
+    assert.ok(findingFor(beforeSupersession.findings, "pref-superseded"));
+
+    const afterSupersession = await scan(storage, dir, driftConfig(), {
+      asOfTs: NOW.getTime() - 2 * DAY_MS,
+      lookup: async () => [],
+    });
+    assert.equal(afterSupersession.eligible, 3, "already superseded at the rewound instant → excluded");
+    assert.equal(
+      afterSupersession.findings.find((f) => f.memoryId === "pref-superseded"),
+      undefined,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("as_of_ts refuses apply mode — a rewound view cannot stamp the present", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-drift-asof-apply-"));
   try {

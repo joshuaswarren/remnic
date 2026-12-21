@@ -209,7 +209,10 @@ function tsMs(value: unknown): number | null {
  * Statuses that make a memory a drift candidate. Stated as an inclusion set,
  * never an exclusion list, so a newly added status can never leak through
  * (§41): `superseded`, `archived`, `quarantined`, `rejected`, and
- * `pending_review` preferences are all excluded by construction.
+ * `pending_review` preferences are all excluded by construction — except
+ * `superseded` under an `as_of_ts` rewind, where the temporal interval check
+ * (`isValidAsOf`) decides whether the row was still valid at that instant
+ * (#3880), mirroring `graph-recall-coordinator`'s historical-as-of rule.
  */
 const CANDIDATE_STATUSES: Partial<Record<MemoryStatus, true>> = { active: true };
 
@@ -425,7 +428,14 @@ export async function runPreferenceDriftScan(
   const eligible = all.filter((m) => {
     const fm = m.frontmatter;
     if (fm.category !== "preference") return false;
-    if (CANDIDATE_STATUSES[fm.status ?? "active"] !== true) return false;
+    // A rewound (as_of) scan must see preferences that were retired by
+    // supersession after the rewound instant: their status is `superseded`
+    // now, but `isValidAsOf` below models the half-open validity interval
+    // (supersededAt fallback in `effectiveInvalidAt`) and keeps only the
+    // rows still valid at `asOfMs` (#3880).
+    const status = fm.status ?? "active";
+    const supersededVisibleAtAsOf = asOfMs !== undefined && status === "superseded";
+    if (CANDIDATE_STATUSES[status] !== true && !supersededVisibleAtAsOf) return false;
     if (typeof fm.id !== "string" || fm.id.length === 0) return false;
     if (!m.content || m.content.trim().length === 0) return false;
     const bornMs = tsMs(fm.created) ?? tsMs(fm.updated);
