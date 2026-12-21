@@ -1,11 +1,12 @@
 /**
- * P0 2026-12-20 (jarvis-ml remnic-server saturation): every keyed observe
+ * P0 2026-12-20 (live remnic-server saturation): every keyed observe
  * re-read and JSON.parsed the WHOLE access-idempotency state file, because
  * reload({forceRefresh:true}) only skipped when the file was strictly older
  * than the last load. At 512 entries / 382 KB that was ~16 ms of synchronous
  * parse per request on the event loop, which is what starved GET /health and
  * POST /recall. reload now keeps the in-memory snapshot while the file's
- * mtime AND size are unchanged; a write by another process still re-reads.
+ * mtime, size, ctime, dev and inode are all unchanged; a write by another
+ * process still re-reads.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";

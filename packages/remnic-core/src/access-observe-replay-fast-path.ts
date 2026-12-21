@@ -28,7 +28,7 @@ const entries = new Map<string, FastEntry>();
 
 // Recency: a hit re-inserts its entry so eviction (oldest key first) drops the
 // least-recently-USED key. Insertion order alone evicted hot keys first under
-// churn — jarvis-ml 2026-12-20 cycled 310 distinct keys per minute through a
+// churn — the live host on 2026-12-20 cycled 310 distinct keys per minute through a
 // 512-entry map, so the keys that kept replaying were the ones evicted and
 // every request fell back to the store's full-state reload.
 function touch(key: string, entry: FastEntry): void {

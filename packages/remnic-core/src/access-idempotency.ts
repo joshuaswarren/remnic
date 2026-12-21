@@ -121,7 +121,7 @@ export class AccessIdempotencyStore {
     }
     // An unchanged on-disk inode (mtime, size, ctime, dev/ino) keeps the in-memory
     // snapshot: every keyed observe used to re-read and JSON.parse the whole state
-    // file here, which is what pegged the event loop on jarvis-ml (P0 2026-12-20,
+    // file here, which is what pegged the event loop on the live host (P0 2026-12-20,
     // 382 KB / 512 entries, ~16 ms of synchronous parse per request). A write by
     // this process updates loadedSnapshot in flush(); a peer's atomic rename at
     // equal mtime/size still changes inode/ctime and must re-read.
