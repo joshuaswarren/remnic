@@ -10,7 +10,6 @@
  * null to fail open (caller keeps pre-rerank order). Server-side batching is
  * the cross-encoder property; the client never fans out per candidate.
  */
-import type { HeadersInit } from "undici";
 import { log } from "./logger.js";
 import { readEnvVar } from "./runtime/env.js";
 import {
@@ -131,7 +130,7 @@ export async function rerankCloudOrNoop(opts: RerankCloudOptions): Promise<strin
     opts.apiKeyEnv !== undefined && opts.apiKeyEnv.length > 0
       ? readEnvVar(opts.apiKeyEnv)
       : undefined;
-  const headers: HeadersInit =
+  const headers: Record<string, string> =
     apiKey !== undefined && apiKey.length > 0
       ? { "content-type": "application/json", authorization: `Bearer ${apiKey}` }
       : { "content-type": "application/json" };
