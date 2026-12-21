@@ -50,10 +50,28 @@ export function captureOpenClawRegistrationApi(options: {
   runtime?: Record<string, unknown>;
   disabledMethods?: string[];
   logger?: Record<"debug" | "info" | "warn" | "error", (...args: unknown[]) => void>;
+  /**
+   * Model a legacy gateway that passes no plugin entry in `api.config` at
+   * all (#3612/#3613). When set, `config` is forwarded as-is (undefined
+   * unless `config` is given) and buildGatewayConfig's synthesized
+   * plugins.entries[SERVICE_ID] is omitted, so the plugin's file-backed
+   * fallback paths engage exactly as they do behind gateways that never
+   * surface the entry.
+   */
+  omitGatewayEntry?: boolean;
+  /**
+   * Full plugins.entries[SERVICE_ID] value the gateway passes in api.config
+   * (e.g. `{ config: {}, hooks: { allowPromptInjection: true } }`). When
+   * given it replaces the default `{ config: pluginConfig }` synthesis so
+   * tests can author gateway-side entry fields beyond `config`.
+   */
+  gatewayEntry?: Record<string, unknown>;
 } = {}): CapturedOpenClawApi {
   const captured: Record<string, RegistrationArgs[]> = {};
   const pluginConfig = options.pluginConfig ?? {};
-  const config = buildGatewayConfig(options.config, pluginConfig);
+  const config = options.omitGatewayEntry
+    ? options.config
+    : buildGatewayConfig(options.config, pluginConfig, options.gatewayEntry);
   const disabledMethods = new Set(options.disabledMethods ?? []);
   const target: Record<string, unknown> = {
     id: SERVICE_ID,
@@ -124,6 +142,7 @@ export function captureOpenClawRegistrationApi(options: {
 function buildGatewayConfig(
   config: Record<string, unknown> | undefined,
   pluginConfig: Record<string, unknown>,
+  gatewayEntry?: Record<string, unknown>,
 ): Record<string, unknown> {
   const plugins =
     config?.plugins && typeof config.plugins === "object" && !Array.isArray(config.plugins)
@@ -140,7 +159,7 @@ function buildGatewayConfig(
       ...plugins,
       entries: {
         ...entries,
-        [SERVICE_ID]: {
+        [SERVICE_ID]: gatewayEntry ?? {
           config: pluginConfig,
         },
       },
