@@ -287,6 +287,7 @@ interface InFlightCommitments {
   listeners: Set<(item: ProactiveSignalInput) => void>;
   completionListeners: Set<(items: ProactiveSignalInput[]) => void>;
   settled: boolean;
+  failed: boolean;
   result: ProactiveSignalInput[];
 }
 
@@ -294,6 +295,7 @@ interface InFlightQuestionRead {
   version: number | undefined;
   completionListeners: Set<(questions: readonly ProactiveQuestionRecord[]) => void>;
   settled: boolean;
+  failed: boolean;
   result: readonly ProactiveQuestionRecord[];
 }
 
@@ -521,9 +523,15 @@ export async function readRecentCommitmentsFromDir(
         for (const item of existingFlight.items) cacheOptions.onItem(item);
         existingFlight.listeners.add(cacheOptions.onItem);
       }
-      return awaitFlightWithCallerSignal(existingFlight, signal).finally(() => {
+      const joined = await awaitFlightWithCallerSignal(existingFlight, signal).finally(() => {
         if (cacheOptions?.onItem) existingFlight.listeners.delete(cacheOptions.onItem);
       });
+      // A scan that failed mid-flight must not serve its partial items as a
+      // settled read — surface the failure so the caller never caches them.
+      if (existingFlight.failed && !signal?.aborted) {
+        throw new Error("commitment scan failed");
+      }
+      return joined;
     }
     const settled = await waitForCommitmentFlightSettlement(existingFlight, signal);
     if (!settled || signal?.aborted) return [];
@@ -723,6 +731,7 @@ export async function readRecentCommitmentsFromDir(
     listeners,
     completionListeners: new Set<(loaded: ProactiveSignalInput[]) => void>(),
     settled: false,
+    failed: false,
     result: items,
   };
   inFlightCommitments.set(storeKey, flight);
@@ -740,11 +749,18 @@ export async function readRecentCommitmentsFromDir(
   };
   void loadPromise.then(
     (loaded) => settleFlight(loaded),
-    () => settleFlight([...flight.items]),
+    () => {
+      flight.failed = true;
+      settleFlight([...flight.items]);
+    },
   );
-  return awaitFlightWithCallerSignal(flight, signal).finally(() => {
+  const owned = await awaitFlightWithCallerSignal(flight, signal).finally(() => {
     if (cacheOptions?.onItem) listeners.delete(cacheOptions.onItem);
   });
+  if (flight.failed && !signal?.aborted) {
+    throw new Error("commitment scan failed");
+  }
+  return owned;
 }
 
 export interface ProactiveContradictionPairSummary {
@@ -772,6 +788,10 @@ export interface MaybeBuildProactiveSignalsOptions {
   namespace?: string;
   readAllMemories?: () => Promise<MemoryFile[]>;
   readQuestions?: () => Promise<ProactiveQuestionRecord[]>;
+  /** Producer-set flag: `readQuestions` resolved `[]` after its own
+   *  internal deadline — report this build unsettled so the truncated
+   *  result is never cached. */
+  readQuestionsTruncated?: { value: boolean };
   listContradictions?: (signal: AbortSignal, onMatch?: (pair: ProactiveContradictionPairSummary) => void) => Promise<ProactiveContradictionList>;
   maxWaitMs?: number;
   now?: () => number;
@@ -918,6 +938,7 @@ async function computeProactiveSignalsSection(
     let questionCandidates: readonly ProactiveQuestionRecord[] = [];
     const partialMatches: ProactiveContradictionPairSummary[] = [];
     let finalContradictions: readonly ProactiveContradictionPairSummary[] | undefined;
+    let collectorFailed = false;
 
     const collectMatch = (pair: ProactiveContradictionPairSummary): void => {
       if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") return;
@@ -939,7 +960,11 @@ async function computeProactiveSignalsSection(
     const commitmentsTask: Promise<void> = (async () => {
       if (!caps.commitmentLedger) return;
       if (options.readAllMemories) {
-        commitmentMemories = await options.readAllMemories().catch(() => []);
+        commitmentMemories = await options.readAllMemories().catch((err: Error) => {
+          collectorFailed = true;
+          log.warn("proactive-signals: readAllMemories failed; build not settled", { err: err.message });
+          return [];
+        });
         return;
       }
       const sources: Array<{
@@ -993,7 +1018,11 @@ async function computeProactiveSignalsSection(
               getCacheKeyId: src.getCacheKeyId,
               onItem: recordCommitment,
             },
-          ).catch(() => []);
+          ).catch((err: Error) => {
+            collectorFailed = true;
+            log.warn("proactive-signals: readRecentCommitmentsFromDir failed; build not settled", { err: err.message });
+            return [];
+          });
           for (const item of batch) recordCommitment(item);
         }),
       );
@@ -1016,13 +1045,18 @@ async function computeProactiveSignalsSection(
       const waitFlight = (
         target: InFlightQuestionRead,
       ): Promise<{ settled: boolean; questions: readonly ProactiveQuestionRecord[] }> => {
-        if (target.settled) return Promise.resolve({ settled: true, questions: target.result });
+        if (target.settled) {
+          return Promise.resolve({
+            settled: !target.failed,
+            questions: target.failed ? [] : target.result,
+          });
+        }
         if (controller.signal.aborted) return Promise.resolve({ settled: false, questions: [] });
         return new Promise((resolve) => {
           const onDone = (loaded: readonly ProactiveQuestionRecord[]) => {
             controller.signal.removeEventListener("abort", onAbort);
             target.completionListeners.delete(onDone);
-            resolve({ settled: true, questions: loaded });
+            resolve({ settled: !target.failed, questions: target.failed ? [] : loaded });
           };
           const onAbort = () => {
             target.completionListeners.delete(onDone);
@@ -1038,7 +1072,12 @@ async function computeProactiveSignalsSection(
         const existing = inFlightQuestionReads.get(questionKey);
         if (existing) {
           const outcome = await waitFlight(existing);
-          if (!outcome.settled || controller.signal.aborted) return;
+          if (controller.signal.aborted) return;
+          if (!outcome.settled) {
+            // A rejected or abandoned read must never serve as settled data.
+            collectorFailed = true;
+            return;
+          }
           if (existing.version === options.corpusVersion) {
             questionCandidates = outcome.questions;
             return;
@@ -1049,6 +1088,7 @@ async function computeProactiveSignalsSection(
           version: options.corpusVersion,
           completionListeners: new Set<(questions: readonly ProactiveQuestionRecord[]) => void>(),
           settled: false,
+          failed: false,
           result: [],
         };
         inFlightQuestionReads.set(questionKey, created);
@@ -1067,36 +1107,54 @@ async function computeProactiveSignalsSection(
           .then(() => options.readQuestions?.() ?? [])
           .then(
             (loaded) => settleQuestions(loaded),
-            () => settleQuestions([]),
+            (err: Error) => {
+              created.failed = true;
+              log.warn("proactive-signals: readQuestions failed; build not settled", { err: err.message });
+              settleQuestions([]);
+            },
           );
         const outcome = await waitFlight(created);
         if (outcome.settled) {
           questionCandidates = outcome.questions;
+        } else if (!controller.signal.aborted) {
+          collectorFailed = true;
         }
         return;
       }
     })();
 
     const contradictionsTask: Promise<void> = (async () => {
+      const onContradictionFailure = (err: Error): null => {
+        collectorFailed = true;
+        log.warn("proactive-signals: contradiction scan failed; build not settled", { err: err.message });
+        return null;
+      };
       const listed = options.listContradictions
-        ? await options.listContradictions(controller.signal, collectMatch).catch(() => null)
+        ? await options.listContradictions(controller.signal, collectMatch).catch(onContradictionFailure)
         : await listPairsAsync(options.memoryDir, {
             filter: "unresolved",
             namespace: options.namespace,
             limit: 16,
             signal: controller.signal,
             onMatch: collectMatch,
-          }).catch(() => null);
+          }).catch(onContradictionFailure);
       if (listed && !controller.signal.aborted) {
         finalContradictions = listed.pairs;
       }
     })();
 
-    const allDone = Promise.allSettled([commitmentsTask, questionsTask, contradictionsTask]);
+    const allDone = Promise.allSettled([commitmentsTask, questionsTask, contradictionsTask]).then(
+      (results) => {
+        if (results.some((r) => r.status === "rejected")) collectorFailed = true;
+      },
+    );
     await Promise.race([allDone, deadlinePromise]);
-    // A deadline-cut build assembled partial signals — serve it to this
-    // caller but never cache it as the section's settled value.
-    const settled = !controller.signal.aborted;
+    // A deadline-cut or collector-failed build assembled partial signals —
+    // serve it to this caller but never cache it as the settled value. A
+    // questions read resolved `[]` after its own internal deadline is the
+    // same poison: the producer flags it so no truncated list is cached.
+    const settled =
+      !controller.signal.aborted && !collectorFailed && !(options.readQuestionsTruncated?.value ?? false);
     controller.abort();
 
     const rawContradictions: ProactiveContradictionPairSummary[] = [];
