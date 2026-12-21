@@ -1106,7 +1106,12 @@ async function computeProactiveSignalsSection(
         void Promise.resolve()
           .then(() => options.readQuestions?.() ?? [])
           .then(
-            (loaded) => settleQuestions(loaded),
+            (loaded) => {
+              // A truncated read resolves [] without throwing: mark the flight so
+              // joiners, not just the producing call, keep the build out of the settled cache.
+              if (options.readQuestionsTruncated?.value === true) created.failed = true;
+              settleQuestions(loaded);
+            },
             (err: Error) => {
               created.failed = true;
               log.warn("proactive-signals: readQuestions failed; build not settled", { err: err.message });

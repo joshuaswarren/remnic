@@ -1321,3 +1321,60 @@ test("maybeBuildProactiveSignalsSection caches a fully settled build (no collect
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("maybeBuildProactiveSignalsSection never caches a flight-joiner's view of a truncated questions read", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-join-"));
+  try {
+    const cfg = parseConfig({ creationMemoryEnabled: true, commitmentLedgerEnabled: true });
+    const nowIso = new Date().toISOString();
+    const producerFlag = { value: false };
+    let producerReads = 0;
+    let joinerReads = 0;
+    let releaseProducer: (() => void) | undefined;
+    const optionsProducer = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "join",
+      swrTtlMs: 60_000,
+      readQuestions: async () => {
+        producerReads += 1;
+        await new Promise<void>((resolve) => {
+          releaseProducer = resolve;
+        });
+        return [];
+      },
+      readQuestionsTruncated: producerFlag,
+      listContradictions: async () => ({ pairs: [] }),
+    };
+    const optionsJoiner = {
+      enabled: true,
+      config: cfg,
+      memoryDir: dir,
+      namespace: "join",
+      swrTtlMs: 60_000,
+      readQuestions: async () => {
+        joinerReads += 1;
+        return [{ id: "q-join", question: "joiner question after scan", priority: 0.9, resolved: false, created: nowIso }];
+      },
+      listContradictions: async () => ({ pairs: [] }),
+    };
+    const producerBuild = maybeBuildProactiveSignalsSection(optionsProducer);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The joiner attaches to the producer's in-flight read and has no
+    // truncation flag of its own; the flight itself must carry the
+    // producer's degraded state or the joiner caches a missing-questions
+    // section for the whole SWR window.
+    const joinerBuild = maybeBuildProactiveSignalsSection(optionsJoiner);
+    producerFlag.value = true;
+    releaseProducer?.();
+    await Promise.all([producerBuild, joinerBuild]);
+    const third = await maybeBuildProactiveSignalsSection(optionsJoiner);
+    assert.equal(joinerReads, 1, "joiner of a truncated flight must recompute, not serve the 30s SWR cache");
+    assert.ok(third && third.includes("joiner question after scan"));
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -829,7 +829,7 @@ export class MemoryReadStore {
   }
 
   async readQuestions(
-    opts?: { unresolvedOnly?: boolean; deadlineMs?: number },
+    opts?: { unresolvedOnly?: boolean; deadlineMs?: number; onDegraded?: () => void },
   ): Promise<
     Array<{
       id: string;
@@ -892,7 +892,10 @@ export class MemoryReadStore {
           }),
         ]);
         clearTimeout(timer);
-        if (outcome !== "done") return [];
+        if (outcome !== "done") {
+          opts?.onDegraded?.();
+          return [];
+        }
       }
       try {
         const questions = await refresh;
@@ -902,6 +905,7 @@ export class MemoryReadStore {
         if ((questionsRefreshGenerations.get(cacheKey) ?? 0) !== generation) continue;
         return filter(questions);
       } catch {
+        opts?.onDegraded?.();
         return [];
       }
     }
