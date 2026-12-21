@@ -44,6 +44,7 @@ import {
   cusumGateStatePath,
   cusumObserve,
   readCusumGateEntries,
+  withCusumGateLock,
   writeCusumGateEntries,
   type CusumGateEntry,
 } from "../contradiction/cusum-gate.js";
@@ -177,16 +178,35 @@ export class ContradictionLinkingCoordinator {
     const normalized = entityRef === undefined ? "" : entityRef.normalize("NFC").trim().toLowerCase();
     const key = normalized.length > 0 ? `entity:${normalized}` : `mem:${memoryId}`;
     const filePath = cusumGateStatePath(storageDir, "entity-contradiction-cusum");
-    const entries = await readCusumGateEntries(filePath);
-    const index = entries.findIndex((entry) => entry.key === key);
-    const prev = index >= 0 ? entries[index] : CUSUM_INITIAL;
-    const { next, alarmed } = cusumObserve(prev, signal, cusum);
-    const observedAt = new Date().toISOString();
-    const entry: CusumGateEntry = { key, baseline: next.baseline, s: next.s, observedAt };
-    if (index >= 0) entries[index] = entry;
-    else entries.push(entry);
-    await writeCusumGateEntries(filePath, entries, observedAt);
-    return alarmed;
+    // The read-modify-write is serialized per state file: concurrent
+    // extractions must not each read the same snapshot and overwrite the
+    // other call's observation with their own whole-array write.
+    return withCusumGateLock(filePath, async () => {
+      const read = await readCusumGateEntries(filePath);
+      if (!read.ok) {
+        // A read failure on an existing file is not an absent state: do
+        // not replace the unread snapshot with only this entity.
+        log.warn(`[contradiction] CUSUM gate read failed at ${filePath}; observation dropped`);
+        return true;
+      }
+      const entries = read.entries;
+      const index = entries.findIndex((entry) => entry.key === key);
+      const prev = index >= 0 ? entries[index] : CUSUM_INITIAL;
+      const { next, alarmed } = cusumObserve(prev, signal, cusum);
+      const observedAt = new Date().toISOString();
+      const entry: CusumGateEntry = { key, baseline: next.baseline, s: next.s, observedAt };
+      if (index >= 0) entries[index] = entry;
+      else entries.push(entry);
+      const persisted = await writeCusumGateEntries(filePath, entries, observedAt);
+      if (!persisted) {
+        // The transition was not persisted, so the authorization computed
+        // from it must not fire: the previous accumulator stays on disk
+        // and the next observation re-derives from it.
+        log.warn(`[contradiction] CUSUM gate write failed at ${filePath}; authorization withheld`);
+        return false;
+      }
+      return alarmed;
+    });
   }
 
   /**

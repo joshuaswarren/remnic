@@ -129,31 +129,84 @@ export function cusumGateStatePath(storageDir: string, name: string): string {
   return path.join(storageDir, "state", `${name}.json`);
 }
 
-/** Read persisted accumulators; absent or malformed files read as empty. */
-export async function readCusumGateEntries(filePath: string): Promise<CusumGateEntry[]> {
-  const raw = await readJsonFile(filePath).catch(() => undefined);
+/**
+ * Per-process mutexes keyed by state-file path, serializing the full
+ * read-modify-write of a gate state file. The atomic writer alone only
+ * makes the file replacement atomic; two concurrent extractions reading the
+ * same snapshot and each writing the whole entries array would lose the
+ * other call's observation. In-process only: cross-process contention (a
+ * second daemon on the same dir) still races, which is why the write is
+ * also made to report success/failure rather than assume persistence.
+ */
+const cusumGateLocks = new Map<string, Promise<void>>();
+
+export async function withCusumGateLock<T>(
+  filePath: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = cusumGateLocks.get(filePath) ?? Promise.resolve();
+  const { promise: held, resolve: release } = Promise.withResolvers<void>();
+  const tail = previous.then(() => held);
+  cusumGateLocks.set(filePath, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    // Drop the chain tail when nothing else queued behind this holder.
+    if (cusumGateLocks.get(filePath) === tail) {
+      cusumGateLocks.delete(filePath);
+    }
+  }
+}
+
+/**
+ * Outcome of reading persisted accumulators. `entries` covers the intended
+ * fallbacks (absent file, malformed content); `error` is a distinct result
+ * for a read failure on an existing file, so the caller can skip the
+ * read-modify-write instead of replacing an unread snapshot with only the
+ * current entity and deleting every other entity's accumulated evidence.
+ */
+export type CusumGateReadResult =
+  | { ok: true; entries: CusumGateEntry[] }
+  | { ok: false; error: unknown };
+
+export async function readCusumGateEntries(filePath: string): Promise<CusumGateReadResult> {
+  let raw: unknown;
+  try {
+    raw = await readJsonFile(filePath);
+  } catch (err) {
+    // `readJsonFile` parses, so a SyntaxError is malformed content — the
+    // intended fallback. ENOENT is the absent-file fallback. Anything else
+    // (EACCES, EIO, injected read failures) is a read failure on an
+    // existing file: surface it distinctly.
+    if (err instanceof SyntaxError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      log.warn(`[cusum-gate] ignoring malformed gate state at ${filePath}`);
+      return { ok: true, entries: [] };
+    }
+    return { ok: false, error: err };
+  }
   const parsed = cusumGateFileSchema.safeParse(raw);
   if (!parsed.success) {
-    if (raw !== undefined) {
-      log.warn(`[cusum-gate] ignoring malformed gate state at ${filePath}`);
-    }
-    return [];
+    log.warn(`[cusum-gate] ignoring malformed gate state at ${filePath}`);
+    return { ok: true, entries: [] };
   }
-  return parsed.data.entries;
+  return { ok: true, entries: parsed.data.entries };
 }
 
 /**
  * Persist accumulators atomically. Pure-zero entries (no learned baseline and
  * no accumulated excess) carry no signal and are dropped; beyond the entry
  * cap the least-recently-observed keys are dropped first. A failed write is
- * logged, never thrown: a gate that cannot persist simply restarts cold next
- * time — strictly more conservative than skipping the gate.
+ * logged, never thrown, and reported as `false`: the previous accumulator
+ * stays on disk, so the caller must not treat the transition as persisted
+ * (or authorize from state that was never written).
  */
 export async function writeCusumGateEntries(
   filePath: string,
   entries: readonly CusumGateEntry[],
   updatedAt: string,
-): Promise<void> {
+): Promise<boolean> {
   const live = entries.filter((entry) => entry.s > 0 || entry.baseline !== 0);
   if (live.length > CUSUM_GATE_MAX_ENTRIES) {
     // Least-recently-observed first; the key tiebreak keeps equal timestamps
@@ -167,10 +220,12 @@ export async function writeCusumGateEntries(
   }
   try {
     await writeJsonFileAtomic(filePath, { schemaVersion: 1, updatedAt, entries: live });
+    return true;
   } catch (err) {
     log.warn(
       `[cusum-gate] failed to persist gate state to ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
     );
+    return false;
   }
 }
 

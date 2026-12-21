@@ -1786,6 +1786,68 @@ export class ExtractionPersistCoordinator {
         });
       };
       if (exactDuplicate && injectionScreenStatus !== "pending_review") {
+        // Repeated identical evidence must still advance the CUSUM gate:
+        // the duplicate is evidence the same contradiction persists, and
+        // skipping the check entirely would freeze the accumulator below
+        // alarm forever. Run detection against the surviving copy; the
+        // gate observation happens inside checkForContradiction. When the
+        // alarm fires, resolve against the existing replacement instead
+        // of writing another copy.
+        let contradiction: {
+          supersededId: string;
+          confidence: number;
+          reason: string;
+          supersededPath: string;
+          supersededCreated: string;
+          supersededTags: string[];
+          supersedeAuthorized?: boolean;
+        } | null | undefined;
+        if (
+          resolveRecallEnhancementCapabilities(this.deps.config).contradictionDetection &&
+          injectionScreenStatus !== "pending_review"
+        ) {
+          const targetNamespace = this.deps.storageDirNamespace(targetStorage.dir);
+          const candidateEntityRef: unknown = fact.entityRef;
+          contradiction = await this.deps.checkForContradiction(
+            fact.content,
+            writeCategory,
+            targetNamespace,
+            {
+              entityRef: typeof candidateEntityRef === "string" ? candidateEntityRef : undefined,
+              structuredAttributes: fact.structuredAttributes,
+              storageSnapshot: await anchorSnapshots.get(targetStorage, typeof candidateEntityRef === "string" ? candidateEntityRef : undefined),
+            },
+          );
+        }
+        if (
+          contradiction?.supersedeAuthorized &&
+          this.deps.config.contradictionAutoResolve
+        ) {
+          // Resolve against the already-persisted copy, not a new write:
+          // it is the replacement the gate has now authorized. Match the
+          // same normalized-content rule the dedup confirm uses.
+          const [hot, cold] = await Promise.all([
+            targetStorage.readAllMemories(),
+            targetStorage.readAllColdMemories?.() ?? Promise.resolve([]),
+          ]);
+          const existing = [...hot, ...cold].find(
+            (memory) =>
+              normalizeStoredHashSource(stripAttributesSuffix(memory.content ?? "")) ===
+              ContentHashIndex.normalizeContent(contentHashDedupKey),
+          );
+          if (existing) {
+            await this.deps.applyDeferredContradictionResolve(
+              contradiction,
+              targetStorage,
+              existing.frontmatter.id,
+              false,
+            );
+          } else {
+            log.debug(
+              "dedup: CUSUM gate alarmed for a duplicate whose surviving copy was not found; leaving for the next write",
+            );
+          }
+        }
         await backfillDuplicateTemporalBounds();
         log.debug(
           `dedup: skipping duplicate fact "${fact.content.slice(0, 60)}…" in storage ${targetStorage.dir}`,

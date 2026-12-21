@@ -9,8 +9,10 @@ import {
   cusumGateStatePath,
   cusumObserve,
   readCusumGateEntries,
+  withCusumGateLock,
   writeCusumGateEntries,
 } from "./cusum-gate.js";
+import { setJsonStoreReadTestHooks } from "../json-store.js";
 
 const TUNING = { baselineAlpha: 0.5, slack: 0.3, alarm: 0.6 };
 
@@ -62,7 +64,7 @@ test("gate state round-trips through the state file; malformed state reads cold"
   try {
     const file = cusumGateStatePath(dir, "test-gate");
     assert.equal(file, path.join(dir, "state", "test-gate.json"));
-    assert.deepEqual(await readCusumGateEntries(file), []);
+    assert.deepEqual(await readCusumGateEntries(file), { ok: true, entries: [] });
 
     await writeCusumGateEntries(
       file,
@@ -73,12 +75,72 @@ test("gate state round-trips through the state file; malformed state reads cold"
       "2026-01-01T00:00:00.000Z",
     );
     const loaded = await readCusumGateEntries(file);
-    assert.equal(loaded.length, 1, "pure-zero entries carry no signal and are dropped");
-    assert.equal(loaded[0]?.key, "entity:alice");
-    assert.equal(loaded[0]?.s, 0.4);
+    assert.equal(loaded.ok, true);
+    assert.equal(loaded.ok && loaded.entries.length, 1, "pure-zero entries carry no signal and are dropped");
+    assert.equal(loaded.ok && loaded.entries[0]?.key, "entity:alice");
+    assert.equal(loaded.ok && loaded.entries[0]?.s, 0.4);
 
     await writeFile(file, "{ not json", "utf-8");
-    assert.deepEqual(await readCusumGateEntries(file), [], "malformed state reads cold");
+    const malformed = await readCusumGateEntries(file);
+    assert.equal(malformed.ok, true, "malformed state reads cold");
+    assert.deepEqual(malformed.ok && malformed.entries, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a transient read failure on an existing file is a distinct error, not cold state", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-cusum-readfail-"));
+  try {
+    const file = cusumGateStatePath(dir, "readfail-gate");
+    assert.equal(
+      await writeCusumGateEntries(
+        file,
+        [{ key: "entity:alice", baseline: 0.2, s: 0.4, observedAt: "2026-01-01T00:00:00.000Z" }],
+        "2026-01-01T00:00:00.000Z",
+      ),
+      true,
+    );
+    // EACCES-style failure: not a parse error, so the caller must not
+    // replace the unread snapshot with only its own entity.
+    setJsonStoreReadTestHooks({ shouldReadJsonFile: (p) => p !== file });
+    try {
+      const result = await readCusumGateEntries(file);
+      assert.equal(result.ok, false, "a transient read error must not read as empty");
+      assert.ok(result.ok === false && result.error instanceof Error);
+    } finally {
+      setJsonStoreReadTestHooks(null);
+    }
+    const after = await readCusumGateEntries(file);
+    assert.equal(after.ok && after.entries[0]?.key, "entity:alice", "the unread file survived");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the per-file lock serializes concurrent read-modify-write cycles", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-cusum-lock-"));
+  try {
+    const file = cusumGateStatePath(dir, "lock-gate");
+    const stamp = "2026-01-01T00:00:00.000Z";
+    // Both cycles read the same (empty) snapshot and each appends one key:
+    // without serialization the last write erases the other key.
+    const cycle = async (key: string) => {
+      await withCusumGateLock(file, async () => {
+        const read = await readCusumGateEntries(file);
+        assert.equal(read.ok, true);
+        const entries = read.ok ? [...read.entries] : [];
+        entries.push({ key, baseline: 0.1, s: 0.2, observedAt: stamp });
+        await writeCusumGateEntries(file, entries, stamp);
+      });
+    };
+    await Promise.all([cycle("entity:a"), cycle("entity:b")]);
+    const loaded = await readCusumGateEntries(file);
+    assert.equal(loaded.ok && loaded.entries.length, 2, "both concurrent observations survive");
+    assert.deepEqual(
+      loaded.ok && loaded.entries.map((e) => e.key).sort(),
+      ["entity:a", "entity:b"],
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -104,13 +166,15 @@ test("the entry cap drops keys deterministically under equal timestamps", async 
     const entries = Array.from({ length: 1001 }, (_, i) => ({
       key: `entity:${String(i).padStart(4, "0")}`, baseline: 0.1, s: 0.2, observedAt: stamp,
     }));
-    await writeCusumGateEntries(file, entries, stamp);
+    assert.equal(await writeCusumGateEntries(file, entries, stamp), true);
     const first = await readCusumGateEntries(file);
-    await writeCusumGateEntries(file, [...entries].reverse(), stamp);
+    assert.equal(first.ok, true);
+    assert.equal(await writeCusumGateEntries(file, [...entries].reverse(), stamp), true);
     const second = await readCusumGateEntries(file);
-    assert.equal(first.length, 1000);
-    assert.deepEqual(second, first, "input order must not change which key the cap drops");
-    assert.equal(first.every((e) => e.key !== "entity:1000"), true);
+    assert.equal(second.ok, true);
+    assert.equal(first.ok && first.entries.length, 1000);
+    assert.deepEqual(second.ok && second.entries, first.ok && first.entries, "input order must not change which key the cap drops");
+    assert.equal(first.ok && first.entries.every((e) => e.key !== "entity:1000"), true);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

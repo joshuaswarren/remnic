@@ -62,6 +62,8 @@ export interface ExtractionPersistDeps {
     supersededPath: string;
     supersededCreated: string;
     supersededTags: string[];
+    /** Absent is treated as authorized (legacy hand-built results). */
+    supersedeAuthorized?: boolean;
   } | null>;
   applyDeferredContradictionResolve: (
     contradiction:
@@ -71,6 +73,8 @@ export interface ExtractionPersistDeps {
           supersededPath: string;
           supersededCreated: string;
           supersededTags: string[];
+          /** Absent is treated as authorized (legacy hand-built targets). */
+          supersedeAuthorized?: boolean;
         }
       | null
       | undefined,
