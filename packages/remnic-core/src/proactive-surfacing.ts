@@ -558,7 +558,13 @@ export async function readRecentCommitmentsFromDir(
       if (missing && canShareCache) {
         setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items: [] });
       }
-      if (!missing) cacheOptions?.onFailed?.();
+      if (!missing) {
+        // Non-ENOENT realpath/lstat failures are I/O failures, not an empty
+        // result — reject so the flight marks failed and concurrent joiners
+        // never treat a degraded scan as settled.
+        cacheOptions?.onFailed?.();
+        throw err;
+      }
       return [];
     }
     const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
@@ -591,8 +597,11 @@ export async function readRecentCommitmentsFromDir(
           insertNewestName(topFiles, e.name, MAX_COMMITMENT_FILES_SCANNED);
         }
       }
-    } catch {
-      return [];
+    } catch (err) {
+      // An unreadable root is an I/O failure, not an empty result — reject so
+      // the flight marks failed and joiners never cache a silent empty scan.
+      cacheOptions?.onFailed?.();
+      throw err;
     }
 
     const pushTopCommitment = (candidate: ProactiveSignalInput): void => {
@@ -720,7 +729,12 @@ export async function readRecentCommitmentsFromDir(
       await scanFile(f, path.join(realRoot, f));
     }
 
-    if (hadIoError) cacheOptions?.onFailed?.();
+    if (hadIoError) {
+      // Degraded scan: reject so the flight marks failed — concurrent joiners
+      // must never receive this partial read as a settled result.
+      cacheOptions?.onFailed?.();
+      throw new Error("commitment scan io error");
+    }
     const keyStable = !cacheOptions?.getCacheKeyId || cacheOptions.getCacheKeyId() === cacheKeyId;
     if (canShareCache && !hadIoError && keyStable) {
       setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items });

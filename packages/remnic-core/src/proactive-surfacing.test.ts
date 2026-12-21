@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -1494,6 +1494,115 @@ test("a joining caller's own maxWaitMs bounds the shared cold build", async () =
     assert.equal(joined, null, "joiner past its own budget gets no section");
     assert.ok(elapsed < 1_000, `join waited ${elapsed}ms, past its 25ms budget`);
   } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readRecentCommitmentsFromDir marks failed flights so concurrent joiners never cache a degraded scan", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-flight-fail-"));
+  try {
+    const commitDir = path.join(dir, "commitments", "2026-12-19");
+    await mkdir(commitDir, { recursive: true });
+    await writeFile(path.join(commitDir, "a-slow.md"), "---\nid: c-a\ncategory: commitment\nstatus: active\n---\nSlow valid commitment\n", "utf8");
+    await writeFile(path.join(commitDir, "z-io.md"), "---\nid: c-z\ncategory: commitment\nstatus: active\n---\nBroken read\n", "utf8");
+
+    const baseMemory = (fp: string): MemoryFile => ({
+      path: fp,
+      content: "Slow valid commitment",
+      frontmatter: {
+        id: "c-a",
+        category: "commitment",
+        created: "2026-12-19T12:00:00.000Z",
+        updated: "2026-12-19T12:00:00.000Z",
+        source: "extraction",
+        confidence: 0.9,
+        confidenceTier: "explicit",
+        tags: [],
+        status: "active",
+      },
+    });
+    const failingReader = (fp: string): Promise<MemoryFile | null> => {
+      if (fp.endsWith("z-io.md")) {
+        // SAFETY: simulating a non-ENOENT fs error; ErrnoException is a superset of Error.
+        const err = new Error("EACCES: permission denied") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        return Promise.reject(err);
+      }
+      // Slow enough that the joiner lands while the scan is still in flight.
+      return new Promise((resolve) => setTimeout(() => resolve(baseMemory(fp)), 40));
+    };
+
+    let onFailedCalls = 0;
+    const owner = readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, failingReader, "key-1", {
+      onFailed: () => { onFailedCalls += 1; },
+    });
+    // Join the same store flight mid-scan: without flight.failed marking this
+    // caller would resolve the degraded partial list as a settled read.
+    const joiner = readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, failingReader, "key-1");
+
+    await assert.rejects(owner, /commitment scan failed/);
+    await assert.rejects(joiner, /commitment scan failed/);
+    assert.equal(onFailedCalls, 1, "exactly one onFailed for the single failed scan");
+
+    // The failed scan must not poison the shared flight map or the cache: a
+    // healthy reader on the next recall performs a fresh successful scan.
+    const goodReader = (fp: string): Promise<MemoryFile | null> =>
+      Promise.resolve(baseMemory(fp));
+    const recovered = await readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, goodReader, "key-1");
+    assert.equal(recovered.length, 2, "fresh scan after failure returns all valid commitments");
+  } finally {
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readRecentCommitmentsFromDir reports onFailed and rejects when the commitments dir cannot be opened", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-opendir-"));
+  try {
+    const commitDir = path.join(dir, "commitments");
+    await mkdir(commitDir, { recursive: true });
+    // lstat/realpath on the dir still succeed at 000; only opendir trips EACCES.
+    await chmod(commitDir, 0o000);
+
+    let onFailedCalls = 0;
+    await assert.rejects(
+      readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, undefined, undefined, {
+        onFailed: () => { onFailedCalls += 1; },
+      }),
+      /commitment scan failed/,
+    );
+    assert.equal(onFailedCalls, 1, "opendir failure must report onFailed instead of silently returning []");
+    await chmod(commitDir, 0o700);
+  } finally {
+    await chmod(path.join(dir, "commitments"), 0o700).catch(() => {});
+    clearProactiveCommitmentsCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readRecentCommitmentsFromDir reports onFailed and rejects on non-ENOENT root stat errors", async () => {
+  clearProactiveCommitmentsCacheForTest();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proactive-stat-"));
+  try {
+    const commitDir = path.join(dir, "commitments");
+    await mkdir(commitDir, { recursive: true });
+    // lstat(dir/commitments) needs execute on dir — 000 yields EACCES (non-ENOENT).
+    await chmod(dir, 0o000);
+
+    let onFailedCalls = 0;
+    await assert.rejects(
+      readRecentCommitmentsFromDir(dir, Date.now(), undefined, 7, undefined, undefined, {
+        onFailed: () => { onFailedCalls += 1; },
+      }),
+      /commitment scan failed/,
+    );
+    assert.equal(onFailedCalls, 1, "non-ENOENT root stat failure must report onFailed");
+    await chmod(dir, 0o700);
+  } finally {
+    await chmod(dir, 0o700).catch(() => {});
     clearProactiveCommitmentsCacheForTest();
     await rm(dir, { recursive: true, force: true });
   }
