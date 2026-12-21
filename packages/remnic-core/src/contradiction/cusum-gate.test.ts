@@ -83,3 +83,35 @@ test("gate state round-trips through the state file; malformed state reads cold"
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("a non-finite observation carries no signal and never poisons the accumulator", () => {
+  const warm = { baseline: 0.4, s: 0.25 };
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const step = cusumObserve(warm, bad, TUNING);
+    assert.deepEqual(step.next, warm, `observation ${bad} leaves the accumulator unchanged`);
+    assert.equal(step.alarmed, false);
+  }
+  // A NaN mid-excursion cannot corrupt S; the next finite observation resumes cleanly.
+  const after = cusumObserve(cusumObserve(warm, Number.NaN, TUNING).next, 0.9, TUNING);
+  assert.ok(Number.isFinite(after.next.s));
+});
+
+test("the entry cap drops keys deterministically under equal timestamps", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-cusum-cap-"));
+  try {
+    const file = cusumGateStatePath(dir, "cap-gate");
+    const stamp = "2026-01-01T00:00:00.000Z";
+    const entries = Array.from({ length: 1001 }, (_, i) => ({
+      key: `entity:${String(i).padStart(4, "0")}`, baseline: 0.1, s: 0.2, observedAt: stamp,
+    }));
+    await writeCusumGateEntries(file, entries, stamp);
+    const first = await readCusumGateEntries(file);
+    await writeCusumGateEntries(file, [...entries].reverse(), stamp);
+    const second = await readCusumGateEntries(file);
+    assert.equal(first.length, 1000);
+    assert.deepEqual(second, first, "input order must not change which key the cap drops");
+    assert.equal(first.every((e) => e.key !== "entity:1000"), true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

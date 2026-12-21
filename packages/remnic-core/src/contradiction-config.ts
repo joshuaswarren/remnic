@@ -46,8 +46,15 @@ export interface ContradictionCusumConfig extends CusumTuning {
 }
 
 export function parseContradictionCusumConfig<Input>(raw: Input): ContradictionCusumConfig {
-  const schema = cusumTuningSchema
-    .extend({ enabled: cusumEnabledSchema })
+  // Field definitions stay single-sourced on cusumTuningSchema.shape; the
+  // literal z.object is what the config-contract extractor statically walks.
+  const schema = z
+    .object({
+      enabled: cusumEnabledSchema,
+      baselineAlpha: cusumTuningSchema.shape.baselineAlpha,
+      slack: cusumTuningSchema.shape.slack,
+      alarm: cusumTuningSchema.shape.alarm,
+    })
     .strict();
   return schema.parse(raw ?? {});
 }
