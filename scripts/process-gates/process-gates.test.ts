@@ -72,6 +72,9 @@ test("manifest-headroom reports current size under fail-at", () => {
   ).length;
   assert.ok(m, "no byte count in output");
   assert.equal(Number(m[1]), actual);
+  // OpenClaw caps openclaw.plugin.json at 256 KiB (262,144 bytes); the shipped
+  // manifest must stay strictly under it regardless of the fail-at runway.
+  assert.ok(actual < 262_144, `manifest is ${actual} bytes, over the 262144-byte cap`);
 });
 
 // The gate derives its repo root from its own file path (three dirname levels

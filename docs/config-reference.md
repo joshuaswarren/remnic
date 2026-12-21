@@ -1287,6 +1287,11 @@ Packaged modes fence every attacker-controlled boundary (`user`, `tool_output`, 
 
 Run `remnic security audit-memory` to inspect stored memories for origin gaps, authority-sensitive content, and injection-screen findings. The command is read-only unless its command help states otherwise.
 
+Two companion commands operate on the same origin metadata:
+
+- `remnic security quarantine-untrusted` sweeps stored memories whose `origin` class is untrusted — by default `tool_output`, `connector:*`, and `import:*` (explicit `unknown` origins are not selected). `--include-unknown` widens the sweep to every row that parses as `unknown`: explicit `unknown` values, missing origins, and malformed origins that normalize to `unknown`. Dry-run by default; pass `--write` to apply and `--json` for machine-readable output.
+- `remnic security heal-untrusted-quarantine` restores memories the sweep quarantined — only rows carrying the sweep's quarantine marker are eligible, and a manual disposition (the admin console's review disposition or `remnic review-disposition`) clears that marker whenever it writes a status, so memories quarantined by another path are never silently restored. When origin authority is enabled, a tagged row whose origin the active recall `untrustedOrigins` list does not fence stays quarantined and is reported as skipped — heal never restores a row that would re-enter recall unfenced. Dry-run by default; pass `--write` to apply and `--ids <csv>` to heal a subset.
+
 ## v3.0 Namespaces
 
 See [namespaces.md](namespaces.md).

@@ -78,6 +78,7 @@ import {
   type AuditMemoryStoreOptions,
 } from "./security/audit-memory.js";
 import { registerSecurityCommands } from "./security/audit-memory-cli.js";
+import { dispositionFrontmatterPatch } from "./security/untrusted-source-quarantine.js";
 import {
   rebuildMemoryProjection,
   repairMemoryProjection,
@@ -1130,10 +1131,8 @@ export async function runMemoryReviewDispositionCliCommand(
   const storage = new (await import("./storage.js")).StorageManager(options.memoryDir);
   const memory = await storage.getMemoryById(options.memoryId);
   if (!memory) throw new Error(`memory not found: ${options.memoryId}`);
-  const updated = await storage.writeMemoryFrontmatter(memory, {
-    status: options.status,
-    updated: (options.now ?? new Date()).toISOString(),
-  }, {
+  const patch = dispositionFrontmatterPatch(memory.frontmatter, options.status, options.now);
+  const updated = await storage.writeMemoryFrontmatter(memory, patch, {
     actor: "cli.review-disposition",
     reasonCode: options.reasonCode,
     ruleVersion: "memory-governance.v1",

@@ -67,10 +67,10 @@ more permissive than the active 60-day requirement.
   excludes prereleases from a bare `>=` range. The explicit list keeps reviewed
   prerelease hosts installable under strict peer-dependency resolution.
 
-The adapter separately records `2026.6.11-beta.1` as the latest reviewed
-OpenClaw npm-published target. Stable hosts through `2026.6.10` are covered by
-the `>=2026.4.1` floor, while newly reviewed prereleases through
-`2026.6.11-beta.1` stay explicit in the peer range for strict npm
+The adapter records `2026.12.16` as the latest reviewed OpenClaw
+npm-published target (`openclaw.build.openclawVersion` /
+`pluginSdkVersion`). Stable hosts are covered by the `>=2026.4.1` floor,
+while reviewed prereleases stay explicit in the peer range for strict npm
 peer-dependency resolution.
 
 When adding newer OpenClaw manifest surfaces, keep older-compatible metadata in
@@ -204,11 +204,9 @@ CI jobs that provision OpenClaw should use
 `npm run check:openclaw-sdk-surface:required` or pass
 `-- --require --package-root <path>` so a missing SDK fails instead of skipping.
 
-Last compatibility sweep: June 26, 2026, adding newly published prerelease
-hosts through `openclaw@2026.6.11-beta.1` to the reviewed peer range. The
-latest reviewed stable npm build is `openclaw@2026.6.10`; the latest reviewed
-prerelease is `openclaw@2026.6.11-beta.1`. No Remnic adapter runtime change
-was required — see `docs/plugins/openclaw.md` for the full sweep notes. Earlier
+Last compatibility sweep: December 20, 2026, recording `openclaw@2026.12.16`
+as the build/SDK target and extending the reviewed peer range to it. No Remnic
+adapter runtime change was required — see `docs/plugins/openclaw.md` for the full sweep notes. Earlier
 sweeps: the SDK surface check passed against
 `openclaw@2026.5.3`, `openclaw@2026.5.3-1`, `openclaw@2026.5.4-beta.1`,
 `openclaw@2026.5.4-beta.2`, `openclaw@2026.5.4-beta.3`,

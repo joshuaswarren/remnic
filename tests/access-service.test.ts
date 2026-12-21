@@ -5409,3 +5409,58 @@ test("recall debug snapshot relativizes absolute internal paths (#2077)", async 
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("reviewDisposition clears the untrusted-source sweep marker (#3870)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-access-service-sweep-tag-"));
+  try {
+    await writeText(
+      memoryDir,
+      "facts/2026-12-20/swept-1.md",
+      [
+        "---",
+        "id: swept-1",
+        "category: fact",
+        "created: 2026-12-20T00:00:00.000Z",
+        "updated: 2026-12-20T00:00:00.000Z",
+        "source: test",
+        "confidence: 0.9",
+        "confidenceTier: explicit",
+        "status: quarantined",
+        'tags: ["ops", "quarantine:untrusted-source"]',
+        "origin: import:documents",
+        "---",
+        "",
+        "Swept memory under an operator disposition.",
+        "",
+      ].join("\n"),
+    );
+
+    const storage = new StorageManager(memoryDir);
+    // SAFETY: partial service double; reviewDisposition touches only the stubbed deps below.
+    const service = new EngramAccessService({
+      config: {
+        memoryDir,
+        namespacesEnabled: false,
+        defaultNamespace: "global",
+        searchBackend: "qmd",
+        qmdEnabled: true,
+        nativeKnowledge: undefined,
+      },
+      recall: async () => "ctx",
+      lastRecall: { get: () => null, getMostRecent: () => null },
+      getStorage: async () => storage,
+    } as any);
+
+    const disposition = await service.reviewDisposition({
+      memoryId: "swept-1",
+      status: "active",
+      reasonCode: "operator_confirmed",
+    });
+    assert.equal(disposition.ok, true);
+    const updated = await storage.getMemoryById("swept-1");
+    assert.equal(updated?.frontmatter.status, "active");
+    assert.deepEqual(updated?.frontmatter.tags, ["ops"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});

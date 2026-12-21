@@ -10,6 +10,7 @@ import {
   runMemoryGovernanceRestoreCliCommand,
   runMemoryReviewDispositionCliCommand,
 } from "@remnic/core/cli";
+import { healUntrustedSourceQuarantine } from "@remnic/core";
 import { StorageManager } from "@remnic/core/storage";
 
 async function writeText(baseDir: string, relPath: string, content: string): Promise<void> {
@@ -256,6 +257,65 @@ test("resolveMemoryDirForNamespace rejects traversal namespace segments", async 
       await resolveMemoryDirForNamespace(orchestrator, "team-alpha"),
       path.join(memoryDir, "namespaces", "team-alpha"),
     );
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("review-disposition clears the untrusted-source sweep marker so heal skips a re-quarantined row (#3870)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-cli-review-disposition-sweep-"));
+  try {
+    await writeText(
+      memoryDir,
+      "facts/2026-12-20/swept-1.md",
+      [
+        "---",
+        "id: swept-1",
+        "category: fact",
+        "created: 2026-12-20T00:00:00.000Z",
+        "updated: 2026-12-20T00:00:00.000Z",
+        "source: test",
+        "confidence: 0.9",
+        "confidenceTier: explicit",
+        "status: quarantined",
+        'tags: ["ops", "quarantine:untrusted-source"]',
+        "origin: import:documents",
+        "---",
+        "",
+        "Swept memory that an operator re-quarantines.",
+        "",
+      ].join("\n"),
+    );
+
+    await runMemoryReviewDispositionCliCommand({
+      memoryDir,
+      memoryId: "swept-1",
+      status: "active",
+      reasonCode: "operator_confirmed",
+    });
+    const storage = new StorageManager(memoryDir);
+    const active = await storage.getMemoryById("swept-1");
+    assert.equal(active?.frontmatter.status, "active");
+    assert.deepEqual(active?.frontmatter.tags, ["ops"]);
+
+    await runMemoryReviewDispositionCliCommand({
+      memoryDir,
+      memoryId: "swept-1",
+      status: "quarantined",
+      reasonCode: "operator_quarantine",
+    });
+    const operatorQuarantined = await storage.getMemoryById("swept-1");
+    assert.equal(operatorQuarantined?.frontmatter.status, "quarantined");
+    assert.deepEqual(operatorQuarantined?.frontmatter.tags, ["ops"]);
+
+    const heal = await healUntrustedSourceQuarantine({
+      memoryDir,
+      storage,
+      recallFence: { enabled: false, untrustedOrigins: [] },
+      write: true,
+    });
+    assert.deepEqual(heal.healedMemoryIds, []);
+    assert.equal((await storage.getMemoryById("swept-1"))?.frontmatter.status, "quarantined");
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }

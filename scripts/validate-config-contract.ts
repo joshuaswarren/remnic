@@ -278,6 +278,9 @@ function main() {
     // Derived from memoryInjectionDefenseMode at parse time (#1962); a schema
     // property would be a dead control — no config input is ever read.
     "injectionScreenProfile",
+    // Derived from whether the operator authored `untrustedOrigins` (config
+    // key or REMNIC/ENGRAM env); never a config input itself.
+    "untrustedOriginsAuthored",
   ]);
   const expectedSchemaExtra = new Set([
     "dreams",
