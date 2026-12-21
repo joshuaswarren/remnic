@@ -20,6 +20,7 @@
     "before_agent_finalize",
     "before_agent_reply",
     "before_agent_run",
+    "before_channel_ingress",
     "before_compaction",
     "before_dispatch",
     "before_install",

@@ -185,7 +185,7 @@ async function inspectOpenClawSurface(root) {
   let sawRegistrarSource = false;
   for (const file of files) {
     const text = await readFile(file, "utf-8").catch(() => "");
-    const hookNames = extractPluginHookNames(text);
+    const hookNames = [...extractPluginHookNames(text), ...extractPluginHookMetadataKeys(text)];
     const handlerMap = extractTypeBody(text, "PluginHookHandlerMap");
     if (handlerMap) {
       for (const name of handlerMap.matchAll(/\b[a-z][a-z0-9_]*\b/g)) {
@@ -303,7 +303,30 @@ function extractTypeBody(text, name) {
 
 function extractNamedStringArray(text, name) {
   const match = new RegExp(`\\b${name}\\b[^\\[]*\\[([^\\]]*)\\]`).exec(text);
-  return match ? [...match[1].matchAll(/["'`]([a-z][a-z0-9_]*)["'`]/g)].map((entry) => entry[1]) : [];
+  return match ? [...match[1].matchAll(/["'`]([A-Za-z][A-Za-z0-9_]*)["'`]/g)].map((entry) => entry[1]) : [];
+}
+
+function extractPluginHookMetadataKeys(text) {
+  const match = /\bPLUGIN_HOOK_METADATA\b[^=]*=\s*\{/.exec(text);
+  if (!match) return [];
+  const openBraceIndex = text.indexOf("{", match.index);
+  if (openBraceIndex === -1) return [];
+  let depth = 0;
+  let end = -1;
+  for (let index = openBraceIndex; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === "{") depth += 1;
+    if (char === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        end = index;
+        break;
+      }
+    }
+  }
+  if (end === -1) return [];
+  const body = text.slice(openBraceIndex + 1, end);
+  return [...body.matchAll(/(?:^|[{,]\s*)([a-z][a-z0-9_]*)\s*:/g)].map((entry) => entry[1]);
 }
 
 function extractPluginHookNames(text) {

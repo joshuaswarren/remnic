@@ -68,7 +68,7 @@ test("OpenClaw 2026.12.16 required prompt and observation fields stay assignable
     const local = fields(LOCAL_SDK, name);
     for (const field of required) {
       assert.ok(local.has(field), `${name}.${field} must remain in the adapter SDK`);
-      assert.equal(upstream.get(field) !== undefined, true);
+      assert.equal(upstream.get(field), local.get(field), `${name}.${field} type must stay assignable`);
     }
   }
   const upstreamResult = fields(
@@ -79,8 +79,7 @@ test("OpenClaw 2026.12.16 required prompt and observation fields stay assignable
   const context = fields(path.join(RELEASE, "src/plugins/hook-agent-context.types.ts.txt"), "PluginHookAgentContext");
   const localContext = fields(LOCAL_SDK, "PluginHookAgentContext");
   for (const field of ["agentId", "sessionKey", "sessionId", "workspaceDir", "channelId"]) {
-    assert.ok(localContext.has(field));
-    assert.ok(context.has(field));
+    assert.equal(context.get(field), localContext.get(field), `PluginHookAgentContext.${field} type must stay assignable`);
   }
 });
 
@@ -95,7 +94,13 @@ test("OpenClaw 2026.12.16 manifest and hook options accept the adapter's schema 
   ]) {
     const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, manifestPath), "utf8"));
     const validator = ajv.compile(manifest.configSchema);
-    assert.equal(validator({}), true, `${manifestPath} defaults must satisfy its JSON Schema`);
+    const properties = manifest.configSchema.properties ?? {};
+    for (const [key, property] of Object.entries(properties)) {
+      if (!property || typeof property !== "object" || !("default" in property)) continue;
+      const { default: value, ...subschema } = property;
+      assert.equal(ajv.validate(subschema, value), true, `${manifestPath} default ${key} must satisfy its schema`);
+    }
+    assert.equal(validator({}), true, `${manifestPath} empty config must satisfy its JSON Schema`);
     assert.equal(validator({ notAPluginOption: true }), false, `${manifestPath} must reject unknown options`);
     assert.equal(manifest.configSchema.type, "object");
     assert.equal(manifest.configSchema.additionalProperties, false);
@@ -104,6 +109,8 @@ test("OpenClaw 2026.12.16 manifest and hook options accept the adapter's schema 
     path.join(RELEASE, "src/plugins/hook-types.ts.txt"), "PluginHookRegistrationOptions",
   );
   assert.equal(options.get("timeoutMs"), "number");
+  const surface = JSON.parse(fs.readFileSync(path.join(RELEASE, "sdk-surface.json"), "utf8"));
+  assert.ok(surface.hooks.includes("before_channel_ingress"));
   for (const hook of ["before_prompt_build", "agent_end", "before_reset", "subagent_spawned", "subagent_ended"]) {
     assert.match(fs.readFileSync(path.join(RELEASE, "src/plugins/hook-types.ts.txt"), "utf8"), new RegExp(`\\b${hook}:`));
   }

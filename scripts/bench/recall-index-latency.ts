@@ -79,7 +79,8 @@ async function round(): Promise<Round> {
       sharedContextEnabled: false,
       initGateTimeoutMs: 1000,
     });
-    const service = new EngramAccessService(new Orchestrator(config));
+    const orchestrator = new Orchestrator(config);
+    const service = new EngramAccessService(orchestrator);
     const request = { query: "What do you know about Alice?", sessionKey: "recall-latency-benchmark" };
     const recall = async () => {
       const started = performance.now();
@@ -87,7 +88,10 @@ async function round(): Promise<Round> {
       assert.ok(response.context.includes("Alice uses the synthetic launch protocol."));
       return { elapsed: performance.now() - started, context: response.context };
     };
+    const coldStarted = performance.now();
+    await orchestrator.initialize();
     const cold = await recall();
+    const coldMs = performance.now() - coldStarted;
     const warm = [];
     for (let index = 0; index < 5; index += 1) warm.push(await recall());
     assert.ok(warm.every((sample) => sample.context === cold.context), "warm recall changed the rendered result");
@@ -97,7 +101,7 @@ async function round(): Promise<Round> {
     const phase2Ms = timings.map((record) => Object.entries(record)
       .filter(([key]) => key.startsWith("phase2") && key.endsWith("Ms") && !key.includes("Total"))
       .reduce((maximum, [, value]) => Math.max(maximum, value as number), 0));
-    return { coldMs: cold.elapsed, warmMs: warm.map((sample) => sample.elapsed), phase2Ms };
+    return { coldMs, warmMs: warm.map((sample) => sample.elapsed), phase2Ms };
   } finally {
     await rm(memoryDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
@@ -114,7 +118,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     assert.ok(Number.isFinite(targetMs) && targetMs > 0, "--target-ms must be positive");
     assert.ok(Number.isInteger(rounds) && rounds > 0 && rounds <= 100, "--rounds must be an integer from 1 to 100");
     const samples = Array.from({ length: rounds }, () => {
-      const child = spawnSync(process.execPath, ["--import", "tsx", import.meta.filename, "--round"], { encoding: "utf8" });
+      const child = spawnSync(process.execPath, ["--import", "tsx", import.meta.filename, "--round"], { encoding: "utf8", timeout: 90_000 });
       assert.equal(child.status, 0, child.stderr || child.stdout);
       return parseRound(child.stdout);
     });

@@ -21,7 +21,7 @@ test("cold and warm samples are reported separately and the target is exclusive"
 test("benchmark runs a real cold service and repeated warm recalls in a fresh process", () => {
   const child = spawnSync(process.execPath, [
     "--import", "tsx", "scripts/bench/recall-index-latency.ts", "--rounds=1", "--target-ms=10000",
-  ], { encoding: "utf8", timeout: 30_000 });
+  ], { encoding: "utf8", timeout: 120_000 });
   assert.equal(child.status, 0, child.stderr || child.stdout);
   const result = JSON.parse(child.stdout);
   assert.equal(result.benchmark, "phase2-3-recall-cold-warm-index-v1");
