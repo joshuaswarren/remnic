@@ -208,6 +208,44 @@ test("stale session files retire even when every key already has a row", async (
   }
 });
 
+test("load skips a row whose key is claimed (crash between claim body and row delete)", async () => {
+  const { wal, stateDir, bufferDir, cleanup } = newWal();
+  try {
+    await wal.save("pi:claim", entry([turn("c1", "pi:claim")]));
+    const outcome = await wal.claims.claimFromSessionFile("pi:claim", lease());
+    assert.equal(outcome, "claimed");
+
+    // Crash window: writeClaimBody landed but deleteEntry never ran, so the
+    // pre-claim row is still in sessions beside the claim tombstone.
+    // plaintextCrypto seals as identity, so the row body is plain JSON.
+    const db = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+    try {
+      db.prepare("INSERT INTO sessions (key, updated_ms, body) VALUES (?, ?, ?)").run(
+        "pi:claim",
+        Date.now(),
+        Buffer.from(
+          JSON.stringify({ key: "pi:claim", turns: [turn("ghost", "pi:claim")] }),
+          "utf8",
+        ),
+      );
+    } finally {
+      db.close();
+    }
+
+    const loaded = await wal.load();
+    assert.equal(
+      loaded.entries?.["pi:claim"],
+      undefined,
+      "a claimed key's leftover row must not resurrect drained turns",
+    );
+    const claim = await wal.claims.load("pi:claim");
+    assert.equal(claim?.entry.turns[0]?.content, "c1", "the claim body stays authoritative");
+    void stateDir;
+  } finally {
+    cleanup();
+  }
+});
+
 test("claim stages row content into a durable claim before retiring the row", async () => {
   const { wal, stateDir, bufferDir, cleanup } = newWal();
   try {

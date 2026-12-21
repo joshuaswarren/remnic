@@ -328,6 +328,12 @@ export class BufferSessionWal {
       .prepare("SELECT key, body FROM sessions")
       .all() as SessionRow[];
     for (const row of rows) {
+      // A claim file owns this key's buffered content: ack() keeps the
+      // claim body as a tombstone until the live owner consumes it, so a
+      // crash between writeClaimBody and deleteEntry can leave the
+      // pre-claim row behind. Reading it would resurrect turns the drain
+      // already extracted.
+      if (this.claimsStore.isClaimed(row.key)) continue;
       try {
         const parsed = this.entryFromBlob(row.key, row.body);
         if (!parsed) throw new Error("invalid buffer session row shape");
