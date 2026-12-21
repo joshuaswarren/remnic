@@ -765,6 +765,21 @@ export class EngramMcpServer {
               description:
                 "Optional disclosure depth for X-ray telemetry (issue #677). When set, populates the per-disclosure token-spend summary on each result.",
             },
+            attribution: {
+              type: "string",
+              enum: ["counterfactual-logprob"],
+              description:
+                "Optional counterfactual attribution diagnostic (issue #15827). " +
+                "Leave-one-out: each result's memory is removed from the context in turn and the " +
+                "support-score drop + normalized share are attached to the result. Diagnostic only; " +
+                "adds n+1 scorer passes to this call, nothing to the hot recall path.",
+            },
+            attributionAnswer: {
+              type: "string",
+              description:
+                "Optional candidate answer for the attribution scorer. When absent, each chunk's " +
+                "contribution is measured against the query. Requires attribution.",
+            },
           },
           required: ["query"],
           additionalProperties: false,

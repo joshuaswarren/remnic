@@ -35,6 +35,7 @@ import type { RenderedRecallMemories } from "./recall-rendered-memories.js";
 import type { RecallContextComposition } from "./recall-context-composition.js";
 import { type TagMatchMode, applyTagFilter, normalizeTags, parseTagMatch } from "./recall-tag-filter.js";
 import { type RecallXraySnapshot, estimateRecallTokens } from "./recall-xray.js";
+import { computeCounterfactualAttribution } from "./recall-xray-attribution.js";
 import { lastRecallTimingsFor } from "./recall-timings.js";
 import { SecureStoreLockedError } from "./secure-store/index.js";
 import { StorageManager } from "./index.js";
@@ -958,6 +959,20 @@ export class AccessRecallSurface {
      * regular X-ray API/CLI/MCP surfaces keep their existing payload shape.
      */
     includeRecall?: boolean;
+    /**
+     * Opt-in counterfactual attribution diagnostic (issue #15827). Set to
+     * `"counterfactual-logprob"` to leave-one-out each result's memory text
+     * and attach the support-score drop + normalized share to each result.
+     * Runs n+1 scorer passes after capture — diagnostic only, never on the
+     * hot recall path.
+     */
+    attribution?: "counterfactual-logprob";
+    /**
+     * Optional candidate answer the counterfactual scorer grades. When
+     * absent, relevance is attributed against the recall query itself.
+     * Requires `attribution` to be set.
+     */
+    attributionAnswer?: string;
     /** Cancel the capture before it starts and propagate cancellation to recall. */
     abortSignal?: AbortSignal;
   }): Promise<{
@@ -983,6 +998,21 @@ export class AccessRecallSurface {
     ) {
       throw new EngramAccessInputError(
         `recallXray: disclosure must be one of: chunk, section, raw (got: ${String(request.disclosure)})`,
+      );
+    }
+    // Same fail-fast contract for the attribution diagnostic: validate before
+    // recall executes (issue #15827).
+    if (
+      request.attribution !== undefined &&
+      request.attribution !== "counterfactual-logprob"
+    ) {
+      throw new EngramAccessInputError(
+        `recallXray: attribution must be "counterfactual-logprob" (got: ${String(request.attribution)})`,
+      );
+    }
+    if (request.attribution === undefined && request.attributionAnswer !== undefined) {
+      throw new EngramAccessInputError(
+        "recallXray: attributionAnswer requires attribution to be set",
       );
     }
 
@@ -1328,6 +1358,76 @@ export class AccessRecallSurface {
             snapshot,
           };
         }
+      }
+    }
+
+    // Counterfactual attribution (issue #15827): opt-in leave-one-out
+    // diagnostic that scores the recalled context n+1 times — once whole,
+    // once per removed memory — so each result carries the support-score
+    // drop its memory is responsible for. Best-effort: memories whose text
+    // cannot be read drop out of the counterfactual set rather than
+    // failing the X-ray (CLAUDE.md rule 13); `scored` reports how many
+    // entered it. Runs strictly post-capture so the recall hot path pays
+    // nothing.
+    if (
+      request.attribution === "counterfactual-logprob" &&
+      xrayResponse.snapshot
+    ) {
+      const attributionSnapshot = xrayResponse.snapshot;
+      throwIfAborted(request.abortSignal, "recall X-ray aborted before counterfactual attribution");
+      const attributionNamespace = attributionSnapshot.namespace
+        ? this.deps.resolveNamespace(attributionSnapshot.namespace)
+        : this.deps.orchestrator.config.defaultNamespace;
+      const attributionStorage = await this.deps.orchestrator.getStorage(attributionNamespace);
+      const attributionMemoryByIndex = await Promise.all(
+        attributionSnapshot.results.map(async (result) => {
+          try {
+            return await attributionStorage.readMemoryByPath(result.path);
+          } catch {
+            return null;
+          }
+        }),
+      );
+      const scoredIndices: number[] = [];
+      const chunks: { id: string; text: string }[] = [];
+      for (const [index, memory] of attributionMemoryByIndex.entries()) {
+        const text = memory?.content;
+        if (text) {
+          scoredIndices.push(index);
+          chunks.push({ id: attributionSnapshot.results[index]!.memoryId || attributionSnapshot.results[index]!.path, text });
+        }
+      }
+      if (chunks.length > 0) {
+        const attributionStartedAt = Date.now();
+        const attributionInput: Parameters<typeof computeCounterfactualAttribution>[1] = { query };
+        if (request.attributionAnswer !== undefined) {
+          attributionInput.answer = request.attributionAnswer;
+        }
+        const outcome = await computeCounterfactualAttribution(chunks, attributionInput);
+        const attributed = attributionSnapshot.results.map((result, index) => {
+          const position = scoredIndices.indexOf(index);
+          if (position === -1) return result;
+          const chunkAttribution = outcome.chunks[position]!;
+          return {
+            ...result,
+            counterfactualAttribution: {
+              scoreDrop: chunkAttribution.drop,
+              share: chunkAttribution.share,
+            },
+          };
+        });
+        xrayResponse.snapshot = {
+          ...attributionSnapshot,
+          results: attributed,
+          counterfactualAttribution: {
+            mode: "leave-one-out",
+            scorer: "lexical-logprob-proxy",
+            target: request.attributionAnswer !== undefined ? "answer" : "query",
+            baseline: outcome.baseline,
+            scored: chunks.length,
+            latencyMs: Date.now() - attributionStartedAt,
+          },
+        };
       }
     }
 
