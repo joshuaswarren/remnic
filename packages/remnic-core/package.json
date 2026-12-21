@@ -1895,6 +1895,16 @@
       "remnic-source": "./src/openai-chat-compat.ts",
       "import": "./dist/openai-chat-compat.js"
     },
+    "./operator-doctor-qmd-index": {
+      "types": "./dist/operator-doctor-qmd-index.d.ts",
+      "remnic-source": "./src/operator-doctor-qmd-index.ts",
+      "import": "./dist/operator-doctor-qmd-index.js"
+    },
+    "./operator-doctor-qmd-index.js": {
+      "types": "./dist/operator-doctor-qmd-index.d.ts",
+      "remnic-source": "./src/operator-doctor-qmd-index.ts",
+      "import": "./dist/operator-doctor-qmd-index.js"
+    },
     "./operator-toolkit": {
       "types": "./dist/operator-toolkit.d.ts",
       "remnic-source": "./src/operator-toolkit.ts",
