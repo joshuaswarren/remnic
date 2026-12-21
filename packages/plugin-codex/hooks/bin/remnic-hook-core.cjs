@@ -1312,17 +1312,20 @@ function run(config) {
       const d = JSON.parse(res.body);
       const ctx = d.context || "";
       const count = d.count || 0;
-      if (!ctx || count === 0) {
+      if (!ctx.trim()) {
         emit({ continue: true });
       } else {
+        // A recall that returned context but count=0 still carries real
+        // memories — inject them and report at least one.
+        const displayCount = count > 0 ? count : 1;
         emit({
           continue: true,
           hookSpecificOutput: {
             hookEventName: "UserPromptSubmit",
-            additionalContext: `<remnic-memory count="${count}">\n${ctx}\n</remnic-memory>`,
+            additionalContext: `<remnic-memory count="${displayCount}">\n${ctx}\n</remnic-memory>`,
           },
         });
-        log(`done: ${count} memories injected`);
+        log(`done: ${displayCount} memories injected`);
       }
     } catch {
       emit({ continue: true });
