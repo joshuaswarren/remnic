@@ -1,0 +1,157 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { request, type IncomingMessage } from "node:http";
+import { json } from "node:stream/consumers";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { EngramAccessHttpServer } from "./access-http.js";
+import { EngramAccessService, type EngramAccessRecallResponse } from "./access-service.js";
+import { parseConfig } from "./config.js";
+import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
+import { getMemoryProjectionPath } from "./memory-projection-store.js";
+import { Orchestrator } from "./orchestrator.js";
+import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
+
+async function fixture(t: test.TestContext) {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-interactive-"));
+  const orchestrator = new Orchestrator(parseConfig({
+    memoryDir, workspaceDir: path.join(memoryDir, "workspace"), qmdEnabled: true,
+    qmdSearchStrategy: "lex", embeddingFallbackEnabled: false, namespacesEnabled: false,
+  }));
+  const server = new EngramAccessHttpServer({
+    service: new EngramAccessService(orchestrator), authToken: "test-token", port: 0, adminConsoleEnabled: false,
+  });
+  t.after(async () => {
+    await server.stop();
+    await orchestrator.destroy();
+    await rm(memoryDir, { recursive: true, force: true });
+  });
+  orchestrator.qmd.probe = async () => false;
+  await orchestrator.initialize();
+  await orchestrator.deferredReady;
+  const { id } = await orchestrator.storage.writeMemory("fact", "Citrine launch port is 8312.", {
+    source: "conversation", tags: ["launch"],
+  });
+  await orchestrator.storage.writeMemory("fact", "Unrelated information about badgers.", { source: "import" });
+  const { port } = await server.start();
+  const url = `http://127.0.0.1:${port}/engram/v1/recall`;
+  async function recall(query: string, tags?: string[], deadlineMs?: number, topK = 1) {
+    const start = performance.now();
+    const { promise, resolve, reject } = Promise.withResolvers<IncomingMessage>();
+    const req = request(url, {
+      method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+      signal: AbortSignal.timeout(1000),
+    }, resolve);
+    req.on("error", reject);
+    req.end(JSON.stringify({ query, mode: "full", sessionKey: "interactive", deadlineMs, topK, tags }));
+    const response = await promise;
+    assert.equal(response.statusCode, 200);
+    // SAFETY: this is the typed HTTP recall route; assertions below verify its wire result.
+    const result = await json(response) as EngramAccessRecallResponse;
+    const elapsed = performance.now() - start;
+    t.diagnostic(`${query}: ${elapsed.toFixed(1)} ms, ${result.count} results, ${result.sourcesUsed.join(",")}`);
+    return { result, elapsed, cache: response.headers["x-engram-recall-fast-path"] };
+  }
+  orchestrator.qmd.isAvailable = () => true;
+  return { memoryDir, id, orchestrator, recall };
+}
+
+test("HTTP cold recall cancels a stalled QMD, serves scoped lexical results and respects tag filters", async (t) => {
+  const { id, orchestrator, recall } = await fixture(t);
+  const signals: AbortSignal[] = [];
+  orchestrator.qmd.search = async (_query, _collection, _limit, _options, execution) => {
+    if (execution?.signal) signals.push(execution.signal);
+    return new Promise<never>(() => {});
+  };
+  const { result, cache, elapsed } = await recall("Citrine launch port", undefined, 4000);
+  assert.equal(cache, "miss");
+  assert.ok(signals.length > 0 && signals.every(signal => signal.aborted));
+  assert.deepEqual(result.memoryIds, [id]);
+  assert.match(result.context, /8312/);
+  assert.equal(result.results[0]?.source, "conversation");
+  assert.equal(result.results[0]?.scope, orchestrator.config.defaultNamespace);
+  assert.equal(result.fallbackUsed, true);
+  assert.ok(result.sourcesUsed.includes("local_lexical"));
+  assert.ok(elapsed < 150, `cold recall took ${elapsed} ms`);
+  const repeat = await recall("Citrine launch port");
+  assert.equal(repeat.cache, "hit");
+  assert.deepEqual(repeat.result.memoryIds, [id]);
+  const filtered = await recall("Citrine launch port", ["unrelated"]);
+  assert.equal(filtered.result.count, 0);
+  assert.doesNotMatch(filtered.result.context, /8312/);
+});
+
+test("HTTP recall can serve a cached hybrid hit with no lexical overlap when QMD stalls", async (t) => {
+  const { id, orchestrator, recall } = await fixture(t);
+  orchestrator.config.qmdSearchStrategy = "lex-vec";
+  orchestrator.config.qmdRecallCacheTtlMs = 0;
+  const memory = await orchestrator.storage.getMemoryById(id);
+  assert.ok(memory);
+  orchestrator.qmd.search = async () => [{ path: memory.path, docid: id, score: 1, snippet: memory.content }];
+  const query = "deployment socket";
+  const primary = await recall(query);
+  assert.deepEqual(primary.result.memoryIds, [id]);
+  orchestrator.qmd.search = async () => new Promise<never>(() => {});
+  const stale = await recall(query, ["launch"]);
+  assert.equal(stale.cache, "miss");
+  assert.deepEqual(stale.result.memoryIds, [id]);
+  assert.ok(stale.result.sourcesUsed.includes("qmd_cache"));
+  assert.ok(stale.elapsed < 150, `cached hybrid fallback took ${stale.elapsed} ms`);
+});
+
+test("a stale hybrid entry cannot hide a current local match when QMD stalls", async (t) => {
+  const { id, orchestrator, recall } = await fixture(t);
+  orchestrator.config.qmdRecallCacheTtlMs = 0;
+  const old = await orchestrator.storage.getMemoryById(id);
+  assert.ok(old);
+  const { id: current } = await orchestrator.storage.writeMemory("fact", "Amber listener is 8421.", {
+    source: "runbook", tags: ["listener"],
+  });
+  orchestrator.qmd.search = async () => [{ path: old.path, docid: id, score: 1, snippet: old.content }];
+  const query = "Amber listener";
+  assert.deepEqual((await recall(query)).result.memoryIds, [id]);
+  orchestrator.qmd.search = async () => new Promise<never>(() => {});
+  const updated = await recall(query, ["listener"]);
+  assert.deepEqual(updated.result.memoryIds, [current]);
+  assert.match(updated.result.context, /8421/);
+});
+
+test("partial QMD rows are kept when local search finds no token overlap", async (t) => {
+  const { id, orchestrator, recall } = await fixture(t);
+  orchestrator.config.qmdRecallCacheTtlMs = 0;
+  const memory = await orchestrator.storage.getMemoryById(id);
+  assert.ok(memory);
+  // One semantic hit under a limit of two, and the query tokens match nothing locally.
+  orchestrator.qmd.search = async () => [{ path: memory.path, docid: id, score: 1, snippet: memory.content }];
+  const { result } = await recall("xylophone nebula", undefined, undefined, 2);
+  assert.deepEqual(result.memoryIds, [id]);
+  assert.ok(result.sourcesUsed.includes("hot_qmd"));
+});
+
+test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock without waiting", async (t) => {
+  const { id, memoryDir, orchestrator, recall } = await fixture(t);
+  await orchestrator.storage.writeMemory("preference", "Magnolia headset preference.", {
+    source: "conversation", tags: ["support-passport-card"],
+  });
+  await rebuildMemoryProjection({ memoryDir, storage: orchestrator.storage, dryRun: false });
+  orchestrator.qmd.search = async () => [];
+  const indexed = await recall("Citrine");
+  assert.deepEqual(indexed.result.memoryIds, [id]);
+  assert.ok(indexed.result.sourcesUsed.includes("local_fts5"));
+  const writer = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+  try {
+    writer.exec("BEGIN EXCLUSIVE");
+    orchestrator.qmd.isAvailable = () => false;
+    orchestrator.qmd.probe = async () => new Promise<never>(() => {});
+    const locked = await recall("Citrine port");
+    assert.deepEqual(locked.result.memoryIds, [id]);
+    assert.ok(locked.result.sourcesUsed.includes("local_lexical"));
+    assert.ok(locked.elapsed < 150, `busy recall took ${locked.elapsed} ms`);
+    const privateMatch = await recall("Magnolia headset");
+    assert.equal(privateMatch.result.count, 0);
+    assert.doesNotMatch(privateMatch.result.context, /Magnolia/);
+  } finally {
+    writer.close();
+  }
+});

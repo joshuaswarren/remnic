@@ -182,6 +182,8 @@ export function mapRecallSourceToXrayServedBy(
 }
 
 export interface RecallInvocationOptions {
+  /** HTTP opts in explicitly. A client deadline alone must not change recall semantics. */
+  interactiveRecall?: boolean;
   namespace?: string;
   topK?: number;
   mode?: RecallPlanMode;
@@ -266,11 +268,7 @@ export interface RecallInvocationOptions {
    * against the caller's real context.
    */
   currentContextScopes?: readonly unknown[];
-  /**
-   * Per-principal queue and single-flight latency (issue #1906). Folded into
-   * recall-timings additively as `queueWaitMs`; omitted phases are simply
-   * absent, so existing timing consumers are unaffected.
-   */
+  /** Per-principal queue and single-flight latency (#1906), omitted when uncontended. */
   queueWaitMs?: number;
   /**
    * Client's own deadline for this recall (issue #3499).  Epoch-sized

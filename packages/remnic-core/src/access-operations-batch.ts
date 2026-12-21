@@ -128,6 +128,7 @@ defineOperation({
     result: await ctx.service.recall({
       ...input,
       authenticatedPrincipal: ctx.authenticatedPrincipal,
+      interactiveRecall: ctx.interactiveRecall,
       ...(ctx.sourceConnector ? { sourceConnector: ctx.sourceConnector } : {}),
       ...(ctx.abortSignal ? { abortSignal: ctx.abortSignal } : {}),
     }),

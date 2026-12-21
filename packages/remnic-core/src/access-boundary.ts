@@ -274,6 +274,7 @@ export interface OperationContext {
   readonly operatorPrincipal?: string;
   /** Per-request cancellation supplied by transports that own a request lifecycle. */
   readonly abortSignal?: AbortSignal;
+  readonly interactiveRecall?: boolean;
   /** Server-resolved connector identity (Phase 1 provenance). Set by the HTTP auth boundary from the matched token's connector; flows to write handlers so frontmatter records which connector submitted the memory. Client-supplied values are always overridden. */
   readonly sourceConnector?: string;
   /**

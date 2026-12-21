@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- HTTP recall checks local memories when QMD stalls and skips a locked search index. Each result includes its source and scope.
 - A buffer drain counts the turns it has left from the claim's `.count` sidecar instead of re-parsing the whole claim after every session; a claim body can be hundreds of MB, and each full load put all of it in the heap.
 - Concurrent recalls on a cold or just-invalidated consolidated-preferences cache share one corpus read instead of each re-reading the whole store; a recall that sees a newer memory-status version never joins an older read.
 - A keyed observe no longer re-reads and re-parses the whole access-idempotency state file when the file has not changed, and the observe replay fast path evicts the least-recently-used key instead of the oldest; together these were the event-loop blocker that pegged remnic-server at 100% CPU and timed out health and recall on the live host.

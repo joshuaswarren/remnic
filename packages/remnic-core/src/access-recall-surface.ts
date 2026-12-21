@@ -523,19 +523,14 @@ export class AccessRecallSurface {
     const namespaced = resolveNamespaceCapabilities(this.deps.orchestrator.config).namespaces;
     for (const [index, entry] of pending.entries()) {
       const result = this.deps.serializeMemorySummary(entry.memory, entry.baseDir, disclosure, attributed[index]);
-      if (namespaced) result.namespace = entry.namespace;
-      // Match by frontmatter ID or by resolved path: the snapshot's included
-      // ID may be the filename stem while the summary carries the frontmatter
-      // ID, and the snapshot path may be relative or collection-prefixed
-      // while the summary carries the resolved candidate. Normalize both
-      // before comparing so the same hydrated file still matches.
+      const source = entry.memory.frontmatter.source?.trim();
+      result.source = source && source !== "unknown" ? source
+        : nodePath.relative(entry.baseDir, entry.memory.path).replace(/\\/g, "/") || result.id;
+      const scope = this.deps.resolveNamespace(entry.namespace);
+      if (!result.source || !scope) continue;
+      result.scope = scope;
+      if (namespaced) result.namespace = result.scope;
       if (entry.included !== undefined) {
-        // Match by frontmatter ID or by resolved hydration path: the
-        // snapshot's included ID may be the filename stem while the summary
-        // carries the frontmatter ID. Strip any collection prefix first
-        // (qmd://collection/... or bare collection/...), then mirror
-        // readResultPath's probing (facts/<date>/ fallbacks included) so
-        // the same hydrated file still matches.
         const normResult = nodePath.posix.normalize(result.path.replace(/\\/g, "/"));
         const matchesId = entry.included.id === result.id;
         const strippedParts = qmdCollectionPathParts(entry.included.path);
@@ -830,7 +825,9 @@ export class AccessRecallSurface {
       mode,
       onContextComposition: (composition, rows) => { contextComposition = composition; renderedMemories = rows; },
       onSnapshot: (value) => { snapshot = value; },
-      onRecallPlanResolved: createRecallCorpusVersionCapture(this.deps.orchestrator, request.abortSignal, (versions) => { storageCorpusVersionsAtRecallStart = mergeRecallCorpusVersions(storageCorpusVersionsAtRecallStart, versions); }, true, { deadlineMs: request.deadlineMs }),
+      onRecallPlanResolved: createRecallCorpusVersionCapture(this.deps.orchestrator, request.abortSignal, versions => {
+        storageCorpusVersionsAtRecallStart = mergeRecallCorpusVersions(storageCorpusVersionsAtRecallStart, versions);
+      }, true, { deadlineMs: request.deadlineMs, timeoutMs: request.interactiveRecall ? 10 : undefined }),
       ...(authenticatedPrincipal ? { principalOverride: authenticatedPrincipal } : {}),
       ...(request.sourceConnector ? { sourceConnector: request.sourceConnector } : {}),
       ...(request.stateView !== undefined ? { stateView: request.stateView } : {}),
@@ -852,6 +849,7 @@ export class AccessRecallSurface {
     if (resolveRecallAuxiliaryCapabilities(this.deps.orchestrator.config).explicitMinimum)
       recallOptions.ensureMinimumRetrieval = true;
     if (request.deadlineMs !== undefined) recallOptions.deadlineMs = request.deadlineMs;
+    if (request.interactiveRecall) recallOptions.interactiveRecall = true;
     if (request.traceId !== undefined) recallOptions.traceId = request.traceId;
     const startedAt = Date.now();
     // #1906 atomic budget admission: the peek loop above and this record are

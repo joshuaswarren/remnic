@@ -9,6 +9,9 @@ import type { RecallRequest } from "./access-schema.js";
 import type { EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
 import { MEMORY_CONTEXT_UNAVAILABLE_NOTE } from "./recall-context-composition.js";
 import { tokenCapabilityStore } from "./access-token-capabilities.js";
+import { INTERACTIVE_RECALL_MS } from "./orchestration/recall-interactive.js";
+import { resolveRecallStateViewActive } from "./recall-state-view-admission.js";
+import { resolveClientDeadlineAtMs } from "./recall-qos.js";
 import type { ServerResponse } from "node:http";
 import { resolvePrincipal } from "./namespaces/principal.js";
 import type { RecallDisclosure } from "./types.js";
@@ -36,6 +39,7 @@ export type RecallTransportEnvelopeOverlays = {
   tags?: string[];
   tagMatch?: RecallRequest["tagMatch"];
   includeLowConfidence: boolean;
+  recallStateViews?: boolean;
 };
 
 /** Assemble the transport recall envelope (namespace + query overlays). */
@@ -43,24 +47,39 @@ export function buildRecallTransportEnvelope(
   body: RecallRequest,
   namespace: string | undefined,
   overlays: RecallTransportEnvelopeOverlays
-): RecallRequest {
+) {
   const recallEnvelope: RecallRequest = { ...body, namespace };
+  const stateViewActive = resolveRecallStateViewActive(
+    { stateView: body.stateView },
+    { recallStateViews: overlays.recallStateViews },
+    body.query ?? "",
+  );
+  const interactiveRecall = !body.includeDebug && body.mode !== "graph_mode" && body.mode !== "no_recall"
+    && !stateViewActive && body.topK !== 0;
+  // Interactive HTTP contract: hard 130 ms ceiling (docs/api.md). graph_mode, includeDebug,
+  // recallStateViews, or no_recall/topK=0 disable interactiveRecall and keep the client deadline.
+  if (interactiveRecall) {
+    const now = Date.now();
+    const ceiling = now + INTERACTIVE_RECALL_MS;
+    recallEnvelope.deadlineMs = Math.min(ceiling, resolveClientDeadlineAtMs(body.deadlineMs, now) ?? ceiling);
+  }
   if (overlays.disclosure !== undefined) recallEnvelope.disclosure = overlays.disclosure;
   if (overlays.asOf !== undefined) recallEnvelope.asOf = overlays.asOf;
   if (overlays.asOfTs !== undefined) recallEnvelope.asOfTs = overlays.asOfTs;
   if (overlays.tags !== undefined) recallEnvelope.tags = overlays.tags;
   if (overlays.tagMatch !== undefined) recallEnvelope.tagMatch = overlays.tagMatch;
   if (overlays.includeLowConfidence) recallEnvelope.includeLowConfidence = true;
-  return recallEnvelope;
+  return { recallEnvelope, interactiveRecall };
 }
 
 export function buildRecallOperationContext(
   service: EngramAccessService,
   authenticatedPrincipal: string | undefined,
   sourceConnector: string | undefined,
+  interactiveRecall: boolean,
   abortSignal?: AbortSignal
 ): OperationContext {
-  const base = { service, authenticatedPrincipal, sourceConnector };
+  const base = { service, authenticatedPrincipal, sourceConnector, interactiveRecall };
   return abortSignal === undefined ? base : { ...base, abortSignal };
 }
 
@@ -118,12 +137,7 @@ export function refreshRecallResponseForCacheHit(
   return result;
 }
 
-/**
- * Whether a completed recall may populate the HTTP fast-path cache (#14083).
- * Hard failures thrown before a 200 are never stored (see access-http tests).
- * Marked degradations are stable for identical envelopes within TTL — without
- * this, QMD deadline_exceeded probes re-pay the full pipeline every time (#3836).
- */
+/** A timeout is not evidence that the query has no matches. */
 export function recallFastPathResultIsCacheable(result: EngramAccessRecallResponse): boolean {
   if (result.retrievalFailure === undefined) return true;
   const { reason, detail } = result.retrievalFailure;
@@ -222,7 +236,11 @@ export async function recallWithOptionalFastPath(options: {
     return { hit: true, result };
   }
   const result = await options.runRecall();
-  if (recallFastPathResultIsCacheable(result)) {
+  // An empty deadline miss is worth no TTL slot: caching it would hide a
+  // backend recovery for the whole window. Payload-bearing degradations
+  // (local matches while QMD stalls) still cache — they carry real value —
+  // and content-dependent entries stay selective-invalidation evictable.
+  if (recallFastPathResultIsCacheable(result) && !recallFastPathDegradedIsContentIndependent(result)) {
     options.recallFastPath.storeIfCurrent(fastTurn.key, result, fastTurn.generation, fastTurn.hardGeneration);
   }
   return { hit: false, result };
@@ -396,30 +414,6 @@ export class RecallFastPath {
   clear(): void {
     this.cache.clear();
   }
-
-  invalidateAfterWrite(mode: "selective" | "full" | "none" = "selective"): void {
-    applyRecallFastPathWriteInvalidation(this, mode);
-  }
-
-  invalidateForMcpTool(toolName: string): void {
-    applyRecallFastPathWriteInvalidation(this, recallFastPathInvalidateModeForMcpTool(toolName));
-  }
-
-  mcpWriteInvalidateMode(toolName: string): "full" | "selective" {
-    return recallFastPathInvalidateModeForMcpTool(toolName);
-  }
-}
-
-export function applyRecallFastPathWriteInvalidation(
-  recallFastPath: RecallFastPath,
-  mode: "selective" | "full" | "none" = "selective",
-): void {
-  if (mode === "selective") recallFastPath.invalidatePreservingStableDegraded();
-  else if (mode === "full") recallFastPath.invalidate();
-}
-
-export function recallFastPathInvalidateModeForMcpTool(toolName: string): "full" | "selective" {
-  return toolName === "engram.memory_store" || toolName === "remnic.memory_store" ? "full" : "selective";
 }
 
 export function setRecallFastPathResponseHeader(

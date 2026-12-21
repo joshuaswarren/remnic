@@ -142,7 +142,7 @@ export class RecallEntryCoordinator {
         new Promise<"timeout">((resolve) => {
           initGateTimeoutHandle = setTimeout(
             () => resolve("timeout"),
-            this.deps.config.initGateTimeoutMs,
+            options.interactiveRecall ? Math.min(15, this.deps.config.initGateTimeoutMs) : this.deps.config.initGateTimeoutMs,
           );
         }),
         abortController.signal.aborted

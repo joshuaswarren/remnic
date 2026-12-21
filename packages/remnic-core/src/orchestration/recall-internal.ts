@@ -1,24 +1,4 @@
-/**
- * Recall-internal coordinator — extracted from the orchestrator
- * (issue #1526, seam 18).
- *
- * Owns the `recallInternal` pipeline: the ~5k-LOC method that turns a
- * prompt into the injected memory-context string. Hosts the full recall
- * assembly flow:
- *   - intent planning + recall-mode gating
- *   - QMD tier search with artifact top-up and cold-fallback pipeline
- *   - specialized recall sections (entity, explicit-cue, targeted-fact,
- *     response-guidance, event-order, conversation, compression guidelines)
- *   - graph expansion, trust scoring, rerank, MMR diversification
- *   - budget accounting, X-ray capture, and last-recall snapshots
- *
- * Behavior-preserving move from orchestrator.ts. No logic changes — the
- * orchestrator keeps a thin delegating method so existing call sites and
- * tests continue to work. Every gate the moved code consults flows back
- * through RecallInternalDeps into the orchestrator's own (overridable)
- * members, so test seams like `recallAssemblyClockMs` keep working.
- */
-
+import { runInteractiveRecall } from "./recall-interactive.js";
 import { createHash } from "node:crypto";
 import { readFile, stat, unlink } from "node:fs/promises";
 import path from "node:path";
@@ -190,6 +170,7 @@ export class RecallInternalCoordinator {
     const outerDeadlineAtMs = resolveRecallOuterDeadlineAtMs({
       recallStart, recallOuterTimeoutMs, clientDeadlineMs: options.deadlineMs,
     });
+    const interactive = options.interactiveRecall && !options.xrayCapture;
     const enrichmentAbort = () =>
       createEnrichmentAbortHandle(options.abortSignal, resolveRecallCoreSectionDeadlineMs({
         configuredCoreDeadlineMs: enrichmentSectionDeadlineMs,
@@ -294,11 +275,9 @@ export class RecallInternalCoordinator {
     };
     // Issue #1547 — let the heuristic decide no_recall BEFORE the planner/non-planner fork so it fires with planner on OR off.
     const requestedMode: RecallPlanMode | undefined = options.mode ?? (planRecallMode(prompt) === "no_recall" ? "no_recall" : undefined);
-    // planner entirely — the decision is overridden anyway. Otherwise consult
-    // the LLM planner when opted in (issue #1367 / Option C); it falls back to
-    // the heuristic on disable / shadow / timeout / error.
+    // Explicit modes and interactive requests cannot wait for the optional LLM planner.
     const recallDecision =
-      requestedMode !== undefined
+      requestedMode !== undefined || interactive
         ? resolveRecallModeDecision(recallModeDecisionOptions)
         : await resolveRecallModeDecisionAsync({
             ...recallModeDecisionOptions,
@@ -665,6 +644,17 @@ export class RecallInternalCoordinator {
         timings: { ...timings },
       });
       return "";
+    }
+
+    if (interactive) {
+      // ensureMinimumRetrieval is set on recallOptions in access-recall-surface before invoke;
+      // minimumFallback above already upgrades no_recall → minimal for interactive plans.
+      this.deps._recallWorkspaceOverrides.delete(sessionKey ?? "default");
+      return await runInteractiveRecall(this.deps, {
+        prompt, sessionKey, options, caps, retrievalQuery, recallMode, recallNamespaces, selfNamespace,
+        recallResultLimit, qmdFetchLimit, qmdHybridFetchLimit, qmdSearchOptions, namespacesEnabled,
+        asOfMs, stateViewActive, recallStart, traceId, timings, policyVersion, minimumFallback,
+      });
     }
 
     const profileStorageNamespaces = scopeProfilePlan ? recallNamespaces : [selfNamespace];

@@ -10,6 +10,48 @@ import {
 } from "./recall-fast-path.js";
 import type { EngramAccessRecallResponse } from "./access-service.js";
 import { MEMORY_CONTEXT_UNAVAILABLE_NOTE } from "./recall-context-composition.js";
+import { buildRecallTransportEnvelope } from "./recall-fast-path.js";
+
+test("only interactive HTTP recall caps the deadline; explicit graph and debug calls keep theirs", () => {
+  const body = { query: "launch port", deadlineMs: 4000 };
+  const overlays = { includeLowConfidence: false };
+  for (const request of [{ ...body, mode: "graph_mode" as const }, { ...body, includeDebug: true }]) {
+    const { recallEnvelope, interactiveRecall } = buildRecallTransportEnvelope(request, undefined, overlays);
+    assert.equal(interactiveRecall, false);
+    assert.equal(recallEnvelope.deadlineMs, 4000);
+  }
+  const before = Date.now();
+  const { recallEnvelope, interactiveRecall } = buildRecallTransportEnvelope(body, undefined, overlays);
+  assert.equal(interactiveRecall, true);
+  assert.ok(recallEnvelope.deadlineMs && recallEnvelope.deadlineMs >= before && recallEnvelope.deadlineMs <= Date.now() + 130);
+  const cutoff = before - 50;
+  const expired = buildRecallTransportEnvelope({ ...body, deadlineMs: cutoff }, undefined, overlays);
+  assert.equal(expired.recallEnvelope.deadlineMs, cutoff);
+});
+
+test("configured recallStateViews disables the interactive HTTP deadline cap", () => {
+  const body = { query: "when did the deploy window change before launch port", deadlineMs: 4000 };
+  const enabled = buildRecallTransportEnvelope(body, undefined, { includeLowConfidence: false, recallStateViews: true });
+  assert.equal(enabled.interactiveRecall, false);
+  assert.equal(enabled.recallEnvelope.deadlineMs, 4000);
+});
+
+test("a concurrent write invalidates an in-flight fast-path read", () => {
+  const fp = new RecallFastPath();
+  const turn = fp.beginHttpTurn({
+    recallEnvelope: recallEnvelopeForCacheKey({ query: "probe", namespace: "default", mode: "auto" }),
+    authenticatedPrincipal: "default",
+    sourceConnector: "latency-probe",
+  });
+  const empty: EngramAccessRecallResponse = {
+    query: "probe", namespace: "default", context: "", count: 0, memoryIds: [], results: [],
+    fallbackUsed: false, sourcesUsed: [], disclosure: "chunk",
+    retrievalFailure: { reason: "backend_unavailable", detail: "qmd:deadline_exceeded" },
+  };
+  fp.invalidate();
+  fp.storeIfCurrent(turn.key, { ...empty, retrievalFailure: undefined }, turn.generation);
+  assert.equal(fp.lookup(turn.key), undefined);
+});
 
 test("#3836: invalidatePreservingStableDegraded keeps deadline entries", () => {
   const fp = new RecallFastPath();

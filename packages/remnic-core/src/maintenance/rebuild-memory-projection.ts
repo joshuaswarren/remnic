@@ -40,6 +40,7 @@ import {
   readProjectedNativeKnowledgeChunks,
   parseTimelineRows,
 } from "../memory-projection-store.js";
+import { ensureRecallFtsProjection, readRecallFtsProjectionMeta } from "../recall-fts-projection.js";
 import {
   normalizeProjectionPreview,
   normalizeProjectionTags,
@@ -722,6 +723,8 @@ async function writeProjectionDb(
     writeProjectionMetaHighWater(insertMeta, sourceLifecycleLedgerEventCount, timelineRows);
     insertMeta.run("latestGovernanceRunId", governance?.runId ?? "");
 
+    ensureRecallFtsProjection(db);
+    const indexRecall = db.prepare("INSERT INTO recall_fts(rowid, preview_text, tags_json) VALUES (?, ?, ?)");
     const insertCurrent = db.prepare(`
       INSERT INTO memory_current (
         memory_id,
@@ -850,7 +853,8 @@ async function writeProjectionDb(
     };
 
     await insertChunked(currentRows, (row) => {
-        insertCurrent.run(
+        const tags = JSON.stringify(row.tags ?? []);
+        const { lastInsertRowid } = insertCurrent.run(
           row.memoryId,
           row.category,
           row.status,
@@ -867,9 +871,10 @@ async function writeProjectionDb(
           row.confidenceTier,
           row.memoryKind ?? null,
           row.accessCount ?? null,
-          row.lastAccessed ?? null, JSON.stringify(row.tags ?? []), row.preview ?? "",
+          row.lastAccessed ?? null, tags, row.preview ?? "",
           row.privateRecord === true ? 1 : 0,
         );
+        if (!row.privateRecord) indexRecall.run(lastInsertRowid, row.preview ?? "", tags);
     });
 
     await insertChunked(timelineRows, (event) => {
@@ -1271,6 +1276,7 @@ export async function verifyMemoryProjection(
     projectionExists,
     ok:
       projectionExists &&
+      (!projectionExists || readRecallFtsProjectionMeta(options.memoryDir)) &&
       missingCurrentMemoryIds.length === 0 &&
       extraCurrentMemoryIds.length === 0 &&
       mismatchedCurrentMemoryIds.length === 0 &&

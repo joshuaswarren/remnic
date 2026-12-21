@@ -28,6 +28,7 @@ interface GenericRecallPathState {
   readonly activePath: string;
   readonly candidates: QmdSearchResult[];
   recalled?: string;
+  interactive?: string;
 }
 
 function installQmd(orchestrator: Orchestrator, candidates: QmdSearchResult[]): void {
@@ -131,11 +132,17 @@ const subject: LifecycleSubject<GenericRecallPathState> = {
       );
     }
     state.recalled = await state.orchestrator.recall("candidate", sessionKey);
+    state.orchestrator.qmd.isAvailable = () => false;
+    state.interactive = await state.orchestrator.recall("candidate", sessionKey, {
+      interactiveRecall: true, mode: "full",
+    });
   },
 
   async invariants(state): Promise<void> {
     assert.match(state.recalled ?? "", /active candidate/);
     assert.doesNotMatch(state.recalled ?? "", /archived candidate/);
+    assert.match(state.interactive ?? "", /active candidate/);
+    assert.doesNotMatch(state.interactive ?? "", /archived candidate/);
     assert.equal(
       state.candidates[0]?.path,
       state.archivePath,

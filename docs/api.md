@@ -167,6 +167,12 @@ field, and `remnic query --json` includes it in the serialized recall response.
 
 - `POST /v1/citations/observed` — record observed citation usage for attribution tracking (note: no `/engram/v1` prefix)
 
+`POST /engram/v1/recall` gives interactive retrieval 130 ms, including up to 30 ms for QMD.
+Local search runs in parallel. It uses FTS5 when available and reads a bounded window of files if the index is missing or locked.
+A cached hybrid result can supply a match without overlapping keywords.
+Interactive requests return the memory section without waiting for optional enrichment sections.
+Explicit `graph_mode`, `no_recall`, `includeDebug: true`, `stateView: true` and `topK: 0` keep the standard pipeline.
+
 Recall request fields:
 
 - `query` (required)
@@ -174,13 +180,15 @@ Recall request fields:
 - `namespace`
 - `topK`
 - `mode` (`auto`, `no_recall`, `minimal`, `full`, `graph_mode`)
+- `deadlineMs` (optional) — relative milliseconds or an absolute Unix timestamp in milliseconds. The earlier deadline wins.
 - `includeDebug`
 - `cwd` (string, optional) — absolute path to the working directory. When provided and no coding context exists for the session, the server resolves git context automatically (see [Coding agent mode](coding-agent.md#project-detection)).
 - `projectTag` (string, optional) — project name (e.g. `"acme-webshop"`). Creates a `tag:<name>` coding context. Takes precedence over `cwd` when both are provided.
 
 Recall response fields:
 
-- `results`
+- `results` — each memory includes `source` and `scope`. The source defaults to its store-relative path or ID.
+  The scope identifies the namespace that supplied the memory.
 - `count`
 - `traceId`
 - `plannerMode`
