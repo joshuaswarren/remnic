@@ -48,6 +48,17 @@ export function isDailyFileDatedBefore(relativePath: string, minDate: string | u
   return minDate !== undefined && fileDate !== undefined && fileDate < minDate;
 }
 
+/**
+ * The UTC date a `<type>/<channel>/YYYY-MM-DD.jsonl` partition is named for,
+ * or undefined when the path is not a daily partition (legacy flat files and
+ * date-shaped channel ids are never partitions). Used to bound cold-window
+ * reads to the daily files that can hold a window entry.
+ */
+export function dailyFileDate(relativePath: string): string | undefined {
+  const parts = relativePath.split(path.sep);
+  return parts.length === 3 ? DAILY_FILE_DATE.exec(parts[2])?.[1] : undefined;
+}
+
 export function isPathInsideStorageRoot(rootAbs: string, targetAbs: string): boolean {
   const rel = path.relative(rootAbs, targetAbs);
   if (rel === "") return true;

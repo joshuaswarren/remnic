@@ -9,7 +9,7 @@ import { estimateTokenCount } from "./token-estimate.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
 import { JsonlOwnershipDigestCache } from "./transcript-ownership-digest.js";
 import { WriteDirMemo } from "./transcript-write-dir-memo.js";
-import { RECENT_SKEW_MS, mapLimited, readLinesSince, readNewestFromFiles, readNewestTranscriptEntries } from "./transcript-recent.js";
+import { RECENT_SKEW_MS, mapLimited, readBoundedRecentEntries, readLinesSince, readNewestFromFiles, readNewestTranscriptEntries } from "./transcript-recent.js";
 import { RecentTranscriptRing, hydrateRecentRing, readRecentViaRing } from "./transcript-recent-ring.js";
 
 type DirectorySessionStatus = "missing" | "empty" | "matches" | "occupied";
@@ -701,6 +701,8 @@ export class TranscriptManager {
       readRange: (start, end, skip) => this.readRange(start, end, undefined, skip),
       readNewest: async (start, end, limit) =>
         readNewestTranscriptEntries(this.transcriptsDir, await this.getAllTranscriptFiles(), start, end, limit),
+      readBounded: async (start, end, maxFiles) =>
+        readBoundedRecentEntries(this.transcriptsDir, await this.getAllTranscriptFiles(), start, end, maxFiles),
       readSession: (start, end, key) => this.readRecentForSession(start, end, key),
     }, hours, sessionKey, maxEntries);
   }

@@ -6,7 +6,7 @@
 import { open, stat } from "node:fs/promises";
 import path from "node:path";
 import { log } from "./logger.js";
-import { isDailyFileDatedBefore } from "./storage-paths.js";
+import { dailyFileDate, isDailyFileDatedBefore } from "./storage-paths.js";
 import type { TranscriptEntry } from "./types.js";
 
 const RECENT_TAIL_CHUNK_BYTES = 1 << 18;
@@ -145,4 +145,86 @@ export async function readNewestTranscriptEntries(
     log.error("failed to read newest transcript entries:", err);
     return [];
   }
+}
+
+/**
+ * Cold-window fallback for `readRecent` (issue: ring miss in the first 24h
+ * after restart, or for unseen/unkeyed sessions). The ring only proves
+ * coverage from its hydration start; before that, a full `readRange` walk
+ * over every transcript file (tens of thousands) is the 4-24s path this
+ * replaces. This bounded fallback visits ONLY daily partitions whose date
+ * overlaps `[start - 1d, end + 1d]` (the same one-day skew margin the rest of
+ * the transcript read uses), reads each file's tail with `readLinesSince`
+ * (never the whole file), and stops once `maxFiles` files have been
+ * visited. Files are visited newest-modified first so the budget is spent
+ * on the most recent data; non-dated (legacy) files are visited last and
+ * only if budget remains. Returns the window's entries sorted by
+ * timestamp, exactly like `readRange`, but the cost is bounded by the
+ * budget rather than by the store size. `maxFiles` must be a positive
+ * integer; the caller picks a budget that keeps the call sub-200ms.
+ */
+export async function readBoundedRecentEntries(
+  transcriptsDir: string,
+  allFiles: string[],
+  start: Date,
+  end: Date,
+  maxFiles: number,
+  // Test seam: lets tests count stat calls without patching node builtins.
+  statFile: typeof stat = stat,
+): Promise<TranscriptEntry[]> {
+  if (!Number.isInteger(maxFiles) || maxFiles < 1) {
+    throw new RangeError("readBoundedRecentEntries: maxFiles must be a positive integer");
+  }
+  const minDate = new Date(start.getTime() - 86_400_000).toISOString().slice(0, 10);
+  const maxDate = new Date(end.getTime() + 86_400_000).toISOString().slice(0, 10);
+  const startMs = start.getTime();
+  const dated: string[] = [];
+  const undated: string[] = [];
+  for (const f of allFiles) {
+    const date = dailyFileDate(f);
+    if (date === undefined) {
+      undated.push(f);
+    } else if (date >= minDate && date <= maxDate) {
+      dated.push(f);
+    }
+    // Dated files outside the window cannot hold a window entry (a file is
+    // named for the date it was written on), so they are never visited.
+  }
+  const stamp = async (f: string) => {
+    const filePath = path.join(transcriptsDir, f);
+    return { filePath, mtimeMs: await statFile(filePath).then((s) => s.mtimeMs, () => -Infinity) };
+  };
+  const stampedDated = await mapLimited(dated, stamp);
+  // Dated files first, newest-modified first: they are date-partitioned,
+  // so the budget goes to the most recent files first. Undated files are
+  // appended only after all dated files, and only if budget remains.
+  stampedDated.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  // When the dated files already fill the budget the slice below drops
+  // every undated file, so stat'ing them at all would be wasted I/O.
+  const stampedUndated =
+    stampedDated.length >= maxFiles ? [] : await mapLimited(undated, stamp);
+  stampedUndated.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const visited = [...stampedDated, ...stampedUndated].slice(0, maxFiles);
+  // The budget picks which files are read, not their order: restore the
+  // caller's allFiles order so the timestamp sort below breaks ties exactly
+  // like readRange (which visits allFiles in its original order).
+  const orderOf = new Map(allFiles.map((f, i) => [path.join(transcriptsDir, f), i] as const));
+  const results = await mapLimited(
+    [...visited].sort((a, b) => (orderOf.get(a.filePath) ?? 0) - (orderOf.get(b.filePath) ?? 0)),
+    async ({ filePath }) => {
+    const lines = await readLinesSince(filePath, startMs - RECENT_SKEW_MS).catch(() => []);
+    const found: TranscriptEntry[] = [];
+    for (const line of lines) {
+      try {
+        // SAFETY: same cast the full-window read made here; `timestamp` is validated next.
+        const entry = JSON.parse(line) as TranscriptEntry;
+        const entryTime = new Date(entry.timestamp);
+        if (entryTime >= start && entryTime < end) found.push(entry);
+      } catch {
+        log.debug(`skipped malformed transcript line in ${filePath}`);
+      }
+    }
+    return found;
+  });
+  return results.flat().sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
 }

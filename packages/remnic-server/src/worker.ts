@@ -15,12 +15,46 @@
 
 import { parseConfig, Orchestrator, initLogger, log, getCodexSubscriptionRunnerForOwner, beginCodexSubscriptionShutdown } from "@remnic/core";
 import { probeBetterSqlite3Driver } from "@remnic/core/runtime/better-sqlite";
-import { mergeRemnicConfigForServer, resolveEffectiveServerRuntimeConfig } from "./index.js";
+import { isPlainRecord, mergeRemnicConfigForServer, resolveEffectiveServerRuntimeConfig } from "./index.js";
 import { shutdownBacklogDrain, startBacklogScheduler } from "./backlog-drain-lifecycle.js";
 import type { BacklogScheduler } from "@remnic/core/orchestration/backlog-scheduler.js";
 
+/** The raw file+env record `mergeRemnicConfigForServer` hands to parseConfig. */
+type MergedRemnicRecord = ReturnType<typeof mergeRemnicConfigForServer>;
+
 export interface WorkerResult {
   stop(): Promise<void>;
+}
+
+/**
+ * Worker-plane defaults: the background plane must never spawn duplicate
+ * serving-plane work. The QMD daemon and wearables auto-sync are both
+ * default-on in parseConfig (and, for wearables, gated on an enabled
+ * source), so a split serve/worker deployment would otherwise run two
+ * daemons and two sync loops against one store. startWorker disables
+ * both unless the operator explicitly opts in — the opt-in reads the
+ * *file* config, so a `qmdDaemonEnabled: true` (or wearables
+ * `autoSyncEnabled: true`) in the config file survives, while an absent
+ * or falsy value forces the plane default off. `merged` is the raw
+ * file+env record before parseConfig applies its own defaults.
+ */
+export function applyWorkerPlaneDefaults(merged: MergedRemnicRecord): MergedRemnicRecord {
+  const next = { ...merged };
+  // Default off only when the operator left the field unset. JSON null is
+  // treated as unset too: parseConfig would otherwise read `null !== false`
+  // as enabled. Any other explicit value (including a truthy string or an
+  // invalid type) is preserved so parseConfig reports it instead of this
+  // gate silently masking it.
+  if (next.qmdDaemonEnabled == null) next.qmdDaemonEnabled = false;
+  const wearables = next.wearables;
+  if (isPlainRecord(wearables)) {
+    if (wearables.autoSyncEnabled == null) {
+      next.wearables = { ...wearables, autoSyncEnabled: false };
+    }
+  } else if (wearables == null) {
+    next.wearables = { autoSyncEnabled: false };
+  }
+  return next;
 }
 
 export async function startWorker(options?: { configPath?: string }): Promise<WorkerResult> {
@@ -37,7 +71,11 @@ export async function startWorker(options?: { configPath?: string }): Promise<Wo
   }
 
   const { resolvedConfigPath, fileConfig, envRemnic } = resolveEffectiveServerRuntimeConfig(options);
-  const config = parseConfig(mergeRemnicConfigForServer(fileConfig.remnic, envRemnic));
+  const merged = mergeRemnicConfigForServer(fileConfig.remnic, envRemnic);
+  const config = parseConfig(applyWorkerPlaneDefaults(merged));
+  log.info(
+    `remnic-worker: qmdDaemonEnabled=${config.qmdDaemonEnabled} wearables.autoSyncEnabled=${config.wearables.autoSyncEnabled} (worker plane defaults off unless explicitly opted in)`,
+  );
   const codexRunner = getCodexSubscriptionRunnerForOwner(config);
   initLogger(undefined, config.debug);
   log.debug(`debug logging enabled from config (${resolvedConfigPath.source})`);

@@ -33,6 +33,7 @@ import {
 } from "./startup-readiness.js";
 import { parseAdminConsoleConfig, parseOptionalBoolean, parseOptionalString, type AdminConsoleServerFields, type ParsedAdminConsoleConfig } from "./admin-console-config.js";
 export { envOverrides };
+export { isPlainRecord };
 export {
   completeStartupReadiness,
   runStartupSearchWarmup,
