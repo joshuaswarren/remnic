@@ -122,6 +122,16 @@ export function createBufferSessionStore(
 ): BufferSessionStore {
   const io = bufferFileIo(mgr);
   if (resolveBufferSessionStoreMode(mgr.baseDir) !== "wal") {
+    // A WAL database already owns the buffered state: migration retired
+    // the session files, so the file backend would read an empty buffer
+    // and writes through it would be discarded as stale on the next WAL
+    // open. Refuse the downgrade with an actionable error instead.
+    if (existsSync(path.join(mgr.stateDir, "buffer", WAL_DB_NAME))) {
+      throw new Error(
+        `bufferSessionWalEnabled is off but ${WAL_DB_NAME} already exists in state/buffer; ` +
+          "re-enable WAL (bufferSessionWalEnabled: true) to read the migrated session buffer",
+      );
+    }
     return new BufferSessionFiles(mgr.stateDir, io);
   }
   try {

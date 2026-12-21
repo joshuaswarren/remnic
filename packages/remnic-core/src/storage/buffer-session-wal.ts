@@ -293,11 +293,17 @@ export class BufferSessionWal {
     // Single-row global write counter. It never resets on row delete, so a
     // CAS revision can never be recycled by a delete+recreate cycle — unlike
     // a per-key counter or MAX(rev)+1, which can reissue a staged value.
-    db.exec(
-      `INSERT INTO wal_seq (seq)
-       SELECT COALESCE(MAX(rev), 0) FROM sessions
-       WHERE NOT EXISTS (SELECT 1 FROM wal_seq);`,
-    );
+    // Guard with EXISTS: an aggregate INSERT..SELECT runs even when the
+    // WHERE filters everything out, so an unguarded form would insert a
+    // second seq=0 row on every open.
+    // SAFETY: better-sqlite3 returns `unknown` for .get; this probe selects
+    // a constant 1, so any returned value means the counter row exists.
+    if (!(db.prepare("SELECT 1 FROM wal_seq LIMIT 1").get() as unknown)) {
+      db.exec(
+        `INSERT INTO wal_seq (seq)
+         SELECT COALESCE(MAX(rev), 0) FROM sessions;`,
+      );
+    }
     this.db = db;
     return db;
   }
@@ -563,6 +569,16 @@ export class BufferSessionWal {
     const importedKeys = new Set<string>();
     for (const [key, entry] of Object.entries(legacy.entries ?? {})) {
       if (entries.has(key)) continue;
+      // Re-check the key against the database at import time, not the
+      // snapshot taken before the legacy load: a concurrent save that
+      // landed a fresh row while we were reading files must win, or the
+      // import would overwrite it with older file content.
+      const fresh = await this.readEntryStamp(key);
+      if (fresh !== null) {
+        entries.set(key, fresh.entry);
+        preexistingRows.add(key);
+        continue;
+      }
       entries.set(key, entry);
       // A claimed session's turns belong to the claim: writing a row would
       // resurrect them beside the claim the drain is consuming. The entry
@@ -583,6 +599,14 @@ export class BufferSessionWal {
           admissionIdempotency: legacy.admissionIdempotency,
           admissionIdempotencyOrder: legacy.admissionIdempotencyOrder,
         };
+        // Retire the legacy file once the meta row holds the same keys:
+        // otherwise a later saveAdmissionIdempotency() clearing the WAL
+        // meta would resurrect these keys from the retained file.
+        try {
+          await unlink(path.join(this.dir, "_admission-idempotency.json"));
+        } catch (err) {
+          if (!(err instanceof Error) || !isMissing(err)) throw err;
+        }
       }
     }
     // Retire only file versions whose content is provably durable — never

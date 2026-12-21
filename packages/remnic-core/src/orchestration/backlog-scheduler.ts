@@ -526,7 +526,10 @@ export function wireBacklogScheduler(
         // persisted view each tick (per-key max — in-memory turns may be
         // newer than the last flush, persisted rows may be sessions this
         // process never loaded).
-        const persisted = await orchestrator.storage.loadBuffer();
+        // peekBuffer, not loadBuffer: discovery must not retire session
+        // files or migrate legacy files into WAL rows — a concurrently
+        // updated file must survive until the scheduler claims its key.
+        const persisted = await orchestrator.storage.peekBuffer();
         for (const [key, entry] of Object.entries(persisted.entries ?? {})) {
           const held = {
             turns: entry.turns.length,
