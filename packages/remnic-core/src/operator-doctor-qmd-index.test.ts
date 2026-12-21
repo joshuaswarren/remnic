@@ -94,6 +94,7 @@ function baseMetrics(overrides: Partial<QmdIndexMetrics> = {}): QmdIndexMetrics 
     documentsInactive: 0,
     deadDocRatio: 0,
     probeLegs: { fts_scan: 2 },
+    legsSkipped: [],
     ...overrides,
   };
 }
@@ -183,6 +184,20 @@ test("readQmdIndexMetrics: absent index reports exists=false with no error", asy
   const metrics = await readQmdIndexMetrics(path.join(os.tmpdir(), "definitely-missing-qmd-index.sqlite"));
   assert.equal(metrics.exists, false);
   assert.equal(metrics.openError, undefined);
+});
+
+test("readQmdIndexMetrics: a directory at the index path reports openError, not cold-install", async () => {
+  const dir = await makeTempDir();
+  try {
+    const metrics = await readQmdIndexMetrics(dir); // a directory, not a file
+    assert.equal(metrics.exists, true);
+    assert.ok(metrics.openError);
+    const check = await summarizeQmdIndexHealth({ indexPath: dir });
+    assert.equal(check.status, "warn", "a non-file index path must not report 'nothing indexed'");
+    assert.match(check.summary, /could not be opened|not a file/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("readQmdIndexMetrics: corrupt file reports an openError instead of ok metrics", async () => {
@@ -282,6 +297,41 @@ test("summarizeQmdIndexHealth: unopenable index warns, never errors silently", a
     assert.equal(check.status, "warn");
     assert.match(check.summary, /could not be opened|page_count/);
     assert.ok(check.remediation);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readQmdIndexMetrics: schema drift (documents without title) degrades to warn, never throws", async () => {
+  const dir = await makeTempDir();
+  try {
+    const dbPath = path.join(dir, "index.sqlite");
+    const db = openBetterSqlite3(dbPath);
+    try {
+      // A drifted `documents` table — no `title` column — must not crash the probe.
+      db.exec("CREATE TABLE documents (id INTEGER PRIMARY KEY, path TEXT, active INTEGER DEFAULT 1)");
+      db.prepare("INSERT INTO documents (path, active) VALUES ('a.md', 1)").run();
+    } finally {
+      db.close();
+    }
+    const metrics = await readQmdIndexMetrics(dbPath);
+    assert.equal(metrics.exists, true);
+    const check = await summarizeQmdIndexHealth({ indexPath: dbPath });
+    assert.ok(check.status === "ok" || check.status === "warn", "doctor must not throw on schema drift");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("summarizeQmdIndexHealth: remediation targets the named index", async () => {
+  const dir = await makeTempDir();
+  try {
+    const dbPath = path.join(dir, "work.sqlite");
+    seedQmdIndex(dbPath, { documents: 8, inactive: 4, bulkRows: 200 });
+    const check = await summarizeQmdIndexHealth({ indexPath: dbPath, indexName: "work" });
+    assert.equal(check.status, "warn");
+    assert.match(check.remediation ?? "", /qmd update --index work/);
+    assert.match(check.remediation ?? "", /qmd cleanup --index work/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -47,6 +47,8 @@ export interface QmdIndexMetrics {
   deadDocRatio: number | null;
   /** Per-leg probe timings (ms), for the details block. */
   probeLegs: Record<string, number>;
+  /** Names of legs skipped because their query failed (schema drift, corrupt FTS). */
+  legsSkipped: string[];
   openError?: string;
   nativeBindingMismatch?: boolean;
 }
@@ -124,10 +126,14 @@ export async function readQmdIndexMetrics(
     documentsInactive: null,
     deadDocRatio: null,
     probeLegs: {},
+    legsSkipped: [],
   };
   try {
     const info = await stat(indexPath);
     if (!info.isFile()) {
+      // A non-file path is an anomalous index location, not a cold install —
+      // exists stays true so the openError is not masked by the absent branch.
+      metrics.exists = true;
       metrics.openError = "index path is not a file";
       return metrics;
     }
@@ -171,14 +177,19 @@ export async function readQmdIndexMetrics(
       // Lexical recall leg: same BM25 table a `qmd search` hits, bounded.
       if (tableExists(db, "documents_fts")) {
         legs.push(["fts_scan", "SELECT rowid FROM documents_fts LIMIT ?", [QMD_INDEX_PROBE_ROW_LIMIT]]);
-        // A real MATCH leg when a corpus token exists to query on.
-        // SAFETY: the SELECT projects only the `title` column.
-        const tokenRow = db
-          .prepare("SELECT title FROM documents WHERE active = 1 AND title <> '' LIMIT 1")
-          .get() as { title?: string } | undefined;
-        const token = tokenRow?.title?.match(/[A-Za-z0-9_]{3,}/)?.[0];
-        if (token) {
-          legs.push(["fts_match", "SELECT COUNT(*) AS n FROM documents_fts WHERE documents_fts MATCH ?", [token]]);
+        // A real MATCH leg when a corpus token exists to query on — bounded
+        // by the same row cap so the diagnostic stays fast on large corpora.
+        try {
+          // SAFETY: the SELECT projects only the `title` column.
+          const tokenRow = db
+            .prepare("SELECT title FROM documents WHERE active = 1 AND title <> '' LIMIT 1")
+            .get() as { title?: string } | undefined;
+          const token = tokenRow?.title?.match(/[A-Za-z0-9_]{3,}/)?.[0];
+          if (token) {
+            legs.push(["fts_match", "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ? LIMIT ?", [token, QMD_INDEX_PROBE_ROW_LIMIT]]);
+          }
+        } catch {
+          metrics.legsSkipped.push("fts_match");
         }
       }
     }
@@ -192,11 +203,17 @@ export async function readQmdIndexMetrics(
         db.prepare(sql).all(...params);
         metrics.probeLegs[name] = performance.now() - legStart;
       } catch {
-        // A leg that fails (schema drift, empty FTS) is skipped, not fatal.
+        // A leg that fails (schema drift, corrupt FTS shadow) is recorded,
+        // not dropped silently — an `ok` verdict should not hide it.
+        metrics.legsSkipped.push(name);
       }
     }
     const legTimes = Object.values(metrics.probeLegs);
     metrics.probeMs = legTimes.length > 0 ? Math.max(...legTimes) : null;
+  } catch (error) {
+    // Any unexpected statement failure becomes a warn-grade openError instead
+    // of propagating through runOperatorDoctor and crashing the doctor report.
+    metrics.openError = displayErrorDetail(error) || "index probe failed";
   } finally {
     try {
       db.close();
@@ -261,7 +278,8 @@ export async function summarizeQmdIndexHealth(
   if (options.enabled === false) {
     return { key, status: "ok", summary: "QMD is disabled; index health not probed." };
   }
-  const indexPath = options.indexPath ?? defaultQmdIndexPath(options.env, options.indexName);
+  const indexName = options.indexName ?? "index";
+  const indexPath = options.indexPath ?? defaultQmdIndexPath(options.env, indexName);
   const metrics = await readQmdIndexMetrics(indexPath, options.openDb);
 
   if (!metrics.exists) {
@@ -289,17 +307,20 @@ export async function summarizeQmdIndexHealth(
     `QMD index ${metrics.sizeBytes !== null ? `${(metrics.sizeBytes / (1024 * 1024)).toFixed(1)} MiB` : ""}`.trimEnd() +
     (metrics.probeMs !== null ? `; sessionless probe ${Math.round(metrics.probeMs)} ms` : "; sessionless probe skipped (no queryable tables)") +
     (metrics.deadDocRatio !== null ? `; ${(metrics.deadDocRatio * 100).toFixed(0)}% inactive docs` : "") +
-    (metrics.freelistRatio !== null ? `; ${(metrics.freelistRatio * 100).toFixed(0)}% free pages` : "");
+    (metrics.freelistRatio !== null ? `; ${(metrics.freelistRatio * 100).toFixed(0)}% free pages` : "") +
+    (metrics.legsSkipped.length > 0 ? `; ${metrics.legsSkipped.length} probe leg(s) skipped` : "");
 
   if (assessment.status === "ok") {
     return { key, status: "ok", summary: `${base}.`, details: metrics };
   }
+  // Remediation must name the diagnosed index — `qmd` defaults to "index".
+  const indexFlag = indexName !== "index" ? ` --index ${indexName}` : "";
   return {
     key,
     status: assessment.status,
     summary: `${base}: ${assessment.reasons.join("; ")}.`,
     remediation:
-      "Run `qmd update` to reindex changed documents, then `qmd cleanup` to drop inactive documents, orphaned vectors and vacuum the index. Stop Remnic first so the index is quiescent, and rerun `remnic doctor`.",
+      `Run \`qmd update${indexFlag}\` to reindex changed documents, then \`qmd cleanup${indexFlag}\` to drop inactive documents, orphaned vectors and vacuum the index. Stop Remnic first so the index is quiescent, and rerun \`remnic doctor\`.`,
     details: metrics,
   };
 }
