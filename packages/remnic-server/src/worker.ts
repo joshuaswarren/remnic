@@ -31,7 +31,9 @@ export interface WorkerResult {
  * available as explicit opt-ins — an operator running the worker as the only
  * process sets the key to `true` and keeps the current behavior.
  */
-export function applyWorkerBackgroundPlaneDefaults(mergedRemnic: ServerConfig["remnic"]) {
+export function applyWorkerBackgroundPlaneDefaults(
+  mergedRemnic: ServerConfig["remnic"],
+): ServerConfig["remnic"] {
   const wearables = mergedRemnic.wearables;
   let wearablesOut = wearables;
   if (wearables === undefined || isRecord(wearables)) {
