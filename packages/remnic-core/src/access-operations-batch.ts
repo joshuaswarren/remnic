@@ -151,12 +151,32 @@ defineOperation({ name: "set_coding_context", description: "Set coding context."
   },
 });
 defineOperation({ name: "recall_tier_explain", description: "Explain recall tiers.", schema: strictSchema({ sessionKey: S.str, namespace: S.str }), handler: async (input, ctx) => { const sk = optStr(input.sessionKey); const ns = optStr(input.namespace); return { result: await ctx.service.recallTierExplain(sk && sk.length > 0 ? sk : undefined, ns && ns.length > 0 ? ns : undefined, ctx.authenticatedPrincipal) }; } });
-defineOperation({ name: "recall_xray", description: "X-ray recall.", schema: strictSchema({ query: S.str, sessionKey: S.str, namespace: S.str, budget: z.unknown().optional(), disclosure: S.str }),
+defineOperation({ name: "recall_xray", description: "X-ray recall.", schema: strictSchema({ query: S.str, sessionKey: S.str, namespace: S.str, budget: z.unknown().optional(), disclosure: S.str, attribution: S.str, attributionAnswer: S.str }),
   handler: async (input, ctx) => {
     let budget: number | undefined;
     if (input.budget !== undefined) { const p = typeof input.budget === "number" ? input.budget : typeof input.budget === "string" ? Number(input.budget) : undefined; if (p === undefined || !Number.isFinite(p) || p <= 0 || !Number.isInteger(p)) throw new EngramAccessInputError("recall_xray: budget expects a positive integer"); budget = p; }
     const dr = optStr(input.disclosure);
-    return { result: await ctx.service.recallXray({ query: defStr(input.query, ""), sessionKey: optStr(input.sessionKey), namespace: optStr(input.namespace), budget, authenticatedPrincipal: ctx.authenticatedPrincipal, sourceConnector: ctx.sourceConnector, ...(dr && dr !== "" ? { disclosure: dr as RecallDisclosure } : {}), ...(ctx.abortSignal ? { abortSignal: ctx.abortSignal } : {}) }) };
+    const attr = optStr(input.attribution);
+    const attrAnswer = optStr(input.attributionAnswer);
+    const xrayRequest: Parameters<typeof ctx.service.recallXray>[0] = { query: defStr(input.query, ""), sessionKey: optStr(input.sessionKey), namespace: optStr(input.namespace), budget, authenticatedPrincipal: ctx.authenticatedPrincipal, sourceConnector: ctx.sourceConnector };
+    if (dr && dr !== "") {
+      // SAFETY: the schema field is a free-form string; the recall surface
+      // validates the disclosure enum before applying it.
+      xrayRequest.disclosure = dr as RecallDisclosure;
+    }
+    if (attr !== undefined) {
+      // SAFETY: forwarded verbatim — the recall surface rejects any
+      // attribution mode outside the "counterfactual-logprob" enum with an
+      // input error, matching a direct call's semantics.
+      xrayRequest.attribution = attr as "counterfactual-logprob";
+    }
+    if (attrAnswer !== undefined) {
+      xrayRequest.attributionAnswer = attrAnswer;
+    }
+    if (ctx.abortSignal) {
+      xrayRequest.abortSignal = ctx.abortSignal;
+    }
+    return { result: await ctx.service.recallXray(xrayRequest) };
   },
 });
 defineOperation({ name: "recall_why", description: "Diagnose why a query did not recall an expected memory (#3033). Read-only.", schema: strictSchema({ query: S.str, expect: S.str, sessionKey: S.str, namespace: S.str }),

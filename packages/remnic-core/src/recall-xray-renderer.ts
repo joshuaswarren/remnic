@@ -113,6 +113,13 @@ export function renderXrayText(snapshot: RecallXraySnapshot | null): string {
       `degradation: ${snapshot.degradation.state}/${snapshot.degradation.reason}`,
     );
   }
+  if (snapshot.counterfactualAttribution) {
+    const cf = snapshot.counterfactualAttribution;
+    lines.push(
+      `attribution: ${cf.mode} scorer=${cf.scorer} target=${cf.target} ` +
+      `baseline=${formatScore(cf.baseline)} scored=${cf.scored} ${cf.latencyMs}ms`,
+    );
+  }
 
   lines.push("");
   lines.push("--- filters ---");
@@ -218,6 +225,12 @@ function renderResultTextLines(
   if (result.auditEntryId) {
     lines.push(`    audit-entry: ${result.auditEntryId}`);
   }
+  // Counterfactual attribution (issue #15827): opt-in diagnostic output.
+  if (result.counterfactualAttribution) {
+    const cf = result.counterfactualAttribution;
+    const share = cf.share === null ? "n/a" : formatScore(cf.share);
+    lines.push(`    attribution: drop=${formatScore(cf.scoreDrop)} share=${share}`);
+  }
   return lines;
 }
 
@@ -255,6 +268,13 @@ export function renderXrayMarkdown(
   if (snapshot.degradation) {
     lines.push(
       `| Degradation | ${snapshot.degradation.state}/${snapshot.degradation.reason} |`,
+    );
+  }
+  if (snapshot.counterfactualAttribution) {
+    const cf = snapshot.counterfactualAttribution;
+    lines.push(
+      `| Attribution | ${cf.mode} scorer=${cf.scorer} target=${cf.target} ` +
+      `baseline=${formatScore(cf.baseline)} scored=${cf.scored} ${cf.latencyMs}ms |`,
     );
   }
 
@@ -457,6 +477,13 @@ function renderResultMarkdownLines(
     // Disclosure unspecified but tokens recorded — still surface the
     // budget so the operator can attribute spend.
     lines.push(`- **Estimated tokens:** ${result.estimatedTokens}`);
+  }
+  // Counterfactual attribution (issue #15827): present only when the
+  // caller opted in; renders the leave-one-out score drop and share.
+  if (result.counterfactualAttribution) {
+    const cf = result.counterfactualAttribution;
+    const shareLine = cf.share === null ? "share=n/a" : `share=${formatScore(cf.share)}`;
+    lines.push(`- **Attribution (counterfactual):** drop=${formatScore(cf.scoreDrop)} ${shareLine}`);
   }
   return lines;
 }

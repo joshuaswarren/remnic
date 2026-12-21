@@ -205,6 +205,19 @@ export interface RecallXrayResult {
    * seam; absent otherwise, so legacy snapshots round-trip unchanged.
    */
   stateView?: StateLabel;
+  /**
+   * Issue #15827 — counterfactual logprob-drop attribution for this
+   * result's memory, populated only when the caller opted in via
+   * `attribution: "counterfactual-logprob"` on the x-ray surface AND the
+   * memory text was readable. `scoreDrop` is the leave-one-out drop in
+   * the support score when this chunk is removed from the context;
+   * `share` normalizes over positive drops (null when every drop ≤ 0).
+   * Absent on legacy snapshots and whenever the diagnostic was not run.
+   */
+  counterfactualAttribution?: {
+    scoreDrop: number;
+    share: number | null;
+  };
 }
 
 /**
@@ -295,6 +308,24 @@ export interface RecallXraySnapshot {
    * missing flag as no fallback.
    */
   minimumFallback?: boolean;
+  /**
+   * Issue #15827 — counterfactual attribution run summary. Present only
+   * when the caller opted in (`attribution: "counterfactual-logprob"`)
+   * and the diagnostic completed; `scored` counts the results whose
+   * memory text was readable enough to enter the leave-one-out set.
+   * `latencyMs` records diagnostic wall-time so operators can see what
+   * the opt-in pass cost. Absent on legacy snapshots.
+   */
+  counterfactualAttribution?: {
+    mode: "leave-one-out";
+    /** Scorer identity, e.g. "lexical-logprob-proxy". */
+    scorer: string;
+    /** What the scorer graded: a supplied answer or the recall query. */
+    target: "answer" | "query";
+    baseline: number;
+    scored: number;
+    latencyMs: number;
+  };
 }
 
 // ─── Builder ──────────────────────────────────────────────────────────────
@@ -643,6 +674,21 @@ function cloneResult(result: RecallXrayResult): RecallXrayResult {
       multiplier: t.multiplier,
       quarantined: t.quarantined,
       ...(t.quarantineReason ? { quarantineReason: t.quarantineReason } : {}),
+    };
+  }
+  // Issue #15827 — counterfactual attribution passes through the clone;
+  // only attach when both fields are finite so a malformed caller value
+  // cannot poison downstream renderers. `share` is a genuine null (no
+  // positive drop anywhere) vs absent (diagnostic not run) distinction.
+  const cf = result.counterfactualAttribution;
+  if (
+    cf &&
+    Number.isFinite(cf.scoreDrop) &&
+    (cf.share === null || Number.isFinite(cf.share))
+  ) {
+    out.counterfactualAttribution = {
+      scoreDrop: cf.scoreDrop,
+      share: cf.share,
     };
   }
   return out;

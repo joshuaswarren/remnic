@@ -732,12 +732,9 @@ export class EngramMcpServer {
         },
       },
       {
-        // Registered as `engram.recall_xray`; `withToolAliases` below
-        // emits the canonical `remnic.recall_xray` alias automatically
-        // (dual-naming invariant for every new MCP tool).
+        // `withToolAliases` emits the canonical `remnic.recall_xray` alias (dual-naming invariant for every new MCP tool).
         name: "engram.recall_xray",
-        description:
-          "Run a recall with X-ray capture enabled and return the unified per-result attribution snapshot (tier + audit + MMR + filters in one view). Issue #570.",
+        description: "Run a recall with X-ray capture enabled and return the unified per-result attribution snapshot (tier + audit + MMR + filters in one view). Issue #570.",
         inputSchema: {
           type: "object",
           properties: {
@@ -751,19 +748,22 @@ export class EngramMcpServer {
             },
             namespace: {
               type: "string",
-              description:
-                "Optional namespace. Enforced against the caller's principal; a mismatch yields snapshotFound:false.",
+              description: "Optional namespace enforced against the caller's principal; a mismatch yields snapshotFound:false.",
             },
             budget: {
-              type: "integer",
-              minimum: 1,
+              type: "integer", minimum: 1,
               description: "Optional positive-integer override for the recall character budget.",
             },
             disclosure: {
-              type: "string",
-              enum: ["chunk", "section", "raw"],
-              description:
-                "Optional disclosure depth for X-ray telemetry (issue #677). When set, populates the per-disclosure token-spend summary on each result.",
+              type: "string", enum: ["chunk", "section", "raw"],
+              description: "Optional disclosure depth for X-ray telemetry (issue #677); populates the per-disclosure token-spend summary on each result.",
+            },
+            attribution: {
+              type: "string", enum: ["counterfactual-logprob"],
+              description: "Opt-in counterfactual attribution diagnostic (issue #15827): leave-one-out score drop + share per result; diagnostic only, never on the hot path.",
+            },
+            attributionAnswer: {
+              type: "string", description: "Optional candidate answer for the attribution scorer; absent → measured against the query. Requires attribution.",
             },
           },
           required: ["query"],

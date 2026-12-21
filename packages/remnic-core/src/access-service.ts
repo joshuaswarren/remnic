@@ -2894,12 +2894,12 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
      * the caller's real context instead of an empty-context default.
      */
     currentContextScopes?: readonly unknown[];
-    /**
-     * Internal inspector affordance: include a recall-shaped response
-     * derived from the same X-ray snapshot. Left off by default so the
-     * regular X-ray API/CLI/MCP surfaces keep their existing payload shape.
-     */
+    /** Internal inspector affordance: include a recall-shaped response derived from the same X-ray snapshot; off by default so the other surfaces keep their payload shape. */
     includeRecall?: boolean;
+    /** Opt-in counterfactual attribution diagnostic (issue #15827): `"counterfactual-logprob"` attaches each result's leave-one-out support-score drop + share. Diagnostic only; never on the hot path. */
+    attribution?: "counterfactual-logprob";
+    /** Optional candidate answer the counterfactual scorer grades; absent → relevance is attributed against the query. Requires `attribution`. */
+    attributionAnswer?: string;
     /** Cancel the capture before it starts and propagate cancellation to recall. */
     abortSignal?: AbortSignal;
   }): Promise<{
