@@ -24,6 +24,16 @@ export interface DriftDetectionConfig {
   stalePenalty: number;
   /** Annotate injected preferences uncorroborated for this many days. `0` = off. Default 0. */
   annotateAfterDays: number;
+  /**
+   * CUSUM slack `k` (Workbook #218): per-run drift fraction absorbed before
+   * the statistic accumulates. Must be >= 0. Default 0.05.
+   */
+  cusumSlack: number;
+  /**
+   * CUSUM alarm threshold `h` (Workbook #218): accumulated excess above which
+   * a sustained drift regime is reported. Must be >= 0. Default 0.3.
+   */
+  cusumThreshold: number;
 }
 
 export const DRIFT_DETECTION_DEFAULTS: DriftDetectionConfig = {
@@ -34,6 +44,8 @@ export const DRIFT_DETECTION_DEFAULTS: DriftDetectionConfig = {
   recallDamping: false,
   stalePenalty: 0.8,
   annotateAfterDays: 0,
+  cusumSlack: 0.05,
+  cusumThreshold: 0.3,
 };
 
 function parseFlag(src: Record<string, unknown>, key: string, fallback: boolean): boolean {
@@ -102,6 +114,32 @@ export function parseDriftDetectionConfig(raw: unknown): DriftDetectionConfig {
     stalePenalty = coerced;
   }
 
+  // CUSUM tuning (Workbook #218): non-negative numbers; rejected rather than
+  // clamped so a mis-typed config is loud, same contract as stalePenalty.
+  const rawSlack = src.cusumSlack;
+  let cusumSlack = DRIFT_DETECTION_DEFAULTS.cusumSlack;
+  if (rawSlack !== undefined && rawSlack !== null) {
+    const coerced = coerceNumber(rawSlack);
+    if (coerced === undefined || !Number.isFinite(coerced) || coerced < 0) {
+      throw new Error(
+        `driftDetection.cusumSlack must be a finite number >= 0 (got ${JSON.stringify(rawSlack)}).`,
+      );
+    }
+    cusumSlack = coerced;
+  }
+
+  const rawThreshold = src.cusumThreshold;
+  let cusumThreshold = DRIFT_DETECTION_DEFAULTS.cusumThreshold;
+  if (rawThreshold !== undefined && rawThreshold !== null) {
+    const coerced = coerceNumber(rawThreshold);
+    if (coerced === undefined || !Number.isFinite(coerced) || coerced < 0) {
+      throw new Error(
+        `driftDetection.cusumThreshold must be a finite number >= 0 (got ${JSON.stringify(rawThreshold)}).`,
+      );
+    }
+    cusumThreshold = coerced;
+  }
+
   return {
     enabled: parseFlag(src, "enabled", DRIFT_DETECTION_DEFAULTS.enabled),
     minAgeDays: parseDayCount(src, "minAgeDays", DRIFT_DETECTION_DEFAULTS.minAgeDays),
@@ -114,5 +152,7 @@ export function parseDriftDetectionConfig(raw: unknown): DriftDetectionConfig {
       "annotateAfterDays",
       DRIFT_DETECTION_DEFAULTS.annotateAfterDays,
     ),
+    cusumSlack,
+    cusumThreshold,
   };
 }

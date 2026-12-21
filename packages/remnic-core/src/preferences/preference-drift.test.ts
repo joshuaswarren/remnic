@@ -145,7 +145,7 @@ async function scan(
   storage: StorageManager,
   memoryDir: string,
   config: PluginConfig,
-  options: { apply?: boolean; lookup?: SemanticDedupLookup; localLlm?: unknown } = {},
+  options: { apply?: boolean; lookup?: SemanticDedupLookup; localLlm?: unknown; asOfTs?: number } = {},
 ) {
   return runPreferenceDriftScan({
     storage,
@@ -168,6 +168,7 @@ async function scan(
     fallbackLlm: null,
     apply: options.apply,
     now: NOW,
+    asOfTs: options.asOfTs,
   });
 }
 
@@ -626,6 +627,8 @@ test("driftDetection defaults are off and parse from string-typed values", () =>
     recallDamping: true,
     stalePenalty: 0.5,
     annotateAfterDays: 120,
+    cusumSlack: DRIFT_DETECTION_DEFAULTS.cusumSlack,
+    cusumThreshold: DRIFT_DETECTION_DEFAULTS.cusumThreshold,
   });
 });
 
@@ -702,4 +705,234 @@ test("a neutral drift pass preserves input order even with mixed rank sources", 
   );
   assert.deepEqual(ordered.map((item) => item.key), ["scored.md", "positional.md"]);
   assert.ok(ordered.every((item) => item.multiplier === 1));
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// 7. Frozen-baseline CUSUM (Workbook #218) + as_of_ts rewind (Workbook #211)
+// ════════════════════════════════════════════════════════════════════════════
+
+test("every classified run reports the CUSUM step; shadow previews without persisting", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-drift-cusum-shadow-"));
+  try {
+    const storage = new StorageManager(dir);
+    await seedFixture(storage);
+
+    const report = await scan(storage, dir, driftConfig());
+    assert.ok(report.cusum, "the report carries the step");
+    // corroborated + stale + drifted = 3 classified, 1 drifted → input 1/3.
+    assert.ok(Math.abs(report.cusum.input - 1 / 3) < 1e-12);
+    assert.equal(report.cusum.alarms, 0);
+    assert.equal(report.cusum.persisted, false, "shadow runs preview only");
+    assert.equal(
+      (await readPreferenceDriftMarker(dir))?.cusum ?? null,
+      null,
+      "shadow wrote no marker state",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("apply persists the CUSUM series and a drift-regime lift alarms on the frozen baseline", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-drift-cusum-apply-"));
+  try {
+    const storage = new StorageManager(dir);
+    await seedFixture(storage);
+
+    const first = await scan(storage, dir, driftConfig(), { apply: true });
+    assert.equal(first.cusum?.persisted, true);
+    const marker = await readPreferenceDriftMarker(dir);
+    assert.equal(marker?.cusum?.count, 1);
+    assert.ok(marker && Math.abs(marker.cusum!.eBar - 1 / 3) < 1e-12);
+    assert.equal(marker?.cusum?.s, 0);
+
+    // Regime shift: all three preferences now drift — input jumps 1/3 → 1.
+    const allDrifted = {
+      lookup: lookupFor({
+        "dark mode": [{ id: "ev-opposes", score: 0.9 }],
+        "tabs over spaces": [{ id: "ev-opposes", score: 0.9 }],
+        pnpm: [{ id: "ev-opposes", score: 0.88 }],
+      }),
+    };
+    const second = await scan(storage, dir, driftConfig(), { apply: true, ...allDrifted });
+    // eBar = (1/3 + 1)/2 = 2/3 while the lift lands; s = 1 - 2/3 - 0.05.
+    assert.ok(Math.abs(second.cusum!.eBar - 2 / 3) < 1e-12);
+    assert.ok(Math.abs(second.cusum!.statistic - (1 - 2 / 3 - 0.05)) < 1e-12);
+    assert.equal(second.cusum?.baselineFrozen, false, "s was at rest when the step began");
+    assert.equal(second.cusum?.alarm, false);
+
+    const third = await scan(storage, dir, driftConfig(), { apply: true, ...allDrifted });
+    assert.equal(third.cusum?.baselineFrozen, true, "the elevated statistic froze the baseline");
+    assert.ok(Math.abs(third.cusum!.eBar - 2 / 3) < 1e-12, "the regime cannot retrain its own baseline");
+    assert.equal(third.cusum?.alarm, true, "sustained lift crosses the threshold");
+    assert.equal(third.cusum?.alarms, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("cusumSlack / cusumThreshold parse, string-coerce, and reject negatives", () => {
+  const cfg = parseDriftDetectionConfig({ enabled: true, cusumSlack: "0.1", cusumThreshold: 0.5 });
+  assert.equal(cfg.cusumSlack, 0.1);
+  assert.equal(cfg.cusumThreshold, 0.5);
+  assert.equal(DRIFT_DETECTION_DEFAULTS.cusumSlack, 0.05);
+  assert.equal(DRIFT_DETECTION_DEFAULTS.cusumThreshold, 0.3);
+  assert.throws(() => parseDriftDetectionConfig({ enabled: true, cusumSlack: -1 }), /cusumSlack/);
+  assert.throws(() => parseDriftDetectionConfig({ enabled: true, cusumThreshold: "NaN-ly" }), /cusumThreshold/);
+});
+
+test("as_of_ts rewinds the scan instant: late evidence is invisible and findings re-classify", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-drift-asof-"));
+  try {
+    const storage = new StorageManager(dir);
+    await seedFixture(storage);
+
+    // Rewind to 10 days ago: ev-restates (7d old) and ev-opposes (3d old)
+    // were not yet written — every preference reports stale.
+    const asOfMs = NOW.getTime() - 10 * DAY_MS;
+    const rewound = await scan(storage, dir, driftConfig(), { asOfTs: asOfMs });
+    assert.equal(rewound.asOf, new Date(asOfMs).toISOString());
+    assert.equal(rewound.generatedAt, NOW.toISOString(), "the report clock stays real");
+    assert.equal(rewound.scanned, 3);
+    for (const f of rewound.findings) {
+      assert.equal(f.classification, "stale", `${f.memoryId} is stale as-of`);
+      assert.equal(f.evidence.length, 0, "no future evidence leaks into a rewound run");
+    }
+    assert.equal(findingFor(rewound.findings, PREF_IDS.corroborated).ageDays, 190);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("as_of_ts filters candidates by temporal validity at the rewound instant", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-drift-asof-validity-"));
+  try {
+    const storage = new StorageManager(dir);
+    await seedFixture(storage);
+    // A preference that was valid until 5 days ago (retired by supersession).
+    await writeMemory(storage, "pref-retired", "preference", "User prefers vim keybindings.", [
+      `validAt: ${new Date(NOW.getTime() - 150 * DAY_MS).toISOString()}`,
+      `invalidAt: ${new Date(NOW.getTime() - 5 * DAY_MS).toISOString()}`,
+    ]);
+
+    const beforeRetirement = await scan(storage, dir, driftConfig(), {
+      asOfTs: NOW.getTime() - 10 * DAY_MS,
+    });
+    assert.equal(beforeRetirement.eligible, 4, "valid at the rewound instant → candidate");
+    assert.ok(findingFor(beforeRetirement.findings, "pref-retired"));
+
+    const afterRetirement = await scan(storage, dir, driftConfig(), {
+      asOfTs: NOW.getTime() - 2 * DAY_MS,
+    });
+    assert.equal(afterRetirement.eligible, 3, "already retired at the rewound instant → excluded");
+    assert.equal(
+      afterRetirement.findings.find((f) => f.memoryId === "pref-retired"),
+      undefined,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("as_of_ts keeps a superseded preference that was still valid at the rewound instant (#3880)", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-drift-asof-superseded-"));
+  try {
+    const storage = new StorageManager(dir);
+    await seedFixture(storage);
+    // Legacy supersession: status flipped and supersededAt written, no invalid_at.
+    await writeMemory(storage, "pref-superseded", "preference", "User prefers vim keybindings.", [
+      "status: superseded",
+      `supersededAt: ${new Date(NOW.getTime() - 5 * DAY_MS).toISOString()}`,
+    ]);
+
+    const present = await scan(storage, dir, driftConfig(), { lookup: async () => [] });
+    assert.equal(present.eligible, 3, "superseded preferences stay excluded at the present instant");
+    assert.equal(
+      present.findings.find((f) => f.memoryId === "pref-superseded"),
+      undefined,
+    );
+
+    const beforeSupersession = await scan(storage, dir, driftConfig(), {
+      asOfTs: NOW.getTime() - 10 * DAY_MS,
+      lookup: async () => [],
+    });
+    assert.equal(beforeSupersession.eligible, 4, "still valid at the rewound instant → candidate");
+    assert.ok(findingFor(beforeSupersession.findings, "pref-superseded"));
+
+    const afterSupersession = await scan(storage, dir, driftConfig(), {
+      asOfTs: NOW.getTime() - 2 * DAY_MS,
+      lookup: async () => [],
+    });
+    assert.equal(afterSupersession.eligible, 3, "already superseded at the rewound instant → excluded");
+    assert.equal(
+      afterSupersession.findings.find((f) => f.memoryId === "pref-superseded"),
+      undefined,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("as_of_ts refuses apply mode — a rewound view cannot stamp the present", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-drift-asof-apply-"));
+  try {
+    const storage = new StorageManager(dir);
+    await seedFixture(storage);
+    await assert.rejects(
+      scan(storage, dir, driftConfig(), { apply: true, asOfTs: NOW.getTime() - DAY_MS }),
+      /as_of_ts is a read-only temporal rewind/,
+    );
+    await assert.rejects(
+      scan(storage, dir, driftConfig(), { asOfTs: Number.NaN }),
+      RangeError,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("as_of_ts over-fetches evidence so post-rewind neighbours do not starve the five-hit cap (#3880 r2)", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-drift-asof-overfetch-"));
+  try {
+    const storage = new StorageManager(dir);
+    await writeMemory(storage, "pref-target", "preference", "User prefers tabs over spaces.");
+    const hits: SemanticDedupHit[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      await writeMemory(storage, `ev-future-${i}`, "fact", `Late evidence ${i}.`, [
+        `updated: ${new Date(NOW.getTime() - DAY_MS).toISOString()}`,
+      ]);
+      hits.push({ id: `ev-future-${i}`, score: 0.9 - i * 0.01 });
+    }
+    await writeMemory(storage, "ev-earlier", "fact", "Earlier restatement of the tabs preference.", [
+      `updated: ${new Date(NOW.getTime() - 40 * DAY_MS).toISOString()}`,
+    ]);
+    hits.push({ id: "ev-earlier", score: 0.5 });
+
+    const rewound = await scan(storage, dir, driftConfig(), {
+      asOfTs: NOW.getTime() - 10 * DAY_MS,
+      lookup: async (_content, limit) => hits.slice(0, limit),
+      localLlm: judgeStub({ "ev-earlier": "duplicates" }),
+    });
+    const finding = findingFor(rewound.findings, "pref-target");
+    assert.equal(finding.classification, "corroborated");
+    assert.deepEqual(finding.evidence?.map((e) => e.memoryId), ["ev-earlier"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failed marker write does not claim persisted: true (#3880 r2)", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-drift-marker-fail-"));
+  try {
+    const storage = new StorageManager(dir);
+    await seedFixture(storage);
+    // A directory where the marker file belongs makes writeJsonFileAtomic fail.
+    await mkdir(path.join(dir, "state", "preference-drift.json"), { recursive: true });
+
+    const report = await scan(storage, dir, driftConfig(), { apply: true });
+    assert.ok(report.cusum, "the step was computed for the report");
+    assert.equal(report.cusum.persisted, false, "a failed marker write must not claim persistence");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

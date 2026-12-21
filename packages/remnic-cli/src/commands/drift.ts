@@ -2,6 +2,7 @@ import fs from "node:fs";
 import {
   Orchestrator,
   initLogger,
+  parseAsOfTimestamp,
   parseConfig,
   resolveRemnicConfigRecord,
   runPreferenceDriftScan,
@@ -19,7 +20,7 @@ export async function runDriftBinaryCommand(rest: string[]): Promise<void> {
     console.log(`remnic drift — Preference drift detection (issue #2371)
 
 Usage:
-  remnic drift scan [--apply] [--namespace <ns>] [--format json|text] [--memory-dir <path>]
+  remnic drift scan [--apply] [--namespace <ns>] [--as-of-ts <iso>] [--format json|text] [--memory-dir <path>]
 
 Subcommands:
   scan                 Classify aging preference memories as corroborated /
@@ -28,6 +29,10 @@ Subcommands:
                        and opens one review item per drifted preference
                        (requires driftDetection.enabled in config). Never
                        auto-deletes and never auto-supersedes.
+                       --as-of-ts rewinds the scan instant read-only — the
+                       lookback window, min-age, evidence recency, and
+                       temporal validity are evaluated at that instant
+                       (rejected together with --apply).
 
 Shared with:
   MCP remnic.preference_drift_scan (alias engram.preference_drift_scan)
@@ -72,6 +77,26 @@ Resolve a drifted item with the existing review surface:
     process.exit(1);
   }
 
+  const asOfTsPresent = hasFlag(args, "--as-of-ts");
+  const asOfTsRaw = resolveFlag(args, "--as-of-ts");
+  if (asOfTsPresent && (asOfTsRaw === undefined || asOfTsRaw === null)) {
+    console.error("--as-of-ts requires an ISO 8601 timestamp value. Omit the flag to scan the present.");
+    process.exit(1);
+  }
+  let asOfTs: number | undefined;
+  if (asOfTsRaw !== undefined && asOfTsRaw !== null) {
+    try {
+      asOfTs = parseAsOfTimestamp(asOfTsRaw);
+    } catch (err) {
+      console.error(`Invalid --as-of-ts "${asOfTsRaw}": ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+    if (hasFlag(args, "--apply")) {
+      console.error("--as-of-ts is a read-only temporal rewind and cannot be combined with --apply.");
+      process.exit(1);
+    }
+  }
+
   const configPath = resolveConfigPath();
   const raw = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : {};
   const config = parseConfig(resolveRemnicConfigRecord(raw));
@@ -114,6 +139,7 @@ Resolve a drifted item with the existing review surface:
     fallbackLlm: orchestrator.fastGatewayLlm ?? null,
     namespace: typeof namespaceOverride === "string" ? namespaceOverride : undefined,
     apply: hasFlag(args, "--apply"),
+    asOfTs,
   });
 
   if (format === "json") {
@@ -126,6 +152,7 @@ Resolve a drifted item with the existing review surface:
 function formatPreferenceDriftText(report: PreferenceDriftReport): string {
   const lines: string[] = [];
   lines.push(`Preference drift — ${report.mode} run at ${report.generatedAt}`);
+  if (report.asOf) lines.push(`  rewound as-of: ${report.asOf}`);
   if (report.skippedReason) {
     lines.push(
       report.skippedReason === "drift_disabled"
@@ -141,6 +168,13 @@ function formatPreferenceDriftText(report: PreferenceDriftReport): string {
       `drifted=${report.counts.drifted} skipped=${report.counts.skipped}`,
   );
   lines.push(`  applied writes: ${report.appliedCount} (review items opened: ${report.reviewItemsOpened})`);
+  if (report.cusum) {
+    const c = report.cusum;
+    lines.push(
+      `  cusum: input=${c.input.toFixed(3)} s=${c.statistic.toFixed(3)} eBar=${c.eBar.toFixed(3)} ` +
+        `alarm=${c.alarm ? "YES" : "no"} (${c.alarms} total)${c.baselineFrozen ? " [baseline frozen]" : ""}${c.persisted ? "" : " [preview only]"}`,
+    );
+  }
   for (const finding of report.findings) {
     const skip = finding.skipped ? ` [${finding.skipped}]` : "";
     lines.push(`  - ${finding.memoryId}: ${finding.classification}${skip} (${finding.ageDays}d old)`);
