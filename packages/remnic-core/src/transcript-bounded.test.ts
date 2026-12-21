@@ -145,6 +145,9 @@ test("a saturated dated budget stats no undated files at all", async () => {
     // Count stat calls per path; the legacy file must never be stat'd when
     // dated files saturate the budget (otherwise its entry could surface).
     let legacyStats = 0;
+    // SAFETY: the wrapper's shape matches `stat(path, opts)` exactly, so the
+    // seam parameter still receives the real fs signature; the cast only
+    // restores the narrowed overload oxlint loses through the closure.
     const countingStat = ((p: string, opts?: { bigint?: boolean }) => {
       if (p.endsWith("legacy.jsonl")) legacyStats += 1;
       return stat(p, opts);

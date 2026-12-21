@@ -43,6 +43,9 @@ test("worker plane defaults respect explicit false and non-boolean wearables sha
 test("worker plane defaults treat explicit null as unset and round-trip through parseConfig", () => {
   // JSON null used to skip the gate (`null !== undefined`) and then read as
   // enabled inside parseConfig (`null !== false`). It must default off.
+  // SAFETY: null is exactly the invalid value under test (the gate must
+  // treat it as unset); `as never` is the existing pattern in this file for
+  // feeding deliberately invalid values through the typed gate.
   const merged = applyWorkerPlaneDefaults({
     qmdDaemonEnabled: null,
     wearables: null,
@@ -53,6 +56,8 @@ test("worker plane defaults treat explicit null as unset and round-trip through 
   assert.equal(config.qmdDaemonEnabled, false);
   assert.equal(config.wearables.autoSyncEnabled, false);
 
+  // SAFETY: member-level null is the case under test; `as never` mirrors the
+  // invalid-value pattern above so the typed gate accepts the fixture.
   const member = applyWorkerPlaneDefaults({
     wearables: { enabled: true, autoSyncEnabled: null },
   } as never);
