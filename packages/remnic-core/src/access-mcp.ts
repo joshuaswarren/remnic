@@ -626,9 +626,9 @@ export class EngramMcpServer {
             },
             asOf: {
               type: "string",
-              description:
-                "Historical recall pin (issue #680). ISO 8601 timestamp; when set, the recall returns the corpus as it existed at this instant.",
+              description: "Historical recall pin (issue #680). ISO 8601 timestamp; when set, the recall returns the corpus as it existed at this instant.",
             },
+            asOfTs: { type: "string", description: "Ingestion rewind anchor (issue #3878). ISO 8601 timestamp; drops hits created after it." },
             tags: {
               type: "array",
               items: { type: "string" },
@@ -641,8 +641,7 @@ export class EngramMcpServer {
             },
             stateView: {
               type: "boolean",
-              description:
-                "Opt in to state-aware recall views (issue #1952); ORs with the recallStateViews config flag.",
+              description: "Opt in to state-aware recall views (issue #1952); ORs with the recallStateViews config flag.",
             },
             searchOptions: engramRecallSearchOptionsMcpProperty,
             deadlineMs: {
@@ -1472,6 +1471,7 @@ export class EngramMcpServer {
               enum: ["search", "hybrid", "bm25", "vector"],
               description: "Omitted uses the backend default. Incompatible with collection on a flat corpus.",
             },
+            asOfTs: { type: "string", description: "Ingestion rewind anchor (issue #3878). ISO 8601 timestamp; drops hits created after it." },
           },
           required: ["query"],
           additionalProperties: false,

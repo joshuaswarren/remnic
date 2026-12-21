@@ -1,4 +1,5 @@
 import { EngramAccessInputError } from "./access-errors.js";
+import { hasImpossibleIsoCalendarDate } from "./temporal-validity.js";
 
 /**
  * Shared boundary handling for the temporal recall pins `as_of` (issue #680)
@@ -41,7 +42,7 @@ export function validateTemporalPinField(
     );
   }
   const parsed = Date.parse(raw);
-  if (!Number.isFinite(parsed)) {
+  if (!Number.isFinite(parsed) || hasImpossibleIsoCalendarDate(raw)) {
     throw new EngramAccessInputError(
       `${field} must be a parseable ISO 8601 timestamp (got: "${raw}")`,
     );

@@ -1149,11 +1149,10 @@ export class RecallInternalCoordinator {
             targetCount,
             { abortSignal: sectionSignal },
           );
-          return lifecycleCaps.extractionScopeClassification
-            ? results.filter((artifact) =>
-                canRecallToolScopedMemory(artifact.frontmatter, options.sourceConnector),
-              )
-            : results;
+          const artifactEligible = (artifact: MemoryFile) =>
+            !createdAfterRewindAnchor(artifact.frontmatter, asOfTsMs) &&
+            (!lifecycleCaps.extractionScopeClassification || canRecallToolScopedMemory(artifact.frontmatter, options.sourceConnector));
+          return results.filter(artifactEligible);
         },
       );
     })();
@@ -1710,6 +1709,7 @@ export class RecallInternalCoordinator {
           const merged: VerifiedSemanticRuleResult[] = [];
           const seen = new Set<string>();
           for (const result of groups.flat()) {
+            if (createdAfterRewindAnchor(result.rule.frontmatter, asOfTsMs)) continue;
             const key = result.rule.frontmatter.id || result.rule.path || JSON.stringify(result);
             if (seen.has(key)) continue;
             seen.add(key);
@@ -2659,7 +2659,7 @@ export class RecallInternalCoordinator {
           profileStorage,
           retrievalQuery,
           this.deps.config,
-          { partitionToolScoped: lifecycleCaps.extractionScopeClassification, requestingConnector: options.sourceConnector, injectedMemories: procedureInjectedMemories },
+          { partitionToolScoped: lifecycleCaps.extractionScopeClassification, requestingConnector: options.sourceConnector, injectedMemories: procedureInjectedMemories, asOfTsMs },
         );
       } catch (err) {
         log.debug(

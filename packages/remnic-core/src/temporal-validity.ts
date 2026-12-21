@@ -180,10 +180,13 @@ const AS_OF_ISO_INSTANT =
  * exclude.
  */
 export function isCreatedOnOrBefore(
-  fm: Pick<MemoryFrontmatter, "created">,
+  fm: Pick<MemoryFrontmatter, "created" | "createdSynthesized">,
   anchorMs: number,
 ): boolean {
   if (!Number.isFinite(anchorMs)) return true;
+  // Undated stored record (parse synthesized "now") — unknowable relative to
+  // the anchor, so it drops like any unparseable `created` (fail closed).
+  if (fm.createdSynthesized === true) return false;
   const createdMs = Date.parse(fm.created);
   if (!Number.isFinite(createdMs)) return false;
   return createdMs <= anchorMs;
@@ -202,7 +205,7 @@ export interface TemporalRecallPins {
  * non-finite anchor means "no rewind" — every candidate passes.
  */
 export function createdAfterRewindAnchor(
-  fm: Pick<MemoryFrontmatter, "created">,
+  fm: Pick<MemoryFrontmatter, "created" | "createdSynthesized">,
   anchorMs: number | undefined,
 ): boolean {
   return (
@@ -213,6 +216,25 @@ export function createdAfterRewindAnchor(
 }
 
 /**
+ * True when `raw` carries an ISO `YYYY-MM-DD` date prefix that names a day
+ * the calendar does not have — `Date.parse` normalizes "2026-02-30" into
+ * March 2 instead of rejecting it, so boundary checks must catch this. Only
+ * the leading date component is inspected; non-ISO forms that still parse
+ * (e.g. "2026-08-01 12:30 UTC") are untouched.
+ */
+export function hasImpossibleIsoCalendarDate(raw: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw.trim());
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12) return true;
+  // Day 0 of `month + 1` is the last day of `month` — this is the rollover
+  // check, not a parse, so leap years resolve natively.
+  return day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+/**
  * Lenient in-pipeline form of `parseRewindTimestamp`: input surfaces reject
  * malformed values with structured errors, so an unparseable or absent value
  * here means "no rewind" rather than a throw (rule 51 two-layer contract).
@@ -220,7 +242,8 @@ export function createdAfterRewindAnchor(
 export function rewindAnchorMs(raw: string | undefined): number | undefined {
   if (raw === undefined || raw.length === 0) return undefined;
   const ms = Date.parse(raw);
-  return Number.isFinite(ms) ? ms : undefined;
+  if (!Number.isFinite(ms) || hasImpossibleIsoCalendarDate(raw)) return undefined;
+  return ms;
 }
 
 /**
@@ -237,7 +260,7 @@ export function parseRewindTimestamp(raw: string | null | undefined): number {
     );
   }
   const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) {
+  if (!Number.isFinite(ms) || hasImpossibleIsoCalendarDate(raw)) {
     throw new RangeError(
       `as_of_ts must be a parseable ISO 8601 timestamp (got: "${raw}")`,
     );

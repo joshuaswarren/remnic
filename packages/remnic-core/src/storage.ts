@@ -872,11 +872,12 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
     importance = { score, level, reasons, keywords };
   }
 
-  const result: { frontmatter: MemoryFrontmatter; content: string } = {
+  const result = {
     frontmatter: {
       id: fm.id ?? "",
       category: (fm.category ?? "fact") as MemoryCategory,
       created: fm.created ?? new Date().toISOString(),
+      ...(fm.created === undefined ? { createdSynthesized: true } : {}),
       language: fm.language || undefined,
       type: parseFrontmatterStringValue(fm.type),
       updated: fm.updated ?? new Date().toISOString(),
@@ -962,12 +963,10 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       sources: parseProvenanceSources(fm.sources),
       provenance: reconcileProvenanceRead(parseProvenanceTag(fm.provenance), parseProvenanceSources(fm.sources)),
       faithfulness: parseFaithfulnessField(fm.faithfulness),
+      links: parseFrontmatterLinks(fmBlock, parseLinkReasonValue) ?? undefined,
     },
     content,
-  };
-
-  const links = parseFrontmatterLinks(fmBlock, parseLinkReasonValue);
-  if (links) result.frontmatter.links = links;
+  } satisfies { frontmatter: MemoryFrontmatter; content: string };
 
   // Enum-like values repeat across nearly every record; share one instance each.
   internFrontmatterValues(result.frontmatter);
