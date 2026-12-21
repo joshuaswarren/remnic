@@ -41,6 +41,7 @@ import {
   resolveCapabilities,
   resolveConsolidationCapabilities,
   resolveCreationMemoryCapabilities,
+  resolveGraphConstructionCapabilities,
   resolveIndexingCapabilities,
   resolveMemoryLifecycleCapabilities,
   resolvePipelineProcessingCapabilities,
@@ -877,10 +878,28 @@ export class ConsolidationRunCoordinator {
               `[semantic-consolidation] post-run telemetry refresh failed (non-fatal): ${err}`,
             );
           }
+          let dreamWeeklyNotes = "";
+          try {
+            const { runWeeklyDreamMissingLinkSynthesis } = await import(
+              "../maintenance/dream-weekly-synthesis.js"
+            );
+            const dreamWeekly = await runWeeklyDreamMissingLinkSynthesis(config.memoryDir, {
+              // Honor the operator's graph gates: a disabled graph must not be
+              // traversed (or written from) by scheduled REM synthesis either.
+              graphCaps: resolveGraphConstructionCapabilities(config),
+            });
+            if (dreamWeekly.missingLinks.length > 0) {
+              dreamWeeklyNotes = `; dream weekly synthesis flagged ${dreamWeekly.missingLinks.length} cross-domain missing link(s)`;
+            }
+          } catch (dreamWeeklyErr) {
+            log.debug(
+              `[dream-weekly-synthesis] REM hook failed (non-fatal): ${dreamWeeklyErr}`,
+            );
+          }
           await this.recordScheduledDreamsPhaseRun(
             "rem",
             remItemsProcessed,
-            `scheduled REM consolidation found ${semResult.clustersFound} clusters`,
+            `scheduled REM consolidation found ${semResult.clustersFound} clusters${dreamWeeklyNotes}`,
             {
               startedAt: remStartedAt,
               completedAt: new Date().toISOString(),
