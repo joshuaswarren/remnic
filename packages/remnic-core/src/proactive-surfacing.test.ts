@@ -1271,8 +1271,9 @@ test("maybeBuildProactiveSignalsSection does not cache a build whose readQuestio
     // A cold questions scan with an internal deadline resolves to []
     // without throwing; the producer flags the truncation before the
     // promise resolves. The section must not be cached as settled.
-    const truncated = { value: true };
+    const truncated = { value: false };
     let calls = 0;
+    let willTruncate = true;
     const opts = {
       enabled: true,
       config: cfg,
@@ -1282,7 +1283,7 @@ test("maybeBuildProactiveSignalsSection does not cache a build whose readQuestio
       readAllMemories: async () => [],
       readQuestions: async () => {
         calls += 1;
-        truncated.value = true;
+        truncated.value = willTruncate;
         return [];
       },
       readQuestionsTruncated: truncated,
@@ -1292,6 +1293,12 @@ test("maybeBuildProactiveSignalsSection does not cache a build whose readQuestio
     assert.equal(calls, 1);
     await maybeBuildProactiveSignalsSection(opts);
     assert.equal(calls, 2, "truncated questions read must not be SWR-cached");
+    // A subsequent clean read settles and caches normally.
+    willTruncate = false;
+    await maybeBuildProactiveSignalsSection(opts);
+    assert.equal(calls, 3);
+    await maybeBuildProactiveSignalsSection(opts);
+    assert.equal(calls, 3, "settled build serves from the SWR cache");
   } finally {
     clearProactiveCommitmentsCacheForTest();
     await rm(dir, { recursive: true, force: true });

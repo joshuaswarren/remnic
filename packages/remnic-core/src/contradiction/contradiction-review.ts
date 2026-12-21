@@ -457,6 +457,7 @@ interface InFlightContradictionQueueScan {
   waiters: number;
   abandoned: boolean;
   settled: boolean;
+  failed: boolean;
   result: ContradictionPair[];
 }
 
@@ -576,10 +577,12 @@ async function awaitContradictionQueueScan(
   startTime: number,
   signal?: AbortSignal,
   onMatch?: (pair: ContradictionPair) => void,
+  onFailed?: () => void,
 ): Promise<ContradictionListResult> {
   if (signal?.aborted) {
     return { pairs: [], total: 0, durationMs: Date.now() - startTime };
   }
+  if (scan.failed) onFailed?.();
   const seenPairIds = new Set<string>();
   const emitIfMatch = (pair: ContradictionPair): void => {
     if (!onMatch || signal?.aborted) return;
@@ -640,6 +643,7 @@ async function awaitContradictionQueueScan(
 
     if (scan.settled) {
       releaseWaiter(false);
+      if (scan.failed && !signal?.aborted) onFailed?.();
       return formatContradictionListResultAsync(
         scan.result,
         filter,
@@ -700,6 +704,7 @@ async function awaitContradictionQueueScan(
     return { pairs, total: pairs.length, durationMs: Date.now() - startTime };
   }
 
+  if (scan.failed && !signal?.aborted) onFailed?.();
   return formatContradictionListResultAsync(
     finalPairs,
     filter,
@@ -720,6 +725,9 @@ export async function listPairsAsync(
     limit?: number;
     signal?: AbortSignal;
     onMatch?: (pair: ContradictionPair) => void;
+    /** Called when the scan degrades to a partial or empty fail-soft result
+     *  so callers never treat it as a settled read. */
+    onFailed?: () => void;
   },
 ): Promise<ContradictionListResult> {
   const startTime = Date.now();
@@ -732,6 +740,7 @@ export async function listPairsAsync(
     limit = 50,
     signal,
     onMatch,
+    onFailed,
   } = options ?? {};
 
   if (signal?.aborted) {
@@ -755,6 +764,7 @@ export async function listPairsAsync(
         startTime,
         signal,
         onMatch,
+        onFailed,
       );
     }
     const settled = await waitForQueueScanSettlement(existingScan, signal);
@@ -775,6 +785,7 @@ export async function listPairsAsync(
     waiters: 0,
     abandoned: false,
     settled: false,
+    failed: false,
     result: rawPairs,
   };
   inFlightContradictionQueueScans.set(queueKey, scan);
@@ -803,7 +814,12 @@ export async function listPairsAsync(
       realReviewDir = await fs.promises.realpath(expectedReviewDir);
       if (realReviewDir !== expectedReviewDir) return [];
       dirHandle = await fs.promises.opendir(realReviewDir);
-    } catch {
+    } catch (err) {
+      // A missing review dir is a settled empty queue; any other root
+      // failure is a degraded read, not an empty one.
+      // SAFETY: fs errors expose a Node errno `code` field; non-Error throws
+      // lack it and therefore flag the scan as failed.
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") scan.failed = true;
       return [];
     }
     const reviewPrefix = realReviewDir.endsWith(path.sep) ? realReviewDir : `${realReviewDir}${path.sep}`;
@@ -857,14 +873,19 @@ export async function listPairsAsync(
         }
       }
     } catch {
-      // Best-effort streaming scan; keep pairs collected so far.
+      // Best-effort streaming scan; keep pairs collected so far but mark
+      // the read degraded so no caller caches it as a settled result.
+      scan.failed = true;
     }
     return rawPairs;
   })();
 
   void scanPromise.then(
     (loaded) => settleScan(loaded),
-    () => settleScan([...scan.rawPairs]),
+    () => {
+      scan.failed = true;
+      settleScan([...scan.rawPairs]);
+    },
   );
 
   return awaitContradictionQueueScan(
@@ -876,6 +897,7 @@ export async function listPairsAsync(
     startTime,
     signal,
     onMatch,
+    onFailed,
   );
 }
 

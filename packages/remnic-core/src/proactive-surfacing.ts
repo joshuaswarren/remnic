@@ -477,6 +477,9 @@ export async function readRecentCommitmentsFromDir(
     hotCacheTtlMs?: number;
     getCacheKeyId?: () => string | undefined;
     onItem?: (item: ProactiveSignalInput) => void;
+    /** Called when the read degrades to a partial/empty fail-soft result so
+     *  callers never cache it as settled. */
+    onFailed?: () => void;
   },
 ): Promise<ProactiveSignalInput[]> {
   if (signal?.aborted) return [];
@@ -551,9 +554,11 @@ export async function readRecentCommitmentsFromDir(
       realRoot = await realpath(expectedCommitmentsRoot);
       if (realRoot !== expectedCommitmentsRoot) return [];
     } catch (err) {
-      if (err instanceof Error && hasEnoentErrorCode(err) && canShareCache) {
+      const missing = err instanceof Error && hasEnoentErrorCode(err);
+      if (missing && canShareCache) {
         setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items: [] });
       }
+      if (!missing) cacheOptions?.onFailed?.();
       return [];
     }
     const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
@@ -715,6 +720,7 @@ export async function readRecentCommitmentsFromDir(
       await scanFile(f, path.join(realRoot, f));
     }
 
+    if (hadIoError) cacheOptions?.onFailed?.();
     const keyStable = !cacheOptions?.getCacheKeyId || cacheOptions.getCacheKeyId() === cacheKeyId;
     if (canShareCache && !hadIoError && keyStable) {
       setBoundedCommitmentsCache(mapKey, { version: corpusVersion, fetchedAtMs: nowMs, items });
@@ -906,6 +912,7 @@ async function computeProactiveSignalsSection(
               hotCacheTtlMs: src.hotCacheTtlMs,
               getCacheKeyId: src.getCacheKeyId,
               onItem: recordCommitment,
+              onFailed: () => { collectorFailed = true; },
             },
           ).catch((err: Error) => {
             collectorFailed = true;
@@ -1031,6 +1038,7 @@ async function computeProactiveSignalsSection(
             limit: 16,
             signal: controller.signal,
             onMatch: collectMatch,
+            onFailed: () => { collectorFailed = true; },
           }).catch(onContradictionFailure);
       if (listed && !controller.signal.aborted) {
         finalContradictions = listed.pairs;
