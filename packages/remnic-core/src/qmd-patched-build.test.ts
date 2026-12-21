@@ -532,6 +532,76 @@ test("ensureQmdPatchedBuild reports a failed rollback honestly", async () => {
   assert.match(result.rollback?.detail ?? "", /rollback to @tobilu\/qmd@2\.9\.0 failed/);
 });
 
+test("ensureQmdPatchedBuild rolls back from the parsed version, not the version line", async () => {
+  const calls: string[] = [];
+  const before = probeWith({
+    version: "@tobilu/qmd 2.9.0",
+    versionTuple: parseQmdVersion("2.9.0"),
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    patched: false,
+  });
+  const failed = probeWith({
+    version: "2.9.0",
+    patched: false,
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+  });
+  const restored = probeWith({ version: "2.8.3", versionTuple: parseQmdVersion("2.8.3"), patched: false });
+  let probes = 0;
+  const run: QmdPatchRunner = async (command, args) => {
+    calls.push(`${command} ${args.join(" ")}`);
+    if (command === "npm" && args[0] === "pack") {
+      const { writeFile: wf } = await import("node:fs/promises");
+      await wf(path.join(args[args.indexOf("--pack-destination") + 1]!, "qmd-2.9.0.tgz"), "fake");
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const result = await ensureQmdPatchedBuild({
+    probe: async () => {
+      probes += 1;
+      if (probes === 1) return before;
+      if (probes === 2) return failed;
+      return restored;
+    },
+    run,
+    cacheDir: await mkdtemp(path.join(os.tmpdir(), "qmd-cache-")),
+    patchDir: defaultQmdPatchDir(),
+    log: () => {},
+  });
+  const joined = calls.join("\n");
+  assert.match(joined, /npm install -g @tobilu\/qmd@2\.9\.0(?! )/);
+  assert.doesNotMatch(joined, /@tobilu\/qmd@@tobilu\/qmd/);
+  assert.equal(result.installedVersion, "2.8.3");
+  assert.equal(result.patched, false);
+  assert.match(result.message, /post-install probe failed: version=2\.9\.0/);
+});
+
+test("ensureQmdPatchedBuild records a failed patch reversal", async () => {
+  const stockProbe = probeWith({
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    patched: false,
+  });
+  const run: QmdPatchRunner = async (command, args) => {
+    if (command === "git" && args.includes("--check") && args.some((arg) => arg.includes("vram-padding"))) {
+      return { code: 1, stdout: "", stderr: "error: patch failed: llm.ts:120" };
+    }
+    if (command === "git" && args.includes("-R")) {
+      return { code: 1, stdout: "", stderr: "error: apply -R rejected" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const result = await ensureQmdPatchedBuild({
+    probe: async () => stockProbe,
+    run,
+    cacheDir: await mkdtemp(path.join(os.tmpdir(), "qmd-cache-")),
+    patchDir: defaultQmdPatchDir(),
+    log: () => {},
+  });
+  assert.equal(result.rollback?.attempted, true);
+  assert.equal(result.rollback?.ok, false);
+  assert.match(result.rollback?.detail ?? "", /patch reversal failed/);
+  assert.match(result.message, /patch failed: llm\.ts:120/);
+});
+
 test("defaultQmdPatchDir ships the three 2.9.0 patch files", async () => {
   const dir = defaultQmdPatchDir();
   const { readdir } = await import("node:fs/promises");

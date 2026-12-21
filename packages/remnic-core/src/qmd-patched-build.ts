@@ -391,14 +391,14 @@ async function rollbackQmdInstall(
   say: (message: string) => void,
   signal?: AbortSignal,
 ): Promise<QmdPatchRollback> {
-  if (!before.version) {
+  if (!before.versionTuple) {
     return {
       attempted: false,
       ok: null,
       detail: "no previous version recorded; nothing to roll back to",
     };
   }
-  const spec = `${QMD_NPM_PACKAGE}@${before.version}`;
+  const spec = `${QMD_NPM_PACKAGE}@${qmdVersionToString(before.versionTuple)}`;
   say(`qmd-patch: rollback: npm install -g ${spec}`);
   let result: Awaited<ReturnType<QmdPatchRunner>>;
   try {
@@ -606,22 +606,31 @@ export async function ensureQmdPatchedBuild(
         appliedPatches.push(patchPath);
       }
     } catch (patchError) {
-      for (const appliedPath of appliedPatches.reverse()) {
-        say(`qmd-patch: rollback: git apply -R ${path.basename(appliedPath)}`);
-        await run("git", ["-C", srcDir, "apply", "-R", appliedPath], {
-          env,
-          timeoutMs: STEP_TIMEOUT_MS,
-          signal: options.signal,
-        }).catch(() => {});
+      const reversalErrors: string[] = [];
+      for (const appliedPath of [...appliedPatches].reverse()) {
+        const name = path.basename(appliedPath);
+        say(`qmd-patch: rollback: git apply -R ${name}`);
+        try {
+          const reversed = await run("git", ["-C", srcDir, "apply", "-R", appliedPath], {
+            env,
+            timeoutMs: STEP_TIMEOUT_MS,
+            signal: options.signal,
+          });
+          if (reversed.code !== 0) {
+            reversalErrors.push(`${name}: exit ${reversed.code}`);
+          }
+        } catch (error) {
+          reversalErrors.push(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
-      const rollback = appliedPatches.length > 0;
-      throw new QmdPatchApplyError(patchError, {
-        attempted: rollback,
-        ok: rollback ? true : null,
-        detail: rollback
+      const attempted = appliedPatches.length > 0;
+      const ok = attempted ? reversalErrors.length === 0 : null;
+      const detail = !attempted
+        ? "no patch had applied; the installed qmd was never touched"
+        : ok
           ? `reverted ${appliedPatches.length} applied patch(es); the installed qmd was never touched`
-          : "no patch had applied; the installed qmd was never touched",
-      });
+          : `patch reversal failed (${reversalErrors.join("; ")}); the installed qmd was never touched`;
+      throw new QmdPatchApplyError(patchError, { attempted, ok, detail });
     }
     await step("npm install", "npm", ["install"], { cwd: srcDir, timeoutMs });
     await step("npm build", "npm", ["run", "build"], { cwd: srcDir, timeoutMs: STEP_TIMEOUT_MS });
@@ -645,11 +654,12 @@ export async function ensureQmdPatchedBuild(
     }
     if (!installOk(after)) {
       const rollback = await rollbackQmdInstall(before, run, env, say, options.signal);
+      const observed = await probeFn({ qmdPath: options.qmdPath, env, run, signal: options.signal });
       return {
         ok: false,
         action: "failed",
-        installedVersion: after.version,
-        patched: after.patched,
+        installedVersion: observed.version,
+        patched: observed.patched,
         message:
           `post-install probe failed: version=${after.version ?? "unknown"} patched=${after.patched}; ${rollback.detail}`,
         rollback,
