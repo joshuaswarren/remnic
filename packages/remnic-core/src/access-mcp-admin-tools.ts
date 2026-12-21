@@ -185,12 +185,17 @@ export const MCP_ADMIN_OPS_TOOLS: Array<{
 {
   name: "engram.preference_drift_scan",
   description:
-    "Run a preference drift scan (issue #2371): classify aging preference memories as corroborated / stale / drifted from recent same-namespace evidence. Shadow-first — the default run reports only. apply=true (and driftDetection.enabled) stamps lastCorroborated / driftState and opens one review item per drifted preference. Never auto-deletes and never auto-supersedes.",
+    "Run a preference drift scan (issue #2371): classify aging preference memories as corroborated / stale / drifted from recent same-namespace evidence. Shadow-first — the default run reports only. apply=true (and driftDetection.enabled) stamps lastCorroborated / driftState and opens one review item per drifted preference. Never auto-deletes and never auto-supersedes. Optional as_of_ts (ISO 8601) rewinds the scan instant read-only — the lookback window, min-age, evidence recency, and temporal validity are all evaluated at that instant; apply is refused under a rewind. Each run also reports the alarm-guarded frozen-baseline CUSUM over per-run drifted fraction (Workbook #218); the series persists across apply runs.",
   inputSchema: {
     type: "object",
     properties: {
       namespace: { type: "string" },
       apply: { type: "boolean" },
+      as_of_ts: {
+        type: "string",
+        description:
+          "ISO 8601 instant to rewind the scan to (read-only; combine with apply is rejected)",
+      },
     },
     additionalProperties: false,
   },

@@ -1840,8 +1840,10 @@ Surfaces: `remnic drift scan [--apply]`, MCP `remnic.preference_drift_scan` (ali
 | `driftDetection.recallDamping` | `false` | When `true`, recall multiplies the rank score of `driftState: stale` preferences by `stalePenalty` in the same boost stage as the Memory Worth multiplier, on every recall branch. With it off, recall ordering is byte-identical to pre-#2371. |
 | `driftDetection.stalePenalty` | `0.8` | Multiplier in `(0, 1]`. **`1` disables the effect** without flipping `recallDamping`. `0` is rejected — it would erase a memory from recall rather than damp it. |
 | `driftDetection.annotateAfterDays` | `0` | Append a compact age note (for example `(stated 2026-01; not corroborated since)`) to an injected preference whose last corroboration is older than this many days. **`0` disables annotation.** The note is formatting-stage only and never mutates the stored memory. |
+| `driftDetection.cusumSlack` | `0.05` | Alarm-guarded frozen-baseline CUSUM slack `k` (Workbook #218): per-run drifted fraction absorbed before the statistic accumulates. Each run reports `cusum` over the share of classified candidates that drifted; the series persists in `state/preference-drift.json` across apply runs. |
+| `driftDetection.cusumThreshold` | `0.3` | CUSUM alarm threshold `h` (Workbook #218): the run's `cusum.alarm` is true once accumulated excess drifted fraction above `eBar + cusumSlack` exceeds this. The baseline `eBar` freezes while the statistic is elevated so a sustained regime cannot retrain its own baseline. |
 
-Invalid values are rejected, never silently defaulted: a non-object `driftDetection`, an unrecognized boolean-like string, a non-integer day count, or a `stalePenalty` outside `(0, 1]` all throw at `parseConfig`.
+Invalid values are rejected, never silently defaulted: a non-object `driftDetection`, an unrecognized boolean-like string, a non-integer day count, a `stalePenalty` outside `(0, 1]`, or a negative `cusumSlack`/`cusumThreshold` all throw at `parseConfig`.
 
 Frontmatter written by this job: `driftState` (`stale` | `drifted`) and `lastCorroborated` (ISO 8601). Both are derived provenance stamped after the fact, so — like `mw_success` / `mw_fail` — they are not part of the sealed write envelope.
 
