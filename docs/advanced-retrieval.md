@@ -34,7 +34,7 @@ Behavior:
 - Sends up to `rerankMaxCandidates` candidates (ID + snippet) to a short ranking prompt.
 - **Fail-open**: on timeout/error, keeps the original ordering.
 - Recommended: `rerankProvider: "local"` so this never forces cloud calls.
-- `rerankProvider: "cloud"` sends the whole candidate batch in one `POST` to `rerankCloudUrl`, which must serve a TEI/Jina/Cohere-compatible `/v1/rerank` cross-encoder API (`{model?, query, documents, top_n}` → `{results: [{index, relevance_score}]}`). The request timeout is capped at `min(rerankTimeoutMs, 2500)`; a non-2xx response, network error, or malformed payload is a debug-logged fail-open that keeps the pre-rerank order.
+- `rerankProvider: "cloud"` sends the whole candidate batch in one `POST` to `rerankCloudUrl`, which must serve a Jina/Cohere-compatible `/v1/rerank` cross-encoder API (`{model?, query, documents, top_n}` → `{results: [{index, relevance_score}]}`). Native TEI speaks a different dialect (`{query, texts}` → `[{index, score}]`), so a native TEI endpoint needs a compatibility adapter in front that translates to the `{documents}`/`relevance_score` shape. The request timeout is capped at `min(rerankTimeoutMs, 2500)`; a non-2xx response, network error, or malformed payload is a debug-logged fail-open that keeps the pre-rerank order.
 
 ### Embedding-fallback ANN index (opt-in)
 

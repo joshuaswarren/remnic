@@ -1739,7 +1739,9 @@ export function parseConfig(
         ? cfg.embeddingFallbackModel
         : "",
     // Opt-in in-memory HNSW index for the embedding-fallback scan (#3867).
-    embeddingAnnIndexEnabled: cfg.embeddingAnnIndexEnabled === true,
+    // coerceBooleanLike accepts the string forms a plugin manifest may carry;
+    // a bare `=== true` would silently disable the flag on "true".
+    embeddingAnnIndexEnabled: coerceBooleanLike(cfg.embeddingAnnIndexEnabled) ?? false,
     qmdPath:
       typeof cfg.qmdPath === "string" && cfg.qmdPath.length > 0
         ? cfg.qmdPath

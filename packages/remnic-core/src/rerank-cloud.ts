@@ -1,10 +1,12 @@
 /**
  * Cloud rerank provider (issue #3867): `rerankProvider: "cloud"` sends the
  * whole candidate batch in ONE `POST {rerankCloudUrl}` request using the
- * TEI/Jina/Cohere-compatible `/v1/rerank` shape —
+ * Jina/Cohere-compatible `/v1/rerank` shape —
  * `{model?, query, documents, top_n}` in,
  * `{results: [{index, relevance_score}]}` out — then maps result indices
- * back onto candidate ids best-first.
+ * back onto candidate ids best-first. Native TEI serves a different dialect
+ * (`{query, texts}` → `[{index, score}]`), so a native TEI deployment needs
+ * a compatibility adapter that speaks this shape.
  *
  * Same contract as `rerankLocalOrNoop`: returns ranked candidate ids or
  * null to fail open (caller keeps pre-rerank order). Server-side batching is
