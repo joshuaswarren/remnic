@@ -14,6 +14,18 @@ export interface CapturedOpenClawApi {
   registrationNames(method: string): string[];
 }
 
+/** Concrete JSON value shape for gateway config payloads authored by tests. */
+export type GatewayConfigValue =
+  | string
+  | number
+  | boolean
+  | null
+  | GatewayConfigValue[]
+  | { [key: string]: GatewayConfigValue };
+
+/** Object form of a gateway config payload (api.config, openclaw.json entries). */
+export type GatewayConfigObject = { [key: string]: GatewayConfigValue };
+
 const SERVICE_ID = "openclaw-remnic";
 const LEGACY_SERVICE_ID = "openclaw-engram";
 const GLOBAL_KEYS = [
@@ -65,7 +77,7 @@ export function captureOpenClawRegistrationApi(options: {
    * given it replaces the default `{ config: pluginConfig }` synthesis so
    * tests can author gateway-side entry fields beyond `config`.
    */
-  gatewayEntry?: Record<string, unknown>;
+  gatewayEntry?: GatewayConfigObject;
 } = {}): CapturedOpenClawApi {
   const captured: Record<string, RegistrationArgs[]> = {};
   const pluginConfig = options.pluginConfig ?? {};
@@ -142,8 +154,8 @@ export function captureOpenClawRegistrationApi(options: {
 function buildGatewayConfig(
   config: Record<string, unknown> | undefined,
   pluginConfig: Record<string, unknown>,
-  gatewayEntry?: Record<string, unknown>,
-): Record<string, unknown> {
+  gatewayEntry?: GatewayConfigObject,
+) {
   const plugins =
     config?.plugins && typeof config.plugins === "object" && !Array.isArray(config.plugins)
       ? (config.plugins as Record<string, unknown>)

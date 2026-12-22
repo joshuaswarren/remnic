@@ -11,6 +11,7 @@ import {
   restoreRegisterMigrationForCaptureTest,
   saveAndResetOpenClawRegistrationGlobals,
   type CapturedOpenClawApi,
+  type GatewayConfigObject,
 } from "./helpers/openclaw-registration-harness.js";
 
 // Contract coverage for the openclaw.json file-fallback hacks (#3612/#3613),
@@ -28,14 +29,12 @@ import {
 //   loadPluginEntryFromFile/loadRawConfigFromFile fallbacks can be deleted
 //   and tests 2 and 5 removed with it.
 
-type PluginModule = { register(api: unknown): void };
-
 const CONFIG_PATH_ENV = "OPENCLAW_CONFIG_PATH";
 const ALT_CONFIG_PATH_ENV = "OPENCLAW_ENGRAM_CONFIG_PATH";
 
 function writeGatewayEntry(
   dir: string,
-  entry: Record<string, unknown>,
+  entry: GatewayConfigObject,
 ): string {
   const configPath = path.join(dir, "openclaw.json");
   writeFileSync(
@@ -52,14 +51,14 @@ function writeGatewayEntry(
 }
 
 async function registerWithConfig(options: {
-  pluginConfig?: Record<string, unknown>;
-  config?: Record<string, unknown>;
+  pluginConfig?: GatewayConfigObject;
+  config?: GatewayConfigObject;
   /** Full plugins.entries["openclaw-remnic"] value written to the on-disk file. */
-  fileEntry?: Record<string, unknown>;
+  fileEntry?: GatewayConfigObject;
   /** Shorthand: writes `{ config: fileEntryConfig }` as the on-disk entry. */
-  fileEntryConfig?: Record<string, unknown>;
+  fileEntryConfig?: GatewayConfigObject;
   omitGatewayEntry?: boolean;
-  gatewayEntry?: Record<string, unknown>;
+  gatewayEntry?: GatewayConfigObject;
 }): Promise<{ capture: CapturedOpenClawApi; infoLines: string[] }> {
   const saved = saveAndResetOpenClawRegistrationGlobals();
   const previousMigration = disableRegisterMigrationForCaptureTest();
@@ -100,7 +99,9 @@ async function registerWithConfig(options: {
       // env vars and registration globals above are in place (module-level
       // init captures them) — this test exercises exactly that boundary.
       const { default: plugin } = await import("../src/index.js");
-      (plugin as PluginModule).register(capture.api);
+      // SAFETY: the harness builds capture.api to the gateway API shape that
+      // register() receives at runtime; the assertion is the test boundary.
+      plugin.register(capture.api as never);
     }
   } finally {
     if (previousConfigPath === undefined) delete process.env[CONFIG_PATH_ENV];
