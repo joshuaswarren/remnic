@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -11,6 +14,9 @@ import { parseConfig } from "./config.js";
 import { ExtractionEngine } from "./extraction.js";
 import type { LocalLlmChatCompletionOptions } from "./local-llm-helpers.js";
 import { TurnIngestionCoordinator } from "./orchestration/turn-ingestion.js";
+import type { TurnIngestionOptions } from "./orchestration/turn-ingestion.js";
+import { readRuleMemoriesFast } from "./rule-memories-fast.js";
+import { StorageManager } from "./storage.js";
 import type { BufferTurn, ExtractionResult } from "./types.js";
 
 /**
@@ -160,4 +166,73 @@ test("processTurn stamps the ASR tags from ingest options", async () => {
   assert.equal(queued[0]?.[0]?.asrInterrupted, true);
   assert.equal(queued[1]?.[0]?.asrInterrupted, undefined);
   assert.equal(queued[1]?.[0]?.asrPartial, undefined);
+});
+
+
+// ---------------------------------------------------------------------------
+// Beyond the model: an aborted user turn is not a correction the user made
+// ---------------------------------------------------------------------------
+
+const CORRECTION_LINE = "Never use npm install here; use pnpm instead of npm.";
+
+async function activeRulesIn(root: string): Promise<number> {
+  const rules = await readRuleMemoriesFast(new StorageManager(root), { throwOnIoError: true });
+  return rules.filter((rule) => rule.frontmatter.lifecycleState === "active").length;
+}
+
+async function ingestUserTurnAndCountRules(options: TurnIngestionOptions): Promise<number> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "remnic-asr-instant-rule-"));
+  try {
+    const storage = new StorageManager(root);
+    // SAFETY: ingestion double — processTurn reads config, getStorage,
+    // passiveCorrectionDedup and the buffer here, and nothing else on this path.
+    const deps = {
+      config: parseConfig({ correctionCaptureMode: "auto" }),
+      getStorage: async () => storage,
+      passiveCorrectionDedup: new Set<string>(),
+      buffer: {
+        addTurnWithOutcome: async () => ({ decision: "keep_buffering" }),
+      },
+      queueBufferedExtraction: async () => {},
+    } as never;
+    await new TurnIngestionCoordinator(deps).processTurn("user", CORRECTION_LINE, "asr-rule-session", options);
+    return await activeRulesIn(root);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test("an aborted ASR user turn is not promoted to an instant correction rule", async () => {
+  assert.equal(await ingestUserTurnAndCountRules({}), 1, "typed speech is still a correction");
+  assert.equal(await ingestUserTurnAndCountRules({ asrPartial: true }), 0, "a partial hypothesis is not");
+  assert.equal(await ingestUserTurnAndCountRules({ asrInterrupted: true }), 0, "an interrupted utterance is not");
+});
+
+test("passive correction capture leaves an aborted ASR turn alone", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "remnic-asr-passive-"));
+  try {
+    let serviceReached = 0;
+    const storage = new StorageManager(root);
+    // SAFETY: ingestion double — maybeCapturePassiveCorrections reads config, getStorage,
+    // passiveCorrectionDedup and (only once a correction is detected) passiveCorrectionService.
+    const deps = {
+      config: parseConfig({ correctionCaptureMode: "auto" }),
+      getStorage: async () => storage,
+      passiveCorrectionDedup: new Set<string>(),
+      passiveCorrectionService: () => {
+        serviceReached += 1;
+        throw new Error("the correction service must not be reached for an aborted turn");
+      },
+    } as never;
+    const coordinator = new TurnIngestionCoordinator(deps);
+    const opts = { sessionKey: "asr-passive", namespace: "default", bufferKey: "asr-passive", isLiveSession: true };
+    const aborted: BufferTurn = { ...PARTIAL_TURN, content: CORRECTION_LINE };
+
+    await coordinator.maybeCapturePassiveCorrections([aborted], opts);
+
+    assert.equal(serviceReached, 0, "no correction is detected in an aborted turn");
+    assert.equal(await activeRulesIn(root), 0, "and none is promoted to a rule");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

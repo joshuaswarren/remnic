@@ -8,6 +8,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { isAbortedAsrTurn } from "../buffer-turn-helpers.js";
 import type { StorageManager } from "../index.js";
 import { NamespaceStorageRouter } from "../namespaces/storage.js";
 import type { ExtractionEngine } from "../extraction.js";
@@ -206,7 +207,7 @@ export class ExtractionRunCoordinator {
   normalizeExtractionFingerprintTurns(turns: BufferTurn[]): string[] {
     if (!Array.isArray(turns) || turns.length === 0) return [];
     return turns
-      .filter((turn) => turn.role === "user" || turn.role === "assistant")
+      .filter((turn) => (turn.role === "user" || turn.role === "assistant") && !isAbortedAsrTurn(turn))
       .map((turn) => {
         if (typeof turn.turnFingerprint === "string" && turn.turnFingerprint.length > 0) {
           return `fp:${turn.turnFingerprint}`;
@@ -1132,7 +1133,7 @@ export class ExtractionRunCoordinator {
     if (resolvePresentationCapabilities(this.config).memoryBoxes && persistedIds.length > 0) {
       const extractionTopics = deriveTopicsFromExtraction(result);
       // Derive episodic metadata from buffer turns (REMem-inspired)
-      const firstUserTurn = turns.find((t) => t.role === "user");
+      const firstUserTurn = turns.find((t) => t.role === "user" && !isAbortedAsrTurn(t));
       const boxGoal = firstUserTurn?.content?.slice(0, 100)?.trim() || undefined;
       await runPostPersistBestEffort("during_memory_box", () =>
         this.deps.boxBuilderFor(storage).onExtraction({
@@ -1154,7 +1155,7 @@ export class ExtractionRunCoordinator {
 
     // Thread title update for the already-established thread context.
     if (resolvePresentationCapabilities(this.config).threading && threadIdForExtraction) {
-      const conversationContent = turns.map((t) => t.content).join(" ");
+      const conversationContent = turns.filter((t) => !isAbortedAsrTurn(t)).map((t) => t.content).join(" ");
       await runPostPersistBestEffort("during_thread_title_update", () =>
         this.deps.getThreading().updateThreadTitle(threadIdForExtraction, conversationContent),
       );

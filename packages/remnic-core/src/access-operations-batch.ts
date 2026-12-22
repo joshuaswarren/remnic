@@ -24,7 +24,7 @@ import {
   suggestionSubmitRequestSchema,
 } from "./access-schema.js";
 import { EngramAccessInputError, type EngramAccessService, type EngramAccessBriefingRequest } from "./access-service.js";
-import { renderDeepRecallResult } from "./deep-recall-renderer.js";
+import { applyRecallFraming } from "./recall-framing.js";
 import { enforceNamespaceAllowList, tokenCapabilityStore } from "./access-token-capabilities.js";
 import { projectTagProjectId } from "./coding/coding-namespace.js";
 import {
@@ -250,9 +250,11 @@ defineOperation({ name: "deep_recall", description: "Budgeted multi-hop deep rec
   const deepRecallRequest: Parameters<EngramAccessService["deepRecall"]>[0] = { query: q, maxSteps, authenticatedPrincipal: ctx.authenticatedPrincipal, namespace: optStr(input.namespace), sessionKey: optStr(input.sessionKey) };
   if (ctx.abortSignal) deepRecallRequest.abortSignal = ctx.abortSignal;
   const result = await ctx.service.deepRecall(deepRecallRequest);
-  // Per-call QCQ framing (Workbooks #273): the rendered answer states the query
-  // before and after the recalled context; default output is byte-identical.
-  return { result: { ...result, rendered: renderDeepRecallResult(result, { qcq: input.qcq === true, query: q }) } };
+  // Per-call QCQ framing (Workbooks #273): only an opted-in, successful call is
+  // reframed, around the answer the service already rendered. Every other
+  // result comes back exactly as the service wrote it, remediation included.
+  if (input.qcq !== true || result.ok !== true) return { result };
+  return { result: { ...result, rendered: applyRecallFraming(result.rendered, "qcq", q) } };
 } });
 
 // === ACTION CONFIDENCE + INSPECTOR + CAPSULE ===

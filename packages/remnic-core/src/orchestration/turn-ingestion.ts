@@ -42,7 +42,7 @@ import { CODEX_THREAD_KEY_PREFIX } from "../thread-key.js";
 import { TranscriptManager } from "../transcript.js";
 import type { BufferTurn, PluginConfig, SourceConnectorProvenance } from "../types.js";
 
-import { groupTurnsByExtractionScope, bufferTurnsEqual } from "../buffer-turn-helpers.js";
+import { groupTurnsByExtractionScope, bufferTurnsEqual, isAbortedAsrTurn } from "../buffer-turn-helpers.js";
 import { ingestReplayBatchBuffered } from "./turn-ingestion-buffered.js";
 import { ExtractionDrain } from "./extraction-drain.js";
 import { skipClaimedSession } from "./buffer-drain-gate.js";
@@ -1080,12 +1080,16 @@ export class TurnIngestionCoordinator {
     const mode = this.deps.config.correctionCaptureMode;
     if (mode === "off") return;
     if (!resolveRecallAuxiliaryCapabilities(this.deps.config).correction) return;
+    // Aborted speech-to-text turns (Workbooks #272) are not committed speech:
+    // neither an instant rule nor a passive correction may come from one.
+    const committedTurns = turns.filter((turn) => !isAbortedAsrTurn(turn));
+    if (committedTurns.length === 0) return;
 
     try {
-      await promoteInstantRulesForLiveTurns({ turns, config: this.deps.config, getStorage: (ns) => this.deps.getStorage(ns), dedup: this.deps.passiveCorrectionDedup, sessionKey: opts.sessionKey, principal: opts.principal, namespace: opts.namespace, isLiveSession: opts.isLiveSession });
+      await promoteInstantRulesForLiveTurns({ turns: committedTurns, config: this.deps.config, getStorage: (ns) => this.deps.getStorage(ns), dedup: this.deps.passiveCorrectionDedup, sessionKey: opts.sessionKey, principal: opts.principal, namespace: opts.namespace, isLiveSession: opts.isLiveSession });
 
       const corrections = detectPassiveCorrections(
-        turns.map((t) => ({ role: t.role, content: t.content })),
+        committedTurns.map((t) => ({ role: t.role, content: t.content })),
       );
       if (corrections.length === 0) return;
 
