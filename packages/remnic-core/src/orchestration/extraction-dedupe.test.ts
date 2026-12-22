@@ -143,3 +143,15 @@ test("markDuplicateTurns marks the aborted copy and keeps the committed represen
   assert.equal(marked[0]!.extractionDuplicateOf, true);
   assert.equal(marked[1]!.extractionDuplicateOf, undefined);
 });
+
+test("promotion keeps representative positions in input order", () => {
+  const a = turn("a");
+  const bPartial = turn("b", { asrPartial: true, timestamp: "2026-11-16T12:00:01.000Z" });
+  const c = turn("c", { timestamp: "2026-11-16T12:00:02.000Z" });
+  const bFinal = turn("b", { timestamp: "2026-11-16T12:00:03.000Z" });
+  const collapsed = collapseExactDuplicateTurns([a, bPartial, c, bFinal]);
+  assert.deepEqual(collapsed.representativePositions, [0, 2, 3], "chunk slicing needs ascending positions");
+  assert.deepEqual(collapsed.representatives, [a, c, bFinal]);
+  assert.deepEqual(collapsed.duplicateFlags, [false, true, false, false]);
+  assert.equal(collapsed.duplicateCount, 1);
+});
