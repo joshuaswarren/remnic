@@ -375,6 +375,49 @@ function hasFreshNativeExplicitMention(
   return resolveLanguageIndependentExplicitCandidates(freshNativeIndex, query).length > 0;
 }
 
+async function linkMemorySnippets(
+  entities: ReadonlyMap<string, EntityMentionIndexEntry>,
+  memories: readonly MemoryFile[],
+  abortSignal?: AbortSignal,
+): Promise<void> {
+  let scanned = 0;
+  for (const memory of memories) {
+    scanned += 1;
+    await yieldEntityRecallScanEvery(scanned, abortSignal);
+    const entry = entities.get(memory.frontmatter.entityRef ?? "");
+    if (!entry) continue;
+    const snippet = await readMemorySnippet(memory);
+    const confidence = calibratedConfidence(memory.frontmatter);
+    const confidences = (entry.memorySnippetConfidences ??= []);
+    const duplicate = entry.memorySnippets.indexOf(snippet);
+    if (duplicate !== -1) {
+      confidences[duplicate] = Math.max(confidences[duplicate]!, confidence);
+      continue;
+    }
+    entry.memorySnippets.push(snippet);
+    entry.memorySnippetOrigins = [...(entry.memorySnippetOrigins ?? []), memory.frontmatter.origin];
+    confidences.push(confidence);
+  }
+}
+
+/**
+ * The candidates with their memory evidence read again. A drifted index is served
+ * while it rebuilds, and the confidence gate must not judge a claim on old outcomes.
+ */
+async function withCurrentMemorySnippets(
+  candidates: EntityCandidate[],
+  storages: StorageManager[],
+  abortSignal?: AbortSignal,
+): Promise<EntityCandidate[]> {
+  const current = candidates.map((candidate) => ({
+    ...candidate,
+    entry: { ...candidate.entry, memorySnippets: [], memorySnippetOrigins: undefined, memorySnippetConfidences: undefined },
+  }));
+  const memories = await Promise.all(storages.map((storage) => storage.readAllMemories({ abortSignal })));
+  await linkMemorySnippets(new Map(current.map(({ entry }) => [entry.canonicalId, entry])), memories.flat(), abortSignal);
+  return current;
+}
+
 async function buildEntityMentionIndex(
   storage: StorageManager,
   config: PluginConfig,
@@ -469,28 +512,11 @@ async function buildEntityMentionIndex(
     });
   }
 
-  scanned = 0;
   const pendingSnippetReconcile = carrySnippets
     ? applyCarriedMemorySnippets(entities.values(), carrySnippets)
     : false;
   if (!carrySnippets) {
-    for (const memory of memories) {
-      scanned += 1;
-      await yieldEntityRecallScanEvery(scanned, abortSignal);
-      const entry = typeof memory.frontmatter.entityRef === "string" ? entities.get(memory.frontmatter.entityRef) : undefined;
-      if (!entry) continue;
-      const snippet = await readMemorySnippet(memory);
-      const confidence = calibratedConfidence(memory.frontmatter);
-      const confidences = (entry.memorySnippetConfidences ??= []);
-      const duplicate = entry.memorySnippets.indexOf(snippet);
-      if (duplicate !== -1) {
-        confidences[duplicate] = Math.max(confidences[duplicate]!, confidence);
-        continue;
-      }
-      entry.memorySnippets.push(snippet);
-      entry.memorySnippetOrigins = [...(entry.memorySnippetOrigins ?? []), memory.frontmatter.origin];
-      confidences.push(confidence);
-    }
+    await linkMemorySnippets(entities, memories, abortSignal);
   }
   // Each remaining phase is another synchronous pass over the whole index
   // (alias map, native-chunk merge, sort, two full serializations). Yield between
@@ -1100,8 +1126,12 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
   const candidateLimit = queryCandidates.length === 0 && mode === "follow_up"
     ? 1
     : options.maxHints;
-  const rankedCandidates = candidates.slice(0, candidateLimit);
   const gateClaims = resolveCapabilities(options.config).recallConfidenceGate;
+  const topCandidates = candidates.slice(0, candidateLimit);
+  const drifted = gateClaims && !peekWarmEntityMentionIndex(scopeKey, () => entityMentionIdentity(indexStorages));
+  const rankedCandidates = drifted
+    ? await withCurrentMemorySnippets(topCandidates, indexStorages, options.abortSignal)
+    : topCandidates;
   const enriched = await Promise.all(
     rankedCandidates.map(async (ranked) => {
       const { entry, abstained } = gateClaims

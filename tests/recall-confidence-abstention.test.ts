@@ -118,21 +118,25 @@ test("an abstained entity shows no native answer, and abstention never contradic
   assert.match(entityHints(reliable), /nativeclaim/);
 });
 
-test("outcomes recorded after the entity index was built change the entity's abstention", async () => {
+test("the next recall after an outcome write judges the entity on that outcome", async () => {
   const orchestrator = await seed([STRONG], { gate: true });
   const { storage } = orchestrator;
   const record = async (outcomes: { mw_success: number; mw_fail: number }) => {
     const memory = (await storage.readAllMemories()).find((m) => m.content.includes("strongclaim"));
     assert.ok(memory);
     await storage.writeMemoryFrontmatter(memory, outcomes);
-    // The first recall after a change serves the previous index and refreshes it in the background.
-    await orchestrator.recall(QUERY, "confidence", { mode: "full" });
+    const next = entityHints(await orchestrator.recall(QUERY, "first-after-write", { mode: "full" }));
+    // The served index is rebuilt in the background; the rebuilt one must agree.
     await settleEntityMentionIndex();
-    return orchestrator.recall(QUERY, "confidence", { mode: "full" });
+    const settled = entityHints(await orchestrator.recall(QUERY, "after-rebuild", { mode: "full" }));
+    assert.equal(next, settled);
+    return next;
   };
-  assert.match(entityHints(await orchestrator.recall(QUERY, "confidence", { mode: "full" })), /strongclaim/);
-  assert.match(entityHints(await record({ mw_success: 0, mw_fail: 6 })), /not reliable enough/);
-  assert.match(entityHints(await record({ mw_success: 9, mw_fail: 6 })), /strongclaim/);
+  assert.match(entityHints(await orchestrator.recall(QUERY, "warm", { mode: "full" })), /strongclaim/);
+  const refuted = await record({ mw_success: 0, mw_fail: 6 });
+  assert.match(refuted, /not reliable enough/);
+  assert.doesNotMatch(refuted, /strongclaim|entityclaim/);
+  assert.match(await record({ mw_success: 9, mw_fail: 6 }), /strongclaim/);
 });
 
 test("with the gate off, recall is unchanged", async () => {
