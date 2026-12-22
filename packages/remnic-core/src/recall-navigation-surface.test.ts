@@ -170,7 +170,8 @@ test("disabled config removes navigation tools from tools/list; default keeps th
   const f = await surfaceFixture();
   try {
     const shortNames = async (service: unknown): Promise<ReadonlySet<string>> => {
-      const server = new EngramMcpServer(service as EngramAccessService, { emitLegacyTools: true });
+      // SAFETY: fixture services implement the members tools/list reads; the unknown param is caller-side.
+      const server = new EngramMcpServer(service as EngramAccessService, { emitLegacyTools: true, toolProfile: "full" });
       const response = (await server.handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" })) as {
         result?: { tools?: Array<{ name: string }> };
       };

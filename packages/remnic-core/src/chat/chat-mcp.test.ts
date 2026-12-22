@@ -53,7 +53,7 @@ test("MCP tools/list: memory_chat absent when chatVisible is false (byte-identic
 
 test("MCP tools/list: memory_chat present when chatVisible is true", async () => {
   const service = makeBaseService();
-  const server = new EngramMcpServer(service, { chatVisible: true });
+  const server = new EngramMcpServer(service, { chatVisible: true, toolProfile: "full" });
   const response = await server.handleRequest(makeListRequest());
   const tools = (response as { result?: { tools?: { name: string }[] } }).result?.tools ?? [];
   const names = tools.map((t) => t.name);

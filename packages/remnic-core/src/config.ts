@@ -4057,8 +4057,7 @@ export function parseConfig(
     // MCP tools/list surface profile (Workbook #204 / #245). Explicit config
     // wins over REMNIC_MCP_TOOL_PROFILE, then ENGRAM_MCP_TOOL_PROFILE; the
     // default is the compact 17-tool core surface. Unknown values fail fast.
-    // SAFETY: cfg values are untyped JSON; resolveMcpToolProfileConfig
-    // normalizes scalars via String() and throws on bad spellings (rule 51).
+    // SAFETY: cfg is untyped JSON; the resolver normalizes scalars via String() and throws on bad spellings.
     mcpToolProfile: resolveMcpToolProfileConfig(
       cfg.mcpToolProfile as McpToolProfileInput,
       rawOperatorConfig,

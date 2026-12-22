@@ -1322,7 +1322,7 @@ function fieldOf(value: unknown, key: string): unknown {
 }
 
 test("MCP tools/list: every tool (including engram.* aliases) declares an outputSchema", async () => {
-  const server = new EngramMcpServer(createFakeService());
+  const server = new EngramMcpServer(createFakeService(), { toolProfile: "full" });
   const resp = await server.handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
   const result = fieldOf(resp, "result");
   const tools = fieldOf(result, "tools");
@@ -1420,7 +1420,7 @@ test("outputSchema: no tool falls through to the generic default (every schema h
   // proving it's a precise registry/pre-existing schema — NOT the generic
   // { type: 'object', additionalProperties: true } fallback. This prevents
   // a newly added tool silently getting a vacuous schema that CI still passes.
-  const server = new EngramMcpServer(createFakeService());
+  const server = new EngramMcpServer(createFakeService(), { toolProfile: "full" });
   await server.handleRequest({
     jsonrpc: "2.0",
     id: 1,
@@ -1453,7 +1453,7 @@ test("outputSchema: no tool falls through to the generic default (every schema h
 // loose typeof check above cannot detect.
 // ---------------------------------------------------------------------------
 test("MCP wearable wrapper schemas require their array result", async () => {
-  const server = new EngramMcpServer(createFakeService());
+  const server = new EngramMcpServer(createFakeService(), { toolProfile: "full" });
   const response = await server.handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
   const tools = fieldOf(fieldOf(response, "result"), "tools") as Array<Record<string, unknown>>;
   const expected: Record<string, string> = {
@@ -1463,12 +1463,21 @@ test("MCP wearable wrapper schemas require their array result", async () => {
     "engram.transcript_memories": "memories",
   };
 
+  const found = new Set<string>();
   for (const tool of tools) {
-    const expectedKey = expected[fieldOf(tool, "name") as string];
+    // SAFETY: tools/list names are server-declared strings; fieldOf only unwraps the envelope.
+    const name = fieldOf(tool, "name") as string;
+    const expectedKey = expected[name];
     if (!expectedKey) continue;
+    found.add(name);
     const schema = fieldOf(tool, "outputSchema");
     assert.deepEqual(fieldOf(schema, "required"), [expectedKey]);
   }
+  assert.deepEqual(
+    [...found].sort(),
+    Object.keys(expected).sort(),
+    "every expected wearable/transcript tool must be listed before checking required fields",
+  );
 });
 
 
