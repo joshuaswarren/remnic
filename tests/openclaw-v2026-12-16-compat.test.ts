@@ -96,7 +96,7 @@ test("OpenClaw 2026.12.16 manifest and hook options accept the adapter's schema 
     const validator = ajv.compile(manifest.configSchema);
     const properties = manifest.configSchema.properties ?? {};
     for (const [key, property] of Object.entries(properties)) {
-      if (property?.default === undefined) continue;
+      if (!(property instanceof Object) || !("default" in property)) continue;
       const { default: value, ...subschema } = property;
       assert.equal(ajv.validate(subschema, value), true, `${manifestPath} default ${key} must satisfy its schema`);
     }
