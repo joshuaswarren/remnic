@@ -35,6 +35,8 @@ import {
   type BufferEntryCounts,
 } from "./buffer-turn-helpers.js";
 import { BufferAdmissionRefusedError, BufferSessionTurnRefusedError, canAdmitNewEntryUnlocked } from "./buffer-admission.js";
+import { BufferPendingSizeRefusedError, DEFAULT_PENDING_CHAR_BUDGET, refuseOverPendingBudget } from "./buffer-pending-budget.js";
+import { summarizeBufferBacklog } from "./buffer-backlog-summary.js";
 import { BufferIngressCounters } from "./buffer-ingress-counters.js";
 import { addTurnsBoundedWithAdmissionKey, type AddTurnsBoundedHost, type BoundedRefusalListener } from "./buffer-add-turns-bounded.js";
 import { refuseOverCapSingle, resolveMaxTurnsPerSession, sessionTurnCapReached } from "./buffer-session-cap.js";
@@ -116,13 +118,16 @@ export class SmartBuffer {
   /** Which sessions' persisted files are stale (per-session incremental saves). */
   private readonly persistence: BufferSessionPersistence;
 
+  private readonly maxPendingChars: number;
+
   constructor(
     private readonly config: PluginConfig,
     private readonly storage: BufferStorage,
     surpriseProbe: BufferSurpriseProbe | null = null,
     /** #3444 test seam: `false` disables the ingress counters; `persistence` injects a test-clocked tracker (#3389). */
-    options: { countIngress?: boolean; persistence?: BufferSessionPersistence } = {},
+    options: { countIngress?: boolean; persistence?: BufferSessionPersistence; maxPendingChars?: number } = {},
   ) {
+    this.maxPendingChars = options.maxPendingChars ?? DEFAULT_PENDING_CHAR_BUDGET;
     this.state = { turns: [], lastExtractionAt: null, extractionCount: 0 };
     this.surpriseProbe = surpriseProbe;
     this.persistence = options.persistence ?? new BufferSessionPersistence();
@@ -209,30 +214,9 @@ export class SmartBuffer {
   /** Snapshot of buffered, not-yet-extracted work across sessions (#2151): session count,
    * pending-turn total, oldest buffered turn. Counts retained (#562) + active turns per entry. */
   async getBufferSnapshot(): Promise<ExtractionBufferSnapshot> {
-    await this.load();
-    let bufferedSessionCount = 0;
-    let pendingTurnCount = 0;
-    let oldestMs = Number.POSITIVE_INFINITY;
-    let oldestTurnTimestamp: string | null = null;
-    const consider = (turns: BufferTurn[] | undefined): void => {
-      if (!Array.isArray(turns) || turns.length === 0) return;
-      bufferedSessionCount += 1;
-      pendingTurnCount += turns.length;
-      const first = turns[0]?.timestamp;
-      const parsed = typeof first === "string" ? Date.parse(first) : Number.NaN;
-      if (Number.isFinite(parsed) && parsed < oldestMs) {
-        oldestMs = parsed;
-        oldestTurnTimestamp = first ?? null;
-      }
-    };
-    const entries = this.state.entries;
-    if (entries) {
-      // Retained turns (deferred #562) are pending too - count with active (oldest-first), like getTurns().
-      for (const entry of Object.values(entries)) consider([...(entry?.retainedTurns ?? []), ...(entry?.turns ?? [])]);
-    } else {
-      consider(this.state.turns);
-    }
-    return { bufferedSessionCount, pendingTurnCount, oldestTurnTimestamp };
+    // Loaded state is read without the mutation lock: `/health` must not queue behind slow saves.
+    if (!this.loaded) await this.load();
+    return summarizeBufferBacklog(this.state);
   }
 
   /**
@@ -498,6 +482,7 @@ export class SmartBuffer {
     const mutation = await this.enqueueMutation(async () => {
       await this.loadUnlocked();
       if (refuseOverCapSingle(this.peekEntry(bufferKey), resolveMaxTurnsPerSession(this.config.bufferMaxTurnsPerSession), bufferKey)) return this.ingress.refuseOne(turn);
+      if (refuseOverPendingBudget(this.state, [turn], this.maxPendingChars)) return this.ingress.refuseOne(turn);
       if (this.peekEntry(bufferKey) === null) {
         this.makeRoomForEntryUnlocked();
         if (Object.keys(this.state.entries ?? {}).length >= this.maxSessionEntries) {
@@ -524,6 +509,9 @@ export class SmartBuffer {
       },
       get maxSessionEntries() {
         return self.maxSessionEntries;
+      },
+      get maxPendingChars() {
+        return self.maxPendingChars;
       },
       get state() {
         return self.state;
@@ -580,6 +568,7 @@ export class SmartBuffer {
       }
       const maxTurns = resolveMaxTurnsPerSession(this.config.bufferMaxTurnsPerSession);
       if (sessionTurnCapReached(this.peekEntry(bufferKey), 1, maxTurns)) throw this.ingress.refuseThrow(turn, new BufferSessionTurnRefusedError(bufferKey, maxTurns));
+      if (refuseOverPendingBudget(this.state, [turn], this.maxPendingChars)) throw this.ingress.refuseThrow(turn, new BufferPendingSizeRefusedError(bufferKey, this.maxPendingChars));
       return this.recordTurnUnlocked(bufferKey, turn);
     });
     return this.completeAddTurnOutcome(bufferKey, turn, mutation);

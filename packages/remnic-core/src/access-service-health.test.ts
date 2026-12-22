@@ -868,3 +868,35 @@ test("health reports claim totals without degrading while the oldest claimed tur
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("repeat health calls answer from cache without probing QMD again", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-health-swr-"));
+  try {
+    let probes = 0;
+    let hang = false;
+    const qmd = makeQmd({
+      probe: async () => {
+        probes += 1;
+        return hang ? new Promise<boolean>(() => {}) : true;
+      },
+      isAvailable: () => true,
+    });
+    const host: Orchestrator = Object.assign(Object.create(null), {
+      config: parseConfig({ memoryDir, searchBackend: "qmd", qmdEnabled: true }),
+      qmd,
+      async getStorage() {
+        return { dir: memoryDir };
+      },
+    });
+    const service = new EngramAccessService(host);
+
+    const first = await service.health();
+    hang = true;
+    const second = await service.health();
+
+    assert.equal(probes, 1);
+    assert.deepEqual(second.qmd, first.qmd);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
