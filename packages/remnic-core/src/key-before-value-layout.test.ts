@@ -64,8 +64,8 @@ test("lint flags a value that stands without its key", () => {
   const split = ["- 048291", "- agent-7"];
   const splitViolations = lintKeyBeforeValueLayout(split, entries);
   assert.deepEqual(splitViolations.map(({ kind, lineIndex, line }) => ({ kind, lineIndex, line })), [
-    { kind: "missing-value", lineIndex: 1, line: "- agent-7" },
     { kind: "missing-key", lineIndex: 0, line: "- 048291" },
+    { kind: "missing-value", lineIndex: 1, line: "- agent-7" },
   ]);
 });
 
@@ -101,6 +101,18 @@ test("lint ignores the structural bullet when a value is a hyphen", () => {
 test("render and lint reject embedded line breaks", () => {
   assert.throws(() => renderKeyBeforeValueLine({ key: "region", value: "blue\nnorth" }), /single-line/);
   assert.throws(() => lintKeyBeforeValueLayout([], [{ key: "region", value: "blue\r\nnorth" }]), /single-line/);
+});
+
+test("lint checks every matching occurrence, including after a valid line", () => {
+  const violations = lintKeyBeforeValueLayout(
+    ["- region: blue", "- blue is region", "- region", "- blue"],
+    [{ key: "region", value: "blue" }],
+  );
+  assert.deepEqual(violations.map(({ kind, lineIndex }) => ({ kind, lineIndex })), [
+    { kind: "value-before-key", lineIndex: 1 },
+    { kind: "missing-value", lineIndex: 2 },
+    { kind: "missing-key", lineIndex: 3 },
+  ]);
 });
 
 test("lint rejects entries whose key and value overlap as substrings", () => {

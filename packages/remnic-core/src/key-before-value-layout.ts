@@ -147,78 +147,24 @@ export function lintKeyBeforeValueLayout(
   const checked = validateEntries(entries);
   const violations: KeyBeforeValueViolation[] = [];
   for (const entry of checked) {
-    let sawKeyOnly: { index: number; line: string } | undefined;
-    let sawValueOnly: { index: number; line: string } | undefined;
-    let judged = false;
+    let found = false;
     for (const [index, line] of lines.entries()) {
       const content = line.startsWith(KBV_LINE_PREFIX) ? line.slice(KBV_LINE_PREFIX.length) : line;
       const ki = content.indexOf(entry.key);
       const vi = content.indexOf(entry.value);
+      if (ki < 0 && vi < 0) continue;
+      found = true;
+      let kind: KeyBeforeValueViolationKind;
       if (ki >= 0 && vi >= 0) {
-        if (vi < ki) {
-          violations.push({
-            kind: "value-before-key",
-            key: entry.key,
-            value: entry.value,
-            entryId: entry.id,
-            lineIndex: index,
-            line,
-          });
-        }
-        judged = true;
-        break;
+        if (vi >= ki) continue;
+        kind = "value-before-key";
+      } else {
+        kind = ki >= 0 ? "missing-value" : "missing-key";
       }
-      if (ki >= 0 && sawKeyOnly === undefined) sawKeyOnly = { index, line };
-      if (vi >= 0 && sawValueOnly === undefined) sawValueOnly = { index, line };
+      violations.push({ kind, key: entry.key, value: entry.value, entryId: entry.id, lineIndex: index, line });
     }
-    if (judged) continue;
-    if (sawValueOnly !== undefined && sawKeyOnly === undefined) {
-      violations.push({
-        kind: "missing-key",
-        key: entry.key,
-        value: entry.value,
-        entryId: entry.id,
-        lineIndex: sawValueOnly.index,
-        line: sawValueOnly.line,
-      });
-    } else if (sawKeyOnly !== undefined && sawValueOnly === undefined) {
-      violations.push({
-        kind: "missing-value",
-        key: entry.key,
-        value: entry.value,
-        entryId: entry.id,
-        lineIndex: sawKeyOnly.index,
-        line: sawKeyOnly.line,
-      });
-    } else if (sawKeyOnly === undefined && sawValueOnly === undefined) {
-      violations.push({
-        kind: "absent",
-        key: entry.key,
-        value: entry.value,
-        entryId: entry.id,
-        lineIndex: -1,
-      });
-    } else if (sawKeyOnly !== undefined && sawValueOnly !== undefined) {
-      // Key and value appear on different lines: the fact is split across
-      // the surface, which neither order can satisfy — flag both halves.
-      violations.push(
-        {
-          kind: "missing-value",
-          key: entry.key,
-          value: entry.value,
-          entryId: entry.id,
-          lineIndex: sawKeyOnly.index,
-          line: sawKeyOnly.line,
-        },
-        {
-          kind: "missing-key",
-          key: entry.key,
-          value: entry.value,
-          entryId: entry.id,
-          lineIndex: sawValueOnly.index,
-          line: sawValueOnly.line,
-        }
-      );
+    if (!found) {
+      violations.push({ kind: "absent", key: entry.key, value: entry.value, entryId: entry.id, lineIndex: -1 });
     }
   }
   return violations;
