@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { parseConfig } from "@remnic/core/config";
 import { calibratedConfidence } from "@remnic/core/memory-worth";
+import { entityMentionEpoch } from "../packages/remnic-core/src/entity-mention-epoch.js";
 import { settleEntityMentionIndex } from "../packages/remnic-core/src/entity-mention-index-cache.js";
 
 // Read once at module load: a generous local budget keeps a loaded runner from aborting the read.
@@ -116,6 +117,16 @@ test("an abstained entity shows no native answer, and abstention never contradic
   // The check bites: the same entity without abstention does render the native text.
   const reliable = await recallWith([STRONG], { gate: true, nativeDoc });
   assert.match(entityHints(reliable), /nativeclaim/);
+});
+
+test("only crossing the reliability line moves the entity mention epoch", () => {
+  const base = { entityRef: "project-orion", origin: "extraction", confidence: 0.9 };
+  // Same tier (implied, 0.9 -> 0.825): outcome bookkeeping must not force a mention rescan.
+  assert.equal(entityMentionEpoch.neutral(base, { ...base, mw_success: 1, mw_fail: 1 }), true);
+  // implied -> speculative (0.225), and back up again.
+  assert.equal(entityMentionEpoch.neutral(base, { ...base, mw_success: 0, mw_fail: 6 }), false);
+  assert.equal(entityMentionEpoch.neutral({ ...base, confidence: 0.2 }, { ...base, confidence: 0.2, mw_success: 6 }), false);
+  assert.equal(entityMentionEpoch.neutral(base, { ...base, confidence: 0.3 }), false);
 });
 
 test("the next recall after an outcome write judges the entity on that outcome", async () => {

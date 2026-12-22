@@ -48,11 +48,6 @@ test("an entity with no linked memories is left alone", () => {
   assert.deepEqual(withReliableClaims(native), { entry: native, abstained: false });
 });
 
-test("the mention epoch moves only when a linked memory crosses the reliability line", () => {
-  const linked = { entityRef: "project-orion", confidence: 0.9 };
-  // 0.9 stated: one failure gives 0.6 (still reliable), four give 0.3.
-  assert.equal(entityMentionEpoch.neutral(linked, { ...linked, mw_fail: 1 }), true);
-  assert.equal(entityMentionEpoch.neutral(linked, { ...linked, mw_fail: 4 }), false);
-  assert.equal(entityMentionEpoch.neutral({ ...linked, mw_fail: 4 }, linked), false);
-  assert.equal(entityMentionEpoch.neutral({ confidence: 0.9 }, { confidence: 0.1 }), true, "not linked to an entity");
+test("confidence of a memory not linked to an entity never moves the mention epoch", () => {
+  assert.equal(entityMentionEpoch.neutral({ confidence: 0.9 }, { confidence: 0.1 }), true);
 });
