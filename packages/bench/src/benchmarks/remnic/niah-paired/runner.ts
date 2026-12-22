@@ -14,6 +14,7 @@
 
 import { randomUUID } from "node:crypto";
 
+import type { BenchMemoryAdapter } from "../../../adapters/types.js";
 import { BenchmarkRunBlockReason, BenchmarkRunBlockedError } from "../../../benchmark-run-blocked-error.js";
 import { getGitSha, getRemnicVersion } from "../../../reporter.js";
 import { aggregateTaskScores } from "../../../scorer.js";
@@ -52,8 +53,8 @@ function pointAggregate(value: number) {
 }
 
 function selectGrid(mode: "quick" | "full", limit: number | undefined, seed: number): NiahGridRow[] {
-  const shape = mode === "quick" ? QUICK_GRID : FULL_GRID;
-  const rows = buildNiahGrid({ ...shape, seed });
+  const grid = mode === "quick" ? QUICK_GRID : FULL_GRID;
+  const rows = buildNiahGrid({ ...grid, seed });
   if (limit === undefined) return rows;
   if (!Number.isInteger(limit) || limit <= 0) {
     throw new Error("niah-paired limit must be a positive integer");
@@ -64,7 +65,11 @@ function selectGrid(mode: "quick" | "full", limit: number | undefined, seed: num
   return rows.slice(0, limit);
 }
 
-export async function runNiahPairedBenchmark(options: ResolvedRunBenchmarkOptions): Promise<BenchmarkResult> {
+export type NiahPairedRunOptions = Omit<ResolvedRunBenchmarkOptions, "system"> & {
+  system?: Pick<BenchMemoryAdapter, "responder">;
+};
+
+export async function runNiahPairedBenchmark(options: NiahPairedRunOptions): Promise<BenchmarkResult> {
   const responder = options.system?.responder;
   if (responder === undefined) {
     throw new BenchmarkRunBlockedError(
@@ -89,9 +94,12 @@ export async function runNiahPairedBenchmark(options: ResolvedRunBenchmarkOption
     const correct = scoreNiahResponse(response.text, row.value);
     scored.push({ caseId: row.caseId, ordering: row.ordering, correct });
 
-    const scores: Record<string, number> = { correct: correct ? 1 : 0 };
-    if (row.ordering === "forward") scores.forward_correct = correct ? 1 : 0;
-    else scores.reversed_correct = correct ? 1 : 0;
+    const scores = {
+      correct: correct ? 1 : 0,
+      ...(row.ordering === "forward"
+        ? { forward_correct: correct ? 1 : 0 }
+        : { reversed_correct: correct ? 1 : 0 }),
+    };
 
     const task: TaskResult = {
       taskId: `${row.caseId}:${row.ordering}`,

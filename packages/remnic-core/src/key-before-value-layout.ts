@@ -25,6 +25,9 @@
  * Pure: no I/O, inputs never mutated.
  */
 
+import { Type } from "@sinclair/typebox";
+import { Value } from "@sinclair/typebox/value";
+
 export const KBV_LINE_PREFIX = "- ";
 
 export interface KeyBeforeValueEntry {
@@ -69,10 +72,12 @@ export function renderKeyBeforeValueLine(entry: { key: string; value: string }):
   return `${KBV_LINE_PREFIX}${entry.key}: ${entry.value}`;
 }
 
+const EntrySchema = Type.Object({ id: Type.Optional(Type.String()), key: Type.String(), value: Type.String() });
+
 function validateEntries(entries: readonly KeyBeforeValueEntry[]): KeyBeforeValueEntry[] {
   const out: KeyBeforeValueEntry[] = [];
   for (const [i, entry] of entries.entries()) {
-    if (typeof entry !== "object" || entry === null) {
+    if (!Value.Check(EntrySchema, entry)) {
       throw new KeyBeforeValueLayoutError([
         {
           kind: "absent",
@@ -84,8 +89,8 @@ function validateEntries(entries: readonly KeyBeforeValueEntry[]): KeyBeforeValu
         },
       ]);
     }
-    const key = typeof entry.key === "string" ? entry.key.trim() : "";
-    const value = typeof entry.value === "string" ? entry.value.trim() : "";
+    const key = entry.key.trim();
+    const value = entry.value.trim();
     if (key.length === 0 || value.length === 0) {
       throw new KeyBeforeValueLayoutError([
         {

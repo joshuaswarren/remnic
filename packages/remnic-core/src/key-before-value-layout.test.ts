@@ -92,6 +92,6 @@ test("error enumerates every violation and carries them for the host log", () =>
 test("lint rejects entries whose key and value overlap as substrings", () => {
   assert.throws(
     () => lintKeyBeforeValueLayout(["- a: ab"], [{ key: "a", value: "ab" }]),
-    (err: unknown) => err instanceof KeyBeforeValueLayoutError && /must not contain each other/.test(err.message)
+    (error) => error instanceof KeyBeforeValueLayoutError && /must not contain each other/.test(error.message)
   );
 });

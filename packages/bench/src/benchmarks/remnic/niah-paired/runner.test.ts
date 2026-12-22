@@ -21,7 +21,7 @@ import {
   scoreNiahResponse,
   summarizeNiahPairs,
 } from "./fixture.js";
-import { niahPairedDefinition, runNiahPairedBenchmark } from "./runner.js";
+import { niahPairedDefinition, runNiahPairedBenchmark, type NiahPairedRunOptions } from "./runner.js";
 
 function responder(answer: (question: string, doc: string) => string): BenchResponder {
   return {
@@ -37,13 +37,13 @@ function responder(answer: (question: string, doc: string) => string): BenchResp
   };
 }
 
-function optionsFor(responder_: BenchResponder | undefined) {
+function optionsFor(responder_: BenchResponder | undefined): NiahPairedRunOptions {
   return {
     benchmark: niahPairedDefinition,
     mode: "quick",
     adapterMode: "direct",
     system: responder_ === undefined ? {} : { responder: responder_ },
-  } as unknown as Parameters<typeof runNiahPairedBenchmark>[0];
+  };
 }
 
 test("fixture: reversed needle puts the value before its key", () => {
@@ -93,20 +93,21 @@ test("scorer: exact-token match", () => {
 test("fixture: needleLine renders both clause orders", () => {
   assert.equal(needleLine("agent-X", "123456", "forward"), "- The verification code for agent-X is 123456.");
   assert.equal(needleLine("agent-X", "123456", "reversed"), "- 123456 is the verification code for agent-X.");
+  // SAFETY: Deliberately invalid host input exercises the runtime ordering guard.
   assert.throws(() => needleLine("k", "v", "sideways" as never), /unknown ordering/);
 });
 
 test("summarizeNiahPairs: pair counts, accuracy, and the reversal gap", () => {
   const rows = [
-    { caseId: "a", ordering: "forward" as const, correct: true },
-    { caseId: "a", ordering: "reversed" as const, correct: false },
-    { caseId: "b", ordering: "forward" as const, correct: false },
-    { caseId: "b", ordering: "reversed" as const, correct: true },
-    { caseId: "c", ordering: "forward" as const, correct: false },
-    { caseId: "c", ordering: "reversed" as const, correct: false },
-    { caseId: "d", ordering: "forward" as const, correct: true },
-    { caseId: "d", ordering: "reversed" as const, correct: true },
-  ];
+    { caseId: "a", ordering: "forward", correct: true },
+    { caseId: "a", ordering: "reversed", correct: false },
+    { caseId: "b", ordering: "forward", correct: false },
+    { caseId: "b", ordering: "reversed", correct: true },
+    { caseId: "c", ordering: "forward", correct: false },
+    { caseId: "c", ordering: "reversed", correct: false },
+    { caseId: "d", ordering: "forward", correct: true },
+    { caseId: "d", ordering: "reversed", correct: true },
+  ] satisfies Parameters<typeof summarizeNiahPairs>[0];
   const s = summarizeNiahPairs(rows);
   assert.equal(s.pairs, 4);
   assert.equal(s.bothCorrect, 1);
@@ -122,7 +123,7 @@ test("summarizeNiahPairs: pair counts, accuracy, and the reversal gap", () => {
 test("runner: infrastructure-blocked without a responder", async () => {
   await assert.rejects(
     runNiahPairedBenchmark(optionsFor(undefined)),
-    (err: unknown) => err instanceof BenchmarkRunBlockedError
+    (error) => error instanceof BenchmarkRunBlockedError
   );
 });
 

@@ -184,7 +184,7 @@ export function summarizeNiahPairs(
   rows: ReadonlyArray<{ caseId: string; ordering: NiahOrdering; correct: boolean }>
 ): NiahPairSummary {
   const perCase = new Map<string, { forward: boolean; reversed: boolean }>();
-  const totals: Record<NiahOrdering, { n: number; ok: number }> = {
+  const totals = {
     forward: { n: 0, ok: 0 },
     reversed: { n: 0, ok: 0 },
   };
@@ -205,7 +205,7 @@ export function summarizeNiahPairs(
     else if (c.reversed) reversedOnly += 1;
     else neither += 1;
   }
-  const accuracy: Record<NiahOrdering, number> = {
+  const accuracy = {
     forward: totals.forward.n === 0 ? 0 : totals.forward.ok / totals.forward.n,
     reversed: totals.reversed.n === 0 ? 0 : totals.reversed.ok / totals.reversed.n,
   };
