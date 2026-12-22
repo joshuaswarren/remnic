@@ -183,6 +183,8 @@ export const recallRequestSchema = z.object({
    * effect, so this can never perturb ordinary recalls.
    */
   stateView: z.boolean().optional(),
+  /** Per-call QCQ framing opt-in (Workbooks #273): query before and after the recalled context. */
+  qcq: z.boolean().optional(),
   /** QMD search options for this recall only (`query` tool path). */
   searchOptions: recallQmdSearchOptionsSchema.optional(),
   /**

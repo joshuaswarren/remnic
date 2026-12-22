@@ -14,12 +14,12 @@
  * or deleted here; markers live on fresh in-flight copies only.
  */
 
-import { extractionScopeGroupKey } from "../buffer-turn-helpers.js";
+import { extractionScopeGroupKey, isAbortedAsrTurn } from "../buffer-turn-helpers.js";
 import type { BufferTurn } from "../types.js";
 
 /** The duplicate structure of one window, keyed by input position. */
 export interface CollapsedDuplicates {
-  /** First occurrence of each role+content key per scope, in input order. */
+  /** The winning turn of each role+content key per scope, in input order. */
   readonly representatives: readonly BufferTurn[];
   /** Input position of `representatives[i]` — chunk slices map back through these. */
   readonly representativePositions: readonly number[];
@@ -41,20 +41,38 @@ export interface CollapsedDuplicates {
  */
 export function collapseExactDuplicateTurns(turns: readonly BufferTurn[]): CollapsedDuplicates {
   const firstByKey = new Map<string, number>();
-  const representatives: BufferTurn[] = [];
-  const representativePositions: number[] = [];
   const duplicateFlags: boolean[] = new Array<boolean>(turns.length).fill(false);
   let duplicateCount = 0;
   for (const [position, turn] of turns.entries()) {
     const key = `${extractionScopeGroupKey(turn)}\u0000${turn.role}\u0000${turn.content}`;
-    if (firstByKey.has(key)) {
-      duplicateFlags[position] = true;
+    const existingPosition = firstByKey.get(key);
+    if (existingPosition === undefined) {
+      firstByKey.set(key, position);
+      continue;
+    }
+    const existing = turns[existingPosition]!;
+    if (!isAbortedAsrTurn(turn) && isAbortedAsrTurn(existing)) {
+      // An aborted hypothesis must never represent a committed duplicate: the committed
+      // turn becomes the representative, the aborted one rides as the marked copy so
+      // clearing still accounts for both identities.
+      duplicateFlags[existingPosition] = true;
+      firstByKey.set(key, position);
       duplicateCount += 1;
       continue;
     }
-    firstByKey.set(key, position);
-    representatives.push(turn);
-    representativePositions.push(position);
+    duplicateFlags[position] = true;
+    duplicateCount += 1;
+  }
+  // One pass over the unmarked positions, so a promotion that moves a group forward can
+  // never leave representativePositions out of order — the drain reads them as ascending
+  // chunk boundaries.
+  const representatives: BufferTurn[] = [];
+  const representativePositions: number[] = [];
+  for (const [position, turn] of turns.entries()) {
+    if (duplicateFlags[position] !== true) {
+      representatives.push(turn);
+      representativePositions.push(position);
+    }
   }
   return { representatives, representativePositions, duplicateFlags, duplicateCount };
 }
