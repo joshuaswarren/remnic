@@ -11,6 +11,7 @@ import test from "node:test";
 
 import { parseConfig } from "@remnic/core/config";
 import { Orchestrator } from "@remnic/core/orchestrator";
+import type { PluginConfig } from "@remnic/core/types";
 
 /** One fact replaced twice; each epoch ends exactly where the next begins. */
 const TIMELINE = [
@@ -35,9 +36,9 @@ const UNDATED = ["entityfuture", "profilefuture", "questionfuture", "artifactfut
 
 const QUERY = "Where is Project Orion based?";
 
-async function seed() {
+async function makeOrchestrator(overrides: Partial<PluginConfig>) {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-asof-leak-"));
-  const orchestrator = new Orchestrator(
+  return new Orchestrator(
     parseConfig({
       openaiApiKey: "sk-test",
       memoryDir,
@@ -49,11 +50,17 @@ async function seed() {
       initGateTimeoutMs: 1_000,
       temporalSupersessionEnabled: true,
       temporalSupersessionIncludeInRecall: false,
-      verbatimArtifactsEnabled: true,
-      entityRetrievalEnabled: true,
-      injectQuestions: true,
+      ...overrides,
     }),
   );
+}
+
+async function seed() {
+  const orchestrator = await makeOrchestrator({
+    verbatimArtifactsEnabled: true,
+    entityRetrievalEnabled: true,
+    injectQuestions: true,
+  });
   const { storage } = orchestrator;
   for (const epoch of TIMELINE) {
     const { id } = await storage.writeMemory("fact", `Project Orion is based at ${epoch.marker}.`, {
@@ -101,4 +108,54 @@ test("asOf eval control: unpinned recall does show the undated surfaces", async 
   const context = await orchestrator.recall(QUERY, "asof-control", { mode: "full" });
   assert.ok(context.includes("cairosite"), context);
   for (const marker of UNDATED) assert.ok(context.includes(marker), `${marker} missing\n${context}`);
+});
+
+test("asOf eval: entity reconstruction does not expand a present-day entity file", async () => {
+  const orchestrator = await makeOrchestrator({
+    qmdEnabled: true,
+    memoryReconstructionEnabled: true,
+    entityRetrievalEnabled: false,
+    knowledgeIndexEnabled: false,
+  });
+  const { storage } = orchestrator;
+  const entityId = await storage.writeEntity("Project Orion", "project", ["Project Orion is based at entityfuture."]);
+  const { id } = await storage.writeMemory("fact", `The ${entityId} team is based at austinsite.`);
+  const memory = (await storage.readAllMemories()).find((m) => m.frontmatter.id === id);
+  assert.ok(memory);
+  await storage.writeMemoryFrontmatter(memory, { valid_at: TIMELINE[0].from });
+  const hits = [{ docid: id, path: memory.path, snippet: memory.content, score: 0.9 }];
+  Object.assign(orchestrator, {
+    qmd: { isAvailable: () => true, hybridSearch: async () => hits, search: async () => hits },
+  });
+
+  const current = await orchestrator.recall(QUERY, "reconstruct-now", { mode: "full" });
+  assert.match(current, /austinsite[\s\S]*\[Entity: /);
+  const pinned = await orchestrator.recall(QUERY, "reconstruct-pinned", { mode: "full", asOf: TIMELINE[1].from });
+  assert.match(pinned, /austinsite/);
+  assert.doesNotMatch(pinned, /\[Entity: /);
+});
+
+test("asOf eval: event order does not fall back to undated conversation turns", async () => {
+  const orchestrator = await makeOrchestrator({ eventOrderRecallEnabled: true, lcmEnabled: true });
+  const turns = [
+    { turn_index: 10, role: "user", content: "My cooking journey started with Turkish cuisine and knife techniques." },
+    { turn_index: 20, role: "user", content: "My cooking journey then moved on to turnfuture and spice blend mastery." },
+  ];
+  Object.assign(orchestrator, {
+    lcmEngine: {
+      enabled: true,
+      searchContextFull: async () => turns.map((turn, id) => ({ id, session_id: "cooking", score: 100 - id, ...turn })),
+      expandContext: async () => turns,
+      getStats: async () => ({ totalMessages: turns.length, maxTurnIndex: 20 }),
+      searchStructuredParts: async () => [],
+      formatStructuredRecall: () => "",
+      assembleRecall: async () => "",
+    },
+  });
+  const query = "Can you walk me through in chronological order how my cooking journey has progressed?";
+
+  const current = await orchestrator.recall(query, "cooking", { mode: "full" });
+  assert.match(current, /## Chronological event evidence[\s\S]*turnfuture/);
+  const pinned = await orchestrator.recall(query, "cooking", { mode: "full", asOf: TIMELINE[1].from });
+  assert.doesNotMatch(pinned, /turnfuture/);
 });
