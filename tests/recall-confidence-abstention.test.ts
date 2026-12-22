@@ -1,30 +1,47 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import { parseConfig } from "@remnic/core/config";
 import { calibratedConfidence } from "@remnic/core/memory-worth";
-import { Orchestrator } from "@remnic/core/orchestrator";
+import { settleEntityMentionIndex } from "../packages/remnic-core/src/entity-mention-index-cache.js";
+
+// Read once at module load: a generous local budget keeps a loaded runner from aborting the read.
+process.env.REMNIC_RECALL_LOCAL_READ_MS = "60000";
+const { Orchestrator } = await import("@remnic/core/orchestrator");
 
 const ABSTENTION = /none is reliable enough/i;
 
 type Claim = { text: string; confidence: number; mw_success?: number; mw_fail?: number };
+type RecallOptions = { gate: boolean; interactive?: boolean; nativeDoc?: string };
 
-async function recallWith(claims: Claim[], options: { gate: boolean; interactive?: boolean }) {
+async function seed(claims: Claim[], options: RecallOptions) {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-confidence-"));
+  const workspaceDir = path.join(memoryDir, "workspace");
+  await mkdir(workspaceDir, { recursive: true });
+  if (options.nativeDoc) await writeFile(path.join(workspaceDir, "IDENTITY.md"), options.nativeDoc);
   const orchestrator = new Orchestrator(
     parseConfig({
       openaiApiKey: "sk-test",
       memoryDir,
-      workspaceDir: path.join(memoryDir, "workspace"),
+      workspaceDir,
       qmdEnabled: false,
       embeddingFallbackEnabled: false,
       chunkingEnabled: false,
       initGateTimeoutMs: 1_000,
       entityRetrievalEnabled: true,
       knowledgeIndexEnabled: false,
+      nativeKnowledge: {
+        enabled: options.nativeDoc !== undefined,
+        includeFiles: ["IDENTITY.md"],
+        maxChunkChars: 400,
+        maxResults: 5,
+        maxChars: 1600,
+        stateDir: "state/native-knowledge",
+        obsidianVaults: [],
+      },
       recallConfidenceGateEnabled: options.gate,
       // Keep the separate search-score check out of the way.
       recallConfidenceGateThreshold: 0,
@@ -38,9 +55,20 @@ async function recallWith(claims: Claim[], options: { gate: boolean; interactive
     assert.ok(memory);
     await storage.writeMemoryFrontmatter(memory, outcomes);
   }
-  return orchestrator.recall("What does Project Orion ship?", "confidence", {
+  return orchestrator;
+}
+
+const QUERY = "What does Project Orion ship?";
+
+async function recallWith(claims: Claim[], options: RecallOptions) {
+  const orchestrator = await seed(claims, options);
+  return orchestrator.recall(QUERY, "confidence", {
     ...(options.interactive ? { interactiveRecall: true } : { mode: "full" as const }),
   });
+}
+
+function entityHints(context: string): string {
+  return context.split("\n\n---\n\n").find((section) => section.startsWith("## entity_answer_hints")) ?? "";
 }
 
 const WEAK: Claim = { text: "Project Orion ships weakclaim.", confidence: 0.2 };
@@ -73,6 +101,39 @@ for (const interactive of [false, true]) {
     assert.doesNotMatch(context, /weakclaim|refutedclaim|entityclaim/);
   });
 }
+
+test("an abstained entity shows no native answer, and abstention never contradicts other context", async () => {
+  const nativeDoc = "# Project Orion\n\nProject Orion ships nativeclaim.\n";
+  const abstained = await recallWith([WEAK, REFUTED], { gate: true, nativeDoc });
+  assert.match(entityHints(abstained), /not reliable enough/);
+  assert.doesNotMatch(entityHints(abstained), /likely answer|nativeclaim/);
+  // The document still reaches the model through its own section, so every
+  // instruction to say "unknown" must yield to it.
+  assert.match(abstained, /nativeclaim/);
+  assert.equal(abstained.match(/say the answer is unknown/gi)?.length, 2);
+  assert.equal(abstained.match(/Unless other context here answers the question, say the answer is unknown/g)?.length, 2);
+
+  // The check bites: the same entity without abstention does render the native text.
+  const reliable = await recallWith([STRONG], { gate: true, nativeDoc });
+  assert.match(entityHints(reliable), /nativeclaim/);
+});
+
+test("outcomes recorded after the entity index was built change the entity's abstention", async () => {
+  const orchestrator = await seed([STRONG], { gate: true });
+  const { storage } = orchestrator;
+  const record = async (outcomes: { mw_success: number; mw_fail: number }) => {
+    const memory = (await storage.readAllMemories()).find((m) => m.content.includes("strongclaim"));
+    assert.ok(memory);
+    await storage.writeMemoryFrontmatter(memory, outcomes);
+    // The first recall after a change serves the previous index and refreshes it in the background.
+    await orchestrator.recall(QUERY, "confidence", { mode: "full" });
+    await settleEntityMentionIndex();
+    return orchestrator.recall(QUERY, "confidence", { mode: "full" });
+  };
+  assert.match(entityHints(await orchestrator.recall(QUERY, "confidence", { mode: "full" })), /strongclaim/);
+  assert.match(entityHints(await record({ mw_success: 0, mw_fail: 6 })), /not reliable enough/);
+  assert.match(entityHints(await record({ mw_success: 9, mw_fail: 6 })), /strongclaim/);
+});
 
 test("with the gate off, recall is unchanged", async () => {
   const context = await recallWith([WEAK, REFUTED], { gate: false });

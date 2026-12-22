@@ -33,6 +33,8 @@
  *   - Benchmark & default-flip (PR 5).
  */
 
+import { confidenceTier } from "./types.js";
+
 /**
  * Input to `computeMemoryWorth`.
  *
@@ -121,6 +123,11 @@ export function calibratedConfidence(
   const success = fm.mw_success ?? 0;
   const fail = fm.mw_fail ?? 0;
   return (2 * prior + success) / (2 + success + fail);
+}
+
+/** True below the 0.4 `speculative` tier line. No confidence is not low confidence. */
+export function isUnreliable(confidence: number | undefined): boolean {
+  return confidence !== undefined && confidenceTier(confidence) === "speculative";
 }
 
 /**

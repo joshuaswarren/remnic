@@ -102,6 +102,9 @@ export function expectedCalibrationError(
   binCount = 10,
 ): number {
   if (samples.length === 0) throw new RangeError("expectedCalibrationError needs at least one sample");
+  if (!Number.isInteger(binCount) || binCount < 1) {
+    throw new RangeError(`binCount must be a positive integer (got ${binCount})`);
+  }
   // Signed gap per bin; weighting by sample share cancels the per-bin mean.
   const gaps = new Array<number>(binCount).fill(0);
   for (const { confidence, correct } of samples) {

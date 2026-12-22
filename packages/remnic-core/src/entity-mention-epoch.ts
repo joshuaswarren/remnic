@@ -2,14 +2,17 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { appendFileSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 
+import { calibratedConfidence, isUnreliable } from "./memory-worth.js";
+
 /**
  * Entity-mention freshness, separate from the hot-memories corpus sentinel.
  *
  * Every memory write bumps the corpus version so the hot cache stays coherent.
  * The entity mention index does not depend on heat, decay, lifecycle, or
  * lastValidatedAt, so those rewrites must not force a fact-file rescan.
- * Content, entityRef, and origin changes bump this epoch. Metadata-only
- * frontmatter rewrites run inside `hold()` and leave it alone.
+ * Content, entityRef, and origin changes bump this epoch, and so does a linked
+ * memory becoming reliable or unreliable. Other metadata-only frontmatter
+ * rewrites run inside `hold()` and leave it alone.
  *
  * The on-disk sentinel is the byte size of `state/.entity-mention-epoch.log`
  * (same pattern as the other version logs). A failed append adds one to an
@@ -25,6 +28,9 @@ let onReset: (() => void) | null = null;
 type MentionFrontmatter = {
   entityRef?: unknown;
   origin?: unknown;
+  confidence?: number;
+  mw_success?: number;
+  mw_fail?: number;
 };
 
 function epochFile(dir: string): string {
@@ -102,10 +108,18 @@ function reset(): void {
   onReset?.();
 }
 
+function unreliable(fm: MentionFrontmatter): boolean {
+  return isUnreliable(calibratedConfidence({ ...fm, confidence: fm.confidence ?? Number.NaN }));
+}
+
 function neutral(before: MentionFrontmatter, after: MentionFrontmatter): boolean {
+  const entityRef = mentionField(after.entityRef);
   return (
-    mentionField(before.entityRef) === mentionField(after.entityRef) &&
-    mentionField(before.origin) === mentionField(after.origin)
+    mentionField(before.entityRef) === entityRef &&
+    mentionField(before.origin) === mentionField(after.origin) &&
+    // Outcomes arrive often and a bump costs a rescan, so only a linked memory
+    // that crosses the reliability line counts as a change.
+    (entityRef === undefined || unreliable(before) === unreliable(after))
   );
 }
 

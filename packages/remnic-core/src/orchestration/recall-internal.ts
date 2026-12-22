@@ -68,6 +68,7 @@ import { buildTargetedFactRecallSection, shouldRecallTargetedFactEvidence } from
 import { queryTemporalTimelineAsync } from "../temporal-index.js";
 import { type TrustStageResultItem, projectTrustForXray } from "../trust-score-stage.js";
 import { createdAfterRewindAnchor, dropSectionsUncheckedForAsOf, isValidAsOf, rewindAnchorMs } from "../temporal-validity.js";
+import { isUnreliable } from "../memory-worth.js";
 import { buildTemporalTimelineRecallSection, type TemporalTimelineRecallItem } from "../temporal-timeline-recall.js";
 import { searchTrustZoneRecords } from "../trust-zones.js";
 import type { IdentityInjectionMode, MemoryFile, QmdSearchResult, RecallPlanMode } from "../types.js";
@@ -2260,8 +2261,8 @@ export class RecallInternalCoordinator {
 
     const transcriptPromise = (async (): Promise<string | null> => {
       const t0 = Date.now();
-      if (
-        !resolvePresentationCapabilities(this.deps.config).transcript ||
+      if ( // Under a pin the section is dropped, so do not consume the checkpoint for it.
+        asOfMs !== undefined || !resolvePresentationCapabilities(this.deps.config).transcript ||
         !this.deps.isRecallSectionEnabled("transcript", true)
       ) {
         recordRecallSectionMetric({
@@ -2364,7 +2365,7 @@ export class RecallInternalCoordinator {
         this.deps._recallWorkspaceOverrides.get(effectiveSessionKey);
       this.deps._recallWorkspaceOverrides.delete(effectiveSessionKey);
 
-      if (!resolveRecallAuxiliaryCapabilities(this.deps.config).compactionReset) return null;
+      if (asOfMs !== undefined || !resolveRecallAuxiliaryCapabilities(this.deps.config).compactionReset) return null;
 
       const workspaceDir =
         compactionWorkspaceDir ||
@@ -3343,7 +3344,7 @@ export class RecallInternalCoordinator {
     }
 
     // 1a. Identity continuity
-    if (identityContinuity) {
+    if (identityContinuity && asOfMs === undefined) {
       this.deps.appendRecallSection(
         sectionBuckets,
         "identity-continuity",
@@ -3524,7 +3525,7 @@ export class RecallInternalCoordinator {
             "lcm-message-parts",
             structuredSection,
           );
-          if (structuredAppended) {
+          if (structuredAppended && asOfMs === undefined) {
             for (const match of structuredMatches) {
               lcmStructuredXrayResults.push({
                 memoryId: `lcm-message-part-${match.part_id}`,
@@ -4907,6 +4908,10 @@ export class RecallInternalCoordinator {
     // recall branch populates xrayRecalledResults from the same array it
     // mapped paths from, so per-path namespaces derive from those results
     // (the assembly-time assignment below runs after this section).
+    if (caps.recallConfidenceGate) {
+      const dropped = new Set(xrayRecalledResults.filter((r) => isUnreliable(r.confidence)).map((r) => r.path));
+      recalledMemoryPaths = recalledMemoryPaths.filter((memoryPath) => !dropped.has(memoryPath));
+    }
     const episodicNamespaceByPath = new Map<string, string | undefined>();
     for (const result of xrayRecalledResults) {
       if (result.path) episodicNamespaceByPath.set(result.path, result.namespace);

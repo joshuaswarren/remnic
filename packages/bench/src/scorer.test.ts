@@ -38,6 +38,10 @@ test("expectedCalibrationError rejects input that has no defined score", () => {
   assert.throws(() => expectedCalibrationError([]), RangeError);
   assert.throws(() => expectedCalibrationError([{ confidence: Number.NaN, correct: true }]), RangeError);
   assert.throws(() => expectedCalibrationError([{ confidence: 1.2, correct: true }]), RangeError);
+  // With no bins the gap has nowhere to go, which used to read as perfect calibration.
+  for (const bins of [0, -1, 2.5, Number.NaN]) {
+    assert.throws(() => expectedCalibrationError([{ confidence: 1, correct: false }], bins), RangeError);
+  }
 });
 
 test("outcome-calibrated confidence has a lower ECE than stated confidence on held-out answers", () => {
