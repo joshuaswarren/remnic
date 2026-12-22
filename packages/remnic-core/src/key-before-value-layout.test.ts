@@ -63,7 +63,10 @@ test("lint flags a value that stands without its key", () => {
 
   const split = ["- 048291", "- agent-7"];
   const splitViolations = lintKeyBeforeValueLayout(split, entries);
-  assert.deepEqual(splitViolations.map((v) => v.kind).sort(), ["missing-key", "missing-value"]);
+  assert.deepEqual(splitViolations.map(({ kind, lineIndex, line }) => ({ kind, lineIndex, line })), [
+    { kind: "missing-value", lineIndex: 1, line: "- agent-7" },
+    { kind: "missing-key", lineIndex: 0, line: "- 048291" },
+  ]);
 });
 
 test("lint flags a key that stands without its value", () => {

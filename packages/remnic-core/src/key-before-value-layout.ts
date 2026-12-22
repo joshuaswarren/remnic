@@ -122,11 +122,12 @@ function validateEntries(entries: readonly KeyBeforeValueEntry[]): KeyBeforeValu
 
 /**
  * Scan rendered recall lines and return every key-before-value violation.
- * For each entry, the first line mentioning key or value is judged:
+ * For each entry, key/value placement is judged; a split fact reports both lines:
  *
  *  - key and value on the same line, value first → `value-before-key`;
  *  - a line carries the value but never the key → `missing-key`;
  *  - a line carries the key but never the value → `missing-value`;
+ *  - key and value on separate lines → `missing-value` on the key line and `missing-key` on the value line;
  *  - neither appears anywhere → `absent`.
  *
  * An empty violation list means every rendered fact puts its entity key

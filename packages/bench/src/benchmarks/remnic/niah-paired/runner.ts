@@ -56,8 +56,8 @@ function selectGrid(mode: "quick" | "full", limit: number | undefined, seed: num
   const grid = mode === "quick" ? QUICK_GRID : FULL_GRID;
   const rows = buildNiahGrid({ ...grid, seed });
   if (limit === undefined) return rows;
-  if (!Number.isInteger(limit) || limit <= 0) {
-    throw new Error("niah-paired limit must be a positive integer");
+  if (!Number.isInteger(limit) || limit <= 0 || limit % 2 !== 0) {
+    throw new Error("niah-paired limit must be a positive even integer");
   }
   if (limit > rows.length) {
     throw new Error(`niah-paired limit ${limit} exceeds grid size ${rows.length}`);

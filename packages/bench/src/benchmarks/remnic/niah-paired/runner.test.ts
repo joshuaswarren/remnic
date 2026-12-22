@@ -127,6 +127,13 @@ test("runner: infrastructure-blocked without a responder", async () => {
   );
 });
 
+test("runner: rejects a limit that splits a forward/reversed pair", async () => {
+  await assert.rejects(
+    runNiahPairedBenchmark({ ...optionsFor(responder(() => "unknown")), limit: 3 }),
+    /positive even integer/
+  );
+});
+
 test("runner: scripted responder yields paired tasks and gap aggregates", async () => {
   // Answers correctly iff the needle is forward — the model-side deficit.
   const r = responder((_q, doc) => {
