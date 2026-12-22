@@ -14,6 +14,16 @@
 import { z } from "zod";
 import { CANONICAL_MCP_PREFIX, toLegacyToolName, toolNameSuffix } from "./access-mcp-tool-names.js";
 import { capabilityAllowsOp, type TokenCapabilities } from "./access-token-capabilities.js";
+import { compareDeterministicStrings } from "./deterministic-order.js";
+import {
+  type McpToolSearchDocument,
+  type McpToolSearchIndex,
+  documentContainsQuery,
+  documentMatchesAllQueryTerms,
+  getMcpToolSearchIndex,
+  mcpToolQueryTerms,
+  scoreMcpToolDocument,
+} from "./mcp-tool-search-index.js";
 import type { McpTool } from "./access-mcp.js";
 
 export type McpToolProfile = "full" | "core";
@@ -135,47 +145,93 @@ export interface McpToolsDiscoverResult {
 }
 
 /**
+ * Order candidate document indexes by TF-IDF relevance against the query
+ * (highest first). Ties keep the historical alphabetical order so repeated
+ * queries stay deterministic.
+ */
+function rankCandidatesByQuery(
+  index: McpToolSearchIndex,
+  queryTerms: readonly string[],
+  documentIndexes: readonly number[]
+): number[] {
+  const scored = documentIndexes.map((documentIndex) => ({
+    documentIndex,
+    name: index.documents[documentIndex].name,
+    score: scoreMcpToolDocument(index, documentIndex, queryTerms),
+  }));
+  scored.sort((left, right) => right.score - left.score || compareDeterministicStrings(left.name, right.name));
+  return scored.map((entry) => entry.documentIndex);
+}
+
+/**
  * Build the `tools_discover` result: the registered tools that are callable
  * under the caller's token capabilities but NOT in the currently advertised
  * set (profile-hidden), emitted once under their canonical `remnic_*` name.
  * Capability-denied tools are never revealed — a scoped token cannot
  * enumerate operations its ops allow-list excludes.
+ *
+ * Lookups run through the cached TF-IDF index (`mcp-tool-search-index.ts`):
+ * a query keeps the historical substring filter, ranks its matches by
+ * relevance, and — when the substring misses — falls back to token matches
+ * that contain every query term.
  */
 export function buildMcpToolsDiscoverResult(input: {
   profile: McpToolProfile;
   callableTools: readonly McpTool[];
   advertisedTools: readonly { name: string }[];
   query?: string;
+  /** Prebuilt catalogue index shared by `discoverMcpTools`; omitted callers get a cached index over `callableTools`. */
+  searchIndex?: McpToolSearchIndex;
 }): McpToolsDiscoverResult {
   const advertisedSuffixes = new Set<string>();
   for (const tool of input.advertisedTools) {
     const suffix = toolNameSuffix(tool.name);
     if (suffix !== null) advertisedSuffixes.add(suffix);
   }
+  const index = input.searchIndex ?? getMcpToolSearchIndex(input.callableTools);
   const query = input.query?.trim().toLowerCase() ?? "";
   const seenSuffixes = new Set<string>();
-  const tools: McpDiscoveredTool[] = [];
+  const candidates: number[] = [];
   for (const tool of input.callableTools) {
     // Canonical entries only — legacy `engram.*` aliases dispatch to the same
     // operation and would double-list every tool.
     if (!tool.name.startsWith(CANONICAL_MCP_PREFIX)) continue;
-    const suffix = toolNameSuffix(tool.name);
-    if (suffix === null || advertisedSuffixes.has(suffix) || seenSuffixes.has(suffix)) continue;
-    if (
-      query.length > 0 &&
-      !tool.name.toLowerCase().includes(query) &&
-      !tool.description.toLowerCase().includes(query)
-    ) {
-      continue;
-    }
+    const documentIndex = index.documentIndexByName.get(tool.name);
+    if (documentIndex === undefined) continue;
+    const suffix = index.documents[documentIndex].suffix;
+    if (advertisedSuffixes.has(suffix) || seenSuffixes.has(suffix)) continue;
     seenSuffixes.add(suffix);
-    tools.push({
-      name: tool.name,
-      description: tool.description,
-      inputSchema: tool.inputSchema,
-    });
+    candidates.push(documentIndex);
   }
-  tools.sort((a, b) => a.name.localeCompare(b.name));
+
+  let ordered: number[];
+  if (query.length === 0) {
+    ordered = [...candidates].sort((left, right) =>
+      compareDeterministicStrings(index.documents[left].name, index.documents[right].name)
+    );
+  } else {
+    const queryTerms = mcpToolQueryTerms(query);
+    const substringMatches = candidates.filter((documentIndex) =>
+      documentContainsQuery(index.documents[documentIndex], query)
+    );
+    if (substringMatches.length > 0) {
+      ordered = rankCandidatesByQuery(index, queryTerms, substringMatches);
+    } else {
+      const tokenMatches = candidates.filter((documentIndex) =>
+        documentMatchesAllQueryTerms(index.documents[documentIndex], queryTerms)
+      );
+      ordered = rankCandidatesByQuery(index, queryTerms, tokenMatches);
+    }
+  }
+
+  const tools: McpDiscoveredTool[] = ordered.map((documentIndex) => {
+    const document = index.documents[documentIndex];
+    return {
+      name: document.name,
+      description: document.tool.description,
+      inputSchema: document.tool.inputSchema,
+    };
+  });
   return {
     profile: input.profile,
     hiddenToolCount: tools.length,
@@ -199,13 +255,16 @@ export function discoverMcpTools(
   profile: McpToolProfile,
   query?: string
 ): McpToolsDiscoverResult {
+  // Capability-filter once and derive the advertised set from that same list —
+  // `advertisedMcpTools` would repeat the capability pass over the catalogue.
   const callable = capabilityFilteredMcpTools(tools, caps, migratedOperations);
-  const advertised = advertisedMcpTools(tools, caps, migratedOperations, profile);
+  const advertised = filterMcpToolsForProfile(callable, profile);
   return buildMcpToolsDiscoverResult({
     profile,
     callableTools: callable,
     advertisedTools: advertised,
     query,
+    searchIndex: getMcpToolSearchIndex(tools),
   });
 }
 
