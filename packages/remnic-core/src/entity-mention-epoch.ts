@@ -2,14 +2,20 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { appendFileSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 
+import { calibratedConfidence } from "./memory-worth.js";
+import { confidenceTier } from "./types.js";
+
 /**
  * Entity-mention freshness, separate from the hot-memories corpus sentinel.
  *
  * Every memory write bumps the corpus version so the hot cache stays coherent.
  * The entity mention index does not depend on heat, decay, lifecycle, or
  * lastValidatedAt, so those rewrites must not force a fact-file rescan.
- * Content, entityRef, and origin changes bump this epoch. Metadata-only
- * frontmatter rewrites run inside `hold()` and leave it alone.
+ * Content, entityRef, and origin changes bump this epoch, and so does a
+ * confidence or outcome write that moves the memory's calibrated confidence
+ * into another tier: the index snapshots that confidence for each memory
+ * snippet. Other metadata-only frontmatter rewrites run inside `hold()` and
+ * leave it alone.
  *
  * The on-disk sentinel is the byte size of `state/.entity-mention-epoch.log`
  * (same pattern as the other version logs). A failed append adds one to an
@@ -25,6 +31,9 @@ let onReset: (() => void) | null = null;
 type MentionFrontmatter = {
   entityRef?: unknown;
   origin?: unknown;
+  confidence?: number;
+  mw_success?: number;
+  mw_fail?: number;
 };
 
 function epochFile(dir: string): string {
@@ -102,10 +111,20 @@ function reset(): void {
   onReset?.();
 }
 
+/** The tier the mention index records for this memory's snippets. */
+function snippetTier(fm: MentionFrontmatter): string {
+  return confidenceTier(calibratedConfidence({
+    confidence: fm.confidence ?? Number.NaN,
+    mw_success: fm.mw_success,
+    mw_fail: fm.mw_fail,
+  }));
+}
+
 function neutral(before: MentionFrontmatter, after: MentionFrontmatter): boolean {
   return (
     mentionField(before.entityRef) === mentionField(after.entityRef) &&
-    mentionField(before.origin) === mentionField(after.origin)
+    mentionField(before.origin) === mentionField(after.origin) &&
+    snippetTier(before) === snippetTier(after)
   );
 }
 
