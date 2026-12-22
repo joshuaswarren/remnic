@@ -286,7 +286,7 @@ test("tools/list gate: all 14 codegraph tools absent when codegraphVisible off (
 
 test("tools/list gate: all 14 codegraph tools present when codegraphVisible on", async () => {
   const stub = { briefingEnabled: true } as unknown as EngramAccessService;
-  const server = new EngramMcpServer(stub, { emitLegacyTools: true, codegraphVisible: true });
+  const server = new EngramMcpServer(stub, { emitLegacyTools: true, codegraphVisible: true, toolProfile: "full" });
   const response = await server.handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" });
   const names = extractToolNames(response);
   for (const suffix of CODEGRAPH_TOOL_NAMES) {

@@ -6844,7 +6844,7 @@ export function registerCli(
         .command("mcp-serve")
         .description("Run the Engram MCP server over stdio")
         .option("--principal <principal>", "Trusted principal (defaults to config/env)")
-        .option("--profile <profile>", "MCP tools/list surface profile: full|core (defaults to config mcpToolProfile)")
+        .option("--profile <profile>", "MCP tools/list surface profile: full|core (default core; overrides config/env)")
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
           await runAccessMcpServeCliCommand(accessService, {

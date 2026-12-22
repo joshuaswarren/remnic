@@ -1,14 +1,13 @@
 /**
- * MCP tool-surface profiles (Workbook #204 / minimal tool surface).
+ * MCP tool-surface profiles (Workbook #204 / #245 minimal tool surface).
  *
- * `full` (default) advertises every registered tool — the historical
- * surface. `core` advertises only the orthogonal core verbs plus the
+ * `core` (default) advertises 17 high-frequency tools, including the
  * `tools_discover` meta-tool, which returns the hidden tools so agents can
  * progressively discover admin/rare operations without paying the full
- * `tools/list` cost up front. Hidden tools remain callable under both
- * naming forms, matching the `emitLegacyTools` precedent: the profile
- * shapes the advertised surface, it does not change dispatch or the
- * token-capability / namespace gates.
+ * `tools/list` cost up front. `full` advertises every registered tool.
+ * Hidden tools remain callable under both naming forms, matching the
+ * `emitLegacyTools` precedent: the profile shapes the advertised surface,
+ * it does not change dispatch or the token-capability / namespace gates.
  */
 
 import { z } from "zod";
@@ -30,19 +29,24 @@ export type McpToolProfile = "full" | "core";
 export const MCP_TOOL_PROFILES: readonly McpToolProfile[] = ["full", "core"];
 
 /**
- * Canonical suffixes advertised under the `core` profile. The ten verbs map
- * to the orthogonal memory operations; `tools_discover` is the
- * progressive-discovery meta-tool and is always part of the core surface.
+ * Canonical suffixes advertised under the `core` profile: sixteen
+ * high-frequency operations plus the progressive-discovery meta-tool.
  */
 export const MCP_CORE_TOOL_SUFFIXES: ReadonlySet<string> = new Set([
   "recall",
   "memory_store",
   "memory_search",
+  "memory_get",
+  "memory_expand",
+  "memory_find",
+  "memory_ls",
   "observe",
   "entity_get",
   "memory_timeline",
   "memory_feedback",
   "work_board",
+  "work_project",
+  "work_task",
   "briefing",
   "status",
   "tools_discover",
@@ -61,17 +65,52 @@ export type McpToolProfileInput = string | number | boolean | null | undefined;
 
 /**
  * Resolve the configured profile. Unknown spellings fail loudly (rule 51)
- * rather than silently reverting to `full` — a typo'd `core` must not
+ * rather than silently selecting a surface — a typo'd `core` must not
  * quietly expose the full surface. Accepts the JSON scalar spellings a
  * config file or CLI flag can carry; every runtime value is normalized
  * through `String()` so non-string input fails loudly instead of crashing.
  */
 export function resolveMcpToolProfile(value: McpToolProfileInput): McpToolProfile {
-  if (value === undefined || value === null || value === "") return "full";
+  if (value === undefined || value === null || value === "") return "core";
   const normalized = String(value).trim().toLowerCase();
   if (normalized === "full") return "full";
   if (normalized === "core") return "core";
   throw new Error(`mcpToolProfile expects "full" or "core"; got ${JSON.stringify(value)}`);
+}
+
+/**
+ * The operator-authored config keys this resolver consults. The raw plugin
+ * config stays untyped JSON; only `mcpToolProfile` is read here.
+ */
+export interface McpToolProfileRawConfig {
+  mcpToolProfile?: unknown;
+}
+
+/**
+ * Resolve config, raw plugin config, and environment in precedence order.
+ * OpenClaw materializes the schema-default `core` into the merged config;
+ * an empty raw config means that value was not operator-authored, so the
+ * environment can still select `full`. An explicit raw/config value wins.
+ */
+export function resolveMcpToolProfileConfig(
+  configValue: McpToolProfileInput,
+  rawOperatorConfig: McpToolProfileRawConfig | undefined | null,
+  envValue: McpToolProfileInput,
+): McpToolProfile {
+  if (rawOperatorConfig === undefined) {
+    if (configValue !== undefined && configValue !== null) return resolveMcpToolProfile(configValue);
+  } else {
+    // SAFETY: raw operator config is untyped JSON; resolveMcpToolProfile
+    // normalizes scalars via String() and throws on bad spellings (rule 51).
+    const rawValue = rawOperatorConfig?.mcpToolProfile as McpToolProfileInput;
+    const rawAuthored = rawValue !== undefined && rawValue !== null;
+    const nonDefaultMergedValue =
+      configValue !== undefined && configValue !== null && configValue !== "core";
+    if (rawAuthored || nonDefaultMergedValue) {
+      return resolveMcpToolProfile(configValue ?? rawValue);
+    }
+  }
+  return resolveMcpToolProfile(envValue);
 }
 
 /**

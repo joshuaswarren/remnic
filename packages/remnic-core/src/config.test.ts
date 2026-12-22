@@ -401,6 +401,41 @@ test("parseConfig emitLegacyTools coerces config/env (issue #1427)", () => {
   }
 });
 
+test("parseConfig MCP tool profile defaults to core and honors config/env (Workbook #245)", () => {
+  const prevRemnic = process.env.REMNIC_MCP_TOOL_PROFILE;
+  const prevEngram = process.env.ENGRAM_MCP_TOOL_PROFILE;
+  delete process.env.REMNIC_MCP_TOOL_PROFILE;
+  delete process.env.ENGRAM_MCP_TOOL_PROFILE;
+  try {
+    assert.equal(parseConfig({}).mcpToolProfile, "core");
+    process.env.REMNIC_MCP_TOOL_PROFILE = "full";
+    assert.equal(parseConfig({}).mcpToolProfile, "full", "REMNIC_ env opts into full");
+    assert.equal(parseConfig({ mcpToolProfile: "core" }).mcpToolProfile, "core", "config wins over env");
+    assert.equal(
+      parseConfig({ mcpToolProfile: "core" }, {}).mcpToolProfile,
+      "full",
+      "materialized schema default does not mask env",
+    );
+    assert.equal(
+      parseConfig({ mcpToolProfile: "core" }, { mcpToolProfile: "core" }).mcpToolProfile,
+      "core",
+      "explicit raw plugin config wins over env",
+    );
+    delete process.env.REMNIC_MCP_TOOL_PROFILE;
+    process.env.ENGRAM_MCP_TOOL_PROFILE = "full";
+    assert.equal(parseConfig({}).mcpToolProfile, "full", "ENGRAM_ env fallback opts into full");
+    process.env.REMNIC_MCP_TOOL_PROFILE = "core";
+    assert.equal(parseConfig({}).mcpToolProfile, "core", "REMNIC_ env wins over legacy env");
+    process.env.REMNIC_MCP_TOOL_PROFILE = "typo";
+    assert.throws(() => parseConfig({}), /mcpToolProfile expects/);
+  } finally {
+    if (prevRemnic === undefined) delete process.env.REMNIC_MCP_TOOL_PROFILE;
+    else process.env.REMNIC_MCP_TOOL_PROFILE = prevRemnic;
+    if (prevEngram === undefined) delete process.env.ENGRAM_MCP_TOOL_PROFILE;
+    else process.env.ENGRAM_MCP_TOOL_PROFILE = prevEngram;
+  }
+});
+
 test("parseConfig rejects a present-but-malformed emitLegacyTools (gotcha #51, #1427)", () => {
   // A typo must fail fast, not silently fall through to the default (true) and
   // re-enable legacy tool advertising.

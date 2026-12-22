@@ -367,7 +367,7 @@ test("HTTP parity: /memory/ls, /memory/tree, /memory/find share the service resu
 
 test("tools/list: browse tools carry a real outputSchema with declared properties", async () => {
   const f = await browseFixture();
-  const server = new EngramMcpServer(f.service, { emitLegacyTools: true });
+  const server = new EngramMcpServer(f.service, { emitLegacyTools: true, toolProfile: "full" });
   try {
     const response = (await server.handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })) as {
       result?: { tools?: Array<{ name: string; outputSchema?: { properties?: Record<string, unknown> }; annotations?: { readOnlyHint?: boolean } }> };
