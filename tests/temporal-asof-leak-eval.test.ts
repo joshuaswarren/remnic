@@ -61,10 +61,15 @@ async function seed() {
     });
     const memory = (await storage.readAllMemories()).find((m) => m.frontmatter.id === id);
     assert.ok(memory);
-    await storage.writeMemoryFrontmatter(memory, {
-      valid_at: epoch.from,
-      ...(epoch.until ? { status: "superseded", supersededAt: epoch.until, invalid_at: epoch.until } : {}),
-    });
+    await storage.writeMemoryFrontmatter(memory, { valid_at: epoch.from });
+    if (epoch.until) {
+      await storage.writeMemoryFrontmatter(memory, {
+        valid_at: epoch.from,
+        status: "superseded",
+        supersededAt: epoch.until,
+        invalid_at: epoch.until,
+      });
+    }
   }
   await storage.writeEntity("Project Orion", "project", ["Project Orion is based at entityfuture."]);
   await storage.writeProfile("# Profile\n\n- Works on Project Orion at profilefuture.");

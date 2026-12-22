@@ -1,4 +1,4 @@
-import { resolveNamespaceCapabilities } from "./capabilities.js";
+import { resolveCapabilities, resolveNamespaceCapabilities } from "./capabilities.js";
 import { readNativeChunks } from "./entity-recall-reads.js";
 import { renderAuthorityBoundContent } from "./recall-context-composition.js";
 import { createHash } from "node:crypto";
@@ -1101,9 +1101,10 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
     ? 1
     : options.maxHints;
   const rankedCandidates = candidates.slice(0, candidateLimit);
+  const gateClaims = resolveCapabilities(options.config).recallConfidenceGate;
   const enriched = await Promise.all(
     rankedCandidates.map(async (ranked) => {
-      const { entry, abstained } = options.config.recallConfidenceGateEnabled
+      const { entry, abstained } = gateClaims
         ? withReliableClaims(ranked.entry)
         : { entry: ranked.entry, abstained: false };
       const candidate = { ...ranked, entry };
