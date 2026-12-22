@@ -5,6 +5,7 @@ import { log } from "../logger.js";
 import type { ExtractionRunResult } from "./extraction-run.js";
 import type { ExtractionEngine } from "../extraction.js";
 import { memoizeExistingEntities, type ExistingEntitiesSource } from "../extraction-entities-source.js";
+import { sourceValidAtMs } from "./orchestrator-helpers.js";
 
 /**
  * Count of durable outputs an extraction result asks persistence to write
@@ -827,4 +828,21 @@ export async function maybeDeadLetterPermanentExtractionFailure(args: {
   log.warn(`runExtraction: ${reason}; recovery copy saved to ${copyPath}`);
   await args.runDeadlineAware(() => args.clearBufferedTurns(dropTurns), "during_dead_letter_clear");
   return true;
+}
+
+/**
+ * Latest non-context sourceValidAt in the window. Context-only turns and
+ * unparseable stamps are ignored. Undefined when nothing in the window parses.
+ */
+export function latestSourceValidAtFromTurns(turns: readonly BufferTurn[]): string | undefined {
+  let latestMs: number | null = null;
+  for (const turn of turns) {
+    if (turn.extractionContextOnly === true) continue;
+    const parsed = sourceValidAtMs(turn);
+    if (parsed === null) continue;
+    if (latestMs === null || parsed > latestMs) {
+      latestMs = parsed;
+    }
+  }
+  return latestMs === null ? undefined : new Date(latestMs).toISOString();
 }

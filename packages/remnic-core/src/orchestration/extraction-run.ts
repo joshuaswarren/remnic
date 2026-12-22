@@ -26,7 +26,6 @@ import {
   type GraphConstructionCapabilitySet,
   type MemoryLifecycleCapabilitySet,
 } from "../capabilities.js";
-import { parseFlexibleIsoTimestamp } from "../utils/iso-timestamp.js";
 import { tagPersistedMemories } from "../location/tagging.js";
 import { isAbortError } from "../abort-error.js";
 import { log } from "../logger.js";
@@ -140,6 +139,7 @@ import {
   deriveTopicsFromExtraction, emptyExtractionResult, extractChunkedExtraction,
   extractionFailureLongParks, maybeDeadLetterPermanentExtractionFailure,
   clearExtractionRetryEntry, persistRetryStateToMeta, nextExtractionRetryState,
+  latestSourceValidAtFromTurns,
   runPassiveCaptureForWindow,
   runExtractionPostPersist,
   runExtractionPostPersistBestEffort,
@@ -180,24 +180,6 @@ export class ExtractionRunCoordinator {
 
   private get config(): PluginConfig {
     return this.deps.config;
-  }
-
-  // -------------------------------------------------------------------------
-  // Source-valid-at helpers (moved from orchestrator.ts module scope)
-  // -------------------------------------------------------------------------
-
-  private latestSourceValidAtFromTurns(turns: readonly BufferTurn[]): string | undefined {
-    let latestMs: number | null = null;
-    for (const turn of turns) {
-      if (turn.extractionContextOnly === true) continue;
-      if (typeof turn.sourceValidAt !== "string") continue;
-      const parsed = parseFlexibleIsoTimestamp(turn.sourceValidAt.trim());
-      if (parsed === null) continue;
-      if (latestMs === null || parsed > latestMs) {
-        latestMs = parsed;
-      }
-    }
-    return latestMs === null ? undefined : new Date(latestMs).toISOString();
   }
 
   // -------------------------------------------------------------------------
@@ -547,7 +529,7 @@ export class ExtractionRunCoordinator {
       await clearBuffer();
       return { status: "skipped", reason: "empty_normalized_turns", persistedCount: 0, durableOutputCount: 0 };
     }
-    const sourceValidAt = this.latestSourceValidAtFromTurns(targetTurns);
+    const sourceValidAt = latestSourceValidAtFromTurns(targetTurns);
     throwIfDeadlineExceeded("before_extract");
     throwIfAborted("before_extract");
 
