@@ -103,6 +103,38 @@ function compactLine(value: string, maxLength: number = 220): string {
   if (normalized.length <= maxLength && sliced === value) return normalized;
   return `${truncateGraphemeSafe(normalized, maxLength - 1).trimEnd()}…`;
 }
+
+/**
+ * Key-before-value hygiene: a snippet emitted for a keyed source carries its
+ * key ahead of the value, so a bare value never renders unattributed once the
+ * line is read outside its `- target:` / section context. The key is the
+ * section title (falling back to its key) for structured-section facts and the
+ * entity name for flat/timeline facts. A value that already opens with the
+ * key, or that already names the entity (name + aliases), is left untouched so
+ * keys are never doubled.
+ */
+function keyBeforeValueSnippet(key: string, value: string): string {
+  const trimmedKey = key.trim();
+  const trimmedValue = value.trim();
+  if (trimmedKey.length === 0 || trimmedValue.length === 0) return trimmedValue;
+  const keyTokens = normalizeEntityText(trimmedKey).split(" ").filter(Boolean);
+  if (keyTokens.length === 0) return trimmedValue;
+  const valueTokens = normalizeEntityText(trimmedValue).split(" ").filter(Boolean);
+  const alreadyKeyed = keyTokens.every((token, index) => valueTokens[index] === token);
+  return alreadyKeyed ? trimmedValue : `${trimmedKey}: ${trimmedValue}`;
+}
+
+function entityAttributedFactSnippet(entry: EntityMentionIndexEntry, fact: string): string {
+  const value = fact.trim();
+  if (value.length === 0) return value;
+  const valueTokens = new Set(normalizeEntityText(value).split(" ").filter(Boolean));
+  const attributed = [entry.name, ...entry.aliases].some((name) => {
+    const nameTokens = normalizeEntityText(name).split(" ").filter(Boolean);
+    return nameTokens.length > 0 && nameTokens.every((token) => valueTokens.has(token));
+  });
+  return attributed ? value : `${entry.name.trim()}: ${value}`;
+}
+
 function dedupeHintSnippetsByText(snippets: EntityHintSnippet[]): EntityHintSnippet[] {
   const deduped = new Map<string, EntityHintSnippet>();
   for (const snippet of snippets) {
@@ -698,7 +730,7 @@ async function buildHintSnippets(
       if (!requestedSectionKeys.has(normalizeEntityText(section.key).replace(/\s+/g, "_"))) continue;
       for (const [index, fact] of section.facts.entries()) {
         snippets.push({
-          text: fact,
+          text: compactLine(keyBeforeValueSnippet(section.title || section.key, fact), 180),
           score: mode === "direct" ? 8 : 9,
           kind: "section",
           origin: section.factOrigins?.[index],
@@ -708,7 +740,7 @@ async function buildHintSnippets(
   } else {
     for (const [index, fact] of entry.timelineFacts.entries()) {
       snippets.push({
-        text: fact,
+        text: compactLine(entityAttributedFactSnippet(entry, fact), 180),
         score: mode === "direct" ? 6 : 7,
         kind: "fact",
         origin: entry.timelineFactOrigins?.[index],
@@ -716,7 +748,8 @@ async function buildHintSnippets(
     }
     for (const section of entry.structuredSections) {
       for (const [index, fact] of section.facts.entries()) {
-        const normalizedFact = normalizeEntityText(fact);
+        const keyedFact = keyBeforeValueSnippet(section.title || section.key, fact);
+        const normalizedFact = normalizeEntityText(keyedFact);
         const hasNonAliasQueryOverlap = queryTokens.some((token) =>
           !aliasTokens.has(token) && normalizedFact.includes(token)
         );
@@ -724,7 +757,7 @@ async function buildHintSnippets(
           continue;
         }
         snippets.push({
-          text: fact,
+          text: compactLine(keyedFact, 180),
           score: mode === "direct" ? 6 : 7,
           kind: "fact",
           origin: section.factOrigins?.[index],
@@ -734,7 +767,11 @@ async function buildHintSnippets(
     if (entry.timelineFacts.length === 0 && entry.structuredSections.length === 0) {
       for (const fact of entry.facts) {
         if (!fact.trim()) continue;
-        snippets.push({ text: fact, score: mode === "direct" ? 6 : 7, kind: "fact" });
+        snippets.push({
+          text: compactLine(entityAttributedFactSnippet(entry, fact), 180),
+          score: mode === "direct" ? 6 : 7,
+          kind: "fact",
+        });
       }
     }
   }
@@ -847,7 +884,7 @@ function formatEntityHintSection(
             const text = sanitizeEntityFact(entry.text);
             return text
               ? scoreHintSnippet({
-                text: compactLine(text, 180),
+                text: compactLine(entityAttributedFactSnippet(candidate.entry, text), 180),
                 score: 7,
                 kind: "activity" as const,
                 origin: entry.origin,
