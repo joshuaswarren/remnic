@@ -1128,7 +1128,8 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
     : options.maxHints;
   const gateClaims = resolveCapabilities(options.config).recallConfidenceGate;
   const topCandidates = candidates.slice(0, candidateLimit);
-  const drifted = gateClaims && !peekWarmEntityMentionIndex(scopeKey, () => entityMentionIdentity(indexStorages));
+  // Compared with `index`, because a rebuild may have finished since this recall was given the old one.
+  const drifted = gateClaims && peekWarmEntityMentionIndex<EntityMentionIndex>(scopeKey, () => entityMentionIdentity(indexStorages)) !== index;
   const rankedCandidates = drifted
     ? await withCurrentMemorySnippets(topCandidates, indexStorages, options.abortSignal)
     : topCandidates;

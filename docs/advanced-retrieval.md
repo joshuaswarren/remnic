@@ -124,7 +124,8 @@ See [Retrieval explain](./retrieval-explain.md) for the shape of the tier annota
 - **Calibrated confidence:** each memory's stated confidence is adjusted by its
   recorded outcomes: `(2 × confidence + successes) / (2 + successes + failures)`.
   Recall drops a memory whose result is below 0.4. If every match is dropped, the
-  context says that the answer is unknown unless other context answers it. Entity
+  context says that the answer is unknown unless other context answers it. A dropped
+  memory also adds no source episode, contradiction alert or entity context. Entity
   hints follow the same rule through the memories linked to the entity: when all of
   them are dropped, the hint shows no claims. Matching native documents then appear
   only in their own section. An entity with no linked memories is unchanged.

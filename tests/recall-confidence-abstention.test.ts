@@ -5,7 +5,9 @@ import path from "node:path";
 import test from "node:test";
 
 import { parseConfig } from "@remnic/core/config";
+import { buildEntityRecallSection } from "@remnic/core/entity-retrieval";
 import { calibratedConfidence } from "@remnic/core/memory-worth";
+import type { PluginConfig } from "@remnic/core/types";
 import { entityMentionEpoch } from "../packages/remnic-core/src/entity-mention-epoch.js";
 import { settleEntityMentionIndex } from "../packages/remnic-core/src/entity-mention-index-cache.js";
 
@@ -18,7 +20,7 @@ const ABSTENTION = /none is reliable enough/i;
 type Claim = { text: string; confidence: number; mw_success?: number; mw_fail?: number };
 type RecallOptions = { gate: boolean; interactive?: boolean; nativeDoc?: string };
 
-async function seed(claims: Claim[], options: RecallOptions) {
+async function seed(claims: Claim[], options: RecallOptions, overrides: Partial<PluginConfig> = {}) {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-confidence-"));
   const workspaceDir = path.join(memoryDir, "workspace");
   await mkdir(workspaceDir, { recursive: true });
@@ -46,6 +48,7 @@ async function seed(claims: Claim[], options: RecallOptions) {
       recallConfidenceGateEnabled: options.gate,
       // Keep the separate search-score check out of the way.
       recallConfidenceGateThreshold: 0,
+      ...overrides,
     }),
   );
   const { storage } = orchestrator;
@@ -148,6 +151,70 @@ test("the next recall after an outcome write judges the entity on that outcome",
   assert.match(refuted, /not reliable enough/);
   assert.doesNotMatch(refuted, /strongclaim|entityclaim/);
   assert.match(await record({ mw_success: 9, mw_fail: 6 }), /strongclaim/);
+});
+
+test("a rebuild that finishes during a recall does not leave it on the old outcome", async (t) => {
+  const orchestrator = await seed([STRONG], { gate: true });
+  const { storage, config } = orchestrator;
+  const hints = () => buildEntityRecallSection({
+    config, storage, query: QUERY, transcriptEntries: [],
+    recentTurns: 0, maxHints: 2, maxSupportingFacts: 6, maxRelatedEntities: 3, maxChars: 2400,
+  });
+  assert.match((await hints()) ?? "", /strongclaim/);
+  const memory = (await storage.readAllMemories()).find((m) => m.content.includes("strongclaim"));
+  assert.ok(memory);
+  await storage.writeMemoryFrontmatter(memory, { mw_success: 0, mw_fail: 6 });
+
+  // Hold the background rebuild at its first read until the recall, which already has the old
+  // index, gives up the event loop. Then let the rebuild finish before the recall goes on.
+  const recallYielded = Promise.withResolvers<void>();
+  let rebuilding = false;
+  let held = false;
+  const readAllEntityFiles = storage.readAllEntityFiles.bind(storage);
+  t.mock.method(storage, "readAllEntityFiles", async (...args: Parameters<typeof readAllEntityFiles>) => {
+    rebuilding = true;
+    await recallYielded.promise;
+    return readAllEntityFiles(...args);
+  });
+  const { setImmediate: schedule } = globalThis;
+  t.mock.method(globalThis, "setImmediate", (callback: () => void) => {
+    if (!rebuilding || held) return schedule(callback);
+    held = true;
+    recallYielded.resolve();
+    void settleEntityMentionIndex().then(callback);
+    return undefined;
+  });
+  const section = (await hints()) ?? "";
+  assert.ok(held, "the rebuild ran while the recall was waiting");
+  assert.match(section, /not reliable enough/);
+  assert.doesNotMatch(section, /strongclaim|entityclaim/);
+});
+
+for (const reliable of [true, false]) {
+  test(`${reliable ? "a reliable" : "a dropped"} memory ${reliable ? "adds" : "does not add"} the entity that it mentions`, async () => {
+    const orchestrator = await seed([], { gate: true }, { qmdEnabled: true, memoryReconstructionEnabled: true, entityRetrievalEnabled: false });
+    const { storage } = orchestrator;
+    const [entity] = await storage.listEntityNames();
+    const { id } = await storage.writeMemory("fact", `The ${entity} team ships seedclaim.`, { confidence: reliable ? 0.9 : 0.2 });
+    const memory = (await storage.readAllMemories()).find((m) => m.frontmatter.id === id);
+    assert.ok(entity && memory);
+    const hits = [{ docid: id, path: memory.path, snippet: memory.content, score: 0.9 }];
+    Object.assign(orchestrator, { qmd: { isAvailable: () => true, hybridSearch: async () => hits, search: async () => hits } });
+    const context = await orchestrator.recall(QUERY, "reconstruction", { mode: "full" });
+    assert.equal(context.includes("seedclaim"), reliable, context);
+    assert.equal(context.includes("[Entity: "), reliable, context);
+    assert.equal(ABSTENTION.test(context), !reliable, context);
+  });
+}
+
+test("a contradiction alert does not quote a memory that the gate dropped", async () => {
+  const opposed: Claim[] = [
+    { text: "Always deploy Project Orion on Friday weakalways.", confidence: 0.2 },
+    { text: "Never deploy Project Orion on Friday weaknever.", confidence: 0.2 },
+  ];
+  const [, alerts] = (await recallWith(opposed, { gate: false })).split("## Contradiction Alerts");
+  assert.ok(alerts?.includes("weakalways"), "without the gate, the alert quotes both");
+  assert.doesNotMatch(await recallWith(opposed, { gate: true }), /weakalways|weaknever/);
 });
 
 test("with the gate off, recall is unchanged", async () => {

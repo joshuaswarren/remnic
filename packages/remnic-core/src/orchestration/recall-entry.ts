@@ -22,7 +22,7 @@ import { trustResultFor, type TrustStageResultItem } from "../trust-score-stage.
 import type { RecallResultFormatter } from "./recall-result-formatter.js";
 import type { IdentityInjectionMode, PluginConfig, QmdSearchResult, RecallPlanMode } from "../types.js";
 import { UNKNOWN_UNLESS_ANSWERED } from "../entity-claim-confidence.js";
-import { isUnreliable } from "../memory-worth.js";
+import { reliableResults } from "../memory-worth.js";
 import { stateViewPacketActive } from "../recall-state-view-anchors.js";
 import { resultStateViewKey, stateViewPacketKeys } from "../recall-state-view.js";
 import { applyRecallStateViews } from "../recall-state-view-wire.js";
@@ -439,9 +439,7 @@ export class RecallEntryCoordinator {
       : options.results;
     // shortcut: runs after the top-K cut, so a dropped row leaves its slot empty;
     // move it before the cut if gated recalls come back too short.
-    const reliable = resolveCapabilities(this.deps.config).recallConfidenceGate
-      ? trusted.filter((r) => !isUnreliable(r.confidence))
-      : trusted;
+    const reliable = reliableResults(trusted, resolveCapabilities(this.deps.config).recallConfidenceGate);
     if (reliable.length === 0 && trusted.length > 0) {
       this.deps.appendRecallSection(
         options.sectionBuckets,

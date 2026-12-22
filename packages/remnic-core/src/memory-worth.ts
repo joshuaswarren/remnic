@@ -130,6 +130,12 @@ export function isUnreliable(confidence: number | undefined): boolean {
   return confidence !== undefined && confidenceTier(confidence) === "speculative";
 }
 
+/** What recall may build on: every result, or without the unreliable ones when the confidence gate is on. */
+export function reliableResults<T extends { confidence?: number }>(results: T[], gateEnabled: boolean): T[] {
+  return gateEnabled ? results.filter((result) => !isUnreliable(result.confidence)) : results;
+}
+
+
 /**
  * Classify a counter into `{ok, value}` for the scorer:
  *   - `{ok: true, value}` means the input was absent or a valid non-negative

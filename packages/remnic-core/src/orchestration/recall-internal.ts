@@ -68,7 +68,7 @@ import { buildTargetedFactRecallSection, shouldRecallTargetedFactEvidence } from
 import { queryTemporalTimelineAsync } from "../temporal-index.js";
 import { type TrustStageResultItem, projectTrustForXray } from "../trust-score-stage.js";
 import { createdAfterRewindAnchor, dropSectionsUncheckedForAsOf, isValidAsOf, rewindAnchorMs } from "../temporal-validity.js";
-import { isUnreliable } from "../memory-worth.js";
+import { isUnreliable, reliableResults } from "../memory-worth.js";
 import { buildTemporalTimelineRecallSection, type TemporalTimelineRecallItem } from "../temporal-timeline-recall.js";
 import { searchTrustZoneRecords } from "../trust-zones.js";
 import type { IdentityInjectionMode, MemoryFile, QmdSearchResult, RecallPlanMode } from "../types.js";
@@ -3955,7 +3955,7 @@ export class RecallInternalCoordinator {
       // Entity files describe the present, so a pinned recall must not expand them.
       if (resolveRecallEnhancementCapabilities(this.deps.config).memoryReconstruction && asOfMs === undefined && memoryResults.length > 0) {
         try {
-          const snippets = memoryResults.map((r) => r.snippet);
+          const snippets = reliableResults(memoryResults, caps.recallConfidenceGate).map((r) => r.snippet);
           // Extract entity paths already present in recall results to avoid duplicates
           const coveredRefs = memoryResults
             .map((r) => r.path)
@@ -4833,7 +4833,7 @@ export class RecallInternalCoordinator {
     if (preferencesSection) {
       this.deps.appendRecallSection(sectionBuckets, "preferences", preferencesSection);
     }
-    const contradictionAlertsSection = maybeBuildContradictionAlertsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("contradictions", true), memoryDir: profileStorage.dir, recalledResults: xrayRecalledResults, query: retrievalQuery, namespace: selfNamespace });
+    const contradictionAlertsSection = maybeBuildContradictionAlertsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("contradictions", true), memoryDir: profileStorage.dir, recalledResults: reliableResults(xrayRecalledResults, caps.recallConfidenceGate), query: retrievalQuery, namespace: selfNamespace });
     if (contradictionAlertsSection) this.deps.appendRecallSection(sectionBuckets, "contradictions", contradictionAlertsSection);
     let curiosityFooter: string | undefined, curiosityQuestionSelected = false, curiosityFooterTruncated = false;
     const questionsEnabled = this.deps.config.injectQuestions && asOfMs === undefined &&
