@@ -11,7 +11,7 @@ import {
 import { createEnrichmentAbortHandle } from "../recall-enrichment-promise.js";
 import { MEMORY_ID_PATTERN } from "../recall-handles.js";
 import { shouldRecordRecallAuthorityHistory } from "../recall-navigation-config.js";
-import { countRecallTokenOverlap, normalizeRecallTokens } from "../recall-tokenization.js";
+import { parseRecallSearchQuery, type RecallSearchQuery, scoreRecallSearchText } from "../recall-tokenization.js";
 import type { SearchDegradation, SearchQueryOptions } from "../search/port.js";
 import type { QmdSearchResult, RecallPlanMode } from "../types.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
@@ -85,7 +85,7 @@ interface Candidates {
 }
 
 /** The projection supplies paths only. A busy writer or an older schema must not block recall. */
-function projectedPaths(dir: string, terms: string[]): string[] {
+function projectedPaths(dir: string, query: RecallSearchQuery): string[] {
   const db = openProjectionReadonly(dir);
   if (!db) return [];
   try {
@@ -100,11 +100,19 @@ function projectedPaths(dir: string, terms: string[]): string[] {
       SELECT m.path_rel FROM recall_fts f JOIN memory_current m ON m.rowid = f.rowid
       WHERE recall_fts MATCH ? AND m.path_valid = 1 AND m.private_record = 0 LIMIT ?
     `);
-    const quoted = terms.map(term => `"${term}"`);
-    let rows = search.all(quoted.join(" AND "), MAX_LOCAL_CANDIDATES);
-    if (!rows.length && terms.length > 1) rows = search.all(quoted.join(" OR "), MAX_LOCAL_CANDIDATES);
-    return rows.filter(row => isProjectedMemoryPathValid(dir, row.path_rel))
-      .map(row => path.resolve(dir, row.path_rel));
+    const quote = (text: string) => `"${text.replaceAll('"', '""')}"`;
+    const groups = query.termGroups.map(group => `(${group.map(quote).join(" OR ")})`);
+    // Quoted phrases go to FTS verbatim and come first; prose terms still widen the set.
+    const rows = query.phrases.length
+      ? search.all(query.phrases.map(quote).join(" OR "), MAX_LOCAL_CANDIDATES) : [];
+    if (groups.length) {
+      let matches = search.all(groups.join(" AND "), MAX_LOCAL_CANDIDATES);
+      if (!matches.length && groups.length > 1) matches = search.all(groups.join(" OR "), MAX_LOCAL_CANDIDATES);
+      rows.push(...matches);
+    }
+    return [...new Set(rows.map(row => row.path_rel))].slice(0, MAX_LOCAL_CANDIDATES)
+      .filter(relative => isProjectedMemoryPathValid(dir, relative))
+      .map(relative => path.resolve(dir, relative));
   } catch (error) {
     log.debug(`Recall projection unavailable, using the local window: ${error}`);
     return [];
@@ -116,16 +124,15 @@ function projectedPaths(dir: string, terms: string[]): string[] {
 async function localCandidates(
   deps: RecallInternalDeps, plan: RecallPlan, prefilter: QueryAwarePrefilter | undefined, signal: AbortSignal,
 ): Promise<Candidates> {
-  const terms = normalizeRecallTokens(plan.retrievalQuery).slice(0, 16);
-  if (!terms.length) return { rows: [], source: "local_lexical" };
-  const tokens = new Set(terms);
+  const query = parseRecallSearchQuery(plan.retrievalQuery);
+  if (!query.termGroups.length && !query.phrases.length) return { rows: [], source: "local_lexical" };
   const readNamespace = async (namespace: string) => {
     const storage = await deps.storageRouter.storageFor(namespace);
     throwIfAborted(signal);
     const allowed = (file: string) => deps.namespaceFromPath(file) === namespace
       && (!prefilter?.candidatePaths || prefilter.candidatePaths.has(file))
       && !isGenericRecallExcludedPath(file, deps.config, "filesystem");
-    const paths = projectedPaths(storage.dir, terms).filter(allowed);
+    const paths = projectedPaths(storage.dir, query).filter(allowed);
     const memories = paths.length
       ? await Promise.all(paths.map(file => storage.readMemoryByPath(file)))
       : (await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, abortSignal: signal })).memories;
@@ -134,10 +141,10 @@ async function localCandidates(
     for (const memory of memories) {
       if (!memory || !allowed(memory.path) || isSupportPassportPrivateMemory(memory)) continue;
       const { content, frontmatter } = memory;
-      const hits = countRecallTokenOverlap(tokens, `${content.slice(0, 4096)} ${frontmatter.tags?.join(" ") ?? ""}`);
-      if (hits) rows.push({
+      const score = scoreRecallSearchText(query, `${content.slice(0, 4096)} ${frontmatter.tags?.join(" ") ?? ""}`);
+      if (score) rows.push({
         namespace, path: memory.path, docid: frontmatter.id, origin: frontmatter.origin,
-        snippet: content.slice(0, 400).replace(/\n/g, " "), score: hits / tokens.size,
+        snippet: content.slice(0, 400).replace(/\n/g, " "), score,
       });
     }
     return { rows, indexed: paths.length > 0 };
