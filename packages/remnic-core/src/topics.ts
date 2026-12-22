@@ -107,7 +107,8 @@ export function extractTopics(memories: MemoryFile[], topN = 50): TopicScore[] {
   }
   // Stable sort: equal-score terms keep first-seen insertion order.
   topics.sort((a, b) => b.score - a.score);
-  if (topics.length > topN) topics.length = topN;
+  const limit = Number.isNaN(topN) ? 0 : Math.max(0, Math.floor(topN));
+  if (topics.length > limit) topics.length = limit;
   return topics;
 }
 

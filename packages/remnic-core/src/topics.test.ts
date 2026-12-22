@@ -69,6 +69,14 @@ test("extractTopics caps the result at topN", () => {
   }
 });
 
+test("extractTopics clamps invalid topN values without invalid array lengths", () => {
+  const memories = [makeMemory("d1", "alpha beta"), makeMemory("d2", "alpha gamma")];
+  assert.deepEqual(extractTopics(memories, -1), []);
+  assert.deepEqual(extractTopics(memories, Number.NaN), []);
+  assert.equal(extractTopics(memories, Number.POSITIVE_INFINITY).length, 3);
+  assert.equal(extractTopics(memories, 1.9).length, 1);
+});
+
 test("extractTopics scales to a larger corpus without quadratic blow-up", () => {
   // Correctness + a generous wall-clock ceiling; mcp-tool-search-bench.ts
   // carries the measured lookup latency numbers. 500 memories x 30 tokens is

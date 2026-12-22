@@ -16,7 +16,6 @@ import { CANONICAL_MCP_PREFIX, toLegacyToolName, toolNameSuffix } from "./access
 import { capabilityAllowsOp, type TokenCapabilities } from "./access-token-capabilities.js";
 import { compareDeterministicStrings } from "./deterministic-order.js";
 import {
-  type McpToolSearchDocument,
   type McpToolSearchIndex,
   documentContainsQuery,
   documentMatchesAllQueryTerms,
