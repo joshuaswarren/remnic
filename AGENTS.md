@@ -397,6 +397,8 @@ remain. Work with this, not against it:
    and repository association alone do not establish agent trust.
    Without a bot or trusted-agent verdict, the gate fails at the poll deadline.
    A posted `CHANGES_REQUESTED` or dismissed review still fails the gate.
+   Only a later `success` check run from that same reviewer supersedes its
+   `CHANGES_REQUESTED`; a `neutral` run never does.
    A `skipped` reviewer check run (CodeRabbit on a bot-authored PR) blocks on
    its own, and is set aside only when a formal `APPROVED` review or a
    `success` reviewer check run exists on the current head.

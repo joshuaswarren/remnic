@@ -1189,3 +1189,35 @@ test("a skipped reviewer check run does not override a real review, and never pa
     assert.equal(evaluate({ reviews: approved, checkRuns: [run("coderabbitai", conclusion)] }).ok, false, conclusion);
   }
 });
+
+test("a neutral check run never clears a formal CHANGES_REQUESTED review", () => {
+  const currentHead = "a".repeat(40);
+  const at = "2026-12-22T10:00:00Z";
+  const run = (slug, conclusion, completed_at) => ({ name: slug, app: { slug }, head_sha: currentHead, conclusion, completed_at });
+  const review = (login, state, submitted_at) => ({ user: { login }, state, commit_id: currentHead, submitted_at });
+  const options = {
+    groups: parseReviewerGroups("cursor[bot]|cursor|coderabbitai[bot]|coderabbitai"),
+    headSha: currentHead,
+    headCommittedAt: at,
+    authorLogin: "wal-fleet-agent[bot]",
+    trustedAgentLogins: ["review-agent"],
+  };
+  const requested = review("cursor", "CHANGES_REQUESTED", "2026-12-22T11:00:00Z");
+  const laterNeutral = run("cursor", "neutral", "2026-12-22T11:05:00Z");
+
+  // All four on one head: CodeRabbit skip, formal rejection, later neutral from
+  // the same reviewer, trusted approval.
+  for (const checkRuns of [
+    [run("coderabbitai", "skipped", at), laterNeutral],
+    [laterNeutral],
+    [run("cursor", "success", "2026-12-22T10:30:00Z"), laterNeutral],
+  ]) {
+    const result = evaluateAiReviewGate({
+      ...options,
+      reviews: [requested, review("review-agent", "APPROVED", "2026-12-22T11:10:00Z")],
+      checkRuns,
+    });
+    assert.equal(result.ok, false, JSON.stringify(checkRuns));
+    assert.ok(result.blockers.some((blocker) => blocker.alias === "cursor" && blocker.state === "CHANGES_REQUESTED"));
+  }
+});

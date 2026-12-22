@@ -208,7 +208,7 @@ export function evaluateAiReviewGate({
   }
 
   const positiveByAlias = new Map();
-  const positiveCheckRunTimesByAlias = new Map();
+  const successCheckRunTimesByAlias = new Map();
   const blockers = [];
   const configuredAliases = new Set(groups.flat());
   const author = normalizeLogin(authorLogin);
@@ -292,9 +292,11 @@ export function evaluateAiReviewGate({
     if (BAD_CHECK_CONCLUSIONS.has(conclusion)) {
       blockers.push({ alias, kind: "check_run", state: conclusion || "unknown" });
     } else if (POSITIVE_CHECK_CONCLUSIONS.has(conclusion)) {
-      const previousPositiveTime = positiveCheckRunTimesByAlias.get(alias);
-      if (previousPositiveTime === undefined || checkTime > previousPositiveTime) {
-        positiveCheckRunTimesByAlias.set(alias, checkTime);
+      // Only `success` may later supersede a formal CHANGES_REQUESTED. A
+      // `neutral` run can satisfy a group, but it never clears a review.
+      const previousSuccessTime = successCheckRunTimesByAlias.get(alias);
+      if (conclusion === "success" && (previousSuccessTime === undefined || checkTime > previousSuccessTime)) {
+        successCheckRunTimesByAlias.set(alias, checkTime);
       }
       positiveByAlias.set(alias, { alias, kind: "check_run", state: conclusion });
     }
@@ -334,8 +336,8 @@ export function evaluateAiReviewGate({
     if (blocker.kind === "check_run" && blocker.state === "skipped") return !everyGroupReviewed;
     if (blocker.kind !== "review") return true;
     if (blocker.state === "DISMISSED") return true;
-    const positiveCheckRunTime = positiveCheckRunTimesByAlias.get(blocker.alias);
-    return positiveCheckRunTime === undefined || positiveCheckRunTime < (blocker.time ?? 0);
+    const successCheckRunTime = successCheckRunTimesByAlias.get(blocker.alias);
+    return successCheckRunTime === undefined || successCheckRunTime < (blocker.time ?? 0);
   });
 
   if (effectiveBlockers.length > 0) {
