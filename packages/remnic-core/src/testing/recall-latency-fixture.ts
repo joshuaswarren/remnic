@@ -197,7 +197,7 @@ export function makeCoordinator(config: PluginConfig, corpus: MemoryFile[]): Har
   return { coordinator: new RecallEntryCoordinator(deps), reads: () => reads };
 }
 
-async function timeIt(fn: () => Promise<unknown>): Promise<number> {
+async function timeIt<T>(fn: () => Promise<T>): Promise<number> {
   const t0 = performance.now();
   await fn();
   return performance.now() - t0;
