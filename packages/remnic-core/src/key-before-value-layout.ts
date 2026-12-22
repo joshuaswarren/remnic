@@ -137,6 +137,7 @@ function validateEntries(entries: readonly KeyBeforeValueEntry[]): KeyBeforeValu
  *  - key and value on separate lines → `missing-value` on the key line and `missing-key` on the value line;
  *  - neither appears anywhere → `absent`.
  *
+ * Line-bound diagnostics follow input-line order; absent entries follow in caller order.
  * An empty violation list means every rendered fact puts its entity key
  * before its value.
  */
@@ -167,5 +168,7 @@ export function lintKeyBeforeValueLayout(
       violations.push({ kind: "absent", key: entry.key, value: entry.value, entryId: entry.id, lineIndex: -1 });
     }
   }
-  return violations;
+  return violations.sort((a, b) =>
+    (a.lineIndex < 0 ? lines.length : a.lineIndex) - (b.lineIndex < 0 ? lines.length : b.lineIndex)
+  );
 }

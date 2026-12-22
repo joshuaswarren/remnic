@@ -115,6 +115,14 @@ test("lint checks every matching occurrence, including after a valid line", () =
   ]);
 });
 
+test("lint orders line diagnostics globally and absent entries last in caller order", () => {
+  const entries = [{ key: "count", value: "42" }, { key: "region", value: "blue" }];
+  const violations = lintKeyBeforeValueLayout(["- blue is region", "- 42 is count"], entries);
+  assert.deepEqual(violations.map((violation) => violation.lineIndex), [0, 1]);
+  const absent = lintKeyBeforeValueLayout([], [{ ...entries[0], id: "first" }, { ...entries[1], id: "second" }]);
+  assert.deepEqual(absent.map((violation) => violation.entryId), ["first", "second"]);
+});
+
 test("lint rejects entries whose key and value overlap as substrings", () => {
   assert.throws(
     () => lintKeyBeforeValueLayout(["- a: ab"], [{ key: "a", value: "ab" }]),
