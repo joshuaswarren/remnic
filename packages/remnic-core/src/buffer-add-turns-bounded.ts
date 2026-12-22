@@ -6,6 +6,7 @@ import {
   recordBufferedAdmissionIdempotencyKey,
 } from "./buffer-admission-idempotency.js";
 import { refuseOverCapBatch, resolveMaxTurnsPerSession } from "./buffer-session-cap.js";
+import type { PendingCharBudget } from "./buffer-pending-budget.js";
 import type { BufferSessionPersistence } from "./buffer-persistence.js";
 import type { BufferIngressCounters } from "./buffer-ingress-counters.js";
 import type { AddTurnMutationResult, AddTurnOutcome } from "./buffer-types.js";
@@ -20,7 +21,8 @@ export type AddTurnsBoundedOutcome =
 /** Why a bounded batch was refused; the batch itself still resolves to null. */
 export type BoundedAdmissionRefusal =
   | { reason: "session_turn_cap"; bufferKey: string; maxTurnsPerSession: number }
-  | { reason: "session_entry_cap"; maxSessionEntries: number };
+  | { reason: "session_entry_cap"; maxSessionEntries: number }
+  | { reason: "pending_size_cap"; maxPendingChars: number };
 
 export type BoundedRefusalListener = (refusal: BoundedAdmissionRefusal) => void;
 
@@ -32,6 +34,7 @@ export interface AddTurnsBoundedHost {
   readonly ingress: BufferIngressCounters;
   enqueueMutation<T>(work: () => Promise<T>): Promise<T>;
   loadUnlocked(): Promise<void>;
+  readonly pendingBudget: PendingCharBudget;
   peekEntry(bufferKey: string): BufferEntryState | null;
   recordTurnUnlocked(bufferKey: string, turn: BufferTurn): Promise<AddTurnMutationResult>;
   completeAddTurnOutcome(
@@ -63,6 +66,10 @@ export async function addTurnsBoundedWithAdmissionKey(
     const overCapKey = refuseOverCapBatch((key) => host.peekEntry(key) ?? null, batches, maxTurnsPerSession);
     if (overCapKey !== null) {
       onRefused?.({ reason: "session_turn_cap", bufferKey: overCapKey, maxTurnsPerSession });
+      return host.ingress.refuseAll(additions);
+    }
+    if (host.pendingBudget.refuses(host.state, additions.map(({ turn }) => turn))) {
+      onRefused?.({ reason: "pending_size_cap", maxPendingChars: host.pendingBudget.maxChars });
       return host.ingress.refuseAll(additions);
     }
     const entries = host.state.entries ?? {};

@@ -31,6 +31,7 @@ import {
 } from "./access-service.js";
 import { buildWithBriefingLocation, reapplyCategoryCoercion, splitCanonicalWriteRequest } from "./access-observe-write-category.js";
 import { abortError } from "./abort-error.js";
+import { qmdCollectionState, qmdProbeAvailable } from "./access-qmd-probes.js";
 import { withBriefingDeadline } from "./briefing-deadline.js";
 import { extractionForceFlush } from "./access-extraction-force-flush.js";
 import { forceFlushPreemptCall } from "./access-extraction-force-flush-preempt.js";
@@ -102,12 +103,6 @@ export interface AccessObserveWriteSurfaceDeps {
     objectiveStateStoreDir?: string;
   }>;
   readonly orchestrator: Orchestrator;
-  qmdCollectionState(
-    searchBackend: string,
-    qmdEnabled: boolean,
-    collection: string
-  ): Promise<EngramAccessQmdCollectionState>;
-  qmdProbeAvailable(searchBackend: string, qmdEnabled: boolean): Promise<boolean>;
   resolveCodingScopedWriteNamespace(
     request: CodingScopedWriteInput & {
       namespace?: string;
@@ -226,10 +221,10 @@ export class AccessObserveWriteSurface {
         embeddingBacklogThreshold: this.deps.orchestrator.config.qmdEmbeddingBacklogThreshold,
       };
     }
-    const diagnosticAvailable = await this.deps.qmdProbeAvailable(searchBackend, qmdEnabled);
+    const diagnosticAvailable = await qmdProbeAvailable(qmd, searchBackend, qmdEnabled);
     const operationalAvailable = diagnosticAvailable || qmd.isAvailable();
     const collectionState = diagnosticAvailable
-      ? await this.deps.qmdCollectionState(searchBackend, qmdEnabled, collection)
+      ? await qmdCollectionState(qmd, searchBackend, qmdEnabled, collection)
       : "unknown";
     const active = operationalAvailable && collectionState !== "missing";
     let degraded =

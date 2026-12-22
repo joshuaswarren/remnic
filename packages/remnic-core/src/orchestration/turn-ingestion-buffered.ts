@@ -185,6 +185,12 @@ function replayRefusal(
         `(${refusal.maxTurnsPerSession}) of unextracted turns; retry after extraction drains it`,
     );
   }
+  if (refusal?.reason === "pending_size_cap") {
+    return new ReplayAdmissionRefusedError(
+      `durable observe capture refused: extraction buffer holds its size limit ` +
+        `(${refusal.maxPendingChars} characters) of unextracted turns; retry after extraction drains it`,
+    );
+  }
   const refusedKey = batches.find((batch) => batch.turns.length > 0)?.bufferKey ?? "unknown";
   const cap = refusal?.reason === "session_entry_cap" ? ` (${refusal.maxSessionEntries})` : "";
   return new ReplayAdmissionRefusedError(

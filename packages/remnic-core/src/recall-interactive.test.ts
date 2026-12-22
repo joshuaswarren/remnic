@@ -36,12 +36,12 @@ async function fixture(t: test.TestContext) {
   await orchestrator.storage.writeMemory("fact", "Unrelated information about badgers.", { source: "import" });
   const { port } = await server.start();
   const url = `http://127.0.0.1:${port}/engram/v1/recall`;
-  async function recall(query: string, tags?: string[], deadlineMs?: number, topK = 1) {
+  async function recall(query: string, tags?: string[], deadlineMs?: number, topK = 1, clientTimeoutMs = 1000) {
     const start = performance.now();
     const { promise, resolve, reject } = Promise.withResolvers<IncomingMessage>();
     const req = request(url, {
       method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
-      signal: AbortSignal.timeout(1000),
+      signal: AbortSignal.timeout(clientTimeoutMs),
     }, resolve);
     req.on("error", reject);
     req.end(JSON.stringify({ query, mode: "full", sessionKey: "interactive", deadlineMs, topK, tags }));
@@ -199,4 +199,63 @@ test("a legacy projection without recall_fts still returns real memories", async
   assert.match(result.context, /8312/);
   assert.ok(result.sourcesUsed.includes("local_lexical"));
   assert.ok(!result.sourcesUsed.includes("local_fts5"), "no recall_fts table: no FTS source label");
+});
+
+// Real clock on purpose: the bug is a QMD error that lands after the local
+// read deadline has already passed.
+/** Lift the HTTP ceiling (read per request) so a loaded runner cannot abort the whole recall. */
+function liftRecallCeiling(t: test.TestContext) {
+  const before = process.env.REMNIC_RECALL_QMD_MS;
+  process.env.REMNIC_RECALL_QMD_MS = "60000";
+  t.after(() => {
+    if (before === undefined) delete process.env.REMNIC_RECALL_QMD_MS;
+    else process.env.REMNIC_RECALL_QMD_MS = before;
+  });
+}
+
+test("a late QMD backend error still serves local memories in the same request", async (t) => {
+  const { id, orchestrator, recall } = await fixture(t);
+  liftRecallCeiling(t);
+  orchestrator.config.qmdRecallCacheTtlMs = 0;
+  orchestrator.config.recallEnrichmentDeadlineMs = 400;
+  const storage = await orchestrator.getStorage(orchestrator.config.defaultNamespace);
+  const readWindow = storage.readMemoriesWindow.bind(storage);
+  let reads = 0;
+  t.mock.method(storage, "readMemoriesWindow", (options: Parameters<typeof readWindow>[0]) => {
+    reads += 1;
+    // Only the first, parallel local read hangs until its own budget aborts it.
+    return reads === 1 ? new Promise<never>(() => {}) : readWindow(options);
+  });
+  orchestrator.qmd.search = async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 320));
+    throw new Error("qmd backend error");
+  };
+  // Two local reads plus a late QMD failure: allow for a loaded runner.
+  const { result } = await recall("Citrine launch port", undefined, undefined, 1, 60_000);
+  assert.equal(reads, 2);
+  assert.deepEqual(result.memoryIds, [id]);
+  assert.match(result.context, /8312/);
+  assert.equal(result.fallbackUsed, true);
+});
+
+test("a slow QMD search is dropped once local memory already has an answer", async (t) => {
+  const { id, orchestrator, recall } = await fixture(t);
+  orchestrator.config.qmdRecallCacheTtlMs = 0;
+  liftRecallCeiling(t);
+  process.env.REMNIC_RECALL_QMD_HEDGE_MS = "20";
+  t.after(() => delete process.env.REMNIC_RECALL_QMD_HEDGE_MS);
+  let heldMs = Number.POSITIVE_INFINITY;
+  orchestrator.qmd.search = async (_query, _collection, _limit, _options, execution) => {
+    const started = performance.now();
+    const aborted = Promise.withResolvers<never>();
+    execution?.signal?.addEventListener("abort", () => {
+      heldMs = performance.now() - started;
+      aborted.reject(new Error("aborted"));
+    });
+    return aborted.promise;
+  };
+  // topK 2 with one lexical match: local alone cannot fill the limit.
+  const { result } = await recall("Citrine launch port", undefined, undefined, 2, 60_000);
+  assert.deepEqual(result.memoryIds, [id]);
+  assert.ok(heldMs < 350, `QMD was held ${heldMs} ms, close to its full budget`);
 });

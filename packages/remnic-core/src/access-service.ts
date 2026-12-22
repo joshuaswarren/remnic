@@ -30,6 +30,8 @@ import {
   resolveSecurityCapabilities,
 } from "./capabilities.js";
 import { CorpusWatermarkCache, computeServiceCorpusCensus } from "./corpus-watermark.js";
+import { HealthSwrCache } from "./health-swr-cache.js";
+import type { DrainClaimTotals } from "./storage/drain-claim-totals.js";
 import { ExtractionLivenessWarnThrottle, computeExtractionLivenessStatus } from "./extraction-liveness.js";
 import { readAggregateExtractionWatermark } from "./orchestration/extraction-watermark.js";
 import { ReplicaDivergenceMonitor } from "./replica-divergence.js";
@@ -1296,6 +1298,8 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   private readonly budget: CrossNamespaceBudget;
   private readonly auditAdapter: AccessAuditAdapter | null;
   private readonly corpusWatermarkCache = new CorpusWatermarkCache();
+  private readonly qmdHealthCache = new HealthSwrCache<EngramAccessQmdHealthResponse>();
+  private readonly claimTotalsCache = new HealthSwrCache<DrainClaimTotals>();
   private readonly replicaDivergenceMonitor: ReplicaDivergenceMonitor;
   private readonly injectedSupportPassportGatewayRoute: SupportPassportModelRoute | null;
   readonly reviewDeckEnabled: boolean;
@@ -2316,7 +2320,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       // #3442: claimed drain backlog from the root storage's sidecar scan —
       // cheap by contract (no claim-body parse, TTL-cached). Throwing is
       // surfaced inside the reader as a distinct degradation, not swallowed.
-      () => this.orchestrator.storage.bufferDrainClaims().claimTotals()
+      () => this.claimTotalsCache.get("claims", () => this.orchestrator.storage.bufferDrainClaims().claimTotals())
     );
     let scopedDegradedReason: string | null = null;
     if (extraction.degraded) {
@@ -2353,6 +2357,8 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       () => false,
     );
 
+    const qmdCollection = this.qmdCollectionForHealth(resolvedNamespace, storage.dir);
+
     return {
       ok: true,
       memoryDir: storage.dir,
@@ -2360,11 +2366,8 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       defaultNamespace: this.orchestrator.config.defaultNamespace,
       searchBackend,
       qmdEnabled,
-      qmd: await this.qmdHealth(
-        searchBackend,
-        qmdEnabled,
-        resolvedNamespace,
-        this.qmdCollectionForHealth(resolvedNamespace, storage.dir)
+      qmd: await this.qmdHealthCache.get(`${resolvedNamespace}:${qmdCollection}`, () =>
+        this.qmdHealth(searchBackend, qmdEnabled, resolvedNamespace, qmdCollection)
       ),
       nativeKnowledgeEnabled: this.orchestrator.config.nativeKnowledge?.enabled === true,
       projectionAvailable,
@@ -2423,60 +2426,6 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     fallbackCollection: string
   ): Promise<EngramAccessQmdHealthResponse | null> {
     return this.accessObserveWriteSurface.namespaceQmdHealth(searchBackend, qmdEnabled, namespace, fallbackCollection);
-  }
-
-  private async qmdCollectionState(
-    searchBackend: string,
-    qmdEnabled: boolean,
-    collection: string
-  ): Promise<EngramAccessQmdCollectionState> {
-    if (searchBackend !== "qmd" || !qmdEnabled) return "skipped";
-    const qmd = this.orchestrator.qmd;
-    if (!qmd.isAvailable()) return "unknown";
-    if (!qmd.checkCollection) return "skipped";
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2_000);
-    timer.unref?.();
-    try {
-      return await qmd.checkCollection(collection, {
-        signal: controller.signal,
-      });
-    } catch {
-      return "unknown";
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  private async qmdProbeAvailable(searchBackend: string, qmdEnabled: boolean): Promise<boolean> {
-    if (searchBackend !== "qmd" || !qmdEnabled) return false;
-    const qmd = this.orchestrator.qmd;
-    if (!qmd) return false;
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2_000);
-    timer.unref?.();
-    try {
-      return await new Promise<boolean>((resolve) => {
-        const onAbort = () => {
-          controller.signal.removeEventListener("abort", onAbort);
-          resolve(false);
-        };
-        controller.signal.addEventListener("abort", onAbort, { once: true });
-        const probe =
-          typeof qmd.checkAvailability === "function"
-            ? qmd.checkAvailability({ signal: controller.signal })
-            : qmd.probe();
-        probe
-          .then(resolve, () => resolve(false))
-          .finally(() => {
-            controller.signal.removeEventListener("abort", onAbort);
-          });
-      });
-    } finally {
-      clearTimeout(timer);
-    }
   }
 
   async actionConfidence(
