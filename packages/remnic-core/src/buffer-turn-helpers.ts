@@ -75,6 +75,31 @@ export interface AmbientCaptureProvenance {
   ambientCapture?: boolean;
 }
 
+export interface AsrTurnProvenance {
+  /**
+   * True when this turn's text is a speech-to-text hypothesis that had not
+   * finalised when the turn was recorded (Workbooks #272, AmphionLive). Set
+   * by the ingesting ASR subsystem, never from tool arguments — same
+   * anti-spoofing rule as `ambientCapture`. Extraction drops these turns: a
+   * streaming hypothesis is not something the user committed to saying.
+   */
+  asrPartial?: boolean;
+  /**
+   * True when the utterance was aborted before it finished — barge-in, an
+   * early key release, capture stopped mid-sentence. Set by the ingesting ASR
+   * subsystem, never from tool arguments. Extraction drops these turns so an
+   * aborted voice turn cannot pollute long-term memory.
+   */
+  asrInterrupted?: boolean;
+}
+
+/** Aborted speech-to-text turns must never reach long-term memory extraction. */
+export function isAbortedAsrTurn(
+  turn: Pick<BufferTurn, "asrPartial" | "asrInterrupted">,
+): boolean {
+  return turn.asrPartial === true || turn.asrInterrupted === true;
+}
+
 export function describeError(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (err === null) return "null";
@@ -117,6 +142,12 @@ export function copyBufferTurn(turn: BufferTurn): BufferTurn {
   }
   if (typeof turn.ambientCapture === "boolean") {
     copy.ambientCapture = turn.ambientCapture;
+  }
+  if (turn.asrPartial !== undefined) {
+    copy.asrPartial = turn.asrPartial;
+  }
+  if (turn.asrInterrupted !== undefined) {
+    copy.asrInterrupted = turn.asrInterrupted;
   }
   if (turn.sourceValidAt !== undefined) {
     copy.sourceValidAt = turn.sourceValidAt;
@@ -211,6 +242,8 @@ export function bufferTurnsEqual(left: BufferTurn | undefined, right: BufferTurn
     left.sourceConnector === right.sourceConnector &&
     left.originRole === right.originRole &&
     left.ambientCapture === right.ambientCapture &&
+    left.asrPartial === right.asrPartial &&
+    left.asrInterrupted === right.asrInterrupted &&
     left.sourceValidAt === right.sourceValidAt &&
     left.acceptedCapture === right.acceptedCapture &&
     left.codingContext?.projectId === right.codingContext?.projectId &&
@@ -254,6 +287,8 @@ export function bufferTurnIdentityKey(turn: BufferTurn): string {
     opt(turn.sourceConnector),
     opt(turn.originRole),
     optFlag(turn.ambientCapture),
+    optFlag(turn.asrPartial),
+    optFlag(turn.asrInterrupted),
     opt(turn.sourceValidAt),
     optFlag(turn.acceptedCapture),
     opt(ctx?.projectId),

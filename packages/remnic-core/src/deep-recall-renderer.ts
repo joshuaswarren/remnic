@@ -7,8 +7,19 @@
  */
 
 import type { DeepRecallResult } from "./deep-recall.js";
+import { applyRecallFraming, resolveRecallFraming } from "./recall-framing.js";
 
-export function renderDeepRecallResult(result: DeepRecallResult): string {
+export interface RenderDeepRecallOptions {
+  /** Per-call QCQ opt-in (Workbooks #273); default framing when absent. */
+  qcq?: boolean;
+  /** Query the recall answered — required for QCQ to apply. */
+  query?: string;
+}
+
+export function renderDeepRecallResult(
+  result: DeepRecallResult,
+  options: RenderDeepRecallOptions = {},
+): string {
   if (!result.ok) {
     return [`# Deep recall`, ``, `- error: ${result.error ?? "unknown"}`, ``].join("\n");
   }
@@ -37,5 +48,5 @@ export function renderDeepRecallResult(result: DeepRecallResult): string {
     }
   }
   lines.push("");
-  return lines.join("\n");
+  return applyRecallFraming(lines.join("\n"), resolveRecallFraming(options.qcq), options.query);
 }

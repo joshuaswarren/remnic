@@ -1,4 +1,4 @@
-import type { AmbientCaptureProvenance, BufferTurnOwner } from "./buffer-turn-helpers.js";
+import type { AmbientCaptureProvenance, AsrTurnProvenance, BufferTurnOwner } from "./buffer-turn-helpers.js";
 /**
  * BufferTurn — the durable extraction-buffer turn shape (#3251). Extracted to
  * a sibling module per the size-ratchet rule (AGENTS rule 7); `types.ts`
@@ -7,7 +7,7 @@ import type { AmbientCaptureProvenance, BufferTurnOwner } from "./buffer-turn-he
  */
 import type { SourceConnectorProvenance } from "./types.js";
 
-export interface BufferTurn extends SourceConnectorProvenance, BufferTurnOwner, AmbientCaptureProvenance {
+export interface BufferTurn extends SourceConnectorProvenance, BufferTurnOwner, AmbientCaptureProvenance, AsrTurnProvenance {
   role: "user" | "assistant";
   content: string;
   timestamp: string;

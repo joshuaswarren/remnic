@@ -1,5 +1,6 @@
 import OpenAI from "openai";
 import { isAbortError } from "./abort-error.js";
+import { isAbortedAsrTurn } from "./buffer-turn-helpers.js";
 import { log } from "./logger.js";
 import { delinearize } from "./delinearize.js";
 import { LocalLlmClient } from "./local-llm.js";
@@ -1079,7 +1080,12 @@ export class ExtractionEngine {
     const resolveEntities = memoizeExistingEntities(existingEntities);
 
     // Guard: skip if buffer is empty or all turns are whitespace-only
-    const substantiveTurns = turns.filter((t) => t.content.trim().length > 0);
+    // Aborted speech-to-text turns (Workbooks #272): a partial hypothesis or an
+    // interrupted utterance is real text but not committed speech, so it never
+    // reaches the model — and an all-aborted buffer skips extraction entirely.
+    const substantiveTurns = turns.filter(
+      (t) => t.content.trim().length > 0 && !isAbortedAsrTurn(t),
+    );
     if (substantiveTurns.length === 0) {
       log.debug("extraction skipped — no substantive turns in buffer");
       return { facts: [], profileUpdates: [], entities: [], questions: [] };

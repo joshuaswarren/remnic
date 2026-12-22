@@ -24,6 +24,7 @@ import {
   suggestionSubmitRequestSchema,
 } from "./access-schema.js";
 import { EngramAccessInputError, type EngramAccessService, type EngramAccessBriefingRequest } from "./access-service.js";
+import { renderDeepRecallResult } from "./deep-recall-renderer.js";
 import { enforceNamespaceAllowList, tokenCapabilityStore } from "./access-token-capabilities.js";
 import { projectTagProjectId } from "./coding/coding-namespace.js";
 import {
@@ -235,7 +236,7 @@ defineOperation({ name: "meetings_list", description: "List stored meeting recor
 defineOperation({ name: "meetings_get", description: "Get a stored meeting record by id.", schema: strictSchema({ id: S.str, namespace: S.str, sessionKey: S.str }), handler: async (input, ctx) => ({ result: await ctx.service.meetingsGet(reqStr(input.id, "id"), { authenticatedPrincipal: ctx.authenticatedPrincipal, namespace: optStr(input.namespace), sessionKey: optStr(input.sessionKey) }) }) });
 defineOperation({ name: "meetings_build", description: "Detect + fuse + store a day's meetings.", schema: strictSchema({ date: S.str, namespace: S.str, sessionKey: S.str }), handler: async (input, ctx) => ({ result: await ctx.service.meetingsBuild(reqStr(input.date, "date"), { authenticatedPrincipal: ctx.authenticatedPrincipal, namespace: optStr(input.namespace), sessionKey: optStr(input.sessionKey) }) }) });
 // === DEEP RECALL (issue #2332) — budgeted REFINE/EXPAND/STOP retrieval ===
-defineOperation({ name: "deep_recall", description: "Budgeted multi-hop deep recall over the anchor graph.", schema: strictSchema({ query: S.str, maxSteps: S.flexNum, namespace: S.str, sessionKey: S.str }), handler: async (input, ctx) => {
+defineOperation({ name: "deep_recall", description: "Budgeted multi-hop deep recall over the anchor graph.", schema: strictSchema({ query: S.str, maxSteps: S.flexNum, namespace: S.str, sessionKey: S.str, qcq: S.bool }), handler: async (input, ctx) => {
   const q = defStr(input.query, "");
   if (q.trim().length === 0) throw new EngramAccessInputError("deep_recall: query is required");
   // Strict boundary parse (issue #2915): `"abc"` must NOT silently become the
@@ -246,7 +247,12 @@ defineOperation({ name: "deep_recall", description: "Budgeted multi-hop deep rec
   } catch (err) {
     throw new EngramAccessInputError(`deep_recall: ${err instanceof Error ? err.message : String(err)}`);
   }
-  return { result: await ctx.service.deepRecall({ query: q, maxSteps, authenticatedPrincipal: ctx.authenticatedPrincipal, namespace: optStr(input.namespace), sessionKey: optStr(input.sessionKey), ...(ctx.abortSignal ? { abortSignal: ctx.abortSignal } : {}) }) };
+  const deepRecallRequest: Parameters<EngramAccessService["deepRecall"]>[0] = { query: q, maxSteps, authenticatedPrincipal: ctx.authenticatedPrincipal, namespace: optStr(input.namespace), sessionKey: optStr(input.sessionKey) };
+  if (ctx.abortSignal) deepRecallRequest.abortSignal = ctx.abortSignal;
+  const result = await ctx.service.deepRecall(deepRecallRequest);
+  // Per-call QCQ framing (Workbooks #273): the rendered answer states the query
+  // before and after the recalled context; default output is byte-identical.
+  return { result: { ...result, rendered: renderDeepRecallResult(result, { qcq: input.qcq === true, query: q }) } };
 } });
 
 // === ACTION CONFIDENCE + INSPECTOR + CAPSULE ===

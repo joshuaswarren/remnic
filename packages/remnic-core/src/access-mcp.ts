@@ -550,7 +550,6 @@ export class EngramMcpServer {
    * byte-identical to pre-feature (rule 39).
    */
   private readonly chatVisible: boolean;
-
   constructor(
     private readonly service: EngramAccessService,
     options: {
@@ -643,6 +642,7 @@ export class EngramMcpServer {
               type: "boolean",
               description: "Opt in to state-aware recall views (issue #1952); ORs with the recallStateViews config flag.",
             },
+            qcq: { type: "boolean", description: "Opt in to QCQ framing: the query is stated before and after the recalled context (Workbooks #273)." },
             searchOptions: engramRecallSearchOptionsMcpProperty,
             deadlineMs: {
               type: "number", minimum: 0,

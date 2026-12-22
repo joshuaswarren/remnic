@@ -7,6 +7,8 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - With `recallStandingBlock` enabled, the rendered standing memory block now freezes per session for at most 24h: the upper recall payload stays byte-identical across turns, dynamic per-turn recall appends strictly to the volatile tail, and the warm KV prefix survives mid-session memory writes. A frozen hit also skips the per-turn corpus scan the block used to pay for.
+- A live speech-to-text bridge can mark a turn partial or interrupted, and extraction drops those turns so an aborted voice turn cannot pollute long-term memory; an all-aborted buffer skips extraction instead of calling the model.
+- Opt-in QCQ recall framing (per-call `qcq: true` on `remnic_recall` / `deep_recall`): the query is stated before and after the recalled context. Off unless the caller asks; default output is unchanged.
 
 ### Fixed
 

@@ -19,6 +19,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { abortError, isPreemptedExtraction } from "../abort-error.js";
 import { SmartBuffer, type AddTurnOutcome } from "../buffer.js";
+import type { AsrTurnProvenance } from "../buffer-turn-helpers.js";
 import type { ImportTurn } from "../bulk-import/types.js";
 import { resolveNamespaceCapabilities, resolvePipelineProcessingCapabilities, resolveRecallAuxiliaryCapabilities } from "../capabilities.js";
 import type { CorrectionService } from "../correction/correction-service.js";
@@ -130,7 +131,7 @@ export interface TurnIngestionDeps {
  * Options for {@link TurnIngestionCoordinator.processTurn}.
  * Extends {@link SourceConnectorProvenance} to thread trusted connector identity.
  */
-export interface TurnIngestionOptions extends SourceConnectorProvenance {
+export interface TurnIngestionOptions extends SourceConnectorProvenance, AsrTurnProvenance {
   bufferKey?: string;
   logicalSessionKey?: string;
   providerThreadId?: string | null;
@@ -218,6 +219,10 @@ export class TurnIngestionCoordinator {
       turnFingerprint: options.turnFingerprint,
       ...(options.sourceConnector ? { sourceConnector: options.sourceConnector } : {}),
     };
+    // Server-set ASR provenance (Workbooks #272): the ingesting speech
+    // subsystem marks partial / interrupted turns here; never a tool argument.
+    if (options.asrPartial !== undefined) turn.asrPartial = options.asrPartial;
+    if (options.asrInterrupted !== undefined) turn.asrInterrupted = options.asrInterrupted;
 
     if (role === "user") await promoteInstantRulesForLiveTurns({ turns: [turn], config: this.deps.config, getStorage: (ns) => this.deps.getStorage(ns), dedup: this.deps.passiveCorrectionDedup, sessionKey: sessionKey ?? bufferKey, isLiveSession: true });
 
