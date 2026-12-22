@@ -49,7 +49,7 @@ function fakeService(capture: {
 }
 
 test("MCP advertises both engram.recall_xray and remnic_recall_xray", async () => {
-  const server = new EngramMcpServer(fakeService({ calls: [] }));
+  const server = new EngramMcpServer(fakeService({ calls: [] }), { toolProfile: "full" });
   await server.handleRequest({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
   const tools = await server.handleRequest({
     jsonrpc: "2.0",

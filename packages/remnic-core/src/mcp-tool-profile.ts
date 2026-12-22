@@ -70,6 +70,14 @@ export function resolveMcpToolProfile(value: McpToolProfileInput): McpToolProfil
 }
 
 /**
+ * The operator-authored config keys this resolver consults. The raw plugin
+ * config stays untyped JSON; only `mcpToolProfile` is read here.
+ */
+export interface McpToolProfileRawConfig {
+  mcpToolProfile?: unknown;
+}
+
+/**
  * Resolve config, raw plugin config, and environment in precedence order.
  * OpenClaw materializes the schema-default `core` into the merged config;
  * an empty raw config means that value was not operator-authored, so the
@@ -77,12 +85,14 @@ export function resolveMcpToolProfile(value: McpToolProfileInput): McpToolProfil
  */
 export function resolveMcpToolProfileConfig(
   configValue: McpToolProfileInput,
-  rawOperatorConfig: Record<string, unknown> | undefined | null,
+  rawOperatorConfig: McpToolProfileRawConfig | undefined | null,
   envValue: McpToolProfileInput,
 ): McpToolProfile {
   if (rawOperatorConfig === undefined) {
     if (configValue !== undefined && configValue !== null) return resolveMcpToolProfile(configValue);
   } else {
+    // SAFETY: raw operator config is untyped JSON; resolveMcpToolProfile
+    // normalizes scalars via String() and throws on bad spellings (rule 51).
     const rawValue = rawOperatorConfig?.mcpToolProfile as McpToolProfileInput;
     const rawAuthored = rawValue !== undefined && rawValue !== null;
     const nonDefaultMergedValue =

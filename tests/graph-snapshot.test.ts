@@ -618,7 +618,7 @@ test("HTTP /engram/v1/graph/snapshot forwards filters to the service", async () 
 
 test("MCP graph_snapshot tool is exposed under both prefixes", async () => {
   const service = createFakeService();
-  const mcp = new EngramMcpServer(service);
+  const mcp = new EngramMcpServer(service, { toolProfile: "full" });
   const init = await mcp.handleRequest({
     jsonrpc: "2.0",
     id: 1,

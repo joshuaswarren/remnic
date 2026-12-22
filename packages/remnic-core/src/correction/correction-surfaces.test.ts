@@ -122,7 +122,7 @@ test("tools/list gate: correction tools absent when correctionVisible off (byte-
 test("tools/list gate: correction tools present when correctionVisible on (default)", async () => {
   const stub = { briefingEnabled: true } as unknown as EngramAccessService;
   // correctionVisible defaults to true (enabled by default — plan is read-only).
-  const server = new EngramMcpServer(stub, { emitLegacyTools: true });
+  const server = new EngramMcpServer(stub, { emitLegacyTools: true, toolProfile: "full" });
   const response = await server.handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" });
   const names = extractToolNames(response);
   assert.equal(names.has("engram.memory_correct_plan"), true, "plan tool must be present by default");

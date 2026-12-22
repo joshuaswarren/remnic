@@ -1077,7 +1077,7 @@ test("MCP extraction force-flush dispatches scope, deadline, and cancellation to
 });
 
 test("MCP tools/list exposes LCM compaction tools under remnic aliases", async () => {
-  const server = new EngramMcpServer(makeMockService());
+  const server = new EngramMcpServer(makeMockService(), { toolProfile: "full" });
 
   const response = await server.handleRequest({
     jsonrpc: "2.0",
@@ -1548,7 +1548,7 @@ test("MCP external_wiki_search exposes aliases and dispatches the stable result"
         }],
       },
     } as unknown as EngramAccessService;
-    const server = new EngramMcpServer(service);
+    const server = new EngramMcpServer(service, { toolProfile: "full" });
 
     const listed = await server.handleRequest({
       jsonrpc: "2.0",

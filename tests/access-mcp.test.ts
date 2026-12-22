@@ -404,7 +404,7 @@ test("MCP initialize negotiates the protocol version per spec", async () => {
 });
 
 test("MCP tools/list marks read-only tools with readOnlyHint and leaves write tools unmarked", async () => {
-  const server = new EngramMcpServer(createFakeService());
+  const server = new EngramMcpServer(createFakeService(), { toolProfile: "full" });
   await server.handleRequest({
     jsonrpc: "2.0",
     id: 1,
@@ -1350,7 +1350,7 @@ test("MCP tools/list: every tool (including engram.* aliases) declares an output
 });
 
 test("MCP tools/list: key tools have outputSchema with declared properties", async () => {
-  const server = new EngramMcpServer(createFakeService());
+  const server = new EngramMcpServer(createFakeService(), { toolProfile: "full" });
   const resp = await server.handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
   const tools = fieldOf(fieldOf(resp, "result"), "tools") as unknown as Array<Record<string, unknown>>;
   const keyTools = [
@@ -1377,7 +1377,7 @@ test("MCP tools/list: key tools have outputSchema with declared properties", asy
 });
 
 test("MCP tools/call: structuredContent typeof matches declared outputSchema type", async () => {
-  const server = new EngramMcpServer(createFakeService());
+  const server = new EngramMcpServer(createFakeService(), { toolProfile: "full" });
   const listResp = await server.handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
   const tools = fieldOf(fieldOf(listResp, "result"), "tools") as unknown as Array<Record<string, unknown>>;
   const schemaTypeByTool = new Map<string, unknown>();
@@ -1529,7 +1529,7 @@ test("AJV: structuredContent validates against declared outputSchema for represe
     }),
   } as unknown as EngramAccessService;
 
-  const server = new EngramMcpServer(service);
+  const server = new EngramMcpServer(service, { toolProfile: "full" });
   await server.handleRequest({
     jsonrpc: "2.0",
     id: 1,
@@ -1718,7 +1718,7 @@ test("AJV: structuredContent validates against declared outputSchema for represe
 
   // memory_chat: real schema from chatVisible=true server + exhaustive matrix
   {
-    const chatServer = new EngramMcpServer(createFakeService(), { chatVisible: true });
+    const chatServer = new EngramMcpServer(createFakeService(), { chatVisible: true, toolProfile: "full" });
     const chatList = await chatServer.handleRequest({ jsonrpc: "2.0", id: 6, method: "tools/list", params: {} });
     const chatTools = fieldOf(fieldOf(chatList, "result"), "tools") as Array<Record<string, unknown>>;
     const mcTool = chatTools.find((t) => fieldOf(t, "name") === "engram.memory_chat");
