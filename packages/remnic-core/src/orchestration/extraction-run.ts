@@ -212,7 +212,8 @@ export class ExtractionRunCoordinator {
 
     const bufferKey = options.bufferKey ?? turns[0]?.sessionKey ?? "default";
     const fingerprint = this.buildExtractionFingerprint(turns, bufferKey);
-    if (!fingerprint) return false;
+    // A window of only aborted speech has no fingerprint; queue it so the run clears it unextracted.
+    if (!fingerprint) return turns.some((turn) => isAbortedAsrTurn(turn));
     const now = Date.now();
     const seenAt = this.recentExtractionFingerprints.get(fingerprint);
     if (seenAt && now - seenAt < this.config.extractionDedupeWindowMs) {

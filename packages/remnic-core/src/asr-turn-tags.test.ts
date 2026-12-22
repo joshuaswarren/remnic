@@ -9,6 +9,7 @@ import {
   bufferTurnsEqual,
   copyBufferTurn,
   isAbortedAsrTurn,
+  subtractBufferTurnsByMarkers,
 } from "./buffer-turn-helpers.js";
 import { parseConfig } from "./config.js";
 import { ExtractionEngine } from "./extraction.js";
@@ -110,6 +111,20 @@ test("bufferTurnIdentityKey separates tagged turns from untagged ones", () => {
   assert.notEqual(bufferTurnIdentityKey(INTERRUPTED_TURN), bufferTurnIdentityKey({ ...INTERRUPTED_TURN, asrInterrupted: undefined }));
   assert.notEqual(bufferTurnIdentityKey(PARTIAL_TURN), bufferTurnIdentityKey({ ...PARTIAL_TURN, asrPartial: undefined }));
   assert.equal(bufferTurnIdentityKey(INTERRUPTED_TURN), bufferTurnIdentityKey(copyBufferTurn(INTERRUPTED_TURN)));
+});
+
+test("a drain tombstone stored before the ASR tags existed still covers its untagged turn", () => {
+  const turn: BufferTurn = {
+    role: "user",
+    content: TYPED_LINE,
+    timestamp: "2026-12-22T10:00:00.000Z",
+    sessionKey: "s1",
+  };
+  // Written by the build before asrPartial / asrInterrupted joined the identity key.
+  const stored = [{ g: "szbAI2wvqr0nHxo3jm4BXs0GKyYtzH8Ff3OeBD+k0ao=", n: 1 }];
+  assert.deepEqual(subtractBufferTurnsByMarkers([turn], stored), [], "an extracted turn must not come back after an upgrade");
+  const tagged = { ...turn, asrPartial: true };
+  assert.deepEqual(subtractBufferTurnsByMarkers([tagged], stored), [tagged], "a tagged twin is a different turn");
 });
 
 test("isAbortedAsrTurn covers both tags and nothing else", () => {

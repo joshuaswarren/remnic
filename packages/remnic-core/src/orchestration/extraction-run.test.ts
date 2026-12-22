@@ -292,6 +292,35 @@ test("context-only extraction honors scoped principal and namespace overrides", 
   }
 });
 
+test("a window of only aborted ASR turns is queued and cleared without a model call", async () => {
+  const harness = await makeHarness();
+  try {
+    const bufferKey = "asr-session";
+    for (const [second, tag] of [[1, { asrPartial: true }], [2, { asrInterrupted: true }]] as const) {
+      await harness.buffer.addTurn(bufferKey, {
+        role: "user",
+        content: "so then the pricing tier we agreed",
+        timestamp: `2026-12-22T10:00:0${second}.000Z`,
+        sessionKey: bufferKey,
+        ...tag,
+      });
+    }
+    const window = harness.buffer.getTurns(bufferKey);
+    assert.equal(window.length, 2);
+
+    const coordinator = harness.newCoordinator();
+    assert.equal(coordinator.shouldQueueExtraction(window, { bufferKey }), true);
+    assert.equal(coordinator.shouldQueueExtraction(window, { bufferKey }), true, "no fingerprint was reserved");
+    const result = await coordinator.runExtraction(window, { bufferKey });
+
+    assert.equal(result.reason, "empty_normalized_turns");
+    assert.equal(harness.engineCalls(), 0);
+    assert.deepEqual(harness.buffer.getTurns(bufferKey), []);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("context-only extraction bounds passive capture by its deadline", async () => {
   const harness = await makeHarness();
   try {
@@ -2364,7 +2393,7 @@ test("an aborted ASR turn does not reserve the extraction fingerprint of its fin
     const at = "2026-12-21T12:00:00.000Z";
     const line = "use pnpm instead of npm here";
 
-    assert.equal(coord.shouldQueueExtraction([{ role: "user", content: line, timestamp: at, asrPartial: true }]), false);
+    assert.equal(coord.shouldQueueExtraction([{ role: "user", content: line, timestamp: at, asrPartial: true }]), true, "queued so the run clears it");
     assert.equal(coord.shouldQueueExtraction([{ role: "user", content: line, timestamp: at }]), true, "the final is admitted");
     assert.equal(coord.shouldQueueExtraction([{ role: "user", content: line, timestamp: at }]), false, "a repeated final still dedupes");
   } finally {
@@ -2378,7 +2407,7 @@ test("a fingerprinted aborted ASR turn does not reserve its final either", async
     const coord = h.newCoordinator();
     const base = { role: "user" as const, content: "signed", timestamp: "2026-12-21T12:00:00.000Z", turnFingerprint: "fp-1" };
 
-    assert.equal(coord.shouldQueueExtraction([{ ...base, asrInterrupted: true }]), false);
+    assert.equal(coord.shouldQueueExtraction([{ ...base, asrInterrupted: true }]), true, "queued so the run clears it");
     assert.equal(coord.shouldQueueExtraction([base]), true, "the final is admitted");
     assert.equal(coord.shouldQueueExtraction([base]), false, "a repeated final still dedupes");
   } finally {

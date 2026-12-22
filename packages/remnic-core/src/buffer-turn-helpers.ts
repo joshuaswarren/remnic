@@ -279,7 +279,7 @@ export function bufferTurnIdentityKey(turn: BufferTurn): string {
   const optFlag = (value: boolean | undefined): string =>
     value === undefined ? "\u0001undefined" : String(value);
   const ctx = turn.codingContext;
-  return JSON.stringify([
+  const fields = [
     turn.role,
     turn.content,
     turn.timestamp,
@@ -292,8 +292,6 @@ export function bufferTurnIdentityKey(turn: BufferTurn): string {
     opt(turn.sourceConnector),
     opt(turn.originRole),
     optFlag(turn.ambientCapture),
-    optFlag(turn.asrPartial),
-    optFlag(turn.asrInterrupted),
     opt(turn.sourceValidAt),
     optFlag(turn.acceptedCapture),
     opt(ctx?.projectId),
@@ -303,7 +301,13 @@ export function bufferTurnIdentityKey(turn: BufferTurn): string {
     opt(turn.writeNamespaceOverride),
     opt(turn.principalOverride),
     opt(turn.scopeProfileWritePlan ? scopeProfilePlanIdentity(turn.scopeProfileWritePlan) : undefined),
-  ]);
+  ];
+  // Digests of this key are stored in drain tombstones and the session WAL, so a turn without
+  // ASR provenance must keep the encoding it had before the tags existed.
+  if (turn.asrPartial !== undefined || turn.asrInterrupted !== undefined) {
+    fields.push(optFlag(turn.asrPartial), optFlag(turn.asrInterrupted));
+  }
+  return JSON.stringify(fields);
 }
 
 /**

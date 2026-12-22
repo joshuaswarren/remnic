@@ -4,8 +4,9 @@
  * and again AFTER it, so a long context block cannot bury the question.
  *
  * Default framing is unchanged — the shape only applies when the caller opts
- * in per call (`qcq: true` on `remnic_recall` / `deep_recall`), and only when
- * a query is present.
+ * in per call (`qcq: true` on `recall` over MCP or HTTP, or on `deep_recall`
+ * over MCP), and only when a query is present. The recall budget bounds the
+ * recalled context; the two query copies the caller asked for come on top.
  */
 export type RecallFraming = "default" | "qcq";
 
