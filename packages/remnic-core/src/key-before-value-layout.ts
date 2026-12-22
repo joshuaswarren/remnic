@@ -69,7 +69,8 @@ export class KeyBeforeValueLayoutError extends Error {
 
 /** Canonical standing-recall line: `- <key>: <value>` — key before value. */
 export function renderKeyBeforeValueLine(entry: { key: string; value: string }): string {
-  return `${KBV_LINE_PREFIX}${entry.key}: ${entry.value}`;
+  const checked = validateEntries([entry])[0];
+  return `${KBV_LINE_PREFIX}${checked.key}: ${checked.value}`;
 }
 
 const EntrySchema = Type.Object({ id: Type.Optional(Type.String()), key: Type.String(), value: Type.String() });
@@ -102,6 +103,12 @@ function validateEntries(entries: readonly KeyBeforeValueEntry[]): KeyBeforeValu
           line: `entry ${i} requires non-empty key and value`,
         },
       ]);
+    }
+    if (/[\r\n]/.test(key) || /[\r\n]/.test(value)) {
+      throw new KeyBeforeValueLayoutError([{
+        kind: "absent", key, value, entryId: entry.id, lineIndex: -1,
+        line: `entry ${i} requires single-line key and value`,
+      }]);
     }
     if (key.includes(value) || value.includes(key)) {
       throw new KeyBeforeValueLayoutError([
@@ -144,8 +151,9 @@ export function lintKeyBeforeValueLayout(
     let sawValueOnly: { index: number; line: string } | undefined;
     let judged = false;
     for (const [index, line] of lines.entries()) {
-      const ki = line.indexOf(entry.key);
-      const vi = line.indexOf(entry.value);
+      const content = line.startsWith(KBV_LINE_PREFIX) ? line.slice(KBV_LINE_PREFIX.length) : line;
+      const ki = content.indexOf(entry.key);
+      const vi = content.indexOf(entry.value);
       if (ki >= 0 && vi >= 0) {
         if (vi < ki) {
           violations.push({

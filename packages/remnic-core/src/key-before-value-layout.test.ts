@@ -92,6 +92,17 @@ test("error enumerates every violation and carries them for the host log", () =>
   assert.equal(err.violations.length, 2);
 });
 
+test("lint ignores the structural bullet when a value is a hyphen", () => {
+  const entry = { key: "region", value: "-" };
+  assert.deepEqual(lintKeyBeforeValueLayout([renderKeyBeforeValueLine(entry)], [entry]), []);
+  assert.equal(lintKeyBeforeValueLayout(["- - is region"], [entry])[0].kind, "value-before-key");
+});
+
+test("render and lint reject embedded line breaks", () => {
+  assert.throws(() => renderKeyBeforeValueLine({ key: "region", value: "blue\nnorth" }), /single-line/);
+  assert.throws(() => lintKeyBeforeValueLayout([], [{ key: "region", value: "blue\r\nnorth" }]), /single-line/);
+});
+
 test("lint rejects entries whose key and value overlap as substrings", () => {
   assert.throws(
     () => lintKeyBeforeValueLayout(["- a: ab"], [{ key: "a", value: "ab" }]),

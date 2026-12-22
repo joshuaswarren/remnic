@@ -165,8 +165,8 @@ export function buildNiahGrid(opts: {
 
 /** Exact-token match: the value must appear as a whole token. */
 export function scoreNiahResponse(text: string, value: string): boolean {
-  const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`\\b${escaped}\\b`).test(text);
+  const candidates = text.match(/\b\d{6}\b/g) ?? [];
+  return candidates.length === 1 && candidates[0] === value;
 }
 
 export interface NiahPairSummary {

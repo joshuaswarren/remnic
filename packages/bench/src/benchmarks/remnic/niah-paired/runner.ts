@@ -78,6 +78,10 @@ export async function runNiahPairedBenchmark(options: NiahPairedRunOptions): Pro
     );
   }
 
+  if (options.mode === "full" && options.iterations !== undefined && options.iterations !== 1) {
+    throw new Error("niah-paired supports one iteration per full-mode run");
+  }
+
   const seed = options.seed ?? 0;
   const rows = selectGrid(options.mode, options.limit, seed);
   const tasks: TaskResult[] = [];

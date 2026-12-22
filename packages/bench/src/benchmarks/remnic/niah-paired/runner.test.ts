@@ -88,6 +88,7 @@ test("scorer: exact-token match", () => {
   assert.ok(scoreNiahResponse("The code is 048291.", "048291"));
   assert.ok(!scoreNiahResponse("0482917", "048291"));
   assert.ok(!scoreNiahResponse("048292", "048291"));
+  assert.ok(!scoreNiahResponse("048291 or 048292", "048291"));
 });
 
 test("fixture: needleLine renders both clause orders", () => {
@@ -131,6 +132,13 @@ test("runner: rejects a limit that splits a forward/reversed pair", async () => 
   await assert.rejects(
     runNiahPairedBenchmark({ ...optionsFor(responder(() => "unknown")), limit: 3 }),
     /positive even integer/
+  );
+});
+
+test("runner: rejects unsupported full-mode iteration counts", async () => {
+  await assert.rejects(
+    runNiahPairedBenchmark({ ...optionsFor(responder(() => "unknown")), mode: "full", iterations: 2 }),
+    /one iteration/
   );
 });
 
