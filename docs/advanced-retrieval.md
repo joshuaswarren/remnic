@@ -115,6 +115,21 @@ Config keys:
 
 See [Retrieval explain](./retrieval-explain.md) for the shape of the tier annotation and the shipped CLI / HTTP / MCP surfaces that expose it.
 
+### Confidence gate and abstention
+
+`recallConfidenceGateEnabled` (default `false`) turns on two checks:
+
+- **Search score:** recall injects no memories when the best match scores below
+  `recallConfidenceGateThreshold`.
+- **Calibrated confidence:** each memory's stated confidence is adjusted by its
+  recorded outcomes: `(2 × confidence + successes) / (2 + successes + failures)`.
+  Recall drops a memory whose result is below 0.4. If every match is dropped, the
+  context says that the answer is unknown. Entity hints follow the same rule through
+  the memories linked to the entity. An entity with no linked memories is unchanged.
+
+To measure calibration, score labeled answers with `expectedCalibrationError` from
+`@remnic/bench`. A score of 0 means that stated confidence matches accuracy.
+
 ## Example: enable local-only re-ranking
 
 In `openclaw.json`:

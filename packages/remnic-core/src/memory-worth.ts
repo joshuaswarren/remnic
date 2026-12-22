@@ -109,6 +109,21 @@ export interface MemoryWorthResult {
 const MAX_COUNTER = 1e12;
 
 /**
+ * Chance that a memory is right, given how it did in use. The extraction
+ * confidence is the prior and weighs as much as the two pseudo-observations of
+ * the Laplace prior below, so with no outcomes the stated confidence stands.
+ * An unreadable confidence falls back to that prior's neutral 0.5.
+ */
+export function calibratedConfidence(
+  fm: { confidence: number; mw_success?: number; mw_fail?: number },
+): number {
+  const prior = Number.isFinite(fm.confidence) ? fm.confidence : 0.5;
+  const success = fm.mw_success ?? 0;
+  const fail = fm.mw_fail ?? 0;
+  return (2 * prior + success) / (2 + success + fail);
+}
+
+/**
  * Classify a counter into `{ok, value}` for the scorer:
  *   - `{ok: true, value}` means the input was absent or a valid non-negative
  *     integer within range. Treated as a normal signal.

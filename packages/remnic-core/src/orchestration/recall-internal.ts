@@ -67,7 +67,7 @@ import { isDisagreementPrompt } from "../signal.js";
 import { buildTargetedFactRecallSection, shouldRecallTargetedFactEvidence } from "../targeted-fact-recall.js";
 import { queryTemporalTimelineAsync } from "../temporal-index.js";
 import { type TrustStageResultItem, projectTrustForXray } from "../trust-score-stage.js";
-import { createdAfterRewindAnchor, isValidAsOf, rewindAnchorMs } from "../temporal-validity.js";
+import { createdAfterRewindAnchor, dropSectionsUncheckedForAsOf, isValidAsOf, rewindAnchorMs } from "../temporal-validity.js";
 import { buildTemporalTimelineRecallSection, type TemporalTimelineRecallItem } from "../temporal-timeline-recall.js";
 import { searchTrustZoneRecords } from "../trust-zones.js";
 import type { IdentityInjectionMode, MemoryFile, QmdSearchResult, RecallPlanMode } from "../types.js";
@@ -1141,6 +1141,7 @@ export class RecallInternalCoordinator {
           );
           const artifactEligible = (artifact: MemoryFile) =>
             !createdAfterRewindAnchor(artifact.frontmatter, asOfTsMs) &&
+            (asOfMs === undefined || isValidAsOf(artifact.frontmatter, asOfMs)) &&
             (!lifecycleCaps.extractionScopeClassification || canRecallToolScopedMemory(artifact.frontmatter, options.sourceConnector));
           return results.filter(artifactEligible);
         },
@@ -3265,7 +3266,8 @@ export class RecallInternalCoordinator {
 
         // Legacy fallback: LCM turn indexes are local to one session, so keep
         // first-non-empty semantics and never interleave them across sessions.
-        if (!eventOrderSection && this.deps.lcmEngine?.enabled) {
+        // Raw turns are not checked against `asOf`, so a pinned recall skips them.
+        if (!eventOrderSection && asOfMs === undefined && this.deps.lcmEngine?.enabled) {
           eventOrderSection = await firstNonEmptyLcmRead(
             (lcmSessionId) =>
               buildEventOrderRecallSection({
@@ -3316,7 +3318,7 @@ export class RecallInternalCoordinator {
         "peer-profile",
         peerProfileSection,
       );
-      if (!peerSectionAppended) {
+      if (!peerSectionAppended || asOfMs !== undefined) {
         // Section was gated out — treat as null (feature on + peer registered,
         // but no context actually injected).
         peerProfileXrayAnnotation = null;
@@ -3949,7 +3951,8 @@ export class RecallInternalCoordinator {
             stateViewPacketActive,
           ).appliedResults;
       // E-Mem-inspired memory reconstruction: fill gaps for referenced entities
-      if (resolveRecallEnhancementCapabilities(this.deps.config).memoryReconstruction && memoryResults.length > 0) {
+      // Entity files describe the present, so a pinned recall must not expand them.
+      if (resolveRecallEnhancementCapabilities(this.deps.config).memoryReconstruction && asOfMs === undefined && memoryResults.length > 0) {
         try {
           const snippets = memoryResults.map((r) => r.snippet);
           // Extract entity paths already present in recall results to avoid duplicates
@@ -4051,7 +4054,7 @@ export class RecallInternalCoordinator {
               recallNamespaces,
               retrievalQuery,
               undefined,
-              { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector, dropUnresolved: asOfTsMs !== undefined },
+              { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector, dropUnresolved: asOfMs !== undefined || asOfTsMs !== undefined },
             );
             xrayBranchPoolSize.hot_embedding = Math.max(
               xrayBranchPoolSize.hot_embedding,
@@ -4269,7 +4272,7 @@ export class RecallInternalCoordinator {
               recallNamespaces,
               retrievalQuery,
               undefined,
-              { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector, dropUnresolved: asOfTsMs !== undefined },
+              { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector, dropUnresolved: asOfMs !== undefined || asOfTsMs !== undefined },
             );
             // MMR runs on the pre-truncation pool (see the hot-embedding branch).
             xrayBranchPoolSize.hot_embedding = Math.max(
@@ -4832,7 +4835,7 @@ export class RecallInternalCoordinator {
     const contradictionAlertsSection = maybeBuildContradictionAlertsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("contradictions", true), memoryDir: profileStorage.dir, recalledResults: xrayRecalledResults, query: retrievalQuery, namespace: selfNamespace });
     if (contradictionAlertsSection) this.deps.appendRecallSection(sectionBuckets, "contradictions", contradictionAlertsSection);
     let curiosityFooter: string | undefined, curiosityQuestionSelected = false, curiosityFooterTruncated = false;
-    const questionsEnabled = this.deps.config.injectQuestions &&
+    const questionsEnabled = this.deps.config.injectQuestions && asOfMs === undefined &&
       this.deps.isRecallSectionEnabled("questions", true);
     const surfacedQuestions = questionsEnabled
       ? selectSurfacedQuestions(
@@ -4924,6 +4927,7 @@ export class RecallInternalCoordinator {
     } catch (err) {
       log.debug("episodic-context: section degraded after error", err);
     }
+    if (asOfMs !== undefined) dropSectionsUncheckedForAsOf(sectionBuckets);
     const recallBudgetChars = this.deps.getRecallBudgetChars(options.budgetCharsOverride);
     const assembledRecall = this.deps.assembleRecallSections(
       sectionBuckets, contextBudgetForFooter(recallBudgetChars, curiosityFooter),

@@ -22,7 +22,9 @@ import {
   yieldEntityRecallScan,
   yieldEntityRecallScanEvery,
 } from "./entity-recall-cancellation.js";
-import { applyCarriedMemorySnippets } from "./entity-mention-carry.js";
+import { applyCarriedMemorySnippets, type CarriedMemorySnippet } from "./entity-mention-carry.js";
+import { ENTITY_ABSTENTION, withReliableClaims } from "./entity-claim-confidence.js";
+import { calibratedConfidence } from "./memory-worth.js";
 import {
   entityMentionCacheGeneration,
   entityMentionIdentity,
@@ -286,12 +288,13 @@ async function resolveEntityIndexStorages(
   }
   return storages.length > 0 ? storages : [storage];
 }
-type CarriedMemorySnippets = Map<string, { memorySnippets: string[]; memorySnippetOrigins?: (string | undefined)[] }>;
+type CarriedMemorySnippets = Map<string, CarriedMemorySnippet>;
 
 function carriedMemorySnippets(index: EntityMentionIndex): CarriedMemorySnippets {
   return new Map(index.entities.map((entry) => [entry.canonicalId, {
     memorySnippets: entry.memorySnippets.slice(),
     memorySnippetOrigins: entry.memorySnippetOrigins?.slice(),
+    memorySnippetConfidences: entry.memorySnippetConfidences?.slice(),
   }]));
 }
 
@@ -477,9 +480,16 @@ async function buildEntityMentionIndex(
       const entry = typeof memory.frontmatter.entityRef === "string" ? entities.get(memory.frontmatter.entityRef) : undefined;
       if (!entry) continue;
       const snippet = await readMemorySnippet(memory);
-      if (entry.memorySnippets.includes(snippet)) continue;
+      const confidence = calibratedConfidence(memory.frontmatter);
+      const confidences = (entry.memorySnippetConfidences ??= []);
+      const duplicate = entry.memorySnippets.indexOf(snippet);
+      if (duplicate !== -1) {
+        confidences[duplicate] = Math.max(confidences[duplicate]!, confidence);
+        continue;
+      }
       entry.memorySnippets.push(snippet);
       entry.memorySnippetOrigins = [...(entry.memorySnippetOrigins ?? []), memory.frontmatter.origin];
+      confidences.push(confidence);
     }
   }
   // Each remaining phase is another synchronous pass over the whole index
@@ -1092,7 +1102,11 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
     : options.maxHints;
   const rankedCandidates = candidates.slice(0, candidateLimit);
   const enriched = await Promise.all(
-    rankedCandidates.map(async (candidate) => {
+    rankedCandidates.map(async (ranked) => {
+      const { entry, abstained } = options.config.recallConfidenceGateEnabled
+        ? withReliableClaims(ranked.entry)
+        : { entry: ranked.entry, abstained: false };
+      const candidate = { ...ranked, entry };
       const requestedSectionKeys = new Set(
         resolveRequestedEntitySectionKeys(
           options.query,
@@ -1111,7 +1125,7 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
       return {
         candidate,
         snippets,
-        uncertainty: summarizeUncertainty(snippets),
+        uncertainty: abstained ? ENTITY_ABSTENTION : summarizeUncertainty(snippets),
       };
     }),
   );

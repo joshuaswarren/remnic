@@ -92,6 +92,27 @@ export function precisionAtK(
   return hits / k;
 }
 
+/**
+ * Expected calibration error: the gap between mean confidence and accuracy in
+ * each equal-width confidence bin, weighted by the bin's share of samples.
+ * 0 means that claims made at 80% confidence are right 80% of the time.
+ */
+export function expectedCalibrationError(
+  samples: ReadonlyArray<{ confidence: number; correct: boolean }>,
+  binCount = 10,
+): number {
+  if (samples.length === 0) throw new RangeError("expectedCalibrationError needs at least one sample");
+  // Signed gap per bin; weighting by sample share cancels the per-bin mean.
+  const gaps = new Array<number>(binCount).fill(0);
+  for (const { confidence, correct } of samples) {
+    if (!(confidence >= 0 && confidence <= 1)) {
+      throw new RangeError(`confidence must be between 0 and 1 (got ${confidence})`);
+    }
+    gaps[Math.min(binCount - 1, Math.floor(confidence * binCount))]! += confidence - Number(correct);
+  }
+  return gaps.reduce((sum, gap) => sum + Math.abs(gap), 0) / samples.length;
+}
+
 export function containsAnswer(
   predicted: string,
   expected: string | number | unknown,
