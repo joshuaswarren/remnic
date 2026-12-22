@@ -10,6 +10,7 @@ import { calibratedConfidence } from "@remnic/core/memory-worth";
 import type { PluginConfig } from "@remnic/core/types";
 import { entityMentionEpoch } from "../packages/remnic-core/src/entity-mention-epoch.js";
 import { settleEntityMentionIndex } from "../packages/remnic-core/src/entity-mention-index-cache.js";
+import { writePair } from "../packages/remnic-core/src/contradiction/contradiction-review.js";
 
 // Read once at module load: a generous local budget keeps a loaded runner from aborting the read.
 process.env.REMNIC_RECALL_LOCAL_READ_MS = "60000";
@@ -215,6 +216,57 @@ test("a contradiction alert does not quote a memory that the gate dropped", asyn
   const [, alerts] = (await recallWith(opposed, { gate: false })).split("## Contradiction Alerts");
   assert.ok(alerts?.includes("weakalways"), "without the gate, the alert quotes both");
   assert.doesNotMatch(await recallWith(opposed, { gate: true }), /weakalways|weaknever/);
+});
+
+async function seedSavedPair(gate: boolean, confidences: [number, number]) {
+  const orchestrator = await seed([
+    { text: "Project Orion ships weakclaim.", confidence: confidences[0] },
+    { text: "The Orion release board lists otherclaim as the shipped item.", confidence: confidences[1] },
+  ], { gate });
+  const { storage } = orchestrator;
+  const memories = await storage.readAllMemories();
+  const find = (text: string) => memories.find((m) => m.content.includes(text))!;
+  const weak = find("weakclaim");
+  writePair(storage.dir, {
+    memoryIds: [weak.frontmatter.id, find("otherclaim").frontmatter.id],
+    verdict: "contradicts",
+    confidence: 0.9,
+    // Shares words with the query, so the pair matches even when neither memory is recalled.
+    rationale: "Project Orion ships savedrationale",
+    detectedAt: "2026-12-01T00:00:00.000Z",
+    namespace: "default",
+  });
+  return { orchestrator, storage, weak, recall: () => orchestrator.recall(QUERY, "saved-pair", { mode: "full" }) };
+}
+
+test("a saved contradiction pair does not repeat a claim the gate dropped", async () => {
+  const recallWithSavedPair = async (gate: boolean, confidences: [number, number]) =>
+    (await seedSavedPair(gate, confidences)).recall();
+  assert.match(await recallWithSavedPair(false, [0.2, 0.2]), /savedrationale/, "the pair matches this query");
+  assert.match(await recallWithSavedPair(true, [0.9, 0.9]), /savedrationale/, "a reliable pair still raises its alert");
+  assert.doesNotMatch(await recallWithSavedPair(true, [0.2, 0.2]), /savedrationale|weakclaim/);
+  assert.doesNotMatch(await recallWithSavedPair(true, [0.2, 0.9]), /savedrationale|weakclaim/, "one dropped side is enough");
+});
+
+test("a saved pair is judged by its cold memories too", async () => {
+  const recallWithColdMemory = async (confidence: number) => {
+    const { storage, weak, recall } = await seedSavedPair(true, [confidence, 0.9]);
+    assert.equal((await storage.migrateMemoryToTier(weak, "cold")).changed, true);
+    return recall();
+  };
+  assert.doesNotMatch(await recallWithColdMemory(0.2), /savedrationale/);
+  assert.match(await recallWithColdMemory(0.9), /savedrationale/, "a reliable cold memory keeps the alert");
+});
+
+test("a failed reliability read hides saved pairs for that recall only", async () => {
+  const { orchestrator, recall } = await seedSavedPair(true, [0.9, 0.9]);
+  const storage = await orchestrator.getStorage("default");
+  const readCold = storage.readAllColdMemories;
+  storage.readAllColdMemories = async () => { throw new Error("cold tier unavailable"); };
+  assert.doesNotMatch(await recall(), /savedrationale/);
+  storage.readAllColdMemories = readCold;
+  const proactive = (await recall()).split("## Proactive Signals")[1] ?? "";
+  assert.match(proactive.split("\n## ")[0], /savedrationale/, "the partial section was not cached");
 });
 
 test("with the gate off, recall is unchanged", async () => {

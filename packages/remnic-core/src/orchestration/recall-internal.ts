@@ -99,6 +99,7 @@ import { filterRecentScanMemories } from "../recall-state-view-anchors.js";
 import { indexStateViewAnnotatedResults, resolveRecallStateViewActive } from "../recall-state-view-admission.js";
 import { maybeBuildProactiveSignalsSection } from "../proactive-surfacing.js";
 import { maybeBuildContradictionAlertsSection } from "../recall-contradiction-alerts.js";
+import { listReliablePairs } from "../contradiction/reliable-pairs.js";
 import type { RecallSectionBuckets } from "./recall-section-coordinator.js";
 import {
   reconcileRecallResultPartition,
@@ -4822,7 +4823,8 @@ export class RecallInternalCoordinator {
       this.deps.appendRecallSection(sectionBuckets, "compounding", compoundingSection);
     }
     const proactiveQuestionsTruncated = { value: false };
-    const proactiveSection = await maybeBuildProactiveSignalsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("proactive-signals", true), config: this.deps.config, memoryDir: profileStorage.dir, corpusVersion: profileStorage.getMemoryCorpusVersion?.(), questionCacheKeyId: profileStorage.hotCacheKeyId?.(), memoryDirSources: profileStorages.map((s) => ({ dir: s.dir, corpusVersion: s.getMemoryCorpusVersion?.(), cacheKeyId: s.hotCacheKeyId?.(), getCacheKeyId: s.hotCacheKeyId ? () => s.hotCacheKeyId() : undefined, hotCacheEnabled: s.isHotCacheEnabled?.(), hotCacheTtlMs: s.hotCacheTtlMs?.(), readMemoryByPath: s.readMemoryByPath ? (fp: string) => s.readMemoryByPath(fp) : undefined })), namespace: selfNamespace, readQuestions: this.deps.config.injectQuestions ? () => profileStorage.readQuestions({ unresolvedOnly: true, deadlineMs: 250, onDegraded: () => { proactiveQuestionsTruncated.value = true; } }) : undefined, readQuestionsTruncated: proactiveQuestionsTruncated });
+    const savedPairs = caps.recallConfidenceGate && asOfMs === undefined ? await listReliablePairs(profileStorage, selfNamespace) : undefined;
+    const proactiveSection = await maybeBuildProactiveSignalsSection({ asOfMs, listContradictions: savedPairs && (async () => { if (savedPairs.error) throw savedPairs.error; return savedPairs; }), enabled: this.deps.isRecallSectionEnabled("proactive-signals", true), config: this.deps.config, memoryDir: profileStorage.dir, corpusVersion: profileStorage.getMemoryCorpusVersion?.(), questionCacheKeyId: profileStorage.hotCacheKeyId?.(), memoryDirSources: profileStorages.map((s) => ({ dir: s.dir, corpusVersion: s.getMemoryCorpusVersion?.(), cacheKeyId: s.hotCacheKeyId?.(), getCacheKeyId: s.hotCacheKeyId ? () => s.hotCacheKeyId() : undefined, hotCacheEnabled: s.isHotCacheEnabled?.(), hotCacheTtlMs: s.hotCacheTtlMs?.(), readMemoryByPath: s.readMemoryByPath ? (fp: string) => s.readMemoryByPath(fp) : undefined })), namespace: selfNamespace, readQuestions: this.deps.config.injectQuestions ? () => profileStorage.readQuestions({ unresolvedOnly: true, deadlineMs: 250, onDegraded: () => { proactiveQuestionsTruncated.value = true; } }) : undefined, readQuestionsTruncated: proactiveQuestionsTruncated });
     if (proactiveSection) this.deps.appendRecallSection(sectionBuckets, "proactive-signals", proactiveSection);
     const preferencesSection = await phase2Timer.enrichment(
       "Preferences",
@@ -4833,7 +4835,7 @@ export class RecallInternalCoordinator {
     if (preferencesSection) {
       this.deps.appendRecallSection(sectionBuckets, "preferences", preferencesSection);
     }
-    const contradictionAlertsSection = maybeBuildContradictionAlertsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("contradictions", true), memoryDir: profileStorage.dir, recalledResults: reliableResults(xrayRecalledResults, caps.recallConfidenceGate), query: retrievalQuery, namespace: selfNamespace });
+    const contradictionAlertsSection = maybeBuildContradictionAlertsSection({ asOfMs, savedPairs: savedPairs?.pairs, enabled: this.deps.isRecallSectionEnabled("contradictions", true), memoryDir: profileStorage.dir, recalledResults: reliableResults(xrayRecalledResults, caps.recallConfidenceGate), query: retrievalQuery, namespace: selfNamespace });
     if (contradictionAlertsSection) this.deps.appendRecallSection(sectionBuckets, "contradictions", contradictionAlertsSection);
     let curiosityFooter: string | undefined, curiosityQuestionSelected = false, curiosityFooterTruncated = false;
     const questionsEnabled = this.deps.config.injectQuestions && asOfMs === undefined &&

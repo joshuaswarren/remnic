@@ -30,7 +30,7 @@ export const LOCAL_READ_MS_DEFAULT = 250;
 // Once local memory has something to say, a slow QMD search gets this long, not its full budget.
 export const QMD_HEDGE_MS_DEFAULT = 700;
 const QMD_MS = readEnvMs("REMNIC_RECALL_QMD_MS") ?? QMD_MS_DEFAULT;
-const LOCAL_READ_MS = readEnvMs("REMNIC_RECALL_LOCAL_READ_MS") ?? LOCAL_READ_MS_DEFAULT;
+export const LOCAL_READ_MS = readEnvMs("REMNIC_RECALL_LOCAL_READ_MS") ?? LOCAL_READ_MS_DEFAULT;
 
 /**
  * Live deadline budget for the interactive HTTP ceiling: the env-resolved
