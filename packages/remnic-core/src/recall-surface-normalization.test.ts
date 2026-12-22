@@ -54,3 +54,18 @@ test("an unmatched quote is ordinary prose", () => {
   assert.deepEqual(query.phrases, []);
   assert.ok(query.tokens.includes("color"));
 });
+
+test("a verbatim phrase outranks the same words apart, and never matches inside a word", () => {
+  const scheme = parseRecallSearchQuery('"colour scheme"');
+  assert.equal(scoreRecallSearchText(scheme, "The colour scheme is teal."), 1);
+  const apart = scoreRecallSearchText(scheme, "The scheme sets the colour.");
+  assert.ok(apart > 0 && apart < 1);
+  assert.equal(scoreRecallSearchText(parseRecallSearchQuery('"organ"'), "Our organization behavior notes."), 0);
+  assert.equal(scoreRecallSearchText(parseRecallSearchQuery('"organ"'), "An organ, donated."), 1);
+  assert.equal(scoreRecallSearchText(parseRecallSearchQuery('"東京"'), "東京都の天気"), 1);
+});
+
+test("term groups keep joined characters and spend the budget on distinct words", () => {
+  assert.deepEqual(parseRecallSearchQuery("東 京").termGroups, [["東"], ["京"], ["東京"]]);
+  assert.deepEqual(parseRecallSearchQuery(`${"alpha ".repeat(16)}bravo`).termGroups, [["alpha"], ["bravo"]]);
+});

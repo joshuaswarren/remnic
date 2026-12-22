@@ -272,8 +272,35 @@ export function parseRecallSearchQuery(query: string, maxTerms = 16): RecallSear
     if ([...word].some(isUnsegmentableRecallChar)) termGroups.push(...[...variants].map((token) => [token]));
     else termGroups.push([...variants]);
   }
-  return { phrases, tokens, phraseTokens, termGroups: termGroups.slice(0, maxTerms) };
+  // The tokenizer also joins spaced unsegmentable characters; keep those tokens.
+  const covered = new Set(termGroups.flat());
+  for (const token of normalizeRecallTokens(prose)) if (!covered.has(token)) termGroups.push([token]);
+  // Repeated words must not spend the term budget.
+  const distinct = new Map(termGroups.map((group) => [[...group].sort().join(" "), group]));
+  return { phrases, tokens, phraseTokens, termGroups: [...distinct.values()].slice(0, maxTerms) };
 }
+
+const RECALL_WORD_CHAR = /[\p{L}\p{N}\p{M}]/u;
+
+/** A phrase edge may not cut a word in two. Unsegmentable scripts have no word boundaries. */
+function isPhraseBoundary(outside: string | undefined, edge: string | undefined): boolean {
+  if (outside === undefined || edge === undefined) return true;
+  if (isUnsegmentableRecallChar(outside) || isUnsegmentableRecallChar(edge)) return true;
+  return !(RECALL_WORD_CHAR.test(outside) && RECALL_WORD_CHAR.test(edge));
+}
+
+function containsPhrase(haystack: string, phrase: string): boolean {
+  for (let at = haystack.indexOf(phrase); at !== -1; at = haystack.indexOf(phrase, at + 1)) {
+    const end = at + phrase.length;
+    if (isPhraseBoundary(haystack[at - 1], phrase[0]) && isPhraseBoundary(haystack[end], phrase[phrase.length - 1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Ceiling for text that holds a quoted phrase's words but not the phrase. */
+const PARTIAL_PHRASE_SCORE = 0.9;
 
 function collapseForPhraseMatch(value: string): string {
   return value.toLowerCase().normalize("NFC").replace(/\s+/g, " ");
@@ -287,7 +314,7 @@ function collapseForPhraseMatch(value: string): string {
 export function scoreRecallSearchText(query: RecallSearchQuery, text: string): number {
   if (query.phrases.length > 0) {
     const haystack = collapseForPhraseMatch(text);
-    if (query.phrases.some((phrase) => haystack.includes(collapseForPhraseMatch(phrase)))) return 1;
+    if (query.phrases.some((phrase) => containsPhrase(haystack, collapseForPhraseMatch(phrase)))) return 1;
   }
   const total = query.tokens.length + query.phraseTokens.length;
   if (total === 0) return 0;
@@ -295,5 +322,6 @@ export function scoreRecallSearchText(query: RecallSearchQuery, text: string): n
     ? countRecallTokenOverlap(new Set(query.tokens), normalizeRecallSurface(text))
     : 0;
   const raw = query.phraseTokens.length > 0 ? countRecallTokenOverlap(new Set(query.phraseTokens), text) : 0;
-  return (prose + raw) / total;
+  const score = (prose + raw) / total;
+  return query.phrases.length > 0 ? Math.min(score, PARTIAL_PHRASE_SCORE) : score;
 }
