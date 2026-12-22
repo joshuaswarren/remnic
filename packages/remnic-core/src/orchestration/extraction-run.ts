@@ -510,11 +510,7 @@ export class ExtractionRunCoordinator {
     const normalizedTurns = turns
       // #3443: marked duplicate copies ride along for clearing/drop identity only; the representative is already here.
       .filter((t) => t.extractionDuplicateOf !== true)
-      // Aborted ASR turns are not committed speech: extraction, temporal metadata and
-      // faithfulness evidence derive from committed turns only. Clearing accounts for
-      // the raw window by identity, so dropping them here never leaves a stuck turn.
-      .filter((t) => !isAbortedAsrTurn(t))
-      .filter((t) => (t.role === "user" || t.role === "assistant") && typeof t.content === "string")
+      .filter((t) => (t.role === "user" || t.role === "assistant") && typeof t.content === "string" && !isAbortedAsrTurn(t))
       .map((t) => ({
         ...t,
         content: t.content.trim().slice(0, this.config.extractionMaxTurnChars),

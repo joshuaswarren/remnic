@@ -93,7 +93,12 @@ export interface AsrTurnProvenance {
   asrInterrupted?: boolean;
 }
 
-/** Aborted speech-to-text turns must never reach long-term memory extraction. */
+/**
+ * Aborted speech-to-text turns must never reach long-term memory extraction:
+ * extraction, temporal metadata and faithfulness evidence derive from committed
+ * turns only. Clearing accounts for the raw window by identity, so dropping an
+ * aborted turn never leaves a stuck turn.
+ */
 export function isAbortedAsrTurn(
   turn: Pick<BufferTurn, "asrPartial" | "asrInterrupted">,
 ): boolean {
