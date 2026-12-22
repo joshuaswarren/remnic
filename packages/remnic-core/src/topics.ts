@@ -27,18 +27,20 @@ const STOP_WORDS = new Set([
   "user", "agent", "memory", "fact", "preference", "using", "used", "use",
 ]);
 
-/**
- * Extract terms from content.
- * Returns normalized lowercase terms >= 3 chars, plus CJK bigrams so
- * non-Latin memories contribute topics instead of none (issue #2192).
- */
-function extractTerms(content: string): string[] {
-  const latin = content
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length >= 3 && !STOP_WORDS.has(w));
-  return [...latin, ...cjkBigrams(content)];
+/** Runs of lowercase Latin letters/digits/hyphens; the term shape `extractTopics` counts. */
+const LATIN_TERM = /[a-z0-9-]+/g;
+
+/** Shortest Latin term kept as a topic. */
+const MIN_TOPIC_TERM_LENGTH = 3;
+
+/** Aggregated TF-IDF inputs for one topic term. */
+interface TopicTermStats {
+  /** Number of documents containing the term. */
+  docFreq: number;
+  /** Sum over documents of the term's frequency in that document (Σ tf). */
+  tfSum: number;
+  /** Total raw occurrences across documents. */
+  count: number;
 }
 
 /**
@@ -49,64 +51,64 @@ function extractTerms(content: string): string[] {
  * TF-IDF = TF * IDF
  *
  * Terms with high TF-IDF are frequent in specific memories but rare overall.
+ *
+ * Single pass per memory: the scorer accumulates Σ tf and the document
+ * frequency together, then multiplies by IDF once per term at the end
+ * (Σ(tf · idf) = idf · Σ tf — IDF is constant across documents). The old
+ * shape materialised a per-document term map array, an intermediate
+ * `.replace/.split/.filter` chain and one `Math.log` per document-term pair,
+ * which is what made topic extraction a multi-second event-loop block on
+ * large corpora and pushed recall past its latency budget.
  */
-export function extractTopics(
-  memories: MemoryFile[],
-  topN: number = 50,
-): TopicScore[] {
+export function extractTopics(memories: MemoryFile[], topN = 50): TopicScore[] {
   if (memories.length === 0) return [];
 
-  // Count term frequency per document and document frequency
-  const docFreq = new Map<string, number>(); // term -> number of documents containing it
-  const termFreqPerDoc: Map<string, number>[] = []; // per-doc term frequencies
+  const stats = new Map<string, TopicTermStats>();
 
   for (const memory of memories) {
-    const terms = extractTerms(memory.content);
     const termFreq = new Map<string, number>();
+    let totalTerms = 0;
 
-    for (const term of terms) {
+    // Latin terms: inline scan over the lowercased content — no
+    // replace/split/filter intermediates per memory.
+    const lowerContent = memory.content.toLowerCase();
+    LATIN_TERM.lastIndex = 0;
+    for (let match = LATIN_TERM.exec(lowerContent); match !== null; match = LATIN_TERM.exec(lowerContent)) {
+      const term = match[0];
+      if (term.length < MIN_TOPIC_TERM_LENGTH || STOP_WORDS.has(term)) continue;
       termFreq.set(term, (termFreq.get(term) ?? 0) + 1);
+      totalTerms += 1;
+    }
+    // CJK bigrams so non-Latin memories contribute topics (issue #2192).
+    for (const bigram of cjkBigrams(memory.content)) {
+      termFreq.set(bigram, (termFreq.get(bigram) ?? 0) + 1);
+      totalTerms += 1;
     }
 
-    // Track which terms appear in this document
-    for (const term of termFreq.keys()) {
-      docFreq.set(term, (docFreq.get(term) ?? 0) + 1);
-    }
-
-    termFreqPerDoc.push(termFreq);
-  }
-
-  const totalDocs = memories.length;
-
-  // Calculate TF-IDF for each term
-  const tfidfScores = new Map<string, { score: number; count: number }>();
-
-  for (let i = 0; i < memories.length; i++) {
-    const termFreq = termFreqPerDoc[i];
-    const totalTerms = [...termFreq.values()].reduce((a, b) => a + b, 0);
+    if (totalTerms === 0) continue;
 
     for (const [term, count] of termFreq) {
       const tf = count / totalTerms;
-      const df = docFreq.get(term) ?? 1;
-      const idf = Math.log(totalDocs / df);
-      const tfidf = tf * idf;
-
-      const existing = tfidfScores.get(term);
+      const existing = stats.get(term);
       if (existing) {
-        existing.score += tfidf;
+        existing.docFreq += 1;
+        existing.tfSum += tf;
         existing.count += count;
       } else {
-        tfidfScores.set(term, { score: tfidf, count });
+        stats.set(term, { docFreq: 1, tfSum: tf, count });
       }
     }
   }
 
-  // Convert to array and sort by score
-  const topics: TopicScore[] = [...tfidfScores.entries()]
-    .map(([term, { score, count }]) => ({ term, score, count }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, topN);
-
+  const totalDocs = memories.length;
+  const topics: TopicScore[] = [];
+  for (const [term, entry] of stats) {
+    topics.push({ term, score: entry.tfSum * Math.log(totalDocs / entry.docFreq), count: entry.count });
+  }
+  // Stable sort: equal-score terms keep first-seen insertion order.
+  topics.sort((a, b) => b.score - a.score);
+  const limit = Number.isNaN(topN) ? 0 : Math.max(0, Math.floor(topN));
+  if (topics.length > limit) topics.length = limit;
   return topics;
 }
 

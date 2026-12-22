@@ -310,3 +310,75 @@ test("CORE_SURFACE_MCP_TOOLS defines status + tools_discover with closed schemas
     assert.equal(tool.inputSchema.additionalProperties, false);
   }
 });
+
+// ── TF-IDF ranked lookup (mcp-tool-search-index.ts) ───────────────────────
+
+const DISCOVERY_TOOLS = [
+  { name: "remnic_memory_get", description: "Fetch one memory by id.", inputSchema: { type: "object" } },
+  { name: "remnic_memory_search", description: "Get memories via search.", inputSchema: { type: "object" } },
+  { name: "remnic_dreams_status", description: "Dreams pipeline telemetry.", inputSchema: { type: "object" } },
+  { name: "remnic_dreams_run", description: "Run a Dreams pipeline phase.", inputSchema: { type: "object" } },
+  { name: "remnic_wearables_status", description: "Wearable device status.", inputSchema: { type: "object" } },
+];
+
+test("tools_discover keeps the substring filter when a substring matches", () => {
+  // `memory_search` carries both tokens (memory, get) but not the substring:
+  // the substring filter wins, so the token fallback cannot widen it.
+  const result = buildMcpToolsDiscoverResult({
+    profile: "core",
+    callableTools: DISCOVERY_TOOLS,
+    advertisedTools: [],
+    query: "memory_get",
+  });
+  assert.deepEqual(
+    result.tools.map((t) => t.name),
+    ["remnic_memory_get"]
+  );
+});
+
+test("tools_discover falls back to AND token matches when the substring misses", () => {
+  const result = buildMcpToolsDiscoverResult({
+    profile: "core",
+    callableTools: DISCOVERY_TOOLS,
+    advertisedTools: [],
+    query: "dreams status",
+  });
+  assert.deepEqual(
+    result.tools.map((t) => t.name),
+    ["remnic_dreams_status"]
+  );
+});
+
+test("tools_discover returns no match when a query token is absent everywhere", () => {
+  const result = buildMcpToolsDiscoverResult({
+    profile: "core",
+    callableTools: DISCOVERY_TOOLS,
+    advertisedTools: [],
+    query: "dreams nonexistent",
+  });
+  assert.equal(result.hiddenToolCount, 0);
+});
+
+test("tools_discover ranks substring matches by TF-IDF relevance deterministically", () => {
+  const first = buildMcpToolsDiscoverResult({
+    profile: "core",
+    callableTools: DISCOVERY_TOOLS,
+    advertisedTools: [],
+    query: "status",
+  });
+  const second = buildMcpToolsDiscoverResult({
+    profile: "core",
+    callableTools: DISCOVERY_TOOLS,
+    advertisedTools: [],
+    query: "status",
+  });
+  assert.deepEqual(
+    first.tools.map((t) => t.name),
+    second.tools.map((t) => t.name)
+  );
+  assert.deepEqual(
+    new Set(first.tools.map((t) => t.name)),
+    new Set(["remnic_dreams_status", "remnic_wearables_status"])
+  );
+  assert.equal(first.hiddenToolCount, 2);
+});
