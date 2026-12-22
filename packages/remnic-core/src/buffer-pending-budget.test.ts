@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { BufferAdmissionRefusedError } from "./buffer-admission.js";
-import { BufferPendingSizeRefusedError, pendingChars } from "./buffer-pending-budget.js";
+import { BufferPendingSizeRefusedError, PendingCharBudget, pendingChars } from "./buffer-pending-budget.js";
 import type { BufferStorage } from "./buffer-persistence.js";
 import { SmartBuffer } from "./buffer.js";
 import { parseConfig } from "./config.js";
@@ -95,4 +95,15 @@ test("the backlog snapshot does not wait behind a stalled save", async () => {
   assert.equal(snapshot.pendingTurnCount, 1);
   release.resolve();
   await pending;
+});
+
+test("drained turns free budget without a recount on every capture", () => {
+  let now = 0;
+  const budget = new PendingCharBudget(10, () => now);
+  const state: BufferState = { turns: [turn("a", "12345678")], lastExtractionAt: null, extractionCount: 0 };
+  assert.equal(budget.refuses(state, [turn("a", "123")]), true);
+  state.turns = [];
+  assert.equal(budget.refuses(state, [turn("a", "123")]), true, "within the recount interval");
+  now = 1_000;
+  assert.equal(budget.refuses(state, [turn("a", "123")]), false);
 });

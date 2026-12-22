@@ -203,11 +203,22 @@ test("a legacy projection without recall_fts still returns real memories", async
 
 // Real clock on purpose: the bug is a QMD error that lands after the local
 // read deadline has already passed.
+/** Lift the HTTP ceiling (read per request) so a loaded runner cannot abort the whole recall. */
+function liftRecallCeiling(t: test.TestContext) {
+  const before = process.env.REMNIC_RECALL_QMD_MS;
+  process.env.REMNIC_RECALL_QMD_MS = "60000";
+  t.after(() => {
+    if (before === undefined) delete process.env.REMNIC_RECALL_QMD_MS;
+    else process.env.REMNIC_RECALL_QMD_MS = before;
+  });
+}
+
 test("a late QMD backend error still serves local memories in the same request", async (t) => {
   const { id, orchestrator, recall } = await fixture(t);
+  liftRecallCeiling(t);
   orchestrator.config.qmdRecallCacheTtlMs = 0;
   orchestrator.config.recallEnrichmentDeadlineMs = 400;
-  const storage = await orchestrator.storageRouter.storageFor(orchestrator.config.defaultNamespace);
+  const storage = await orchestrator.getStorage(orchestrator.config.defaultNamespace);
   const readWindow = storage.readMemoriesWindow.bind(storage);
   let reads = 0;
   t.mock.method(storage, "readMemoriesWindow", (options: Parameters<typeof readWindow>[0]) => {
@@ -220,7 +231,7 @@ test("a late QMD backend error still serves local memories in the same request",
     throw new Error("qmd backend error");
   };
   // Two local reads plus a late QMD failure: allow for a loaded runner.
-  const { result } = await recall("Citrine launch port", undefined, 4000, 1, 60_000);
+  const { result } = await recall("Citrine launch port", undefined, undefined, 1, 60_000);
   assert.equal(reads, 2);
   assert.deepEqual(result.memoryIds, [id]);
   assert.match(result.context, /8312/);
@@ -230,6 +241,7 @@ test("a late QMD backend error still serves local memories in the same request",
 test("a slow QMD search is dropped once local memory already has an answer", async (t) => {
   const { id, orchestrator, recall } = await fixture(t);
   orchestrator.config.qmdRecallCacheTtlMs = 0;
+  liftRecallCeiling(t);
   process.env.REMNIC_RECALL_QMD_HEDGE_MS = "20";
   t.after(() => delete process.env.REMNIC_RECALL_QMD_HEDGE_MS);
   let heldMs = Number.POSITIVE_INFINITY;
@@ -243,7 +255,7 @@ test("a slow QMD search is dropped once local memory already has an answer", asy
     return aborted.promise;
   };
   // topK 2 with one lexical match: local alone cannot fill the limit.
-  const { result } = await recall("Citrine launch port", undefined, 4000, 2, 60_000);
+  const { result } = await recall("Citrine launch port", undefined, undefined, 2, 60_000);
   assert.deepEqual(result.memoryIds, [id]);
   assert.ok(heldMs < 350, `QMD was held ${heldMs} ms, close to its full budget`);
 });

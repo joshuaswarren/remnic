@@ -6,7 +6,7 @@ import {
   recordBufferedAdmissionIdempotencyKey,
 } from "./buffer-admission-idempotency.js";
 import { refuseOverCapBatch, resolveMaxTurnsPerSession } from "./buffer-session-cap.js";
-import { refuseOverPendingBudget } from "./buffer-pending-budget.js";
+import type { PendingCharBudget } from "./buffer-pending-budget.js";
 import type { BufferSessionPersistence } from "./buffer-persistence.js";
 import type { BufferIngressCounters } from "./buffer-ingress-counters.js";
 import type { AddTurnMutationResult, AddTurnOutcome } from "./buffer-types.js";
@@ -34,7 +34,7 @@ export interface AddTurnsBoundedHost {
   readonly ingress: BufferIngressCounters;
   enqueueMutation<T>(work: () => Promise<T>): Promise<T>;
   loadUnlocked(): Promise<void>;
-  readonly maxPendingChars: number;
+  readonly pendingBudget: PendingCharBudget;
   peekEntry(bufferKey: string): BufferEntryState | null;
   recordTurnUnlocked(bufferKey: string, turn: BufferTurn): Promise<AddTurnMutationResult>;
   completeAddTurnOutcome(
@@ -68,8 +68,8 @@ export async function addTurnsBoundedWithAdmissionKey(
       onRefused?.({ reason: "session_turn_cap", bufferKey: overCapKey, maxTurnsPerSession });
       return host.ingress.refuseAll(additions);
     }
-    if (refuseOverPendingBudget(host.state, additions.map(({ turn }) => turn), host.maxPendingChars)) {
-      onRefused?.({ reason: "pending_size_cap", maxPendingChars: host.maxPendingChars });
+    if (host.pendingBudget.refuses(host.state, additions.map(({ turn }) => turn))) {
+      onRefused?.({ reason: "pending_size_cap", maxPendingChars: host.pendingBudget.maxChars });
       return host.ingress.refuseAll(additions);
     }
     const entries = host.state.entries ?? {};

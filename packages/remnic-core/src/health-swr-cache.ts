@@ -42,7 +42,8 @@ export class HealthSwrCache<T> {
     timer.unref?.();
     const run = async (): Promise<T> => {
       try {
-        const value = await Promise.race([compute(), timeout.promise]);
+        // Deferred so a synchronous throw cannot settle this run before it is registered.
+        const value = await Promise.race([Promise.resolve().then(compute), timeout.promise]);
         this.entries.set(key, { value, atMs: (this.options.clock ?? Date.now)() });
         return value;
       } catch (error) {

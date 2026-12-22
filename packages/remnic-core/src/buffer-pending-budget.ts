@@ -45,21 +45,43 @@ function turnChars(turn: BufferTurn): number {
 export function pendingChars(state: BufferState): number {
   let total = 0;
   const lists = state.entries
-    ? Object.values(state.entries).flatMap((entry) => [entry.turns, entry.retainedTurns ?? []])
+    ? Object.values(state.entries).flatMap((entry) => [entry.turns ?? [], entry.retainedTurns ?? []])
     : [state.turns ?? []];
   for (const turns of lists) for (const turn of turns) total += turnChars(turn);
   return total;
 }
 
-/** True (and warned) when admitting `incoming` would pass the budget. */
-export function refuseOverPendingBudget(
-  state: BufferState,
-  incoming: readonly BufferTurn[],
-  maxPendingChars: number,
-): boolean {
-  let total = pendingChars(state);
-  for (const turn of incoming) total += turnChars(turn);
-  if (total <= maxPendingChars) return false;
-  log.warn(`buffer: capture refused, buffered backlog is at the size limit (${maxPendingChars} characters)`);
-  return true;
+/** While over budget, held turns are recounted at most this often. */
+const RECOUNT_INTERVAL_MS = 1_000;
+
+/**
+ * Admission check against the budget, without a scan per capture: admitted
+ * sizes are added to a running total, which only overcounts once turns drain.
+ * Held turns are recounted when that total would pass the budget.
+ */
+export class PendingCharBudget {
+  private estimate: number | undefined;
+  private countedAtMs = 0;
+
+  constructor(
+    readonly maxChars: number,
+    private readonly clock: () => number = Date.now,
+  ) {}
+
+  /** True (and warned) when admitting `incoming` would pass the budget. */
+  refuses(state: BufferState, incoming: readonly BufferTurn[]): boolean {
+    let added = 0;
+    for (const turn of incoming) added += turnChars(turn);
+    const stale = this.clock() - this.countedAtMs >= RECOUNT_INTERVAL_MS;
+    if (this.estimate === undefined || (this.estimate + added > this.maxChars && stale)) {
+      this.estimate = pendingChars(state);
+      this.countedAtMs = this.clock();
+    }
+    if (this.estimate + added > this.maxChars) {
+      log.warn(`buffer: capture refused, buffered backlog is at the size limit (${this.maxChars} characters)`);
+      return true;
+    }
+    this.estimate += added;
+    return false;
+  }
 }

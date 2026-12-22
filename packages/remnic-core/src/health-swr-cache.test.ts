@@ -40,6 +40,15 @@ test("a failed refresh drops the old value instead of repeating it forever", asy
   await assert.rejects(cache.get("k", down), /backend down/);
 });
 
+test("a probe that throws synchronously is retried on the next call", async () => {
+  const cache = new HealthSwrCache<string>();
+  const broken = (): Promise<string> => {
+    throw new Error("no handle");
+  };
+  await assert.rejects(cache.get("k", broken), /no handle/);
+  assert.equal(await cache.get("k", async () => "back"), "back");
+});
+
 test("a hung probe times out and does not block later probes", async () => {
   const cache = new HealthSwrCache<string>({ refreshTimeoutMs: 5 });
   const hold = setTimeout(() => {}, 1_000);

@@ -235,13 +235,14 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
     || admitted.some(row => row.score >= deps.config.recallConfidenceGateThreshold);
   let hedge: NodeJS.Timeout | undefined;
   let hedged = false;
+  let qmdSettled = false;
   const readLocal = async (signal: AbortSignal): Promise<Candidates> => {
     const current = await localCandidates(deps, plan, prefilter, signal);
     return { rows: await admitInteractiveRows(deps, plan, current.rows, signal), source: current.source };
   };
   const fallback = readLocal(local.signal).then(current => {
     if (current.rows.length >= plan.recallResultLimit && passesGate(current.rows)) qmd.cancel();
-    else if (current.rows.length) {
+    else if (current.rows.length && !qmdSettled) {
       const hedgeMs = readEnvMs("REMNIC_RECALL_QMD_HEDGE_MS") ?? QMD_HEDGE_MS_DEFAULT;
       hedge = setTimeout(() => {
         hedged = true;
@@ -282,6 +283,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
       log.debug(`Interactive recall used fallback: ${error}`);
     }
   } finally {
+    qmdSettled = true;
     clearTimeout(hedge);
     qmd.dispose();
   }
