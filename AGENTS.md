@@ -401,7 +401,7 @@ remain. Work with this, not against it:
    `CHANGES_REQUESTED`; a `neutral` run never does.
    A `skipped` reviewer check run (CodeRabbit on a bot-authored PR) blocks on
    its own, and is set aside only when a formal `APPROVED` review or a
-   `success` reviewer check run exists on the current head.
+   `success` reviewer check run is bound to the current head commit.
 6. Rulesets evaluate the LATEST check-run per required context, not the best
    one. A `neutral` check-run posted after a `success` on the same head keeps
    `mergeable_state: blocked` indefinitely — the gate reads red even though a

@@ -1221,3 +1221,38 @@ test("a neutral check run never clears a formal CHANGES_REQUESTED review", () =>
     assert.ok(result.blockers.some((blocker) => blocker.alias === "cursor" && blocker.state === "CHANGES_REQUESTED"));
   }
 });
+
+test("only evidence bound to this commit can set a skipped check run aside", () => {
+  const currentHead = "a".repeat(40);
+  const at = "2026-12-22T10:00:00Z";
+  const later = "2026-12-22T11:00:00Z";
+  const run = (slug, conclusion, completed_at = at) => ({ name: slug, app: { slug }, head_sha: currentHead, conclusion, completed_at });
+  const approval = (login, commit_id) => ({ user: { login }, state: "APPROVED", commit_id, submitted_at: later });
+  const evaluate = ({ groups = "cursor[bot]|cursor|coderabbitai[bot]|coderabbitai", trustedAgentLogins = [], reviews = [], checkRuns = [] }) =>
+    evaluateAiReviewGate({
+      groups: parseReviewerGroups(groups),
+      headSha: currentHead,
+      headCommittedAt: at,
+      authorLogin: "wal-fleet-agent[bot]",
+      trustedAgentLogins,
+      reviews,
+      checkRuns: [run("coderabbitai", "skipped"), ...checkRuns],
+    });
+
+  // A configured bot's approval needs the exact commit, not just a later time.
+  for (const commit_id of [null, undefined, "b".repeat(40)]) {
+    assert.equal(evaluate({ reviews: [approval("cursor[bot]", commit_id)] }).ok, false, String(commit_id));
+  }
+  assert.equal(evaluate({ reviews: [approval("cursor[bot]", currentHead)] }).ok, true);
+
+  // A trusted login that matches an app slug gets no formal approval from a check run.
+  const twoGroups = { groups: "cursor,coderabbitai", trustedAgentLogins: ["cursor"] };
+  assert.equal(evaluate({ ...twoGroups, checkRuns: [run("cursor", "success")] }).ok, false);
+  assert.equal(evaluate({ ...twoGroups, reviews: [approval("cursor", currentHead)] }).ok, true);
+
+  // A success run supersedes a rejection only when it is genuinely later.
+  const rejected = { user: { login: "cursor" }, state: "CHANGES_REQUESTED", commit_id: currentHead, submitted_at: later };
+  const trusted = { trustedAgentLogins: ["review-agent"], reviews: [rejected, approval("review-agent", currentHead)] };
+  assert.equal(evaluate({ ...trusted, checkRuns: [run("cursor", "success", later)] }).ok, false);
+  assert.equal(evaluate({ ...trusted, checkRuns: [run("cursor", "success", "2026-12-22T11:00:01Z")] }).ok, true);
+});
