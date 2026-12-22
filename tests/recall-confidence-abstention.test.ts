@@ -15,6 +15,7 @@ import { writePair } from "../packages/remnic-core/src/contradiction/contradicti
 // Read once at module load: a generous local budget keeps a loaded runner from aborting the read.
 process.env.REMNIC_RECALL_LOCAL_READ_MS = "60000";
 const { Orchestrator } = await import("@remnic/core/orchestrator");
+const { listReliablePairs } = await import("../packages/remnic-core/src/contradiction/reliable-pairs.js");
 
 const ABSTENTION = /none is reliable enough/i;
 
@@ -262,11 +263,36 @@ test("a failed reliability read hides saved pairs for that recall only", async (
   const { orchestrator, recall } = await seedSavedPair(true, [0.9, 0.9]);
   const storage = await orchestrator.getStorage("default");
   const readCold = storage.readAllColdMemories;
+  assert.match(await recall(), /savedrationale/, "the first recall fills the section cache");
   storage.readAllColdMemories = async () => { throw new Error("cold tier unavailable"); };
   assert.doesNotMatch(await recall(), /savedrationale/);
   storage.readAllColdMemories = readCold;
   const proactive = (await recall()).split("## Proactive Signals")[1] ?? "";
   assert.match(proactive.split("\n## ")[0], /savedrationale/, "the partial section was not cached");
+});
+
+test("a cached saved pair disappears once an outcome makes its cold memory unreliable", async () => {
+  const { orchestrator, weak, recall } = await seedSavedPair(true, [0.9, 0.9]);
+  const storage = await orchestrator.getStorage("default");
+  await storage.migrateMemoryToTier(weak, "cold");
+  assert.match(await recall(), /savedrationale/);
+  const cold = (await storage.readAllColdMemories()).find((m) => m.frontmatter.id === weak.frontmatter.id);
+  assert.ok(cold);
+  await storage.writeMemoryFrontmatter(cold, { mw_success: 0, mw_fail: 9 });
+  assert.doesNotMatch(await recall(), /savedrationale/);
+});
+
+test("a stalled cold read stops when the caller cancels", { timeout: 30_000 }, async () => {
+  const { orchestrator } = await seedSavedPair(true, [0.9, 0.9]);
+  const storage = await orchestrator.getStorage("default");
+  const caller = new AbortController();
+  storage.readAllColdMemories = () => {
+    queueMicrotask(() => caller.abort());
+    return new Promise(() => {});
+  };
+  const { pairs, error } = await listReliablePairs(storage, "default", caller.signal);
+  assert.deepEqual(pairs, []);
+  assert.ok(error, "a cancelled read is reported, not returned as an empty success");
 });
 
 test("with the gate off, recall is unchanged", async () => {

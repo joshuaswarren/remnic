@@ -82,6 +82,8 @@ async function buildOrchestrator(
     transcriptEnabled: false,
     injectQuestions: false,
     sharedContextEnabled: false,
+    // These tests never initialize the orchestrator, so each recall waits out this gate (default 30 s).
+    initGateTimeoutMs: 1_000,
   });
   return new Orchestrator(config);
 }
