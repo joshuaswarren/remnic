@@ -55,8 +55,8 @@ export function pendingChars(state: BufferState): number {
 const RECOUNT_INTERVAL_MS = 1_000;
 
 /**
- * Admission check against the budget, without a scan per capture: admitted
- * sizes are added to a running total, which only overcounts once turns drain.
+ * Admission check against the budget, without a scan per capture: recorded
+ * turns are added to a running total, which only overcounts once turns drain.
  * Held turns are recounted when that total would pass the budget.
  */
 export class PendingCharBudget {
@@ -68,7 +68,7 @@ export class PendingCharBudget {
     private readonly clock: () => number = Date.now,
   ) {}
 
-  /** True (and warned) when admitting `incoming` would pass the budget. */
+  /** True (and warned) when admitting `incoming` would pass the budget. Reserves nothing. */
   refuses(state: BufferState, incoming: readonly BufferTurn[]): boolean {
     let added = 0;
     for (const turn of incoming) added += turnChars(turn);
@@ -81,7 +81,11 @@ export class PendingCharBudget {
       log.warn(`buffer: capture refused, buffered backlog is at the size limit (${this.maxChars} characters)`);
       return true;
     }
-    this.estimate += added;
     return false;
+  }
+
+  /** Count a turn the buffer has actually taken; a later cap may still refuse a checked one. */
+  recorded(turn: BufferTurn): void {
+    if (this.estimate !== undefined) this.estimate += turnChars(turn);
   }
 }

@@ -242,7 +242,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   };
   const fallback = readLocal(local.signal).then(current => {
     if (current.rows.length >= plan.recallResultLimit && passesGate(current.rows)) qmd.cancel();
-    else if (current.rows.length && !qmdSettled) {
+    else if (current.rows.length && !qmdSettled && passesGate(current.rows)) {
       const hedgeMs = readEnvMs("REMNIC_RECALL_QMD_HEDGE_MS") ?? QMD_HEDGE_MS_DEFAULT;
       hedge = setTimeout(() => {
         hedged = true;

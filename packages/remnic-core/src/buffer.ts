@@ -687,6 +687,7 @@ export class SmartBuffer {
     // see the current turn (it must only flag turns already in the entry).
     this.ingress.noteAppendedTurn(entry, turn);
     entry.turns.push(turn);
+    this.pendingBudget.recorded(turn);
     const decision = evaluateTriggerDecision(this.config, entry, signal.level);
     // Snapshots serve only extraction decisions and surprise-eligible keep_buffering turns (probe, smart mode, sub-high signal); steady-state buffering copies nothing.
     const surpriseEligible = this.surpriseProbe !== null && this.config.triggerMode === "smart" && signal.level !== "high";

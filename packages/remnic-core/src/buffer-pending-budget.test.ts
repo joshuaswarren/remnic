@@ -57,6 +57,14 @@ test("every admission path refuses at the size budget and drops nothing", async 
   assert.ok(await buffer.addTurnBounded("b", turn("b", "y".repeat(40))));
 });
 
+test("a checked turn that is never recorded takes no budget", () => {
+  const budget = new PendingCharBudget(100);
+  const state: BufferState = { turns: [turn("a", "x".repeat(60))], lastExtractionAt: null, extractionCount: 0 };
+  assert.equal(budget.refuses(state, [turn("b", "y".repeat(30))]), false);
+  // A later cap refused that batch, so the next capture still has 40 characters.
+  assert.equal(budget.refuses(state, [turn("a", "z".repeat(40))]), false);
+});
+
 test("raw payloads and message parts count toward the budget", () => {
   const state: BufferState = {
     turns: [],
