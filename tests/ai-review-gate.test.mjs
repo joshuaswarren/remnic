@@ -1143,3 +1143,49 @@ test("a later COMMENTED review does not overwrite a current-head APPROVED review
   assert.equal(oldHeadApproval.ok, false, "an approval on an old head fails");
   assert.equal(oldHeadApproval.present.length, 0);
 });
+
+test("a skipped reviewer check run does not override a real review, and never passes on its own", () => {
+  const currentHead = "a".repeat(40);
+  const at = "2026-12-22T10:00:00Z";
+  const run = (slug, conclusion) => ({ name: slug, app: { slug }, head_sha: currentHead, conclusion, completed_at: at });
+  const review = (login, state) => ({ user: { login }, state, commit_id: currentHead, submitted_at: "2026-12-22T11:00:00Z" });
+  const skip = run("coderabbitai", "skipped");
+  const evaluate = ({ reviews = [], checkRuns = [skip], issueComments = [] }) =>
+    evaluateAiReviewGate({
+      groups: parseReviewerGroups("cursor[bot]|cursor|coderabbitai[bot]|coderabbitai"),
+      headSha: currentHead,
+      headCommittedAt: at,
+      authorLogin: "wal-fleet-agent[bot]",
+      trustedAgentLogins: ["review-agent"],
+      reviews,
+      checkRuns,
+      issueComments,
+    });
+
+  // Real reviews by someone else: the skip is not a finding.
+  assert.equal(evaluate({ reviews: [review("review-agent", "APPROVED")] }).ok, true);
+  assert.equal(evaluate({ checkRuns: [skip, run("cursor", "success")] }).ok, true);
+  assert.equal(evaluate({ reviews: [review("cursor[bot]", "APPROVED")] }).ok, true);
+
+  // No real review: still blocked, including by comment text that merely sounds positive.
+  const notice = { user: { login: "coderabbitai[bot]" }, body: "Review skipped; checks pass.", created_at: "2026-12-22T11:00:00Z" };
+  for (const input of [
+    {},
+    { issueComments: [notice] },
+    { reviews: [review("review-agent", "COMMENTED")] },
+    { reviews: [{ ...review("review-agent", "APPROVED"), commit_id: "b".repeat(40) }] },
+    { reviews: [review("stranger", "APPROVED")] },
+    { checkRuns: [skip, run("cursor", "neutral")] },
+  ]) {
+    const result = evaluate(input);
+    assert.equal(result.ok, false, JSON.stringify(input));
+    assert.deepEqual(result.blockers.map((blocker) => blocker.state), ["skipped"]);
+  }
+
+  // Every other blocker still wins over a real approval.
+  const approved = [review("review-agent", "APPROVED")];
+  assert.equal(evaluate({ reviews: [...approved, review("coderabbitai[bot]", "CHANGES_REQUESTED")] }).ok, false);
+  for (const conclusion of ["failure", "cancelled", "timed_out", "action_required", "stale", "startup_failure"]) {
+    assert.equal(evaluate({ reviews: approved, checkRuns: [run("coderabbitai", conclusion)] }).ok, false, conclusion);
+  }
+});

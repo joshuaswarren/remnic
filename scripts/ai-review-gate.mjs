@@ -312,7 +312,26 @@ export function evaluateAiReviewGate({
     }
   }
 
+  // A `skipped` check run means that reviewer did not review; it is not a
+  // finding against the change. Set it aside only once every required group has
+  // evidence from a reviewer that did review: a formal APPROVED review or a
+  // `success` check run (not `neutral`). Comment text is too weak for this (a
+  // skip notice that says "pass" must not clear the skip), and every other
+  // blocker still counts.
+  const reviewedBy = new Set(
+    [...latestCheckRuns.values()]
+      .filter((checkRun) => normalizeLogin(checkRun.conclusion) === "success")
+      .map((checkRun) => checkRun.alias),
+  );
+  for (const [login, review] of latestReviews) {
+    if (review.state === "APPROVED") reviewedBy.add(login);
+  }
+  const everyGroupReviewed =
+    [...trustedAgents].some((alias) => reviewedBy.has(alias)) ||
+    groups.every((group) => group.some((alias) => reviewedBy.has(alias)));
+
   const effectiveBlockers = blockers.filter((blocker) => {
+    if (blocker.kind === "check_run" && blocker.state === "skipped") return !everyGroupReviewed;
     if (blocker.kind !== "review") return true;
     if (blocker.state === "DISMISSED") return true;
     const positiveCheckRunTime = positiveCheckRunTimesByAlias.get(blocker.alias);
