@@ -99,3 +99,47 @@ test("markDuplicateTurns flags only the duplicates of a range, keeping order", (
     "order and timestamps are preserved",
   );
 });
+
+test("an aborted first turn never represents a committed duplicate", () => {
+  const partial = turn("same", { asrPartial: true, timestamp: "2026-11-16T12:00:00.000Z" });
+  const final = turn("same", { timestamp: "2026-11-16T12:00:05.000Z" });
+  const collapsed = collapseExactDuplicateTurns([partial, final]);
+  assert.deepEqual(collapsed.representatives, [final], "the committed turn represents the group");
+  assert.deepEqual(collapsed.representativePositions, [1]);
+  assert.deepEqual(collapsed.duplicateFlags, [true, false], "the aborted turn is the marked copy");
+  assert.equal(collapsed.duplicateCount, 1);
+});
+
+test("an interrupted duplicate collapses into an earlier committed turn", () => {
+  const committed = turn("same", { timestamp: "2026-11-16T12:00:00.000Z" });
+  const interrupted = turn("same", { asrInterrupted: true, timestamp: "2026-11-16T12:00:05.000Z" });
+  const collapsed = collapseExactDuplicateTurns([committed, interrupted]);
+  assert.deepEqual(collapsed.representatives, [committed]);
+  assert.deepEqual(collapsed.duplicateFlags, [false, true]);
+});
+
+test("two aborted duplicates keep the first without promotion", () => {
+  const first = turn("same", { asrPartial: true });
+  const second = turn("same", { asrPartial: true, timestamp: "2026-11-16T12:00:05.000Z" });
+  const collapsed = collapseExactDuplicateTurns([first, second]);
+  assert.deepEqual(collapsed.representatives, [first]);
+  assert.deepEqual(collapsed.duplicateFlags, [false, true]);
+});
+
+test("replacement preserves group identity for later duplicates", () => {
+  const partial = turn("same", { asrPartial: true });
+  const final = turn("same", { timestamp: "2026-11-16T12:00:05.000Z" });
+  const final2 = turn("same", { timestamp: "2026-11-16T12:00:09.000Z" });
+  const collapsed = collapseExactDuplicateTurns([partial, final, final2]);
+  assert.deepEqual(collapsed.representatives, [final]);
+  assert.deepEqual(collapsed.duplicateFlags, [true, false, true]);
+  assert.equal(collapsed.duplicateCount, 2);
+});
+
+test("markDuplicateTurns marks the aborted copy and keeps the committed representative", () => {
+  const partial = turn("same", { asrPartial: true });
+  const final = turn("same", { timestamp: "2026-11-16T12:00:05.000Z" });
+  const marked = markDuplicateTurns([partial, final], collapseExactDuplicateTurns([partial, final]));
+  assert.equal(marked[0]!.extractionDuplicateOf, true);
+  assert.equal(marked[1]!.extractionDuplicateOf, undefined);
+});

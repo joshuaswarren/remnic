@@ -14,7 +14,7 @@
  * or deleted here; markers live on fresh in-flight copies only.
  */
 
-import { extractionScopeGroupKey } from "../buffer-turn-helpers.js";
+import { extractionScopeGroupKey, isAbortedAsrTurn } from "../buffer-turn-helpers.js";
 import type { BufferTurn } from "../types.js";
 
 /** The duplicate structure of one window, keyed by input position. */
@@ -47,7 +47,21 @@ export function collapseExactDuplicateTurns(turns: readonly BufferTurn[]): Colla
   let duplicateCount = 0;
   for (const [position, turn] of turns.entries()) {
     const key = `${extractionScopeGroupKey(turn)}\u0000${turn.role}\u0000${turn.content}`;
-    if (firstByKey.has(key)) {
+    const existingPosition = firstByKey.get(key);
+    if (existingPosition !== undefined) {
+      const existing = turns[existingPosition]!;
+      if (!isAbortedAsrTurn(turn) && isAbortedAsrTurn(existing)) {
+        // An aborted hypothesis must never represent a committed duplicate: the committed
+        // turn becomes the representative, the aborted one rides as the marked copy so
+        // clearing still accounts for both identities.
+        duplicateFlags[existingPosition] = true;
+        const repIndex = representativePositions.indexOf(existingPosition);
+        representatives[repIndex] = turn;
+        representativePositions[repIndex] = position;
+        firstByKey.set(key, position);
+        duplicateCount += 1;
+        continue;
+      }
       duplicateFlags[position] = true;
       duplicateCount += 1;
       continue;

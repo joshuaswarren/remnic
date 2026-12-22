@@ -2426,3 +2426,54 @@ test("aborted ASR turns stay out of the memory box goal and the thread title", a
     await h.cleanup();
   }
 });
+
+test("#3909: mixed aborted turns never reach persistence metadata or faithfulness evidence", async () => {
+  const h = await makeHarness({ temporalBiTemporal: true });
+  try {
+    const persisted: Array<{ validAt: string | undefined; evidence: string }> = [];
+    const prompted: string[][] = [];
+    const deps = h.makeDeps();
+    const basePersist = deps.persistExtraction;
+    deps.persistExtraction = async (
+      result,
+      storage,
+      threadId,
+      sourceContext,
+      baseNamespace,
+      scopeProfileWritePlan,
+      sourceText,
+      graphCaps,
+      lifecycleCaps,
+    ) => {
+      persisted.push({ validAt: sourceContext?.validAt, evidence: String(sourceText ?? "") });
+      return basePersist(result, storage, threadId, sourceContext, baseNamespace, scopeProfileWritePlan, sourceText, graphCaps, lifecycleCaps);
+    };
+    h.setRespond((received: BufferTurn[]) => {
+      prompted.push(received.map((t) => t.content));
+      return successResult();
+    });
+    const coord = new ExtractionRunCoordinator(deps);
+    const turns: BufferTurn[] = [
+      { role: "user", content: "The vendor contract was signed on Tuesday.", timestamp: "2026-12-21T12:00:00.000Z", sourceValidAt: "2026-12-21T12:00:00.000Z" },
+      { role: "user", content: "so then the pricing tier we agreed", timestamp: "2026-12-21T12:00:06.000Z", sourceValidAt: "2026-12-21T12:00:06.000Z", asrInterrupted: true },
+    ];
+
+    const result = await coord.runExtraction(turns, {
+      skipCharThreshold: true,
+      skipUserTurnThreshold: true,
+      clearBufferAfterExtraction: false,
+      bufferKey: "asr-mixed-window",
+    });
+
+    assert.notEqual(result.reason, "empty_extraction_result");
+    assert.equal(persisted.length, 1, "the committed line still extracts and persists");
+    assert.equal(persisted[0]!.validAt, "2026-12-21T12:00:00.000Z", "validAt comes from the committed turn");
+    assert.match(persisted[0]!.evidence, /vendor contract was signed/);
+    assert.ok(!persisted[0]!.evidence.includes("pricing tier we agreed"), "the interrupted line is not faithfulness evidence");
+    for (const prompt of prompted) {
+      assert.ok(!prompt.some((c) => c.includes("pricing tier we agreed")), "the model never saw the interrupted line");
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
