@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -97,4 +97,20 @@ test("a cached full read answers a lookup by id, and not after the memory change
 
   await new StorageManager(dir).updateMemory(id, "The second version of this memory.");
   assert.equal((await storage.getMemoryById(id))?.content.trim(), "The second version of this memory.");
+});
+
+test("a link from an active folder does not bring back an archived or cold memory", async (t) => {
+  const { dir, storage } = await createStore(t);
+  await writeFact(dir, "facts/2026-03-01/fact-file.md", "fact-file", "active");
+  await writeFact(dir, "facts/2026-03-02/fact-folder.md", "fact-folder", "active");
+  await rebuildMemoryProjection({ memoryDir: dir, dryRun: false });
+  await mkdir(path.join(dir, "archive"), { recursive: true });
+  await mkdir(path.join(dir, "cold"), { recursive: true });
+  await rename(path.join(dir, "facts/2026-03-01/fact-file.md"), path.join(dir, "archive/fact-file.md"));
+  await symlink(path.join(dir, "archive/fact-file.md"), path.join(dir, "facts/2026-03-01/fact-file.md"));
+  await rename(path.join(dir, "facts/2026-03-02"), path.join(dir, "cold/2026-03-02"));
+  await symlink(path.join(dir, "cold/2026-03-02"), path.join(dir, "facts/2026-03-02"));
+
+  assert.equal(await storage.getMemoryById("fact-file"), null);
+  assert.equal(await new StorageManager(dir).getMemoryById("fact-folder"), null);
 });
