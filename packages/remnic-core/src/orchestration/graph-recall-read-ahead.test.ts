@@ -152,3 +152,33 @@ test("path scoring reads its candidates ahead too", async (t) => {
   assert.equal(expandedPaths[0]?.path, candidatePaths[0]);
   assert.ok(peak > 1 && peak <= 8, `between two and eight reads at once, saw ${peak}`);
 });
+
+for (const graphPathScoring of [false, true]) {
+  test(`a read ahead that fails after the deadline keeps the accepted results (path scoring ${graphPathScoring})`, async (t) => {
+    const startedAt = Date.now();
+    const deadlineAtMs = startedAt + 60_000;
+    let expired = false;
+    let finishFirstRead = () => {};
+    const firstRead = new Promise<void>((resolve) => {
+      finishFirstRead = resolve;
+    });
+    const { candidatePaths, expand } = await makeExpansion(
+      t,
+      graphPathScoring,
+      async (rank) => {
+        if (rank !== 1) return;
+        await firstRead;
+        // The first candidate is judged before any timer can fire.
+        await delay(10);
+        expired = true;
+        throw new Error("disk error after the deadline");
+      },
+      (rank) => {
+        if (rank === 0) finishFirstRead();
+      },
+    );
+    t.mock.method(Date, "now", () => (expired ? deadlineAtMs + 1 : startedAt));
+    const { expandedPaths } = await expand(deadlineAtMs);
+    assert.deepEqual(expandedPaths.map((entry) => entry.path), candidatePaths.slice(0, 1));
+  });
+}
