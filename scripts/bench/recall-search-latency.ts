@@ -35,6 +35,7 @@ for (const leg of report.legs) {
 }
 console.log(`hybrid top-up calls ${JSON.stringify(report.hybridTopUpCalls)}`);
 console.log(`source misses per leg ${JSON.stringify(report.sourceMisses)}`);
+console.log(`source retries per sample ${JSON.stringify(report.sourceRetries)}`);
 
 if (breached > 0) {
   console.error(`${breached} leg(s) crossed the ${RECALL_SEARCH_LATENCY_BUDGET_MS}ms recall budget`);
