@@ -9,8 +9,10 @@ const SLICE_MS = 4;
 
 /**
  * Add the hashes of every active memory to a cleared index. Hashing a large store takes seconds and runs
- * right after a restart, so it pauses often and stands still while a recall is being answered. A memory
- * archived during a pause stays removed (see `ContentHashIndex.addFromCorpus`).
+ * right after a restart, so it pauses often and stands still while a recall is being answered.
+ *
+ * `memories` was read before those pauses. A memory archived since then must not bring its hash back, but
+ * another memory with the same content still needs it, so `isStillActive` reads such a memory again.
  *
  * Every category is indexed, not only facts: extraction registers all of them in this one index. A surplus
  * hash is safe, because a dedup hit is confirmed against the corpus before anything is dropped.
@@ -21,6 +23,7 @@ export async function addCorpusHashes(
   index: ContentHashIndex,
   memories: readonly MemoryFile[],
   registeredHashes: (memory: MemoryFile) => readonly string[],
+  isStillActive: (memory: MemoryFile) => Promise<boolean>,
 ): Promise<number> {
   const slice = new TimeSlice(undefined, SLICE_MS);
   const recalls = new RecallPriority();
@@ -33,7 +36,11 @@ export async function addCorpusHashes(
     if (inferMemoryStatus(memory.frontmatter, memory.path) !== "active") continue;
     const hashes = registeredHashes(memory);
     if (hashes.length === 0) skipped += 1;
-    for (const hash of hashes) index.addFromCorpus(hash, memory.frontmatter.category === "fact");
+    for (const hash of hashes) {
+      if (index.removedDuringRebuild(hash) && !(await isStillActive(memory))) continue;
+      if (memory.frontmatter.category === "fact") index.addFactByHash(hash);
+      else index.addByHash(hash);
+    }
   }
   return skipped;
 }

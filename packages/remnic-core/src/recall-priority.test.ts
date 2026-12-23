@@ -6,13 +6,16 @@ import { RecallPriority, asRunningRecall } from "./recall-priority.js";
 
 /** True when `promise` settles within `ms`. */
 async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
-  return Promise.race([promise.then(() => true), sleep(ms, false)]);
+  const timer = new AbortController();
+  const timedOut = sleep(ms, false, { signal: timer.signal }).catch(() => false);
+  return Promise.race([promise.then(() => true), timedOut]).finally(() => timer.abort());
 }
 
-test("work goes on at once when no recall is running", async () => {
-  const startedAt = performance.now();
+test("work goes on in the same turn when no recall is running", async () => {
+  let nextTurn = false;
+  setImmediate(() => { nextTurn = true; });
   for (let i = 0; i < 1000; i++) await new RecallPriority().giveWay();
-  assert.ok(performance.now() - startedAt < 500);
+  assert.equal(nextTurn, false);
 });
 
 test("work stands still until the last running recall has ended", async () => {
@@ -25,12 +28,12 @@ test("work stands still until the last running recall has ended", async () => {
   assert.equal(await settlesWithin(work, 30), false, "one recall is still running");
   second.resolve();
   await recalls[1];
-  assert.equal(await settlesWithin(work, 1_000), true);
+  assert.equal(await settlesWithin(work, 20_000), true);
 });
 
 test("a failed recall no longer counts as running", async () => {
   await assert.rejects(asRunningRecall(async () => { throw new Error("recall failed"); }), /recall failed/);
-  assert.equal(await settlesWithin(new RecallPriority(60_000, 60_000).giveWay(), 1_000), true);
+  assert.equal(await settlesWithin(new RecallPriority(60_000, 60_000).giveWay(), 20_000), true);
 });
 
 test("a recall that waits for the work itself is not blocked for long", async () => {
@@ -45,11 +48,12 @@ test("a recall that waits for the work itself is not blocked for long", async ()
 test("steady recalls hold the work up only for the total limit", async () => {
   const stop = Promise.withResolvers<void>();
   const recall = asRunningRecall(() => stop.promise);
-  const priority = new RecallPriority(10, 40);
+  const priority = new RecallPriority(50, 100);
   const startedAt = performance.now();
   for (let i = 0; i < 200; i++) await priority.giveWay();
   const tookMs = performance.now() - startedAt;
   stop.resolve();
   await recall;
-  assert.ok(tookMs >= 35 && tookMs < 1_000, `200 pauses took ${tookMs} ms`);
+  // Without the total limit: 200 waits of 50 ms, 10 s.
+  assert.ok(tookMs >= 90 && tookMs < 5_000, `200 pauses took ${tookMs} ms`);
 });

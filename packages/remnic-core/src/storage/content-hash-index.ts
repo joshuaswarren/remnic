@@ -155,8 +155,8 @@ export class ContentHashIndex {
    * appended hash (blind overwrite would). Consumed + cleared by every save.
    */
   private removed: Set<string> = new Set();
-  /** Fact-only removals since `clear()`, for {@link addFromCorpus}. */
-  private removedFacts: Set<string> = new Set();
+  /** Fact-only removals while a rebuild runs, from `clear()` to `save()`; otherwise null. */
+  private removedFacts: Set<string> | null = null;
   /**
    * Hashes added by THIS instance since the last successful save (issue #1909
    * review round 9 finding 3). Tracked separately from the loaded snapshot so a
@@ -353,7 +353,7 @@ export class ContentHashIndex {
     // the clear→rebuild→save window and union the pre-clear on-disk rows back.
     this.added.clear();
     this.removed.clear();
-    this.removedFacts.clear();
+    this.removedFacts = new Set();
     this.cancelReconcileRetry();
     this.dirty = true;
   }
@@ -381,6 +381,7 @@ export class ContentHashIndex {
     for (const h of publishedRemoved) this.removed.delete(h);
     // Honest dirty state: true iff late deltas remain unpersisted.
     this.dirty = this.added.size > 0 || this.removed.size > 0;
+    this.removedFacts = null;
     // This overwrite is now the on-disk state — re-baseline the freshness
     // fingerprint so our own write is not later mistaken for a peer's (PR #2016).
     await this.captureSyncedFingerprint();
@@ -771,17 +772,13 @@ export class ContentHashIndex {
   /** Register a pre-computed fact hash in both the shared index and the fact-only partition. */
   addFactByHash(hash: string): void {
     this.addByHash(hash);
-    this.removedFacts.delete(hash);
+    this.removedFacts?.delete(hash);
     this.factHashes.add(hash);
   }
 
-  /**
-   * Add a hash that a rebuild read from the corpus. A hash this process removed since `clear()` stays
-   * removed: its memory was archived after the rebuild had read it.
-   */
-  addFromCorpus(hash: string, isFact: boolean): void {
-    if (isFact && !this.removedFacts.has(hash)) this.factHashes.add(hash);
-    if (!this.removed.has(hash)) this.addByHash(hash);
+  /** True when this process removed the hash after the running rebuild had cleared the index. */
+  removedDuringRebuild(hash: string): boolean {
+    return this.removedFacts !== null && (this.removed.has(hash) || this.removedFacts.has(hash));
   }
 
   /** Fact-ONLY membership: has this content been registered as a fact? */
@@ -802,7 +799,7 @@ export class ContentHashIndex {
    */
   removeFactByHash(hash: string): void {
     this.factHashes.delete(hash);
-    this.removedFacts.add(hash);
+    this.removedFacts?.add(hash);
   }
 
   /**

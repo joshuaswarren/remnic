@@ -496,6 +496,47 @@ test("removeFactContentHashesForMemories strips configured legacy citation templ
   }
 });
 
+test("a fact archived while the index is rebuilt does not come back, and its twin keeps the hash", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "engram-fact-hash-archive-race-"));
+  try {
+    const writer = new StorageManager(dir);
+    const twin = "Two facts share this text.";
+    const single = "Only one fact has this text.";
+    const archivedIds: string[] = [];
+    archivedIds.push((await writer.writeMemory("fact", twin, { source: "test" })).id);
+    await writer.writeMemory("fact", twin, { source: "test" });
+    archivedIds.push((await writer.writeMemory("fact", single, { source: "test" })).id);
+    const toArchive = await Promise.all(archivedIds.map((id) => writer.getMemoryById(id)));
+
+    // As after a restart: the index is not built yet.
+    const storage = new StorageManager(dir);
+    const clear = ContentHashIndex.prototype.clear;
+    let index: ContentHashIndex | undefined;
+    t.mock.method(ContentHashIndex.prototype, "clear", function (this: ContentHashIndex) {
+      index = this;
+      clear.call(this);
+    });
+    // The last read before hashing starts, so the rebuild still has both memories in its list.
+    const readCold = storage.readAllColdMemories.bind(storage);
+    t.mock.method(storage, "readAllColdMemories", async () => {
+      const cold = await readCold();
+      for (const memory of toArchive.splice(0)) {
+        assert.ok(memory && index);
+        await unlink(memory.path);
+        index.removeByHash(memory.frontmatter.contentHash ?? ContentHashIndex.computeHash(memory.content));
+        storage.removeFactOnlyHashForMemory(memory);
+      }
+      return cold;
+    });
+
+    assert.equal(await storage.hasFactContentHash(single), false, "the archived fact is not known any more");
+    assert.equal(await storage.hasFactContentHash(twin), true, "the other fact with this text still is");
+    assert.equal(toArchive.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("removeFactContentHashesForMemories preserves a hash still owned by another active fact", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "engram-fact-hash-remove-shared-"));
   try {

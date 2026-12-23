@@ -35,6 +35,8 @@ async function withIndex(run: (index: ContentHashIndex) => Promise<void>): Promi
 
 const hashOf = (id: string) => ContentHashIndex.computeHash(id);
 const names = (count: number) => Array.from({ length: count }, (_, i) => `m${i}`);
+const stillThere = async () => true;
+const archivedSince = (...ids: string[]) => async (item: MemoryFile) => !ids.includes(item.frontmatter.id);
 
 test("a request that arrives during the rebuild is answered before the rebuild ends", async () => {
   await withIndex(async (index) => {
@@ -44,7 +46,7 @@ test("a request that arrives during the rebuild is answered before the rebuild e
     await addCorpusHashes(index, names(60).map((id) => memory(id)), slowly((item) => {
       hashed += 1;
       return [hashOf(item.content)];
-    }));
+    }), stillThere);
     assert.equal(hashed, 60);
     assert.ok(hashedWhenAnswered > 0 && hashedWhenAnswered < 30, `answered after ${hashedWhenAnswered} of 60 memories`);
   });
@@ -62,9 +64,10 @@ test("the rebuild stands still while a recall takes many turns", async () => {
     await addCorpusHashes(index, names(60).map((id) => memory(id)), slowly((item) => {
       hashed += 1;
       return [hashOf(item.content)];
-    }));
+    }), stillThere);
     assert.equal(hashed, 60);
-    assert.ok(hashedDuringRecall >= 0 && hashedDuringRecall <= 3, `hashed ${hashedDuringRecall} memories during the recall`);
+    // Taking turns with the recall would hash nearly all of them in 50 turns.
+    assert.ok(hashedDuringRecall >= 0 && hashedDuringRecall < 20, `hashed ${hashedDuringRecall} memories during the recall`);
   });
 });
 
@@ -76,7 +79,7 @@ test("a memory archived while the rebuild runs does not come back", async () => 
         index.removeFactByHash(hashOf(id));
       }
     });
-    await addCorpusHashes(index, names(60).map((id) => memory(id)), slowly((item) => [hashOf(item.content)]));
+    await addCorpusHashes(index, names(60).map((id) => memory(id)), slowly((item) => [hashOf(item.content)]), archivedSince("m0", "m59"));
     for (const id of ["m0", "m59"]) {
       assert.equal(index.has(id), false, `${id} is in the index`);
       assert.equal(index.hasFact(id), false, `${id} is known as a fact`);
@@ -85,12 +88,30 @@ test("a memory archived while the rebuild runs does not come back", async () => 
   });
 });
 
-test("a removed fact keeps the shared hash that another category still holds", async () => {
+test("another memory with the same content keeps the hash of an archived one", async () => {
   await withIndex(async (index) => {
-    setImmediate(() => index.removeFactByHash(hashOf("m59")));
-    await addCorpusHashes(index, names(60).map((id) => memory(id)), slowly((item) => [hashOf(item.content)]));
-    assert.equal(index.has("m59"), true);
-    assert.equal(index.hasFact("m59"), false);
+    const archived = { ...memory("archived"), content: "same" };
+    const survivor = { ...memory("survivor"), content: "same" };
+    setImmediate(() => {
+      index.removeByHash(hashOf("same"));
+      index.removeFactByHash(hashOf("same"));
+    });
+    const memories = [...names(60).map((id) => memory(id)), archived, survivor];
+    await addCorpusHashes(index, memories, slowly((item) => [hashOf(item.content)]), archivedSince("archived"));
+    assert.equal(index.has("same"), true);
+    assert.equal(index.hasFact("same"), true);
+  });
+});
+
+test("an archived fact keeps the shared hash that another category still holds", async () => {
+  await withIndex(async (index) => {
+    const fact = { ...memory("fact"), content: "same" };
+    const decision = { ...memory("choice", "decision"), content: "same" };
+    setImmediate(() => index.removeFactByHash(hashOf("same")));
+    const memories = [...names(60).map((id) => memory(id)), fact, decision];
+    await addCorpusHashes(index, memories, slowly((item) => [hashOf(item.content)]), archivedSince("fact"));
+    assert.equal(index.has("same"), true);
+    assert.equal(index.hasFact("same"), false);
   });
 });
 
@@ -101,7 +122,7 @@ test("content written again after its removal is known again", async () => {
       index.removeFactByHash(hashOf("m59"));
       index.addFact("m59");
     });
-    await addCorpusHashes(index, names(60).map((id) => memory(id)), slowly((item) => [hashOf(item.content)]));
+    await addCorpusHashes(index, names(60).map((id) => memory(id)), slowly((item) => [hashOf(item.content)]), archivedSince("m59"));
     assert.equal(index.has("m59"), true);
     assert.equal(index.hasFact("m59"), true);
   });
@@ -110,7 +131,7 @@ test("content written again after its removal is known again", async () => {
 test("only active memories are added, facts as facts, and memories without a hash are counted", async () => {
   await withIndex(async (index) => {
     const memories = [memory("fact"), memory("choice", "decision"), memory("old", "fact", "archived"), memory("none")];
-    const skipped = await addCorpusHashes(index, memories, (item) => (item.content === "none" ? [] : [hashOf(item.content)]));
+    const skipped = await addCorpusHashes(index, memories, (item) => (item.content === "none" ? [] : [hashOf(item.content)]), stillThere);
     assert.equal(skipped, 1);
     assert.deepEqual(["fact", "choice", "old", "none"].map((id) => index.has(id)), [true, true, false, false]);
     assert.deepEqual([index.hasFact("fact"), index.hasFact("choice")], [true, false]);

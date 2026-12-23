@@ -3415,7 +3415,15 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // next extraction re-create the demoted memory. Matches the hot+cold union
     // that removeFactContentHashesForMemories already reconciles against.
     const existing = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
-    const legacyRecovered = await addCorpusHashes(factHashIndex, existing, (memory) => this.corpusRegisteredHashes(memory));
+    const legacyRecovered = await addCorpusHashes(
+      factHashIndex,
+      existing,
+      (memory) => this.corpusRegisteredHashes(memory),
+      async ({ path: filePath }) => {
+        const current = await this.readMemoryByPath(filePath);
+        return current !== null && inferMemoryStatus(current.frontmatter, current.path) === "active";
+      },
+    );
     if (legacyRecovered > 0) {
       log.info(
         `ensureFactHashIndexAuthoritative: skipped ${legacyRecovered} legacy memory(ies) with no contentHash in frontmatter`
