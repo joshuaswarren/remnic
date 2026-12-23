@@ -70,15 +70,20 @@ function countArchiveReads(orchestrator: Orchestrator): { reads: () => number } 
 async function buildOrchestrator(
   memoryDir: string,
   episodicContextEnabled: boolean,
+  recallConfidenceGateEnabled = false,
 ): Promise<Orchestrator> {
   const config = parseConfig({
     memoryDir,
     qmdEnabled: false,
     lcmEnabled: true,
     episodicContextEnabled,
+    recallConfidenceGateEnabled,
+    recallConfidenceGateThreshold: 0,
     transcriptEnabled: false,
     injectQuestions: false,
     sharedContextEnabled: false,
+    // These tests never initialize the orchestrator, so each recall waits out this gate (default 30 s).
+    initGateTimeoutMs: 1_000,
   });
   return new Orchestrator(config);
 }
@@ -137,6 +142,28 @@ test("episodic context: flag on injects grouped episodes within budget", async (
     await orchestrator.destroy();
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("episodic context: a memory the confidence gate dropped contributes no episode", async () => {
+  for (const gate of [false, true]) {
+    const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-episodic-gate-"));
+    try {
+      const orchestrator = await buildOrchestrator(memoryDir, true, gate);
+      await seedArchive(orchestrator);
+      const storage = await orchestrator.getStorage("default");
+      await storage.ensureDirectories();
+      await storage.writeMemory("fact", "The atlas cluster stores its graph in postgres.", {
+        source: "test",
+        confidence: 0.2,
+        sources: [provenance(1)],
+      });
+      const context = await orchestrator.recall("where does the atlas cluster store data?", SESSION_KEY);
+      assert.equal(context.includes("## Source Episodes"), !gate, `gate=${gate}\n${context}`);
+      await orchestrator.destroy();
+    } finally {
+      await rm(memoryDir, { recursive: true, force: true });
+    }
   }
 });
 

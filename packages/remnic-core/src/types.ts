@@ -3482,6 +3482,8 @@ export interface QmdSearchResult extends OriginMetadata, RecallDriftAnnotation, 
    * MMR prefers it over `score`; additive boosts compose on this scale.
    */
   effectiveScore?: number;
+  /** Calibrated confidence of the backing memory; absent when none was loaded. */
+  confidence?: number;
   line?: number;
   explain?: QmdSearchExplain;
   transport?: "daemon" | "subprocess" | "hybrid" | "scoped_prefilter";
