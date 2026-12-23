@@ -2,6 +2,7 @@ import { getCachedRuleMemories, setCachedRuleMemories, setCachedRuleMemoriesView
 import { readCategoryMemories, readMemoriesByPath } from "./category-memory-view.js";
 import { readProjectedMemoryStates } from "./memory-projection-batch.js";
 import { readRuleMemoriesFast } from "./rule-memories-fast.js";
+import { readUnprojectedRuleSources } from "./rule-source-lookup.js";
 import { StorageManager } from "./storage.js";
 import { humanAuthoredText } from "./source-tier.js";
 import type { MemoryFile } from "./types.js";
@@ -51,8 +52,8 @@ function isRuleViewMemory(memory: MemoryFile): boolean {
  * - Rules come from the rules directory plus the projection's (category, status)
  *   index (see {@link readCategoryMemories}).
  * - Only the source memories those rules reference are read, located through
- *   the projection's id index, with a path-only walk for ids the projection
- *   does not know yet.
+ *   the projection's id index. {@link readUnprojectedRuleSources} finds the
+ *   ones the projection does not list.
  *
  * Returns null when the projection cannot be read, so the caller keeps the
  * full-scan fallback.
@@ -83,19 +84,7 @@ async function buildRuleViewFromIndex(storage: StorageManager): Promise<RuleView
       if (memory?.frontmatter.id === id) byId.set(id, memory);
     }
     const unresolved = sourceIds.filter((id) => !byId.has(id));
-    if (unresolved.length > 0) {
-      // Path-only walk (no file parse) for ids the projection does not know yet.
-      const pathsById = await storage.findExistingMemoryPaths(unresolved);
-      for (const [id, candidates] of pathsById) {
-        for (const candidate of candidates) {
-          const memory = await storage.readMemoryByPath(candidate);
-          if (memory?.frontmatter.id === id) {
-            byId.set(id, memory);
-            break;
-          }
-        }
-      }
-    }
+    for (const [id, memory] of await readUnprojectedRuleSources(storage, unresolved)) byId.set(id, memory);
   }
   return { all: rules, byId };
 }

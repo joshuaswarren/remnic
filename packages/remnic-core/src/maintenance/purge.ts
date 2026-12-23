@@ -21,6 +21,7 @@
 
 import path from "node:path";
 import { appendFile, mkdir } from "node:fs/promises";
+import { forgetAllForDir } from "../memory-cache.js";
 import type { StorageManager } from "../storage.js";
 import type { MemoryFile } from "../types.js";
 import { markProjectedMemoryPathInvalid } from "../memory-projection-store.js";
@@ -283,6 +284,8 @@ export async function purgeMemories(
   } else if (typeof (storage as unknown as { invalidateAllMemoriesCacheForDir?: () => void }).invalidateAllMemoriesCacheForDir === "function") {
     (storage as unknown as { invalidateAllMemoriesCacheForDir: () => void }).invalidateAllMemoriesCacheForDir();
   }
+  // Purged text must leave this process too, not only stop being served.
+  if (resolvedPurges.length > 0) forgetAllForDir(storage.dir);
 
   // Update QMD index for affected collections
   if (qmd) {
