@@ -17,6 +17,10 @@ import type { ExtractionRunResult } from "./extraction-run.js";
 import { selfDeps } from "./self-deps.js";
 import { TurnIngestionCoordinator, type TurnIngestionDeps } from "./turn-ingestion.js";
 
+/** Bounds of one claim pass, see `StuckChunkPolicy`. The claim keeps its place in the rotation for the rest. */
+const MAX_CHUNK_FAILURES_IN_ROW = 3;
+const CLAIM_SLICE_MS = 10 * 60_000;
+
 export type DrainSessionStatus = "drained" | "deferred" | "failed" | "skipped";
 
 export interface DrainSessionOutcome {
@@ -332,7 +336,7 @@ function buildClaimExecution(
       getStorage: () => ingestionDeps.getStorage(),
       buffer: claimBuffer,
     },
-    { dropFailedChunks: false }
+    { dropFailedChunks: false, stuckChunks: { maxFailuresInRow: MAX_CHUNK_FAILURES_IN_ROW, sliceMs: CLAIM_SLICE_MS } }
   );
   return { claimBuffer, coordinator, executionDrain };
 }

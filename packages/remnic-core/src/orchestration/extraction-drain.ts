@@ -83,6 +83,24 @@ interface ChunkVerdict {
   aggregate: ExtractionRunResult | null;
 }
 
+/**
+ * How a claim drain moves past a chunk that cannot be extracted now. The chunk
+ * stays in the claim; the drain only tries the chunks behind it.
+ */
+export interface StuckChunkPolicy {
+  /** Failed model attempts in a row that end the pass: then the provider is the likelier cause. */
+  maxFailuresInRow: number;
+  /** The pass ends after this long, at a chunk boundary, so one long session cannot hold a slot for hours. */
+  sliceMs: number;
+  now?: () => number;
+}
+
+/** Per-chunk skips that made no model call: this chunk waits for its own retry time or is dead-lettered. */
+const NO_ATTEMPT_REASONS: ReadonlySet<string> = new Set(["extraction_backoff", "extraction_dead_letter"]);
+
+/** Reason of a pass that ended on its time slice with chunks left. */
+const SLICE_ENDED_REASON = "drain_slice_ended";
+
 /** Per-chunk run options plus the chunk-local preemption controller. */
 interface ChunkExecutionOptions {
   options: DrainRunOptions;
@@ -105,10 +123,13 @@ export class ExtractionDrain {
   /** The claim drain runs with `dropFailedChunks: false`: a chunk that keeps */
   private readonly dropFailedChunks: boolean;
 
+  private readonly stuckChunks: StuckChunkPolicy | undefined;
+
   private readonly deps: ExtractionDrainDeps;
 
-  constructor(deps: ExtractionDrainDeps, options?: { dropFailedChunks?: boolean }) {
+  constructor(deps: ExtractionDrainDeps, options?: { dropFailedChunks?: boolean; stuckChunks?: StuckChunkPolicy }) {
     this.deps = deps;
+    this.stuckChunks = options?.stuckChunks;
     this.dropFailedChunks = options?.dropFailedChunks !== false;
     // Forward the drain's drop policy so the run layer dead-letters a
     // permanently-failing window only where dropping failures is permitted.
@@ -353,7 +374,21 @@ export class ExtractionDrain {
     const byIdentity = runOptions.clearMatchingTurns === true;
     const dropAfter = this.deps.config.extractionChunkDropAfterFailures;
     let aggregate: ExtractionRunResult | null = null;
+    let failuresInRow = 0;
+    let stuck = false;
+    // A split turn leaves the buffer when its last part drains. One with a part still to extract must stay.
+    const unfinishedParents = new Set<BufferTurn>();
+    const now = this.stuckChunks?.now ?? Date.now;
+    const sliceEndMs = this.stuckChunks === undefined ? Number.POSITIVE_INFINITY : now() + this.stuckChunks.sliceMs;
     for (const [position, chunk] of chunks.entries()) {
+      if (position > 0 && now() >= sliceEndMs) {
+        return mergeDrainResults(aggregate, {
+          status: "skipped",
+          reason: SLICE_ENDED_REASON,
+          persistedCount: 0,
+          durableOutputCount: 0,
+        });
+      }
       this.qualified.set(bufferKey, chunkFingerprint(chunk.slice(0, 1)));
       const { options: chunkOptions, preempt } = this.chunkOptionsFor(
         chunks,
@@ -388,8 +423,23 @@ export class ExtractionDrain {
         // Every part extracted: the slice copies match no buffered turn, so the
         // run cleared only the chunk's real turns; the parent is dropped now
         // that its last part drained.
-        await this.clearFinishedPartParents(bufferKey, chunk, partParents, clampedParents);
+        const finished = chunk.filter((turn) => !unfinishedParents.has(partParents?.get(turn) ?? turn));
+        await this.clearFinishedPartParents(bufferKey, finished, partParents, clampedParents);
         aggregate = settled.result;
+        failuresInRow = 0;
+        continue;
+      }
+      if (this.stuckChunks !== undefined && this.isChunkFault(result)) {
+        // Both skip reasons cost no model call, so only a real attempt counts toward the bound.
+        if (!NO_ATTEMPT_REASONS.has(result.reason ?? "")) failuresInRow += 1;
+        stuck = true;
+        for (const turn of chunk) {
+          const parent = partParents?.get(turn);
+          if (parent !== undefined) unfinishedParents.add(parent);
+        }
+        this.setFailureCount(bufferKey, chunk, failures + 1);
+        aggregate = mergeDrainResults(aggregate, result);
+        if (failuresInRow >= this.stuckChunks.maxFailuresInRow) return aggregate;
         continue;
       }
       if (settled.action === "return") return settled.result;
@@ -410,8 +460,17 @@ export class ExtractionDrain {
       return failed.result;
     }
     this.qualified.delete(bufferKey);
-    this.clearBufferFailures(bufferKey);
+    if (!stuck) this.clearBufferFailures(bufferKey);
     return aggregate ?? { status: "skipped", persistedCount: 0, durableOutputCount: 0 };
+  }
+
+  /** Whether the result is about this chunk only. A provider, credential or breaker fault would hit every later
+   *  chunk too, so it still ends the pass. */
+  private isChunkFault(result: ExtractionRunResult): boolean {
+    if (result.status !== "skipped") return false;
+    if (NO_ATTEMPT_REASONS.has(result.reason ?? "")) return true;
+    if (classifyDrainResult(result) !== "failed") return false;
+    return result.failureClass !== "provider_retryable" && result.failureClass !== "auth_config";
   }
 
   /** retention replaces theirs (retained turns do not pile up across chunks) */

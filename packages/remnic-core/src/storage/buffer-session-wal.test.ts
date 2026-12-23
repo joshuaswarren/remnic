@@ -648,6 +648,34 @@ test("peekCounts answers pending turn counts without decrypting a single body", 
   }
 });
 
+test("peekCounts parses an uncounted row once, and again only after the row changes", async () => {
+  const { wal, stateDir, cleanup } = newWal(plaintextCrypto);
+  try {
+    await wal.save("pi:old", entry([turn("a1", "pi:old"), turn("a2", "pi:old")]));
+    // The shape of a row written before the count columns existed.
+    const uncount = (): void => {
+      const db = openBetterSqlite3(path.join(stateDir, "buffer", "sessions.sqlite"));
+      db.exec("UPDATE sessions SET turn_count = NULL, retained_turn_count = NULL; DELETE FROM session_state;");
+      db.close();
+    };
+    uncount();
+    const counter = countingCrypto(plaintextCrypto);
+    // A fresh store per peek, like the backlog poll.
+    const peek = async () => (await BufferSessionWal.openReadOnly(stateDir, io, counter.crypto).peekCounts()).get("pi:old");
+    assert.equal((await peek())?.turns, 2);
+    assert.equal(counter.opens(), 1);
+    assert.equal((await peek())?.turns, 2);
+    assert.equal(counter.opens(), 1, "an unchanged row is not parsed again");
+
+    await wal.save("pi:old", entry([turn("b1", "pi:old")]));
+    uncount();
+    assert.equal((await peek())?.turns, 1, "a new revision is counted again");
+    assert.equal(counter.opens(), 2);
+  } finally {
+    cleanup();
+  }
+});
+
 test("peekCounts creates no database and returns empty when none exists", async () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-wal-peekc-"));
   try {
