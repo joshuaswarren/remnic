@@ -8,7 +8,10 @@ import {
 } from "../runtime/better-sqlite.js";
 import { commitPreparedFileAtomically } from "./atomic-file.js";
 
-const SETTLE_BUSY_TIMEOUT_MS = 5000;
+// Settlement runs on the daemon's event-loop thread, so it must never wait on
+// a concurrent writer: the WAL checkpoint below is non-blocking (PASSIVE), and
+// the rollback-mode read probe gets only a short bounded wait.
+const SETTLE_BUSY_TIMEOUT_MS = 1000;
 const PROJECTION_SIDECARS = ["-journal", "-wal", "-shm"] as const;
 
 /**
@@ -33,9 +36,15 @@ async function removeProjectionSidecars(dbPath: string): Promise<void> {
  * a `-wal` under WAL mode. A rename does not move either sidecar, and the next
  * read-write open would replay the old file's pages into the new one. For a
  * rollback journal a read on a read-write connection rolls it back into the
- * file it belongs to; for WAL a TRUNCATE checkpoint folds the frames into the
- * main file (which also makes the backup copy of the old file complete). The
- * sidecars are then removed. A journal whose database is gone has no owner.
+ * file it belongs to; for WAL a checkpoint folds the frames into the main file
+ * (which also makes the backup copy of the old file complete).
+ *
+ * Settlement is non-destructive: it never unlinks the sidecars of a file that
+ * still exists, because live connections keep using them and a new reader of
+ * that file breaks on their removal. Removing sidecars is a publication-only
+ * step in `publishPreparedProjection`, immediately before the rename — a
+ * surviving `-wal` would replay into the swapped-in file. A journal whose
+ * database is gone has no owner, so orphaned sidecars are removed here.
  */
 export async function settleProjectionJournal(dbPath: string): Promise<void> {
   try {
@@ -51,7 +60,22 @@ export async function settleProjectionJournal(dbPath: string): Promise<void> {
       db = openBetterSqlite3(dbPath, { fileMustExist: true });
       db.pragma(`busy_timeout = ${SETTLE_BUSY_TIMEOUT_MS}`);
       if (db.pragma("journal_mode", { simple: true }) === "wal") {
-        db.pragma("wal_checkpoint(TRUNCATE)");
+        // SAFETY: wal_checkpoint always returns one row of three integers
+        // (busy, log, checkpointed); better-sqlite3 types pragma() loosely.
+        const checkpoint = (
+          db.pragma("wal_checkpoint(PASSIVE)") as
+            | { busy: number; log: number; checkpointed: number }[]
+            | undefined
+        )?.at(0);
+        if (!checkpoint || checkpoint.busy !== 0 || checkpoint.log !== checkpoint.checkpointed) {
+          // The swap still proceeds: a stale -wal must never be replayed into
+          // the new file, so the sidecars are removed regardless. The backup
+          // of the old file may just miss its last committed frames.
+          log.warn(
+            "memory projection: the live store was busy during the pre-swap checkpoint; " +
+              "the backup copy may miss its most recent committed frames",
+          );
+        }
       } else {
         db.prepare("SELECT count(*) FROM sqlite_master").get();
       }
@@ -62,7 +86,6 @@ export async function settleProjectionJournal(dbPath: string): Promise<void> {
     // The rebuild replaces this file either way; a locked or unreadable file must not block it.
     log.warn(`memory projection: could not settle the live journal before the swap: ${displayErrorDetail(err)}`);
   }
-  await removeProjectionSidecars(dbPath);
 }
 
 /**
@@ -79,5 +102,10 @@ export async function publishPreparedProjection(
   return commitPreparedFileAtomically(tempPath, outputPath, backupPath, async () => {
     await beforeSwap?.();
     await settleProjectionJournal(outputPath);
+    // Re-check after settling: an abort landing during settlement must not
+    // publish, and checking before the sidecar removal means an abort can
+    // never leave the live file stripped of its journal files.
+    await beforeSwap?.();
+    await removeProjectionSidecars(outputPath);
   });
 }

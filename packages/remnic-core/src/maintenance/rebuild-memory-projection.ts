@@ -1121,6 +1121,8 @@ export async function rebuildMemoryProjection(
       await throwIfProjectionRebuildAborted(options.signal);
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
       await throwIfProjectionRebuildAborted(options.signal);
+      // The commit copies the live file as its backup first, so fold staged-time frames into it.
+      await settleProjectionJournal(outputPath);
       backupPath = await publishPreparedProjection(tempPath, outputPath, backupPath, () =>
         throwIfProjectionRebuildAborted(options.signal),
       );
