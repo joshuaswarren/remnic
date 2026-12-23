@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { type CliOptions, parseCliArgs, USAGE } from "./args.js";
 
 let options: CliOptions | null;
@@ -20,6 +20,8 @@ if (options === null) {
     import("./tasks.js"),
   ]);
   const { provider, tasksPerSuite, trials, seed, margin, out } = options;
+  // Opened before the run, so an existing or unwritable file fails before any model call is paid for.
+  const outFile = out ? await open(out, "wx") : null;
   const fixture = buildFixture(tasksPerSuite, seed);
   const { report, samples } = await buildReport({
     tasks: fixture.tasks,
@@ -31,7 +33,10 @@ if (options === null) {
     margin,
   });
   console.log(JSON.stringify(report, null, 2));
-  if (out) await writeFile(out, `${JSON.stringify({ ...report, samples }, null, 2)}\n`, { flag: "wx" });
+  if (outFile) {
+    await outFile.writeFile(`${JSON.stringify({ ...report, samples }, null, 2)}\n`);
+    await outFile.close();
+  }
   if (report.excluded.length > 0) {
     console.error(`${report.excluded.length} task blocks were excluded because an arm failed; see "excluded".`);
     process.exitCode = 1;

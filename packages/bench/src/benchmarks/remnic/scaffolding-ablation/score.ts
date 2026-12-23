@@ -93,6 +93,12 @@ export interface Recommendation {
   suites: Partial<Record<SuiteId, Comparison>>;
 }
 
+export interface PruningAdvice {
+  recommendations: Recommendation[];
+  /** The one component to remove before running again, or null if none earned a `prune`. */
+  pruneFirst: ComponentId | null;
+}
+
 function judge(
   overall: Comparison,
   suites: Partial<Record<SuiteId, Comparison>>,
@@ -130,10 +136,7 @@ function judge(
  * cover for each other can both look removable, so only `pruneFirst` is safe to act on
  * before running again.
  */
-export function recommend(
-  samples: readonly Sample[],
-  options: { margin: number; seed: number },
-): { recommendations: Recommendation[]; pruneFirst: ComponentId | null } {
+export function recommend(samples: readonly Sample[], options: { margin: number; seed: number }): PruningAdvice {
   const recommendations = COMPONENTS.flatMap((component): Recommendation[] => {
     const compare = (rows: readonly Sample[]) => compareArms(rows, FULL_ARM, withoutArm(component), options.seed);
     const overall = compare(samples);

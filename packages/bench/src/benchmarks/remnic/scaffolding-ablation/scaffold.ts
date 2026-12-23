@@ -4,11 +4,9 @@ import { register } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { EngramAccessHttpServer, EngramAccessService, Orchestrator, parseConfig } from "@remnic/core";
-import type { EngramAccessRecallResponse } from "@remnic/core";
-import { closeAllCodegraphStores } from "@remnic/core/coding/codegraph-runtime.js";
-import type { CodegraphSurfaceRequest } from "@remnic/core/coding/codegraph-surfaces.js";
 import { rebuildMemoryProjection } from "@remnic/core/maintenance/rebuild-memory-projection.js";
 import { composeMemoryEnvelope } from "@remnic/core/write-envelope";
+import { z } from "zod";
 import type { ComponentId } from "./arms.js";
 import type { AblationFixture, AblationTask } from "./tasks.js";
 
@@ -19,6 +17,10 @@ export interface ScaffoldBlock {
 }
 export type TaskScaffold = Record<ComponentId, ScaffoldBlock>;
 
+type CodegraphRequest = Parameters<EngramAccessService["codegraphTool"]>[0];
+
+const recallResponse = z.object({ context: z.string() });
+const PROJECT = "scaffolding-ablation";
 const SESSION = "scaffolding-ablation";
 const TOKEN = "scaffolding-ablation";
 const TOP_K = 4;
@@ -94,7 +96,7 @@ export async function collectScaffolds(fixture: AblationFixture): Promise<Map<st
     }
     await rebuildMemoryProjection({ memoryDir, storage: orchestrator.storage, dryRun: false });
     orchestrator.setCodingContextForSession(SESSION, {
-      projectId: "scaffolding-ablation",
+      projectId: PROJECT,
       branch: "main",
       rootPath: repoRoot,
       defaultBranch: "main",
@@ -109,12 +111,9 @@ export async function collectScaffolds(fixture: AblationFixture): Promise<Map<st
         signal: AbortSignal.timeout(30_000),
       });
       if (!response.ok) throw new Error(`memory_recall failed: HTTP ${response.status}`);
-      // SAFETY: only `context` is read, and its type is checked on the next line.
-      const { context } = await response.json() as EngramAccessRecallResponse;
-      if (typeof context !== "string") throw new Error("memory_recall returned no context field");
-      return context;
+      return recallResponse.parse(await response.json()).context;
     };
-    const codegraph = async (request: CodegraphSurfaceRequest): Promise<string> => {
+    const codegraph = async (request: CodegraphRequest): Promise<string> => {
       const response = await service.codegraphTool({ ...request, repoRoot, sessionKey: SESSION });
       if (!response.ok) throw new Error(`codegraph_${request.tool} failed: ${response.code}: ${response.message}`);
       return JSON.stringify(response.result);
@@ -125,7 +124,7 @@ export async function collectScaffolds(fixture: AblationFixture): Promise<Map<st
       return { text, latencyMs: performance.now() - started };
     };
     const collect = async ({ question, symbol }: AblationTask): Promise<TaskScaffold> => {
-      const aboutSymbol = (request: (name: string) => CodegraphSurfaceRequest) =>
+      const aboutSymbol = (request: (name: string) => CodegraphRequest) =>
         symbol === undefined ? { text: "", latencyMs: 0 } : timed(() => codegraph(request(symbol)));
       return {
         memory_recall: await timed(() => recall(question)),
@@ -147,7 +146,8 @@ export async function collectScaffolds(fixture: AblationFixture): Promise<Map<st
     return scaffolds;
   } finally {
     await server.stop();
-    await closeAllCodegraphStores();
+    // Closes the graph database, which core keeps open for the life of the process.
+    await service.codegraphTool({ tool: "delete_project", project: PROJECT, confirm: true });
     await orchestrator.destroy();
     await rm(root, { recursive: true, force: true });
   }

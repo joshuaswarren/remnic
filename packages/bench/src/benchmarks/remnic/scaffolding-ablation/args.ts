@@ -4,12 +4,15 @@ import { MAX_TASKS_PER_SUITE } from "./tasks.js";
 
 const PROVIDERS = ["openai", "anthropic", "ollama", "litellm", "local-llm", "codex-cli", "claude-cli"] as const;
 
-const API_KEY_ENV: Partial<Record<(typeof PROVIDERS)[number], string>> = {
+const API_KEY_ENV = {
   openai: "OPENAI_API_KEY",
   anthropic: "ANTHROPIC_API_KEY",
   ollama: "OLLAMA_API_KEY",
   litellm: "LITELLM_API_KEY",
-};
+  "local-llm": null,
+  "codex-cli": null,
+  "claude-cli": null,
+} satisfies Record<ProviderFactoryConfig["provider"], string | null>;
 
 export const USAGE = `Usage: npm run bench:scaffolding-ablation -- --dry-run [options]
        npm run bench:scaffolding-ablation -- --provider <id> --model <id> [options]
@@ -28,7 +31,7 @@ paired tasks, then recommends which components to keep, gate or prune.
   --out <file>           Also write the full report, with every sample, to a new file
   --help                 Show this text
 
-API keys are read from ${Object.values(API_KEY_ENV).join(", ")}.
+API keys are read from ${Object.values(API_KEY_ENV).filter((name) => name !== null).join(", ")}.
 `;
 
 export interface CliOptions {
