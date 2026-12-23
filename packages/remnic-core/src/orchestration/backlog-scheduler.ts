@@ -140,6 +140,13 @@ export class BacklogScheduler {
     failed: 0,
   };
   private claimCursor: string | undefined;
+  /** Listed claims that did not have their turn yet. */
+  private claimPage: string[] = [];
+  /** Live sessions at their turn cap, then the other live sessions, largest first. */
+  private cappedLive: string[] = [];
+  private live: string[] = [];
+  /** Whether a live session goes before the next claim. */
+  private liveNext = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking = false;
   private stopped = true;
@@ -244,71 +251,76 @@ export class BacklogScheduler {
 
   private async tick(): Promise<void> {
     if (this.ticking || this.stopped) return;
+    // No slots or no provider: discovery could submit nothing, so its I/O would be waste.
+    if (this.submissionLimit() === 0 || this.breakerOpen()) return;
     this.ticking = true;
-    const cursorBeforeTick = this.claimCursor;
     try {
-      // Fast bail: a breaker already open must not pay discovery I/O
-      // (listPage reads and parses claim bodies on every poll). The
-      // submitCandidates guard below still catches a breaker that opens
-      // while discovery awaits.
-      const breakerBeforeDiscovery = this.deps.breakerSnapshot?.();
-      if (
-        breakerBeforeDiscovery &&
-        breakerBeforeDiscovery.state === "open" &&
-        this.now() < breakerBeforeDiscovery.openUntilMs
-      ) {
-        return;
-      }
-      // stop() may land while discovery's I/O is pending: re-check before
-      // submitting anything, and again per candidate.
       // A discovery failure (EACCES/EIO on the claims dir) must not reject
       // into a detached timer callback: it would be an unhandled rejection
       // that terminates the server. Log, skip this pass, retry next poll.
-      let candidates: { key: string; needsClaim: boolean }[];
       try {
-        candidates = await this.discoverCandidates();
+        // Busy slots refill from the lists when a drain settles, so new live sessions must reach them now.
+        if (this.submissionBlocked()) await this.refreshLive();
+        else await this.discoverCandidates();
       } catch (err) {
-        // Discovery may have listed a page before it failed: the page cursor
-        // already moved, so restore it — otherwise those claims wait for the
-        // cursor to wrap instead of the next poll.
-        this.claimCursor = cursorBeforeTick;
         log.warn(
           `backlog drain: discovery failed; retrying next poll: ${err instanceof Error ? err.message : String(err)}`
         );
         return;
       }
-      if (this.stopped) return;
-      const dropped = this.submitCandidates(candidates);
-      // The concurrency bound stopped submission mid-page: rewind the page
-      // cursor so the unsubmitted claims are re-listed on the next tick
-      // (already-submitted ones are gated by inFlight and key backoff).
-      if (dropped) this.claimCursor = cursorBeforeTick;
+      this.submitCandidates();
     } finally {
       this.ticking = false;
     }
   }
 
-  /** Bounded discovery: ONE page of existing claims with pending turns */
-  private async discoverCandidates(): Promise<{ key: string; needsClaim: boolean }[]> {
-    const capped: { key: string; needsClaim: boolean }[] = [];
-    const out: { key: string; needsClaim: boolean }[] = [];
-    const seen = new Set<string>();
-    const pageLimit = Math.max(this.submissionLimit() * 4, 16);
-    const page = await this.deps.claims.listPage(this.claimCursor, pageLimit);
-    for (const listed of page.entries) {
-      seen.add(listed.key);
-      out.push({ key: listed.key, needsClaim: false });
+  /**
+   * Refill the candidate lists. Live sessions are listed fresh on every pass.
+   * The claim page is kept until each of its claims had its turn, and the
+   * cursor never moves back: re-listing the same page while its claims fail
+   * would keep every claim behind it waiting forever.
+   */
+  private async discoverCandidates(): Promise<void> {
+    if (this.claimPage.length === 0) {
+      const pageLimit = Math.max(this.submissionLimit() * 4, 16);
+      const resumed = this.claimCursor !== undefined;
+      let page = await this.deps.claims.listPage(this.claimCursor, pageLimit);
+      // The end of the directory: start the next round now, not one poll later.
+      if (page.entries.length === 0 && page.nextCursor === undefined && resumed) {
+        page = await this.deps.claims.listPage(undefined, pageLimit);
+      }
+      this.claimCursor = page.nextCursor;
+      this.claimPage = page.entries.map((listed) => listed.key);
     }
-    this.claimCursor = page.nextCursor;
+    await this.refreshLive();
+  }
+
+  private async refreshLive(): Promise<void> {
     const turnCap = this.deps.maxTurnsPerSession?.() ?? Number.POSITIVE_INFINITY;
+    const capped: string[] = [];
+    const live: { key: string; held: number }[] = [];
     for (const [key, counts] of await this.deps.liveBufferCounts()) {
       const held = counts.turns + counts.retainedTurns;
-      if (held <= 0) continue;
-      if (seen.has(key) || this.deps.claims.isClaimed(key)) continue;
-      seen.add(key);
-      (held >= turnCap ? capped : out).push({ key, needsClaim: true });
+      if (held <= 0 || this.deps.claims.isClaimed(key)) continue;
+      if (held >= turnCap) capped.push(key);
+      else live.push({ key, held });
     }
-    return [...capped, ...out];
+    this.cappedLive = capped;
+    // Largest first: that frees the most buffer per claim.
+    this.live = live.sort((left, right) => right.held - left.held).map((entry) => entry.key);
+  }
+
+  /**
+   * The next candidate. A live session at its turn cap refuses captures, so it
+   * goes first. Otherwise claims and live sessions alternate: with one slot, a
+   * fixed order would let one side starve the other.
+   */
+  private takeCandidate(): { key: string; needsClaim: boolean } | undefined {
+    const capped = this.cappedLive.shift();
+    if (capped !== undefined) return { key: capped, needsClaim: true };
+    const liveTurn = this.claimPage.length === 0 || (this.liveNext && this.live.length > 0);
+    const key = liveTurn ? this.live.shift() : this.claimPage.shift();
+    return key === undefined ? undefined : { key, needsClaim: liveTurn };
   }
 
   /** Submission bound: the queue's own concurrency limit, read with the
@@ -318,23 +330,27 @@ export class BacklogScheduler {
     return this.deps.queue.maxConcurrency;
   }
 
-  /** Submit discovery candidates within the queue's concurrency bound. */
-  private submitCandidates(candidates: { key: string; needsClaim: boolean }[]): boolean {
-    // Breaker-open churn guard: a full attempt reads the claim, rebuilds the
-    // buffer/coordinator and re-renders chunks before the breaker fails it
-    // fast — pure heap pressure per poll during a provider stall. Skip while
-    // the window is open; once it lapses, submissions resume and the
-    // breaker's half-open probe runs as usual.
+  /**
+   * True when nothing can be submitted now: stopped, every slot busy, or the
+   * provider breaker is open. An attempt during an open breaker reads the
+   * claim and renders its chunks only to fail fast; once the window lapses,
+   * the breaker's half-open probe runs as usual.
+   */
+  private submissionBlocked(): boolean {
+    return this.stopped || this.inFlight.size >= this.submissionLimit() || this.breakerOpen();
+  }
+
+  private breakerOpen(): boolean {
     const breaker = this.deps.breakerSnapshot?.();
-    if (breaker && breaker.state === "open" && this.now() < breaker.openUntilMs) {
-      return true;
-    }
-    let dropped = false;
-    for (const candidate of candidates) {
-      if (this.stopped || this.inFlight.size >= this.submissionLimit()) {
-        dropped = true;
-        break;
-      }
+    return breaker !== undefined && breaker.state === "open" && this.now() < breaker.openUntilMs;
+  }
+
+  /** Fill the free slots. Also runs when a drain settles, so a slot does not
+   *  sit idle until the next poll. */
+  private submitCandidates(): void {
+    while (!this.submissionBlocked()) {
+      const candidate = this.takeCandidate();
+      if (candidate === undefined) return;
       if (!this.candidateEligible(candidate)) continue;
       // Fence the claim decision: reserve the key synchronously BEFORE the
       // async rename so no queued task for it can pass the claimed gate in
@@ -343,16 +359,17 @@ export class BacklogScheduler {
         if (!this.deps.queue.tryReserveKey(candidate.key)) continue;
         this.reserved.add(candidate.key);
       }
+      this.liveNext = !candidate.needsClaim;
       void this.submit(candidate.key, candidate.needsClaim);
     }
-    return dropped;
   }
 
   /** inFlight is the authority for "already submitted" — key state only
    *  exists once an outcome landed (backoff/denied gating below). */
   private candidateEligible(candidate: { key: string; needsClaim: boolean }): boolean {
-    if (this.stopped || this.inFlight.size >= this.submissionLimit()) return false;
     if (this.inFlight.has(candidate.key)) return false;
+    // Listed as live, but claimed since: the claim listing owns it now.
+    if (candidate.needsClaim && this.deps.claims.isClaimed(candidate.key)) return false;
     const state = this.keys.get(candidate.key);
     return !(state && this.now() < state.nextAttemptMs);
   }
@@ -384,6 +401,8 @@ export class BacklogScheduler {
       this.reserved.delete(key);
       this.deps.queue.releaseKeyReservation(key);
       settle();
+      // Only from the lists at hand. Listing again here could spin on a key whose live count is stale.
+      this.submitCandidates();
     }
   }
 

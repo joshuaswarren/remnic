@@ -101,10 +101,21 @@ interface SessionRow {
 
 interface CountRow {
   key: string;
+  /** Effective write revision; NULL on a db from before the column existed. */
+  rev: number | null;
   updated_ms: number;
   turn_count: number | null;
   retained_turn_count: number | null;
 }
+
+/** Counts of one row body, valid while the row keeps this revision. */
+interface RevisionCounts {
+  rev: number;
+  counts: BufferEntryCounts;
+}
+
+/** Counts of rows without count columns, by database path. Module-level because every peek opens its own store. */
+const uncountedRows = new Map<string, Map<string, RevisionCounts>>();
 
 function isMissing(err: NodeJS.ErrnoException | null): boolean {
   return err?.code === "ENOENT";
@@ -739,12 +750,15 @@ export class BufferSessionWal {
    *  tombstone filter needs only key + updated_ms. A pre-migration row
    *  (NULL counts, from before the columns existed) is the one exception —
    *  its body is fetched and decrypted just for the count; the next save
-   *  populates the columns and the row leaves the fallback forever. */
+   *  populates the columns and the row leaves the fallback forever. An idle
+   *  session never saves again, so its count is remembered by revision:
+   *  a poller would otherwise parse every such body on every poll. */
   private async readRowCounts(db: BetterSqlite3Database): Promise<Map<string, BufferEntryCounts>> {
     // SAFETY: pragma("table_info") returns row objects whose `name` is the
     // column name string; only `name` is read here.
     const cols = db.pragma("table_info(sessions)") as { name: string }[];
     const hasCounts = cols.some((c) => c.name === "turn_count");
+    const revColumn = cols.some((c) => c.name === "rev") ? "rev" : "NULL AS rev";
     // Append-shaped rows leave sessions.turn_count and sessions.updated_ms
     // stale (the append path updates only session_state) — read the
     // effective values through the same LEFT JOIN readAllRows uses.
@@ -756,17 +770,19 @@ export class BufferSessionWal {
     const rows = db
       .prepare(
         joinState
-          ? `SELECT s.key AS key, COALESCE(ss.updated_ms, s.updated_ms) AS updated_ms,
+          ? `SELECT s.key AS key, COALESCE(ss.rev, s.rev) AS rev, COALESCE(ss.updated_ms, s.updated_ms) AS updated_ms,
                     COALESCE(ss.turn_count, s.turn_count) AS turn_count, s.retained_turn_count AS retained_turn_count
              FROM sessions s LEFT JOIN session_state ss ON ss.key = s.key`
           : hasCounts
-            ? "SELECT key, updated_ms, turn_count, retained_turn_count FROM sessions"
-            : "SELECT key, updated_ms, NULL AS turn_count, NULL AS retained_turn_count FROM sessions",
+            ? `SELECT key, ${revColumn}, updated_ms, turn_count, retained_turn_count FROM sessions`
+            : `SELECT key, ${revColumn}, updated_ms, NULL AS turn_count, NULL AS retained_turn_count FROM sessions`,
       )
       .all() as CountRow[];
     const { claimedKeys, claimedAt } = await this.claimedRowFreshness(rows);
     const bodyProbe = db.prepare("SELECT body FROM sessions WHERE key = ?");
     const counts = new Map<string, BufferEntryCounts>();
+    const remembered = uncountedRows.get(this.dbPath);
+    const seen = new Map<string, RevisionCounts>();
     for (const row of rows) {
       if (claimedKeys.has(row.key) && !(row.updated_ms > (claimedAt.get(row.key) ?? 0))) continue;
       if (row.turn_count !== null) {
@@ -776,6 +792,12 @@ export class BufferSessionWal {
         });
         continue;
       }
+      const known = remembered?.get(row.key);
+      if (known !== undefined && row.rev !== null && known.rev === row.rev) {
+        counts.set(row.key, known.counts);
+        seen.set(row.key, known);
+        continue;
+      }
       // SAFETY: better-sqlite3 returns `unknown` for .get; the prepared
       // statement selects only `body`, so the row is { body } or undefined.
       const blob = (bodyProbe.get(row.key) as { body: Buffer } | undefined)?.body;
@@ -783,10 +805,12 @@ export class BufferSessionWal {
       try {
         const parsed = this.entryFromBlob(db, row.key, blob);
         if (!parsed) throw new Error("invalid buffer session row shape");
-        counts.set(row.key, {
+        const parsedCounts = {
           turns: parsed.entry.turns.length,
           retainedTurns: parsed.entry.retainedTurns?.length ?? 0,
-        });
+        };
+        counts.set(row.key, parsedCounts);
+        if (row.rev !== null) seen.set(row.key, { rev: row.rev, counts: parsedCounts });
       } catch (err) {
         if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError) throw err;
         log.warn(
@@ -794,6 +818,8 @@ export class BufferSessionWal {
         );
       }
     }
+    // Replaced, not merged: a removed or since-counted row leaves the memo.
+    uncountedRows.set(this.dbPath, seen);
     return counts;
   }
 
