@@ -96,6 +96,7 @@ import {
 } from "../orchestrator.js";
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import { filterRecentScanMemories } from "../recall-state-view-anchors.js";
+import { recentScanCandidates } from "./recall-recent-scan.js";
 import { indexStateViewAnnotatedResults, resolveRecallStateViewActive } from "../recall-state-view-admission.js";
 import { maybeBuildProactiveSignalsSection } from "../proactive-surfacing.js";
 import { maybeBuildContradictionAlertsSection } from "../recall-contradiction-alerts.js";
@@ -4448,35 +4449,18 @@ export class RecallInternalCoordinator {
               xrayRecalledResults = longTerm;
             }
           } else {
+            let recentByPath = new Map<string, MemoryFile>();
             let recent = await awaitAssemblyStep(
               "recent-memory-scan",
               async () => {
-                const recentSorted = queryAwareScopedMemories.sort(
-                  (a, b) =>
-                    new Date(b.frontmatter.updated).getTime() -
-                    new Date(a.frontmatter.updated).getTime(),
-                );
-                const preloadedMap = new Map<string, MemoryFile>(
-                  queryAwareScopedMemories
-                    .filter((m) => m.path)
-                    .map((m) => [m.path, m]),
-                );
-                const recentAsResults: QmdSearchResult[] = recentSorted.map(
-                  (m, i) => ({
-                    docid: m.frontmatter.id,
-                    path: m.path,
-                    namespace: this.deps.namespaceFromPath(m.path),
-                    snippet: m.content,
-                    score: 1.0 - i / Math.max(recentSorted.length, 1),
-                    origin: m.frontmatter.origin,
-                  }),
-                );
+                const scan = recentScanCandidates(queryAwareScopedMemories, (p) => this.deps.namespaceFromPath(p));
+                recentByPath = scan.memoryByPath;
                 const boostedRecent = (
                   await this.deps.boostSearchResults(
-                    recentAsResults,
+                    scan.results,
                     recallNamespaces,
                     retrievalQuery,
-                    preloadedMap,
+                    scan.memoryByPath,
                     { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector },
                   )
                 ).sort((a, b) => b.score - a.score);
@@ -4498,9 +4482,6 @@ export class RecallInternalCoordinator {
               // so hand that frontmatter to the stage as the preloaded map —
               // the trust/memory-worth lookup then does zero corpus scans.
               const trustT0 = Date.now();
-              const recentPreloaded = new Map<string, MemoryFile>(
-                queryAwareScopedMemories.filter((m) => m.path).map((m) => [m.path, m]),
-              );
               const trustFallback = { results: recent, trustByPath: recallTrustByPath };
               const trustOutcome = await awaitAssemblyStep(
                 "trustStage",
@@ -4510,7 +4491,7 @@ export class RecallInternalCoordinator {
                     recallNamespaces,
                     caps,
                     "recent-scan",
-                    recentPreloaded,
+                    recentByPath,
                     stepSignal,
                   ),
                 trustFallback,

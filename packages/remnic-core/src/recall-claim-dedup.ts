@@ -34,6 +34,12 @@ export interface ClaimDedupOptions {
   similarityThreshold?: number;
   /** When true (state-view / change-intent), never collapse a predecessor<->successor transition pair. */
   preserveTransitions?: boolean;
+  /**
+   * Return only the first `limit` claims, exactly as the full pass would order and represent them.
+   * Comparing every candidate with every claim blocks the event loop for minutes on a pool of 100k+.
+   * `collapsedCount` and `groupSizes` then leave out the candidates that could not change the result.
+   */
+  limit?: number;
 }
 
 export interface ClaimDedupResult<T extends ClaimDedupCandidate> {
@@ -170,6 +176,7 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
       ? Math.max(0.5, Math.min(1, options.similarityThreshold))
       : DEFAULT_CLAIM_DEDUP_THRESHOLD;
   const preserveTransitions = options.preserveTransitions === true;
+  const limit = options.limit ?? Number.POSITIVE_INFINITY;
 
   interface ClaimGroup {
     representative: T;
@@ -180,8 +187,12 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
 
   const groups: ClaimGroup[] = [];
   let collapsedCount = 0;
+  // Once `limit` claims exist, a candidate can only matter by replacing the representative of one of them.
+  const canStillMatter = (candidate: T): boolean =>
+    groups.length < limit || groups.some((group) => shouldReplaceRepresentative(group.representative, candidate));
 
   for (const candidate of candidates) {
+    if (!canStillMatter(candidate)) continue;
     const snippet = candidate.snippet ?? "";
     const key = canonicalClaimKey(snippet);
     const tokens = canonicalClaimTokens(snippet);
@@ -210,6 +221,7 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
     }
 
     if (!matchedGroup) {
+      if (groups.length >= limit) continue;
       groups.push({
         representative: candidate,
         key,
