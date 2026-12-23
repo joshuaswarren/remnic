@@ -4,7 +4,7 @@
 
 The supported install is tag `v2.9.0` =
 `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` of tobi/qmd plus these patches.
-Apply all three, in any order — they touch disjoint regions:
+Apply all four, in any order — they touch disjoint regions:
 
 - `qmd-2.9.0-stdio-stdout.patch` — keep JSON-RPC on stdout while llama
   initializes (#971). A chunk that starts with `{"jsonrpc":` stays on the
@@ -19,10 +19,18 @@ Apply all three, in any order — they touch disjoint regions:
   fewer-active-contexts tests mocked `rankAll`, so they now mock `rank()`
   and still require each distinct text scored once and both active contexts
   taking work.
+- `qmd-2.9.0-search-plan.patch` — a collection-scoped word search looks up its matches
+  instead of walking every document in the collection; result metadata is
+  looked up by collection and path instead of a joined string; context for a
+  `qmd://` path no longer loads every collection; a local-model vector search no
+  longer reads every vector row, three times, to rule out remote embeddings when
+  the index holds none. Same rows, same order. On a 141,000-document collection
+  the median word search went from 479 to 21 ms, and a word + vector search from 1749 to 435 ms.
+  Adds `test/search-query-plans.test.ts`.
 
 Install, backup, and rollback steps are in `docs/qmd-2.9.0.md`.
 
-The same three files are mirrored at `packages/remnic-core/patches/` —
+The same four files are mirrored at `packages/remnic-core/patches/` —
 that copy ships inside `@remnic/core` and is what the autopatcher
 (`openclaw engram qmd patch`, doctor, setup, postinstall) applies. Keep
 the two directories byte-identical when a patch changes.

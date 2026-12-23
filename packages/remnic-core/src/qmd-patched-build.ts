@@ -18,8 +18,8 @@ import {
  * QMD patched-build autopatcher (Remnic #15514).
  *
  * Stock `npm install -g @tobilu/qmd@>=2.8.3` prints the same version string as
- * the pinned, patched build but lacks the cancel / stdout / VRAM-padding
- * patches. This module detects the installed build's patch markers and, when
+ * the pinned, patched build but lacks the cancel / stdout / VRAM-padding /
+ * search-plan patches. This module detects the installed build's patch markers and, when
  * they are missing, builds the pinned tag plus `patches/qmd-<version>-*.patch`
  * (shipped inside this package) into a tarball and installs it globally.
  * Idempotent: an install that already carries every marker is a no-op.
@@ -44,6 +44,7 @@ export const QMD_PATCHED_RELEASES: QmdPatchReleaseMap = {
       "qmd-2.9.0-stdio-stdout.patch",
       "qmd-2.9.0-vram-padding.patch",
       "qmd-2.9.0-mcp-cancel.patch",
+      "qmd-2.9.0-search-plan.patch",
     ],
   },
 };
@@ -61,6 +62,8 @@ export interface QmdPatchMarkers {
   stdoutJsonRpc: boolean;
   /** dist/llm.js scores rerank documents on an abortable rank() cursor. */
   cancelCursor: boolean;
+  /** dist/store.js searches without reading every document or vector row of the collection. */
+  searchPlan: boolean;
 }
 
 export interface QmdInstallProbe {
@@ -88,6 +91,7 @@ const MARKER_STRINGS = {
   vramPadding: { file: "dist/llm.js", needle: "QMD_VRAM_PADDING_MB" },
   stdoutJsonRpc: { file: "dist/llm.js", needle: "isJsonRpcStdoutChunk" },
   cancelCursor: { file: "dist/llm.js", needle: "qmd rerank aborted" },
+  searchPlan: { file: "dist/store.js", needle: "WHERE model GLOB 'remote-openai:*' LIMIT 1" },
 } satisfies Record<keyof QmdPatchMarkers, { file: string; needle: string }>;
 const DOCTOR_MARKER = { file: "dist/cli/qmd.js", needle: "QMD_VRAM_PADDING_MB" };
 
@@ -208,10 +212,12 @@ async function readMarkers(packageDir: string): Promise<QmdPatchMarkers | null> 
     return null;
   }
   const cliJs = await readFile(cliJsPath, "utf8").catch(() => "");
+  const storeJs = await readFile(path.join(packageDir, MARKER_STRINGS.searchPlan.file), "utf8").catch(() => "");
   const markers: QmdPatchMarkers = {
     vramPadding: llmJs.includes(MARKER_STRINGS.vramPadding.needle),
     stdoutJsonRpc: llmJs.includes(MARKER_STRINGS.stdoutJsonRpc.needle),
     cancelCursor: llmJs.includes(MARKER_STRINGS.cancelCursor.needle),
+    searchPlan: storeJs.includes(MARKER_STRINGS.searchPlan.needle),
   };
   // The doctor env listing is part of the vram-padding patch; require it too
   // when the CLI bundle is present so a half-applied tree never reads as patched.
@@ -264,7 +270,7 @@ export async function probeQmdInstall(options: {
   if (probe.packageDir) {
     probe.markers = await readMarkers(probe.packageDir);
     probe.patched = probe.markers
-      ? probe.markers.vramPadding && probe.markers.stdoutJsonRpc && probe.markers.cancelCursor
+      ? Object.values(probe.markers).every(Boolean)
       : null;
   }
   return probe;

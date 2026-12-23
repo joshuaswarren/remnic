@@ -10,7 +10,7 @@ binary this tree expects. The install is the `v2.9.0` tag of
 | Tag `v2.9.0` | `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` — the commit the autopatcher checks out; the shipped patches were verified to apply cleanly on it |
 | Release commit | `2ca179db532c7e73071efda43aebab511b328ac5` (`release: v2.9.0`); the tag adds four test-only commits on top, none of which touch `src/llm.ts` patch context |
 | `package.json` version | `2.9.0` |
-| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates) |
+| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-search-plan.patch` |
 
 Do not track floating `main`. Do not open a pull request or issue on tobi/qmd
 for these patches from this tree; the patches are written so they can be
@@ -180,6 +180,7 @@ git checkout --detach aa247d0ee2e5dc3b83e1270714c0f06ca94e2514
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-stdio-stdout.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-vram-padding.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-mcp-cancel.patch
+git apply /path/to/remnic/docs/patches/qmd-2.9.0-search-plan.patch
 npm install
 npm run build
 npm pack
@@ -187,8 +188,9 @@ npm install -g ./tobilu-qmd-2.9.0.tgz   # a copy; `npm install -g .` would only 
 qmd --version   # prints 2.9.0
 ```
 
-The three patches apply in any order; they touch disjoint regions of
-`src/llm.ts` plus `src/cli/qmd.ts` and `test/llm.test.ts`.
+The four patches apply in any order. The first three touch disjoint regions of
+`src/llm.ts` plus `src/cli/qmd.ts` and `test/llm.test.ts`; the search-plan patch
+touches `src/store.ts` and `src/metadata-store.ts`.
 
 Install the tarball, not the directory: `npm install -g .` links the global
 package to the checkout, and deleting or moving the checkout leaves `qmd`
@@ -245,6 +247,6 @@ after.
   QMD_RERANK_CONTEXT_SIZE=1024` on the RTX 3090.
 - MCP HTTP `POST /mcp` `tools/call query` → HTTP 200 with the same result
   shape (sessionless mode; `mcp-session-id` was not required).
-- The three patches were also applied in order to a pristine `v2.9.0`
+- The first three patches were also applied in order to a pristine `v2.9.0`
   worktree and the resulting `src/` and `test/` trees are byte-identical to
   the built tree.

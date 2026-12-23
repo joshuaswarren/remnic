@@ -22,7 +22,7 @@ QMD provides the highest quality retrieval through hybrid BM25 + vector + LLM re
 Install QMD. `qmd --version` must print `2.9.0`. Stock
 `npm install -g @tobilu/qmd@2.9.0` prints that and is not this tree's binary.
 The install is tag `v2.9.0` (`aa247d0ee2e5dc3b83e1270714c0f06ca94e2514`) plus the
-three patches in `docs/patches/`. Steps, the index backup, and rollback are in
+four patches in `docs/patches/`. Steps, the index backup, and rollback are in
 [QMD 2.9.0](qmd-2.9.0.md). Remnic still detects the installed version at
 runtime and omits flags an older binary does not have.
 
