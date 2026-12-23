@@ -1089,9 +1089,9 @@ export function applyPageRankRefinement(
   const deadlineExpired = (): boolean =>
     typeof deadlineAtMs === "number" && Date.now() >= deadlineAtMs;
 
-  // Pre-compute where each node's score flows: every eligible neighbor and its
-  // confidence-weighted share. Done once per refinement, not per iteration,
-  // since adjacency is immutable inside the loop.
+  // Pre-compute where each node's score flows: every eligible neighbor, its
+  // confidence-weighted strength, and their total for normalization. Done once
+  // per refinement, not per iteration, since adjacency is immutable inside the loop.
   //
   // Codex P1 (#735): the denominator MUST be computed over the same
   // eligible-neighbor set the iteration redistributes into — i.e.
@@ -1099,23 +1099,21 @@ export function applyPageRankRefinement(
   // edges-to-unseen-nodes) in the denominator while dropping their
   // flow during iteration leaks `safeDamping × score` every pass and
   // collapses leaf candidates' scores instead of just re-ranking them.
-  const outflow = new Map<string, Array<{ neighbor: string; share: number }>>();
+  const outflow = new Map<string, { total: number; flows: Array<{ neighbor: string; strength: number }> }>();
   // Only candidate nodes redistribute, so the rest of the graph is not visited.
   for (const node of scores.keys()) {
     if (deadlineExpired()) return;
-    const flows: Array<{ neighbor: string; share: number }> = [];
+    const flows: Array<{ neighbor: string; strength: number }> = [];
     let total = 0;
     for (const [index, edge] of (adj.get(node) ?? []).entries()) {
       if ((index & 1023) === 1023 && deadlineExpired()) return;
       const confidence = readEdgeConfidence(edge);
       const neighbor = edge.to === node ? edge.from : edge.to;
       if (confidence < floor || !scores.has(neighbor)) continue;
-      flows.push({ neighbor, share: confidence * edge.weight });
+      flows.push({ neighbor, strength: confidence * edge.weight });
       total += confidence * edge.weight;
     }
-    if (total <= 0) continue;
-    for (const flow of flows) flow.share /= total;
-    outflow.set(node, flows);
+    if (total > 0) outflow.set(node, { total, flows });
   }
 
   for (let i = 0; i < iterations; i += 1) {
@@ -1128,19 +1126,19 @@ export function applyPageRankRefinement(
     }
     for (const [node, score] of scores) {
       if (deadlineExpired()) return;
-      const flows = outflow.get(node);
+      const outbound = outflow.get(node);
       // Dangling-node fallback: when a candidate has zero eligible
       // outflow (no in-scores neighbors above the floor), the
       // `safeDamping × score` portion would otherwise evaporate. Keep
       // it on `node` so total mass is conserved and the score reflects
       // the candidate's standing rather than its in-degree topology.
-      if (!flows) {
+      if (!outbound) {
         next.set(node, (next.get(node) ?? 0) + safeDamping * score);
         continue;
       }
-      for (const [index, { neighbor, share }] of flows.entries()) {
+      for (const [index, { neighbor, strength }] of outbound.flows.entries()) {
         if ((index & 1023) === 1023 && deadlineExpired()) return;
-        next.set(neighbor, (next.get(neighbor) ?? 0) + safeDamping * score * share);
+        next.set(neighbor, (next.get(neighbor) ?? 0) + safeDamping * score * (strength / outbound.total));
       }
     }
     for (const [node, score] of next) {
