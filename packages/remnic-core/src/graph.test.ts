@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, rename, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -488,3 +488,87 @@ test("#1904: onMemoryWritten reloads when an equal-length atomic rewrite changed
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Past the edge-cache TTL the graph files are checked, not read again.
+// ---------------------------------------------------------------------------
+
+const PAST_EDGE_CACHE_TTL_MS = 6 * 60_000;
+
+test("past the TTL, unchanged graph files are not read again", async (t) => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-graph-ttl-same-"));
+  try {
+    const file = graphFilePath(memoryDir, "entity");
+    const writtenAt = new Date("2026-01-01T00:00:00.000Z");
+    await writeGraphEdges(memoryDir, [makeEdge("seed", "old-sibling")]);
+    await utimes(file, writtenAt, writtenAt);
+    const graph = new GraphIndex(memoryDir, makeGraphConfig());
+    await graph.spreadingActivation(["seed"]);
+    // Same inode, length and time, other text: only a second read of the file could notice.
+    await writeGraphEdges(memoryDir, [makeEdge("seed", "new-sibling")]);
+    await utimes(file, writtenAt, writtenAt);
+    const later = Date.now() + PAST_EDGE_CACHE_TTL_MS;
+    t.mock.method(Date, "now", () => later);
+    const activated = await graph.spreadingActivation(["seed"]);
+    assert.deepEqual(activated.map((candidate) => candidate.path), ["old-sibling"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("past the TTL, a graph file another process changed is read again", async (t) => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-graph-ttl-peer-"));
+  try {
+    await writeGraphEdges(memoryDir, [makeEdge("seed", "old-sibling")]);
+    const graph = new GraphIndex(memoryDir, makeGraphConfig());
+    await graph.spreadingActivation(["seed"]);
+    const peerEdge = makeEdge("seed", "facts/peer.md");
+    await appendFile(graphFilePath(memoryDir, "entity"), `${JSON.stringify(peerEdge)}\n`, "utf8");
+    const later = Date.now() + PAST_EDGE_CACHE_TTL_MS;
+    t.mock.method(Date, "now", () => later);
+    const activated = await graph.spreadingActivation(["seed"]);
+    assert.deepEqual(activated.map((candidate) => candidate.path).sort(), ["facts/peer.md", "old-sibling"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("past the TTL, a graph file whose first read failed is read again", async (t) => {
+  if (process.platform === "win32" || process.getuid?.() === 0) {
+    t.skip("file modes do not stop this user from reading");
+    return;
+  }
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-graph-ttl-failed-"));
+  try {
+    await writeGraphEdges(memoryDir, [makeEdge("seed", "old-sibling")]);
+    const file = graphFilePath(memoryDir, "entity");
+    await chmod(file, 0o000);
+    const graph = new GraphIndex(memoryDir, makeGraphConfig());
+    assert.deepEqual(await graph.spreadingActivation(["seed"]), []);
+    // The mode is not part of the file identity, so the identity alone would keep the empty graph.
+    await chmod(file, 0o600);
+    const later = Date.now() + PAST_EDGE_CACHE_TTL_MS;
+    t.mock.method(Date, "now", () => later);
+    const activated = await graph.spreadingActivation(["seed"]);
+    assert.deepEqual(activated.map((candidate) => candidate.path), ["old-sibling"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a write past the TTL extends the warm graph instead of dropping it", async (t) => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-graph-ttl-write-"));
+  try {
+    await writeGraphEdges(memoryDir, [makeEdge("seed", "old-sibling")]);
+    const graph = new GraphIndex(memoryDir, makeGraphConfig());
+    await graph.spreadingActivation(["seed"]);
+    const later = Date.now() + PAST_EDGE_CACHE_TTL_MS;
+    t.mock.method(Date, "now", () => later);
+    await graph.onMemoryWritten({ ...onWriteOpts, memoryPath: "facts/new.md", entitySiblings: ["seed"] });
+    const activated = await graph.spreadingActivation(["facts/new.md"]);
+    assert.deepEqual(activated.map((candidate) => candidate.path).sort(), ["old-sibling", "seed"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
