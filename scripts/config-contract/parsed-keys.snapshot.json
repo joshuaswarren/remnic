@@ -1531,8 +1531,6 @@
     "localLlmApiKey.length",
     "localLlmApiKey.replace",
     "localLlmDisableThinking.trim",
-    "localLlmExtractionModel.trim",
-    "localLlmExtractionUrl.trim",
     "localLlmFastModel.length",
     "localLlmFastUrl.length",
     "localLlmHomeDir.length",
