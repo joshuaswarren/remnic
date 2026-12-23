@@ -4,7 +4,8 @@ import { COMPONENTS, type ComponentId, FULL_ARM, withoutArm } from "./arms.js";
 import type { Sample } from "./runner.js";
 import { SUITES, type SuiteId } from "./tasks.js";
 
-const ANSWER_MARKER = "answer:";
+/** A gain or loss counts only if the tasks that changed would split this unevenly by chance less often than this. */
+const SIGNIFICANCE = 0.05;
 
 function normalize(text: string): string {
   const bare = text.replaceAll("`", "").replaceAll("*", "").replaceAll('"', "").replaceAll("()", "").trim().toLowerCase();
@@ -13,10 +14,22 @@ function normalize(text: string): string {
 
 /** Exact match on the last ANSWER line. A reply without one is wrong in every arm. */
 export function isCorrect(reply: string, gold: string): boolean {
-  const at = reply.toLowerCase().lastIndexOf(ANSWER_MARKER);
-  if (at < 0) return false;
-  const [line] = reply.slice(at + ANSWER_MARKER.length).trimStart().split("\n");
+  const marker = [...reply.matchAll(/answer:/gi)].at(-1);
+  if (!marker) return false;
+  const [line] = reply.slice(marker.index + marker[0].length).trimStart().split("\n");
   return normalize(line) === normalize(gold);
+}
+
+/** Exact two-sided sign test: how often a fair coin splits the changed tasks at least this unevenly. */
+function signTest(better: number, worse: number): number {
+  const changed = better + worse;
+  let ways = 1;
+  let tail = 0;
+  for (let k = 0; k <= Math.min(better, worse); k += 1) {
+    tail += ways;
+    ways = (ways * (changed - k)) / (k + 1);
+  }
+  return Math.min(1, (2 * tail) / 2 ** changed);
 }
 
 export interface Comparison {
@@ -24,6 +37,10 @@ export interface Comparison {
   tasks: number;
   accuracyDelta: number;
   accuracyCi: { lower: number; upper: number };
+  tasksBetter: number;
+  tasksWorse: number;
+  /** Exact, unlike the bootstrap interval, which is too narrow when only a few tasks changed. */
+  signTestP: number;
   inputTokenDelta: number;
   outputTokenDelta: number;
   scaffoldMsDelta: number;
@@ -70,10 +87,15 @@ export function compareArms(
   const { lower, upper } = accuracy.every((delta) => delta === 0)
     ? { lower: -unseen, upper: unseen }
     : bootstrapMeanConfidenceInterval(accuracy, { random: createSeededRandom(seed) });
+  const tasksBetter = accuracy.filter((delta) => delta > 0).length;
+  const tasksWorse = accuracy.filter((delta) => delta < 0).length;
   return {
     tasks: accuracy.length,
     accuracyDelta: mean(accuracy),
     accuracyCi: { lower, upper },
+    tasksBetter,
+    tasksWorse,
+    signTestP: signTest(tasksBetter, tasksWorse),
     inputTokenDelta: mean(pairedDeltas(samples, candidate, baseline, "inputTokens")),
     outputTokenDelta: mean(pairedDeltas(samples, candidate, baseline, "outputTokens")),
     scaffoldMsDelta: mean(pairedDeltas(samples, candidate, baseline, "scaffoldMs")),
@@ -99,6 +121,13 @@ export interface PruningAdvice {
   pruneFirst: ComponentId | null;
 }
 
+/** Both have to agree: the interval on the size of the change, and the exact test on its direction. */
+function provenChange({ accuracyCi, signTestP }: Comparison): "gain" | "loss" | null {
+  if (signTestP >= SIGNIFICANCE) return null;
+  if (accuracyCi.lower > 0) return "gain";
+  return accuracyCi.upper < 0 ? "loss" : null;
+}
+
 function judge(
   overall: Comparison,
   suites: Partial<Record<SuiteId, Comparison>>,
@@ -108,9 +137,9 @@ function judge(
     const result = suites[suite];
     return result ? [{ suite, result }] : [];
   });
-  const helps = entries.filter(({ result }) => result.accuracyCi.lower > 0).map(({ suite }) => suite);
+  const helps = entries.filter(({ result }) => provenChange(result) === "gain").map(({ suite }) => suite);
   const drags = entries.filter(
-    ({ suite, result }) => !helps.includes(suite) && (result.inputTokenDelta > 0 || result.accuracyCi.upper < 0),
+    ({ suite, result }) => !helps.includes(suite) && (result.inputTokenDelta > 0 || provenChange(result) === "loss"),
   );
   if (helps.length > 0 && drags.length > 0) {
     return {
@@ -119,8 +148,9 @@ function judge(
       reason: `raises accuracy on ${helps.join(", ")}; adds cost without a shown gain on ${drags.map(({ suite }) => suite).join(", ")}`,
     };
   }
-  if (helps.length > 0 || overall.accuracyCi.lower > 0) return { verdict: "keep", reason: "raises accuracy" };
-  if (overall.accuracyCi.upper < 0) return { verdict: "prune", reason: "lowers accuracy" };
+  const change = provenChange(overall);
+  if (helps.length > 0 || change === "gain") return { verdict: "keep", reason: "raises accuracy" };
+  if (change === "loss") return { verdict: "prune", reason: "lowers accuracy" };
   const largestGain = Math.max(...entries.map(({ result }) => result.accuracyDelta));
   if (overall.accuracyCi.upper <= margin && largestGain <= margin && overall.inputTokenDelta > 0) {
     return {

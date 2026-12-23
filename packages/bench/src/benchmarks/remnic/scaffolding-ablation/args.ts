@@ -28,6 +28,7 @@ paired tasks, then recommends which components to keep, gate or prune.
   --trials <n>           Repeats of each task in each arm, default 1
   --seed <n>             Fixture and run-order seed, default 1
   --margin <x>           Largest accuracy gain worth giving up when pruning, default 0.1
+  --call-timeout-s <n>   Give up on a model call after this long, retries included, default 600
   --out <file>           Also write the full report, with every sample, to a new file
   --help                 Show this text
 
@@ -40,6 +41,7 @@ export interface CliOptions {
   trials: number;
   seed: number;
   margin: number;
+  callTimeoutMs: number;
   out?: string;
 }
 
@@ -66,6 +68,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv): C
       trials: { type: "string", default: "1" },
       seed: { type: "string", default: "1" },
       margin: { type: "string", default: "0.1" },
+      "call-timeout-s": { type: "string", default: "600" },
       out: { type: "string" },
       help: { type: "boolean", default: false },
     },
@@ -82,12 +85,13 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv): C
     trials: integer("trials", values.trials, 1, 100),
     seed: integer("seed", values.seed, 0, 0xffffffff),
     margin,
+    callTimeoutMs: integer("call-timeout-s", values["call-timeout-s"], 1, 86_400) * 1000,
     out: values.out,
   };
 
   const { model, "base-url": baseUrl } = values;
   if (values["dry-run"]) {
-    if (values.provider ?? model ?? baseUrl) {
+    if ([values.provider, model, baseUrl].some((value) => value !== undefined)) {
       throw new Error("--dry-run calls no model, so it cannot be combined with --provider, --model or --base-url");
     }
     return { ...options, provider: null };

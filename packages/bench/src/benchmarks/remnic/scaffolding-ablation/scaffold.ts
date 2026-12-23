@@ -13,7 +13,8 @@ import type { AblationFixture, AblationTask } from "./tasks.js";
 export interface ScaffoldBlock {
   /** What the component would put in the prompt. Empty when it has nothing to say about the task. */
   text: string;
-  latencyMs: number;
+  /** Null when the component was not called for the task. */
+  latencyMs: number | null;
 }
 export type TaskScaffold = Record<ComponentId, ScaffoldBlock>;
 
@@ -126,7 +127,7 @@ export async function collectScaffolds(fixture: AblationFixture): Promise<Map<st
     };
     const collect = async ({ question, symbol }: AblationTask): Promise<TaskScaffold> => {
       const aboutSymbol = (request: (name: string) => CodegraphRequest) =>
-        symbol === undefined ? { text: "", latencyMs: 0 } : timed(() => codegraph(request(symbol)));
+        symbol === undefined ? { text: "", latencyMs: null } : timed(() => codegraph(request(symbol)));
       return {
         memory_recall: await timed(() => recall(question)),
         codegraph_search_graph: await aboutSymbol((name) => ({ tool: "search_graph", query: name, limit: 5 })),

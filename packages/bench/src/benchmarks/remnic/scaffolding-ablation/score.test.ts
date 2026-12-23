@@ -42,6 +42,8 @@ test("grading reads only the last ANSWER line", () => {
   assert.equal(isCorrect("It is joinFrame.", "joinFrame"), false);
   assert.equal(isCorrect("ANSWER: joinFrameToken", "joinFrame"), false);
   assert.equal(isCorrect("ANSWER:", "joinFrame"), false);
+  // Lowercasing "İ" makes the text longer, so an offset found in lowercased text is wrong here.
+  assert.equal(isCorrect("İİ\nANSWER: 42", "42"), true);
 });
 
 test("trials of one task count as one task", () => {
@@ -82,6 +84,25 @@ test("a component that helps one suite is gated to it, or kept if it costs nothi
   assert.deepEqual(gated.onlyFor, ["code-unseen"]);
   assert.match(gated.reason, /code-in-prompt/);
   assert.equal(verdictFor(helps(["code-unseen"]), TRACE).verdict, "keep");
+});
+
+test("a few tasks that change the same way are not evidence that a component helps", () => {
+  const helpedTasks = (count: number) =>
+    verdictFor(samples(8, (arm, suite, task) =>
+      arm === withoutArm(TRACE)
+        ? { correct: suite === "code-unseen" && task < count ? 0 : 1, inputTokens: 50 }
+        : {}), TRACE);
+  // The bootstrap interval alone excludes zero here, but five changes out of five happen by chance in 1 of 16 cases.
+  const five = helpedTasks(5);
+  assert.ok((five.suites["code-unseen"]?.accuracyCi.lower ?? 0) > 0);
+  assert.equal(five.suites["code-unseen"]?.signTestP, 0.0625);
+  assert.equal(five.verdict, "inconclusive");
+
+  const six = helpedTasks(6);
+  assert.equal(six.verdict, "gate");
+  assert.deepEqual(six.onlyFor, ["code-unseen"]);
+  assert.equal(six.suites["code-unseen"]?.tasksBetter, 6);
+  assert.equal(six.suites["code-unseen"]?.tasksWorse, 0);
 });
 
 test("a component that lowers accuracy is pruned even when it is free", () => {

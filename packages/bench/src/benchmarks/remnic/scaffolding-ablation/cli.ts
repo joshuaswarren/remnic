@@ -1,4 +1,4 @@
-import { open } from "node:fs/promises";
+import { open, rm } from "node:fs/promises";
 import { createProvider } from "../../../providers/factory.js";
 import { type CliOptions, parseCliArgs, USAGE } from "./args.js";
 import { buildReport } from "./report.js";
@@ -16,26 +16,34 @@ try {
 if (options === null) {
   console.log(USAGE);
 } else {
-  const { provider, tasksPerSuite, trials, seed, margin, out } = options;
+  const { provider, tasksPerSuite, trials, seed, margin, callTimeoutMs, out } = options;
   // Opened before the run, so an existing or unwritable file fails before any model call is paid for.
   const outFile = out ? await open(out, "wx") : null;
-  const fixture = buildFixture(tasksPerSuite, seed);
-  const { report, samples } = await buildReport({
-    tasks: fixture.tasks,
-    scaffolds: await collectScaffolds(fixture),
-    provider: provider && createProvider(provider),
-    model: provider && `${provider.provider}/${provider.model}`,
-    trials,
-    seed,
-    margin,
-  });
-  console.log(JSON.stringify(report, null, 2));
-  if (outFile) {
-    await outFile.writeFile(`${JSON.stringify({ ...report, samples }, null, 2)}\n`);
-    await outFile.close();
+  let written = false;
+  try {
+    const fixture = buildFixture(tasksPerSuite, seed);
+    const { report, samples } = await buildReport({
+      tasks: fixture.tasks,
+      scaffolds: await collectScaffolds(fixture),
+      provider: provider && createProvider(provider),
+      model: provider && `${provider.provider}/${provider.model}`,
+      trials,
+      seed,
+      margin,
+      callTimeoutMs,
+    });
+    console.log(JSON.stringify(report, null, 2));
+    await outFile?.writeFile(`${JSON.stringify({ ...report, samples }, null, 2)}\n`);
+    written = true;
+    if (report.excluded.length > 0) {
+      console.error(`${report.excluded.length} task blocks were excluded because an arm failed; see "excluded".`);
+      process.exitCode = 1;
+    }
+  } finally {
+    await outFile?.close();
+    // This run created the file, so an incomplete one is ours to remove. Left behind, it would block the next try.
+    if (out && !written) await rm(out, { force: true });
   }
-  if (report.excluded.length > 0) {
-    console.error(`${report.excluded.length} task blocks were excluded because an arm failed; see "excluded".`);
-    process.exitCode = 1;
-  }
+  // The socket of a timed-out call can stay open and would keep the process alive. Exit once stdout is flushed.
+  process.stdout.write("", () => process.exit());
 }

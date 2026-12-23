@@ -9,7 +9,16 @@ const NOTES = [
   "The memory and code-unseen answers exist only in the scaffolding, so a gain over zero there shows the fact was delivered, not a general lift.",
   "Read accuracy per suite. An average across suites depends on the suite mix.",
   "Not measured: tokens spent on tool definitions, and the turns an agent spends deciding which tool to call.",
+  "Verdicts are not corrected for the number of comparisons (5 components in 4 suites). Before acting on one, look at tasksBetter and tasksWorse, and repeat the run with another seed.",
+  "Component latency comes from a store with a handful of memories and a small repository. For recall latency at scale, run bench:recall-concurrency.",
 ];
+
+interface ComponentUse {
+  calls: number;
+  callsWithOutput: number;
+  /** Over every call, because an agent also waits for a call that finds nothing. Null without calls. */
+  latencyMs: { p50: number; p95: number; max: number } | null;
+}
 
 export interface AblationReport {
   schemaVersion: 1;
@@ -19,8 +28,11 @@ export interface AblationReport {
   trials: number;
   margin: number;
   tasks: number;
+  /** Calls a live run makes when nothing fails. */
+  plannedModelCalls: number;
+  /** Calls made, failed and excluded ones included. A provider's own retries are not counted. */
   modelCalls: number;
-  components: Record<ComponentId, { meanLatencyMs: number; tasksWithOutput: number }>;
+  components: Record<ComponentId, ComponentUse>;
   /**
    * Measured without a model: what each arm adds, and the share of tasks whose answer is in it.
    * Null for self-contained tasks, where a small number could only match by accident.
@@ -42,17 +54,23 @@ export async function buildReport(options: {
   trials: number;
   seed: number;
   margin: number;
+  callTimeoutMs: number;
 }): Promise<{ report: AblationReport; samples: Sample[] }> {
-  const { tasks, scaffolds, provider, model, trials, seed, margin } = options;
+  const { tasks, scaffolds, provider, model, trials, seed, margin, callTimeoutMs } = options;
   const collected = tasks.map((task) => {
     const scaffold = scaffolds.get(task.id);
     if (!scaffold) throw new Error(`No scaffold was collected for task ${task.id}`);
     return { task, scaffold };
   });
-  const component = (id: ComponentId) => {
-    const used = collected.map(({ scaffold }) => scaffold[id]).filter(({ text }) => text.length > 0);
-    const total = used.reduce((sum, { latencyMs }) => sum + latencyMs, 0);
-    return { meanLatencyMs: used.length === 0 ? 0 : total / used.length, tasksWithOutput: used.length };
+  const component = (id: ComponentId): ComponentUse => {
+    const blocks = collected.map(({ scaffold }) => scaffold[id]);
+    const sorted = blocks.flatMap(({ latencyMs }) => latencyMs ?? []).sort((a, b) => a - b);
+    const nearestRank = (share: number) => sorted[Math.ceil(share * sorted.length) - 1];
+    return {
+      calls: sorted.length,
+      callsWithOutput: blocks.filter(({ text }) => text.length > 0).length,
+      latencyMs: sorted.length === 0 ? null : { p50: nearestRank(0.5), p95: nearestRank(0.95), max: nearestRank(1) },
+    };
   };
   const delivery = ARMS.flatMap((arm) =>
     SUITES.map((suite) => {
@@ -69,9 +87,9 @@ export async function buildReport(options: {
       };
     }));
 
-  const { samples, excluded } = provider
-    ? await runArms({ provider, tasks, scaffolds, trials, seed })
-    : { samples: [], excluded: [] };
+  const { samples, excluded, attempts } = provider
+    ? await runArms({ provider, tasks, scaffolds, trials, seed, callTimeoutMs })
+    : { samples: [], excluded: [], attempts: 0 };
   const vsZero = ARMS.filter(({ id }) => id !== ZERO_ARM).flatMap(({ id }) =>
     SUITES.flatMap((suite) => {
       const result = compareArms(samples.filter((sample) => sample.suite === suite), id, ZERO_ARM, seed);
@@ -89,7 +107,8 @@ export async function buildReport(options: {
       trials,
       margin,
       tasks: tasks.length,
-      modelCalls: tasks.length * trials * ARMS.length,
+      plannedModelCalls: tasks.length * trials * ARMS.length,
+      modelCalls: attempts,
       components: {
         memory_recall: component("memory_recall"),
         codegraph_search_graph: component("codegraph_search_graph"),

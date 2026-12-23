@@ -1,3 +1,4 @@
+import { runWithBenchmarkPhaseTimeout } from "../../../adapters/timeout-guard.js";
 import type { LlmProvider } from "../../../providers/types.js";
 import { createSeededRandom, shuffled } from "../../../seeded-random.js";
 import { ARMS, type Arm } from "./arms.js";
@@ -58,11 +59,13 @@ export async function runArms(options: {
   scaffolds: ReadonlyMap<string, TaskScaffold>;
   trials: number;
   seed: number;
-}): Promise<{ samples: Sample[]; excluded: ExcludedBlock[] }> {
-  const { provider, tasks, scaffolds, trials, seed } = options;
+  callTimeoutMs: number;
+}): Promise<{ samples: Sample[]; excluded: ExcludedBlock[]; attempts: number }> {
+  const { provider, tasks, scaffolds, trials, seed, callTimeoutMs } = options;
   const rng = createSeededRandom(seed);
   const samples: Sample[] = [];
   const excluded: ExcludedBlock[] = [];
+  let attempts = 0;
   for (let trial = 0; trial < trials; trial += 1) {
     for (const task of shuffled(rng, tasks)) {
       const scaffold = scaffolds.get(task.id);
@@ -70,12 +73,20 @@ export async function runArms(options: {
       const block: Sample[] = [];
       for (const arm of shuffled(rng, ARMS)) {
         try {
-          const completion = await provider.complete(buildPrompt(task, arm, scaffold), {
-            systemPrompt: SYSTEM_PROMPT,
-            temperature: 0,
-            maxTokens: 1024,
-          });
+          attempts += 1;
+          // HTTP providers stop their own timer when the headers arrive, so a reply that never ends needs this one.
+          const completion = await runWithBenchmarkPhaseTimeout("model call", callTimeoutMs, (signal) =>
+            provider.complete(buildPrompt(task, arm, scaffold), {
+              systemPrompt: SYSTEM_PROMPT,
+              temperature: 0,
+              maxTokens: 1024,
+              signal,
+            }));
+          // Providers turn a missing count into 0, which would score the call as free.
           if (!(completion.tokens.input > 0)) throw new Error("provider reported no input token count");
+          if (completion.text.length > 0 && !(completion.tokens.output > 0)) {
+            throw new Error("provider reported no output token count");
+          }
           block.push({
             taskId: task.id,
             suite: task.suite,
@@ -84,7 +95,7 @@ export async function runArms(options: {
             correct: isCorrect(completion.text, task.gold) ? 1 : 0,
             inputTokens: completion.tokens.input,
             outputTokens: completion.tokens.output,
-            scaffoldMs: arm.components.reduce((sum, id) => sum + scaffold[id].latencyMs, 0),
+            scaffoldMs: arm.components.reduce((sum, id) => sum + (scaffold[id].latencyMs ?? 0), 0),
             modelMs: completion.latencyMs,
           });
         } catch (error) {
@@ -100,5 +111,5 @@ export async function runArms(options: {
       if (block.length === ARMS.length) samples.push(...block);
     }
   }
-  return { samples, excluded };
+  return { samples, excluded, attempts };
 }
