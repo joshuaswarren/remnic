@@ -16,6 +16,7 @@ import test from "node:test";
 
 import { readProjectedMemoryPaths, readProjectedMemoryStates } from "../memory-projection-batch.js";
 import { rewriteProjectedEntityReferences } from "../memory-projection-mutations.js";
+import { waitingProjectionRowUpdates, whenProjectionRowUpdatesSettled } from "../memory-projection-row-updates.js";
 import {
   getMemoryProjectionPath,
   markProjectedMemoryPathInvalid,
@@ -186,18 +187,17 @@ test("an entity rename gives up within its retries while another process holds t
   });
 });
 
-test("a path update does not throw while another process holds the write lock, and the next one lands", async () => {
+test("a path update does not throw while another process holds the write lock, and lands after the release", async () => {
   await withProjection(async (memoryDir, dbPath) => {
     const holder = await runSqlInSecondProcess(dbPath, "BEGIN IMMEDIATE");
     try {
       // The memory file has already moved when this runs, so a locked index must not fail the move.
       assert.doesNotThrow(() => markProjectedMemoryPathInvalid(memoryDir, "fact-b"));
+      assert.equal(waitingProjectionRowUpdates(), 1, "the update waits for the lock");
     } finally {
       await holder.release();
     }
-    assert.deepEqual(rows(dbPath, "path_valid").values, [1, 1, 1], "the update that could not get the lock was dropped");
-
-    markProjectedMemoryPathInvalid(memoryDir, "fact-b");
+    await whenProjectionRowUpdatesSettled();
     assert.deepEqual(rows(dbPath, "path_valid"), { values: [1, 0, 1], integrity: "ok" });
   });
 });
