@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  __closeProjectedPathCensusesForTest,
   readProjectedMemoryPaths,
   readProjectedMemoryStates,
   readProjectedMemoryStatesInSlices,
@@ -67,6 +68,15 @@ test("the projected path census is memoized until the projection database change
     const source = await storage.writeMemory("fact", "census payload", { source: "test" });
     await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
     const dbPath = getMemoryProjectionPath(memoryDir);
+    // The memo keys on file stamps, which are only commit proxies under a
+    // rollback journal — this exercises the legacy-mode path (WAL files are
+    // memoized through PRAGMA data_version instead).
+    const modePin = openBetterSqlite3(dbPath, { fileMustExist: true });
+    try {
+      modePin.pragma("journal_mode = delete");
+    } finally {
+      modePin.close();
+    }
     const settled = new Date(Date.now() - 60_000);
     // Age the database stamp past the timestamp-granularity guard so the memo can engage.
     await utimes(dbPath, settled, settled);
@@ -120,6 +130,7 @@ test("the projected path census is memoized until the projection database change
       assert.equal(opens, 3);
     } finally {
       restore();
+      __closeProjectedPathCensusesForTest();
     }
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
@@ -164,18 +175,20 @@ test("the census memo sees uncheckpointed WAL commits from an open writer", asyn
       };
       assert.equal(visible.path_rel, movedRel);
 
-      // Before any checkpoint or close: WAL databases bypass the census memo (sidecar
-      // stats are not a commit token), so this read re-reads the committed census.
+      // Before any checkpoint or close: the WAL census memo revalidates through
+      // PRAGMA data_version on its persistent read-only connection, so the
+      // committed row is re-read on that same connection — no new open.
       const after = await readProjectedMemoryPaths(memoryDir);
       assert.equal(after?.has(path.resolve(memoryDir, movedRel)), true);
       assert.equal(after?.has(originalPath), false);
-      // No change since the last read: a memoized database would answer without an
-      // open, but WAL census reads always come from the database.
-      assert.equal((await readProjectedMemoryPaths(memoryDir))?.has(path.resolve(memoryDir, movedRel)), true);
-      assert.equal(opens, 3, "WAL reads open the database; the census memo stays off");
+      // No commit since the rescan: data_version holds, so the memo answers
+      // with the same set and the database is not opened again.
+      assert.equal(await readProjectedMemoryPaths(memoryDir), after, "the WAL memo hands back the same read-only set");
+      assert.equal(opens, 1, "the WAL census memo reuses one read-only connection");
     } finally {
       restore();
       writer.close();
+      __closeProjectedPathCensusesForTest();
     }
   } finally {
     await rm(memoryDir, { recursive: true, force: true });

@@ -142,6 +142,15 @@ test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock 
     source: "conversation", tags: ["support-passport-card"],
   });
   await rebuildMemoryProjection({ memoryDir, storage: orchestrator.storage, dryRun: false });
+  // Legacy stores ran a rollback journal, and an exclusive lock there blocks
+  // readers: this exercises the skip-the-lock fallback. Under WAL (the mode
+  // rebuilds now write) readers are not blocked at all — covered below.
+  const modePin = openBetterSqlite3(getMemoryProjectionPath(memoryDir), { fileMustExist: true });
+  try {
+    modePin.pragma("journal_mode = delete");
+  } finally {
+    modePin.close();
+  }
   orchestrator.qmd.search = async () => [];
   const indexed = await recall("Citrine");
   assert.deepEqual(indexed.result.memoryIds, [id]);
@@ -162,6 +171,34 @@ test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock 
     assert.equal(privateMatch.result.count, 0);
     assert.doesNotMatch(privateMatch.result.context, /Magnolia/);
   } finally {
+    writer.close();
+  }
+});
+
+test("HTTP recall reads the WAL FTS5 projection while a writer holds an open transaction", async (t) => {
+  const { id, memoryDir, orchestrator, recall } = await fixture(t);
+  await rebuildMemoryProjection({ memoryDir, storage: orchestrator.storage, dryRun: false });
+  orchestrator.qmd.search = async () => [];
+  const indexed = await recall("Citrine");
+  assert.deepEqual(indexed.result.memoryIds, [id]);
+  assert.ok(indexed.result.sourcesUsed.includes("local_fts5"));
+
+  const writer = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    writer
+      .prepare("INSERT INTO meta(key, value) VALUES ('pending', 'uncommitted')")
+      .run();
+    orchestrator.qmd.isAvailable = () => false;
+    orchestrator.qmd.probe = async () => new Promise<never>(() => {});
+    const locked = await recall("Citrine port");
+    // Under WAL the reader never waits on the writer's commit: the FTS5
+    // projection still answers, with no lexical fallback needed.
+    assert.deepEqual(locked.result.memoryIds, [id]);
+    assert.ok(locked.result.sourcesUsed.includes("local_fts5"));
+    assert.ok(locked.elapsed < 1000, `WAL recall during write took ${locked.elapsed} ms`);
+  } finally {
+    writer.exec("ROLLBACK");
     writer.close();
   }
 });

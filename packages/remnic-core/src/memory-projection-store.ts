@@ -167,6 +167,10 @@ export function memoryCurrentSelectExpressions(db: BetterSqlite3Database): {
 }
 
 export function initializeMemoryProjectionDb(db: BetterSqlite3Database): void {
+  // WAL mode persists in the database header, so the first initialized writer
+  // promotes the file: readers then see a snapshot instead of waiting out a
+  // writer's commit on the daemon's main thread.
+  db.pragma("journal_mode = WAL");
   db.exec(`
     CREATE TABLE IF NOT EXISTS meta (
       key TEXT PRIMARY KEY,
@@ -509,6 +513,10 @@ function updateProjectionBestEffort(
   try {
     db = openBetterSqlite3(getMemoryProjectionPath(memoryDir), { fileMustExist: true });
     db.prepare(sql).run(...params);
+    // Best-effort promotion of a legacy rollback-journal store; a busy flip is
+    // retried by the next call, and it must never delay the canonical write.
+    db.pragma("busy_timeout = 0");
+    db.pragma("journal_mode = WAL");
   } catch {
     // Projection updates must never block the canonical filesystem mutation.
   } finally {

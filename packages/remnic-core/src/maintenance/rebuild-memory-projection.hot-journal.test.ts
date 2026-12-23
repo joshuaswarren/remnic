@@ -33,6 +33,9 @@ async function crashWriteInPlace(dbPath: string): Promise<void> {
     const db = openBetterSqlite3(dbPath);
     try {
       initializeMemoryProjectionDb(db);
+      // The fixture simulates a legacy store: initialize promotes to WAL, but
+      // a hot `-journal` only exists under rollback-journal mode.
+      db.pragma("journal_mode = delete");
       const insert = db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)");
       db.transaction(() => {
         for (let i = 0; i < FILLER_ROWS; i += 1) insert.run(`filler-${i}`, COMMITTED_VALUE);

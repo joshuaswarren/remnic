@@ -47,8 +47,7 @@ import {
   normalizeProjectionTags,
 } from "../memory-projection-format.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
-import { commitPreparedFileAtomically } from "./atomic-file.js";
-import { settleProjectionJournal } from "./projection-journal.js";
+import { publishPreparedProjection, settleProjectionJournal } from "./projection-journal.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 
@@ -982,6 +981,10 @@ async function writeProjectionDb(
         );
       }
     })();
+
+    // The staged file is WAL-mode: fold the writes back into the main file so the
+    // rename publishes a single self-contained database.
+    db.pragma("wal_checkpoint(TRUNCATE)");
   } finally {
     db.close();
   }
@@ -1033,7 +1036,7 @@ export async function rebuildMemoryProjection(
 
   let backupPath: string | undefined;
   if (!dryRun) {
-    // Before the scoped reads below: they are readonly and cannot roll a hot journal back.
+    // Before the scoped reads below: readonly connections cannot settle a hot journal or WAL.
     await settleProjectionJournal(outputPath);
     let nextCurrentRows = snapshot.currentRows;
     let nextTimelineRows = snapshot.timelineRows;
@@ -1118,11 +1121,8 @@ export async function rebuildMemoryProjection(
       await throwIfProjectionRebuildAborted(options.signal);
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
       await throwIfProjectionRebuildAborted(options.signal);
-      backupPath = await commitPreparedFileAtomically(
-        tempPath,
-        outputPath,
-        backupPath,
-        () => throwIfProjectionRebuildAborted(options.signal),
+      backupPath = await publishPreparedProjection(tempPath, outputPath, backupPath, () =>
+        throwIfProjectionRebuildAborted(options.signal),
       );
     } catch (err) {
       if (options.signal?.aborted) await removeProjectionTemp(tempPath);

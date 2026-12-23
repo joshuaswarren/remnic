@@ -6,37 +6,78 @@ import {
   openBetterSqlite3,
   type BetterSqlite3Database,
 } from "../runtime/better-sqlite.js";
+import { commitPreparedFileAtomically } from "./atomic-file.js";
 
 const SETTLE_BUSY_TIMEOUT_MS = 5000;
+const PROJECTION_SIDECARS = ["-journal", "-wal", "-shm"] as const;
 
 /**
- * Settle the live projection's rollback journal before a rebuilt file is
- * renamed over it.
+ * Remove every journal sidecar the file being replaced could leave behind.
+ * A rename moves only the main file: a surviving `-journal` or `-wal` would be
+ * replayed into the NEW database on its next read-write open.
+ */
+async function removeProjectionSidecars(dbPath: string): Promise<void> {
+  await Promise.all(
+    PROJECTION_SIDECARS.map((suffix) =>
+      rm(`${dbPath}${suffix}`, { force: true }).catch(() => undefined),
+    ),
+  );
+}
+
+/**
+ * Settle the live projection's journal before a rebuilt file is renamed over
+ * it.
  *
- * In-place projection writers use a rollback journal, so a crash mid-commit
- * leaves a hot `-journal` beside the database. A rename does not move that
- * journal, and the next read-write open would replay the old file's pages
- * into the new one. A read on a read-write connection rolls the journal back
- * into the file it belongs to and deletes it, which also makes the backup copy
- * of the old file consistent. A journal whose database is gone has no owner.
+ * In-place projection writers may leave a hot journal on a crash mid-commit:
+ * a `-journal` under rollback mode, or committed-but-uncheckpointed frames in
+ * a `-wal` under WAL mode. A rename does not move either sidecar, and the next
+ * read-write open would replay the old file's pages into the new one. For a
+ * rollback journal a read on a read-write connection rolls it back into the
+ * file it belongs to; for WAL a TRUNCATE checkpoint folds the frames into the
+ * main file (which also makes the backup copy of the old file complete). The
+ * sidecars are then removed. A journal whose database is gone has no owner.
  */
 export async function settleProjectionJournal(dbPath: string): Promise<void> {
   try {
     await stat(dbPath);
   } catch (err) {
     if (!isErrnoCode(err, "ENOENT")) throw err;
-    await rm(`${dbPath}-journal`, { force: true });
+    await removeProjectionSidecars(dbPath);
     return;
   }
-  let db: BetterSqlite3Database | undefined;
   try {
-    db = openBetterSqlite3(dbPath, { fileMustExist: true });
-    db.pragma(`busy_timeout = ${SETTLE_BUSY_TIMEOUT_MS}`);
-    db.prepare("SELECT count(*) FROM sqlite_master").get();
+    let db: BetterSqlite3Database | undefined;
+    try {
+      db = openBetterSqlite3(dbPath, { fileMustExist: true });
+      db.pragma(`busy_timeout = ${SETTLE_BUSY_TIMEOUT_MS}`);
+      if (db.pragma("journal_mode", { simple: true }) === "wal") {
+        db.pragma("wal_checkpoint(TRUNCATE)");
+      } else {
+        db.prepare("SELECT count(*) FROM sqlite_master").get();
+      }
+    } finally {
+      db?.close();
+    }
   } catch (err) {
     // The rebuild replaces this file either way; a locked or unreadable file must not block it.
     log.warn(`memory projection: could not settle the live journal before the swap: ${displayErrorDetail(err)}`);
-  } finally {
-    db?.close();
   }
+  await removeProjectionSidecars(dbPath);
+}
+
+/**
+ * Publish a rebuilt projection: settle the live file's journal one final time
+ * (sidecars grown since the earlier settle must not survive the rename) and
+ * install the staged file atomically.
+ */
+export async function publishPreparedProjection(
+  tempPath: string,
+  outputPath: string,
+  backupPath: string | undefined,
+  beforeSwap?: () => void | Promise<void>,
+): Promise<string | undefined> {
+  return commitPreparedFileAtomically(tempPath, outputPath, backupPath, async () => {
+    await beforeSwap?.();
+    await settleProjectionJournal(outputPath);
+  });
 }
