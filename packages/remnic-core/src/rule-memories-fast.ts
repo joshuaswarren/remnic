@@ -6,7 +6,12 @@
  * without any circular import. Reads only that directory (never the full 100k+
  * memory corpus) with 32-way bounded concurrency, symlink checks, and at most
  * one concurrent scan per store directory and category.
+ *
+ * The corpus version moves on every write to the store, and most writes do not
+ * touch this directory. So a scan keeps each parsed file with the stat stamp it
+ * was read under, and the next scan reads only the files whose stamp changed.
  */
+import type { Stats } from "node:fs";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { StorageManager } from "./storage.js";
@@ -44,38 +49,112 @@ interface InFlightRuleScan {
   promise: Promise<RuleScanResult>;
 }
 
+/** What tells one version of a file from another without reading it. A storage write replaces the file, so `ino` changes even inside one clock tick. */
+type FileStamp = Pick<Stats, "size" | "mtimeMs" | "ctimeMs" | "ino">;
+
+/** A parsed file, the stamp its bytes were read under, and when they were read. */
+interface KeptRuleFile extends FileStamp {
+  readAtMs: number;
+  memory: MemoryFile;
+}
+
 const instantRulesDirCache = new Map<string, CachedInstantRules>();
+/** Kept files by real path, under the same keys as `instantRulesDirCache`. */
+const keptRuleFilesByCacheKey = new Map<string, Map<string, KeptRuleFile>>();
 const inFlightRuleScans = new Map<string, InFlightRuleScan>();
 let cacheGeneration = 0;
 
 export function invalidateRuleMemoriesFastCache(memoryDir?: string): void {
   cacheGeneration += 1;
-  if (!memoryDir) {
-    instantRulesDirCache.clear();
-    return;
-  }
-  const resolved = path.resolve(memoryDir);
-  const resolvedPrefix = `${resolved}::`;
-  const rawPrefix = `${memoryDir}::`;
-  for (const key of instantRulesDirCache.keys()) {
-    if (key.startsWith(resolvedPrefix) || key.startsWith(rawPrefix)) {
-      instantRulesDirCache.delete(key);
+  for (const cache of [instantRulesDirCache, keptRuleFilesByCacheKey]) {
+    if (!memoryDir) {
+      cache.clear();
+      continue;
+    }
+    const resolvedPrefix = `${path.resolve(memoryDir)}::`;
+    const rawPrefix = `${memoryDir}::`;
+    for (const key of cache.keys()) {
+      if (key.startsWith(resolvedPrefix) || key.startsWith(rawPrefix)) {
+        cache.delete(key);
+      }
     }
   }
 }
 
-function setBoundedRuleCache(key: string, entry: CachedInstantRules): void {
-  if (instantRulesDirCache.has(key)) {
-    instantRulesDirCache.delete(key);
-  } else if (instantRulesDirCache.size >= MAX_RULE_CACHE_ENTRIES) {
-    const oldestKey = instantRulesDirCache.keys().next().value;
-    if (oldestKey !== undefined) instantRulesDirCache.delete(oldestKey);
+function setBoundedRuleCache<V>(cache: Map<string, V>, key: string, entry: V): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MAX_RULE_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
   }
-  instantRulesDirCache.set(key, entry);
+  cache.set(key, entry);
+}
+
+function sameStamp(left: FileStamp, right: FileStamp): boolean {
+  return left.size === right.size && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs && left.ino === right.ino;
 }
 
 function hasEnoentCode(err: NodeJS.ErrnoException): boolean {
   return err.code === "ENOENT";
+}
+
+/**
+ * Loads the listed files, in list order. A file whose stamp is in `keptBefore`,
+ * and whose last real read is younger than the cache time limit, is not read.
+ * Without `keptBefore` the cache is off: every file is read and none is kept.
+ */
+async function loadRuleFiles(
+  storage: RuleMemoryFastStorage,
+  filePaths: readonly string[],
+  rootPrefix: string,
+  keptBefore: ReadonlyMap<string, KeptRuleFile> | undefined,
+  noteError: (err: Error) => null,
+): Promise<{ loaded: Array<MemoryFile | null>; keptNow: Map<string, KeptRuleFile>; oldestReadAtMs: number }> {
+  const scanStartMs = Date.now();
+  const ttlMs = storage.hotCacheTtlMs();
+  const keptNow = new Map<string, KeptRuleFile>();
+  const loaded: Array<MemoryFile | null> = new Array(filePaths.length).fill(null);
+  let oldestReadAtMs = scanStartMs;
+  // One lstat per file, all together: it holds no descriptor, and it is all an unchanged file costs.
+  const stats = await Promise.all(filePaths.map((fp) => lstat(fp).catch(noteError)));
+  const toRead: number[] = [];
+  for (const [index, fp] of filePaths.entries()) {
+    const st = stats[index];
+    if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+    // `fp` is a regular file in a folder that was just resolved, so it is its own real path.
+    const kept = keptBefore?.get(fp);
+    if (kept && sameStamp(kept, st) && (ttlMs === 0 || scanStartMs - kept.readAtMs < ttlMs)) {
+      keptNow.set(fp, kept);
+      loaded[index] = kept.memory;
+      oldestReadAtMs = Math.min(oldestReadAtMs, kept.readAtMs);
+    } else {
+      toRead.push(index);
+    }
+  }
+  for (let i = 0; i < toRead.length; i += READ_CONCURRENCY) {
+    await Promise.all(
+      toRead.slice(i, i + READ_CONCURRENCY).map(async (index) => {
+        const fp = filePaths[index];
+        const st = stats[index];
+        if (!st) return;
+        try {
+          const realFile = await realpath(fp);
+          if (!realFile.startsWith(rootPrefix)) return;
+          const memory = await storage.readMemoryByPath(realFile);
+          // Keep only bytes that no write overtook: the stamp must be the same after the read.
+          const after = memory && keptBefore ? await lstat(fp).catch(() => null) : null;
+          if (memory && after && sameStamp(st, after)) {
+            keptNow.set(fp, { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, readAtMs: scanStartMs, memory });
+          }
+          loaded[index] = memory;
+        } catch (err) {
+          noteError(err instanceof Error ? err : new Error(String(err)));
+        }
+      }),
+    );
+  }
+  return { loaded, keptNow, oldestReadAtMs };
 }
 
 async function runRuleDirScan(
@@ -104,7 +183,7 @@ async function runRuleDirScan(
   } catch (err) {
     if (err instanceof Error && hasEnoentCode(err)) {
       if (cacheEnabled && cacheGeneration === startGeneration && storage.getMemoryCorpusVersion() === version && storage.hotCacheKeyId() === startKeyId) {
-        setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), rules: [] });
+        setBoundedRuleCache(instantRulesDirCache, cacheKey, { version, fetchedAtMs: Date.now(), rules: [] });
       }
       return { rules: [], ioError: null, lockedError: null };
     }
@@ -131,71 +210,44 @@ async function runRuleDirScan(
     .map((e) => e.name)
     .sort((a, b) => b.localeCompare(a));
 
-  const filePaths: string[] = [];
-  for (const dirName of dirs) {
+  /** A missing file or folder is skipped without a report; any other failure is reported to the caller. */
+  const noteError = (err: Error): null => {
+    if (hasEnoentCode(err)) return null;
+    if (err.name === "SecureStoreLockedError") firstLockedError ??= err;
+    else firstIoError ??= err;
+    return null;
+  };
+  const listSubDir = async (dirName: string): Promise<string[]> => {
     const subDir = path.resolve(rulesRoot, dirName);
-    if (!subDir.startsWith(rootPrefix)) continue;
-    let realSubDir: string;
+    if (!subDir.startsWith(rootPrefix)) return [];
     try {
       const subSt = await lstat(subDir);
-      if (subSt.isSymbolicLink() || !subSt.isDirectory()) continue;
-      realSubDir = await realpath(subDir);
+      if (subSt.isSymbolicLink() || !subSt.isDirectory()) return [];
+      const realSubDir = await realpath(subDir);
+      if (!realSubDir.startsWith(rootPrefix)) return [];
+      return (await readdir(realSubDir, { withFileTypes: true }))
+        .filter((e) => e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".md"))
+        .map((e) => e.name)
+        .sort((a, b) => b.localeCompare(a))
+        .map((f) => path.resolve(realSubDir, f))
+        .filter((resolved) => resolved.startsWith(rootPrefix));
     } catch (err) {
-      if (err instanceof Error && hasEnoentCode(err)) continue;
-      if (!firstIoError) firstIoError = err instanceof Error ? err : new Error(String(err));
-      continue;
+      noteError(err instanceof Error ? err : new Error(String(err)));
+      return [];
     }
-    if (!realSubDir.startsWith(rootPrefix)) continue;
-    let subEntries;
-    try {
-      subEntries = await readdir(realSubDir, { withFileTypes: true });
-    } catch (err) {
-      if (err instanceof Error && hasEnoentCode(err)) continue;
-      if (!firstIoError) firstIoError = err instanceof Error ? err : new Error(String(err));
-      continue;
-    }
-    const subFiles = subEntries
-      .filter((e) => e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".md"))
-      .map((e) => e.name)
-      .sort((a, b) => b.localeCompare(a));
-    for (const f of subFiles) {
-      const resolved = path.resolve(realSubDir, f);
-      if (resolved.startsWith(rootPrefix)) {
-        filePaths.push(resolved);
-      }
-    }
+  };
+  // The dated folders are listed together: one after another, each of the three calls per folder waits its turn on a busy daemon.
+  const filePaths: string[] = [];
+  for (let i = 0; i < dirs.length; i += READ_CONCURRENCY) {
+    filePaths.push(...(await Promise.all(dirs.slice(i, i + READ_CONCURRENCY).map(listSubDir))).flat());
   }
   for (const f of topFiles) {
     const resolved = path.resolve(rulesRoot, f);
     if (resolved.startsWith(rootPrefix)) filePaths.push(resolved);
   }
 
-  const loaded: Array<MemoryFile | null> = new Array(filePaths.length).fill(null);
-  for (let i = 0; i < filePaths.length; i += READ_CONCURRENCY) {
-    const slice = filePaths.slice(i, i + READ_CONCURRENCY);
-    const batch = await Promise.all(
-      slice.map(async (fp) => {
-        try {
-          const st = await lstat(fp);
-          if (st.isSymbolicLink() || !st.isFile()) return null;
-          const realFile = await realpath(fp);
-          if (!realFile.startsWith(rootPrefix)) return null;
-          return await storage.readMemoryByPath(realFile);
-        } catch (err) {
-          if (err instanceof Error && hasEnoentCode(err)) return null;
-          if (err instanceof Error && err.name === "SecureStoreLockedError") {
-            if (!firstLockedError) firstLockedError = err;
-            return null;
-          }
-          if (!firstIoError) firstIoError = err instanceof Error ? err : new Error(String(err));
-          return null;
-        }
-      }),
-    );
-    for (let j = 0; j < batch.length; j += 1) {
-      loaded[i + j] = batch[j] ?? null;
-    }
-  }
+  const keptBefore = cacheEnabled ? (keptRuleFilesByCacheKey.get(cacheKey) ?? new Map<string, KeptRuleFile>()) : undefined;
+  const { loaded, keptNow, oldestReadAtMs } = await loadRuleFiles(storage, filePaths, rootPrefix, keptBefore, noteError);
   const rules = loaded.filter(
     (m): m is MemoryFile =>
       m !== null &&
@@ -204,6 +256,10 @@ async function runRuleDirScan(
       m.frontmatter.status !== "forgotten",
   );
 
+  // Kept files do not depend on the corpus version: each one is checked against the disk before use.
+  if (cacheEnabled && cacheGeneration === startGeneration && storage.hotCacheKeyId() === startKeyId) {
+    setBoundedRuleCache(keptRuleFilesByCacheKey, cacheKey, keptNow);
+  }
   if (
     cacheEnabled &&
     !firstIoError &&
@@ -212,7 +268,8 @@ async function runRuleDirScan(
     storage.getMemoryCorpusVersion() === version &&
     storage.hotCacheKeyId() === startKeyId
   ) {
-    setBoundedRuleCache(cacheKey, { version, fetchedAtMs: Date.now(), rules });
+    // The age of the oldest real read, so a kept file is still read again once per time limit.
+    setBoundedRuleCache(instantRulesDirCache, cacheKey, { version, fetchedAtMs: oldestReadAtMs, rules });
   }
   return { rules, ioError: firstIoError, lockedError: firstLockedError };
 }
