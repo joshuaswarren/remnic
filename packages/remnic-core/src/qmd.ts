@@ -1624,10 +1624,12 @@ export class QmdClient
    * lex-only plan instead of lex+vec+hyde so a saturated embedding backend
    * cannot stall every recall stage serially.
    */
-  private markDaemonCongested(durationMs: number, reason: "slow query" | "timeout"): void {
-    if (this.daemonSession) {
-      DAEMON_CONGESTED_UNTIL.set(this.daemonSession, performance.now() + this.daemonCongestionWindowMs);
-    }
+  private markDaemonCongested(
+    session: QmdDaemonSession,
+    durationMs: number,
+    reason: "slow query" | "timeout",
+  ): void {
+    DAEMON_CONGESTED_UNTIL.set(session, performance.now() + this.daemonCongestionWindowMs);
     log.info(
       `QMD daemon congested (${reason}, ${durationMs}ms): lex-only searches for ${this.daemonCongestionWindowMs}ms`
     );
@@ -2122,7 +2124,10 @@ export class QmdClient
     signal?: AbortSignal,
     degrade = this.shouldDegradeDaemonSearch(),
   ): Promise<{ results: QmdSearchResult[]; degraded: boolean } | null> {
-    if (!this.daemonSession || !this.daemonAvailable) return null;
+    const session = this.daemonSession;
+    if (!session || !this.daemonAvailable) return null;
+    // A deadline that expired before dispatch says nothing about the daemon.
+    throwIfAborted(signal, "QMD daemon search aborted");
 
     // Keep the collection scope when falling back to lexical search.
     if (degrade) {
@@ -2133,9 +2138,9 @@ export class QmdClient
     const startedAtMs = performance.now();
     const v2 = this.isQmdV2();
     let watch: DaemonInflightWatch | undefined;
+    let usesModels = true; // The v1 tool chooses its own search legs.
     try {
       let args: Record<string, unknown>;
-      let usesModels = true; // The v1 tool chooses its own search legs.
       if (v2) {
         // QMD v2: query tool expects { searches: [...], collections?: [...] }
         // The MCP tool is structured-only in 2.x; use lex+vec+hyde by default
@@ -2158,7 +2163,7 @@ export class QmdClient
         this.addResolvedSearchOptionsToMcpArgs(args, options);
       }
 
-      if (usesModels) watch = this.watchDaemonCall(this.daemonSession);
+      if (usesModels) watch = this.watchDaemonCall(session);
       // Opt-in hedge (#3752): a model-backed query still running at the
       // slow-query mark is cancelled there and answered with the lex-only plan,
       // so a busy embedding/rerank backend cannot hold recall up to the daemon
@@ -2180,7 +2185,7 @@ export class QmdClient
         : undefined;
       let result: unknown;
       try {
-        result = await this.daemonSession.callTool(
+        result = await session.callTool(
           "query",
           args,
           this.searchDaemonTimeoutMs(),
@@ -2189,7 +2194,7 @@ export class QmdClient
         );
       } catch (err) {
         if ((!hedged && !mutation?.aborted()) || signal?.aborted) throw err;
-        this.markDaemonCongested(performance.now() - startedAtMs, "slow query");
+        this.markDaemonCongested(session, performance.now() - startedAtMs, "slow query");
         const lex = await this.bm25SearchViaDaemon(query, collection, maxResults, signal, options);
         return lex === null ? null : { results: lex, degraded: true };
       } finally {
@@ -2207,7 +2212,7 @@ export class QmdClient
       const results = parseMcpSearchResult(result, "daemon");
 
       if (durationMs >= this.daemonSlowQueryMs) {
-        this.markDaemonCongested(durationMs, "slow query");
+        this.markDaemonCongested(session, durationMs, "slow query");
       }
 
       log.debug(`QMD daemon search: ${results.length} results in ${durationMs}ms (v2=${v2})`);
@@ -2219,15 +2224,15 @@ export class QmdClient
         // A call killed by its deadline, or cancelled past the slow mark, is
         // congestion evidence. Recall's 2 s deadline is below the 10 s mark, so
         // the mark alone would let every recall repeat the same doomed query.
-        if (durationMs >= this.daemonSlowQueryMs || isDeadlineAbort(signal)) {
-          this.markDaemonCongested(durationMs, "slow query");
+        if (durationMs >= this.daemonSlowQueryMs || (usesModels && isDeadlineAbort(signal))) {
+          this.markDaemonCongested(session, durationMs, "slow query");
         }
         log.debug(`QMD daemon search aborted/cancelled after ${durationMs}ms`);
         throw isAbortError(err) ? err : abortError("QMD daemon search aborted");
       }
       // Timeout: don't invalidate session — daemon is still running, just slow.
       if (isDaemonTimeoutError(err)) {
-        this.markDaemonCongested(durationMs, "timeout");
+        this.markDaemonCongested(session, durationMs, "timeout");
         log.debug(`QMD daemon search timed out after ${durationMs}ms, falling back to subprocess`);
         return null;
       }
@@ -2246,7 +2251,8 @@ export class QmdClient
     signal?: AbortSignal,
     options?: SearchQueryOptions
   ): Promise<QmdSearchResult[] | null> {
-    if (!this.daemonSession || !this.daemonAvailable) return null;
+    const session = this.daemonSession;
+    if (!session || !this.daemonAvailable) return null;
 
     const startedAtMs = performance.now();
     const v2 = this.isQmdV2();
@@ -2273,14 +2279,14 @@ export class QmdClient
         // dedicated bm25 alike. Forward supported options, then force it off.
         this.addResolvedSearchOptionsToMcpArgs(args, options);
         args.rerank = false;
-        result = await this.daemonSession.callTool("query", args, this.searchDaemonTimeoutMs(), mutation.signal);
+        result = await session.callTool("query", args, this.searchDaemonTimeoutMs(), mutation.signal);
       } else {
         // QMD v1: dedicated `search` tool for BM25
         const args: DaemonSearchToolArgs = { query, limit: maxResults };
         if (collection) {
           args.collection = collection;
         }
-        result = await this.daemonSession.callTool("search", args, this.searchDaemonTimeoutMs(), mutation.signal);
+        result = await session.callTool("search", args, this.searchDaemonTimeoutMs(), mutation.signal);
       }
       const durationMs = performance.now() - startedAtMs;
       const results = parseMcpSearchResult(result);
@@ -2292,7 +2298,7 @@ export class QmdClient
       if (mutation.aborted()) {
         // Checked before isCallerCancellation: our own mutation abort also
         // surfaces as an AbortError and must take the degrade path.
-        this.markDaemonCongested(durationMs, "timeout");
+        this.markDaemonCongested(session, durationMs, "timeout");
         log.debug(`QMD daemon bm25 aborted for index mutation after ${durationMs}ms, falling back to subprocess`);
         return null;
       }
@@ -2317,7 +2323,10 @@ export class QmdClient
     maxResults: number,
     signal?: AbortSignal
   ): Promise<QmdSearchResult[] | null> {
-    if (!this.daemonSession || !this.daemonAvailable) return null;
+    const session = this.daemonSession;
+    if (!session || !this.daemonAvailable) return null;
+    // A deadline that expired before dispatch says nothing about the daemon.
+    throwIfAborted(signal, "QMD daemon vsearch aborted");
 
     // Use lexical search here too so vector callers skip embedding.
     if (this.shouldDegradeDaemonSearch()) {
@@ -2326,7 +2335,7 @@ export class QmdClient
 
     const startedAtMs = performance.now();
     const v2 = this.isQmdV2();
-    const watch = this.watchDaemonCall(this.daemonSession);
+    const watch = this.watchDaemonCall(session);
     // A standalone vector call stalls behind an in-flight mutation's store
     // lock — abort on the 0 -> 1 transition and answer with the lex-only plan.
     const mutation = qmdIndexMutationAbort(signal);
@@ -2334,7 +2343,7 @@ export class QmdClient
       let result: unknown;
       if (v2) {
         // QMD v2: no `vsearch` tool — use `query` with vec-only sub-query
-        result = await this.daemonSession.callTool(
+        result = await session.callTool(
           "query",
           {
             searches: [{ type: "vec", query }],
@@ -2346,7 +2355,7 @@ export class QmdClient
         );
       } else {
         // QMD v1: dedicated `vsearch` tool for vector search
-        result = await this.daemonSession.callTool(
+        result = await session.callTool(
           "vsearch",
           { query, limit: maxResults, collection },
           this.searchDaemonTimeoutMs(),
@@ -2356,7 +2365,7 @@ export class QmdClient
       const durationMs = performance.now() - startedAtMs;
       const results = parseMcpSearchResult(result);
       if (durationMs >= this.daemonSlowQueryMs) {
-        this.markDaemonCongested(durationMs, "slow query");
+        this.markDaemonCongested(session, durationMs, "slow query");
       }
       log.debug(`QMD daemon vsearch: ${results.length} results in ${durationMs}ms (v2=${v2})`);
       this.recordDaemonSuccess();
@@ -2366,19 +2375,19 @@ export class QmdClient
       if (mutation.aborted()) {
         // Checked before isCallerCancellation: our own mutation abort also
         // surfaces as an AbortError and must take the lex degrade path.
-        this.markDaemonCongested(durationMs, "timeout");
+        this.markDaemonCongested(session, durationMs, "timeout");
         log.debug(`QMD daemon vsearch aborted for index mutation after ${durationMs}ms, falling back to lex`);
         return this.bm25SearchViaDaemon(query, collection, maxResults, signal);
       }
       if (isCallerCancellation(err, signal)) {
         if (durationMs >= this.daemonSlowQueryMs || isDeadlineAbort(signal)) {
-          this.markDaemonCongested(durationMs, "slow query");
+          this.markDaemonCongested(session, durationMs, "slow query");
         }
         log.debug(`QMD daemon vsearch aborted/cancelled after ${durationMs}ms`);
         throw isAbortError(err) ? err : abortError("QMD daemon vsearch aborted");
       }
       if (isDaemonTimeoutError(err)) {
-        this.markDaemonCongested(durationMs, "timeout");
+        this.markDaemonCongested(session, durationMs, "timeout");
         log.debug(`QMD daemon vsearch timed out after ${durationMs}ms, falling back to subprocess`);
         return null;
       }
