@@ -144,13 +144,13 @@ test("rules are not loaded under a secure-store key, where the rule search would
   );
 });
 
-test("without a projection the procedure step reads the corpus, as procedure recall does", async () => {
+test("without a projection the procedure step makes no corpus read of its own", async () => {
   await withStore(
     async ({ memoryDir, storage, deps, reads }) => {
       await rm(getMemoryProjectionPath(memoryDir), { force: true });
       assert.equal(await readCategoryMemories(storage, "procedure"), null);
       await warmRecallCaches(deps, storage, NEVER_ABORTED);
-      assert.equal(reads.corpus, 1);
+      assert.equal(reads.corpus, 0);
     },
     { sectionsOff: ["preferences", "verified-rules", "instant-rules", "entity-retrieval"] },
   );

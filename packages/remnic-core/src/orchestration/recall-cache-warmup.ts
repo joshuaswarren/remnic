@@ -50,13 +50,10 @@ export async function warmRecallCaches(
       steps.push(["rules", async () => void (await readRecallRules(storage, rules.instantOnly))]);
     }
     if (config.procedural?.enabled === true && deps.isRecallSectionEnabled("procedure-recall", true)) {
-      steps.push([
-        "procedures",
-        async () => {
-          // Without a projection, procedure recall reads the whole corpus.
-          if ((await readCategoryMemories(storage, "procedure")) === null) await storage.readAllMemories();
-        },
-      ]);
+      // Without a projection this loads nothing: procedure recall then reads the
+      // whole corpus, which is kept only for the hot-memories TTL and which the
+      // fact-hash build at startup has already read through this storage.
+      steps.push(["procedures", async () => void (await readCategoryMemories(storage, "procedure"))]);
     }
   }
   // With namespaces on, recall never answers from the saved index, and it can be tens of MB.
