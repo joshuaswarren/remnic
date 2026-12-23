@@ -282,17 +282,34 @@ test("a cached saved pair disappears once an outcome makes its cold memory unrel
   assert.doesNotMatch(await recall(), /savedrationale/);
 });
 
-test("a stalled cold read stops when the caller cancels", { timeout: 30_000 }, async () => {
-  const { orchestrator } = await seedSavedPair(true, [0.9, 0.9]);
+for (const reader of ["readAllMemories", "readAllColdMemories"] as const) {
+  test(`a stalled ${reader} stops when the caller cancels`, { timeout: 30_000 }, async () => {
+    const { orchestrator } = await seedSavedPair(true, [0.9, 0.9]);
+    const storage = await orchestrator.getStorage("default");
+    const caller = new AbortController();
+    storage[reader] = () => {
+      queueMicrotask(() => caller.abort());
+      return new Promise(() => {});
+    };
+    const { pairs, error } = await listReliablePairs(storage, "default", caller.signal);
+    assert.deepEqual(pairs, []);
+    assert.ok(error, "a cancelled read is reported, not returned as an empty success");
+  });
+}
+
+test("an outcome written during the reliability read does not leave a stale pair in the cache", async () => {
+  const { orchestrator, weak, recall } = await seedSavedPair(true, [0.9, 0.9]);
   const storage = await orchestrator.getStorage("default");
-  const caller = new AbortController();
-  storage.readAllColdMemories = () => {
-    queueMicrotask(() => caller.abort());
-    return new Promise(() => {});
+  const readCold = storage.readAllColdMemories;
+  let wrote = false;
+  storage.readAllColdMemories = async (options) => {
+    storage.readAllColdMemories = readCold;
+    wrote = await storage.writeMemoryFrontmatter(weak, { mw_success: 0, mw_fail: 9 });
+    return storage.readAllColdMemories(options);
   };
-  const { pairs, error } = await listReliablePairs(storage, "default", caller.signal);
-  assert.deepEqual(pairs, []);
-  assert.ok(error, "a cancelled read is reported, not returned as an empty success");
+  await recall();
+  assert.equal(wrote, true, "the outcome landed during the read");
+  assert.doesNotMatch(await recall(), /savedrationale/);
 });
 
 test("with the gate off, recall is unchanged", async () => {
