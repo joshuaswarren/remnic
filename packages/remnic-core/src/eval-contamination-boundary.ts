@@ -16,6 +16,8 @@
  *   register themselves at config load, never inferred at recall time.
  */
 
+import { normalizeNamespaceIdentity } from "./namespaces/identity.js";
+
 /** A namespace registered as eval/benchmark ground truth. */
 export interface EvalNamespaceRegistration {
   /** Exact namespace id, e.g. `eval_swe-bench-verified`. */
@@ -43,6 +45,7 @@ export interface RecallNamespaceRequest {
   isEvalHarnessRequest?: boolean;
 }
 
+/** While the boundary is on, names are returned in normalized form (trimmed, NFC). */
 export interface EvalBoundaryDecision {
   /** Namespaces allowed into the recall context. */
   allowed: string[];
@@ -57,14 +60,13 @@ const IMPLICIT_EVAL_PREFIXES: readonly string[] = ["eval_", "benchmark_", "groun
 
 /** True when a namespace id is contaminated by an eval registration. */
 export function isContaminatedNamespace(namespace: string, config: EvalBoundaryConfig): boolean {
+  const id = normalizeNamespaceIdentity(namespace);
   for (const reg of config.evalNamespaces) {
-    if (namespace === reg.namespace) return true;
-    if (reg.familyPrefix && namespace.startsWith(reg.familyPrefix)) return true;
+    if (id === normalizeNamespaceIdentity(reg.namespace)) return true;
+    const familyPrefix = normalizeNamespaceIdentity(reg.familyPrefix);
+    if (familyPrefix && id.startsWith(familyPrefix)) return true;
   }
-  for (const prefix of IMPLICIT_EVAL_PREFIXES) {
-    if (namespace.startsWith(prefix)) return true;
-  }
-  return false;
+  return IMPLICIT_EVAL_PREFIXES.some((prefix) => id.startsWith(prefix));
 }
 
 /**
@@ -82,12 +84,17 @@ export function applyEvalBoundary(
   const excluded: string[] = [];
   const reasons: EvalBoundaryDecision["reasons"] = [];
 
-  for (const namespace of request.namespaces) {
+  for (const requested of request.namespaces) {
     if (!enabled) {
-      allowed.push(namespace);
+      allowed.push(requested);
       continue;
     }
-    if (request.isEvalHarnessRequest && config.evalNamespaces.some((reg) => reg.namespace === namespace)) {
+    // Storage and search resolve names this way, so compare what they would read.
+    const namespace = normalizeNamespaceIdentity(requested);
+    if (
+      request.isEvalHarnessRequest &&
+      config.evalNamespaces.some((reg) => normalizeNamespaceIdentity(reg.namespace) === namespace)
+    ) {
       allowed.push(namespace);
       continue;
     }

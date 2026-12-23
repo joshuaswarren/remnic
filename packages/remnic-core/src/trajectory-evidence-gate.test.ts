@@ -214,6 +214,25 @@ test("capture, apply and restore use one memory id even if the request changes",
   assert.deepEqual(ids, ["proc-deploy", "proc-deploy", "proc-deploy"]);
 });
 
+test("an allow for one memory does not authorize an edit to another", async () => {
+  const turns = [turn({ index: 1, role: "tool", outcome: "success", memoryIds: ["proc-deploy"] })];
+  const req = baseRequest({ turns, minSuccesses: 1 });
+  const gate = evaluateTrajectoryGate(req);
+  assert.equal(gate.decision, "allow");
+  req.memoryId = "proc-other";
+  let applied = false;
+  const out = await applyGatedEdit(req, gate, memoryStore("v1"), async () => {
+    applied = true;
+  });
+  assert.equal(applied, false);
+  assert.deepEqual(out, {
+    applied: false,
+    rolledBack: false,
+    snapshot: null,
+    reason: "trajectory_gate_target_mismatch",
+  });
+});
+
 test("revertGatedEdit restores the snapshot", async () => {
   const store = memoryStore("v2");
   await revertGatedEdit("proc-deploy", "v1", store);
@@ -266,6 +285,18 @@ test("harness requests do not reach unregistered eval namespaces", () => {
   assert.deepEqual(d.allowed, ["bench_mmlu", "user_daily_notes"]);
   assert.deepEqual(d.excluded, ["eval_foreign", "ground_truth_x"]);
   assert.equal(hasContaminationRisk(request, evalConfig), true);
+});
+
+test("compares namespaces in the normalized form that storage resolves", () => {
+  const config: EvalBoundaryConfig = {
+    evalNamespaces: [{ namespace: " caf\u00e9_set ", familyPrefix: " held_" }, { namespace: "blank", familyPrefix: " " }],
+  };
+  const namespaces = [" eval_x", "cafe\u0301_set", "\theld_a", " notes "];
+  const recall = applyEvalBoundary({ namespaces }, config);
+  assert.deepEqual(recall.excluded, ["eval_x", "caf\u00e9_set", "held_a"]);
+  assert.deepEqual(recall.allowed, ["notes"]);
+  const harness = applyEvalBoundary({ namespaces, isEvalHarnessRequest: true }, config);
+  assert.deepEqual(harness.allowed, ["caf\u00e9_set", "notes"]);
 });
 
 test("flag off disables the boundary entirely", () => {

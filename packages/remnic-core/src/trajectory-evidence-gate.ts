@@ -58,6 +58,8 @@ export interface TrajectoryGateRequest {
 export type TrajectoryGateDecision = "allow" | "deny";
 
 export interface TrajectoryGateResult {
+  /** The memory this decision is about. It authorizes no other edit. */
+  memoryId: string;
   decision: TrajectoryGateDecision;
   /** Stable rule id: `trajectory_gate_<rule>`. */
   reason: string;
@@ -67,33 +69,36 @@ export interface TrajectoryGateResult {
 
 /** Pure gate: no clock, no I/O, deterministic for the same input. */
 export function evaluateTrajectoryGate(request: TrajectoryGateRequest): TrajectoryGateResult {
+  const { memoryId } = request;
   if (request.category !== "procedure" && request.category !== "skill") {
-    return { decision: "allow", reason: "trajectory_gate_category_not_gated", evidenceTurnIndexes: [] };
+    return { memoryId, decision: "allow", reason: "trajectory_gate_category_not_gated", evidenceTurnIndexes: [] };
   }
   if (request.window.toIndex < request.window.fromIndex) {
-    return { decision: "deny", reason: "trajectory_gate_window_inverted", evidenceTurnIndexes: [] };
+    return { memoryId, decision: "deny", reason: "trajectory_gate_window_inverted", evidenceTurnIndexes: [] };
   }
   if (!Number.isFinite(request.minSuccesses)) {
-    return { decision: "deny", reason: "trajectory_gate_min_successes_invalid", evidenceTurnIndexes: [] };
+    return { memoryId, decision: "deny", reason: "trajectory_gate_min_successes_invalid", evidenceTurnIndexes: [] };
   }
   if (request.minSuccesses < 1) {
-    return { decision: "deny", reason: "trajectory_gate_min_successes_zero", evidenceTurnIndexes: [] };
+    return { memoryId, decision: "deny", reason: "trajectory_gate_min_successes_zero", evidenceTurnIndexes: [] };
   }
   const inWindow = request.turns.filter(
     (t) => t.index >= request.window.fromIndex && t.index <= request.window.toIndex,
   );
   const evidence = inWindow.filter(
     (t) =>
-      t.role === "tool" && t.outcome === "success" && (t.memoryIds ?? []).includes(request.memoryId),
+      t.role === "tool" && t.outcome === "success" && (t.memoryIds ?? []).includes(memoryId),
   );
   if (evidence.length < request.minSuccesses) {
     return {
+      memoryId,
       decision: "deny",
       reason: "trajectory_gate_insufficient_success_evidence",
       evidenceTurnIndexes: evidence.map((t) => t.index),
     };
   }
   return {
+    memoryId,
     decision: "allow",
     reason: "trajectory_gate_evidence_met",
     evidenceTurnIndexes: evidence.map((t) => t.index),
@@ -117,7 +122,8 @@ export interface TrajectoryEditOutcome<S> {
   /** The captured pre-edit state, when capture succeeded. */
   snapshot: S | null;
   /**
-   * Stable reason id: `trajectory_gate_<rule>`, `trajectory_gate_apply_failed`
+   * Stable reason id: `trajectory_gate_<rule>`, `trajectory_gate_target_mismatch`
+   * (the gate judged another memory), `trajectory_gate_apply_failed`
    * (snapshot restored) or `trajectory_gate_rollback_failed` (it was not: the
    * memory may be partly edited, and `snapshot` is the state to recover).
    */
@@ -130,7 +136,7 @@ export interface TrajectoryEditOutcome<S> {
 
 /**
  * Apply a gated edit with rollback. Sequencing guarantees:
- * - deny → nothing runs, no snapshot taken;
+ * - deny, or an allow for another memory → nothing runs, no snapshot taken;
  * - capture fails → nothing runs, the capture error propagates;
  * - apply fails → `restore` runs, outcome records the rollback;
  * - restore fails too → outcome carries both errors and the snapshot.
@@ -147,6 +153,9 @@ export async function applyGatedEdit<S>(
   }
   // Read once: a caller may reassign the request while a call is pending.
   const memoryId = request.memoryId;
+  if (gate.memoryId !== memoryId) {
+    return { applied: false, rolledBack: false, snapshot: null, reason: "trajectory_gate_target_mismatch" };
+  }
   const snapshot = await store.capture(memoryId);
   try {
     await apply(memoryId);
