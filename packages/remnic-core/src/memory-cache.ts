@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import type { EntityFile, MemoryFile } from "./types.js";
+import { countRelease, isHotReuseAllowed } from "./hot-cache-retention.js";
 import { clearQmdRecallCache, qmdRecallCacheSize } from "./qmd-recall-cache.js";
 
 interface CacheEntry {
@@ -118,6 +119,52 @@ export function setCachedMemories(
 }
 
 /**
+ * This process changed the file. Within one tick of the file system clock a
+ * stamp can look the same before and after, so the old one proves nothing.
+ */
+export function unvouchHotPath(baseDir: string, filePath: string | undefined): void {
+  if (filePath !== undefined) hotCacheByDir.get(baseDir)?.stats?.delete(filePath);
+}
+
+/**
+ * Keep a finished scan that a write overtook. It may lack that write, so it is
+ * stored under version 0, which no read, patch or re-key accepts as current. The
+ * next read checks every file against the snapshot and re-reads only what changed.
+ *
+ * Without this, a store that changes faster than it can be read never gets a
+ * cache entry at all, and every read starts from nothing.
+ */
+export function keepOvertakenScan(
+  baseDir: string,
+  memories: MemoryFile[],
+  currentVersion: number,
+  keyId: string,
+  ttlMs: number,
+  stats: HotCacheStatsSnapshot,
+  loadedAt = Date.now(),
+): void {
+  if (!isHotReuseAllowed(baseDir)) return;
+  const existing = hotCacheByDir.get(baseDir);
+  if (existing && !(existing.ttlMs > 0 && Date.now() - existing.loadedAt > existing.ttlMs)) {
+    const servable = existing.version === currentVersion;
+    const readLater = existing.keyId === keyId && existing.stats !== undefined && existing.loadedAt > loadedAt;
+    if (servable || readLater) return;
+  }
+  setCachedMemories(baseDir, memories, 0, keyId, ttlMs, stats, loadedAt);
+}
+
+/**
+ * A memory changed: stop serving the entry, but keep it as a reuse source like
+ * {@link keepOvertakenScan} does. An entry without a snapshot cannot be checked
+ * against disk, so it is dropped.
+ */
+function retireHotEntry(baseDir: string): void {
+  const entry = hotCacheByDir.get(baseDir);
+  if (entry?.stats && isHotReuseAllowed(baseDir)) entry.version = 0;
+  else hotCacheByDir.delete(baseDir);
+}
+
+/**
  * COS-825: the raw entry for stat validation. Returns the entry only when its
  * secure-store key identity matches AND it carries a stat snapshot; callers
  * validate the snapshot against disk and then promote via
@@ -139,11 +186,18 @@ export function getHotCacheEntry(
 /**
  * COS-825: after stat validation passes, re-key the patched entry to the
  * current corpus version and serve it — the equivalent of a fresh full read
- * without the read. Counts as a validated hit.
+ * without the read. Counts as a validated hit. `validated` is the entry the
+ * caller checked: another scan may have replaced it meanwhile, and that one was
+ * not checked.
  */
-export function promoteHotCacheVersion(baseDir: string, version: number, keyId: string): MemoryFile[] | null {
+export function promoteHotCacheVersion(
+  baseDir: string,
+  version: number,
+  keyId: string,
+  validated: { memories: ReadonlyMap<string, MemoryFile> },
+): MemoryFile[] | null {
   const entry = hotCacheByDir.get(baseDir);
-  if (!entry || entry.keyId !== keyId || version === 0) return null;
+  if (!entry || entry.memories !== validated.memories || entry.keyId !== keyId || version === 0) return null;
   entry.version = version;
   // loadedAt is deliberately NOT refreshed: the TTL is the recovery bound for
   // edits that preserve size and mtime, and resetting it here would let
@@ -541,9 +595,10 @@ export const ALL_CACHE_LAYERS: readonly MemoryCacheLayer[] = [
     name: "hot-memories",
     scope: "dir",
     evictOn: { "memory-create": true, "memory-mutate": true, "secure-key-change": true },
-    invalidateForDir: (baseDir) => void hotCacheByDir.delete(baseDir),
+    invalidateForDir: retireHotEntry,
     clearAll: () => hotCacheByDir.clear(),
-    hasEntriesFor: (baseDir) => hotCacheByDir.has(baseDir),
+    // A retired entry is never served, only checked file by file for reuse.
+    hasEntriesFor: (baseDir) => (hotCacheByDir.get(baseDir)?.version ?? 0) !== 0,
   },
   {
     name: "archive-memories",
@@ -616,6 +671,17 @@ export function invalidateAllForDir(baseDir: string): void {
   for (const layer of ALL_CACHE_LAYERS) {
     layer.invalidateForDir(baseDir);
   }
+}
+
+/**
+ * {@link invalidateAllForDir}, and also release the memories themselves instead
+ * of keeping them for reuse. For a changed encryption key, after which decrypted
+ * text must not stay in this process.
+ */
+export function forgetAllForDir(baseDir: string): void {
+  invalidateAllForDir(baseDir);
+  hotCacheByDir.delete(baseDir);
+  countRelease(baseDir);
 }
 
 /**
