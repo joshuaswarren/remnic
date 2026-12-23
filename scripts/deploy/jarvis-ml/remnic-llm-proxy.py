@@ -639,6 +639,9 @@ def pool_problems():
         if pool:
             _targets, problem = pool_targets(pool, slots)
         problems[field] = problem
+    if GENERAL_POOL_FILE:
+        # Refused for more than its own file's contents: see load_general_pool.
+        problems["general_pool"] = load_general_pool()[1]
     return problems
 
 
@@ -647,6 +650,7 @@ def warn_unusable_pools():
     routes = {
         "pool": "chat completions",
         "recall_pool": "recall-marked chat completions",
+        "general_pool": "chat completions outside the extraction and recall lanes",
         "embed_pool": "POST /v1/embeddings",
     }
     for field, problem in pool_problems().items():

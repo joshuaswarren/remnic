@@ -5,7 +5,9 @@ Every test drives the real proxy handler over loopback HTTP against local
 upstream servers. The upstream decides how to answer from the prompt text,
 because the proxy does not forward the caller's operation header.
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import tempfile
@@ -238,6 +240,21 @@ class ExtractionLaneTest(unittest.TestCase):
         self.assertEqual(self.extraction_up.hits, [], "a refused general call must not spill onto the extraction lane")
         status, body = self._post("extraction")
         self.assertEqual((status, body["choices"][0]["message"]["content"]), (200, "extraction"))
+
+    def test_general_pool_problem_is_in_health_and_the_startup_warning(self):
+        self.assertIsNone(self._health()["pool_problems"]["general_pool"])
+        self.mod.GENERAL_POOL_FILE = os.path.join(self.tmp.name, "absent.json")
+        problem = self._health()["pool_problems"]["general_pool"]
+        self.assertEqual(problem, "file unreadable or not enabled: the file GENERAL_POOL_FILE names does not exist")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.mod.warn_unusable_pools()
+        self.assertIn(
+            f"remnic-llm-proxy: chat completions outside the extraction and recall lanes will answer 503: {problem}\n",
+            stderr.getvalue())
+        # Without the dedicated lane there is no general pool to report.
+        self.mod.GENERAL_POOL_FILE = ""
+        self.assertNotIn("general_pool", self._health()["pool_problems"])
 
     def test_missing_general_pool_fails_closed(self):
         self.mod.GENERAL_POOL_FILE = os.path.join(self.tmp.name, "absent.json")
