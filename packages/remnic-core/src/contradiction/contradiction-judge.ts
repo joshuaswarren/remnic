@@ -26,6 +26,14 @@ export type ContradictionVerdict =
   | "duplicates"
   | "needs-user";
 
+/** All the judge needs from a local model client. */
+export type ContradictionJudgeClient = {
+  chatCompletion(
+    messages: Array<{ role: "user" | "assistant" | "system"; content: string }>,
+    options?: { maxTokens?: number; temperature?: number; timeoutMs?: number; operation?: string },
+  ): Promise<{ content: string } | null>;
+};
+
 export interface ContradictionJudgeInput {
   /** Memory ID of the first fact. */
   memoryIdA: string;
@@ -134,7 +142,7 @@ export function verdictCacheSize(): number {
 export async function judgeContradictionPairs(
   pairs: ContradictionJudgeInput[],
   config: PluginConfig,
-  localLlm: LocalLlmClient | null,
+  localLlm: LocalLlmClient | ContradictionJudgeClient | null,
   fallbackLlm: FallbackLlmClient | null,
   cache?: Map<string, ContradictionJudgeResult>,
 ): Promise<ContradictionJudgeBatchResult> {
@@ -236,7 +244,7 @@ export async function judgeContradictionPairs(
 // ── Internals ──────────────────────────────────────────────────────────────────
 
 async function callLlm(
-  client: LocalLlmClient | FallbackLlmClient,
+  client: LocalLlmClient | ContradictionJudgeClient | FallbackLlmClient,
   config: PluginConfig,
   userMessage: string,
 ): Promise<string> {

@@ -12,6 +12,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { DreamsPhase, RecallDisclosure, RecallPlanMode } from "./types.js";
+import type { RecallXrayAttributionMode } from "./access-recall-xray-attribution.js";
 import type { RemnicChatGptMemoryInspectorInput } from "./mcp-memory-inspector-app.js";
 import { defineOperation } from "./access-boundary.js";
 import { EngramAccessForbiddenError, rejectReservedArgumentKey } from "./access-errors.js";
@@ -167,9 +168,9 @@ defineOperation({ name: "recall_xray", description: "X-ray recall.", schema: str
     }
     if (attr !== undefined) {
       // SAFETY: forwarded verbatim — the recall surface rejects any
-      // attribution mode outside the "counterfactual-logprob" enum with an
-      // input error, matching a direct call's semantics.
-      xrayRequest.attribution = attr as "counterfactual-logprob";
+      // unknown attribution mode with an input error, matching a direct
+      // call's semantics.
+      xrayRequest.attribution = attr as RecallXrayAttributionMode;
     }
     if (attrAnswer !== undefined) {
       xrayRequest.attributionAnswer = attrAnswer;

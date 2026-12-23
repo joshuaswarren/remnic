@@ -35,7 +35,7 @@ import type { RenderedRecallMemories } from "./recall-rendered-memories.js";
 import type { RecallContextComposition } from "./recall-context-composition.js";
 import { type TagMatchMode, applyTagFilter, normalizeTags, parseTagMatch } from "./recall-tag-filter.js";
 import { type RecallXraySnapshot, estimateRecallTokens } from "./recall-xray.js";
-import { applyCounterfactualAttribution, assertRecallXrayAttributionRequest } from "./access-recall-xray-attribution.js";
+import { applyCounterfactualAttribution, assertRecallXrayAttributionRequest, recallVerdictModel, type RecallXrayAttributionMode } from "./access-recall-xray-attribution.js";
 import { lastRecallTimingsFor } from "./recall-timings.js";
 import { SecureStoreLockedError } from "./secure-store/index.js";
 import { StorageManager } from "./index.js";
@@ -960,7 +960,7 @@ export class AccessRecallSurface {
      */
     includeRecall?: boolean;
     /** Opt-in counterfactual attribution diagnostic (issue #15827): `"counterfactual-logprob"` runs n+1 leave-one-out scorer passes after capture and attaches each result's support-score drop + share. Diagnostic only, never on the hot recall path. */
-    attribution?: "counterfactual-logprob";
+    attribution?: RecallXrayAttributionMode;
     /** Optional candidate answer the counterfactual scorer grades; absent → attributed against the query. Requires `attribution`. */
     attributionAnswer?: string;
     /** Cancel the capture before it starts and propagate cancellation to recall. */
@@ -1341,8 +1341,8 @@ export class AccessRecallSurface {
     // Opt-in counterfactual attribution diagnostic (issue #15827): the
     // leave-one-out flow — resolution, reads, abort checks, scoring,
     // decoration — lives in the sibling module; runs post-capture only.
-    if (request.attribution === "counterfactual-logprob" && xrayResponse.snapshot) {
-      await applyCounterfactualAttribution({ snapshot: xrayResponse.snapshot, request, query, resolveNamespace: (ns) => this.deps.resolveNamespace(ns), defaultNamespace: this.deps.orchestrator.config.defaultNamespace, getStorage: (ns) => this.deps.orchestrator.getStorage(ns) });
+    if (request.attribution !== undefined && xrayResponse.snapshot) {
+      await applyCounterfactualAttribution({ snapshot: xrayResponse.snapshot, request, query, resolveNamespace: (ns) => this.deps.resolveNamespace(ns), defaultNamespace: this.deps.orchestrator.config.defaultNamespace, getStorage: (ns) => this.deps.orchestrator.getStorage(ns), model: recallVerdictModel(this.deps.orchestrator.fastLlmForRerank, this.deps.orchestrator.config) });
     }
 
     if (
