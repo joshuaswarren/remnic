@@ -73,7 +73,11 @@ test("HTTP cold recall cancels a stalled QMD, serves scoped lexical results and 
   assert.equal(result.results[0]?.scope, orchestrator.config.defaultNamespace);
   assert.equal(result.fallbackUsed, true);
   assert.ok(result.sourcesUsed.includes("local_lexical"));
-  assert.ok(elapsed < 150, `cold recall took ${elapsed} ms`);
+  // The bound proves the stall was cancelled, not the host's speed: a recall
+  // that waited out the stalled QMD would blow the 1000 ms client timeout
+  // long before the 4000 ms deadline. Healthy hosts land under 150 ms; a
+  // loaded CI host has measured 213-320 ms with a correct result.
+  assert.ok(elapsed < 1000, `cold recall took ${elapsed} ms`);
   const repeat = await recall("Citrine launch port");
   assert.equal(repeat.cache, "hit");
   assert.deepEqual(repeat.result.memoryIds, [id]);
@@ -97,7 +101,10 @@ test("HTTP recall can serve a cached hybrid hit with no lexical overlap when QMD
   assert.equal(stale.cache, "miss");
   assert.deepEqual(stale.result.memoryIds, [id]);
   assert.ok(stale.result.sourcesUsed.includes("qmd_cache"));
-  assert.ok(stale.elapsed < 500, `cached hybrid fallback took ${stale.elapsed} ms`);
+  // Same contract as the cold-recall bound above: the stall is infinite, so a
+  // stale-cache serve that triggered a fresh search would hit the client
+  // timeout. Loaded hosts have measured ~560 ms on a correct serve.
+  assert.ok(stale.elapsed < 1000, `cached hybrid fallback took ${stale.elapsed} ms`);
 });
 
 test("a stale hybrid entry cannot hide a current local match when QMD stalls", async (t) => {
@@ -147,7 +154,10 @@ test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock 
     const locked = await recall("Citrine port");
     assert.deepEqual(locked.result.memoryIds, [id]);
     assert.ok(locked.result.sourcesUsed.includes("local_lexical"));
-    assert.ok(locked.elapsed < 150, `busy recall took ${locked.elapsed} ms`);
+    // The bound proves the busy projection lock did not block the recall: a
+    // regression that waited on the lock would blow the 1000 ms client
+    // timeout. Healthy hosts land under 150 ms; loaded hosts run slower.
+    assert.ok(locked.elapsed < 1000, `busy recall took ${locked.elapsed} ms`);
     const privateMatch = await recall("Magnolia headset");
     assert.equal(privateMatch.result.count, 0);
     assert.doesNotMatch(privateMatch.result.context, /Magnolia/);
