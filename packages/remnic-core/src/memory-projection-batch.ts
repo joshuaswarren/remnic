@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import path from "node:path";
 import { throwIfAborted } from "./abort-error.js";
+import { isRecord } from "./store-contract.js";
 import { TimeSlice } from "./time-slice.js";
 import type { MemoryProjectionCurrentState } from "./types.js";
 import {
@@ -61,13 +62,14 @@ function* readStateChunks(
         WHERE memory_id IN (SELECT value FROM json_each(?))
       `,
     );
-    const resolvePath = createProjectedPathResolver(memoryDir);
     const states = new Map<string, MemoryProjectionCurrentState>();
     const ids = [...memoryIds];
     for (let start = 0; start < ids.length; start += STATE_CHUNK_IDS) {
       if (start > 0) yield;
+      // One resolver per chunk: a folder replaced during a pause is resolved again.
+      const resolvePath = createProjectedPathResolver(memoryDir);
       for (const row of select.iterate(JSON.stringify(ids.slice(start, start + STATE_CHUNK_IDS)))) {
-        const state = parseCurrentRow(memoryDir, row as Record<string, unknown>, resolvePath);
+        const state = parseCurrentRow(memoryDir, isRecord(row) ? row : undefined, resolvePath);
         if (state) states.set(state.memoryId, state);
       }
     }
@@ -116,7 +118,7 @@ export async function readProjectedMemoryStatesInSlices(
   memoryIds: Iterable<string>,
   abortSignal?: AbortSignal,
 ): Promise<ProjectedMemoryStateBatch | null> {
-  const slice = new TimeSlice();
+  const slice = new TimeSlice(abortSignal);
   const chunks = readStateChunks(memoryDir, memoryIds);
   try {
     let step = chunks.next();
@@ -173,7 +175,10 @@ function projectionCensusSignature(dbPath: string): { signature: string; settled
  * before the commit is visible through the WAL-index, so no file stamp is a commit
  * token and a cached census could be stale. They re-read on every call instead.
  *
- * The scan runs in short slices, so requests are served while it runs.
+ * The scan runs in short slices, so requests are served while it runs. A row
+ * written during a pause may be missing. That is safe: the caller then reads that
+ * file itself instead of skipping it. A rebuilt projection is a new file, and this
+ * scan keeps reading the one it opened.
  *
  * The returned set is shared memo state: callers must only read it.
  */
@@ -196,12 +201,12 @@ export async function readProjectedMemoryPaths(memoryDir: string, abortSignal?: 
   try {
     const paths = new Set<string>();
     const base = path.resolve(memoryDir) + path.sep;
-    const page = db.prepare("SELECT rowid AS position, path_rel FROM memory_current WHERE rowid > ? ORDER BY rowid LIMIT ?");
-    const slice = new TimeSlice();
+    const page = db.prepare("SELECT rowid AS position, CAST(path_rel AS TEXT) AS relative FROM memory_current WHERE rowid > ? ORDER BY rowid LIMIT ?");
+    const slice = new TimeSlice(abortSignal);
     for (let after = Number.MIN_SAFE_INTEGER; ; ) {
-      const rows = page.all(after, PROJECTED_PATH_PAGE_ROWS) as Array<{ position: number; path_rel: unknown }>;
-      for (const { path_rel: relative } of rows) {
-        if (typeof relative !== "string") continue;
+      // SAFETY: rowid is an integer, and `path_rel` is NOT NULL and cast to text.
+      const rows = page.all(after, PROJECTED_PATH_PAGE_ROWS) as Array<{ position: number; relative: string }>;
+      for (const { relative } of rows) {
         paths.add(PLAIN_RELATIVE_PATH.test(relative) ? base + relative : path.resolve(memoryDir, relative));
       }
       const last = rows.at(-1);

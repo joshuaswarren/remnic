@@ -18,6 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { recordAbstractionNode } from "../../packages/remnic-core/src/abstraction-nodes.js";
 import {
   clearHarmonicGraphCache,
+  readProjectedHarmonicGraph,
   searchHarmonicRetrieval,
   settleHarmonicGraphBuilds,
 } from "../../packages/remnic-core/src/harmonic-retrieval.js";
@@ -74,14 +75,15 @@ async function buildStore(memoryDir: string): Promise<void> {
       return writeFile(path.join(nodesRoot, day(i), `node-${i}.json`), JSON.stringify(record));
     }));
   }
-  const anchorsRoot = path.join(path.dirname(nodesRoot), "anchors", "topic");
+  const anchorsRoot = path.join(path.dirname(nodesRoot), "anchors", "entity");
   await mkdir(anchorsRoot, { recursive: true });
   for (let start = 0; start < ANCHORS; start += 256) {
     await Promise.all(Array.from({ length: Math.min(256, ANCHORS - start) }, (_, k) => {
       const i = start + k, ref = random(NODES), value = text(3);
       const record = {
-        schemaVersion: 1, anchorId: `anchor-${i}`, anchorType: "topic", anchorValue: value, normalizedCue: value,
+        schemaVersion: 1, anchorId: `anchor-${i}`, anchorType: "entity", anchorValue: value, normalizedCue: value,
         recordedAt: `${day(i)}T00:00:00.000Z`, sessionKey: "bench", nodeRefs: [`node-${ref}`], tags: nodeTags[ref]?.slice(0, 2),
+        sourceMemoryIdsByNodeRef: { [`node-${ref}`]: [`fact-bench-${(ref * 2) % SOURCES}`] },
       };
       return writeFile(path.join(anchorsRoot, `anchor-${i}.json`), JSON.stringify(record));
     }));
@@ -89,6 +91,7 @@ async function buildStore(memoryDir: string): Promise<void> {
   await rebuildMemoryProjection({ memoryDir, dryRun: false });
   // Rows for memories no node points at: they cost the path list, not the lookups.
   const db = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+  // SAFETY: every table_info row has a text `name` column.
   const columns = (db.prepare("PRAGMA table_info(memory_current)").all() as Array<{ name: string }>).map((column) => column.name);
   const copied = columns.map((name) =>
     name === "memory_id" ? "'pad-' || n.value" : name === "path_rel" ? "'facts/' || substr(c.path_rel, 7, 10) || '/pad-' || n.value || '.md'" : `c.${name}`);
@@ -101,6 +104,11 @@ async function buildStore(memoryDir: string): Promise<void> {
 const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-harmonic-bench-"));
 try {
   await buildStore(memoryDir);
+  // Invalid records are skipped without an error, so an unchecked store could measure an empty graph.
+  const graph = await readProjectedHarmonicGraph({ memoryDir, anchorsEnabled: true });
+  if (graph.nodes.length !== NODES || graph.anchors.length !== ANCHORS) {
+    throw new Error(`the graph has ${graph.nodes.length} of ${NODES} nodes and ${graph.anchors.length} of ${ANCHORS} anchors`);
+  }
   clearHarmonicGraphCache();
   const queries = Array.from({ length: rounds }, () => text(12));
   const search = (query: string) => searchHarmonicRetrieval({
@@ -111,6 +119,7 @@ try {
   const coldMs = Math.round(performance.now() - coldStart);
 
   const hash = createHash("sha256");
+  let anchorMatches = 0;
   const blocks: number[] = [], worst: number[] = [], stale: number[] = [], fresh: number[] = [], rebuilds: number[] = [];
   let last = performance.now();
   const timer = setInterval(() => {
@@ -134,6 +143,7 @@ try {
     await sleep(20);
     worst.push(Math.max(...blocks));
     hash.update(JSON.stringify(results));
+    anchorMatches += results.reduce((sum, result) => sum + result.matchedAnchors.length, 0);
   }
   clearInterval(timer);
   console.log(JSON.stringify({
@@ -142,7 +152,7 @@ try {
     recallWhileRebuildingMs: { p50: percentile(stale, 0.5), max: percentile(stale, 1) },
     recallAfterRebuildMs: { p50: percentile(fresh, 0.5), max: percentile(fresh, 1) },
     rebuildMs: percentile(rebuilds, 0.5), rssMb: Math.round(process.memoryUsage().rss / 1e6),
-    answers: hash.digest("hex").slice(0, 16),
+    anchorMatches, answers: hash.digest("hex").slice(0, 16),
   }));
 } finally {
   await rm(memoryDir, { recursive: true, force: true });

@@ -36,9 +36,9 @@ export function resolveProjectedMemoryPath(
 
 /**
  * `resolveProjectedMemoryPath` for many rows of one projection: the memory dir and
- * each folder are resolved once, not once per row. The answers are the same as long
- * as no folder is replaced while the batch runs, so a caller that opens the file
- * must still check its real path then, as `readHarmonicSourceMemory` does.
+ * each folder are resolved once, not once per row. Use one resolver only within
+ * synchronous work and drop it before any pause: it does not notice a folder that is
+ * replaced after it was resolved.
  */
 export function createProjectedPathResolver(memoryDir: string): (pathRel: string) => string | null {
   const root = resolveMemoryDirRoot(memoryDir);

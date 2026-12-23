@@ -582,7 +582,7 @@ async function buildExpiringHarmonicGraph(options: {
     : new Map();
   const nowMs = options.nowMs ?? Date.now();
   // The projection is CPU work over every node, source and anchor: other requests run between slices.
-  const slice = new TimeSlice();
+  const slice = new TimeSlice(options.abortSignal);
   // With temporalExpiredInInjection the validity filter is off, so no `invalid_at` can age the graph.
   const validUntilMs = options.temporalExpiredInInjection === true
     ? Number.POSITIVE_INFINITY
@@ -696,14 +696,15 @@ async function buildUnexpiredHarmonicGraph(
       temporalExpiredInInjection: options.temporalExpiredInInjection,
       abortSignal,
     });
-    const slice = new TimeSlice();
+    const slice = new TimeSlice(abortSignal);
     for (const item of [...built.nodes, ...built.anchors]) {
       if (slice.due()) await slice.pause();
       deepFreeze(item);
     }
-    const graph = { nodes: Object.freeze(built.nodes) as AbstractionNode[], anchors: Object.freeze(built.anchors) as CueAnchor[] };
+    // Every item is frozen already, so only the two arrays are left.
+    const graph = { nodes: deepFreeze(built.nodes), anchors: deepFreeze(built.anchors) };
     // Indexed here, behind the callers, so the first recall on the new graph does not pay for it.
-    await harmonicSearchIndex(graph, previous);
+    await harmonicSearchIndex(graph, previous, abortSignal);
     if (Date.now() < built.validUntilMs) return { graph, validUntilMs: built.validUntilMs };
   }
 }
@@ -981,7 +982,8 @@ export async function searchHarmonicRetrieval(options: {
       options.waitBudgetMs === undefined ? HARMONIC_GRAPH_WAIT_BUDGET_MS : options.waitBudgetMs,
   });
   const { nodes: eligibleNodes, anchors } = graph;
-  const searchIndex = await harmonicSearchIndex(graph);
+  // A cached graph is shared with other recalls, so one caller's signal must not cancel its index.
+  const searchIndex = await harmonicSearchIndex(graph, undefined, options.useGraphCache === true ? undefined : options.abortSignal);
   throwIfAborted(options.abortSignal, "harmonic retrieval aborted");
   const candidates = new Map<string, HarmonicCandidate>();
 

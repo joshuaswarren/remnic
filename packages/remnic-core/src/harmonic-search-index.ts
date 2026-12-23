@@ -55,9 +55,10 @@ function addPostings(postings: Map<string, number[]>, position: number, fields: 
 async function buildHarmonicSearchIndex(
   graph: IndexableHarmonicGraph,
   known: ReadonlyMap<string, ReadonlySet<string>> | undefined,
+  abortSignal: AbortSignal | undefined,
 ): Promise<HarmonicSearchIndex> {
   harmonicSearchIndexStats.builds += 1;
-  const slice = new TimeSlice();
+  const slice = new TimeSlice(abortSignal);
   const tokenSets = new Map<string, ReadonlySet<string>>();
   const tokensOf = (text: string): ReadonlySet<string> => {
     let tokens = tokenSets.get(text);
@@ -106,28 +107,31 @@ async function buildHarmonicSearchIndex(
   return { nodesById, nodeTokens, anchorTokens, nodePostings, anchorPostings, tokenSets };
 }
 
-/** Keyed on the graph object: a graph never changes once it is built, so neither does its index. */
-const indexes = new WeakMap<IndexableHarmonicGraph, { building: Promise<HarmonicSearchIndex>; built?: HarmonicSearchIndex }>();
+/** Both keyed on the graph object: a graph never changes once it is built, so neither does its index. */
+const running = new WeakMap<IndexableHarmonicGraph, Promise<HarmonicSearchIndex>>();
+const finished = new WeakMap<IndexableHarmonicGraph, HarmonicSearchIndex>();
 
 /**
  * The scoring index of `graph`, built once and in short slices. `previous` is the
- * graph this one replaces: text that both share keeps its tokens.
+ * graph this one replaces: text that both share keeps its tokens. Pass `abortSignal`
+ * only when nobody else can wait for this graph's index: it cancels the shared build.
  */
 export function harmonicSearchIndex(
   graph: IndexableHarmonicGraph,
   previous?: IndexableHarmonicGraph,
+  abortSignal?: AbortSignal,
 ): Promise<HarmonicSearchIndex> {
-  const cached = indexes.get(graph);
-  if (cached) return cached.building;
-  const known = previous === undefined ? undefined : indexes.get(previous)?.built?.tokenSets;
-  const entry: { building: Promise<HarmonicSearchIndex>; built?: HarmonicSearchIndex } = {
-    building: buildHarmonicSearchIndex(graph, known).then((built) => {
-      entry.built = built;
-      return built;
-    }),
-  };
-  indexes.set(graph, entry);
-  return entry.building;
+  const shared = running.get(graph);
+  if (shared) return shared;
+  const known = previous === undefined ? undefined : finished.get(previous)?.tokenSets;
+  const building = buildHarmonicSearchIndex(graph, known, abortSignal).then((index) => {
+    finished.set(graph, index);
+    return index;
+  });
+  running.set(graph, building);
+  // A failed build is not remembered: the next search on this graph tries again.
+  building.catch(() => running.delete(graph));
+  return building;
 }
 
 /** Ascending positions whose fields share at least one token with the query. All others score zero. */

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, utimes } from "node:fs/promises";
+import { renameSync, symlinkSync } from "node:fs";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -189,6 +190,7 @@ test("large projection reads let other work run in between and still return ever
   const source = await storage.writeMemory("fact", "slice source payload", { source: "test" });
   await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
   const db = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+  // SAFETY: every table_info row has a text `name` column.
   const columns = (db.prepare("PRAGMA table_info(memory_current)").all() as Array<{ name: string }>).map((column) => column.name);
   const values = columns.map((name) =>
     name === "memory_id" ? "'row-' || n.value" : name === "path_rel" ? "'facts/2026-01-01/row-' || n.value || '.md'" : `c.${name}`);
@@ -205,6 +207,10 @@ test("large projection reads let other work run in between and still return ever
     turns += 1;
     if (counting) setImmediate(count);
   };
+  // Also after a failed assertion, or the worker would never exit.
+  t.after(() => {
+    counting = false;
+  });
   setImmediate(count);
 
   const ids = [source.id, "missing", ...Array.from({ length: 5000 }, (_, i) => `row-${i + 1}`)];
@@ -223,6 +229,42 @@ test("large projection reads let other work run in between and still return ever
   const controller = new AbortController();
   controller.abort();
   await assert.rejects(readProjectedMemoryStatesInSlices(memoryDir, ids, controller.signal), { name: "AbortError" });
+});
+
+test("a folder swapped for a link to the outside during a pause is not trusted afterwards", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "remnic-projection-swap-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const memoryDir = path.join(base, "memory");
+  const storage = new StorageManager(memoryDir);
+  await storage.ensureDirectories();
+  const source = await storage.writeMemory("fact", "swap source payload", { source: "test" });
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  const day = path.join(memoryDir, "facts", "2026-01-01");
+  await mkdir(day, { recursive: true });
+  await mkdir(path.join(base, "outside"));
+  const db = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+  // SAFETY: every table_info row has a text `name` column.
+  const columns = (db.prepare("PRAGMA table_info(memory_current)").all() as Array<{ name: string }>).map((column) => column.name);
+  const values = columns.map((name) => (name === "memory_id" ? "?" : name === "path_rel" ? "?" : name));
+  const copy = db.prepare(`INSERT INTO memory_current (${columns.join(", ")}) SELECT ${values.join(", ")} FROM memory_current WHERE memory_id = ?`);
+  for (const id of ["early", "late"]) {
+    copy.run(...(columns.indexOf("memory_id") < columns.indexOf("path_rel") ? [id, `facts/2026-01-01/${id}.md`] : [`facts/2026-01-01/${id}.md`, id]), source.id);
+    await writeFile(path.join(day, `${id}.md`), "x");
+    await writeFile(path.join(base, "outside", `${id}.md`), "x");
+  }
+  db.close();
+
+  let clock = 0;
+  t.mock.method(performance, "now", () => (clock += 10));
+  // The first chunk ends with `early`; the swap happens in the pause before `late`.
+  const ids = [...Array.from({ length: 499 }, (_, i) => `absent-${i}`), "early", "late"];
+  setImmediate(() => {
+    renameSync(day, `${day}-moved`);
+    symlinkSync(path.join(base, "outside"), day);
+  });
+  const batch = await readProjectedMemoryStatesInSlices(memoryDir, ids);
+  assert.equal(batch?.states.has("early"), true);
+  assert.equal(batch?.states.has("late"), false, "the swapped folder leads outside the memory dir");
 });
 
 test("the path list resolves unusual relative paths like path.resolve", async (t) => {
