@@ -1,4 +1,5 @@
 import { stat } from "node:fs/promises";
+import { isScanForgotten } from "../hot-cache-retention.js";
 import {
   getCachedMemories,
   getHotCacheEntry,
@@ -53,6 +54,7 @@ export async function publishCorpusAfterScan(
 ): Promise<void> {
   hotCacheReadStats.fullScans++;
   if (!host.isHotCacheEnabled() || host.hotCacheKeyId() !== keyId) return;
+  if (snapshot && isScanForgotten(host.dir, snapshot)) return;
   const currentVersion = host.getMemoryCorpusVersion();
   if (currentVersion !== version) {
     if (snapshot) {
@@ -193,6 +195,6 @@ export async function serveHotMemoriesValidated(host: HotCacheHost, abortSignal?
     }
   }
   if (host.getMemoryCorpusVersion() !== versionAtStart) return null;
-  return promoteHotCacheVersion(host.dir, versionAtStart, keyId);
+  return promoteHotCacheVersion(host.dir, versionAtStart, keyId, entry);
 }
 

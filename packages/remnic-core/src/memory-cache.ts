@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import type { EntityFile, MemoryFile } from "./types.js";
+import { countRelease, isHotReuseAllowed } from "./hot-cache-retention.js";
 import { clearQmdRecallCache, qmdRecallCacheSize } from "./qmd-recall-cache.js";
 
 interface CacheEntry {
@@ -118,6 +119,14 @@ export function setCachedMemories(
 }
 
 /**
+ * This process changed the file. Within one tick of the file system clock a
+ * stamp can look the same before and after, so the old one proves nothing.
+ */
+export function unvouchHotPath(baseDir: string, filePath: string | undefined): void {
+  if (filePath !== undefined) hotCacheByDir.get(baseDir)?.stats?.delete(filePath);
+}
+
+/**
  * Keep a finished scan that a write overtook. It may lack that write, so it is
  * stored under version 0, which no read, patch or re-key accepts as current. The
  * next read checks every file against the snapshot and re-reads only what changed.
@@ -134,6 +143,7 @@ export function keepOvertakenScan(
   stats: HotCacheStatsSnapshot,
   loadedAt = Date.now(),
 ): void {
+  if (!isHotReuseAllowed(baseDir)) return;
   const existing = hotCacheByDir.get(baseDir);
   if (existing && !(existing.ttlMs > 0 && Date.now() - existing.loadedAt > existing.ttlMs)) {
     const servable = existing.version === currentVersion;
@@ -150,7 +160,7 @@ export function keepOvertakenScan(
  */
 function retireHotEntry(baseDir: string): void {
   const entry = hotCacheByDir.get(baseDir);
-  if (entry?.stats) entry.version = 0;
+  if (entry?.stats && isHotReuseAllowed(baseDir)) entry.version = 0;
   else hotCacheByDir.delete(baseDir);
 }
 
@@ -176,11 +186,18 @@ export function getHotCacheEntry(
 /**
  * COS-825: after stat validation passes, re-key the patched entry to the
  * current corpus version and serve it — the equivalent of a fresh full read
- * without the read. Counts as a validated hit.
+ * without the read. Counts as a validated hit. `validated` is the entry the
+ * caller checked: another scan may have replaced it meanwhile, and that one was
+ * not checked.
  */
-export function promoteHotCacheVersion(baseDir: string, version: number, keyId: string): MemoryFile[] | null {
+export function promoteHotCacheVersion(
+  baseDir: string,
+  version: number,
+  keyId: string,
+  validated: { memories: ReadonlyMap<string, MemoryFile> },
+): MemoryFile[] | null {
   const entry = hotCacheByDir.get(baseDir);
-  if (!entry || entry.keyId !== keyId || version === 0) return null;
+  if (!entry || entry.memories !== validated.memories || entry.keyId !== keyId || version === 0) return null;
   entry.version = version;
   // loadedAt is deliberately NOT refreshed: the TTL is the recovery bound for
   // edits that preserve size and mtime, and resetting it here would let
@@ -664,6 +681,7 @@ export function invalidateAllForDir(baseDir: string): void {
 export function forgetAllForDir(baseDir: string): void {
   invalidateAllForDir(baseDir);
   hotCacheByDir.delete(baseDir);
+  countRelease(baseDir);
 }
 
 /**

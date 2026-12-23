@@ -4,13 +4,13 @@
  * every read from nothing.
  */
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import { purgeMemories } from "./maintenance/purge.js";
-import { clearMemoryCache, getCachedMemories, getHotCacheEntry, setCachedMemories } from "./memory-cache.js";
+import { clearMemoryCache, forgetAllForDir, getCachedMemories, getHotCacheEntry, setCachedMemories } from "./memory-cache.js";
 import { bumpMemoryCorpusVersionForDir } from "./memory-corpus-version.js";
 import { NoopSearchBackend } from "./search/noop-backend.js";
 import { type HotCacheHost, publishCorpusAfterScan } from "./storage/hot-cache-validation.js";
@@ -147,13 +147,80 @@ test("a memory that changed status or was removed is not served from the kept re
     const first = await storage.readAllMemories();
     const alpha = byName(first, "alpha").frontmatter.id;
     assert.equal(await storage.updateMemoryFrontmatter(alpha, { status: "superseded" }), true);
-    assert.equal(byName(await storage.readAllMemories(), "alpha").frontmatter.status, "superseded");
+    const second = await storage.readAllMemories();
+    assert.equal(byName(second, "alpha").frontmatter.status, "superseded");
+    assert.strictEqual(byName(second, "charlie"), byName(first, "charlie"), "charlie was parsed again");
 
     assert.ok(await storage.deleteMemoryForMaintenance(byName(await storage.readAllMemories(), "bravo")));
     assert.deepEqual(names(await storage.readAllMemories()), ["alpha", "charlie"]);
   });
 });
 
+test("a late, older read does not become current in place of the one that was checked", async () => {
+  await withStore(async (storage) => {
+    const fresh = await storage.readAllMemories();
+    const keyId = storage.hotCacheKeyId();
+    const entry = getHotCacheEntry(storage.dir, keyId);
+    assert.ok(entry);
+    const alpha = byName(fresh, "alpha");
+    // The older read saw alpha before its last edit.
+    const older = fresh.map((memory) => (memory === alpha ? { ...memory, content: "stale overtaken fact" } : memory));
+    const olderStats = new Map(entry.stats).set(alpha.path, { mtimeMs: 1, size: 1 });
+    const version = storage.getMemoryCorpusVersion();
+    bumpMemoryCorpusVersionForDir(storage.dir);
+
+    // It finishes while the newer entry is being checked against disk.
+    const served = await readWhile(storage, () => publishCorpusAfterScan(storage, older, version - 1, keyId, olderStats));
+    assert.deepEqual(names(served), ["alpha", "bravo", "charlie"]);
+    assert.deepEqual(names(await storage.readAllMemories()), ["alpha", "bravo", "charlie"]);
+  });
+});
+
+test("a status change is seen even if size and modification time stay the same", async () => {
+  await withStore(async (storage) => {
+    const alpha = byName(await storage.readAllMemories(), "alpha");
+    assert.equal(await storage.updateMemoryFrontmatter(alpha.frontmatter.id, { status: "rejected" }), true);
+    const pinned = new Date(Math.floor(Date.now() / 1000) * 1000);
+    await utimes(alpha.path, pinned, pinned);
+    bumpMemoryCorpusVersionForDir(storage.dir);
+    assert.equal(byName(await storage.readAllMemories(), "alpha").frontmatter.status, "rejected");
+
+    const before = await stat(alpha.path);
+    assert.equal(await storage.updateMemoryFrontmatter(alpha.frontmatter.id, { status: "archived" }), true);
+    await utimes(alpha.path, pinned, pinned);
+    const after = await stat(alpha.path);
+    assert.deepEqual([after.size, after.mtimeMs], [before.size, before.mtimeMs], "the test needs identical stamps");
+    assert.equal(byName(await storage.readAllMemories(), "alpha").frontmatter.status, "archived");
+  });
+});
+
+test("with scoped invalidation off, nothing is kept for reuse", async () => {
+  await withStore(async (storage) => {
+    StorageManager.setScopedCacheInvalidationDefault(storage.dir, false);
+    try {
+      const keyId = storage.hotCacheKeyId();
+      const alpha = byName(await storage.readAllMemories(), "alpha").frontmatter.id;
+      await storage.updateMemoryFrontmatter(alpha, { status: "superseded" });
+      assert.equal(getHotCacheEntry(storage.dir, keyId), null, "kept after a status change");
+      await readWhile(storage, async () => bumpMemoryCorpusVersionForDir(storage.dir));
+      assert.equal(getHotCacheEntry(storage.dir, keyId), null, "kept after an overtaken read");
+    } finally {
+      StorageManager.setScopedCacheInvalidationDefault(storage.dir, true);
+    }
+  });
+});
+
+test("a read that was running when the memories were released does not bring them back", async () => {
+  await withStore(async (storage) => {
+    await readWhile(storage, async () => {
+      forgetAllForDir(storage.dir);
+      bumpMemoryCorpusVersionForDir(storage.dir);
+    });
+    assert.equal(getHotCacheEntry(storage.dir, storage.hotCacheKeyId()), null);
+    await storage.readAllMemories();
+    assert.equal(getHotCacheEntry(storage.dir, storage.hotCacheKeyId())?.memories.size, 3, "later reads are kept again");
+  });
+});
 test("a changed key and a purge release the memories instead of keeping them", async () => {
   await withStore(async (storage) => {
     await storage.readAllMemories();
