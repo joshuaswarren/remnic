@@ -1,16 +1,17 @@
 /**
  * Provider-dispatched recall rerank (issue #3867).
  *
- * Both `rerankProvider` values share one pipeline: the same `(namespace,
- * path)` candidate ids, the same candidate cap, timeout, and cache — only
- * the ranker differs ("local" LLM prompt vs "cloud" `/v1/rerank`
- * cross-encoder). Centralizing the dispatch keeps the hot-tier
- * (recall-internal) and cold-tier (recall-search-pipeline) call sites
+ * Every `rerankProvider` value shares one pipeline: the same `(namespace,
+ * path)` candidate ids and the same candidate cap. The ranker differs: "local"
+ * is an LLM prompt, "cloud" a `/v1/rerank` cross-encoder, and "lexical" runs in
+ * process, so it needs no timeout or cache. Centralizing the dispatch keeps the
+ * hot-tier (recall-internal) and cold-tier (recall-search-pipeline) call sites
  * identical — fallback parity — and the whole stage is fail-open: a null
  * ranked list returns `results` untouched.
  */
 import { rerankLocalOrNoop, reorderByRankedKeys, type RerankCache } from "./rerank.js";
 import { rerankCloudOrNoop } from "./rerank-cloud.js";
+import { rerankLexical } from "./rerank-lexical.js";
 import type { PluginConfig, QmdSearchResult } from "./types.js";
 
 /** Structural match for `rerankLocalOrNoop`'s `local` client and the deps' `fastLlmForRerank`. */
@@ -48,7 +49,7 @@ export async function applyRecallRerankProvider(
   opts: RecallRerankProviderOptions,
 ): Promise<QmdSearchResult[]> {
   const { provider } = opts;
-  if (provider !== "local" && provider !== "cloud") return opts.results;
+  if (provider !== "local" && provider !== "cloud" && provider !== "lexical") return opts.results;
 
   // (namespace, path) id so cross-namespace same-path hits don't collapse;
   // LLM-safe + cache-stable (#2020).
@@ -66,16 +67,20 @@ export async function applyRecallRerankProvider(
     cacheEnabled: opts.cacheEnabled,
     cacheTtlMs: opts.cacheTtlMs,
   };
-  const ranked =
-    provider === "local"
-      ? await rerankLocalOrNoop({ ...shared, local: opts.local })
-      : await rerankCloudOrNoop({
-          ...shared,
-          url: opts.cloudUrl,
-          model: opts.cloudModel,
-          apiKeyEnv: opts.cloudApiKeyEnv,
-          signal: opts.signal,
-        });
+  let ranked: string[] | null;
+  if (provider === "lexical") {
+    ranked = rerankLexical(shared.query, shared.candidates);
+  } else if (provider === "local") {
+    ranked = await rerankLocalOrNoop({ ...shared, local: opts.local });
+  } else {
+    ranked = await rerankCloudOrNoop({
+      ...shared,
+      url: opts.cloudUrl,
+      model: opts.cloudModel,
+      apiKeyEnv: opts.cloudApiKeyEnv,
+      signal: opts.signal,
+    });
+  }
   if (ranked && ranked.length > 0) {
     const reordered = reorderByRankedKeys(opts.results, ranked, rerankId);
     // Carry the ranking into effectiveScore: downstream MMR and claim-dedup

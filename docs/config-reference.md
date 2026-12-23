@@ -1128,7 +1128,7 @@ See [advanced-retrieval.md](advanced-retrieval.md) for guidance.
 | `queryExpansionMaxQueries` | `4` | Max expanded queries including original |
 | `queryExpansionMinTokenLen` | `3` | Minimum token length for expansion |
 | `rerankEnabled` | `false` | LLM reranking pass over QMD/embedding results |
-| `rerankProvider` | `local` | `local` uses the local LLM; `cloud` calls the `/v1/rerank` endpoint at `rerankCloudUrl` (issue #3867) |
+| `rerankProvider` | `local` | `local` uses the local LLM; `cloud` calls the `/v1/rerank` endpoint at `rerankCloudUrl` (issue #3867); `lexical` reorders in process, with no model or network call |
 | `rerankCloudUrl` | `(none)` | URL of a TEI/Jina/Cohere-compatible `/v1/rerank` cross-encoder endpoint; unset means `cloud` rerank is a fail-open no-op |
 | `rerankCloudModel` | `(none)` | Optional model name sent as `model` in the rerank request body |
 | `rerankCloudApiKeyEnv` | `(none)` | Env var NAME holding the bearer token for the cloud rerank endpoint (never the token itself) |

@@ -862,8 +862,8 @@ export interface PluginConfig
   /** Minimum token length to consider for query expansion. */
   queryExpansionMinTokenLen: number;
   rerankEnabled: boolean;
-  /** Rerank provider. "local" uses Local LLM only; "cloud" calls a `/v1/rerank`-compatible cross-encoder endpoint. */
-  rerankProvider: "local" | "cloud";
+  /** Rerank provider. "local" uses Local LLM only; "cloud" calls a `/v1/rerank`-compatible cross-encoder endpoint. "lexical" runs in process. */
+  rerankProvider: "local" | "cloud" | "lexical";
   rerankMaxCandidates: number;
   rerankTimeoutMs: number;
   rerankCacheEnabled: boolean;
