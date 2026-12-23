@@ -159,6 +159,8 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
   candidates: readonly T[],
   options: ClaimDedupOptions = {},
 ): ClaimDedupResult<T> {
+  const limit = options.limit ?? Number.POSITIVE_INFINITY;
+  if (limit <= 0) return { results: [], collapsedCount: 0, groupSizes: new Map() };
   if (!Array.isArray(candidates) || candidates.length <= 1) {
     const groupSizes = new Map<string, number>();
     if (candidates.length === 1) {
@@ -176,7 +178,6 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
       ? Math.max(0.5, Math.min(1, options.similarityThreshold))
       : DEFAULT_CLAIM_DEDUP_THRESHOLD;
   const preserveTransitions = options.preserveTransitions === true;
-  const limit = options.limit ?? Number.POSITIVE_INFINITY;
 
   interface ClaimGroup {
     representative: T;

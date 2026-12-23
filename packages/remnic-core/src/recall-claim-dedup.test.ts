@@ -53,6 +53,14 @@ test("a limited pass returns exactly the first claims of the full pass", () => {
   assert.ok(collapsed > 1000, "the pools must contain duplicates, or the test proves nothing");
 });
 
+test("a limit of zero returns no claims, whatever the pool size", () => {
+  const candidates = pool(1, 5);
+  for (const size of [0, 1, 5]) {
+    assert.deepEqual(deduplicateRecallCandidatesByClaim(candidates.slice(0, size), { limit: 0 }).results, []);
+  }
+  assert.equal(deduplicateRecallCandidatesByClaim(candidates.slice(0, 1), { limit: 1 }).results.length, 1);
+});
+
 test("a limited pass does not read the text of candidates that cannot change the result", () => {
   let textsRead = 0;
   const candidates = Array.from({ length: 50_000 }, (_, index) => ({
