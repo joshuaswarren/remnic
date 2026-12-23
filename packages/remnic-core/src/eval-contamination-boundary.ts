@@ -70,8 +70,8 @@ export function isContaminatedNamespace(namespace: string, config: EvalBoundaryC
 /**
  * Filter recall namespaces through the eval-contamination boundary.
  * Deterministic: same input, same decision. Eval-harness requests skip the
- * filter only for the namespaces their registrations name — a harness never
- * gains access to other principals' eval fixtures.
+ * filter only for exactly registered namespaces. A family prefix excludes
+ * namespaces but never grants a harness access to them.
  */
 export function applyEvalBoundary(
   request: RecallNamespaceRequest,
@@ -87,19 +87,7 @@ export function applyEvalBoundary(
       allowed.push(namespace);
       continue;
     }
-    if (request.isEvalHarnessRequest) {
-      const owns = config.evalNamespaces.some((reg) => reg.namespace === namespace);
-      if (owns) {
-        allowed.push(namespace);
-        continue;
-      }
-      // A harness request for an unregistered namespace falls through to
-      // the normal rules (an eval_* id is still its own ground truth).
-      if (isContaminatedNamespace(namespace, config)) {
-        // Its own prefix-family namespace: allow (it asked for its own).
-        allowed.push(namespace);
-        continue;
-      }
+    if (request.isEvalHarnessRequest && config.evalNamespaces.some((reg) => reg.namespace === namespace)) {
       allowed.push(namespace);
       continue;
     }

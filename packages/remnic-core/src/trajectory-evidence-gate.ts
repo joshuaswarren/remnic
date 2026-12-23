@@ -65,29 +65,16 @@ export interface TrajectoryGateResult {
   evidenceTurnIndexes: number[];
 }
 
-const CATEGORY_IS_GATED: Record<string, boolean> = {
-  procedure: true,
-  skill: true,
-  fact: false,
-  preference: false,
-  correction: false,
-  entity: false,
-  decision: false,
-  relationship: false,
-  principle: false,
-  commitment: false,
-  moment: false,
-  rule: false,
-  reasoning_trace: false,
-};
-
 /** Pure gate: no clock, no I/O, deterministic for the same input. */
 export function evaluateTrajectoryGate(request: TrajectoryGateRequest): TrajectoryGateResult {
-  if (!CATEGORY_IS_GATED[request.category]) {
+  if (request.category !== "procedure" && request.category !== "skill") {
     return { decision: "allow", reason: "trajectory_gate_category_not_gated", evidenceTurnIndexes: [] };
   }
   if (request.window.toIndex < request.window.fromIndex) {
     return { decision: "deny", reason: "trajectory_gate_window_inverted", evidenceTurnIndexes: [] };
+  }
+  if (!Number.isFinite(request.minSuccesses)) {
+    return { decision: "deny", reason: "trajectory_gate_min_successes_invalid", evidenceTurnIndexes: [] };
   }
   if (request.minSuccesses < 1) {
     return { decision: "deny", reason: "trajectory_gate_min_successes_zero", evidenceTurnIndexes: [] };
@@ -125,19 +112,28 @@ export interface RollbackSnapshotStore<S> {
 
 export interface TrajectoryEditOutcome<S> {
   applied: boolean;
-  /** True when the apply failed and the snapshot was restored. */
+  /** True only when the apply failed and the snapshot was restored. */
   rolledBack: boolean;
   /** The captured pre-edit state, when capture succeeded. */
   snapshot: S | null;
-  /** Stable reason id (`trajectory_gate_<rule>` or `trajectory_gate_apply_failed`). */
+  /**
+   * Stable reason id: `trajectory_gate_<rule>`, `trajectory_gate_apply_failed`
+   * (snapshot restored) or `trajectory_gate_rollback_failed` (it was not: the
+   * memory may be partly edited, and `snapshot` is the state to recover).
+   */
   reason: string;
+  /** What `apply` threw, when it failed. */
+  applyError?: unknown;
+  /** What `restore` threw, when the rollback failed. */
+  restoreError?: unknown;
 }
 
 /**
  * Apply a gated edit with rollback. Sequencing guarantees:
  * - deny → nothing runs, no snapshot taken;
  * - capture fails → nothing runs, the capture error propagates;
- * - apply fails → `restore` runs, outcome records the rollback.
+ * - apply fails → `restore` runs, outcome records the rollback;
+ * - restore fails too → outcome carries both errors and the snapshot.
  * Old state is preserved before new state is written (rule-25 shape).
  */
 export async function applyGatedEdit<S>(
@@ -149,17 +145,31 @@ export async function applyGatedEdit<S>(
   if (gate.decision === "deny") {
     return { applied: false, rolledBack: false, snapshot: null, reason: gate.reason };
   }
-  const snapshot = await store.capture(request.memoryId);
+  // Read once: a caller may reassign the request while a call is pending.
+  const memoryId = request.memoryId;
+  const snapshot = await store.capture(memoryId);
   try {
-    await apply(request.memoryId);
+    await apply(memoryId);
     return { applied: true, rolledBack: false, snapshot, reason: gate.reason };
-  } catch {
-    await store.restore(request.memoryId, snapshot);
+  } catch (applyError) {
+    try {
+      await store.restore(memoryId, snapshot);
+    } catch (restoreError) {
+      return {
+        applied: false,
+        rolledBack: false,
+        snapshot,
+        reason: "trajectory_gate_rollback_failed",
+        applyError,
+        restoreError,
+      };
+    }
     return {
       applied: false,
       rolledBack: true,
       snapshot,
       reason: "trajectory_gate_apply_failed",
+      applyError,
     };
   }
 }

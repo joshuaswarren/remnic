@@ -40,6 +40,14 @@ test("allows non-gated categories without evidence", () => {
   assert.equal(g.reason, "trajectory_gate_category_not_gated");
 });
 
+test("gates only procedure and skill, not inherited object keys", () => {
+  for (const category of ["constructor", "toString", "__proto__"]) {
+    const g = evaluateTrajectoryGate(baseRequest({ category }));
+    assert.equal(g.reason, "trajectory_gate_category_not_gated", category);
+  }
+  assert.equal(evaluateTrajectoryGate(baseRequest({ category: "skill" })).decision, "deny");
+});
+
 test("denies inverted windows", () => {
   const g = evaluateTrajectoryGate(baseRequest({ window: { fromIndex: 5, toIndex: 2 } }));
   assert.equal(g.decision, "deny");
@@ -50,6 +58,14 @@ test("denies zero min successes", () => {
   const g = evaluateTrajectoryGate(baseRequest({ minSuccesses: 0 }));
   assert.equal(g.decision, "deny");
   assert.equal(g.reason, "trajectory_gate_min_successes_zero");
+});
+
+test("denies a success threshold that is not a finite number", () => {
+  for (const minSuccesses of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    const g = evaluateTrajectoryGate(baseRequest({ minSuccesses }));
+    assert.equal(g.decision, "deny");
+    assert.equal(g.reason, "trajectory_gate_min_successes_invalid");
+  }
 });
 
 test("denies when successes are outside the window", () => {
@@ -92,19 +108,19 @@ test("allows with enough in-window successes and lists evidence", () => {
 // ---- apply + rollback ------------------------------------------------------
 
 function memoryStore<S>(initial: S): RollbackSnapshotStore<S> & { current: S; setCurrent(next: S): void } {
-  const state: { current: S } = { current: initial };
+  let current = initial;
   return {
     get current() {
-      return state.current;
+      return current;
     },
     setCurrent(next: S) {
-      state.current = next;
+      current = next;
     },
     async capture() {
-      return state.current;
+      return current;
     },
     async restore(_id: string, snap: S) {
-      state.current = snap;
+      current = snap;
     },
   };
 }
@@ -153,8 +169,53 @@ test("rolls back when apply throws and reports the stable reason", async () => {
   assert.equal(store.current, "v1");
 });
 
-test("revertGatedEdit restores the snapshot", async () => {
+test("a failed rollback reports both errors and keeps the snapshot", async () => {
+  const applyError = new Error("disk full");
+  const restoreError = new Error("disk still full");
   const store = memoryStore("v1");
+  store.restore = async () => {
+    throw restoreError;
+  };
+  const turns = [turn({ index: 1, role: "tool", outcome: "success", memoryIds: ["proc-deploy"] })];
+  const req = baseRequest({ turns, minSuccesses: 1 });
+  const out = await applyGatedEdit(req, evaluateTrajectoryGate(req), store, async () => {
+    store.setCurrent("corrupted");
+    throw applyError;
+  });
+  assert.deepEqual(out, {
+    applied: false,
+    rolledBack: false,
+    snapshot: "v1",
+    reason: "trajectory_gate_rollback_failed",
+    applyError,
+    restoreError,
+  });
+});
+
+test("capture, apply and restore use one memory id even if the request changes", async () => {
+  const turns = [turn({ index: 1, role: "tool", outcome: "success", memoryIds: ["proc-deploy"] })];
+  const req = baseRequest({ turns, minSuccesses: 1 });
+  const gate = evaluateTrajectoryGate(req);
+  const ids: string[] = [];
+  const store: RollbackSnapshotStore<string> = {
+    async capture(id) {
+      ids.push(id);
+      req.memoryId = "proc-other";
+      return "v1";
+    },
+    async restore(id) {
+      ids.push(id);
+    },
+  };
+  await applyGatedEdit(req, gate, store, async (id) => {
+    ids.push(id);
+    throw new Error("disk full");
+  });
+  assert.deepEqual(ids, ["proc-deploy", "proc-deploy", "proc-deploy"]);
+});
+
+test("revertGatedEdit restores the snapshot", async () => {
+  const store = memoryStore("v2");
   await revertGatedEdit("proc-deploy", "v1", store);
   assert.equal(store.current, "v1");
 });
@@ -194,6 +255,17 @@ test("harness requests reach their own registered fixtures", () => {
   );
   assert.deepEqual(d.excluded, []);
   assert.deepEqual(d.allowed, ["eval_swe-bench", "bench_mmlu"]);
+});
+
+test("harness requests do not reach unregistered eval namespaces", () => {
+  const request = {
+    namespaces: ["bench_mmlu", "eval_foreign", "ground_truth_x", "user_daily_notes"],
+    isEvalHarnessRequest: true,
+  };
+  const d = applyEvalBoundary(request, evalConfig);
+  assert.deepEqual(d.allowed, ["bench_mmlu", "user_daily_notes"]);
+  assert.deepEqual(d.excluded, ["eval_foreign", "ground_truth_x"]);
+  assert.equal(hasContaminationRisk(request, evalConfig), true);
 });
 
 test("flag off disables the boundary entirely", () => {
