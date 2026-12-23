@@ -10,7 +10,7 @@ binary this tree expects. The install is the `v2.9.0` tag of
 | Tag `v2.9.0` | `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` — the commit the autopatcher checks out; the shipped patches were verified to apply cleanly on it |
 | Release commit | `2ca179db532c7e73071efda43aebab511b328ac5` (`release: v2.9.0`); the tag adds four test-only commits on top, none of which touch `src/llm.ts` patch context |
 | `package.json` version | `2.9.0` |
-| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-search-plan.patch` |
+| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-search-plan.patch`, `docs/patches/qmd-2.9.0-mmap.patch` |
 
 Do not track floating `main`. Do not open a pull request or issue on tobi/qmd
 for these patches from this tree; the patches are written so they can be
@@ -112,6 +112,14 @@ ignores an invalid value, and lists the variable in `qmd doctor`'s
 environment report. The production host sets `QMD_VRAM_PADDING_MB=512`
 beside `QMD_LLAMA_GPU=cuda` and `QMD_RERANK_CONTEXT_SIZE=1024`.
 
+`qmd-2.9.0-mmap.patch` makes every QMD connection map up to 2 GB of the database
+file into memory, which is SQLite's limit; the rest of a larger file is read as
+before. The map shares the system's file cache, so the process shows more resident
+memory while its own memory stays the same. Set `QMD_SQLITE_MMAP_SIZE=0` to turn
+it off, or to a number of bytes to map less. Turn it off when the index is on a
+disk that can disappear: a read error on a mapped file ends the process, where a
+normal read returns an error. It is off by default on Windows.
+
 #938's idle-unload race is fixed upstream in this tag, so the local
 workaround the 2.8.3 host build carried is no longer needed. A Mac Studio
 running `qmd mcp` on Metal should be re-checked on this build; no
@@ -122,8 +130,9 @@ running `qmd mcp` on Metal should be re-checked on this build; no
 Remnic ships an idempotent autopatcher (`qmd-patched-build`) so every user
 reaches this build without the manual steps above. It probes the `qmd`
 binary on `PATH`, reads the installed package's `dist/` bundles for the
-three patch markers (`QMD_VRAM_PADDING_MB`, `isJsonRpcStdoutChunk`, and
-the rerank abort path), and only when a marker is missing does it clone
+five patch markers (`QMD_VRAM_PADDING_MB`, `isJsonRpcStdoutChunk`, the
+rerank abort path, the remote-vector check in `dist/store.js`, and the memory
+map in `dist/db.js`), and only when a marker is missing does it clone
 the pinned tag, apply `patches/qmd-2.9.0-*.patch` (shipped inside
 `@remnic/core`), `npm pack`, and `npm install -g` the tarball. A build
 that already carries every marker is a no-op, so fresh installs and
@@ -181,6 +190,7 @@ git apply /path/to/remnic/docs/patches/qmd-2.9.0-stdio-stdout.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-vram-padding.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-mcp-cancel.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-search-plan.patch
+git apply /path/to/remnic/docs/patches/qmd-2.9.0-mmap.patch
 npm install
 npm run build
 npm pack
@@ -188,9 +198,10 @@ npm install -g ./tobilu-qmd-2.9.0.tgz   # a copy; `npm install -g .` would only 
 qmd --version   # prints 2.9.0
 ```
 
-The four patches apply in any order. The first three touch disjoint regions of
+The five patches apply in any order. The first three touch disjoint regions of
 `src/llm.ts` plus `src/cli/qmd.ts` and `test/llm.test.ts`; the search-plan patch
-touches `src/store.ts` and `src/metadata-store.ts`.
+touches `src/store.ts` and `src/metadata-store.ts`, and the memory-map patch
+`src/db.ts`.
 
 Install the tarball, not the directory: `npm install -g .` links the global
 package to the checkout, and deleting or moving the checkout leaves `qmd`
