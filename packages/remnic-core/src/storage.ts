@@ -71,6 +71,7 @@ import { assertSafeEntityId } from "./storage/entity-id-safety.js";
 export { normalizeEntityName } from "./entity-id-normalization.js";
 import { isErrnoCode } from "./utils/errno.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
+import { findActiveMemoryById } from "./storage/memory-by-id.js";
 import { getCategoryDir, categoryDirName } from "./utils/category-dir.js";
 import { decodeYamlScalar } from "./utils/yaml-scalar.js";
 import { qmdCollectionPathParts, qmdResultPathCandidates } from "./orchestration/qmd-result-resolver.js";
@@ -4390,15 +4391,18 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return memories;
   }
 
+  private cachedActiveMemories(): MemoryFile[] | null {
+    if (!this.hotMemoriesCacheEnabled) return null;
+    return getCachedMemories(this.baseDir, this.getMemoryCorpusVersion(), this.hotCacheKeyId(), this.hotCacheTtlMs());
+  }
+
   async readAllMemories(options?: CorpusReadOptions): Promise<MemoryFile[]> {
     checkCorpusReadAbort(options);
     // A raw-free read must not join or publish the shared cache: those entries
     // keep the file text, and publishing the raw-free objects would strip it
     // for every later caller.
     if (options?.retainRaw === false) return this._readAllMemoriesFromDisk(options);
-    const cached = this.hotMemoriesCacheEnabled
-      ? getCachedMemories(this.baseDir, this.getMemoryCorpusVersion(), this.hotCacheKeyId(), this.hotCacheTtlMs())
-      : null;
+    const cached = this.cachedActiveMemories();
     if (cached !== null) return this.rememberMemorySnapshots(cached);
     // Snapshot the secure-store key identity ONCE (issue #1902, Codex Medium):
     // hotCacheKeyId() can change mid-scan if setSecureStoreKey(null/other) runs
@@ -5337,7 +5341,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     newContent: string,
     options?: { supersedes?: string; lineage?: string[]; actor?: string; sourceConnector?: string }
   ): Promise<boolean> {
-    const memory = (await this.readAllMemories()).find((candidate) => candidate.frontmatter.id === id);
+    const memory = await this.getMemoryById(id);
     if (!memory) return false;
     await this.updateMemoryFromCurrent(memory, newContent, options);
     return true;
@@ -5466,15 +5470,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     });
   }
 
-  /**
-   * Update frontmatter by memory ID.
-   * Prefer writeMemoryFrontmatter(memory, patch) in batch loops to avoid full-corpus rescans.
-   */
+  /** Update frontmatter by memory ID. */
   async updateMemoryFrontmatter(id: string, patch: Partial<MemoryFrontmatter>): Promise<boolean> {
-    const memories = await this.readAllMemories();
-    const memory = memories.find((m) => m.frontmatter.id === id);
-    if (!memory) return false;
-    return this.writeMemoryFrontmatter(memory, patch);
+    const memory = await this.getMemoryById(id);
+    return memory ? this.writeMemoryFrontmatter(memory, patch) : false;
   }
 
   /** Remove memories past their TTL expiresAt date */
@@ -6640,8 +6639,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
 
   async getMemoryById(id: string): Promise<MemoryFile | null> {
-    const memories = await this.readAllMemories();
-    return memories.find((m) => m.frontmatter.id === id) ?? null;
+    const cached = this.cachedActiveMemories();
+    if (cached === null) return findActiveMemoryById(this, id);
+    return this.rememberMemorySnapshot(cached.find((m) => m.frontmatter.id === id) ?? null);
   }
 
   async getMemoryByIdIncludingArchived(id: string): Promise<MemoryFile | null> {
