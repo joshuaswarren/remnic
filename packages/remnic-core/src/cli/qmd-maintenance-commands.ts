@@ -34,7 +34,7 @@ export function registerQmdMaintenanceCommands(cmd: CliCommand): void {
         console.log(`version:       ${probe.version ?? "unknown"}`);
         console.log(`package dir:   ${probe.packageDir ?? "unresolved"}`);
         if (probe.markers) {
-          console.log(`markers:       vram-padding=${probe.markers.vramPadding} stdout-jsonrpc=${probe.markers.stdoutJsonRpc} cancel-cursor=${probe.markers.cancelCursor}`);
+          console.log(`markers:       vram-padding=${probe.markers.vramPadding} stdout-jsonrpc=${probe.markers.stdoutJsonRpc} cancel-cursor=${probe.markers.cancelCursor} search-plan=${probe.markers.searchPlan}`);
         } else {
           console.log("markers:       unknown (package layout unresolved)");
         }

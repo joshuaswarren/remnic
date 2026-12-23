@@ -1,0 +1,158 @@
+diff --git a/src/metadata-store.ts b/src/metadata-store.ts
+index d97e273..5f451ad 100644
+--- a/src/metadata-store.ts
++++ b/src/metadata-store.ts
+@@ -204,14 +204,19 @@ export function getMetadataByFilepath(db: Database, filepaths: readonly string[]
+   const metadataByFilepath = new Map<string, DocumentMetadata>();
+   if (filepaths.length === 0) return metadataByFilepath;
+ 
+-  const placeholders = filepaths.map(() => "?").join(", ");
++  // Match the two columns, not the joined string: only the columns have an index.
++  const keys = filepaths.flatMap((filepath) => {
++    const [, collection, path] = filepath.match(/^qmd:\/\/([^/]+)\/([\s\S]*)$/) ?? [];
++    return collection === undefined || path === undefined ? [] : [[collection, path]];
++  });
++  if (keys.length === 0) return metadataByFilepath;
+   const rows = db.prepare(`
+     SELECT 'qmd://' || d.collection || '/' || d.path AS filepath, dm.metadata_json
+     FROM documents d
+-    JOIN document_metadata dm ON dm.document_id = d.id
++    CROSS JOIN document_metadata dm ON dm.document_id = d.id
+     WHERE d.active = 1
+-      AND 'qmd://' || d.collection || '/' || d.path IN (${placeholders})
+-  `).all(...filepaths) as { filepath: string; metadata_json: string }[];
++      AND (d.collection, d.path) IN (VALUES ${keys.map(() => "(?, ?)").join(", ")})
++  `).all(...keys.flat()) as { filepath: string; metadata_json: string }[];
+ 
+   for (const row of rows) {
+     metadataByFilepath.set(row.filepath, parseMetadataJson(row.metadata_json));
+diff --git a/src/store.ts b/src/store.ts
+index 8d20307..a70221e 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -4626,9 +4626,6 @@ export function getContextForFile(db: Database, filepath: string): string | null
+   // Handle undefined or null filepath
+   if (!filepath) return null;
+ 
+-  // Get all collections from DB
+-  const collections = getStoreCollections(db);
+-
+   // Parse virtual path format: qmd://collection/path
+   let collectionName: string | null = null;
+   let relativePath: string | null = null;
+@@ -4639,7 +4636,7 @@ export function getContextForFile(db: Database, filepath: string): string | null
+     relativePath = parsedVirtual.path;
+   } else {
+     // Filesystem path: find which collection this absolute path belongs to
+-    for (const coll of collections) {
++    for (const coll of getStoreCollections(db)) {
+       // Skip collections with missing paths
+       if (!coll || !coll.path) continue;
+ 
+@@ -5318,6 +5315,8 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
+   // collection filter in a single WHERE clause, which can cause it to
+   // abandon the FTS5 index and fall back to a full scan — turning an 8ms
+   // query into a 17-second query on large collections.
++  // CROSS JOIN fixes the join order for the same reason: without statistics the
++  // planner walks every document in the collection and probes the match set.
+   const params: (string | number)[] = [ftsQuery];
+ 
+   // Unscoped, the MATCH is the whole answer: LIMIT inside the CTE lets FTS5
+@@ -5348,8 +5347,8 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
+       fm.bm25_score,
+       dm.metadata_json
+     FROM fts_matches fm
+-    JOIN documents d ON d.id = fm.rowid
+-    JOIN content ON content.hash = d.hash
++    CROSS JOIN documents d ON d.id = fm.rowid
++    CROSS JOIN content ON content.hash = d.hash
+     LEFT JOIN document_metadata dm ON dm.document_id = d.id
+     WHERE d.active = 1
+   `;
+diff --git a/test/search-query-plans.test.ts b/test/search-query-plans.test.ts
+new file mode 100644
+index 0000000..8923ddc
+--- /dev/null
++++ b/test/search-query-plans.test.ts
+@@ -0,0 +1,81 @@
++/**
++ * A search must cost what its matches cost, not what the collection costs.
++ * Each statement a search runs is explained on a store without ANALYZE
++ * statistics, which is how stores run in practice.
++ */
++import { afterEach, beforeEach, describe, expect, test } from "vitest";
++import { mkdtemp, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import type { Database } from "../src/db.js";
++import { getMetadataByFilepath } from "../src/metadata-store.js";
++import { createStore, getContextForFile, hashContent, insertContent, insertDocument, searchFTS, upsertStoreCollection, type Store } from "../src/store.js";
++
++let dir: string;
++let store: Store;
++
++beforeEach(async () => {
++  dir = await mkdtemp(join(tmpdir(), "qmd-plans-"));
++  store = createStore(join(dir, "index.sqlite"));
++  const now = new Date().toISOString();
++  for (const name of ["notes", "other"]) {
++    upsertStoreCollection(store.db, name, { path: join(dir, name), pattern: "**/*.md" });
++    for (let i = 0; i < 30; i++) {
++      const body = `# Doc ${i}\n\n${i % 10 === 0 ? "needle " : ""}${name} text ${i}`;
++      const hash = await hashContent(body);
++      insertContent(store.db, hash, body, now);
++      insertDocument(store.db, name, `dir/doc-${i}.md`, `Doc ${i}`, hash, now, now);
++    }
++  }
++});
++
++afterEach(async () => {
++  store.close();
++  await rm(dir, { recursive: true, force: true });
++});
++
++/** Run `search` and return the query plan of every statement it prepared. */
++function plansOf(search: (db: Database) => unknown): string[] {
++  const statements: string[] = [];
++  const recording = new Proxy(store.db, {
++    get(target, key) {
++      if (key === "prepare") return (sql: string) => { statements.push(sql); return target.prepare(sql); };
++      const value = Reflect.get(target, key);
++      return typeof value === "function" ? value.bind(target) : value;
++    },
++  });
++  search(recording);
++  return statements.map((sql) => {
++    const args = Array.from({ length: sql.split("?").length - 1 }, () => "[]");
++    return (store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as { detail: string }[]).map((row) => row.detail).join("\n");
++  });
++}
++
++describe("search query plans", () => {
++  test("a collection-scoped word search looks up only its matches", () => {
++    const results = searchFTS(store.db, "needle", 20, "notes");
++    expect(results.map((r) => r.displayPath).sort()).toEqual(["notes/dir/doc-0.md", "notes/dir/doc-10.md", "notes/dir/doc-20.md"]);
++    const [plan] = plansOf((db) => searchFTS(db, "needle", 20, "notes"));
++    expect(plan).toMatch(/SEARCH d USING INTEGER PRIMARY KEY/);
++    expect(plan).not.toMatch(/idx_documents_collection/);
++  });
++
++  test("result metadata is looked up by collection and path", () => {
++    const paths = ["qmd://notes/dir/doc-1.md", "qmd://other/dir/doc-2.md"];
++    const [plan] = plansOf((db) => getMetadataByFilepath(db, paths));
++    expect(plan).not.toMatch(/SCAN d\b|SCAN dm\b|idx_documents_collection/);
++  });
++
++  test("context for a virtual path does not load every collection", () => {
++    const statements: string[] = [];
++    const recording = new Proxy(store.db, {
++      get(target, key) {
++        if (key === "prepare") return (sql: string) => { statements.push(sql); return target.prepare(sql); };
++        const value = Reflect.get(target, key);
++        return typeof value === "function" ? value.bind(target) : value;
++      },
++    });
++    getContextForFile(recording, "qmd://notes/dir/doc-1.md");
++    expect(statements.filter((sql) => /FROM store_collections\s*$/.test(sql))).toEqual([]);
++  });
++});
