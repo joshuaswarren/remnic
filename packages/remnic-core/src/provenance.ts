@@ -43,6 +43,8 @@ const PROVENANCE_SOURCE_KEY_ORDER = [
   "quote",
   "charStart",
   "charEnd",
+  "model",
+  "tool",
 ] as const;
 
 /**
@@ -442,6 +444,8 @@ const ProvenanceSourceSchema = z
     turnId: z.string().min(1).optional(),
     charStart: z.number().finite().nonnegative().int().optional(),
     charEnd: z.number().finite().nonnegative().int().optional(),
+    model: z.string().min(1).optional().catch(undefined),
+    tool: z.string().min(1).optional().catch(undefined),
   })
   .refine(
     (src) => src.charStart === undefined || src.charEnd === undefined || src.charEnd >= src.charStart,
@@ -584,6 +588,16 @@ export interface ProvenanceTurnInput {
   logicalSessionKey?: string;
   timestamp: string;
   turnId?: string;
+  capturedFrom?: import("./buffer-turn.js").CapturedFrom;
+}
+
+/** Copies the two labels by name, so nothing else on a turn can replace checked evidence. */
+function sourceLabels(turn: ProvenanceTurnInput | undefined): Pick<ProvenanceSource, "model" | "tool"> {
+  const { model, tool } = turn?.capturedFrom ?? {};
+  const labels: Pick<ProvenanceSource, "model" | "tool"> = {};
+  if (model) labels.model = model;
+  if (tool) labels.tool = tool;
+  return labels;
 }
 
 /**
@@ -853,6 +867,7 @@ export function buildFactProvenance(
         ...(located.offsets
           ? { charStart: located.offsets.charStart, charEnd: located.offsets.charEnd }
           : {}),
+        ...sourceLabels(turn),
       });
     }
 
@@ -892,6 +907,7 @@ export function buildFactProvenance(
           sessionKey: fallbackSessionKey,
           observedAt: fallbackObservedAt,
           quote: capQuote(quote, config.maxQuoteChars),
+          ...sourceLabels(locatedTurn),
         },
       ],
       provenance: "unverified",

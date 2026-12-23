@@ -7,6 +7,12 @@ import type { AmbientCaptureProvenance, AsrTurnProvenance, BufferTurnOwner } fro
  */
 import type { SourceConnectorProvenance } from "./types.js";
 
+/** What produced a turn's text, as the client reported it: the model that wrote it, or the tool that printed it. */
+export interface CapturedFrom {
+  model?: string;
+  tool?: string;
+}
+
 export interface BufferTurn extends SourceConnectorProvenance, BufferTurnOwner, AmbientCaptureProvenance, AsrTurnProvenance {
   role: "user" | "assistant";
   content: string;
@@ -22,6 +28,8 @@ export interface BufferTurn extends SourceConnectorProvenance, BufferTurnOwner, 
   rawContent?: unknown;
   sourceFormat?: import("./message-parts/index.js").MessagePartSourceFormat;
   importProvenance?: import("./bulk-import/types.js").ImportTurnProvenance;
+  /** Not part of turn identity. */
+  capturedFrom?: CapturedFrom;
   /**
    * Scope pins stamped by the access `observe` capture path (#3251) so a
    * durably pending turn can be drained under EXACTLY the scope it was

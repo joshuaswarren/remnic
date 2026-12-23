@@ -2687,7 +2687,7 @@ export interface SourceConnectorProvenance {
   originRole?: "user" | "assistant" | "tool";
 }
 export type { BufferTurn } from "./buffer-turn.js";
-import type { BufferTurn } from "./buffer-turn.js";
+import type { BufferTurn, CapturedFrom } from "./buffer-turn.js";
 
 export interface BufferEntryState {
   turns: BufferTurn[];
@@ -3111,7 +3111,7 @@ export interface MemoryLink {
  * best-effort offsets within the buffered turn text at write time and
  * form a half-open interval [charStart, charEnd) (rule 35).
  */
-export interface ProvenanceSource {
+export interface ProvenanceSource extends CapturedFrom {
   /** Session key of the source turn (e.g. `project/<name>/<ts>`). */
   sessionKey: string;
   /** Host-supplied turn identifier, when one was provided. */

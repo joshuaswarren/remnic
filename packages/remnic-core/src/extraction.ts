@@ -1060,6 +1060,7 @@ export class ExtractionEngine {
       logicalSessionKey?: string;
       timestamp: string;
       turnFingerprint?: string;
+      capturedFrom?: BufferTurn["capturedFrom"];
     }>,
     sourceConnector?: string,
     ambientCapture = false,

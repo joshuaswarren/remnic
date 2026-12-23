@@ -25,6 +25,8 @@ export interface MergeProvenanceSource {
   turnId?: string;
   charStart?: number;
   charEnd?: number;
+  model?: string;
+  tool?: string;
 }
 
 export interface MergeFrontmatterUpdate {
@@ -93,6 +95,8 @@ function normalizeSource(source: MergeProvenanceSource, index: number): MergePro
   if (source.turnId !== undefined) copy.turnId = source.turnId;
   if (source.charStart !== undefined) copy.charStart = source.charStart;
   if (source.charEnd !== undefined) copy.charEnd = source.charEnd;
+  if (source.model !== undefined) copy.model = source.model;
+  if (source.tool !== undefined) copy.tool = source.tool;
   return copy;
 }
 
@@ -128,13 +132,21 @@ export function buildMergeFrontmatterUpdate(input: {
     );
   }
 
-  const seen = new Set<string>();
+  const seen = new Map<string, MergeProvenanceSource>();
   const sources: MergeProvenanceSource[] = [];
   const append = (source: MergeProvenanceSource, index: number): void => {
     const copy = normalizeSource(source, index);
     const key = sourceKey(copy);
-    if (seen.has(key)) return;
-    seen.add(key);
+    const kept = seen.get(key);
+    if (kept) {
+      // The same source again: it may be the copy that knows its model or tool.
+      if (kept.model === undefined && kept.tool === undefined) {
+        if (copy.model !== undefined) kept.model = copy.model;
+        if (copy.tool !== undefined) kept.tool = copy.tool;
+      }
+      return;
+    }
+    seen.set(key, copy);
     sources.push(copy);
   };
 
