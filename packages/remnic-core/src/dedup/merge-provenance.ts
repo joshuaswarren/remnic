@@ -148,7 +148,7 @@ export function buildMergeFrontmatterUpdate(input: {
         if (copy.model !== undefined) kept.model = copy.model;
         if (copy.tool !== undefined) kept.tool = copy.tool;
       }
-      kept.tier ??= copy.tier;
+      if (kept.tier === undefined && copy.tier !== undefined) kept.tier = copy.tier;
       return;
     }
     seen.set(key, copy);
