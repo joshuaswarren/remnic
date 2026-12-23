@@ -9,21 +9,25 @@
  * deterministic seeded corpus, with no network, no LLM, and no `qmd` binary.
  *
  * What is measured, and what is deliberately not:
- * - FTS5 leg: the real projection query plus local scoring, end to end
- *   through `EngramAccessService.recall` with QMD unavailable.
- * - QMD leg: our own request build, response parse, admission and render on
- *   top of a stubbed QMD transport. QMD's own latency is external and is not
- *   in the budget; a stub that answers instantly isolates the part we own.
- * - Hybrid leg: the same path with an underfilling primary search, so the
- *   pipeline runs its hybrid top-up and merge.
- * - QMD client leg: `QmdClient.search` against a fake daemon session, which
- *   keeps the real MCP result parse and the QMD search cache in the timings.
+ * - Cold legs run a real search: FTS5 through the projection query, QMD
+ *   through our own request build, admission and render on top of a stubbed
+ *   transport, hybrid through the pipeline's top-up merge. QMD's own latency
+ *   is external and is not in the budget; a stub that answers instantly
+ *   isolates the part we own.
+ * - Warm legs repeat the cold sample's query, so they measure the warm answer
+ *   path: the access layer's recall cache and the QMD search cache. That is
+ *   the contract a live warm turn gets, and it is named "warm" everywhere the
+ *   1 s budget is claimed.
+ * - The QMD client leg drives `QmdClient.search` against a fake daemon
+ *   session, keeping the real MCP result parse and the search cache in the
+ *   timings.
  *
- * Every leg is deterministic: fixed corpus text, fixed query, fixed sample
- * count, and fresh session keys so no leg inherits another leg's session
- * cache. The report carries the sources each leg actually used and the number
- * of hybrid top-ups, so a gate can refuse a leg that silently stopped
- * exercising the path it claims to measure.
+ * Every leg is deterministic: fixed corpus text, fixed query shape, fixed
+ * sample count, and a different seeded subject per cold sample so no leg
+ * inherits another leg's cached answer. The report carries what each leg
+ * actually did — which sources answered, how many top-ups ran, and how many
+ * samples missed the source the leg claims — so a gate can refuse a leg that
+ * silently stopped exercising the path it claims to measure.
  */
 
 import { mkdtemp, rm } from "node:fs/promises";
@@ -35,6 +39,7 @@ import { parseConfig } from "../config.js";
 import { rebuildMemoryProjection } from "../maintenance/rebuild-memory-projection.js";
 import { Orchestrator } from "../orchestrator.js";
 import { QmdClient } from "../qmd.js";
+import { composeMemoryEnvelope } from "../write-envelope.js";
 import type { MemoryFile, QmdSearchResult } from "../types.js";
 
 /** The recall budget every leg is gated on (Joshua #15458/#15509). */
@@ -46,7 +51,7 @@ export const RECALL_SEARCH_LATENCY_SAMPLES = 5;
 /** Seeded memories per harness. Big enough that a full-corpus scan is visible. */
 export const RECALL_SEARCH_CORPUS_SIZE = 200;
 
-/** Results the stubbed QMD transport answers with on the primary search. */
+/** Results the stubbed QMD daemon answers the client leg with. */
 export const RECALL_SEARCH_QMD_RESULTS = 24;
 
 /**
@@ -80,11 +85,15 @@ export interface SearchLatencyLeg {
 export interface RecallSearchLatencyReport {
   legs: SearchLatencyLeg[];
   corpusSize: number;
-  /** Sources each leg's recall reported, keyed by leg name. */
+  /** Union of the sources each leg's recalls reported, keyed by leg name. */
   sourcesUsed: Record<string, string[]>;
-  /** Hybrid top-up calls each leg made, keyed by leg name. */
+  /** Samples per leg whose sources did NOT include the leg's required source. */
+  sourceMisses: Record<string, number>;
+  /** Hybrid top-up calls per leg name. */
   hybridTopUpCalls: Record<string, number>;
-  /** Paths the stubbed QMD transport answered with, so a gate can see the volume. */
+  /** Queries the stubbed namespace router received, keyed by mode. */
+  routerQueries: Record<string, string[]>;
+  /** Results the stubbed QMD transport answers with. */
   qmdResultCount: number;
 }
 
@@ -105,7 +114,7 @@ function qmdResultFor(memory: MemoryFile, rank: number): QmdSearchResult {
   return {
     docid: memory.frontmatter.id,
     path: memory.path,
-    score: Math.max(0.1, 0.95 - rank * 0.01),
+    score: Math.max(0.1, 0.95 - rank * 0.001),
     snippet: memory.content.slice(0, 200).replace(/\n/g, " "),
     transport: "daemon",
   };
@@ -118,14 +127,21 @@ async function timeIt<T>(fn: () => Promise<T>): Promise<number> {
 }
 
 function leg(name: string, ms: number[]): SearchLatencyLeg {
+  if (ms.length === 0) throw new Error(`no samples were recorded for ${name}`);
   const sorted = [...ms].sort((a, b) => a - b);
   return {
     name,
     samples: ms.length,
-    minMs: sorted[0] ?? 0,
-    medianMs: sorted[Math.floor(sorted.length / 2)] ?? 0,
-    maxMs: sorted[sorted.length - 1] ?? 0,
+    minMs: sorted[0],
+    medianMs: sorted[Math.floor(sorted.length / 2)],
+    maxMs: sorted[sorted.length - 1],
   };
+}
+
+interface RouterCall {
+  mode: string;
+  query: string;
+  maxResults?: number;
 }
 
 interface Harness {
@@ -133,6 +149,7 @@ interface Harness {
   service: EngramAccessService;
   memories: MemoryFile[];
   hybridCalls: () => number;
+  routerCalls: () => RouterCall[];
   stubQmd: (primary: QmdSearchResult[], hybrid: QmdSearchResult[]) => void;
   disableQmd: () => void;
 }
@@ -153,54 +170,71 @@ async function makeHarness(memoryDir: string, corpusSize: number): Promise<Harne
       recallRecognitionTier: false,
     }),
   );
-  await orchestrator.initialize();
-  for (let index = 0; index < corpusSize; index += 1) {
-    await orchestrator.storage.writeMemory("fact", corpusContent(index), {
-      source: "recall-search-latency-fixture",
+  try {
+    await orchestrator.initialize();
+    for (let index = 0; index < corpusSize; index += 1) {
+      const envelope = composeMemoryEnvelope(
+        { category: "fact", content: corpusContent(index) },
+        { source: "recall-search-latency-fixture" },
+      );
+      await orchestrator.storage.writeSealedMemory(envelope);
+    }
+    await rebuildMemoryProjection({
+      memoryDir,
+      storage: orchestrator.storage,
+      dryRun: false,
     });
-  }
-  await rebuildMemoryProjection({
-    memoryDir,
-    storage: orchestrator.storage,
-    dryRun: false,
-  });
-  const memories = await orchestrator.storage.readAllMemories();
+    const memories = await orchestrator.storage.readAllMemories();
 
-  let hybridCalls = 0;
-  const qmd = orchestrator.qmd;
-  // The recall pipeline reaches QMD through the namespace search router, which
-  // builds its own backend per namespace — not through `orchestrator.qmd`. The
-  // router is the seam to stub: `Orchestrator` wires it into recall deps as a
-  // closure over `this.searchAcrossNamespaces`, so replacing the method here
-  // replaces what recall calls, and `mode: "hybrid"` is the top-up leg.
-  const stubQmd = (primary: QmdSearchResult[], hybrid: QmdSearchResult[]): void => {
-    qmd.probe = async () => true;
-    qmd.isAvailable = () => true;
-    orchestrator.searchAcrossNamespaces = async (options) => {
-      if (options.mode === "hybrid") {
-        hybridCalls += 1;
-        return hybrid;
-      }
-      return primary;
+    let hybridCalls = 0;
+    const routerCalls: RouterCall[] = [];
+    const qmd = orchestrator.qmd;
+    // The recall pipeline reaches QMD through the namespace search router, which
+    // builds its own backend per namespace — not through `orchestrator.qmd`. The
+    // router is the seam to stub: `Orchestrator` wires it into recall deps as a
+    // closure over `this.searchAcrossNamespaces`, so replacing the method here
+    // replaces what recall calls, and `mode: "hybrid"` is the top-up leg.
+    const stubQmd = (primary: QmdSearchResult[], hybrid: QmdSearchResult[]): void => {
+      qmd.probe = async () => true;
+      qmd.isAvailable = () => true;
+      orchestrator.searchAcrossNamespaces = async (options) => {
+        routerCalls.push({
+          mode: options.mode ?? "search",
+          query: options.query,
+          maxResults: options.maxResults,
+        });
+        // A fresh copy per call: the pipeline sorts and dedupes results, so a
+        // shared array would let one sample corrupt the next.
+        if (options.mode === "hybrid") {
+          hybridCalls += 1;
+          return hybrid.map((result) => ({ ...result }));
+        }
+        return primary.map((result) => ({ ...result }));
+      };
     };
-  };
-  const disableQmd = (): void => {
-    qmd.probe = async () => false;
-    qmd.isAvailable = () => false;
-  };
+    const disableQmd = (): void => {
+      qmd.probe = async () => false;
+      qmd.isAvailable = () => false;
+    };
 
-  return {
-    orchestrator,
-    service: new EngramAccessService(orchestrator),
-    memories,
-    hybridCalls: () => hybridCalls,
-    stubQmd,
-    disableQmd,
-  };
+    return {
+      orchestrator,
+      service: new EngramAccessService(orchestrator),
+      memories,
+      hybridCalls: () => hybridCalls,
+      routerCalls: () => routerCalls,
+      stubQmd,
+      disableQmd,
+    };
+  } catch (error) {
+    // A half-initialized orchestrator holds sqlite handles and timers.
+    await orchestrator.destroy();
+    throw error;
+  }
 }
 
 /** An MCP `query` tool result shaped like the daemon's, for the client leg. */
-function mcpPayload(count: number): { content: { type: string; text: string }[] } {
+function mcpPayload(count: number) {
   const results = Array.from({ length: count }, (_, rank) => ({
     docid: `doc${rank}`,
     file: `facts/doc${rank}.md`,
@@ -217,22 +251,16 @@ async function qmdClientLegs(dir: string, samples: number, results: number) {
     qmdFallbackPaths: [],
     qmdDaemonTimeoutMs: 60_000,
   });
-  // SAFETY: the leg drives the daemon path with no real qmd process. `search()`
-  // reads only these private members for availability and transport, and a
-  // stdio daemon session answers exactly isActive/isLoading/callTool, so the
-  // fake below is the whole contract this fixture needs.
-  const internals = client as unknown as {
-    available: boolean;
-    daemonAvailable: boolean;
-    daemonSession: { isActive(): boolean; isLoading(): boolean; callTool(): Promise<unknown> };
-  };
-  internals.available = true;
-  internals.daemonAvailable = true;
-  internals.daemonSession = {
+  const daemonSession = {
     isActive: () => true,
     isLoading: () => false,
     callTool: async () => mcpPayload(results),
   };
+  // SAFETY: the leg drives the daemon path with no real qmd process; these are
+  // the only private members `search()` reads for availability and transport,
+  // and a stdio session answers exactly isActive/isLoading/callTool, so the
+  // fake above is the whole contract this fixture needs.
+  Object.assign(client, { available: true, daemonAvailable: true, daemonSession });
 
   const cold: number[] = [];
   const warm: number[] = [];
@@ -262,22 +290,18 @@ export async function runRecallSearchLatencyFixture(
   const dir = await mkdtemp(path.join(os.tmpdir(), "recall-search-latency-"));
   const legs: SearchLatencyLeg[] = [];
   const sourcesUsed: Record<string, string[]> = {};
+  const sourceMisses: Record<string, number> = {};
   const hybridTopUpCalls: Record<string, number> = {};
   let orchestrator: Orchestrator | undefined;
   try {
     const harness = await makeHarness(path.join(dir, "memory"), corpusSize);
     orchestrator = harness.orchestrator;
-    const { service, memories, stubQmd, disableQmd } = harness;
+    const { service, memories, stubQmd, disableQmd, hybridCalls } = harness;
     const ranked = memories.map((memory, rank) => qmdResultFor(memory, rank));
 
     // `interactiveRecall` selects the interactive path, which is the one that
     // runs the FTS5 projection query; without it recall takes the full pipeline
     // and can answer from a recent scan instead.
-    //
-    // Every cold sample asks about a different seeded subject. The access layer
-    // caches recall answers by request fingerprint, so one shared query lets
-    // every sample after the first be answered from a cache — which measured
-    // the cache, not the search path, and hid a hybrid leg that never ran.
     const recall = async (subject: number, sessionKey: string) => {
       const response = await service.recall({
         query: recallQuery(subject),
@@ -287,50 +311,81 @@ export async function runRecallSearchLatencyFixture(
       return response.sourcesUsed ?? [];
     };
 
-    const measureColdWarm = async (name: string, subjectBase: number): Promise<void> => {
+    const measureColdWarm = async (
+      name: string,
+      subjectBase: number,
+      requiredSource: string,
+    ): Promise<{ coldHybrid: number; warmHybrid: number }> => {
       const cold: number[] = [];
       const warm: number[] = [];
+      sourcesUsed[`${name}_cold`] = [];
+      sourcesUsed[`${name}_warm`] = [];
+      sourceMisses[`${name}_cold`] = 0;
+      sourceMisses[`${name}_warm`] = 0;
+      const beforeCold = hybridCalls();
       for (let index = 0; index < samples; index += 1) {
         const sessionKey = `${name}-${index}`;
         const subject = subjectBase + index;
         const coldSources: string[] = [];
         cold.push(await timeIt(async () => { coldSources.push(...(await recall(subject, sessionKey))); }));
+        if (!coldSources.includes(requiredSource)) sourceMisses[`${name}_cold`] += 1;
+        sourcesUsed[`${name}_cold`] = [...new Set([...sourcesUsed[`${name}_cold`], ...coldSources])];
+      }
+      const afterCold = hybridCalls();
+      for (let index = 0; index < samples; index += 1) {
+        const sessionKey = `${name}-${index}`;
+        const subject = subjectBase + index;
         const warmSources: string[] = [];
         warm.push(await timeIt(async () => { warmSources.push(...(await recall(subject, sessionKey))); }));
-        sourcesUsed[`${name}_cold`] = coldSources;
-        sourcesUsed[`${name}_warm`] = warmSources;
+        if (!warmSources.includes(requiredSource)) sourceMisses[`${name}_warm`] += 1;
+        sourcesUsed[`${name}_warm`] = [...new Set([...sourcesUsed[`${name}_warm`], ...warmSources])];
       }
       legs.push(leg(`${name}_cold`, cold), leg(`${name}_warm`, warm));
+      return { coldHybrid: afterCold - beforeCold, warmHybrid: hybridCalls() - afterCold };
     };
 
     // Local FTS5: QMD unavailable, so the interactive path falls back to the
     // projection query and local scoring.
     disableQmd();
-    await measureColdWarm("recall_fts5", FTS5_SUBJECT_BASE);
+    await measureColdWarm("recall_fts5", FTS5_SUBJECT_BASE, "local_fts5");
 
-    // QMD: a full primary answer, so no hybrid top-up runs.
-    stubQmd(ranked.slice(0, RECALL_SEARCH_QMD_RESULTS), []);
-    const beforeQmd = harness.hybridCalls();
-    await measureColdWarm("recall_qmd", QMD_SUBJECT_BASE);
-    hybridTopUpCalls["recall_qmd_cold"] = harness.hybridCalls() - beforeQmd;
+    // QMD: every corpus memory arrives as a primary result, so the leg never
+    // underfills and no hybrid top-up may run on it — on the warm path either,
+    // where the answer comes from the recall cache.
+    stubQmd(ranked, []);
+    const qmdDeltas = await measureColdWarm("recall_qmd", QMD_SUBJECT_BASE, "hot_qmd");
+    hybridTopUpCalls["recall_qmd_cold"] = qmdDeltas.coldHybrid;
+    hybridTopUpCalls["recall_qmd_warm"] = qmdDeltas.warmHybrid;
 
-    // Hybrid: an underfilling primary search forces the pipeline's top-up.
-    const beforeHybrid = harness.hybridCalls();
+    // Hybrid: an underfilling primary search forces the pipeline's top-up —
+    // one row, below any fetch limit the plan can pick.
     stubQmd(
       ranked.slice(0, RECALL_SEARCH_HYBRID_PRIMARY_RESULTS),
       ranked.slice(0, RECALL_SEARCH_QMD_RESULTS),
     );
-    await measureColdWarm("recall_hybrid_topup", HYBRID_SUBJECT_BASE);
-    hybridTopUpCalls["recall_hybrid_topup_cold"] = harness.hybridCalls() - beforeHybrid;
+    const hybridDeltas = await measureColdWarm(
+      "recall_hybrid_topup",
+      HYBRID_SUBJECT_BASE,
+      "hot_qmd",
+    );
+    hybridTopUpCalls["recall_hybrid_topup_cold"] = hybridDeltas.coldHybrid;
+    hybridTopUpCalls["recall_hybrid_topup_warm"] = hybridDeltas.warmHybrid;
 
     const client = await qmdClientLegs(dir, samples, RECALL_SEARCH_QMD_RESULTS);
     legs.push(client.cold, client.warm);
+
+    const routerQueries: Record<string, string[]> = {};
+    for (const call of harness.routerCalls()) {
+      (routerQueries[call.mode] ??= []).push(call.query);
+    }
 
     return {
       legs,
       corpusSize,
       sourcesUsed,
+      sourceMisses,
       hybridTopUpCalls,
+      routerQueries,
       qmdResultCount: RECALL_SEARCH_QMD_RESULTS,
     };
   } finally {
