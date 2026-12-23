@@ -43,8 +43,8 @@ function hasTable(db: BetterSqlite3Database, name: string): boolean {
 }
 
 function rebuiltAtOf(db: BetterSqlite3Database): string | undefined {
-  const value = db.prepare("SELECT value FROM meta WHERE key = 'rebuiltAt'").pluck().get();
-  return typeof value === "string" ? value : undefined;
+  // SAFETY: meta.value is a TEXT NOT NULL column, and get() returns undefined when there is no row.
+  return db.prepare("SELECT value FROM meta WHERE key = 'rebuiltAt'").pluck().get() as string | undefined;
 }
 
 /** Call before the rebuild reads any memory. Also makes a file from an older version note its changes. */
