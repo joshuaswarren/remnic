@@ -30,6 +30,8 @@ import {
 } from "@remnic/core/qmd-recall-cache";
 import {
   getCachedEntities,
+  getCachedEpisodeMap,
+  getCachedRuleMemories,
   setCachedMemories,
   setCachedArchivedMemories,
   setCachedEntities,
@@ -295,21 +297,102 @@ test("scope matrix: supersedeMemory clears every cache layer and evicts QMD", as
   });
 });
 
-test("scope matrix: writeEntity clears entities + QMD (entity-write scope)", async () => {
+test("scope matrix: writeEntity clears entities + QMD and keeps the memory views (entity-write scope)", async () => {
   await withStorage(async (storage, dir) => {
     seedAllLayers(dir);
+    const corpusBefore = storage.getMemoryCorpusVersion();
+    const statusBefore = storage.getMemoryStatusVersion();
     await storage.writeEntity("Test Person", "person", ["Test Person is a test entity"], {
       source: "test",
     });
-    // writeEntity bumps memory-status (the correctness backstop kept full per
-    // #1904 Step 3.4), so it clears every layer — a superset of the entity-write
-    // scope. The entity-write guarantee (entities + QMD cleared) is what matters.
-    for (const name of ["entities", "qmd-search", "qmd-recall"]) {
-      const layer = ALL_CACHE_LAYERS.find((l) => l.name === name);
-      assert.ok(layer);
-      assert.equal(layer.hasEntriesFor(dir), false, `entity-write must clear "${name}"`);
+    const cleared = ["entities", "qmd-search", "qmd-recall"];
+    for (const layer of ALL_CACHE_LAYERS) {
+      const expected = !cleared.includes(layer.name);
+      assert.equal(
+        layer.hasEntriesFor(dir),
+        expected,
+        `entity-write must ${expected ? "keep" : "clear"} "${layer.name}"`,
+      );
     }
-    assertAllLayersEmpty(dir, "writeEntity");
+    assert.equal(storage.getMemoryCorpusVersion(), corpusBefore, "no memory file changed");
+    assert.ok(storage.getMemoryStatusVersion() > statusBefore, "entity views keyed on memory-status must rebuild");
+  });
+});
+
+test("scope matrix: writeEntity clears every cache layer when scoped invalidation is off", async () => {
+  await withStorage(async (storage, dir) => {
+    StorageManager.setScopedCacheInvalidationDefault(dir, false);
+    seedAllLayers(dir);
+    const lifecycleBefore = storage.getMemoryLifecycleVersion();
+    await storage.writeEntity("Test Person", "person", ["Test Person is a test entity"], { source: "test" });
+    assertAllLayersEmpty(dir, "writeEntity with scopedCacheInvalidationEnabled=false");
+    assert.ok(storage.getMemoryLifecycleVersion() > lifecycleBefore);
+  });
+});
+
+test("memory lifecycle version ignores entity writes and moves on a supersede, across instances", async () => {
+  await withStorage(async (storage, dir) => {
+    const { id: oldId } = await storage.writeMemory("fact", "old fact", { source: "test" });
+    const { id: newId } = await storage.writeMemory("fact", "new fact", { source: "test" });
+    const peer = new StorageManager(dir);
+    const before = peer.getMemoryLifecycleVersion();
+    await storage.writeEntity("Test Person", "person", ["Test Person is a test entity"], { source: "test" });
+    await storage.writeEntity("Test Person", "person", ["Test Person has a second fact"], { source: "test" });
+    assert.equal(peer.getMemoryLifecycleVersion(), before, "an entity write changes no memory");
+    assert.equal(await storage.supersedeMemory(oldId, newId, "newer replaces older"), true);
+    assert.ok(peer.getMemoryLifecycleVersion() > before, "a superseded memory must be seen by peers");
+  });
+});
+
+test("an access-count flush keeps the QMD rows and serves the new counts from the kept rule view", async () => {
+  await withStorage(async (storage, dir) => {
+    const { id: ruleId } = await storage.writeMemory("rule", "IF a deploy fails THEN roll back", { source: "test" });
+    const memories = await storage.readAllMemories();
+    const version = storage.getMemoryCorpusVersion();
+    setCachedRuleMemories(dir, memories, version);
+    const episodes = memories.map((memory): MemoryFile => ({
+      ...memory,
+      frontmatter: { ...memory.frontmatter, memoryKind: "episode" },
+    }));
+    setCachedEpisodeMap(dir, episodes, version);
+    setCachedQmdSearch(`qmd-search:${dir}`, [{ path: `${dir}/facts/h1.md` }]);
+    setCachedQmdRecall(`qmd-recall:${dir}`, { bundle: dir }, { maxEntries: 16 });
+
+    await storage.flushAccessTracking([
+      { memoryId: ruleId, newCount: 9, lastAccessed: "2026-07-16T00:00:00.000Z" },
+    ]);
+
+    const after = storage.getMemoryCorpusVersion();
+    assert.ok(after > version, "peers must still see the flush");
+    for (const name of ["qmd-search", "qmd-recall"]) {
+      assert.equal(ALL_CACHE_LAYERS.find((layer) => layer.name === name)?.hasEntriesFor(dir), true, name);
+    }
+    const rules = getCachedRuleMemories(dir, after);
+    assert.equal(rules?.byId.get(ruleId)?.frontmatter.accessCount, 9);
+    assert.equal(rules?.all.find((memory) => memory.frontmatter.id === ruleId)?.frontmatter.accessCount, 9);
+    assert.equal(getCachedEpisodeMap(dir, after)?.get(ruleId)?.frontmatter.accessCount, 9);
+  });
+});
+
+test("an access-count flush evicts the QMD rows when scoped invalidation is off", async () => {
+  await withStorage(async (storage, dir) => {
+    const { id } = await storage.writeMemory("fact", "trackable", { source: "test" });
+    StorageManager.setScopedCacheInvalidationDefault(dir, false);
+    seedAllLayers(dir);
+    await storage.flushAccessTracking([{ memoryId: id, newCount: 3, lastAccessed: "2026-07-16T00:00:00.000Z" }]);
+    assertOnlyDerivedAndGlobalCleared(dir, "flushAccessTracking with scopedCacheInvalidationEnabled=false");
+  });
+});
+
+test("an access-count flush evicts the derived views when their version is not the one it patched", async () => {
+  await withStorage(async (storage, dir) => {
+    const { id } = await storage.writeMemory("fact", "trackable", { source: "test" });
+    seedAllLayers(dir);
+    await storage.flushAccessTracking([{ memoryId: id, newCount: 3, lastAccessed: "2026-07-16T00:00:00.000Z" }]);
+    const derived = ["derived-episode-map", "derived-rule-memories"];
+    for (const layer of ALL_CACHE_LAYERS) {
+      if (derived.includes(layer.name)) assert.equal(layer.hasEntriesFor(dir), false, layer.name);
+    }
   });
 });
 

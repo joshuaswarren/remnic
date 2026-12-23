@@ -138,7 +138,7 @@ export const PREFERENCE_REFRESH_MS = 5 * 60_000;
 
 type PreferenceStorage = Pick<
   StorageManager,
-  "dir" | "hotCacheKeyId" | "isHotCacheEnabled" | "getMemoryStatusVersion" | "readAllMemories"
+  "dir" | "hotCacheKeyId" | "isHotCacheEnabled" | "getMemoryLifecycleVersion" | "readAllMemories"
 >;
 
 interface PreferenceEntry {
@@ -169,7 +169,7 @@ async function consolidateFrom(
  * Preferences come from the whole corpus but change slowly, and a corpus
  * re-read takes tens of seconds on a large store. Recall waits for the
  * consolidation only the first time and after a deletion or status change
- * (the memory-status version moved), so a removed or superseded preference
+ * (the memory lifecycle version moved), so a removed or superseded preference
  * never reaches a prompt. Otherwise it gets the last result at once, and a
  * result older than {@link PREFERENCE_REFRESH_MS} starts one background
  * rebuild for new memories (#3752). The key includes each store's
@@ -190,7 +190,7 @@ export async function readConsolidatedPreferences(
     storages.map((storage) => [storage.dir, storage.hotCacheKeyId()]),
     options,
   ]);
-  const statusOf = () => storages.map((storage) => storage.getMemoryStatusVersion()).join(",");
+  const statusOf = () => storages.map((storage) => storage.getMemoryLifecycleVersion()).join(",");
   const statusVersion = statusOf();
   const entry = preferencesByKey.get(key);
   if (!entry || entry.statusVersion !== statusVersion) {

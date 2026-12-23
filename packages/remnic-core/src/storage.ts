@@ -80,6 +80,8 @@ import {
   getHotCacheEntry,
   invalidateAllForDir,
   invalidateDerivedAndGlobalForDir,
+  layersKeptAfterAccessFlush,
+  withFlushedAccess,
   invalidateForScope,
   invalidateForScopeExceptHot,
   setCachedMemories,
@@ -275,7 +277,7 @@ import {
   type SealedMemoryEnvelope,
 } from "./write-envelope.js";
 import { isDirectorySidecarsEnabledForDir, refreshDirectorySidecarsAfterWrite } from "./directory-sidecars.js";
-type SharedVersionKind = "memory-status" | "artifact-write" | "cold-write" | "memory-corpus" | "entity-mutation";
+type SharedVersionKind = "memory-status" | "entity-status" | "artifact-write" | "cold-write" | "memory-corpus" | "entity-mutation";
 
 export interface ReextractJobRequest {
   memoryId: string;
@@ -1770,6 +1772,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   static readonly ARTIFACT_INDEX_CACHE_TTL_MS = 60_000; // 1 minute
   private static readonly artifactWriteVersionByDir = new Map<string, number>();
   private static readonly memoryStatusVersionByDir = new Map<string, number>();
+  private static readonly entityStatusVersionByDir = new Map<string, number>();
   // Corpus version sentinel (issue #1902): bumped on every memory-FILE mutation
   // so the version-keyed hot-memories cache stays coherent across processes,
   // without touching memory-status (which would invalidate the entity cache on
@@ -2405,14 +2408,30 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // after status/lifecycle/bulk mutations (#1902); invalidateAllForDir
     // below drops the hot layer locally.
     this.bumpSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir);
-    // Invalidation chokepoint (#1535): several status/entity mutations
-    // (supersede, archiveMemories, writeEntity, commitment cleanup) never
-    // call invalidateAllMemoriesCache; the TTL-based QMD caches need this
-    // eager clear.
+    // Invalidation chokepoint (#1535): several status mutations (supersede,
+    // archiveMemories, commitment cleanup) never call invalidateAllMemoriesCache;
+    // the TTL-based QMD caches need this eager clear.
     invalidateAllForDir(this.baseDir);
   }
 
+  /** An entity file changed. Memory-status moves for the entity views keyed on it, but no memory file did. */
+  protected bumpEntityStatusVersion(): void {
+    if (StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) === false) return this.bumpMemoryStatusVersion();
+    this.bumpSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir);
+    this.bumpSharedVersion("entity-status", StorageManager.entityStatusVersionByDir);
+    invalidateForScope(this.baseDir, "entity-write");
+  }
+
   getMemoryStatusVersion(): number { return this.readSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir); }
+
+  /**
+   * Memory-status bumps that entity writes did not cause. A process that does not
+   * record entity bumps, or a read between the two, can only make this look newer.
+   */
+  getMemoryLifecycleVersion(): number {
+    const entityBumps = this.readSharedVersion("entity-status", StorageManager.entityStatusVersionByDir);
+    return this.getMemoryStatusVersion() - entityBumps;
+  }
 
   /**
    * Entity content revision used by migration discovery and entity-page cache coherence.
@@ -4499,6 +4518,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     StorageManager.coldMemoriesCache.clear(); // also wipe the cold-scan TTL cache
     StorageManager.artifactWriteVersionByDir.clear();
     StorageManager.memoryStatusVersionByDir.clear();
+    StorageManager.entityStatusVersionByDir.clear();
     StorageManager.memoryCorpusVersionByDir.clear();
     StorageManager.entityMutationVersionByDir.clear();
     StorageManager.coldWriteVersionByDir.clear();
@@ -6586,41 +6606,23 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       const { produced, exclusive } = this.bumpMemoryCorpusVersionExclusive({
         indexedText: entityRefMoved ? undefined : false,
       });
-      // Drop the in-flight read slot after the bump (parity with
-      // patchHotMemoriesCache, Cursor Medium #1902): a readAllMemories scan that
-      // started before the flush would otherwise keep awaiting a pre-flush scan
-      // and could republish it at the old version, clobbering our patches. New
-      // readers now start a fresh scan at the bumped version.
+      // Drop the in-flight read slot after the bump: a scan that started before the
+      // flush could republish the corpus at the old version and lose our patches (#1902).
       deleteInFlightReadsForDir(this.baseDir);
-      if (
-        warm &&
+      const canRekey =
         exclusive &&
         !entityRefMoved &&
         produced === prevVersion + 1 &&
         this.getMemoryCorpusVersion() === produced &&
-        this.hotCacheKeyId() === keyId
-      ) {
+        this.hotCacheKeyId() === keyId;
+      if (warm && canRekey) {
         const cur = getCachedMemories(this.baseDir, prevVersion, keyId);
         if (cur) {
-          // Re-apply our patches on top of whatever is cached at prevVersion
-          // before re-keying (Cursor Medium #1902): a concurrent readAllMemories
-          // that finished in the prevVersion epoch may have republished a full
-          // UNpatched corpus via its publish guard, clobbering our in-loop
-          // updateCacheOnWrite patches. Re-applying is idempotent and makes the
-          // re-key robust to that race; the publish guard blocks any scan
-          // finishing AFTER our bump, so this is the only window.
-          const reapplied = cur.map((m) => {
-            const patch = appliedPatches.get(path.resolve(m.path));
-            return patch
-              ? {
-                  ...m,
-                  frontmatter: { ...m.frontmatter, accessCount: patch.accessCount, lastAccessed: patch.lastAccessed },
-                }
-              : m;
-          });
+          // Re-apply our patches before re-keying (#1902): a scan that finished at
+          // prevVersion may have republished an unpatched corpus over them.
           setCachedMemories(
             this.baseDir,
-            reapplied,
+            cur.map((memory) => withFlushedAccess(memory, appliedPatches)),
             produced,
             keyId,
             this.hotCacheTtlMs(),
@@ -6628,12 +6630,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
           );
         }
       }
-      // Evict the derived (episode/rule) + global (QMD recall/search) layers,
-      // mirroring patchHotMemoriesCache (Cursor Medium, #1902). The hot layer is
-      // patched + re-keyed above; without this the derived caches linger at
-      // prevVersion and the QMD recall bundle keeps pre-flush accessCount-based
-      // boost ordering until an unrelated mutation invalidates them.
-      invalidateDerivedAndGlobalForDir(this.baseDir);
+      const rekey = canRekey ? { from: prevVersion, to: produced, keyId } : null;
+      const evictAll = entityRefMoved || StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) === false;
+      const keep = evictAll ? [] : layersKeptAfterAccessFlush(this.baseDir, appliedPatches, rekey);
+      invalidateDerivedAndGlobalForDir(this.baseDir, keep);
       log.debug(`flushed access tracking for ${updated} memories`);
     }
     return updated;

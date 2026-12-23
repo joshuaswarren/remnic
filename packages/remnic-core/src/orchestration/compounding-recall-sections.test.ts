@@ -43,7 +43,7 @@ interface FakeStore {
   hotCache: boolean;
   hotCacheKeyId(): string;
   isHotCacheEnabled(): boolean;
-  getMemoryStatusVersion(): number;
+  getMemoryLifecycleVersion(): number;
   readAllMemories(): Promise<MemoryFile[]>;
 }
 
@@ -62,7 +62,7 @@ function fakeStore(dir: string, corpus: MemoryFile[], keyId = ""): FakeStore {
     isHotCacheEnabled() {
       return this.hotCache;
     },
-    getMemoryStatusVersion() {
+    getMemoryLifecycleVersion() {
       return this.statusVersion;
     },
     async readAllMemories() {
@@ -205,7 +205,7 @@ test("a failed shared corpus read rejects every waiter and the next recall start
   assert.equal(store.reads, 2);
 });
 
-test("a recall that sees a newer memory-status version does not reuse an older in-flight read", async () => {
+test("a recall that sees a newer memory lifecycle version does not reuse an older in-flight read", async () => {
   const store = fakeStore("/prefs-singleflight-status", [memory("The user likes React for dashboards.")]);
   const gate = Promise.withResolvers<void>();
   store.gate = gate.promise;
@@ -306,7 +306,7 @@ function preferenceMemory(content: string, category: "preference" | "correction"
 function profileStorages(store: FakeStore): StorageManager[] {
   const view: Pick<
     StorageManager,
-    "dir" | "hotCacheKeyId" | "isHotCacheEnabled" | "getMemoryStatusVersion" | "readAllMemories"
+    "dir" | "hotCacheKeyId" | "isHotCacheEnabled" | "getMemoryLifecycleVersion" | "readAllMemories"
   > = store;
   // SAFETY: readConsolidatedPreferences uses only these five members.
   return [view as StorageManager];

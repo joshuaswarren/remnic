@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import path from "node:path";
 import type { EntityFile, MemoryFile } from "./types.js";
 import { clearQmdRecallCache, qmdRecallCacheSize } from "./qmd-recall-cache.js";
 
@@ -690,6 +691,48 @@ export function invalidateDerivedAndGlobalForDir(
     layer.invalidateForDir(baseDir);
   }
 }
+
+/** Path (resolved) to the access fields a flush just wrote for that memory. */
+export type FlushedAccess = ReadonlyMap<string, { accessCount: number; lastAccessed: string }>;
+
+export function withFlushedAccess(memory: MemoryFile, flushed: FlushedAccess): MemoryFile {
+  const access = flushed.get(path.resolve(memory.path));
+  return access ? { ...memory, frontmatter: { ...memory.frontmatter, ...access } } : memory;
+}
+
+/**
+ * The layers a flush of access counts must not evict. A recall's search rows are
+ * cached before ranking, and ranking reads access counts from the memory files,
+ * so the QMD layers hold nothing the flush changes. The derived views hold the
+ * flushed memories, so they are patched and moved to the new corpus version.
+ * `rekey` is null when another writer may have changed the corpus too; the
+ * derived views are then left to be evicted.
+ */
+export function layersKeptAfterAccessFlush(
+  baseDir: string,
+  flushed: FlushedAccess,
+  rekey: { from: number; to: number; keyId: string } | null,
+): string[] {
+  const kept = ["qmd-search", "qmd-recall"];
+  if (!rekey) return kept;
+  const isCurrent = (entry: DerivedCacheEntry<unknown> | undefined): boolean =>
+    entry?.version === rekey.from && entry.keyId === rekey.keyId;
+  const episodes = episodeMapByDir.get(baseDir);
+  if (episodes && isCurrent(episodes)) {
+    for (const [id, memory] of episodes.data) episodes.data.set(id, withFlushedAccess(memory, flushed));
+    episodes.version = rekey.to;
+    kept.push("derived-episode-map");
+  }
+  const rules = ruleMemoriesByDir.get(baseDir);
+  if (rules && isCurrent(rules)) {
+    for (const [id, memory] of rules.data.byId) rules.data.byId.set(id, withFlushedAccess(memory, flushed));
+    rules.data.all = rules.data.all.map((memory) => withFlushedAccess(memory, flushed));
+    rules.version = rekey.to;
+    kept.push(DERIVED_RULE_MEMORIES_LAYER);
+  }
+  return kept;
+}
+
 
 export function clearMemoryCache(baseDir?: string): void {
   if (baseDir) {

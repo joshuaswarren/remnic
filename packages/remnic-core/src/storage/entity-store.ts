@@ -63,7 +63,7 @@ export interface EntityStoreDeps {
   /** Live class object of the host instance — shared static caches (see storage.ts storageManagerClass). */
   readonly storageManagerClass: typeof StorageManager;
   readonly baseDir: string;
-  bumpMemoryStatusVersion(): void;
+  bumpEntityStatusVersion(): void;
   /** Entity-mutation sentinel for the migration fingerprint (issue #2213). */
   bumpEntityMutationVersion(): void;
   ensureDirectories(): Promise<void>;
@@ -217,7 +217,7 @@ export class EntityStore {
       entity.aliases.push(alias);
       return true;
     });
-    if (wrote) this.deps.bumpMemoryStatusVersion();
+    if (wrote) this.deps.bumpEntityStatusVersion();
   }
 
   async writeEntity(
@@ -377,7 +377,7 @@ export class EntityStore {
 
     await this.deps.snapshotBeforeWrite(filePath, "write");
     await this.deps.writeStorageSecureFile(filePath, serializeEntityFile(entity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()));
-    this.deps.bumpMemoryStatusVersion(); // invalidate entity cache
+    this.deps.bumpEntityStatusVersion(); // invalidate entity cache
     const preBumpRevision = this.deps.getEntityMutationVersion();
     this.deps.bumpEntityMutationVersion();
     this.deps.patchKnowledgeIndexCache(entity, preBumpRevision);
@@ -596,7 +596,7 @@ export class EntityStore {
     }
     if (migrated > 0) {
       this.deps.invalidateKnowledgeIndexCache();
-      this.deps.bumpMemoryStatusVersion();
+      this.deps.bumpEntityStatusVersion();
     }
     return { total: entityNames.length, migrated };
   }
@@ -664,7 +664,7 @@ export class EntityStore {
     await this.deps.removeEntitySynthesisQueueEntries([
       ...new Set([name, this.deps.normalizeEntityName(entity.name, entity.type)]),
     ]);
-    this.deps.bumpMemoryStatusVersion(); // invalidate entity cache
+    this.deps.bumpEntityStatusVersion(); // invalidate entity cache
     const preBumpRevision = this.deps.getEntityMutationVersion();
     this.deps.bumpEntityMutationVersion();
     this.deps.patchKnowledgeIndexCache(entity, preBumpRevision);
