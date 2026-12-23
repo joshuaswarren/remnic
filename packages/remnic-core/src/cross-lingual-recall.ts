@@ -213,10 +213,10 @@ function refreshCorpusLanguage(storage: CorpusLanguageStorage, version: string, 
  * Wait for a current language sample. For startup, where nobody is blocked:
  * until a sample exists, a recall skips its cross-script plan.
  */
-export async function warmCorpusLanguage(storage: CorpusLanguageStorage): Promise<void> {
+export async function warmCorpusLanguage(storage: CorpusLanguageStorage, now: number = Date.now()): Promise<void> {
   const version = storage.getCorpusScanVersion();
   if (corpusLanguageCache.get(storage.dir)?.version === version) return;
-  await refreshCorpusLanguage(storage, version);
+  await refreshCorpusLanguage(storage, version, now);
 }
 
 /**
