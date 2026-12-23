@@ -295,9 +295,9 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
     qmd.dispose();
   }
   let current = await fallback;
-  // QMD failed and the parallel local read ran out of time while waiting on it:
+  // QMD failed or found nothing, and the parallel local read ran out of time:
   // read again now, inside what is left of this request's budget.
-  if (!current.rows.length && failures.length && local.timedOut) {
+  if (!current.rows.length && (failures.length || !partialAdmitted.length) && local.timedOut) {
     throwIfAborted(options.abortSignal);
     const retry = createEnrichmentAbortHandle(options.abortSignal,
       Math.max(LOCAL_READ_MS, resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs)));

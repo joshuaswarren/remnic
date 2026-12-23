@@ -238,6 +238,24 @@ test("a late QMD backend error still serves local memories in the same request",
   assert.equal(result.fallbackUsed, true);
 });
 
+test("an empty QMD answer still serves local memories when the parallel local read ran out of time", async (t) => {
+  const { id, orchestrator, recall } = await fixture(t);
+  liftRecallCeiling(t);
+  const storage = await orchestrator.getStorage(orchestrator.config.defaultNamespace);
+  const readWindow = storage.readMemoriesWindow.bind(storage);
+  let reads = 0;
+  t.mock.method(storage, "readMemoriesWindow", (options: Parameters<typeof readWindow>[0]) => {
+    reads += 1;
+    // Only the first, parallel local read hangs until its own budget aborts it.
+    return reads === 1 ? new Promise<never>(() => {}) : readWindow(options);
+  });
+  // The lexical plan needs every query word in one memory, so a healthy QMD can answer with nothing.
+  orchestrator.qmd.search = async () => [];
+  const { result } = await recall("Citrine launch port", undefined, undefined, 1, 60_000);
+  assert.deepEqual(result.memoryIds, [id]);
+  assert.match(result.context, /8312/);
+});
+
 test("a slow QMD search is dropped once local memory already has an answer", async (t) => {
   const { id, orchestrator, recall } = await fixture(t);
   orchestrator.config.qmdRecallCacheTtlMs = 0;
