@@ -38,6 +38,12 @@ export function isPropagatableReadError(error: ErrnoFailure): boolean {
   return error.code !== undefined && error.code !== "ENOENT";
 }
 
+/** The paths a bounded window read can consume: at most `limit`, corrections and other memories taking turns. */
+export interface CorpusScanWindow {
+  correctionsDir: string;
+  limit: number;
+}
+
 export interface CorpusScanWalkOptions {
   /** Memory root the walk is contained in. */
   baseDir: string;
@@ -45,6 +51,13 @@ export interface CorpusScanWalkOptions {
   startDirs: readonly string[];
   /** Strict mode: backend read failures propagate instead of being skipped. */
   propagateReadErrors?: boolean;
+  /**
+   * Allows the walk to stop early: it may then return only the newest `limit`
+   * corrections and the newest `limit` other memories, which hold every path
+   * the window can consume. The caller still orders them. `startDirs` must not
+   * contain one another.
+   */
+  window?: CorpusScanWindow;
   /**
    * Cancellation check at every directory/entry boundary. The inline reader
    * passes the corpus-read abort check; the worker passes its cancel flag.
@@ -67,7 +80,7 @@ export interface CorpusScanWalkOptions {
  * symlink mid-scan is refused rather than followed.
  */
 export async function collectContainedMarkdownPaths(options: CorpusScanWalkOptions): Promise<string[]> {
-  const { baseDir, startDirs, propagateReadErrors = false, checkCancelled } = options;
+  const { baseDir, startDirs, propagateReadErrors = false, checkCancelled, window } = options;
   const filePaths: string[] = [];
 
   // Resolve the memory root once: a missing root is an empty corpus and an
@@ -85,7 +98,8 @@ export async function collectContainedMarkdownPaths(options: CorpusScanWalkOptio
     return filePaths;
   }
 
-  const collectPaths = async (dir: string): Promise<void> => {
+  const readContainedDir = async (dir: string): Promise<ContainedDir> => {
+    const contained: ContainedDir = { files: [], subdirs: [] };
     checkCancelled?.();
     // Directory-level guard, isolated from per-entry handling: skip symlinked
     // or non-directory category dirs. A failure here means the whole subtree
@@ -99,9 +113,9 @@ export async function collectContainedMarkdownPaths(options: CorpusScanWalkOptio
       // ENOENT (absent category dir) is expected; a backend read error
       // (EACCES/EIO/…) propagates in strict census mode.
       if (propagateReadErrors && isPropagatableReadError(failure)) throw error;
-      return;
+      return contained;
     }
-    if (dirStat.isSymbolicLink()) return; // never follow symlinks out of the store (both modes)
+    if (dirStat.isSymbolicLink()) return contained; // never follow symlinks out of the store (both modes)
     if (!dirStat.isDirectory()) {
       // A category root that EXISTS but is not a directory (e.g. `facts/`
       // replaced by a regular file) is a layout/backend failure: a strict
@@ -110,7 +124,7 @@ export async function collectContainedMarkdownPaths(options: CorpusScanWalkOptio
       if (propagateReadErrors) {
         throw new Error(`corpus scan: expected a directory but found a non-directory at ${dir}`);
       }
-      return;
+      return contained;
     }
     let entries: Dirent[];
     try {
@@ -122,10 +136,9 @@ export async function collectContainedMarkdownPaths(options: CorpusScanWalkOptio
       // partial subtree is not silently counted. ENOENT (vanished mid-scan)
       // and other non-propagatable failures skip the directory.
       if (propagateReadErrors && isPropagatableReadError(failure)) throw error;
-      return;
+      return contained;
     }
 
-    const subdirs: string[] = [];
     for (const entry of entries) {
       // Outside the per-entry handling below, which deliberately swallows
       // non-propagatable errors — a cancellation must never be swallowed with
@@ -136,25 +149,93 @@ export async function collectContainedMarkdownPaths(options: CorpusScanWalkOptio
       if (isMacOsReplicationJunkBasename(entry.name)) continue;
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        subdirs.push(fullPath);
+        contained.subdirs.push(fullPath);
       } else if (entry.name.endsWith(".md")) {
-        filePaths.push(fullPath);
+        contained.files.push(fullPath);
       }
     }
-    // Recurse into real subdirectories regardless of any single poisoned entry
-    // above, so valid nested in-store memories are never dropped.
-    for (const subdir of subdirs) {
-      await collectPaths(subdir);
-    }
+    return contained;
   };
 
-  for (const dir of startDirs) {
-    await collectPaths(dir);
+  // A strict census has to see every directory, so it never takes the short walk.
+  if (window && !propagateReadErrors && startDirs.includes(window.correctionsDir) && !pathOrderIgnoresSeparators) {
+    const others = startDirs.filter((dir) => dir !== window.correctionsDir);
+    for (const subdirs of [[window.correctionsDir], others]) {
+      const newest = await collectNewestPaths({ files: [], subdirs }, window.limit, readContainedDir);
+      for (const file of newest) filePaths.push(file);
+    }
+  } else {
+    const collectPaths = async (dir: string): Promise<void> => {
+      const { files, subdirs } = await readContainedDir(dir);
+      for (const file of files) filePaths.push(file);
+      // Recurse into real subdirectories regardless of any single poisoned entry
+      // above, so valid nested in-store memories are never dropped.
+      for (const subdir of subdirs) {
+        await collectPaths(subdir);
+      }
+    };
+    for (const dir of startDirs) {
+      await collectPaths(dir);
+    }
   }
   // A signal that fired during the last directory read would otherwise return a
   // truncated path list as if it were the whole corpus (issue #2307 review).
   checkCancelled?.();
   return filePaths;
+}
+
+/** What one in-store directory holds: memory files and real subdirectories, as full paths. */
+interface ContainedDir {
+  files: string[];
+  subdirs: string[];
+}
+
+const letterOrder = new Intl.Collator(undefined, { sensitivity: "base" });
+
+/**
+ * Some locales skip punctuation when comparing, `/` included. A directory's
+ * name then says nothing about where its files sort, so the walk reads them all.
+ */
+const pathOrderIgnoresSeparators = letterOrder.resolvedOptions().ignorePunctuation;
+
+/**
+ * The first `limit` paths under `root` in descending `localeCompare` order,
+ * opening only the directories that can hold them.
+ *
+ * `localeCompare` settles two strings at their first differing letter. So when
+ * two entries differ by more than case or accents, everything below one sorts
+ * before everything below the other, and the later one can wait. Entries that
+ * differ only by case or accents are decided by the rest of the path: those are
+ * read together and sorted by full path.
+ */
+async function collectNewestPaths(
+  root: ContainedDir,
+  limit: number,
+  readDir: (dir: string) => Promise<ContainedDir>,
+): Promise<string[]> {
+  const entries = [
+    ...root.files.map((file) => ({ key: file, dir: undefined })),
+    ...root.subdirs.map((dir) => ({ key: `${dir}${path.sep}`, dir })),
+  ].sort((left, right) => right.key.localeCompare(left.key));
+
+  const newest: string[] = [];
+  for (let start = 0; start < entries.length && newest.length < limit; ) {
+    let end = start + 1;
+    while (end < entries.length && letterOrder.compare(entries[start].key, entries[end].key) === 0) end += 1;
+    const group: string[] = [];
+    for (const { key, dir } of entries.slice(start, end)) {
+      if (dir === undefined) {
+        group.push(key);
+        continue;
+      }
+      // Loops, not `push(...paths)`: a large limit would overflow the argument list.
+      for (const file of await collectNewestPaths(await readDir(dir), limit - newest.length, readDir)) group.push(file);
+    }
+    if (end - start > 1) group.sort((left, right) => right.localeCompare(left));
+    for (const file of group) newest.push(file);
+    start = end;
+  }
+  return newest.slice(0, limit);
 }
 
 /**

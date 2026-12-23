@@ -161,14 +161,27 @@ export function keepOvertakenScan(
 }
 
 /**
- * A memory changed: stop serving the entry, but keep it as a reuse source like
- * {@link keepOvertakenScan} does. An entry without a snapshot cannot be checked
- * against disk, so it is dropped.
+ * Run an invalidation for a change to exactly one known file. The entry is no
+ * longer served, but stays as a reuse source like {@link keepOvertakenScan}
+ * leaves one, without the stamp of that file.
+ *
+ * Only for a known file: a change that does not name its files may have restored
+ * a file's old size and modification time, as offline sync can, and then the
+ * stamps prove nothing. `changedPath` undefined drops the entry.
  */
-function retireHotEntry(baseDir: string): void {
+export function invalidateForChangedFile(
+  baseDir: string,
+  changedPath: string | undefined,
+  invalidate: (baseDir: string) => void,
+): void {
   const entry = hotCacheByDir.get(baseDir);
-  if (entry?.stats && isHotReuseAllowed(baseDir)) entry.version = 0;
-  else hotCacheByDir.delete(baseDir);
+  invalidate(baseDir);
+  // A read that is running may already hold the old record of the unnamed file. It must not be kept either.
+  if (changedPath === undefined) countRelease(baseDir);
+  if (changedPath === undefined || !entry?.stats || !isHotReuseAllowed(baseDir)) return;
+  entry.version = 0;
+  entry.stats.delete(changedPath);
+  hotCacheByDir.set(baseDir, entry);
 }
 
 /**
@@ -647,12 +660,32 @@ export interface MemoryCacheLayer {
   readonly hasEntriesFor: (baseDir: string) => boolean;
 }
 
+/** One memory file as it was parsed, with the stamp of the file version it came from. */
+export interface ReusableRead {
+  stamp: string;
+  memory: MemoryFile;
+}
+
+const reusableReadsByDir = new Map<string, { keyId: string; files: Map<string, ReusableRead> }>();
+
+/**
+ * Files read for the rule and procedure views, by path. Nothing here may be
+ * served without a fresh stat of the file: use `readMemoryUnlessUnchanged`.
+ */
+export function reusableReadsFor(baseDir: string, keyId: string): Map<string, ReusableRead> {
+  const entry = reusableReadsByDir.get(baseDir);
+  if (entry?.keyId === keyId) return entry.files;
+  const files = new Map<string, ReusableRead>();
+  reusableReadsByDir.set(baseDir, { keyId, files });
+  return files;
+}
+
 export const ALL_CACHE_LAYERS: readonly MemoryCacheLayer[] = [
   {
     name: "hot-memories",
     scope: "dir",
     evictOn: { "memory-create": true, "memory-mutate": true, "secure-key-change": true },
-    invalidateForDir: retireHotEntry,
+    invalidateForDir: (baseDir) => void hotCacheByDir.delete(baseDir),
     clearAll: () => hotCacheByDir.clear(),
     // A retired entry is never served, only checked file by file for reuse.
     hasEntriesFor: (baseDir) => (hotCacheByDir.get(baseDir)?.version ?? 0) !== 0,
@@ -699,6 +732,15 @@ export const ALL_CACHE_LAYERS: readonly MemoryCacheLayer[] = [
     hasEntriesFor: (baseDir) => ruleMemoriesByDir.has(baseDir),
   },
   {
+    name: "reusable-reads",
+    scope: "dir",
+    // Each file is checked before use, so a write does not have to evict the others.
+    evictOn: { "secure-key-change": true },
+    invalidateForDir: (baseDir) => void reusableReadsByDir.delete(baseDir),
+    clearAll: () => reusableReadsByDir.clear(),
+    hasEntriesFor: (baseDir) => (reusableReadsByDir.get(baseDir)?.files.size ?? 0) > 0,
+  },
+  {
     name: "qmd-search",
     scope: "global",
     evictOn: { "memory-mutate": true, "entity-write": true, "secure-key-change": true },
@@ -734,13 +776,12 @@ export function invalidateAllForDir(baseDir: string): void {
 }
 
 /**
- * {@link invalidateAllForDir}, and also release the memories themselves instead
- * of keeping them for reuse. For a changed encryption key, after which decrypted
+ * {@link invalidateAllForDir}, and also keep a read that is running from bringing
+ * the memories back. For a changed encryption key and a purge, after which the
  * text must not stay in this process.
  */
 export function forgetAllForDir(baseDir: string): void {
   invalidateAllForDir(baseDir);
-  hotCacheByDir.delete(baseDir);
   countRelease(baseDir);
 }
 
@@ -804,10 +845,12 @@ export function invalidateDerivedAndGlobalForDir(
   // entities layer is keyed on memory-status, which plain create/content writes
   // deliberately do NOT bump (so entity retrieval stays warm); and the
   // archive-memories layer is version-keyed on the archive tier, untouched by a
-  // hot-tier write. Evict ONLY the derived (episode/rule) and global (QMD) views.
+  // hot-tier write. The reusable reads are checked against their file on every
+  // use. Evict ONLY the derived (episode/rule) and global (QMD) views.
   for (const layer of ALL_CACHE_LAYERS) {
     if (
       layer.name === "hot-memories" ||
+      layer.name === "reusable-reads" ||
       layer.name === "entities" ||
       layer.name === "archive-memories"
     ) {

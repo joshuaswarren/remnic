@@ -16,6 +16,7 @@ export type RuleMemoryFastStorage = Pick<
   "dir" | "getMemoryCorpusVersion" | "hotCacheTtlMs" | "isHotCacheEnabled" | "hotCacheKeyId" | "readMemoryByPath"
 >;
 import type { MemoryFile } from "./types.js";
+import { readMemoryUnlessUnchanged } from "./unchanged-memory-reads.js";
 import { getCategoryDir } from "./utils/category-dir.js";
 
 /** Categories small enough to list from their own directory on a recall. */
@@ -180,7 +181,7 @@ async function runRuleDirScan(
           if (st.isSymbolicLink() || !st.isFile()) return null;
           const realFile = await realpath(fp);
           if (!realFile.startsWith(rootPrefix)) return null;
-          return await storage.readMemoryByPath(realFile);
+          return await readMemoryUnlessUnchanged(storage, realFile);
         } catch (err) {
           if (err instanceof Error && hasEnoentCode(err)) return null;
           if (err instanceof Error && err.name === "SecureStoreLockedError") {
