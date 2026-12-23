@@ -1,6 +1,7 @@
 export type CarriedMemorySnippet = {
   memorySnippets: string[];
   memorySnippetOrigins?: Array<string | undefined>;
+  memorySnippetConfidences?: number[];
 };
 
 /**
@@ -14,6 +15,7 @@ export function applyCarriedMemorySnippets(
     canonicalId: string;
     memorySnippets: string[];
     memorySnippetOrigins?: Array<string | undefined>;
+    memorySnippetConfidences?: number[];
   }>,
   carried: ReadonlyMap<string, CarriedMemorySnippet>,
 ): boolean {
@@ -26,6 +28,7 @@ export function applyCarriedMemorySnippets(
     }
     entry.memorySnippets = previous.memorySnippets.slice();
     if (previous.memorySnippetOrigins) entry.memorySnippetOrigins = previous.memorySnippetOrigins.slice();
+    if (previous.memorySnippetConfidences) entry.memorySnippetConfidences = previous.memorySnippetConfidences.slice();
   }
   return missing;
 }

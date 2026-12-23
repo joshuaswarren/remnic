@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { calibratedConfidence } from "@remnic/core/memory-worth";
+
 import {
   containsAnswer,
+  expectedCalibrationError,
   llmBinaryJudgeScoreDetailed,
   llmJudgeScoreDetailed,
   recallAtK,
@@ -15,6 +18,53 @@ import {
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+test("expectedCalibrationError weights each bin's gap by its share of samples", () => {
+  const perfect = [
+    { confidence: 1, correct: true },
+    { confidence: 0, correct: false },
+  ];
+  assert.equal(expectedCalibrationError(perfect), 0);
+  // Bin 0.9: gap |0.9 - 0.5| over 2 of 3 samples. Bin 0.2: gap |0.2 - 0| over 1 of 3.
+  const mixed = [
+    { confidence: 0.9, correct: true },
+    { confidence: 0.9, correct: false },
+    { confidence: 0.2, correct: false },
+  ];
+  assert.ok(Math.abs(expectedCalibrationError(mixed) - (0.4 * 2 + 0.2) / 3) < 1e-12);
+});
+
+test("expectedCalibrationError rejects input that has no defined score", () => {
+  assert.throws(() => expectedCalibrationError([]), RangeError);
+  assert.throws(() => expectedCalibrationError([{ confidence: Number.NaN, correct: true }]), RangeError);
+  assert.throws(() => expectedCalibrationError([{ confidence: 1.2, correct: true }]), RangeError);
+  // With no bins the one wrong, fully confident claim must not score as perfectly calibrated.
+  const wrong = [{ confidence: 1, correct: false }];
+  assert.equal(expectedCalibrationError(wrong), 1);
+  for (const bins of [0, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => expectedCalibrationError(wrong, bins), RangeError, String(bins));
+  }
+});
+
+test("outcome-calibrated confidence has a lower ECE than stated confidence on held-out answers", () => {
+  // Synthetic groups of ten claims: stated confidence, past outcomes per claim,
+  // and how many of the ten are right on a held-out question.
+  const groups = [
+    { confidence: 0.95, mw_success: 4, mw_fail: 4, correct: 5 },
+    { confidence: 0.9, mw_success: 1, mw_fail: 7, correct: 2 },
+    { confidence: 0.6, mw_success: 7, mw_fail: 1, correct: 9 },
+    { confidence: 0.3, mw_success: 2, mw_fail: 6, correct: 3 },
+  ];
+  const score = (confidenceOf: (group: (typeof groups)[number]) => number) =>
+    expectedCalibrationError(
+      groups.flatMap((group) =>
+        Array.from({ length: 10 }, (_, i) => ({ confidence: confidenceOf(group), correct: i < group.correct })),
+      ),
+    );
+  const stated = score((group) => group.confidence);
+  const calibrated = score(calibratedConfidence);
+  assert.ok(calibrated < 0.1 && stated > 0.3, `stated=${stated} calibrated=${calibrated}`);
+});
 
 test("llmJudgeScoreDetailed falls back deterministically after score failure", async () => {
   const result = await llmJudgeScoreDetailed(

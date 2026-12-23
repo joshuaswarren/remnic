@@ -1,4 +1,4 @@
-import { resolveNamespaceCapabilities } from "./capabilities.js";
+import { resolveCapabilities, resolveNamespaceCapabilities } from "./capabilities.js";
 import { readNativeChunks } from "./entity-recall-reads.js";
 import { renderAuthorityBoundContent } from "./recall-context-composition.js";
 import { createHash } from "node:crypto";
@@ -22,7 +22,9 @@ import {
   yieldEntityRecallScan,
   yieldEntityRecallScanEvery,
 } from "./entity-recall-cancellation.js";
-import { applyCarriedMemorySnippets } from "./entity-mention-carry.js";
+import { applyCarriedMemorySnippets, type CarriedMemorySnippet } from "./entity-mention-carry.js";
+import { ENTITY_ABSTENTION, withReliableClaims } from "./entity-claim-confidence.js";
+import { calibratedConfidence } from "./memory-worth.js";
 import {
   entityMentionCacheGeneration,
   entityMentionIdentity,
@@ -286,12 +288,13 @@ async function resolveEntityIndexStorages(
   }
   return storages.length > 0 ? storages : [storage];
 }
-type CarriedMemorySnippets = Map<string, { memorySnippets: string[]; memorySnippetOrigins?: (string | undefined)[] }>;
+type CarriedMemorySnippets = Map<string, CarriedMemorySnippet>;
 
 function carriedMemorySnippets(index: EntityMentionIndex): CarriedMemorySnippets {
   return new Map(index.entities.map((entry) => [entry.canonicalId, {
     memorySnippets: entry.memorySnippets.slice(),
     memorySnippetOrigins: entry.memorySnippetOrigins?.slice(),
+    memorySnippetConfidences: entry.memorySnippetConfidences?.slice(),
   }]));
 }
 
@@ -370,6 +373,49 @@ function hasFreshNativeExplicitMention(
     ],
   };
   return resolveLanguageIndependentExplicitCandidates(freshNativeIndex, query).length > 0;
+}
+
+async function linkMemorySnippets(
+  entities: ReadonlyMap<string, EntityMentionIndexEntry>,
+  memories: readonly MemoryFile[],
+  abortSignal?: AbortSignal,
+): Promise<void> {
+  let scanned = 0;
+  for (const memory of memories) {
+    scanned += 1;
+    await yieldEntityRecallScanEvery(scanned, abortSignal);
+    const entry = entities.get(memory.frontmatter.entityRef ?? "");
+    if (!entry) continue;
+    const snippet = await readMemorySnippet(memory);
+    const confidence = calibratedConfidence(memory.frontmatter);
+    const confidences = (entry.memorySnippetConfidences ??= []);
+    const duplicate = entry.memorySnippets.indexOf(snippet);
+    if (duplicate !== -1) {
+      confidences[duplicate] = Math.max(confidences[duplicate]!, confidence);
+      continue;
+    }
+    entry.memorySnippets.push(snippet);
+    entry.memorySnippetOrigins = [...(entry.memorySnippetOrigins ?? []), memory.frontmatter.origin];
+    confidences.push(confidence);
+  }
+}
+
+/**
+ * The candidates with their memory evidence read again. A drifted index is served
+ * while it rebuilds, and the confidence gate must not judge a claim on old outcomes.
+ */
+async function withCurrentMemorySnippets(
+  candidates: EntityCandidate[],
+  storages: StorageManager[],
+  abortSignal?: AbortSignal,
+): Promise<EntityCandidate[]> {
+  const current = candidates.map((candidate) => ({
+    ...candidate,
+    entry: { ...candidate.entry, memorySnippets: [], memorySnippetOrigins: undefined, memorySnippetConfidences: undefined },
+  }));
+  const memories = await Promise.all(storages.map((storage) => storage.readAllMemories({ abortSignal })));
+  await linkMemorySnippets(new Map(current.map(({ entry }) => [entry.canonicalId, entry])), memories.flat(), abortSignal);
+  return current;
 }
 
 async function buildEntityMentionIndex(
@@ -466,21 +512,11 @@ async function buildEntityMentionIndex(
     });
   }
 
-  scanned = 0;
   const pendingSnippetReconcile = carrySnippets
     ? applyCarriedMemorySnippets(entities.values(), carrySnippets)
     : false;
   if (!carrySnippets) {
-    for (const memory of memories) {
-      scanned += 1;
-      await yieldEntityRecallScanEvery(scanned, abortSignal);
-      const entry = typeof memory.frontmatter.entityRef === "string" ? entities.get(memory.frontmatter.entityRef) : undefined;
-      if (!entry) continue;
-      const snippet = await readMemorySnippet(memory);
-      if (entry.memorySnippets.includes(snippet)) continue;
-      entry.memorySnippets.push(snippet);
-      entry.memorySnippetOrigins = [...(entry.memorySnippetOrigins ?? []), memory.frontmatter.origin];
-    }
+    await linkMemorySnippets(entities, memories, abortSignal);
   }
   // Each remaining phase is another synchronous pass over the whole index
   // (alias map, native-chunk merge, sort, two full serializations). Yield between
@@ -1090,9 +1126,19 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
   const candidateLimit = queryCandidates.length === 0 && mode === "follow_up"
     ? 1
     : options.maxHints;
-  const rankedCandidates = candidates.slice(0, candidateLimit);
+  const gateClaims = resolveCapabilities(options.config).recallConfidenceGate;
+  const topCandidates = candidates.slice(0, candidateLimit);
+  // Compared with `index`, because a rebuild may have finished since this recall was given the old one.
+  const drifted = gateClaims && peekWarmEntityMentionIndex<EntityMentionIndex>(scopeKey, () => entityMentionIdentity(indexStorages)) !== index;
+  const rankedCandidates = drifted
+    ? await withCurrentMemorySnippets(topCandidates, indexStorages, options.abortSignal)
+    : topCandidates;
   const enriched = await Promise.all(
-    rankedCandidates.map(async (candidate) => {
+    rankedCandidates.map(async (ranked) => {
+      const { entry, abstained } = gateClaims
+        ? withReliableClaims(ranked.entry)
+        : { entry: ranked.entry, abstained: false };
+      const candidate = { ...ranked, entry };
       const requestedSectionKeys = new Set(
         resolveRequestedEntitySectionKeys(
           options.query,
@@ -1111,7 +1157,7 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
       return {
         candidate,
         snippets,
-        uncertainty: summarizeUncertainty(snippets),
+        uncertainty: abstained ? ENTITY_ABSTENTION : summarizeUncertainty(snippets),
       };
     }),
   );

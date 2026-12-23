@@ -15,7 +15,7 @@
  *     durable BEFORE the row retires; claimed saves hand over);
  *   - `reconcile` prunes rows whose keys left the state, atomically;
  *   - sealed rows refuse to read without the key (Locked/Decrypt propagate);
- *   - `saveAdmissionIdempotency` round-trips keys + order through `meta`.
+ *   - `saveAdmissionIdempotency` round-trips keys + order.
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync } from "node:fs";
@@ -511,7 +511,7 @@ test("remove deletes a session row idempotently", async () => {
   }
 });
 
-test("admission idempotency round-trips keys and order through the meta table", async () => {
+test("admission idempotency round-trips keys and order through the ring rows", async () => {
   const { wal, cleanup } = newWal();
   try {
     await wal.saveAdmissionIdempotency({
@@ -528,7 +528,7 @@ test("admission idempotency round-trips keys and order through the meta table", 
     );
     assert.deepEqual(loaded.admissionIdempotencyOrder, ["sess-a", "sess-b"]);
 
-    // Clearing persists as a meta delete, not an empty row.
+    // Clearing removes the rows.
     await wal.saveAdmissionIdempotency({ turns: [], lastExtractionAt: null, extractionCount: 0 });
     const cleared = await wal.load();
     assert.equal(cleared.admissionIdempotency, undefined);

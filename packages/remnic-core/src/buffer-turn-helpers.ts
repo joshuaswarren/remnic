@@ -75,6 +75,36 @@ export interface AmbientCaptureProvenance {
   ambientCapture?: boolean;
 }
 
+export interface AsrTurnProvenance {
+  /**
+   * True when this turn's text is a speech-to-text hypothesis that had not
+   * finalised when the turn was recorded (Workbooks #272, AmphionLive). Set
+   * by the ingesting ASR subsystem, never from tool arguments — same
+   * anti-spoofing rule as `ambientCapture`. Extraction drops these turns: a
+   * streaming hypothesis is not something the user committed to saying.
+   */
+  asrPartial?: boolean;
+  /**
+   * True when the utterance was aborted before it finished — barge-in, an
+   * early key release, capture stopped mid-sentence. Set by the ingesting ASR
+   * subsystem, never from tool arguments. Extraction drops these turns so an
+   * aborted voice turn cannot pollute long-term memory.
+   */
+  asrInterrupted?: boolean;
+}
+
+/**
+ * Aborted speech-to-text turns must never reach long-term memory extraction:
+ * extraction, temporal metadata and faithfulness evidence derive from committed
+ * turns only. Clearing accounts for the raw window by identity, so dropping an
+ * aborted turn never leaves a stuck turn.
+ */
+export function isAbortedAsrTurn(
+  turn: Pick<BufferTurn, "asrPartial" | "asrInterrupted">,
+): boolean {
+  return turn.asrPartial === true || turn.asrInterrupted === true;
+}
+
 export function describeError(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (err === null) return "null";
@@ -117,6 +147,12 @@ export function copyBufferTurn(turn: BufferTurn): BufferTurn {
   }
   if (typeof turn.ambientCapture === "boolean") {
     copy.ambientCapture = turn.ambientCapture;
+  }
+  if (turn.asrPartial !== undefined) {
+    copy.asrPartial = turn.asrPartial;
+  }
+  if (turn.asrInterrupted !== undefined) {
+    copy.asrInterrupted = turn.asrInterrupted;
   }
   if (turn.sourceValidAt !== undefined) {
     copy.sourceValidAt = turn.sourceValidAt;
@@ -211,6 +247,8 @@ export function bufferTurnsEqual(left: BufferTurn | undefined, right: BufferTurn
     left.sourceConnector === right.sourceConnector &&
     left.originRole === right.originRole &&
     left.ambientCapture === right.ambientCapture &&
+    left.asrPartial === right.asrPartial &&
+    left.asrInterrupted === right.asrInterrupted &&
     left.sourceValidAt === right.sourceValidAt &&
     left.acceptedCapture === right.acceptedCapture &&
     left.codingContext?.projectId === right.codingContext?.projectId &&
@@ -241,7 +279,7 @@ export function bufferTurnIdentityKey(turn: BufferTurn): string {
   const optFlag = (value: boolean | undefined): string =>
     value === undefined ? "\u0001undefined" : String(value);
   const ctx = turn.codingContext;
-  return JSON.stringify([
+  const fields = [
     turn.role,
     turn.content,
     turn.timestamp,
@@ -263,7 +301,13 @@ export function bufferTurnIdentityKey(turn: BufferTurn): string {
     opt(turn.writeNamespaceOverride),
     opt(turn.principalOverride),
     opt(turn.scopeProfileWritePlan ? scopeProfilePlanIdentity(turn.scopeProfileWritePlan) : undefined),
-  ]);
+  ];
+  // Digests of this key are stored in drain tombstones and the session WAL, so a turn without
+  // ASR provenance must keep the encoding it had before the tags existed.
+  if (turn.asrPartial !== undefined || turn.asrInterrupted !== undefined) {
+    fields.push(optFlag(turn.asrPartial), optFlag(turn.asrInterrupted));
+  }
+  return JSON.stringify(fields);
 }
 
 /**

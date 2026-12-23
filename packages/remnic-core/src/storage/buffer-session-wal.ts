@@ -52,6 +52,7 @@ import {
 } from "../secure-store/secure-fs.js";
 import type { BufferEntryState, BufferState, BufferTurn } from "../types.js";
 import { subtractBufferTurnsByMarkers, type BufferEntryCounts } from "../buffer-turn-helpers.js";
+import { ADMISSION_KEYS_DDL, WalAdmissionRing } from "./buffer-session-wal-admission.js";
 import {
   appendedTurns,
   hasSessionState,
@@ -77,7 +78,6 @@ export interface BufferSessionWalCrypto {
 }
 
 export const WAL_DB_NAME = "sessions.sqlite";
-const ADMISSION_META_KEY = "_admission-idempotency";
 
 /** Row-body wire shape: the same document `serializeSessionEntryChunks`
  *  emits — the turns themselves are opaque to this boundary (the module's
@@ -90,13 +90,6 @@ const walEntryBodySchema = z.object({
   extractionCount: z.number().optional(),
 });
 
-/** Meta-table payload for admission idempotency: a record of finite turn
- *  counts plus the optional admission order. */
-const walAdmissionMetaSchema = z.object({
-  keys: z.record(z.string(), z.number()).optional(),
-  order: z.array(z.string()).optional(),
-});
-
 interface SessionRow {
   key: string;
   updated_ms: number;
@@ -104,10 +97,6 @@ interface SessionRow {
   turn_count: number | null;
   last_extraction_at: string | null;
   extraction_count: number | null;
-}
-
-interface MetaRow {
-  value: Buffer;
 }
 
 interface CountRow {
@@ -223,11 +212,14 @@ export class BufferSessionWal {
     }
   >();
 
+  private readonly admissionRing: WalAdmissionRing;
+
   private constructor(
     private readonly stateDir: string,
     private readonly io: BufferFileIo,
     private readonly crypto: BufferSessionWalCrypto,
   ) {
+    this.admissionRing = new WalAdmissionRing(crypto, (name) => this.rowAadPath(name));
     this.claimsStore = new WalBufferDrainClaims(stateDir, io, {
       readEntry: (key) => this.readEntryStamp(key),
       deleteEntry: async (key, expectedRev) => {
@@ -380,7 +372,8 @@ export class BufferSessionWal {
        );
        CREATE TABLE IF NOT EXISTS wal_seq (
          seq INTEGER NOT NULL
-       );`,
+       );
+       ${ADMISSION_KEYS_DDL}`,
     );
     // Pre-rev dbs: add the column and give existing rows their rowid as a
     // starting revision — only distinctness matters for staged CAS, and the
@@ -804,64 +797,9 @@ export class BufferSessionWal {
     return counts;
   }
 
-  private readAdmissionMeta(db: BetterSqlite3Database): z.infer<typeof walAdmissionMetaSchema> | null {
-    // SAFETY: better-sqlite3 returns `unknown` for .get; the prepared
-    // statement selects only `value`, so the row is exactly { value }.
-    const row = db
-      .prepare("SELECT value FROM meta WHERE key = ?")
-      .get(ADMISSION_META_KEY) as MetaRow | undefined;
-    if (!row) return null;
-    try {
-      const plain = this.crypto.open(row.value, this.rowAadPath(`meta-${ADMISSION_META_KEY}.json`));
-      const parsed = walAdmissionMetaSchema.safeParse(
-        JSON.parse(plain.toString("utf8")));
-      if (parsed.success) return parsed.data;
-      log.warn("buffer: WAL admission meta row failed schema; treating as absent");
-    } catch (err) {
-      if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError) throw err;
-      log.warn(`buffer: unreadable WAL admission meta row; treating as absent (${err instanceof Error ? err.message : String(err)})`);
-    }
-    return null;
-  }
-
-  private writeAdmissionMeta(keys: Record<string, number>, order: string[]): void {
-    if (Object.keys(keys).length === 0) {
-      this.database().prepare("DELETE FROM meta WHERE key = ?").run(ADMISSION_META_KEY);
-      return;
-    }
-    const sealed = this.crypto.seal(
-      Buffer.from(JSON.stringify({ keys, order }), "utf8"),
-      this.rowAadPath(`meta-${ADMISSION_META_KEY}.json`),
-    );
-    this.database()
-      .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
-      .run(ADMISSION_META_KEY, sealed);
-  }
-
-  private readAdmissionIdempotency(
-    db: BetterSqlite3Database,
-  ): Pick<BufferState, "admissionIdempotency" | "admissionIdempotencyOrder"> {
-    const body = this.readAdmissionMeta(db);
-    const rawKeys = body?.keys;
-    if (rawKeys == null || Object.keys(rawKeys).length === 0) return {};
-    // SAFETY: freshly created null-prototype map; only schema-validated
-    // finite counts are inserted.
-    const map = Object.create(null) as Record<string, number>;
-    for (const [key, count] of Object.entries(rawKeys)) {
-      if (Number.isFinite(count)) map[key] = count;
-    }
-    let loaded: Pick<BufferState, "admissionIdempotency" | "admissionIdempotencyOrder"> = {
-      admissionIdempotency: map,
-    };
-    const slots = (body?.order ?? []).filter((slot) => Object.hasOwn(map, slot));
-    if (slots.length > 0) loaded.admissionIdempotencyOrder = slots;
-    return loaded;
-  }
-
   async saveAdmissionIdempotency(state: BufferState): Promise<void> {
     await this.assertDirSafe();
-    const keys: Record<string, number> = state.admissionIdempotency ?? {};
-    this.writeAdmissionMeta(keys, state.admissionIdempotencyOrder ?? Object.keys(keys));
+    this.admissionRing.save(this.database(), state);
   }
 
   /** Persist ONE session atomically. A drain-claimed session is handed over
@@ -911,7 +849,7 @@ export class BufferSessionWal {
     const db = this.database();
     const { entries, updatedMs: rowUpdatedMs } = await this.readAllRows(db);
     const preexistingRows = new Set(entries.keys());
-    const admission = this.readAdmissionIdempotency(db);
+    const admission = this.admissionRing.read(db);
     // One-shot import: BufferSessionFiles.load() performs the legacy
     // buffer.json -> session-file fold for us; whatever it surfaces as
     // still-live state becomes rows, then the .json files are retired.
@@ -941,17 +879,14 @@ export class BufferSessionWal {
     let mergedAdmission = admission;
     if (legacy.admissionIdempotency && Object.keys(legacy.admissionIdempotency).length > 0) {
       if (!admission.admissionIdempotency || Object.keys(admission.admissionIdempotency).length === 0) {
-        this.writeAdmissionMeta(
-          legacy.admissionIdempotency,
-          legacy.admissionIdempotencyOrder ?? Object.keys(legacy.admissionIdempotency),
-        );
+        this.admissionRing.save(db, legacy);
         mergedAdmission = {
           admissionIdempotency: legacy.admissionIdempotency,
           admissionIdempotencyOrder: legacy.admissionIdempotencyOrder,
         };
-        // Retire the legacy file once the meta row holds the same keys:
+        // Retire the legacy file once the ring rows hold the same keys:
         // otherwise a later saveAdmissionIdempotency() clearing the WAL
-        // meta would resurrect these keys from the retained file.
+        // ring would resurrect these keys from the retained file.
         try {
           await unlink(path.join(this.dir, "_admission-idempotency.json"));
         } catch (err) {
@@ -1007,7 +942,7 @@ export class BufferSessionWal {
       try {
         const rows = await this.readAllRows(insp);
         for (const [key, entry] of rows.entries) entries.set(key, entry);
-        admission = this.readAdmissionIdempotency(insp);
+        admission = this.admissionRing.read(insp);
       } finally {
         insp.close();
       }

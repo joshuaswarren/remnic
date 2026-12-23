@@ -27,6 +27,7 @@ import {
   composeRecallContext,
   type RecallContextComposition,
 } from "./recall-context-composition.js";
+import { applyRecallFraming, resolveRecallFraming } from "./recall-framing.js";
 
 /**
  * Build the recall response from the completed pipeline (issue #1906 review
@@ -301,7 +302,12 @@ export async function assembleRecallResponse(
       });
     }
   }
-  const effectiveContext = composeRecallContext(effectiveComposition);
+  // Opt-in QCQ framing (Workbooks #273): query before and after the context.
+  const effectiveContext = applyRecallFraming(
+    composeRecallContext(effectiveComposition),
+    resolveRecallFraming(request.qcq),
+    query,
+  );
   const filteredMemoryIds = results.map((result) => result.id);
   const debug = await deps.buildRecallDebug(
     snapshot,

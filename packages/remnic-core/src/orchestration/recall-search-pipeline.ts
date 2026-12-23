@@ -51,6 +51,7 @@ import { shouldFilterSupersededFromRecall } from "../temporal-supersession.js";
 import { createdAfterRewindAnchor, isValidAsOf, isValidityExpiredNow, type TemporalRecallPins } from "../temporal-validity.js";
 import { StateViewAnchorTracker, stateViewPacketActive } from "../recall-state-view-anchors.js";
 import type { TrustStageResultItem } from "../trust-score-stage.js";
+import { calibratedConfidence } from "../memory-worth.js";
 import type { MemoryFile, PluginConfig, QmdSearchResult, RecallPlanMode } from "../types.js";
 import {
   dedupeResultsByNamespace,
@@ -1149,6 +1150,7 @@ export class RecallSearchPipelineCoordinator {
       line: memory && !resolveNamespaceCapabilities(this.deps.config).namespaces ? undefined : r.line,
       sourceConnector: memory ? memory.frontmatter.sourceConnector : undefined,
       origin: memory ? memory.frontmatter.origin : undefined,
+      confidence: memory ? calibratedConfidence(memory.frontmatter) : undefined,
       // #1952: an active state view carries the chain fields the inject
       // seam labels from (id/status/supersededBy/supersededAt).
       ...(stateViewActive && memory
@@ -1234,8 +1236,7 @@ export class RecallSearchPipelineCoordinator {
         // entirely. A fact that is currently superseded but was valid
         // at `as_of` is exactly what historical recall should surface;
         // running supersession filtering before the as_of check would
-        // drop it and break the worked example in docs/temporal-recall.md
-        // (codex P1 / cursor High on PR #713).
+        // drop it and break the worked example in docs/temporal-recall.md.
         // Ingestion rewind (as_of_ts): independent of the asOf validity pin —
         // post-anchor writes never enter a replayed corpus view.
         if (createdAfterRewindAnchor(memory.frontmatter, options?.asOfTsMs)) {
@@ -1310,8 +1311,7 @@ export class RecallSearchPipelineCoordinator {
           continue;
         }
       }
-      // Derive persisted provenance exclusively from hydrated frontmatter.
-      // The formatter parses this value at the model-context render site.
+      // Persisted provenance comes only from hydrated frontmatter; the formatter parses it.
       if (stateViewPending) {
         // Survived every other gate; admission now hinges on the
         // successor surviving too — decided by the fixpoint below.

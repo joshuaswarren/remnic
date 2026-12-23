@@ -72,6 +72,14 @@ instant — i.e. those where `effectiveValidAt(fm) > asOf` OR
 `effectiveInvalidAt(fm) !== undefined && effectiveInvalidAt(fm) <= asOf`. The upper
 bound is exclusive so a fact's exact end-of-life timestamp hides it.
 
+A pinned recall contains only sections that check every row against `as_of`:
+memories, event order, and verbatim artifacts. Remnic leaves out the user profile,
+entity hints, the knowledge index, transcripts, summaries, open questions, and every
+other section, because they describe the present and carry no validity interval. It
+also drops a search hit when it cannot load the memory behind it, since that hit has
+no date to check. `tests/temporal-asof-leak-eval.test.ts` checks this across a
+timeline of replaced facts.
+
 ## Worked example
 
 A user moved from Austin to NYC on 2026-04-01.

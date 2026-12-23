@@ -6515,7 +6515,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   async flushAccessTracking(entries: AccessTrackingEntry[]): Promise<number> {
     if (entries.length === 0) return 0;
 
-    const memories = await this.readAllMemories();
+    const paths = entries.flatMap((entry) => entry.memoryPath ?? []);
+    const memories = paths.length < entries.length ? await this.readAllMemories()
+      : (await Promise.all(paths.map((p) => this.isColdOrArchiveTierPath(p) ? null : this.readMemoryByPath(p)))).filter((m) => m !== null);
     const memoryMap = new Map(memories.map((m) => [m.frontmatter.id, m]));
     const memoryPathMap = new Map(memories.map((m) => [path.resolve(m.path), m]));
     let updated = 0;
@@ -7038,7 +7040,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       });
       if (!written) return false;
       exactReplay = written === "exact-replay";
-      const mentionBefore = { entityRef: currentBefore.frontmatter.entityRef, origin: currentBefore.frontmatter.origin };
+      const { entityRef, origin, confidence, mw_success, mw_fail } = currentBefore.frontmatter;
+      const mentionBefore = { entityRef, origin, confidence, mw_success, mw_fail };
       if (exactReplay && typeof updatedFm.entityRef === "string") {
         await this.entityRefRepair.repair(
           currentBefore.path,

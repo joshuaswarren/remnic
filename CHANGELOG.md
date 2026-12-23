@@ -8,6 +8,8 @@ All notable changes to this project will be documented in this file.
 
 - A recall-latency regression suite and benchmark fixture now gate the sessionless QMD index-health probe and the standing-TOC freeze: sessionless vs sessioned recall (cold and warm), default vs `generalist` namespace recall, and a standing-block budget-overflow turn are each measured and fail CI when a leg crosses the 1 s recall budget. `node --conditions=remnic-source --import tsx scripts/bench/recall-latency.ts` prints the same legs.
 - With `recallStandingBlock` enabled, the rendered standing memory block now freezes per session for at most 24h: the upper recall payload stays byte-identical across turns, dynamic per-turn recall appends strictly to the volatile tail, and the warm KV prefix survives mid-session memory writes. A frozen hit also skips the per-turn corpus scan the block used to pay for.
+- A live speech-to-text bridge can mark a turn partial or interrupted, and extraction drops those turns so an aborted voice turn cannot pollute long-term memory; an all-aborted buffer skips extraction instead of calling the model.
+- Opt-in QCQ recall framing (per-call `qcq: true` on `recall` over MCP or HTTP, and on `deep_recall` over MCP): the query is stated before and after the recalled context, on top of the recall budget. Off unless the caller asks; default output is unchanged.
 
 ### Fixed
 

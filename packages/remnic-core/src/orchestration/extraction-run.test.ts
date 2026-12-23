@@ -292,6 +292,35 @@ test("context-only extraction honors scoped principal and namespace overrides", 
   }
 });
 
+test("a window of only aborted ASR turns is queued and cleared without a model call", async () => {
+  const harness = await makeHarness();
+  try {
+    const bufferKey = "asr-session";
+    for (const [second, tag] of [[1, { asrPartial: true }], [2, { asrInterrupted: true }]] as const) {
+      await harness.buffer.addTurn(bufferKey, {
+        role: "user",
+        content: "so then the pricing tier we agreed",
+        timestamp: `2026-12-22T10:00:0${second}.000Z`,
+        sessionKey: bufferKey,
+        ...tag,
+      });
+    }
+    const window = harness.buffer.getTurns(bufferKey);
+    assert.equal(window.length, 2);
+
+    const coordinator = harness.newCoordinator();
+    assert.equal(coordinator.shouldQueueExtraction(window, { bufferKey }), true);
+    assert.equal(coordinator.shouldQueueExtraction(window, { bufferKey }), true, "no fingerprint was reserved");
+    const result = await coordinator.runExtraction(window, { bufferKey });
+
+    assert.equal(result.reason, "empty_normalized_turns");
+    assert.equal(harness.engineCalls(), 0);
+    assert.deepEqual(harness.buffer.getTurns(bufferKey), []);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("context-only extraction bounds passive capture by its deadline", async () => {
   const harness = await makeHarness();
   try {
@@ -2348,6 +2377,132 @@ test("an abort that lands inside the retry gate does not orphan the extract prom
     );
   } finally {
     process.off("unhandledRejection", onUnhandled);
+    await h.cleanup();
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// Aborted ASR turns (Workbooks #272) outside the model: dedupe and durable metadata
+// ---------------------------------------------------------------------------
+
+test("an aborted ASR turn does not reserve the extraction fingerprint of its final", async () => {
+  const h = await makeHarness();
+  try {
+    const coord = h.newCoordinator();
+    const at = "2026-12-21T12:00:00.000Z";
+    const line = "use pnpm instead of npm here";
+
+    assert.equal(coord.shouldQueueExtraction([{ role: "user", content: line, timestamp: at, asrPartial: true }]), true, "queued so the run clears it");
+    assert.equal(coord.shouldQueueExtraction([{ role: "user", content: line, timestamp: at }]), true, "the final is admitted");
+    assert.equal(coord.shouldQueueExtraction([{ role: "user", content: line, timestamp: at }]), false, "a repeated final still dedupes");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("a fingerprinted aborted ASR turn does not reserve its final either", async () => {
+  const h = await makeHarness();
+  try {
+    const coord = h.newCoordinator();
+    const base = { role: "user" as const, content: "signed", timestamp: "2026-12-21T12:00:00.000Z", turnFingerprint: "fp-1" };
+
+    assert.equal(coord.shouldQueueExtraction([{ ...base, asrInterrupted: true }]), true, "queued so the run clears it");
+    assert.equal(coord.shouldQueueExtraction([base]), true, "the final is admitted");
+    assert.equal(coord.shouldQueueExtraction([base]), false, "a repeated final still dedupes");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("aborted ASR turns stay out of the memory box goal and the thread title", async () => {
+  const h = await makeHarness({ memoryBoxesEnabled: true, threadingEnabled: true });
+  try {
+    const goals: Array<string | undefined> = [];
+    const titles: string[] = [];
+    const deps = h.makeDeps();
+    const threading = deps.getThreading();
+    deps.getThreading = () => ({
+      ...threading,
+      updateThreadTitle: async (_threadId: string, content: string) => {
+        titles.push(content);
+      },
+    });
+    deps.boxBuilderFor = () => ({
+      onExtraction: async (input: { goal?: string }) => {
+        goals.push(input.goal);
+      },
+    });
+    const coord = new ExtractionRunCoordinator(deps);
+    const turns: BufferTurn[] = [
+      { role: "user", content: "so then the pricing tier we agreed", timestamp: "2026-12-21T12:00:00.000Z", asrInterrupted: true },
+      { role: "assistant", content: "a:noted", timestamp: "2026-12-21T12:00:01.000Z" },
+      { role: "user", content: "The vendor contract was signed on Tuesday.", timestamp: "2026-12-21T12:00:02.000Z" },
+    ];
+
+    await coord.runExtraction(turns, {
+      skipCharThreshold: true,
+      skipUserTurnThreshold: true,
+      clearBufferAfterExtraction: false,
+      bufferKey: "asr-durable",
+    });
+
+    assert.deepEqual(goals, ["The vendor contract was signed on Tuesday."], "the goal is the first committed user turn");
+    assert.equal(titles.length, 1);
+    assert.ok(!titles[0]?.includes("pricing tier we agreed"), "the title is built from committed speech only");
+    assert.match(titles[0] ?? "", /vendor contract was signed/);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#3909: mixed aborted turns never reach persistence metadata or faithfulness evidence", async () => {
+  const h = await makeHarness({ temporalBiTemporal: true });
+  try {
+    const persisted: Array<{ validAt: string | undefined; evidence: string }> = [];
+    const prompted: string[][] = [];
+    const deps = h.makeDeps();
+    const basePersist = deps.persistExtraction;
+    deps.persistExtraction = async (
+      result,
+      storage,
+      threadId,
+      sourceContext,
+      baseNamespace,
+      scopeProfileWritePlan,
+      sourceText,
+      graphCaps,
+      lifecycleCaps,
+    ) => {
+      persisted.push({ validAt: sourceContext?.validAt, evidence: String(sourceText ?? "") });
+      return basePersist(result, storage, threadId, sourceContext, baseNamespace, scopeProfileWritePlan, sourceText, graphCaps, lifecycleCaps);
+    };
+    h.setRespond((received: BufferTurn[]) => {
+      prompted.push(received.map((t) => t.content));
+      return successResult();
+    });
+    const coord = new ExtractionRunCoordinator(deps);
+    const turns: BufferTurn[] = [
+      { role: "user", content: "The vendor contract was signed on Tuesday.", timestamp: "2026-12-21T12:00:00.000Z", sourceValidAt: "2026-12-21T12:00:00.000Z" },
+      { role: "user", content: "so then the pricing tier we agreed", timestamp: "2026-12-21T12:00:06.000Z", sourceValidAt: "2026-12-21T12:00:06.000Z", asrInterrupted: true },
+    ];
+
+    const result = await coord.runExtraction(turns, {
+      skipCharThreshold: true,
+      skipUserTurnThreshold: true,
+      clearBufferAfterExtraction: false,
+      bufferKey: "asr-mixed-window",
+    });
+
+    assert.notEqual(result.reason, "empty_extraction_result");
+    assert.equal(persisted.length, 1, "the committed line still extracts and persists");
+    assert.equal(persisted[0]!.validAt, "2026-12-21T12:00:00.000Z", "validAt comes from the committed turn");
+    assert.match(persisted[0]!.evidence, /vendor contract was signed/);
+    assert.ok(!persisted[0]!.evidence.includes("pricing tier we agreed"), "the interrupted line is not faithfulness evidence");
+    for (const prompt of prompted) {
+      assert.ok(!prompt.some((c) => c.includes("pricing tier we agreed")), "the model never saw the interrupted line");
+    }
+  } finally {
     await h.cleanup();
   }
 });
