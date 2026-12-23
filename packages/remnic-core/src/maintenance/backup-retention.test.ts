@@ -48,6 +48,16 @@ test("the backup just written stays even when the clock went back", async (t) =>
   assert.deepEqual((await readdir(root)).sort(), ["20200101T000000Z", "20260103T000000Z", "20260104T000000Z"]);
 });
 
+test("a linked backup folder is left alone, so it cannot lead to ledger backups", async (t) => {
+  const base = await tempDir(t);
+  const ledgers = path.join(base, "memory-lifecycle-ledger");
+  for (const stamp of stamps) await backup(ledgers, stamp);
+  const linked = path.join(base, "memory-projection");
+  await symlink(ledgers, linked);
+  assert.equal(await pruneStampedBackups(linked, 1), 0);
+  assert.equal((await readdir(ledgers)).length, stamps.length);
+});
+
 test("a missing backup folder is not an error", async (t) => {
   assert.equal(await pruneStampedBackups(path.join(await tempDir(t), "none"), 5), 0);
 });

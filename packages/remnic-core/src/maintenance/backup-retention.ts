@@ -1,4 +1,4 @@
-import { readdir, rm } from "node:fs/promises";
+import { lstat, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 
 import { log } from "../logger.js";
@@ -15,11 +15,14 @@ const STAMP_FOLDER = /^\d{8}T\d{6}Z$/;
  * Only for backups of data that can be rebuilt, such as the memory projection. Never
  * for the lifecycle ledger: an old ledger can hold history that exists nowhere else.
  *
+ * A `backupRoot` that is a symlink is left alone: it can lead to backups of another kind.
+ *
  * A failure is logged, not thrown: the rebuild it follows has already succeeded.
  */
 export async function pruneStampedBackups(backupRoot: string, keep: number, current?: string): Promise<number> {
   let removed = 0;
   try {
+    if (!(await lstat(backupRoot)).isDirectory()) return 0;
     const stamps = (await readdir(backupRoot, { withFileTypes: true }))
       .filter((entry) => entry.isDirectory() && STAMP_FOLDER.test(entry.name))
       .map((entry) => entry.name)
