@@ -502,6 +502,8 @@ test("a fact archived while the index is rebuilt does not come back, and its twi
     const writer = new StorageManager(dir);
     const twin = "Two facts share this text.";
     const single = "Only one fact has this text.";
+    const unreadable = "This fact cannot be read for a moment.";
+    const { id: unreadableId } = await writer.writeMemory("fact", unreadable, { source: "test" });
     const archivedIds: string[] = [];
     archivedIds.push((await writer.writeMemory("fact", twin, { source: "test" })).id);
     await writer.writeMemory("fact", twin, { source: "test" });
@@ -526,11 +528,15 @@ test("a fact archived while the index is rebuilt does not come back, and its twi
         index.removeByHash(memory.frontmatter.contentHash ?? ContentHashIndex.computeHash(memory.content));
         storage.removeFactOnlyHashForMemory(memory);
       }
+      index?.removeByHash(ContentHashIndex.computeHash(unreadable));
       return cold;
     });
+    const read = storage.readMemoryByPath.bind(storage);
+    t.mock.method(storage, "readMemoryByPath", async (file: string) => (file.includes(unreadableId) ? null : read(file)));
 
     assert.equal(await storage.hasFactContentHash(single), false, "the archived fact is not known any more");
     assert.equal(await storage.hasFactContentHash(twin), true, "the other fact with this text still is");
+    assert.equal(await storage.hasFactContentHash(unreadable), true, "an unreadable file is not an archived one");
     assert.equal(toArchive.length, 0);
   } finally {
     await rm(dir, { recursive: true, force: true });

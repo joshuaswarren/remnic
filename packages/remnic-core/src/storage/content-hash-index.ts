@@ -157,6 +157,8 @@ export class ContentHashIndex {
   private removed: Set<string> = new Set();
   /** Fact-only removals while a rebuild runs, from `clear()` to `save()`; otherwise null. */
   private removedFacts: Set<string> | null = null;
+  /** Counts removals, so that a rebuild notices one that lands while it reads a file. */
+  removals = 0;
   /**
    * Hashes added by THIS instance since the last successful save (issue #1909
    * review round 9 finding 3). Tracked separately from the loaded snapshot so a
@@ -716,6 +718,7 @@ export class ContentHashIndex {
     this.removed.add(hash);
     this.hashes.delete(hash);
     this.dirty = true;
+    this.removals += 1;
   }
 
   /**
@@ -730,6 +733,7 @@ export class ContentHashIndex {
     this.removed.add(hash);
     this.hashes.delete(hash);
     this.dirty = true;
+    this.removals += 1;
   }
 
   /**
@@ -800,6 +804,7 @@ export class ContentHashIndex {
   removeFactByHash(hash: string): void {
     this.factHashes.delete(hash);
     this.removedFacts?.add(hash);
+    this.removals += 1;
   }
 
   /**

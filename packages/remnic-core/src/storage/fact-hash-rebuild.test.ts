@@ -103,6 +103,27 @@ test("another memory with the same content keeps the hash of an archived one", a
   });
 });
 
+test("a memory archived while the rebuild reads it again does not come back", async () => {
+  await withIndex(async (index) => {
+    const twins = ["first", "second"].map((id) => ({ ...memory(id), content: "same" }));
+    const archive = () => {
+      index.removeByHash(hashOf("same"));
+      index.removeFactByHash(hashOf("same"));
+    };
+    archive(); // the first twin
+    let secondIsThere = true;
+    await addCorpusHashes(index, twins, (item) => [hashOf(item.content)], async (item) => {
+      if (item.frontmatter.id === "first") return false;
+      const answer = secondIsThere;
+      if (secondIsThere) archive(); // the second twin, just after its file was read
+      secondIsThere = false;
+      return answer;
+    });
+    assert.equal(index.has("same"), false);
+    assert.equal(index.hasFact("same"), false);
+  });
+});
+
 test("an archived fact keeps the shared hash that another category still holds", async () => {
   await withIndex(async (index) => {
     const fact = { ...memory("fact"), content: "same" };

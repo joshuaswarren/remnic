@@ -3421,7 +3421,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       (memory) => this.corpusRegisteredHashes(memory),
       async ({ path: filePath }) => {
         const current = await this.readMemoryByPath(filePath);
-        return current !== null && inferMemoryStatus(current.frontmatter, current.path) === "active";
+        // A file that cannot be read is not an archived one.
+        return current ? inferMemoryStatus(current.frontmatter, current.path) === "active" : existsSync(filePath);
       },
     );
     if (legacyRecovered > 0) {

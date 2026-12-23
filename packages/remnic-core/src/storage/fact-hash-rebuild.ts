@@ -7,6 +7,19 @@ import type { ContentHashIndex } from "./content-hash-index.js";
 /** Short, because a request takes a few turns before it counts as a running recall. */
 const SLICE_MS = 4;
 
+/** Reads the memory again, and once more whenever a removal landed during the read. */
+async function isActiveNow(
+  index: ContentHashIndex,
+  memory: MemoryFile,
+  isStillActive: (memory: MemoryFile) => Promise<boolean>,
+): Promise<boolean> {
+  while (true) {
+    const before = index.removals;
+    if (!(await isStillActive(memory))) return false;
+    if (index.removals === before) return true;
+  }
+}
+
 /**
  * Add the hashes of every active memory to a cleared index. Hashing a large store takes seconds and runs
  * right after a restart, so it pauses often and stands still while a recall is being answered.
@@ -37,7 +50,7 @@ export async function addCorpusHashes(
     const hashes = registeredHashes(memory);
     if (hashes.length === 0) skipped += 1;
     for (const hash of hashes) {
-      if (index.removedDuringRebuild(hash) && !(await isStillActive(memory))) continue;
+      if (index.removedDuringRebuild(hash) && !(await isActiveNow(index, memory, isStillActive))) continue;
       if (memory.frontmatter.category === "fact") index.addFactByHash(hash);
       else index.addByHash(hash);
     }
