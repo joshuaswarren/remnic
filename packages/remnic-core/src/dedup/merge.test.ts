@@ -1823,6 +1823,22 @@ test("applySemanticMergeAtPersist: a tool-scoped target keeps its stricter scope
 // ── Finding A: a merge must not relabel content across the subject guard ────
 
 
+test("applySemanticMergeAtPersist: an unchecked fact never merges into a knowledge record", async () => {
+  for (const kind of ["know_fact", "know_fail"]) {
+    const h = await harness();
+    h.target.frontmatter.tags = [kind, "deploys"];
+    const outcome = await applySemanticMergeAtPersist(h.deps, {
+      storage: h.storage,
+      content: INCOMING,
+      category: "fact",
+      sources: [INCOMING_SOURCE],
+      judgeCall: (options) => acceptingJudge(options),
+    });
+    assert.deepEqual(outcome, { action: "created", reason: "metadata_unpreservable" }, kind);
+    assert.deepEqual(h.calls.contentUpdates, []);
+  }
+});
+
 test("applySemanticMergeAtPersist: a user-subject fact never merges into an agent-labeled target", async () => {
   const h = await harness({ targetSubject: "agent" });
   const outcome = await applySemanticMergeAtPersist(h.deps, {
