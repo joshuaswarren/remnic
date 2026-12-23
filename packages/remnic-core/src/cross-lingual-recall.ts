@@ -201,6 +201,16 @@ function refreshCorpusLanguage(storage: CorpusLanguageStorage, version: string):
 }
 
 /**
+ * Wait for a current language sample. For startup, where nobody is blocked:
+ * until a sample exists, a recall skips its cross-script plan.
+ */
+export async function warmCorpusLanguage(storage: CorpusLanguageStorage): Promise<void> {
+  const version = storage.getCorpusScanVersion();
+  if (corpusLanguageCache.get(storage.dir)?.version === version) return;
+  await refreshCorpusLanguage(storage, version);
+}
+
+/**
  * Dominant corpus language for a storage manager, sampled from the newest
  * frontmatter `language` hints. NEVER blocks recall on a corpus read: a fresh
  * cache entry answers from the cache; a stale or missing entry answers
