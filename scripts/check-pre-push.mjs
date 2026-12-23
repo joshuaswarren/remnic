@@ -141,7 +141,7 @@ const CHECKS = [
     // point do not count as changed lines.
     env: {
       REMNIC_ANTI_SLOP_BASE_REF:
-        process.env.REMNIC_ANTI_SLOP_BASE_REF ?? resolvedBase?.mergeBase ?? "origin/main",
+        process.env.REMNIC_ANTI_SLOP_BASE_REF || resolvedBase?.mergeBase || "origin/main",
     },
     hint: "An added line trips an anti-slop rule (for example a type assertion without a SAFETY: comment). Fix the line, or justify it the way the rule message asks.",
   },
