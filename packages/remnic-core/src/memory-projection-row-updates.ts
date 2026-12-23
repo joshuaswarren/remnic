@@ -40,12 +40,14 @@ let retryDelaysMs = PROJECTION_ROW_UPDATE_RETRY_DELAYS_MS;
 /** The updates that wait for each locked database, by database path. */
 const waiting = new Map<string, WaitingUpdates>();
 
-/** The better-sqlite3 error codes that mean another connection holds a lock. */
-const LOCKED_CODES: ReadonlySet<unknown> = new Set([
+/** The better-sqlite3 error codes after which a later try can succeed. For all but the last, another connection holds a lock. */
+const RETRY_CODES: ReadonlySet<unknown> = new Set([
   "SQLITE_BUSY",
   "SQLITE_BUSY_RECOVERY",
   "SQLITE_BUSY_SNAPSHOT",
   "SQLITE_BUSY_TIMEOUT",
+  // A rebuild replaced the file after this connection opened it. The next try opens the new one.
+  "SQLITE_READONLY_DBMOVED",
 ]);
 
 /** False when the database was locked for the whole wait. Every other failure counts as done. */
@@ -59,9 +61,10 @@ function tryUpdates(dbPath: string, updates: Iterable<ProjectionRowUpdate>): boo
         for (const update of updates) {
           try {
             opened.prepare(update.sql).run(...update.params());
-          } catch {
+          } catch (error) {
             // One row that cannot be updated must not undo the others. The write
-            // lock is held by now, so this failure is not about the lock.
+            // lock is held by now, so only a replaced file is a reason to try again.
+            if (error instanceof Error && "code" in error && RETRY_CODES.has(error.code)) throw error;
           }
         }
       })
@@ -69,7 +72,7 @@ function tryUpdates(dbPath: string, updates: Iterable<ProjectionRowUpdate>): boo
     return true;
   } catch (error) {
     // Projection updates must never block the canonical filesystem mutation.
-    if (!(error instanceof Error && "code" in error && LOCKED_CODES.has(error.code))) return true;
+    if (!(error instanceof Error && "code" in error && RETRY_CODES.has(error.code))) return true;
     projectionRowUpdateStats.lockedTries += 1;
     return false;
   } finally {
