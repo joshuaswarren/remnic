@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 import { setHotReuseAllowed } from "./hot-cache-retention.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
-import { clearMemoryCache, forgetAllForDir } from "./memory-cache.js";
+import { clearMemoryCache, forgetAllForDir, ruleViewCached } from "./memory-cache.js";
 import { searchVerifiedSemanticRules } from "./semantic-rule-verifier.js";
 import { StorageManager } from "./storage.js";
 import { expectRuleViewChange, ruleViewChangeAt, settleRuleViewChange } from "./storage/rule-view-changes.js";
@@ -158,6 +158,94 @@ test("an expired view is served at once and refreshed in the background", async 
     await started.promise;
     assert.equal(reads(), 1, "two recalls start one refresh");
     refresh.resolve();
+  });
+});
+
+test("a long time limit also refreshes in the background, and the old view is served for ten more minutes at most", async (t) => {
+  await withStore(async (storage) => {
+    const limitMs = 30 * 60_000;
+    t.mock.method(StorageManager.prototype, "hotCacheTtlMs", () => limitMs);
+    const expected = await served(storage);
+    const builtAt = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now: builtAt + limitMs + 60_000 });
+    const refresh = Promise.withResolvers<void>();
+    const reads = countReads(t, storage, () => refresh.promise);
+    assert.deepEqual(await served(storage), expected, "answered while the refresh is still blocked");
+
+    t.mock.timers.setTime(builtAt + limitMs + 11 * 60_000);
+    let answered = false;
+    const late = served(storage).then((rules) => {
+      answered = true;
+      return rules;
+    });
+    await sleep(20);
+    assert.equal(answered, false, "too old: the recall waits for the refresh");
+    refresh.resolve();
+    assert.deepEqual(await late, expected);
+    assert.ok(reads() > 0);
+  });
+});
+
+test("a build that takes longer than the time limit does not start the next one at once", async (t) => {
+  await withStore(async (storage) => {
+    const start = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now: start });
+    const reads = countReads(t, storage, once(async () => t.mock.timers.setTime(start + 120_000)));
+    await served(storage);
+    const afterBuild = reads();
+    await served(storage);
+    await sleep(20);
+    assert.equal(reads(), afterBuild, "the view was finished just now");
+    t.mock.timers.setTime(start + 120_000 + 61_000);
+    await served(storage);
+    await sleep(20);
+    assert.ok(reads() > afterBuild, "a time limit later it is refreshed");
+  });
+});
+
+test("a recall does not inherit the failure of a build that started before the version it saw", async (t) => {
+  await withStore(async (storage) => {
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    countReads(t, storage, once(async () => {
+      started.resolve();
+      await gate.promise;
+      throw Object.assign(new Error("locked, then repaired"), { name: "SecureStoreLockedError" });
+    }));
+    const older = served(storage);
+    const olderFails = assert.rejects(older, /locked, then repaired/);
+    await started.promise;
+    await appendFile(path.join(storage.dir, "state", ".memory-corpus-version.log"), "x");
+    const newer = served(storage);
+    await sleep(20);
+    gate.resolve();
+    await olderFails;
+    assert.equal((await newer).length, 1);
+  });
+});
+
+test("a purge while the view is being built keeps what was read before it out of the cache", async (t) => {
+  await withStore(async (storage) => {
+    countReads(t, storage, once(async () => forgetAllForDir(storage.dir)));
+    await served(storage);
+    assert.equal(ruleViewCached(storage.dir), false);
+    await served(storage);
+    assert.equal(ruleViewCached(storage.dir), true);
+  });
+});
+
+test("with scoped cache invalidation switched off no written memory is recorded", async (t) => {
+  await withStore(async (storage, sourceId) => {
+    await served(storage);
+    await addRule(storage, sourceId, "ask first");
+    assert.ok(ruleViewChangeAt(storage.dir, storage.getMemoryCorpusVersion(), ""), "recorded by default");
+
+    StorageManager.setScopedCacheInvalidationDefault(storage.dir, false);
+    t.after(() => StorageManager.setScopedCacheInvalidationDefault(storage.dir, true));
+    await served(storage);
+    await addRule(storage, sourceId, "ask twice");
+    assert.equal(ruleViewChangeAt(storage.dir, storage.getMemoryCorpusVersion(), ""), null);
+    assert.equal((await served(storage)).length, 3);
   });
 });
 

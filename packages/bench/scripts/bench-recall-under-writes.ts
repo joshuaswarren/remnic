@@ -105,6 +105,9 @@ try {
     maxMs: percentile(sorted, 100),
   }, null, 2)}\n`);
 } finally {
-  await orchestrator.destroy();
-  await rm(memoryDir, { recursive: true, force: true });
+  try {
+    await orchestrator.destroy();
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
 }

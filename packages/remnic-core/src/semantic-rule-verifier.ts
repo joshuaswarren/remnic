@@ -1,3 +1,4 @@
+import { beginScanSnapshot, isScanForgotten } from "./hot-cache-retention.js";
 import { log } from "./logger.js";
 import { currentRuleView, publishRuleView, setCachedRuleMemories } from "./memory-cache.js";
 import { readCategoryMemories, readMemoriesByPath } from "./category-memory-view.js";
@@ -91,8 +92,8 @@ async function buildRuleViewFromIndex(storage: StorageManager): Promise<RuleView
   return { all: rules, byId };
 }
 
-/** An expired view is still served while it is refreshed in the background, up to this age. */
-const RULE_VIEW_MAX_AGE_MS = 10 * 60_000;
+/** How long past its time limit a view is still served while it is refreshed in the background. */
+const RULE_VIEW_GRACE_MS = 10 * 60_000;
 
 /** Rule views being built, by store and secure-store key, with the corpus version each build started at. */
 const ruleViewBuilds = new Map<string, { version: number; view: Promise<RuleView> }>();
@@ -107,9 +108,13 @@ async function readRuleView(storage: StorageManager): Promise<RuleView> {
 function startRuleViewBuild(storage: StorageManager, keyId: string): Promise<RuleView> {
   const key = JSON.stringify([storage.dir, keyId]);
   const builtAt = { version: storage.getMemoryCorpusVersion(), loadedAt: Date.now(), keyId };
+  const start = beginScanSnapshot(storage.dir);
   const view = duringRuleViewBuild(storage.dir, async () => {
     const data = await readRuleView(storage);
-    if (storage.hotCacheKeyId() === keyId) publishRuleView(storage.dir, data, builtAt, storage.getMemoryCorpusVersion());
+    // After a purge or a key change meanwhile, what was read before it must not be cached.
+    if (storage.hotCacheKeyId() === keyId && !isScanForgotten(storage.dir, start)) {
+      publishRuleView(storage.dir, data, builtAt, storage.getMemoryCorpusVersion());
+    }
     return data;
   }).finally(() => ruleViewBuilds.delete(key));
   ruleViewBuilds.set(key, { version: builtAt.version, view });
@@ -127,18 +132,24 @@ async function loadRuleView(storage: StorageManager): Promise<RuleView> {
   const seenVersion = storage.getMemoryCorpusVersion();
   while (true) {
     const cached = await currentRuleView(storage.dir, () => storage.getMemoryCorpusVersion(), keyId);
-    const ageMs = cached ? Date.now() - cached.loadedAt : 0;
+    const now = Date.now();
     const ttlMs = storage.hotCacheTtlMs();
     const running = ruleViewBuilds.get(key);
-    if (cached && (ttlMs <= 0 || ageMs <= Math.max(ttlMs, RULE_VIEW_MAX_AGE_MS))) {
-      if (ttlMs > 0 && ageMs > ttlMs && !running) {
+    if (cached && (ttlMs <= 0 || now - cached.loadedAt <= ttlMs + RULE_VIEW_GRACE_MS)) {
+      // Counted from the end of the build, so that a slow one does not start the next at once.
+      if (ttlMs > 0 && now - (cached.finishedAt ?? cached.loadedAt) > ttlMs && !running) {
         startRuleViewBuild(storage, keyId).catch((error) => log.debug(`rule view refresh failed: ${error}`));
       }
       return cached.data;
     }
     if (!running) return startRuleViewBuild(storage, keyId);
-    const view = await running.view;
-    if (running.version >= seenVersion) return view;
+    try {
+      const view = await running.view;
+      if (running.version >= seenVersion) return view;
+    } catch (error) {
+      // An older build may have failed on something that is repaired by now: try again.
+      if (running.version >= seenVersion) throw error;
+    }
   }
 }
 

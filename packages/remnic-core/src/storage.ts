@@ -4620,7 +4620,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // memory-status is NOT bumped, so plain creates/content edits keep the entity cache (#1902).
     const { produced, exclusive } = this.bumpMemoryCorpusVersionExclusive();
     const write = { prevVersion, produced, exclusive, keyId };
-    const ruleViewWaits = announceRuleCacheWrite(this.baseDir, write);
+    const scopedInvalidation = StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true;
+    const ruleViewWaits = scopedInvalidation && announceRuleCacheWrite(this.baseDir, write);
     if (scope === "memory-create" || opts.removedPath !== undefined) bumpCorpusMembershipVersion(this.baseDir);
     deleteInFlightReadsForDir(this.baseDir);
     for (const changed of [opts.addedPath, opts.removedPath]) unvouchHotPath(this.baseDir, changed);
@@ -4676,7 +4677,6 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // derived views (global QMD + entity stay warm); a mutate/rollback also
     // clears the QMD views so a superseded memory cannot resurface (#1535).
     // `keepLayers` names layers this write patched + re-keyed itself (#15477).
-    const scopedInvalidation = StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true;
     const keptByRuleView = patchRuleCacheAfterSingleFileWrite(this.baseDir, this, { ...write, added: parsedWrite, removedPath: opts.removedPath });
     const keepLayers = scopedInvalidation ? keptByRuleView : undefined;
     if (scope === "memory-create" && scopedInvalidation) {

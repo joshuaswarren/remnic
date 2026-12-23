@@ -348,6 +348,7 @@ interface DerivedCacheEntry<T> {
   version: number; // matches the hot cache version it was derived from
   keyId: string; // secure-store key identity of the corpus it was derived from (#1902)
   loadedAt: number; // build time — bounds staleness from external edits via ttlMs (#1902)
+  finishedAt?: number; // end of the build, when `loadedAt` is its start
 }
 
 const episodeMapByDir = new Map<string, DerivedCacheEntry<Map<string, MemoryFile>>>();
@@ -421,7 +422,7 @@ export async function currentRuleView(
   baseDir: string,
   readVersion: () => number,
   keyId: string,
-): Promise<{ data: RuleMemoriesView; loadedAt: number } | null> {
+): Promise<DerivedCacheEntry<RuleMemoriesView> | null> {
   while (true) {
     const version = readVersion();
     const entry = ruleMemoriesByDir.get(baseDir);
@@ -444,7 +445,7 @@ export function publishRuleView(
   currentVersion: number,
 ): void {
   const previous = ruleMemoriesByDir.get(baseDir);
-  ruleMemoriesByDir.set(baseDir, { data, ...builtAt });
+  ruleMemoriesByDir.set(baseDir, { data, ...builtAt, finishedAt: Date.now() });
   if (advanceRuleView(baseDir, currentVersion) === false && previous) ruleMemoriesByDir.set(baseDir, previous);
 }
 
