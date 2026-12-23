@@ -1,3 +1,4 @@
+import { throwIfAborted } from "./abort-error.js";
 import { TimeSlice } from "./time-slice.js";
 
 /**
@@ -58,12 +59,13 @@ const BACKGROUND_SLICE_MS = 4;
 export class BackgroundSlice extends TimeSlice {
   private readonly recalls = new RecallPriority();
 
-  constructor(abortSignal?: AbortSignal) {
-    super(abortSignal, BACKGROUND_SLICE_MS);
+  constructor(private readonly signal?: AbortSignal) {
+    super(signal, BACKGROUND_SLICE_MS);
   }
 
   override async pause(): Promise<void> {
     await super.pause();
     await this.recalls.giveWay();
+    throwIfAborted(this.signal, "sliced work aborted");
   }
 }
