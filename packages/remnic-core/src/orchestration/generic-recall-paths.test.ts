@@ -74,14 +74,16 @@ test("a remembered answer is not reused after the working directory changed", as
 });
 
 test("a working directory that cannot be read fails only the paths that need it", (t) => {
+  // Resolved first: on Windows a rooted path without a drive letter needs the working directory for its drive.
+  const root = path.resolve("/removed-cwd-store");
   // What Node does when the working directory was removed before the process first read it.
   t.mock.method(process, "cwd", () => {
     throw Object.assign(new Error("ENOENT: no such file or directory, uv_cwd"), { code: "ENOENT" });
   });
-  const policy = { memoryDir: "/removed-cwd-store" };
+  const policy = { memoryDir: root };
   for (let round = 0; round < 2; round += 1) {
-    assert.equal(isGenericRecallExcludedPath("/removed-cwd-store/facts/2026-01-01/fact-1.md", policy, "qmd"), false);
-    assert.equal(isGenericRecallExcludedPath("/removed-cwd-store/activity/2026-01-01.md", policy, "qmd"), true);
+    assert.equal(isGenericRecallExcludedPath(path.join(root, "facts", "2026-01-01", "fact-1.md"), policy, "qmd"), false);
+    assert.equal(isGenericRecallExcludedPath(path.join(root, "activity", "2026-01-01.md"), policy, "qmd"), true);
     assert.throws(() => isGenericRecallExcludedPath("facts/2026-01-01/fact-1.md", policy), { code: "ENOENT" });
   }
 });
