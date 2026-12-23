@@ -51,7 +51,20 @@ export async function settleProjectionJournal(dbPath: string): Promise<void> {
       db = openBetterSqlite3(dbPath, { fileMustExist: true });
       db.pragma(`busy_timeout = ${SETTLE_BUSY_TIMEOUT_MS}`);
       if (db.pragma("journal_mode", { simple: true }) === "wal") {
-        db.pragma("wal_checkpoint(TRUNCATE)");
+        const checkpoint = (
+          db.pragma("wal_checkpoint(TRUNCATE)") as
+            | { busy: number; log: number; checkpointed: number }[]
+            | undefined
+        )?.at(0);
+        if (!checkpoint || checkpoint.busy !== 0 || checkpoint.log !== checkpoint.checkpointed) {
+          // The swap still proceeds: a stale -wal must never be replayed into
+          // the new file, so the sidecars are removed regardless. The backup
+          // of the old file may just miss its last committed frames.
+          log.warn(
+            "memory projection: the live store was busy during the pre-swap checkpoint; " +
+              "the backup copy may miss its most recent committed frames",
+          );
+        }
       } else {
         db.prepare("SELECT count(*) FROM sqlite_master").get();
       }
