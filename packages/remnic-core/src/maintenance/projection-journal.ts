@@ -34,8 +34,13 @@ async function removeProjectionSidecars(dbPath: string): Promise<void> {
  * read-write open would replay the old file's pages into the new one. For a
  * rollback journal a read on a read-write connection rolls it back into the
  * file it belongs to; for WAL a TRUNCATE checkpoint folds the frames into the
- * main file (which also makes the backup copy of the old file complete). The
- * sidecars are then removed. A journal whose database is gone has no owner.
+ * main file (which also makes the backup copy of the old file complete). A
+ * journal whose database is gone has no owner and is removed.
+ *
+ * The sidecars of a live database stay. Other processes may have it open, and
+ * under WAL they share their locks through `-shm`: without it each process
+ * makes a new one, and they silently overwrite each other's commits. Only the
+ * swap in {@link publishPreparedProjection} may remove them.
  */
 export async function settleProjectionJournal(dbPath: string): Promise<void> {
   try {
@@ -75,7 +80,6 @@ export async function settleProjectionJournal(dbPath: string): Promise<void> {
     // The rebuild replaces this file either way; a locked or unreadable file must not block it.
     log.warn(`memory projection: could not settle the live journal before the swap: ${displayErrorDetail(err)}`);
   }
-  await removeProjectionSidecars(dbPath);
 }
 
 /**
@@ -92,5 +96,6 @@ export async function publishPreparedProjection(
   return commitPreparedFileAtomically(tempPath, outputPath, backupPath, async () => {
     await beforeSwap?.();
     await settleProjectionJournal(outputPath);
+    await removeProjectionSidecars(outputPath);
   });
 }

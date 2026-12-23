@@ -11,7 +11,7 @@
  * one, or the old file's frames would be replayed into the new database.
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -24,6 +24,7 @@ import {
   openProjectionReadonly,
 } from "../memory-projection-store.js";
 import { openBetterSqlite3, type BetterSqlite3Database } from "../runtime/better-sqlite.js";
+import { settleProjectionJournal } from "./projection-journal.js";
 import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 
 const MEMORY_IDS_SQL = "SELECT memory_id FROM memory_current ORDER BY memory_id";
@@ -233,6 +234,52 @@ test("rebuild over a WAL projection with live sidecars leaves a clean swapped fi
     } finally {
       writer?.close();
     }
+  });
+});
+
+test("settling a projection that is in use loses no commit of either process", async () => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    await mkdir(path.dirname(dbPath), { recursive: true });
+    const setup = openBetterSqlite3(dbPath);
+    initializeMemoryProjectionDb(setup);
+    setup.close();
+
+    // The daemon keeps one readonly connection for its path census.
+    const census = openProjectionReadonly(memoryDir);
+    assert.ok(census);
+    const keys = () => {
+      const reader = openProjectionReadonly(memoryDir);
+      assert.ok(reader);
+      try {
+        return reader.prepare("SELECT key FROM meta WHERE key LIKE 'from-%' ORDER BY key").pluck().all();
+      } finally {
+        reader.close();
+      }
+    };
+    const insert = "INSERT INTO meta(key, value) VALUES (?, 'committed')";
+    try {
+      census.prepare("SELECT count(*) FROM meta").get();
+      // A rebuild settles the journal when it starts, long before its swap.
+      await settleProjectionJournal(dbPath);
+      for (const round of [1, 2]) {
+        const here = openBetterSqlite3(dbPath, { fileMustExist: true });
+        here.prepare(insert).run(`from-daemon-${round}`);
+        here.close();
+        const code = `
+          import Database from "better-sqlite3";
+          const db = new Database(${JSON.stringify(dbPath)});
+          db.prepare(${JSON.stringify(insert)}).run("from-worker-${round}");
+          db.close();
+        `;
+        const worker = spawnSync(process.execPath, ["--input-type=module", "-e", code], { cwd: PACKAGE_ROOT, encoding: "utf8" });
+        assert.equal(worker.status, 0, worker.stderr);
+      }
+      assert.deepEqual(keys(), ["from-daemon-1", "from-daemon-2", "from-worker-1", "from-worker-2"]);
+    } finally {
+      census.close();
+    }
+    assert.equal(keys().length, 4, "nothing is lost once every connection is closed");
   });
 });
 
