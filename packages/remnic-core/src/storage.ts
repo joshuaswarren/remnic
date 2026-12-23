@@ -93,7 +93,7 @@ import {
   updateCacheOnWrite,
   type HotCacheStatsSnapshot,
 } from "./memory-cache.js";
-import { patchRuleCacheAfterSingleFileWrite, ruleCacheEntryWarm } from "./storage/rule-cache-on-write.js";
+import { announceRuleCacheWrite, patchRuleCacheAfterSingleFileWrite } from "./storage/rule-cache-on-write.js";
 import {
   publishCorpusAfterScan,
   readWithStableStat,
@@ -4616,16 +4616,17 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // readAllMemories() during the re-parse window miss the still-old hot entry
     // and start a FRESH scan of disk truth (which includes the write) instead of
     // serving the pre-write corpus or joining a pre-write in-flight scan.
-    // memory-status is deliberately NOT bumped here so plain creates/content
-    // edits don't invalidate the entity cache (issue #1902).
+    // memory-status is NOT bumped, so plain creates/content edits keep the entity cache (#1902).
     const { produced, exclusive } = this.bumpMemoryCorpusVersionExclusive();
+    const write = { prevVersion, produced, exclusive, keyId };
+    const ruleViewWaits = announceRuleCacheWrite(this.baseDir, write);
     if (scope === "memory-create" || opts.removedPath !== undefined) bumpCorpusMembershipVersion(this.baseDir);
     deleteInFlightReadsForDir(this.baseDir);
     for (const changed of [opts.addedPath, opts.removedPath]) unvouchHotPath(this.baseDir, changed);
     let patchedOk = warm;
     let parsedWrite: MemoryFile | undefined;
-    // Also re-parse when only the derived rule view is warm: it is patched in place below (#15477).
-    if ((warm || ruleCacheEntryWarm(this.baseDir, prevVersion, keyId, this.hotCacheTtlMs())) && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
+    // Also re-parse when only the derived rule view needs the write: it is patched below (#15477).
+    if ((warm || ruleViewWaits) && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
       // Re-read + parse the ONE just-written file so the cached object is exactly
       // what a fresh disk scan would yield (serialize→parse normalizes fields);
       // one page-cache-hot read, NOT the O(corpus) scan the cache exists to avoid.
@@ -4675,9 +4676,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // clears the QMD views so a superseded memory cannot resurface (#1535).
     // `keepLayers` names layers this write patched + re-keyed itself (#15477).
     const scopedInvalidation = StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true;
-    const keepLayers = scopedInvalidation
-      ? patchRuleCacheAfterSingleFileWrite(this.baseDir, this, prevVersion, { produced, exclusive, keyId, added: parsedWrite, removedPath: opts.removedPath })
-      : undefined;
+    const keptByRuleView = patchRuleCacheAfterSingleFileWrite(this.baseDir, this, { ...write, added: parsedWrite, removedPath: opts.removedPath });
+    const keepLayers = scopedInvalidation ? keptByRuleView : undefined;
     if (scope === "memory-create" && scopedInvalidation) {
       invalidateForScopeExceptHot(this.baseDir, "memory-create", keepLayers);
     } else {
