@@ -1,5 +1,5 @@
 import { getCachedRuleMemories, setCachedRuleMemories, setCachedRuleMemoriesView } from "./memory-cache.js";
-import { readProjectedMemoryIdsByCategoryStatus } from "./memory-projection-category-status.js";
+import { readCategoryMemories, readMemoriesByPath } from "./category-memory-view.js";
 import { readProjectedMemoryStates } from "./memory-projection-batch.js";
 import { readRuleMemoriesFast } from "./rule-memories-fast.js";
 import { StorageManager } from "./storage.js";
@@ -23,6 +23,8 @@ export interface VerifiedSemanticRuleResult {
   matchedFields: string[];
 }
 
+type RuleView = { all: MemoryFile[]; byId: Map<string, MemoryFile> };
+
 const DEFAULT_MIN_EFFECTIVE_CONFIDENCE = 0.45;
 
 /**
@@ -45,9 +47,8 @@ function isRuleViewMemory(memory: MemoryFile): boolean {
  * bump dropped the rule cache, so the next recall scanned the whole corpus to
  * rebuild a view of a few hundred rule memories.
  *
- * - Rule rows come from the projection's (category, status) index, unioned with
- *   the rules-directory scan (the projection can lag a rule written since its
- *   last rebuild; the scan reads only `<memoryDir>/rules/`).
+ * - Rules come from the rules directory plus the projection's (category, status)
+ *   index (see {@link readCategoryMemories}).
  * - Only the source memories those rules reference are read, located through
  *   the projection's id index, with a path-only walk for ids the projection
  *   does not know yet.
@@ -55,44 +56,32 @@ function isRuleViewMemory(memory: MemoryFile): boolean {
  * Returns null when the projection cannot be read, so the caller keeps the
  * full-scan fallback.
  */
-async function buildRuleViewFromIndex(
-  storage: StorageManager,
-): Promise<{ all: MemoryFile[]; byId: Map<string, MemoryFile> } | null> {
-  const projected = readProjectedMemoryIdsByCategoryStatus(storage.dir, "rule", RULE_VIEW_STATUSES);
-  if (projected === null) return null;
+async function buildRuleViewFromIndex(storage: StorageManager): Promise<RuleView | null> {
+  const candidates = await readCategoryMemories(storage, "rule", RULE_VIEW_STATUSES);
+  if (candidates === null) return null;
 
-  const rules = new Map<string, MemoryFile>();
-  for (const row of projected) {
-    const memory = await storage.readMemoryByPath(row.path);
-    if (memory && isRuleViewMemory(memory)) rules.set(memory.frontmatter.id, memory);
-  }
-  for (const memory of await readRuleMemoriesFast(storage)) {
-    if (isRuleViewMemory(memory)) rules.set(memory.frontmatter.id, memory);
-  }
-
-  const byId = new Map<string, MemoryFile>();
-  for (const memory of rules.values()) byId.set(memory.frontmatter.id, memory);
+  const rules = [...candidates.values()].filter(isRuleViewMemory);
+  const byId = new Map(rules.map((memory) => [memory.frontmatter.id, memory]));
 
   const sourceIds = [
     ...new Set(
-      [...rules.values()]
+      rules
         .map((memory) => memory.frontmatter.sourceMemoryId)
         .filter((id): id is string => id !== undefined && id.length > 0 && !byId.has(id)),
     ),
   ];
   if (sourceIds.length > 0) {
-    const batch = readProjectedMemoryStates(storage.dir, sourceIds);
-    const unresolved: string[] = [];
-    for (const id of sourceIds) {
-      const state = batch?.states.get(id);
-      if (!state) {
-        unresolved.push(id);
-        continue;
-      }
-      const memory = await storage.readMemoryByPath(state.path);
+    const states = readProjectedMemoryStates(storage.dir, sourceIds)?.states;
+    const located = sourceIds.flatMap((id) => {
+      const state = states?.get(id);
+      return state ? [{ id, path: state.path }] : [];
+    });
+    const sources = await readMemoriesByPath(storage, located.map((source) => source.path));
+    for (const [index, { id }] of located.entries()) {
+      const memory = sources[index];
       if (memory?.frontmatter.id === id) byId.set(id, memory);
-      else unresolved.push(id);
     }
+    const unresolved = sourceIds.filter((id) => !byId.has(id));
     if (unresolved.length > 0) {
       // Path-only walk (no file parse) for ids the projection does not know yet.
       const pathsById = await storage.findExistingMemoryPaths(unresolved);
@@ -107,7 +96,30 @@ async function buildRuleViewFromIndex(
       }
     }
   }
-  return { all: [...rules.values()], byId };
+  return { all: rules, byId };
+}
+
+async function buildRuleView(storage: StorageManager, version: number, cacheEnabled: boolean, keyId: string): Promise<RuleView> {
+  const indexed = await buildRuleViewFromIndex(storage);
+  return indexed
+    ? setCachedRuleMemoriesView(storage.dir, indexed, version, cacheEnabled, keyId)
+    : setCachedRuleMemories(storage.dir, await storage.readAllMemories(), version, cacheEnabled, keyId);
+}
+
+/**
+ * Rule views being built, keyed by store, corpus version and secure-store key.
+ * Recalls that miss the cache together wait for one build instead of each
+ * reading every rule. A recall that sees a newer version starts its own.
+ */
+const ruleViewBuilds = new Map<string, Promise<RuleView>>();
+
+function loadRuleView(storage: StorageManager, version: number, keyId: string): Promise<RuleView> {
+  const key = JSON.stringify([storage.dir, version, keyId]);
+  const running = ruleViewBuilds.get(key);
+  if (running) return running;
+  const build = buildRuleView(storage, version, true, keyId).finally(() => ruleViewBuilds.delete(key));
+  ruleViewBuilds.set(key, build);
+  return build;
 }
 
 function verificationConfidenceMultiplier(status: SemanticRuleVerificationStatus): number {
@@ -234,12 +246,9 @@ export async function searchVerifiedSemanticRules(options: {
     const cacheEnabled = storage.isHotCacheEnabled();
     const keyId = storage.hotCacheKeyId();
     let cachedRules = cacheEnabled ? getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs()) : null;
-    if (!cachedRules) {
-      const indexed = await buildRuleViewFromIndex(storage);
-      cachedRules = indexed
-        ? setCachedRuleMemoriesView(storage.dir, indexed, version, cacheEnabled, keyId)
-        : setCachedRuleMemories(storage.dir, await storage.readAllMemories(), version, cacheEnabled, keyId);
-    }
+    cachedRules ??= cacheEnabled
+      ? await loadRuleView(storage, version, keyId)
+      : await buildRuleView(storage, version, false, keyId);
     ruleMemories = cachedRules.all;
     memoryById = cachedRules.byId;
   }
