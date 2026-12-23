@@ -145,8 +145,12 @@ const projectedPathCensuses = new Map<string, ProjectedPathCensusEntry>();
 const PROJECTED_PATH_CENSUS_SETTLE_MS = 2_000;
 
 const PROJECTED_PATH_PAGE_ROWS = 2_000;
-/** Relative POSIX paths that `path.resolve` would only append: no empty, `.` or `..` segment. */
-const PLAIN_RELATIVE_PATH = path.sep === "/" ? /^(?!\.{1,2}(?:\/|$))[^/]+(?:\/(?!\.{1,2}(?:\/|$))[^/]+)*$/ : /(?!)/;
+
+/** A relative path that `path.resolve` would only append: no empty, `.` or `..` segment. */
+function isPlainRelativePath(relative: string): boolean {
+  const bounded = `/${relative}/`;
+  return path.sep === "/" && !bounded.includes("//") && !bounded.includes("/./") && !bounded.includes("/../");
+}
 
 function projectionCensusSignature(dbPath: string): { signature: string; settled: boolean } | null {
   try {
@@ -207,7 +211,7 @@ export async function readProjectedMemoryPaths(memoryDir: string, abortSignal?: 
       // SAFETY: rowid is an integer, and `path_rel` is NOT NULL and cast to text.
       const rows = page.all(after, PROJECTED_PATH_PAGE_ROWS) as Array<{ position: number; relative: string }>;
       for (const { relative } of rows) {
-        paths.add(PLAIN_RELATIVE_PATH.test(relative) ? base + relative : path.resolve(memoryDir, relative));
+        paths.add(isPlainRelativePath(relative) ? base + relative : path.resolve(memoryDir, relative));
       }
       const last = rows.at(-1);
       if (last === undefined || rows.length < PROJECTED_PATH_PAGE_ROWS) break;
