@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import type { EntityFile, MemoryFile } from "./types.js";
 import { countRelease, isHotReuseAllowed } from "./hot-cache-retention.js";
+import { clearEntityFiles, forgetEntityFiles } from "./storage/entity-file-reuse.js";
 import { clearQmdRecallCache, qmdRecallCacheSize } from "./qmd-recall-cache.js";
 
 interface CacheEntry {
@@ -722,6 +723,7 @@ export function invalidateAllForDir(baseDir: string): void {
  */
 export function forgetAllForDir(baseDir: string): void {
   invalidateAllForDir(baseDir);
+  forgetEntityFiles(baseDir);
   countRelease(baseDir);
 }
 
@@ -851,6 +853,7 @@ export function clearMemoryCache(baseDir?: string): void {
   for (const layer of ALL_CACHE_LAYERS) {
     layer.clearAll();
   }
+  clearEntityFiles();
   hotCacheReadStats.validatedHits = 0;
   hotCacheReadStats.fullScans = 0;
   entityCacheStats.hits = 0;
