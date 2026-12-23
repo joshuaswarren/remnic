@@ -19,6 +19,60 @@ function makeCandidate(
   return { id, content, score, embedding: embedding ?? null };
 }
 
+test("each candidate's text is read once per pass, however many pairs it is in", () => {
+  const reads = new Map<string, number>();
+  const pool = Array.from({ length: 30 }, (_, i) => {
+    const candidate = makeCandidate(`c${i}`, "", 1 - i / 100);
+    return Object.defineProperty(candidate, "content", {
+      get: () => {
+        reads.set(candidate.id, (reads.get(candidate.id) ?? 0) + 1);
+        return `shared words plus topic${i % 7} and item${i}`;
+      },
+    });
+  });
+  const selected = applyMmrToCandidates({ candidates: pool });
+  assert.equal(selected.length, pool.length);
+  assert.deepEqual([...new Set(reads.values())], [1]);
+  reads.clear();
+  summarizeMmrDiversity(pool, selected);
+  assert.deepEqual([...new Set(reads.values())], [1]);
+});
+
+test("selection matches scoring every remaining candidate against every selected one", () => {
+  const words = ["amber", "basalt", "cedar", "delta", "ember", "fjord"];
+  const pool = Array.from({ length: 24 }, (_, i) =>
+    makeCandidate(
+      `c${i}`,
+      words.filter((_word, w) => (i * 7 + w * 5) % 11 < 5).join(" "),
+      ((i * 37) % 24) / 24,
+    ),
+  );
+  const similarity = (a: MmrCandidate, b: MmrCandidate): number => {
+    const left = normalizeTokens(a.content);
+    const right = normalizeTokens(b.content);
+    const shared = [...left].filter((token) => right.has(token)).length;
+    return shared === 0 ? 0 : shared / (left.size + right.size - shared);
+  };
+  for (const lambda of [0, 0.3, 0.7, 1]) {
+    const expected: MmrCandidate[] = [];
+    while (expected.length < pool.length) {
+      const scored = pool
+        .filter((candidate) => !expected.includes(candidate))
+        .map((candidate) => {
+          const closest = Math.max(0, ...expected.map((chosen) => similarity(candidate, chosen)));
+          return { candidate, value: lambda * candidate.score - (1 - lambda) * closest };
+        });
+      const best = Math.max(...scored.map(({ value }) => value));
+      expected.push(scored.find(({ value }) => value === best)!.candidate);
+    }
+    assert.deepEqual(
+      applyMmrToCandidates({ candidates: pool, lambda }).map(({ id }) => id),
+      expected.map(({ id }) => id),
+      `lambda ${lambda}`,
+    );
+  }
+});
+
 test("applyMmrToCandidates returns [] for empty input", () => {
   const out = applyMmrToCandidates({ candidates: [] });
   assert.deepEqual(out, []);
