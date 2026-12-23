@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { abortError, isAbortError, throwIfAborted } from "./abort-error.js";
+import { abortError, isAbortError, isDeadlineAbort, throwIfAborted } from "./abort-error.js";
 import { log } from "./logger.js";
 import { clearQmdResultCaches, getCachedQmdSearch, setCachedQmdSearch } from "./memory-cache.js";
 import { QmdDaemonSession } from "./qmd-daemon-session.js";
@@ -2216,10 +2216,10 @@ export class QmdClient
     } catch (err) {
       const durationMs = performance.now() - startedAtMs;
       if (isCallerCancellation(err, signal)) {
-        // A call cancelled after the slow-query mark (e.g. a namespace leg
-        // deadline) is itself congestion evidence — the daemon really did
-        // stall. An explicit cancel of a fast call still skips the mark.
-        if (durationMs >= this.daemonSlowQueryMs) {
+        // A call killed by its deadline, or cancelled past the slow mark, is
+        // congestion evidence. Recall's 2 s deadline is below the 10 s mark, so
+        // the mark alone would let every recall repeat the same doomed query.
+        if (durationMs >= this.daemonSlowQueryMs || isDeadlineAbort(signal)) {
           this.markDaemonCongested(durationMs, "slow query");
         }
         log.debug(`QMD daemon search aborted/cancelled after ${durationMs}ms`);
@@ -2371,7 +2371,7 @@ export class QmdClient
         return this.bm25SearchViaDaemon(query, collection, maxResults, signal);
       }
       if (isCallerCancellation(err, signal)) {
-        if (durationMs >= this.daemonSlowQueryMs) {
+        if (durationMs >= this.daemonSlowQueryMs || isDeadlineAbort(signal)) {
           this.markDaemonCongested(durationMs, "slow query");
         }
         log.debug(`QMD daemon vsearch aborted/cancelled after ${durationMs}ms`);

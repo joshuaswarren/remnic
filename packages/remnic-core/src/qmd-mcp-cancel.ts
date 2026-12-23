@@ -70,7 +70,7 @@ function attachWaiter<T>(slot: InflightSlot<T>, signal?: AbortSignal): Promise<T
       slot.refs -= 1;
       if (slot.refs < 0) slot.refs = 0;
       if (abortShared && slot.refs === 0) {
-        slot.controller.abort();
+        slot.controller.abort(signal?.reason);
       }
       settle();
     };

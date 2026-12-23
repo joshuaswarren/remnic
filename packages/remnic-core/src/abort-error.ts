@@ -31,6 +31,12 @@ export function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
+/** True when a deadline fired, as opposed to a caller that walked away. */
+export function isDeadlineAbort(signal: AbortSignal | undefined): boolean {
+  const reason: unknown = signal?.reason;
+  return reason instanceof Error && reason.name === "TimeoutError";
+}
+
 const PREEMPTED_EXTRACTION = "extraction preempted for force-flush";
 
 export function preemptedExtractionError(): Error {

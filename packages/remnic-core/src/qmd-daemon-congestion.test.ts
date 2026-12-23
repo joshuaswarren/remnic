@@ -517,6 +517,46 @@ test("a caller abort during a slow hybrid query still rejects instead of hedging
   assert.equal(calls.length, 1, "no lex fallback after the caller left");
 });
 
+/** First call hangs until its signal fires; later calls answer at once. */
+function hangingFirstCall(calls: CapturedCall[]): CallToolFn {
+  return async (name, args, _timeout, signal) => {
+    calls.push({ name, args });
+    if (calls.length === 1) await sleep(10_000, undefined, { signal });
+    return mcpOk([{ path: `r${calls.length}.md` }]);
+  };
+}
+
+test("a hybrid query killed by its deadline degrades the next search, even below the slow mark", async () => {
+  const calls: CapturedCall[] = [];
+  const { client, internals } = makeClient(hangingFirstCall(calls));
+  // The production shape: the recall fetch deadline (2 s) sits far below the slow mark (10 s).
+  internals.daemonSlowQueryMs = 10_000;
+
+  // Recall joins the deadline with the request signal, as here.
+  const signal = AbortSignal.any([new AbortController().signal, AbortSignal.timeout(20)]);
+  await assert.rejects(client.search("too slow for recall", "memories", 3, undefined, { signal }), {
+    name: "AbortError",
+  });
+  await sleep(5); // the waiter is released just before the shared call unwinds
+  const next = await client.search("next recall", "memories", 3);
+  assert.deepEqual(legTypes(calls[1]!), ["lex"]);
+  assert.deepEqual(next.map((r) => r.path), ["r2.md"]);
+});
+
+test("a caller that walks away early leaves the next search hybrid", async () => {
+  const calls: CapturedCall[] = [];
+  const { client, internals } = makeClient(hangingFirstCall(calls));
+  internals.daemonSlowQueryMs = 10_000;
+
+  const ac = new AbortController();
+  const pending = client.search("client disconnects", "memories", 3, undefined, { signal: ac.signal });
+  await sleep(20);
+  ac.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  await client.search("unrelated query", "memories", 3);
+  assert.deepEqual(legTypes(calls[1]!), ["lex", "vec", "hyde"]);
+});
+
 test("the hedge's lex-only plan reuses the caller's explicit lex entries", async () => {
   const calls: CapturedCall[] = [];
   const { client, internals } = makeClient((name, args, _timeout, signal) => {
