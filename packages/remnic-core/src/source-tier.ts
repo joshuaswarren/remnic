@@ -17,7 +17,7 @@ interface TextSegment {
 
 /** A relay names its sender and says that a machine wrote the message. */
 const RELAY_HEADER = /^[ \t]*\[From [^\]\n]{1,80}\][ \t]+MACHINE-GENERATED\b/m;
-const HOST_BLOCK_OPEN = /<(system-reminder|system-notice|system-interrupt|advisory)(?:\s[^<>]*)?>/g;
+const HOST_BLOCK_OPEN = /<(system-reminder|system-notice|system-interrupt|advisory)(?=[\s>])/g;
 
 /** Host blocks in order. A block that never closes stays ordinary text. */
 function hostBlocks(text: string): TextSegment[] {
@@ -27,6 +27,10 @@ function hostBlocks(text: string): TextSegment[] {
   for (let match = open.exec(text); match; match = open.exec(text)) {
     const name = match[1]!;
     if (unclosed.has(name)) continue;
+    // Each scan stops at the next "<", so crafted text cannot make it quadratic.
+    const nextTag = text.indexOf("<", open.lastIndex);
+    if (nextTag < 0) break;
+    if (!text.slice(open.lastIndex, nextTag).includes(">")) continue;
     const close = `</${name}>`;
     const closeAt = text.indexOf(close, open.lastIndex);
     if (closeAt < 0) {
