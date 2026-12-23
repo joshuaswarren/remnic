@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, renameSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -25,7 +25,7 @@ import {
   openProjectionReadonly,
 } from "../memory-projection-store.js";
 import { rewriteProjectedMemoryEntityReference } from "../memory-projection-mutations.js";
-import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
+import { openBetterSqlite3, type BetterSqlite3Database } from "../runtime/better-sqlite.js";
 import { publishPreparedProjection } from "./projection-journal.js";
 import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 
@@ -306,7 +306,7 @@ test("a projection that stays in use is left as it is", async (t) => {
   });
 });
 
-test("a write that waited out a swap goes to the rebuilt file", async () => {
+test("a write whose file is replaced right after it was opened goes to the rebuilt file", async (t) => {
   await withMemoryDir(async (memoryDir) => {
     const dbPath = getMemoryProjectionPath(memoryDir);
     const staged = `${dbPath}.tmp`;
@@ -323,29 +323,25 @@ test("a write that waited out a swap goes to the rebuilt file", async () => {
         db.close();
       }
     }
-    // The write below blocks this process while it waits for the lock, so another process swaps.
-    // The pause lets it open the old file first. Without that overlap the test passes trivially.
-    const swapper = await spawnSqliteScript(`
-      import { renameSync } from "node:fs";
-      const db = new Database(${JSON.stringify(dbPath)}, { timeout: 0 });
-      db.pragma("locking_mode = EXCLUSIVE");
-      db.pragma("journal_mode = DELETE");
-      db.exec("BEGIN EXCLUSIVE");
-      process.stdin.once("data", () => setTimeout(() => {
-        renameSync(${JSON.stringify(staged)}, ${JSON.stringify(dbPath)});
-        db.close();
-        process.exit(0);
-      }, 50));
-      console.log("locked");
-    `);
-    try {
-      const swapped = once(swapper, "exit");
-      swapper.stdin.write("swap\n");
-      await rewriteProjectedMemoryEntityReference(memoryDir, "fact-a", "person-old", "person-new");
-      await swapped;
-    } finally {
-      swapper.kill();
-    }
+    // The write's first statement on the connection it opened: the same steps as a swap run just before it.
+    const probe = openBetterSqlite3(dbPath);
+    const proto: BetterSqlite3Database = Object.getPrototypeOf(probe);
+    probe.close();
+    const { pragma } = proto;
+    t.mock.method(proto, "pragma", function (this: BetterSqlite3Database, ...args: Parameters<typeof pragma>) {
+      if (existsSync(staged)) {
+        const swapper = openBetterSqlite3(dbPath, { timeout: 0 });
+        pragma.call(swapper, "locking_mode = EXCLUSIVE");
+        assert.equal(pragma.call(swapper, "journal_mode = DELETE", { simple: true }), "delete");
+        swapper.exec("BEGIN EXCLUSIVE");
+        renameSync(staged, dbPath);
+        swapper.close();
+      }
+      return pragma.apply(this, args);
+    });
+    await rewriteProjectedMemoryEntityReference(memoryDir, "fact-a", "person-old", "person-new");
+    t.mock.restoreAll();
+    assert.equal(existsSync(staged), false, "the swap ran inside the write");
     assert.equal(readMeta(dbPath, "source"), "rebuilt");
     const db = openBetterSqlite3(dbPath, { readonly: true, fileMustExist: true });
     try {

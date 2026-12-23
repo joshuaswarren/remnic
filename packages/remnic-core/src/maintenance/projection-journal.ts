@@ -9,6 +9,7 @@ import {
   openBetterSqlite3,
   type BetterSqlite3Database,
 } from "../runtime/better-sqlite.js";
+import { keepProjectionRowChanges, type ProjectionRebuildStart } from "../memory-projection-row-changes.js";
 import { syncDirectory } from "./atomic-file.js";
 
 // Settlement runs on the daemon's event-loop thread, so it must never wait on
@@ -117,6 +118,19 @@ function takeOverLiveProjection(dbPath: string): BetterSqlite3Database | "busy" 
   }
 }
 
+/** Undo the mode change of {@link takeOverLiveProjection}. Without it, reads wait for writers until the next rebuild. */
+function returnToWal(dbPath: string): void {
+  let db: BetterSqlite3Database | undefined;
+  try {
+    db = openBetterSqlite3(dbPath, { fileMustExist: true, timeout: 0 });
+    db.pragma("journal_mode = WAL");
+  } catch (err) {
+    log.warn(`memory projection: the live file stays out of WAL mode until the next rebuild: ${displayErrorDetail(err)}`);
+  } finally {
+    db?.close();
+  }
+}
+
 /** Keep the replaced file under a second name. Opening it to copy would drop this process's SQLite locks. */
 function keepAsBackup(outputPath: string, backupPath: string): void {
   mkdirSync(path.dirname(backupPath), { recursive: true });
@@ -139,12 +153,16 @@ function keepAsBackup(outputPath: string, backupPath: string): void {
  * is the only user, and then does the backup, the rename and the release in one
  * synchronous step. If another connection stays open, it gives up and leaves
  * the live file as it is; the caller retries later.
+ *
+ * With `start`, rows that changed in the live file since the rebuild began are
+ * copied over first, and the result of a newer rebuild is not replaced.
  */
 export async function publishPreparedProjection(
   tempPath: string,
   outputPath: string,
   backupPath: string | undefined,
   beforeSwap?: () => void | Promise<void>,
+  start?: ProjectionRebuildStart,
 ): Promise<string | undefined> {
   const giveUpAt = Date.now() + SWAP_WAIT_MS;
   let keptBackupPath: string | undefined;
@@ -166,7 +184,10 @@ export async function publishPreparedProjection(
         await sleep(SWAP_POLL_MS);
         continue;
       }
+      const liveDb = live === "unreadable" ? undefined : live;
+      let swapped = false;
       try {
+        if (liveDb && start) keepProjectionRowChanges(liveDb, tempPath, start);
         if (exists && backupPath) {
           keepAsBackup(outputPath, backupPath);
           keptBackupPath = backupPath;
@@ -174,8 +195,14 @@ export async function publishPreparedProjection(
         // With a live connection these are gone already. An unreadable or missing file can leave some.
         for (const suffix of PROJECTION_SIDECARS) rmSync(`${outputPath}${suffix}`, { force: true });
         renameSync(tempPath, outputPath);
+        swapped = true;
       } finally {
-        if (live !== undefined && live !== "unreadable") live.close();
+        liveDb?.close();
+        if (!swapped) {
+          // The live file stays in use: no second name may share its pages, and it needs WAL again.
+          if (keptBackupPath) rmSync(keptBackupPath, { force: true });
+          if (liveDb) returnToWal(outputPath);
+        }
       }
       break;
     }

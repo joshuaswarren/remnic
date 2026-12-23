@@ -47,6 +47,7 @@ import {
   normalizeProjectionTags,
 } from "../memory-projection-format.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
+import { noteProjectionRebuildStart } from "../memory-projection-row-changes.js";
 import { publishPreparedProjection, settleProjectionJournal } from "./projection-journal.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
@@ -1031,6 +1032,7 @@ export async function rebuildMemoryProjection(
   const dryRun = options.dryRun !== false;
   const now = options.now ?? new Date();
   const outputPath = getMemoryProjectionPath(options.memoryDir);
+  const start = dryRun ? undefined : noteProjectionRebuildStart(outputPath, now.toISOString());
   const snapshot = await loadAuthoritativeProjectionSnapshot(options);
   await throwIfProjectionRebuildAborted(options.signal);
 
@@ -1120,8 +1122,8 @@ export async function rebuildMemoryProjection(
     try {
       await throwIfProjectionRebuildAborted(options.signal);
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
-      backupPath = await publishPreparedProjection(tempPath, outputPath, backupPath, () =>
-        throwIfProjectionRebuildAborted(options.signal),
+      backupPath = await publishPreparedProjection(
+        tempPath, outputPath, backupPath, () => throwIfProjectionRebuildAborted(options.signal), start,
       );
     } catch (err) {
       if (options.signal?.aborted) await removeProjectionTemp(tempPath);
