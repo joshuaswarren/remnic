@@ -20,7 +20,7 @@ const PATCHED_LLM_JS = [
   'log.warn("qmd rerank aborted");',
 ].join("\n");
 const STOCK_LLM_JS = "export async function getLlama() { return null; }\n";
-const PATCHED_STORE_JS = "CROSS JOIN documents d ON d.id = fm.rowid\n";
+const PATCHED_STORE_JS = "WHERE model GLOB 'remote-openai:*' LIMIT 1\n";
 const STOCK_STORE_JS = "JOIN documents d ON d.id = fm.rowid\n";
 const CLI_JS_PATCHED = "// QMD_VRAM_PADDING_MB documented\n";
 const CLI_JS_STOCK = "// cli bundle\n";

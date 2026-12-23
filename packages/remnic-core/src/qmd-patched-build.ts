@@ -62,7 +62,7 @@ export interface QmdPatchMarkers {
   stdoutJsonRpc: boolean;
   /** dist/llm.js scores rerank documents on an abortable rank() cursor. */
   cancelCursor: boolean;
-  /** dist/store.js looks up only the matches of a collection-scoped word search. */
+  /** dist/store.js searches without reading every document or vector row of the collection. */
   searchPlan: boolean;
 }
 
@@ -91,7 +91,7 @@ const MARKER_STRINGS = {
   vramPadding: { file: "dist/llm.js", needle: "QMD_VRAM_PADDING_MB" },
   stdoutJsonRpc: { file: "dist/llm.js", needle: "isJsonRpcStdoutChunk" },
   cancelCursor: { file: "dist/llm.js", needle: "qmd rerank aborted" },
-  searchPlan: { file: "dist/store.js", needle: "CROSS JOIN documents d ON d.id = fm.rowid" },
+  searchPlan: { file: "dist/store.js", needle: "WHERE model GLOB 'remote-openai:*' LIMIT 1" },
 } satisfies Record<keyof QmdPatchMarkers, { file: string; needle: string }>;
 const DOCTOR_MARKER = { file: "dist/cli/qmd.js", needle: "QMD_VRAM_PADDING_MB" };
 
