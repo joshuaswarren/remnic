@@ -238,6 +238,11 @@ import {
   type ContentHashLookup,
 } from "./storage/content-hash-index.js";
 import {
+  addCorpusHashesToIndex,
+  corpusHasActiveFactHash,
+  removeFactHashesNoActiveFactHolds,
+} from "./storage/fact-hash-corpus-scan.js";
+import {
   TombstoneBlockedCaptureIndexHost,
   buildExplicitCaptureDedupKey,
   parseTombstoneBlockedOfflineSyncMemory,
@@ -3414,41 +3419,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // next extraction re-create the demoted memory. Matches the hot+cold union
     // that removeFactContentHashesForMemories already reconciles against.
     const existing = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
-    let legacyRecovered = 0;
-    for (const memory of existing) {
-      // #1909 review round 15 (PR #2016): the content-hash dedup index is
-      // SHARED across EVERY registered write category. persistExtraction calls
-      // addContentHashDedup for every writeCategory it persists — fact,
-      // procedure, preference, decision, commitment, correction, and any other
-      // extracted category — into THIS one index. A rebuild restricted to
-      // fact+procedure dropped every other category's hash on restart, so the
-      // next extraction re-created identical active preference/decision/
-      // commitment memories (the retired fact-hashes.txt load used to preserve
-      // them). Index every active memory regardless of category so the corpus
-      // rebuild covers the full registration surface. Over-inclusion is safe:
-      // the dedup consumers (hasContentHashDedup in persistExtraction, the
-      // explicit-capture negative pre-filter) confirm a hash hit with a
-      // same-category corpus scan before dropping anything, so a surplus hash
-      // only costs a scan — it can never wrongly suppress a write. Procedures
-      // keep their round-13 behaviour: they carry no frontmatter contentHash
-      // (writeMemory sets it only for facts), so they fall through to the
-      // citation-strip reconstruction below, hashing the stored persist body
-      // (title + steps) exactly as buildProcedurePersistBody registered it.
-      if (inferMemoryStatus(memory.frontmatter, memory.path) !== "active") continue;
-      const hashes = this.corpusRegisteredHashes(memory);
-      if (hashes.length === 0) {
-        // Skip bodies whose configured citation cannot be stripped safely.
-        legacyRecovered++;
-        continue;
-      }
-      for (const hash of hashes) {
-        if (memory.frontmatter.category === "fact") {
-          factHashIndex.addFactByHash(hash);
-        } else {
-          factHashIndex.addByHash(hash);
-        }
-      }
-    }
+    const legacyRecovered = await addCorpusHashesToIndex(factHashIndex, existing, (memory) =>
+      this.corpusRegisteredHashes(memory)
+    );
     if (legacyRecovered > 0) {
       log.info(
         `ensureFactHashIndexAuthoritative: skipped ${legacyRecovered} legacy memory(ies) with no contentHash in frontmatter`
@@ -4058,12 +4031,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
   private async factContentHashPresentInCorpus(targetHash: string): Promise<boolean> {
     const existing = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
-    for (const memory of existing) {
-      if (memory.frontmatter.category !== "fact") continue;
-      if (inferMemoryStatus(memory.frontmatter, memory.path) !== "active") continue;
-      if (this.corpusRegisteredHashes(memory).includes(targetHash)) return true;
-    }
-    return false;
+    return await corpusHasActiveFactHash(existing, targetHash, (memory) => this.corpusRegisteredHashes(memory));
   }
 
   private factContentHashesForRemoval(memory: MemoryFile): string[] {
@@ -4151,23 +4119,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
     if (removedHashes.size === 0) return;
 
-    const remainingActiveHashes = new Set<string>();
     const remainingMemories = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
-    for (const memory of remainingMemories) {
-      if (memory.frontmatter.category !== "fact") continue;
-      if (removedIds.has(memory.frontmatter.id)) continue;
-      if (inferMemoryStatus(memory.frontmatter, memory.path) !== "active") continue;
-      for (const hash of this.factContentHashesForRemoval(memory)) {
-        remainingActiveHashes.add(hash);
-      }
-    }
-
-    for (const hash of removedHashes) {
-      if (!remainingActiveHashes.has(hash)) {
-        factHashIndex.removeByHash(hash);
-        factHashIndex.removeFactByHash(hash);
-      }
-    }
+    await removeFactHashesNoActiveFactHolds(factHashIndex, remainingMemories, removedIds, removedHashes, (memory) =>
+      this.corpusRegisteredHashes(memory)
+    );
     // PR #2016 thread SDzOP: serialize the removal with the per-index lock via
     // the removal-aware reconcile, never the unlocked whole-file save(). The
     // unlocked overwrite republished this instance's stale in-memory set,
