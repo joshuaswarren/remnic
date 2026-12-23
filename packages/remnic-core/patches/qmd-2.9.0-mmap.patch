@@ -1,32 +1,36 @@
 diff --git a/src/db.ts b/src/db.ts
-index 86b5b2f..71f4cc2 100644
+index 86b5b2f..a85c5b7 100644
 --- a/src/db.ts
 +++ b/src/db.ts
-@@ -96,6 +96,23 @@ function enableWal(db: Database, budgetMs: number): void {
+@@ -96,6 +96,27 @@ function enableWal(db: Database, budgetMs: number): void {
    }
  }
  
-+/** The most SQLite maps in its default build. A larger file is read as before beyond this point. */
++/**
++ * The most SQLite maps in its default build. A larger file is read as before beyond
++ * this point. Also caps the override: from 1e21 a number prints as `1e+21`, which
++ * SQLite reads as 1.
++ */
 +const DEFAULT_MMAP_BYTES = 0x7fff0000;
 +
 +/**
 + * How much of the file to map into memory. A vector search reads every vector of
 + * its scope, far more than the page cache holds, so without a map each one is
 + * copied through `read()` 4 KB at a time. The map is shared with the system's file
-+ * cache and does not add to the heap. Off on Windows, where a mapped file cannot
-+ * shrink. Override with `QMD_SQLITE_MMAP_SIZE` (bytes; `0` turns it off).
++ * cache and does not add to the heap. Off by default on Windows, where a mapped file
++ * cannot shrink. Override with `QMD_SQLITE_MMAP_SIZE` (bytes; `0` turns it off).
 + */
 +function mmapBytes(): number {
 +  const raw = process.env.QMD_SQLITE_MMAP_SIZE;
 +  const parsed = raw !== undefined && raw !== "" ? Number(raw) : Number.NaN;
-+  if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
++  if (Number.isFinite(parsed) && parsed >= 0) return Math.min(Math.floor(parsed), DEFAULT_MMAP_BYTES);
 +  return process.platform === "win32" ? 0 : DEFAULT_MMAP_BYTES;
 +}
 +
  /**
   * Open a SQLite database. Works with both bun:sqlite and better-sqlite3.
   *
-@@ -122,6 +139,7 @@ export function openDatabase(path: string): Database {
+@@ -122,6 +143,7 @@ export function openDatabase(path: string): Database {
    const busyTimeoutMs = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 120_000;
    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
    enableWal(db, busyTimeoutMs);
@@ -36,7 +40,7 @@ index 86b5b2f..71f4cc2 100644
  
 diff --git a/test/sqlite-mmap.test.ts b/test/sqlite-mmap.test.ts
 new file mode 100644
-index 0000000..40b0b98
+index 0000000..82a6e36
 --- /dev/null
 +++ b/test/sqlite-mmap.test.ts
 @@ -0,0 +1,99 @@
@@ -97,7 +101,7 @@ index 0000000..40b0b98
 +
 +describe("memory-mapped database file", () => {
 +  test.skipIf(process.platform === "win32")("is on unless QMD_SQLITE_MMAP_SIZE says otherwise", () => {
-+    const mapped = [undefined, "not-a-number", "-1", "1048576", "0"].map((value) => {
++    const mapped = [undefined, "not-a-number", "-1", "1e21", "1048576", "0"].map((value) => {
 +      if (value === undefined) delete process.env.QMD_SQLITE_MMAP_SIZE;
 +      else process.env.QMD_SQLITE_MMAP_SIZE = value;
 +      const db = openDatabase(path);
@@ -107,7 +111,7 @@ index 0000000..40b0b98
 +        db.close();
 +      }
 +    });
-+    expect(mapped).toEqual([0x7fff0000, 0x7fff0000, 0x7fff0000, 1048576, 0]);
++    expect(mapped).toEqual([0x7fff0000, 0x7fff0000, 0x7fff0000, 0x7fff0000, 1048576, 0]);
 +  });
 +
 +  test("changes no answer and survives a file that shrinks under it", async () => {
