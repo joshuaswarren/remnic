@@ -3,6 +3,7 @@ import { readCategoryMemories, readMemoriesByPath } from "./category-memory-view
 import { readProjectedMemoryStates } from "./memory-projection-batch.js";
 import { readRuleMemoriesFast } from "./rule-memories-fast.js";
 import { StorageManager } from "./storage.js";
+import { humanAuthoredText } from "./source-tier.js";
 import type { MemoryFile } from "./types.js";
 import { countRecallTokenOverlap, normalizeRecallTokens } from "./recall-tokenization.js";
 import { INSTANT_RULE_SOURCE } from "./correction/instant-rule-promoter.js";
@@ -264,6 +265,8 @@ export async function searchVerifiedSemanticRules(options: {
     if (!isInstantRule && memory.frontmatter.source !== "semantic-rule-promotion") continue;
 
     if (isInstantRule) {
+      // Older builds stored relayed agent messages as rules. The file stays; recall skips it.
+      if (!humanAuthoredText(memory.content).trim()) continue;
       const effectiveConfidence = Number.isFinite(memory.frontmatter.confidence)
         ? Math.max(0, Math.min(1, memory.frontmatter.confidence))
         : 0.9;
