@@ -13,6 +13,7 @@ import test, { mock } from "node:test";
 import { clearMemoryCache, forgetAllForDir } from "../memory-cache.js";
 import { StorageManager } from "../storage.js";
 import type { EntityFile } from "../types.js";
+import { beginEntityFiles, keepEntityFiles, reusableEntityFiles } from "./entity-file-reuse.js";
 
 const NAMES = ["Alice", "Bruno", "Carla", "Dario"];
 /** Sets the clock the reader compares change times with. An hour ahead, no file counts as just changed. */
@@ -153,6 +154,30 @@ test("with scoped invalidation off, every file is read again", async () => {
     } finally {
       StorageManager.setScopedCacheInvalidationDefault(storage.dir, true);
     }
+  });
+});
+
+test("files kept under one key or schema are not offered under another", async () => {
+  await withStore(async (storage) => {
+    const entity = byName(await storage.readAllEntityFiles(), "Alice");
+    const files = beginEntityFiles(storage.dir);
+    files.set("person-alice.md", { stamp: "1:1:1:1", id: "person-alice", content: "text under the first key", entity });
+    keepEntityFiles(storage.dir, "first key", files);
+    assert.equal(reusableEntityFiles(storage.dir, "first key").size, 1);
+    assert.equal(reusableEntityFiles(storage.dir, "second key").size, 0);
+  });
+});
+
+test("a second manager with another key does not get what the first one read after the switch", async () => {
+  await withStore(async (storage) => {
+    const other = new StorageManager(storage.dir);
+    other.setSecureStoreKey(Buffer.alloc(32, 7), false);
+    // The first manager still has the old key and reads after the switch released everything.
+    announce(storage);
+    const first = await storage.readAllEntityFiles();
+    announce(storage);
+    const second = await other.readAllEntityFiles();
+    assert.notStrictEqual(byName(second, "Alice"), byName(first, "Alice"));
   });
 });
 
