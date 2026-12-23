@@ -101,7 +101,9 @@ async function rewriteProjectedEntityReferenceRows(
       return;
     } catch (error) {
       lastError = error;
-      if (!isSqliteBusyError(error) || attempt === PROJECTION_WRITE_RETRY_COUNT - 1) {
+      // A rebuild replaced the file after this connection opened it. The next attempt opens the new one.
+      const fileReplaced = error instanceof Error && "code" in error && error.code === "SQLITE_READONLY_DBMOVED";
+      if ((!fileReplaced && !isSqliteBusyError(error)) || attempt === PROJECTION_WRITE_RETRY_COUNT - 1) {
         throw error;
       }
       const { promise, resolve } = Promise.withResolvers<void>();

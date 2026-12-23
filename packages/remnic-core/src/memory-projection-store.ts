@@ -511,7 +511,8 @@ function updateProjectionBestEffort(
 ): void {
   let db: BetterSqlite3Database | null = null;
   try {
-    db = openBetterSqlite3(getMemoryProjectionPath(memoryDir), { fileMustExist: true });
+    // The wait for another writer blocks the event loop, and the default is 5 seconds.
+    db = openBetterSqlite3(getMemoryProjectionPath(memoryDir), { fileMustExist: true, timeout: 100 });
     db.prepare(sql).run(...params);
     // Best-effort promotion of a legacy rollback-journal store; a busy flip is
     // retried by the next call, and it must never delay the canonical write.

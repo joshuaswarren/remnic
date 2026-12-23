@@ -1,4 +1,7 @@
+import { copyFileSync, linkSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
+import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { isErrnoCode } from "../utils/errno.js";
 import { log } from "../logger.js";
 import {
@@ -6,13 +9,16 @@ import {
   openBetterSqlite3,
   type BetterSqlite3Database,
 } from "../runtime/better-sqlite.js";
-import { commitPreparedFileAtomically } from "./atomic-file.js";
+import { syncDirectory } from "./atomic-file.js";
 
 // Settlement runs on the daemon's event-loop thread, so it must never wait on
 // a concurrent writer: the WAL checkpoint below is non-blocking (PASSIVE), and
 // the rollback-mode read probe gets only a short bounded wait.
 const SETTLE_BUSY_TIMEOUT_MS = 1000;
 const PROJECTION_SIDECARS = ["-journal", "-wal", "-shm"] as const;
+/** How long a swap waits, without blocking, for every other connection to close. */
+const SWAP_WAIT_MS = 30_000;
+const SWAP_POLL_MS = 10;
 
 /**
  * Remove every journal sidecar the file being replaced could leave behind.
@@ -68,13 +74,8 @@ export async function settleProjectionJournal(dbPath: string): Promise<void> {
             | undefined
         )?.at(0);
         if (!checkpoint || checkpoint.busy !== 0 || checkpoint.log !== checkpoint.checkpointed) {
-          // The swap still proceeds: a stale -wal must never be replayed into
-          // the new file, so the sidecars are removed regardless. The backup
-          // of the old file may just miss its last committed frames.
-          log.warn(
-            "memory projection: the live store was busy during the pre-swap checkpoint; " +
-              "the backup copy may miss its most recent committed frames",
-          );
+          // Not fatal: the frames stay in the -wal, and the swap folds them in.
+          log.debug("memory projection: the live store was busy, so its -wal was not fully checkpointed");
         }
       } else {
         db.prepare("SELECT count(*) FROM sqlite_master").get();
@@ -89,9 +90,55 @@ export async function settleProjectionJournal(dbPath: string): Promise<void> {
 }
 
 /**
- * Publish a rebuilt projection: settle the live file's journal one final time
- * (sidecars grown since the earlier settle must not survive the rename) and
- * install the staged file atomically.
+ * Try to become the only user of the live projection. Synchronous, and never
+ * waits for a lock.
+ *
+ * Every open WAL connection holds a shared lock, so leaving WAL succeeds only
+ * when no other connection exists in any process. It folds the `-wal` into the
+ * main file and deletes the side files. The exclusive transaction then keeps
+ * everyone else out until the returned connection is closed.
+ */
+function takeOverLiveProjection(dbPath: string): BetterSqlite3Database | "busy" | "unreadable" {
+  let db: BetterSqlite3Database | undefined;
+  try {
+    db = openBetterSqlite3(dbPath, { fileMustExist: true, timeout: 0 });
+    db.pragma("locking_mode = EXCLUSIVE");
+    if (db.pragma("journal_mode = DELETE", { simple: true }) === "delete") {
+      db.exec("BEGIN EXCLUSIVE");
+      return db;
+    }
+    db.close();
+    return "busy";
+  } catch (err) {
+    db?.close();
+    if (err instanceof Error && "code" in err && String(err.code).startsWith("SQLITE_BUSY")) return "busy";
+    log.warn(`memory projection: could not open the live file before the swap: ${displayErrorDetail(err)}`);
+    return "unreadable";
+  }
+}
+
+/** Keep the replaced file under a second name. Opening it to copy would drop this process's SQLite locks. */
+function keepAsBackup(outputPath: string, backupPath: string): void {
+  mkdirSync(path.dirname(backupPath), { recursive: true });
+  rmSync(backupPath, { force: true });
+  try {
+    linkSync(outputPath, backupPath);
+  } catch (err) {
+    log.debug(`memory projection: copying the backup, a hard link failed: ${displayErrorDetail(err)}`);
+    copyFileSync(outputPath, backupPath);
+  }
+}
+
+/**
+ * Put a rebuilt projection in place of the live one.
+ *
+ * Between deleting a `-wal` and the rename, another connection could open the
+ * old file and start a new `-wal`. SQLite would then replay the old pages into
+ * the rebuilt file. A connection held across the rename would go on writing to
+ * the replaced file, and its commits would vanish. So the swap waits until it
+ * is the only user, and then does the backup, the rename and the release in one
+ * synchronous step. If another connection stays open, it gives up and leaves
+ * the live file as it is; the caller retries later.
  */
 export async function publishPreparedProjection(
   tempPath: string,
@@ -99,13 +146,43 @@ export async function publishPreparedProjection(
   backupPath: string | undefined,
   beforeSwap?: () => void | Promise<void>,
 ): Promise<string | undefined> {
-  return commitPreparedFileAtomically(tempPath, outputPath, backupPath, async () => {
-    await beforeSwap?.();
-    await settleProjectionJournal(outputPath);
-    // Re-check after settling: an abort landing during settlement must not
-    // publish, and checking before the sidecar removal means an abort can
-    // never leave the live file stripped of its journal files.
-    await beforeSwap?.();
-    await removeProjectionSidecars(outputPath);
-  });
+  const giveUpAt = Date.now() + SWAP_WAIT_MS;
+  let keptBackupPath: string | undefined;
+  try {
+    for (;;) {
+      await beforeSwap?.();
+      const exists = await stat(outputPath).then(
+        () => true,
+        (err) => {
+          if (isErrnoCode(err, "ENOENT")) return false;
+          throw err;
+        },
+      );
+      const live = exists ? takeOverLiveProjection(outputPath) : undefined;
+      if (live === "busy") {
+        if (Date.now() >= giveUpAt) {
+          throw new Error("the live memory projection stayed in use, so the rebuilt one was not put in place");
+        }
+        await sleep(SWAP_POLL_MS);
+        continue;
+      }
+      try {
+        if (exists && backupPath) {
+          keepAsBackup(outputPath, backupPath);
+          keptBackupPath = backupPath;
+        }
+        // With a live connection these are gone already. An unreadable or missing file can leave some.
+        for (const suffix of PROJECTION_SIDECARS) rmSync(`${outputPath}${suffix}`, { force: true });
+        renameSync(tempPath, outputPath);
+      } finally {
+        if (live !== undefined && live !== "unreadable") live.close();
+      }
+      break;
+    }
+  } catch (err) {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+  await syncDirectory(path.dirname(outputPath));
+  return keptBackupPath;
 }

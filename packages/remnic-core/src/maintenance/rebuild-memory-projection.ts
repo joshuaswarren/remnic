@@ -834,7 +834,7 @@ async function writeProjectionDb(
     `);
 
     // Chunked per-1000 transactions + yield: this staged file only becomes
-    // live at commitPreparedFileAtomically, so consistency lives at the
+    // live at publishPreparedProjection, so consistency lives at the
     // atomic install, not at one giant transaction (checks 133-135 stall).
     const insertChunked = async <T>(rows: readonly T[], insert: (row: T) => void): Promise<void> => {
       for (let i = 0; i < rows.length; i += 1000) {
@@ -1120,9 +1120,6 @@ export async function rebuildMemoryProjection(
     try {
       await throwIfProjectionRebuildAborted(options.signal);
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
-      await throwIfProjectionRebuildAborted(options.signal);
-      // The commit copies the live file as its backup first, so fold staged-time frames into it.
-      await settleProjectionJournal(outputPath);
       backupPath = await publishPreparedProjection(tempPath, outputPath, backupPath, () =>
         throwIfProjectionRebuildAborted(options.signal),
       );

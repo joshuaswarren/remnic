@@ -5,7 +5,7 @@ import path from "node:path";
  * Stale-projection-temp housekeeping.
  *
  * Rebuilds stage the new projection at `${outputPath}.tmp-<unique>` and only
- * publish it via commitPreparedFileAtomically. A crash mid-write leaves the
+ * publish it via publishPreparedProjection. A crash mid-write leaves the
  * staging file and its SQLite sidecars behind; nothing else ever removes
  * them. Files are only deleted once they are older than
  * PROJECTION_TEMP_MAX_AGE_MS, and an in-flight rebuild refreshes its staging

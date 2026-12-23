@@ -12,6 +12,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -23,7 +24,9 @@ import {
   initializeMemoryProjectionDb,
   openProjectionReadonly,
 } from "../memory-projection-store.js";
-import { openBetterSqlite3, type BetterSqlite3Database } from "../runtime/better-sqlite.js";
+import { rewriteProjectedMemoryEntityReference } from "../memory-projection-mutations.js";
+import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
+import { publishPreparedProjection } from "./projection-journal.js";
 import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 
 const MEMORY_IDS_SQL = "SELECT memory_id FROM memory_current ORDER BY memory_id";
@@ -84,6 +87,38 @@ function spawnLockHolder(dbPath: string, begin: "IMMEDIATE" | "EXCLUSIVE", holdM
     });
     child.once("exit", () => reject(new Error("lock holder exited before locking")));
   });
+}
+
+/** Runs `code` in a second process. Resolves once it prints a line. */
+async function spawnSqliteScript(code: string) {
+  const child = spawn(
+    process.execPath,
+    ["--input-type=module", "-e", `import Database from "better-sqlite3";\n${code}`],
+    { cwd: PACKAGE_ROOT, stdio: ["pipe", "pipe", "inherit"], env: process.env },
+  );
+  await once(child.stdout, "data");
+  return child;
+}
+
+async function createProjection(dbPath: string, source: string): Promise<void> {
+  await mkdir(path.dirname(dbPath), { recursive: true });
+  const db = openBetterSqlite3(dbPath);
+  try {
+    initializeMemoryProjectionDb(db);
+    db.prepare("INSERT INTO meta(key, value) VALUES ('source', ?)").run(source);
+  } finally {
+    db.close();
+  }
+}
+
+function readMeta(dbPath: string, key: string): string {
+  const db = openBetterSqlite3(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    assert.equal(db.pragma("integrity_check", { simple: true }), "ok");
+    return String(db.prepare("SELECT value FROM meta WHERE key = ?").pluck().get(key));
+  } finally {
+    db.close();
+  }
 }
 
 test("initializeMemoryProjectionDb promotes the projection to WAL", async () => {
@@ -180,7 +215,7 @@ test("WAL: a read returns the committed snapshot while a writer holds an open wr
   });
 });
 
-test("rebuild over a WAL projection with live sidecars leaves a clean swapped file", async () => {
+test("rebuild over a WAL projection a crash left behind leaves a clean swapped file", async () => {
   await withMemoryDir(async (memoryDir) => {
     const dbPath = getMemoryProjectionPath(memoryDir);
     await writeFact(memoryDir, "fact-old", "2026-01-02T00:00:00.000Z");
@@ -196,42 +231,168 @@ test("rebuild over a WAL projection with live sidecars leaves a clean swapped fi
       modeCheck.close();
     }
 
-    // Grow a live `-wal`/`-shm`: the open writer keeps the sidecars alive, so
-    // the swap must checkpoint them away rather than leaving them beside the
-    // renamed file.
-    let writer: BetterSqlite3Database | undefined = openBetterSqlite3(dbPath, { fileMustExist: true });
+    // A writer that dies after its commit leaves the commit in the `-wal`.
+    const writer = await spawnSqliteScript(`
+      const db = new Database(${JSON.stringify(dbPath)});
+      db.prepare("INSERT INTO meta(key, value) VALUES ('inplace', 'wal-only')").run();
+      console.log("committed");
+      setInterval(() => {}, 1000);
+    `);
+    writer.kill("SIGKILL");
+    await once(writer, "exit");
+    assert.ok(existsSync(`${dbPath}-wal`), "fixture leaves a -wal");
+
+    await writeFact(memoryDir, "fact-new", "2026-01-03T00:00:00.000Z");
+    const result = await rebuildMemoryProjection({ memoryDir, dryRun: false });
+
+    assert.ok(!existsSync(`${dbPath}-wal`), "no stale -wal beside the swapped file");
+    assert.ok(!existsSync(`${dbPath}-shm`), "no stale -shm beside the swapped file");
+    const reader = openProjectionReadonly(memoryDir);
+    assert.ok(reader, "swapped projection opens readonly");
     try {
-      writer.prepare("INSERT INTO meta(key, value) VALUES ('inplace', 'wal-only')").run();
-      assert.ok(existsSync(`${dbPath}-wal`), "fixture leaves a live -wal");
-
-      await writeFact(memoryDir, "fact-new", "2026-01-03T00:00:00.000Z");
-      const result = await rebuildMemoryProjection({ memoryDir, dryRun: false });
-      writer.close();
-      writer = undefined;
-
-      assert.ok(!existsSync(`${dbPath}-wal`), "no stale -wal beside the swapped file");
-      assert.ok(!existsSync(`${dbPath}-shm`), "no stale -shm beside the swapped file");
-      const reader = openProjectionReadonly(memoryDir);
-      assert.ok(reader, "swapped projection opens readonly");
-      try {
-        assert.deepEqual(reader.prepare(MEMORY_IDS_SQL).pluck().all(), ["fact-new", "fact-old"]);
-      } finally {
-        reader.close();
-      }
-      // The checkpoint during settle folded the in-place write into the main
-      // file, so the backup copy carries it too.
-      assert.ok(result.backupPath, "old projection is backed up");
-      const backup = openBetterSqlite3(result.backupPath, { readonly: true, fileMustExist: true });
-      try {
-        assert.equal(
-          backup.prepare("SELECT value FROM meta WHERE key = 'inplace'").pluck().get(),
-          "wal-only",
-        );
-      } finally {
-        backup.close();
-      }
+      assert.deepEqual(reader.prepare(MEMORY_IDS_SQL).pluck().all(), ["fact-new", "fact-old"]);
     } finally {
-      writer?.close();
+      reader.close();
+    }
+    assert.ok(result.backupPath, "old projection is backed up");
+    assert.equal(readMeta(result.backupPath, "inplace"), "wal-only");
+  });
+});
+
+test("the swap waits for an open connection and keeps what that connection commits meanwhile", async () => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    const backupPath = path.join(memoryDir, "backup", "memory-projection.sqlite");
+    await createProjection(dbPath, "live");
+    await createProjection(staged, "rebuilt");
+    const writer = openBetterSqlite3(dbPath, { fileMustExist: true });
+    writer.prepare("SELECT count(*) FROM meta").get();
+    let attempts = 0;
+    const kept = await publishPreparedProjection(staged, dbPath, backupPath, () => {
+      attempts += 1;
+      if (attempts < 3) return;
+      assert.equal(writer.prepare("SELECT value FROM meta WHERE key = 'source'").pluck().get(), "live");
+      writer.prepare("INSERT INTO meta(key, value) VALUES ('late', 'commit')").run();
+      writer.close();
+    });
+    assert.equal(attempts, 3);
+    assert.equal(kept, backupPath);
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+    assert.deepEqual([readMeta(backupPath, "source"), readMeta(backupPath, "late")], ["live", "commit"]);
+  });
+});
+
+test("a projection that stays in use is left as it is", async (t) => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    await createProjection(dbPath, "live");
+    await createProjection(staged, "rebuilt");
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const reader = openBetterSqlite3(dbPath, { readonly: true, fileMustExist: true });
+    try {
+      reader.prepare("SELECT count(*) FROM meta").get();
+      await assert.rejects(
+        publishPreparedProjection(staged, dbPath, undefined, () => t.mock.timers.tick(20_000)),
+        /stayed in use/,
+      );
+      assert.equal(reader.prepare("SELECT value FROM meta WHERE key = 'source'").pluck().get(), "live");
+    } finally {
+      reader.close();
+    }
+    assert.equal(readMeta(dbPath, "source"), "live");
+    assert.equal(existsSync(staged), false, "the staged file is removed");
+  });
+});
+
+test("a write that waited out a swap goes to the rebuilt file", async () => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    for (const file of [dbPath, staged]) {
+      await createProjection(file, file === staged ? "rebuilt" : "live");
+      const db = openBetterSqlite3(file);
+      try {
+        db.prepare(`
+          INSERT INTO memory_current
+            (memory_id, category, status, path_rel, created_at, updated_at, source, confidence, confidence_tier, entity_ref)
+          VALUES ('fact-a', 'fact', 'active', 'facts/fact-a.md', '2026-01-01', '2026-01-01', 'test', 0.8, 'implied', 'person-old')
+        `).run();
+      } finally {
+        db.close();
+      }
+    }
+    // The write below blocks this process while it waits for the lock, so another process swaps.
+    // The pause lets it open the old file first. Without that overlap the test passes trivially.
+    const swapper = await spawnSqliteScript(`
+      import { renameSync } from "node:fs";
+      const db = new Database(${JSON.stringify(dbPath)}, { timeout: 0 });
+      db.pragma("locking_mode = EXCLUSIVE");
+      db.pragma("journal_mode = DELETE");
+      db.exec("BEGIN EXCLUSIVE");
+      process.stdin.once("data", () => setTimeout(() => {
+        renameSync(${JSON.stringify(staged)}, ${JSON.stringify(dbPath)});
+        db.close();
+        process.exit(0);
+      }, 50));
+      console.log("locked");
+    `);
+    try {
+      const swapped = once(swapper, "exit");
+      swapper.stdin.write("swap\n");
+      await rewriteProjectedMemoryEntityReference(memoryDir, "fact-a", "person-old", "person-new");
+      await swapped;
+    } finally {
+      swapper.kill();
+    }
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+    const db = openBetterSqlite3(dbPath, { readonly: true, fileMustExist: true });
+    try {
+      assert.equal(db.prepare("SELECT entity_ref FROM memory_current").pluck().get(), "person-new");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("swaps stay whole while another process keeps opening the projection and writing to it", async () => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    await createProjection(dbPath, "swap-0");
+    // Two connections that overlap, so closing one does not always clear the -wal away.
+    const writer = await spawnSqliteScript(`
+      const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const writes = async (offset) => {
+        await pause(offset);
+        for (let i = 0; ; i++) {
+          try {
+            const db = new Database(${JSON.stringify(dbPath)}, { fileMustExist: true, timeout: 50 });
+            try {
+              db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('writer', ?)").run(String(i));
+              await pause(3);
+            } finally {
+              db.close();
+            }
+          } catch (error) {
+            if (!String(error.code).startsWith("SQLITE_BUSY") && error.code !== "SQLITE_READONLY_DBMOVED") throw error;
+          }
+          await pause(10 + (i % 7) * 5);
+        }
+      };
+      console.log("writing");
+      await Promise.all([writes(0), writes(2)]);
+    `);
+    try {
+      for (let swap = 1; swap <= 6; swap += 1) {
+        const staged = `${dbPath}.tmp-${swap}`;
+        await createProjection(staged, `swap-${swap}`);
+        await publishPreparedProjection(staged, dbPath, undefined);
+        assert.equal(readMeta(dbPath, "source"), `swap-${swap}`, "old pages came back over the rebuilt file");
+      }
+      assert.equal(writer.exitCode, null, "the writer never failed");
+    } finally {
+      writer.kill();
     }
   });
 });

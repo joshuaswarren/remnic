@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { commitPreparedFileAtomically } from "../maintenance/atomic-file.js";
+import { publishPreparedProjection } from "../maintenance/projection-journal.js";
 import { watchProjectionRebuildParent } from "../maintenance/projection-rebuild-abort.js";
 import { loadProjectionTimeline } from "../maintenance/projection-timeline.js";
 import { rebuildMemoryProjection } from "../maintenance/rebuild-memory-projection.js";
@@ -266,7 +266,7 @@ test("an aborted signal stops an archive scan and the lifecycle ledger mid-strea
   }
 });
 
-test("an abort after the projection backup does not rename over the live file", async () => {
+test("an abort right before the swap leaves the live file and makes no backup", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proj-rename-"));
   const output = path.join(dir, "memory-projection.sqlite");
   const temp = `${output}.tmp`;
@@ -275,14 +275,14 @@ test("an abort after the projection backup does not rename over the live file", 
     await writeFile(output, "live");
     await writeFile(temp, "orphan");
     await assert.rejects(
-      () => commitPreparedFileAtomically(temp, output, backup, async () => {
+      () => publishPreparedProjection(temp, output, backup, async () => {
         throw new Error("projection rebuild runner parent disconnected");
       }),
       /parent disconnected/,
     );
     assert.equal(await readFile(output, "utf8"), "live");
     assert.equal(existsSync(temp), false);
-    assert.equal(await readFile(backup, "utf8"), "live");
+    assert.equal(existsSync(backup), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

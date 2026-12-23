@@ -1,7 +1,7 @@
 import path from "node:path";
 import { copyFile, mkdir, open, rename, rm, stat } from "node:fs/promises";
 
-async function syncDirectory(dir: string): Promise<void> {
+export async function syncDirectory(dir: string): Promise<void> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(dir, "r");
@@ -69,24 +69,3 @@ export async function writeFileAtomically(
   }
 }
 
-export async function commitPreparedFileAtomically(
-  tempPath: string,
-  outputPath: string,
-  backupPath?: string,
-  beforeRename?: () => void | Promise<void>,
-): Promise<string | undefined> {
-  const dir = path.dirname(outputPath);
-  let resolvedBackupPath: string | undefined;
-  try {
-    if (backupPath) {
-      resolvedBackupPath = await copyExistingFileToBackup(outputPath, backupPath);
-    }
-    if (beforeRename) await beforeRename();
-    await rename(tempPath, outputPath);
-    await syncDirectory(dir);
-    return resolvedBackupPath;
-  } catch (err) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
-    throw err;
-  }
-}
