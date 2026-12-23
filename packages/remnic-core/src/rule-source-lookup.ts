@@ -12,9 +12,10 @@ import { readMemoriesByPath } from "./category-memory-view.js";
 import { log } from "./logger.js";
 import type { StorageManager } from "./storage.js";
 import type { MemoryFile } from "./types.js";
+import type { UnchangedReadStorage } from "./unchanged-memory-reads.js";
 import { categoryDirName } from "./utils/category-dir.js";
 
-type RuleSourceStorage = Pick<StorageManager, "dir" | "findExistingMemoryPaths" | "readMemoryByPath">;
+type RuleSourceStorage = UnchangedReadStorage & Pick<StorageManager, "findExistingMemoryPaths">;
 
 /** How long a source that a walk did not find is taken as gone before another walk looks for it. */
 export const ABSENT_SOURCE_RECHECK_MS = 10 * 60_000;
