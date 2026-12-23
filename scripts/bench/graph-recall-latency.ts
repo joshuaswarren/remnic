@@ -7,6 +7,11 @@
  * It uses only the public `GraphIndex` API, so the same file measures any
  * revision. `withinDeadline` counts how many of six recalls got graph results
  * when each had that long.
+ *
+ * A measuring tool run by hand, not a CI gate: it asserts nothing and always
+ * exits 0 after measuring. It times only `GraphIndex.spreadingActivation` on a
+ * synthetic graph, not a whole recall, and the figures depend on host load, so
+ * compare two revisions on one host in interleaved runs.
  */
 
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
