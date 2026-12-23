@@ -33,6 +33,8 @@
  *   - Benchmark & default-flip (PR 5).
  */
 
+import { confidenceTier } from "./types.js";
+
 /**
  * Input to `computeMemoryWorth`.
  *
@@ -107,6 +109,32 @@ export interface MemoryWorthResult {
  * of headroom for the sum.
  */
 const MAX_COUNTER = 1e12;
+
+/**
+ * Chance that a memory is right, given how it did in use. The extraction
+ * confidence is the prior and weighs as much as the two pseudo-observations of
+ * the Laplace prior below, so with no outcomes the stated confidence stands.
+ * An unreadable confidence falls back to that prior's neutral 0.5.
+ */
+export function calibratedConfidence(
+  fm: { confidence: number; mw_success?: number; mw_fail?: number },
+): number {
+  const prior = Number.isFinite(fm.confidence) ? fm.confidence : 0.5;
+  const success = fm.mw_success ?? 0;
+  const fail = fm.mw_fail ?? 0;
+  return (2 * prior + success) / (2 + success + fail);
+}
+
+/** True below the 0.4 `speculative` tier line. No confidence is not low confidence. */
+export function isUnreliable(confidence: number | undefined): boolean {
+  return confidence !== undefined && confidenceTier(confidence) === "speculative";
+}
+
+/** What recall may build on: every result, or without the unreliable ones when the confidence gate is on. */
+export function reliableResults<T extends { confidence?: number }>(results: T[], gateEnabled: boolean): T[] {
+  return gateEnabled ? results.filter((result) => !isUnreliable(result.confidence)) : results;
+}
+
 
 /**
  * Classify a counter into `{ok, value}` for the scorer:

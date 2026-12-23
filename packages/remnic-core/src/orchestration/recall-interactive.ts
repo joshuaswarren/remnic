@@ -30,7 +30,7 @@ export const LOCAL_READ_MS_DEFAULT = 250;
 // Once local memory has something to say, a slow QMD search gets this long, not its full budget.
 export const QMD_HEDGE_MS_DEFAULT = 700;
 const QMD_MS = readEnvMs("REMNIC_RECALL_QMD_MS") ?? QMD_MS_DEFAULT;
-const LOCAL_READ_MS = readEnvMs("REMNIC_RECALL_LOCAL_READ_MS") ?? LOCAL_READ_MS_DEFAULT;
+export const LOCAL_READ_MS = readEnvMs("REMNIC_RECALL_LOCAL_READ_MS") ?? LOCAL_READ_MS_DEFAULT;
 
 /**
  * Live deadline budget for the interactive HTTP ceiling: the env-resolved
@@ -295,9 +295,9 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
     qmd.dispose();
   }
   let current = await fallback;
-  // QMD failed and the parallel local read ran out of time while waiting on it:
+  // QMD failed or found nothing, and the parallel local read ran out of time:
   // read again now, inside what is left of this request's budget.
-  if (!current.rows.length && failures.length && local.timedOut) {
+  if (!current.rows.length && (failures.length || !partialAdmitted.length) && local.timedOut) {
     throwIfAborted(options.abortSignal);
     const retry = createEnrichmentAbortHandle(options.abortSignal,
       Math.max(LOCAL_READ_MS, resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs)));

@@ -21,6 +21,8 @@ import { ProfilingCollector } from "../profiling.js";
 import { trustResultFor, type TrustStageResultItem } from "../trust-score-stage.js";
 import type { RecallResultFormatter } from "./recall-result-formatter.js";
 import type { IdentityInjectionMode, PluginConfig, QmdSearchResult, RecallPlanMode } from "../types.js";
+import { UNKNOWN_UNLESS_ANSWERED } from "../entity-claim-confidence.js";
+import { reliableResults } from "../memory-worth.js";
 import { stateViewPacketActive } from "../recall-state-view-anchors.js";
 import { resultStateViewKey, stateViewPacketKeys } from "../recall-state-view.js";
 import { applyRecallStateViews } from "../recall-state-view-wire.js";
@@ -432,10 +434,22 @@ export class RecallEntryCoordinator {
   }): void {
     const sectionId = "memories";
     const trustByPath = options.trustByPath ?? null;
+    const trusted = trustByPath
+      ? options.results.filter((r) => !trustResultFor(trustByPath, r)?.quarantined)
+      : options.results;
+    // shortcut: runs after the top-K cut, so a dropped row leaves its slot empty;
+    // move it before the cut if gated recalls come back too short.
+    const reliable = reliableResults(trusted, resolveCapabilities(this.deps.config).recallConfidenceGate);
+    if (reliable.length === 0 && trusted.length > 0) {
+      this.deps.appendRecallSection(
+        options.sectionBuckets,
+        sectionId,
+        `## ${options.title}\n\nMemories matched, but none is reliable enough to state as fact. ${UNKNOWN_UNLESS_ANSWERED}`,
+      );
+      return;
+    }
     const injectable = applyRecallStateViews(
-      trustByPath
-        ? options.results.filter((r) => !trustResultFor(trustByPath, r)?.quarantined)
-        : options.results,
+      reliable,
       options.retrievalQuery,
       this.deps.config,
       options.stateViewActive === true,

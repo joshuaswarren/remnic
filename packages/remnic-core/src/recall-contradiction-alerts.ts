@@ -183,6 +183,8 @@ export function collectRecallContradictionAlerts(options: {
   query: string;
   namespace?: string;
   maxAlerts?: number;
+  /** Replaces the review-queue read when the caller has already chosen the pairs. */
+  savedPairs?: readonly ContradictionPair[];
 }): RecallContradictionAlert[] {
   const maxAlerts = Math.max(0, options.maxAlerts ?? DEFAULT_MAX_CONTRADICTION_ALERTS);
   if (maxAlerts === 0) return [];
@@ -203,11 +205,11 @@ export function collectRecallContradictionAlerts(options: {
 
   if (options.memoryDir) {
     try {
-      const listed = listPairs(options.memoryDir, {
+      const pairs = options.savedPairs ?? listPairs(options.memoryDir, {
         filter: "unresolved",
         namespace: options.namespace,
-      });
-      for (const pair of listed.pairs) {
+      }).pairs;
+      for (const pair of pairs) {
         if (pair.verdict !== "contradicts" && pair.verdict !== "needs-user") continue;
         if (!pairMatchesRecallContext(pair, recalledIds, queryTokens)) continue;
         const [memoryIdA, memoryIdB] = pair.memoryIds;
@@ -277,6 +279,7 @@ export function maybeBuildContradictionAlertsSection(options: {
   recalledResults: readonly RecallAlertCandidate[];
   query: string;
   namespace?: string;
+  savedPairs?: readonly ContradictionPair[];
 }): string | null {
   if (!options.enabled || (options.asOfMs !== undefined && Number.isFinite(options.asOfMs))) {
     return null;
