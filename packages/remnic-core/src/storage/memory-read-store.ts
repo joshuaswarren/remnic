@@ -461,13 +461,19 @@ export class MemoryReadStore {
   } = {}): Promise<{ memories: MemoryFile[]; filePaths: string[] }> {
     const readOptions: CorpusReadOptions = { abortSignal: options.abortSignal };
     const allPaths = await this.deps.collectActiveMemoryPaths(readOptions);
-    const sortedPaths = orderWindowPaths(allPaths, this.deps.correctionsDir);
     const maxMemories =
       typeof options.maxMemories === "number" && Number.isFinite(options.maxMemories)
         ? Math.max(1, Math.floor(options.maxMemories))
         : undefined;
     const maxCandidatePaths = maxMemories === undefined ? undefined : maxMemories * 2;
     const updatedAfterMs = options.updatedAfter?.getTime();
+    // Every inspected path counts toward `maxCandidatePaths`, so later paths are never reached.
+    // A date filter drops paths before they are counted, so it needs the whole order.
+    const sortedPaths = orderWindowPaths(
+      allPaths,
+      this.deps.correctionsDir,
+      updatedAfterMs === undefined ? maxCandidatePaths : undefined,
+    );
     const normalizedBatchSize = this.deps.normalizeMemoryReadBatchSize(options.batchSize);
     const memories: MemoryFile[] = [];
     const selectedPaths: string[] = [];

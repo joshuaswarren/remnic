@@ -192,21 +192,48 @@ export async function filterWindowPathsByUpdatedAfter(
   return results.filter((filePath): filePath is string => filePath !== null);
 }
 
-/** Interleave corrections-sorted and fact paths newest-first, corrections winning ties (window scan order). */
-export function orderWindowPaths(filePaths: string[], correctionsDir: string): string[] {
-  const correctionPaths: string[] = [];
-  const factPaths: string[] = [];
+const newestPathFirst = (left: string, right: string): number => right.localeCompare(left);
+
+/**
+ * The first `limit` paths in {@link newestPathFirst} order. Sorting every path of a 150k-file
+ * store blocks the event loop for about half a second when the directory listing is unordered.
+ */
+function newestPaths(filePaths: string[], limit: number): string[] {
+  let kept: string[] = [];
+  let last: string | undefined;
+  for (const filePath of filePaths) {
+    if (last !== undefined && newestPathFirst(filePath, last) > 0) continue;
+    kept.push(filePath);
+    if (kept.length >= limit * 2) {
+      kept = kept.sort(newestPathFirst).slice(0, limit);
+      last = kept[limit - 1];
+    }
+  }
+  return kept.sort(newestPathFirst).slice(0, limit);
+}
+
+/**
+ * Newest paths first, with corrections and other memories taking turns, corrections first. With `limit`,
+ * only the first `limit` entries are certain to be present; they match the full order.
+ */
+export function orderWindowPaths(
+  filePaths: string[],
+  correctionsDir: string,
+  limit = Number.POSITIVE_INFINITY,
+): string[] {
+  const corrections: string[] = [];
+  const facts: string[] = [];
 
   for (const filePath of filePaths) {
     if (filePath === correctionsDir || filePath.startsWith(`${correctionsDir}${path.sep}`)) {
-      correctionPaths.push(filePath);
+      corrections.push(filePath);
     } else {
-      factPaths.push(filePath);
+      facts.push(filePath);
     }
   }
 
-  correctionPaths.sort((left, right) => right.localeCompare(left));
-  factPaths.sort((left, right) => right.localeCompare(left));
+  const correctionPaths = newestPaths(corrections, limit);
+  const factPaths = newestPaths(facts, limit);
 
   if (correctionPaths.length === 0) return factPaths;
   if (factPaths.length === 0) return correctionPaths;
