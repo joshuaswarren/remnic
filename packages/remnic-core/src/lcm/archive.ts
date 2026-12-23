@@ -61,32 +61,22 @@ export const estimateTokens = estimateTokenCount;
 const PUBLIC_LCM_SEARCH_LIMIT = 100;
 
 /**
- * Sessions that still hold at least `minTurns` turns (bound twice, in order) past their last depth-0 summary leaf.
- *
- * This runs on the main thread at LCM init, so its cost is the cost of a frozen server. The shape matters:
- * one covering-index pass over the messages gives each session's size; the last leaf end is one seek into
- * `idx_lcm_summary_leaf_end`; only a session with turns past that end walks its own tail, again on a covering
- * index. The previous form joined EVERY message row to a materialized subquery through an automatic index
- * (9.6M probes on the production archive: 88 s with a warm cache, minutes cold) and read the summary table's
- * full rows to build that subquery. Result sets are identical (pinned against the old statement in
- * lcm-scan-cost.test.ts).
+ * The restart-resume walk visits every archived chat, one id at a time. It runs on the main thread at LCM init,
+ * so each step has to be short: one seek finds the following id, one seek finds where its depth-0 summaries end,
+ * and one bounded range read counts the turns past that end. All three use covering indexes. A single statement
+ * over all chats read the whole message index instead: 187 s on a 25 GB archive with 10M messages, during which
+ * the server answered nothing. Result sets are pinned against the original statement in lcm-scan-cost.test.ts.
  */
-export const UNSUMMARIZED_SESSIONS_SQL = `
-  SELECT s.session_id AS session_id
-  FROM (
-    SELECT t.session_id AS session_id, t.max_turn AS max_turn,
-           COALESCE((SELECT MAX(n.msg_end) FROM lcm_summary_nodes n
-                     WHERE n.session_id = t.session_id AND n.depth = 0), -1) AS last_end
-    FROM (
-      SELECT session_id, MAX(turn_index) AS max_turn
-      FROM lcm_messages
-      GROUP BY session_id
-      HAVING COUNT(*) >= ?
-    ) t
-  ) s
-  WHERE s.max_turn > s.last_end
-    AND (SELECT COUNT(*) FROM lcm_messages m
-         WHERE m.session_id = s.session_id AND m.turn_index > s.last_end) >= ?
+export const FIRST_SESSION_SQL = "SELECT MIN(session_id) AS session_id FROM lcm_messages";
+export const FOLLOWING_SESSION_SQL = "SELECT MIN(session_id) AS session_id FROM lcm_messages WHERE session_id > ?";
+/** Bound in order: session id, session id, limit. Counts at most `limit` turns. */
+export const UNSUMMARIZED_TAIL_SQL = `
+  SELECT COUNT(*) AS n FROM (
+    SELECT 1 FROM lcm_messages
+    WHERE session_id = ?
+      AND turn_index > COALESCE((SELECT MAX(msg_end) FROM lcm_summary_nodes WHERE session_id = ? AND depth = 0), -1)
+    LIMIT ?
+  )
 `;
 
 function normalizeSearchLimit(limit: number, fallback = 10, max = PUBLIC_LCM_SEARCH_LIMIT): number {
@@ -269,12 +259,27 @@ export class LcmArchive {
    * work after a restart.
    */
   listSessionsWithUnsummarizedTurns(minTurns: number): string[] {
-    if (minTurns <= 0) return [];
-    // SAFETY: the query returns one `session_id` column per session.
-    const rows = this.db
-      .prepare(UNSUMMARIZED_SESSIONS_SQL)
-      .all(minTurns, minTurns) as Array<{ session_id: string }>;
-    return rows.map((row) => row.session_id);
+    return [...this.walkUnsummarizedSessions(minTurns)].filter((sessionId) => sessionId !== null);
+  }
+
+  /**
+   * The same sessions as a walk: one step per archived session, `null` for a session with too few turns.
+   * No statement stays open between steps, so the caller may pause for as long as it likes.
+   */
+  *walkUnsummarizedSessions(minTurns: number): Generator<string | null, void, void> {
+    if (minTurns <= 0) return;
+    const following = this.db.prepare(FOLLOWING_SESSION_SQL);
+    const tail = this.db.prepare(UNSUMMARIZED_TAIL_SQL);
+    // SAFETY: both statements return one row with a nullable `session_id` (MIN over no rows is NULL).
+    let row = this.db.prepare(FIRST_SESSION_SQL).get() as { session_id: string | null };
+    while (row.session_id !== null) {
+      const sessionId = row.session_id;
+      // SAFETY: COUNT(*) always returns one numeric row.
+      const { n } = tail.get(sessionId, sessionId, minTurns) as { n: number };
+      yield n >= minTurns ? sessionId : null;
+      // SAFETY: MIN always returns one row, with NULL when no id follows.
+      row = following.get(sessionId) as { session_id: string | null };
+    }
   }
 
   /** Full-text search across all messages. */

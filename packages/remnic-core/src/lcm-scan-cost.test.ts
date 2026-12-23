@@ -6,7 +6,7 @@ import test from "node:test";
 
 import type Database from "better-sqlite3";
 
-import { LcmArchive, UNSUMMARIZED_SESSIONS_SQL } from "./lcm/archive.js";
+import { FIRST_SESSION_SQL, FOLLOWING_SESSION_SQL, LcmArchive, UNSUMMARIZED_TAIL_SQL } from "./lcm/archive.js";
 import { LcmDag, ORPHAN_NODES_SQL } from "./lcm/dag.js";
 import { ensureLcmStateDir, openLcmDatabase } from "./lcm/schema.js";
 
@@ -137,12 +137,21 @@ test("resume scan with minTurns <= 0 still returns nothing", async () => {
 
 test("resume scan plan never joins per message row and never reads table rows", async () => {
   await withDb(({ db }) => {
-    const plan = // SAFETY: EXPLAIN QUERY PLAN rows carry a `detail` column.
-    (db.prepare(`EXPLAIN QUERY PLAN ${UNSUMMARIZED_SESSIONS_SQL}`).all(8, 8) as PlanRow[]).map((r) => r.detail);
-    const text = plan.join("\n");
-    assert.doesNotMatch(text, /AUTOMATIC/, `an automatic index is built per statement run:\n${text}`);
-    for (const line of plan.filter((d) => /lcm_messages|lcm_summary_nodes/.test(d) && /^(SCAN|SEARCH)/.test(d))) {
-      assert.match(line, /COVERING INDEX/, `touches table rows (cold random reads on the event loop):\n${text}`);
+    const statements: Array<[string, unknown[]]> = [
+      [FIRST_SESSION_SQL, []],
+      [FOLLOWING_SESSION_SQL, ["s1"]],
+      [UNSUMMARIZED_TAIL_SQL, ["s1", "s1", 8]],
+    ];
+    for (const [sql, bound] of statements) {
+      const plan = // SAFETY: EXPLAIN QUERY PLAN rows carry a `detail` column.
+      (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound) as PlanRow[]).map((r) => r.detail);
+      const text = plan.join("\n");
+      assert.doesNotMatch(text, /AUTOMATIC/, `an automatic index is built per statement run:\n${text}`);
+      const reads = plan.filter((d) => /lcm_messages|lcm_summary_nodes/.test(d) && /^(SCAN|SEARCH)/.test(d));
+      assert.ok(reads.length > 0, text);
+      for (const line of reads) {
+        assert.match(line, /^SEARCH .*COVERING INDEX/, `reads table rows or a whole index (cold reads on the event loop):\n${text}`);
+      }
     }
   });
 });
