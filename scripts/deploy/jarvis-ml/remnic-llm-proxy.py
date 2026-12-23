@@ -564,8 +564,23 @@ def pool_problems():
         pool, problem = read_pool_file(env_name, path)
         if pool:
             _targets, problem = pool_targets(pool, slots)
+            if problem is None and field == "embed_pool":
+                problem = embed_dimensions_problem(pool)
         problems[field] = problem
     return problems
+
+
+def embed_dimensions_problem(pool):
+    """Why an embed pool's fixed `dimensions` cannot be used, or None.
+
+    The value is compared with the length of every vector a member returns.
+    With a value that is not a number, such as "768", no vector ever matches:
+    every member is cooled down as if it had answered with wrong dimensions.
+    """
+    dims = pool.get("dimensions")
+    if not dims or (isinstance(dims, (int, float)) and not isinstance(dims, bool) and dims >= 1):
+        return None
+    return "an embed pool's dimensions must be a number of at least 1"
 
 
 def warn_unusable_pools():
@@ -666,12 +681,14 @@ class Handler(BaseHTTPRequestHandler):
         busy_error,
         disconnect_label,
         priority=False,
+        pool_problem=None,
     ):
         targets, refuse_reason = pool_targets(pool, default_slots)
         if targets is None:
             with _lock:
                 _health[last_503_field] = time.time()
-            return 503, json.dumps({"error": f"{missing_error} ({refuse_reason})"}).encode()
+            # `pool_problem` is why the file gave no pool; without it the file loaded and its targets were refused.
+            return 503, json.dumps({"error": f"{missing_error} ({pool_problem or refuse_reason})"}).encode()
         deadline = time.monotonic() + CHAT_TIMEOUT_S
         with _lock:
             _health[in_flight_field] += 1
@@ -737,6 +754,8 @@ class Handler(BaseHTTPRequestHandler):
         targets = None
         if pool:
             targets, refuse_reason = pool_targets(pool, EMBED_MEMBER_SLOTS)
+            if targets is not None and embed_dimensions_problem(pool):
+                targets, refuse_reason = None, embed_dimensions_problem(pool)
         if targets is None:
             with _lock:
                 _health["embed_last_503_unix"] = time.time()
@@ -804,7 +823,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route_chat(self, payload):
         recall_op = should_use_recall_pool(self.headers)
-        recall_pool = load_recall_pool() if recall_op else None
+        recall_pool, recall_problem = (
+            read_pool_file("RECALL_POOL_FILE", RECALL_POOL_FILE) if recall_op else (None, None)
+        )
         if recall_op and not recall_pool:
             # Fail fast: a recall op on the shared extraction pool re-creates the
             # Spark queue stall this split removes (30–70 s recall waits measured).
@@ -813,7 +834,7 @@ class Handler(BaseHTTPRequestHandler):
             return 503, json.dumps({
                 "error": (
                     "recall pool missing or disabled; recall ops must not use "
-                    "the trained extraction pool (no fallback)"
+                    f"the trained extraction pool (no fallback): {recall_problem}"
                 ),
             }).encode()
         if recall_pool:
@@ -832,9 +853,11 @@ class Handler(BaseHTTPRequestHandler):
                 busy_error="recall pool busy beyond deadline; no fallback",
                 disconnect_label="downstream caller disconnected while waiting for recall pool",
             )
+        pool, pool_problem = read_pool_file("POOL_FILE", POOL_FILE)
         return self._chat_via_pool(
             payload,
-            load_pool(),
+            pool,
+            pool_problem=pool_problem,
             pool_file=POOL_FILE,
             default_slots=MAX_POOL_INFLIGHT,
             in_flight_field="extraction_in_flight",
