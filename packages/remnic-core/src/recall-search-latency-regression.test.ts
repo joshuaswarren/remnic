@@ -18,8 +18,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  HYBRID_SUBJECT_BASE,
   RECALL_SEARCH_LATENCY_BUDGET_MS,
   RECALL_SEARCH_LATENCY_SAMPLES,
+  recallQuery,
   runRecallSearchLatencyFixture,
   type RecallSearchLatencyReport,
   type SearchLatencyLeg,
@@ -135,13 +137,21 @@ test(
     const hybridQueries = rep.routerQueries.hybrid ?? [];
     assert.ok(searchQueries.length > 0, "the stubbed router received no search calls");
     assert.ok(hybridQueries.length > 0, "the stubbed router received no hybrid top-up calls");
-    const searched = new Set(searchQueries);
-    for (const query of hybridQueries) {
-      assert.ok(
-        searched.has(query),
-        `hybrid top-up queried ${JSON.stringify(query)}, which no primary search served`,
-      );
-    }
+    const coldSubjects = Array.from(
+      { length: RECALL_SEARCH_LATENCY_SAMPLES },
+      (_, index) => HYBRID_SUBJECT_BASE + index,
+    );
+    const coldPrimary = searchQueries.filter((query) =>
+      coldSubjects.some((subject) => query === recallQuery(subject)),
+    );
+    const coldTopUp = hybridQueries.filter((query) =>
+      coldSubjects.some((subject) => query === recallQuery(subject)),
+    );
+    assert.deepEqual(
+      coldTopUp,
+      coldPrimary,
+      "each hybrid top-up must query the same cold sample its primary search served",
+    );
     for (const query of [...searchQueries, ...hybridQueries]) {
       assert.match(
         query,

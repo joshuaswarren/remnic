@@ -71,7 +71,7 @@ export const RECALL_SEARCH_HYBRID_PRIMARY_RESULTS = 1;
  */
 const FTS5_SUBJECT_BASE = 7;
 const QMD_SUBJECT_BASE = 20;
-const HYBRID_SUBJECT_BASE = 40;
+export const HYBRID_SUBJECT_BASE = 40;
 
 /** The query shape every leg recalls, pinned to one seeded subject. */
 export function recallQuery(subject: number): string {
@@ -433,7 +433,7 @@ export async function runRecallSearchLatencyFixture(
       sourceRetries,
       hybridTopUpCalls,
       routerQueries,
-      qmdResultCount: RECALL_SEARCH_QMD_RESULTS,
+      qmdResultCount: ranked.length,
     };
   } finally {
     // The orchestrator holds sqlite handles and background timers; leaving it
