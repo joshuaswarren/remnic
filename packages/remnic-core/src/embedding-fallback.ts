@@ -211,6 +211,30 @@ export class EmbeddingFallback {
   }
 
   /**
+   * Why the configured provider cannot use the index on disk, or null when it
+   * can. Vectors from different models are not comparable, so such an index
+   * gives no results and takes no new entries until it is removed or the
+   * configured model matches it again.
+   */
+  async indexMismatch(): Promise<string | null> {
+    const provider = await this.resolveProvider();
+    if (!provider) return null;
+    const existing = await this.incompatibleIndex(provider);
+    if (!existing || canReplaceIndexIdentity(existing, provider)) return null;
+    return `the index was built with ${existing.provider}/${existing.model}, the configured model is ${provider.type}/${provider.model}`;
+  }
+
+  /**
+   * The index on disk when no configured provider matches it, else null. Needs
+   * no network call, so callers ask before they embed anything.
+   */
+  private async incompatibleIndex(provider: ProviderConfig): Promise<EmbeddingIndexIdentity | null> {
+    const existing = await this.readIndexIdentityFromDisk();
+    if (!existing || sameIndexIdentity(existing, provider)) return null;
+    return (await this.resolveFallbackProviderForIndexIdentity(existing)) ? null : existing;
+  }
+
+  /**
    * Embed an array of texts and return their embedding vectors.
    *
    * This is the public batch-embed interface used by semantic chunking
@@ -296,17 +320,24 @@ export class EmbeddingFallback {
     const provider = await this.resolveProvider();
     if (!provider) return [];
 
-    let queryResult = await this.embedForSearch(query, provider, options);
-    if (!queryResult) return [];
-    // Effective query embedding: swapped to the disk index's provider
-    // below when the on-disk generation has a different identity. `let` so
-    // the swap reassigns; TS narrowing bound for control flow.
-    let active = queryResult;
-
     // Recall fails OPEN on index read failures (corrupt/oversized/mixed
     // generations, unreadable shard dirs): return [] without caching so a
     // later mutation still revalidates and fails closed (issue #3146).
     try {
+      const incompatible = await this.incompatibleIndex(provider);
+      if (incompatible) {
+        log.debug(
+          `embedding fallback search skipped: query provider ${provider.type}/${provider.model} does not match existing ${incompatible.provider}/${incompatible.model} index`,
+        );
+        return [];
+      }
+
+      const queryResult = await this.embedForSearch(query, provider, options);
+      if (!queryResult) return [];
+      // Effective query embedding: swapped to the disk index's provider
+      // below when the on-disk generation has a different identity. `let` so
+      // the swap reassigns; TS narrowing bound for control flow.
+      let active = queryResult;
       const diskIdentity = await this.readIndexIdentityFromDisk();
       if (diskIdentity && !sameIndexIdentity(diskIdentity, queryResult.provider)) {
         // The provider swap needs a NETWORK embed: run it OUTSIDE the
@@ -480,6 +511,15 @@ export class EmbeddingFallback {
   async indexFile(memoryId: string, content: string, filePath: string): Promise<void> {
     const provider = await this.resolveProvider();
     if (!provider) return;
+    // An unreadable index is left to the mutation below, which records the
+    // failure and fails closed.
+    const incompatible = await this.incompatibleIndex(provider).catch(() => null);
+    if (incompatible && !canReplaceIndexIdentity(incompatible, provider)) {
+      log.debug(
+        `embedding fallback index update skipped: ${provider.type}/${provider.model} would replace existing ${incompatible.provider}/${incompatible.model} index`,
+      );
+      return;
+    }
     // Indexing is not on the write-critical path: a newly persisted memory
     // has already been written to disk by the time we reach this call. Use
     // the long "index" timeout so slow local embedding backends can still
