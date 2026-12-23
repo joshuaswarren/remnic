@@ -253,6 +253,33 @@ class ExtractionLaneTest(unittest.TestCase):
         self.mod.GENERAL_POOL_FILE = link
         self._assert_general_refused("is the extraction pool file")
 
+    def test_general_pool_must_not_be_another_lanes_file(self):
+        # The recall and embed files name the trained model too, so only the
+        # file identity check can refuse them.
+        for lane, attr in (("recall", "RECALL_POOL_FILE"), ("embed", "EMBED_POOL_FILE")):
+            with self.subTest(lane=lane):
+                other = self._pool(f"{lane}-pool.json", self.general_up)
+                saved = getattr(self.mod, attr)
+                setattr(self.mod, attr, other)
+                try:
+                    paths = [other]
+                    for name, alias in ((f"general-{lane}-link.json", os.symlink), (f"general-{lane}-hard.json", os.link)):
+                        paths.append(os.path.join(self.tmp.name, name))
+                        alias(other, paths[-1])
+                    for path in paths:
+                        self.mod.GENERAL_POOL_FILE = path
+                        # The helper ends with one extraction call; forget it before the next path.
+                        del self.extraction_up.hits[:]
+                        self._assert_general_refused(f"is the {lane} pool file")
+                finally:
+                    setattr(self.mod, attr, saved)
+
+    def test_unset_lane_files_do_not_refuse_the_general_pool(self):
+        self.mod.RECALL_POOL_FILE = ""
+        self.mod.EMBED_POOL_FILE = ""
+        status, body = self._post("lcm-summarize")
+        self.assertEqual((status, body["choices"][0]["message"]["content"]), (200, "general"))
+
     def test_general_pool_must_declare_the_trained_model(self):
         self.mod.GENERAL_POOL_FILE = self._pool("general-other.json", self.general_up, model="another-model")
         self._assert_general_refused("does not resolve to the trained pool's model")

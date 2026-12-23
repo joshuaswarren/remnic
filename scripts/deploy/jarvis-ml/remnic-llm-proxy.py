@@ -390,7 +390,8 @@ def load_pool():
 def load_general_pool():
     """The general-lane pool, or (None, reason) when it must not be used.
 
-    Refused when it is the extraction pool file itself (no isolation) or when
+    Refused when it is the file of another lane (no isolation: the extraction,
+    recall or embed pool, also through a symlink or a second path) or when
     it does not resolve to the trained pool's model (trained-model-only
     policy). Both pools are resolved the way calls are routed, so a model
     named only on targets counts, and a general pool naming no model is
@@ -398,11 +399,17 @@ def load_general_pool():
     The reason keeps the "pool missing or disabled" wording the caller treats
     as a terminal configuration error, not as saturation.
     """
-    try:
-        if os.path.samefile(GENERAL_POOL_FILE, POOL_FILE):
-            return None, "GENERAL_POOL_FILE is the extraction pool file"
-    except OSError:
-        pass  # a missing file is reported by the load below
+    # Slots, cooldowns and waiters are kept per pool file path, so a second
+    # path to another lane's file would send both lanes to one upstream with
+    # two separate sets of limits.
+    for lane, other_file in (("extraction", POOL_FILE), ("recall", RECALL_POOL_FILE), ("embed", EMBED_POOL_FILE)):
+        if not other_file:
+            continue
+        try:
+            if os.path.samefile(GENERAL_POOL_FILE, other_file):
+                return None, f"GENERAL_POOL_FILE is the {lane} pool file"
+        except OSError:
+            pass  # a missing file is reported by the load below
     pool = _load_pool_file(GENERAL_POOL_FILE)
     if pool is None:
         return None, "file unreadable or not enabled"
