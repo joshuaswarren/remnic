@@ -77,6 +77,7 @@ import { decodeYamlScalar } from "./utils/yaml-scalar.js";
 import { qmdCollectionPathParts, qmdResultPathCandidates } from "./orchestration/qmd-result-resolver.js";
 import {
   clearMemoryCache,
+  forgetAllForDir,
   getCachedMemories,
   getHotCacheEntry,
   invalidateAllForDir,
@@ -2055,7 +2056,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
     this._secureStoreKey = key;
     this._secureStoreEncryptOnWrite = encryptOnWrite;
-    invalidateAllForDir(this.baseDir);
+    forgetAllForDir(this.baseDir);
     this.invalidateKnowledgeIndexCache();
     this.secureFileEncryptionSniffCache.clear();
     this.behaviorSignalsKeyCache = null;
@@ -2405,9 +2406,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
   protected bumpMemoryStatusVersion(): void {
     this.bumpSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir);
-    // Corpus sentinel too: peer processes rescan the hot-memories cache
-    // after status/lifecycle/bulk mutations (#1902); invalidateAllForDir
-    // below drops the hot layer locally.
+    // Corpus sentinel too: peers rescan after status/lifecycle/bulk mutations
+    // (#1902); invalidateAllForDir below stops serving the hot layer locally.
     this.bumpSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir);
     // Invalidation chokepoint (#1535): several status mutations (supersede,
     // archiveMemories, commitment cleanup) never call invalidateAllMemoriesCache;
@@ -4566,7 +4566,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     if (StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true) {
       invalidateForScope(this.baseDir, "memory-mutate");
     } else {
-      invalidateAllForDir(this.baseDir);
+      forgetAllForDir(this.baseDir);
     }
     // Issue #1579 — tombstone store is a cache layer too (rule 25: clear ALL
     // cache layers). A tombstone append from another path (supersession /
