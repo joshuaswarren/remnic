@@ -7,6 +7,7 @@ import {
   readMemoryGovernanceRunArtifact,
 } from "./memory-governance.js";
 import { loadPersistedNativeKnowledgeChunks } from "../native-knowledge.js";
+import { projectionBackupRoot, pruneProjectionBackups } from "./backup-retention.js";
 import { toBackupStamp } from "./backup-stamp.js";
 import { yieldToEventLoop } from "../recall-qos.js";
 import type {
@@ -179,9 +180,7 @@ export async function backupExistingProjection(
   }
 
   const backupPath = path.join(
-    memoryDir,
-    "archive",
-    "memory-projection",
+    projectionBackupRoot(memoryDir),
     toBackupStamp(now),
     "state",
     "memory-projection.sqlite",
@@ -1129,6 +1128,7 @@ export async function rebuildMemoryProjection(
       if (options.signal?.aborted) await removeProjectionTemp(tempPath);
       throw err;
     }
+    await pruneProjectionBackups(options.memoryDir, backupPath);
   }
 
   return {
