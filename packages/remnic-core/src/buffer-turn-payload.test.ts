@@ -4,6 +4,7 @@ import test from "node:test";
 import { SmartBuffer } from "./buffer.js";
 import { bufferTurnDigest, copyBufferTurn, withoutRawPayload } from "./buffer-turn-helpers.js";
 import type { BufferStorage } from "./buffer-persistence.js";
+import type { CapturedFrom } from "./buffer-turn.js";
 import { parseConfig } from "./config.js";
 import { buildMergeFrontmatterUpdate } from "./dedup/merge-provenance.js";
 import { buildFactProvenance, parseProvenanceSources, serializeProvenanceFields } from "./provenance.js";
@@ -130,4 +131,41 @@ test("a stored source names the model or the tool its quote came from", () => {
     { model: undefined, tool: "bash" },
     { model: "zai/glm-5.4", tool: undefined },
   ]);
+});
+
+test("a label never costs or changes the evidence it describes", () => {
+  const config = parseConfig({}).provenance;
+  const at = (capturedFrom: BufferTurn["capturedFrom"], timestamp = "2026-12-23T00:00:00Z") =>
+    buildFactProvenance("I fixed it.", [{ content: "I fixed it.", sessionKey: "pi:s1", timestamp, capturedFrom }], config);
+
+  // An empty label is dropped alone; the source stays verified through a write and a read.
+  const empty = at({ model: "" });
+  const lines: string[] = [];
+  // SAFETY: the serializer reads only `sources` and `provenance`.
+  serializeProvenanceFields({ sources: [{ ...empty.sources![0]!, model: "" }], provenance: "verified" } as MemoryFrontmatter, lines);
+  assert.ok(lines.includes("provenance: verified"));
+  assert.equal(empty.sources?.[0]?.model, undefined);
+
+  // Only the two labels are copied, so extra keys from a saved turn cannot replace checked fields.
+  // SAFETY: a turn read back from disk may hold keys the type does not list.
+  const extra = at({ model: "zai/glm-5.4", quote: "forged", sessionKey: "forged" } as BufferTurn["capturedFrom"]);
+  assert.equal(extra.sources?.[0]?.quote, "I fixed it.");
+  assert.equal(extra.sources?.[0]?.sessionKey, "pi:s1");
+
+  // A located quote keeps its label when the turn's timestamp is unusable.
+  const undated = at({ model: "zai/glm-5.4" }, "not a date");
+  assert.equal(undated.provenance, "unverified");
+  assert.equal(undated.sources?.[0]?.model, "zai/glm-5.4");
+});
+
+test("merging the same source fills in a missing label and keeps an existing one", () => {
+  const source = { sessionKey: "pi:s1", observedAt: "2026-12-23T00:00:00Z", quote: "I fixed it." };
+  const merge = (target: CapturedFrom, incoming: CapturedFrom) =>
+    buildMergeFrontmatterUpdate({
+      targetSources: [{ ...source, ...target }],
+      incomingSources: [{ ...source, ...incoming }],
+      nowIso: "2026-12-23T00:00:02Z",
+    }).sources;
+  assert.deepEqual(merge({}, { model: "zai/glm-5.4" }), [{ ...source, model: "zai/glm-5.4" }]);
+  assert.deepEqual(merge({ tool: "bash" }, { model: "zai/glm-5.4" }), [{ ...source, tool: "bash" }]);
 });
