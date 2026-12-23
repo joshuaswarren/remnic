@@ -19,7 +19,7 @@ import {
  *
  * Stock `npm install -g @tobilu/qmd@>=2.8.3` prints the same version string as
  * the pinned, patched build but lacks the cancel / stdout / VRAM-padding /
- * search-plan patches. This module detects the installed build's patch markers and, when
+ * search-plan / memory-map patches. This module detects the installed build's patch markers and, when
  * they are missing, builds the pinned tag plus `patches/qmd-<version>-*.patch`
  * (shipped inside this package) into a tarball and installs it globally.
  * Idempotent: an install that already carries every marker is a no-op.
@@ -45,6 +45,7 @@ export const QMD_PATCHED_RELEASES: QmdPatchReleaseMap = {
       "qmd-2.9.0-vram-padding.patch",
       "qmd-2.9.0-mcp-cancel.patch",
       "qmd-2.9.0-search-plan.patch",
+      "qmd-2.9.0-mmap.patch",
     ],
   },
 };
@@ -64,6 +65,8 @@ export interface QmdPatchMarkers {
   cancelCursor: boolean;
   /** dist/store.js searches without reading every document or vector row of the collection. */
   searchPlan: boolean;
+  /** dist/db.js maps the database file into memory. */
+  memoryMap: boolean;
 }
 
 export interface QmdInstallProbe {
@@ -92,6 +95,7 @@ const MARKER_STRINGS = {
   stdoutJsonRpc: { file: "dist/llm.js", needle: "isJsonRpcStdoutChunk" },
   cancelCursor: { file: "dist/llm.js", needle: "qmd rerank aborted" },
   searchPlan: { file: "dist/store.js", needle: "WHERE model GLOB 'remote-openai:*' LIMIT 1" },
+  memoryMap: { file: "dist/db.js", needle: "PRAGMA mmap_size" },
 } satisfies Record<keyof QmdPatchMarkers, { file: string; needle: string }>;
 const DOCTOR_MARKER = { file: "dist/cli/qmd.js", needle: "QMD_VRAM_PADDING_MB" };
 
@@ -213,11 +217,13 @@ async function readMarkers(packageDir: string): Promise<QmdPatchMarkers | null> 
   }
   const cliJs = await readFile(cliJsPath, "utf8").catch(() => "");
   const storeJs = await readFile(path.join(packageDir, MARKER_STRINGS.searchPlan.file), "utf8").catch(() => "");
+  const dbJs = await readFile(path.join(packageDir, MARKER_STRINGS.memoryMap.file), "utf8").catch(() => "");
   const markers: QmdPatchMarkers = {
     vramPadding: llmJs.includes(MARKER_STRINGS.vramPadding.needle),
     stdoutJsonRpc: llmJs.includes(MARKER_STRINGS.stdoutJsonRpc.needle),
     cancelCursor: llmJs.includes(MARKER_STRINGS.cancelCursor.needle),
     searchPlan: storeJs.includes(MARKER_STRINGS.searchPlan.needle),
+    memoryMap: dbJs.includes(MARKER_STRINGS.memoryMap.needle),
   };
   // The doctor env listing is part of the vram-padding patch; require it too
   // when the CLI bundle is present so a half-applied tree never reads as patched.

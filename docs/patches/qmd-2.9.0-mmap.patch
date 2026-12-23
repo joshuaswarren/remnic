@@ -1,0 +1,145 @@
+diff --git a/src/db.ts b/src/db.ts
+index 86b5b2f..a85c5b7 100644
+--- a/src/db.ts
++++ b/src/db.ts
+@@ -96,6 +96,27 @@ function enableWal(db: Database, budgetMs: number): void {
+   }
+ }
+ 
++/**
++ * The most SQLite maps in its default build. A larger file is read as before beyond
++ * this point. Also caps the override: from 1e21 a number prints as `1e+21`, which
++ * SQLite reads as 1.
++ */
++const DEFAULT_MMAP_BYTES = 0x7fff0000;
++
++/**
++ * How much of the file to map into memory. A vector search reads every vector of
++ * its scope, far more than the page cache holds, so without a map each one is
++ * copied through `read()` 4 KB at a time. The map is shared with the system's file
++ * cache and does not add to the heap. Off by default on Windows, where a mapped file
++ * cannot shrink. Override with `QMD_SQLITE_MMAP_SIZE` (bytes; `0` turns it off).
++ */
++function mmapBytes(): number {
++  const raw = process.env.QMD_SQLITE_MMAP_SIZE;
++  const parsed = raw !== undefined && raw !== "" ? Number(raw) : Number.NaN;
++  if (Number.isFinite(parsed) && parsed >= 0) return Math.min(Math.floor(parsed), DEFAULT_MMAP_BYTES);
++  return process.platform === "win32" ? 0 : DEFAULT_MMAP_BYTES;
++}
++
+ /**
+  * Open a SQLite database. Works with both bun:sqlite and better-sqlite3.
+  *
+@@ -122,6 +143,7 @@ export function openDatabase(path: string): Database {
+   const busyTimeoutMs = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 120_000;
+   db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+   enableWal(db, busyTimeoutMs);
++  db.exec(`PRAGMA mmap_size = ${mmapBytes()}`);
+   return db;
+ }
+ 
+diff --git a/test/sqlite-mmap.test.ts b/test/sqlite-mmap.test.ts
+new file mode 100644
+index 0000000..82a6e36
+--- /dev/null
++++ b/test/sqlite-mmap.test.ts
+@@ -0,0 +1,99 @@
++/**
++ * The database file is mapped into memory, because a vector search reads far more
++ * than the page cache holds. The map must be optional, must not change an answer,
++ * and must survive another connection that rewrites and shrinks the file.
++ */
++import { afterEach, beforeEach, describe, expect, test } from "vitest";
++import { mkdtemp, rm } from "node:fs/promises";
++import { statSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { openDatabase } from "../src/db.js";
++import { createStore, insertEmbedding, searchVec, type Store } from "../src/store.js";
++
++const MODEL = "hf:local/model.gguf";
++const DIMENSIONS = 256;
++const original = process.env.QMD_SQLITE_MMAP_SIZE;
++let dir: string;
++let path: string;
++let open: Store[];
++
++function connect(mmap?: string): Store {
++  if (mmap === undefined) delete process.env.QMD_SQLITE_MMAP_SIZE;
++  else process.env.QMD_SQLITE_MMAP_SIZE = mmap;
++  const store = createStore(path);
++  open.push(store);
++  return store;
++}
++
++function vector(seed: number): Float32Array {
++  return Float32Array.from({ length: DIMENSIONS }, (_, i) => Math.sin(seed * 31 + i * (1 + (seed % 7))));
++}
++
++function add(store: Store, name: string, seed: number): void {
++  const now = new Date().toISOString();
++  store.insertContent(name, `# ${name}`, now);
++  store.insertDocument("notes", `${name}.md`, name, name, now, now);
++  insertEmbedding(store.db, name, 0, 0, vector(seed), MODEL, now);
++}
++
++const nearest = async (store: Store, seed: number) =>
++  (await searchVec(store.db, "q", MODEL, 5, "notes", undefined, Array.from(vector(seed)))).map((row) => [row.title, row.score]);
++
++beforeEach(async () => {
++  dir = await mkdtemp(join(tmpdir(), "qmd-mmap-"));
++  path = join(dir, "index.sqlite");
++  open = [];
++});
++
++afterEach(async () => {
++  for (const store of open) store.close();
++  if (original === undefined) delete process.env.QMD_SQLITE_MMAP_SIZE;
++  else process.env.QMD_SQLITE_MMAP_SIZE = original;
++  await rm(dir, { recursive: true, force: true });
++});
++
++describe("memory-mapped database file", () => {
++  test.skipIf(process.platform === "win32")("is on unless QMD_SQLITE_MMAP_SIZE says otherwise", () => {
++    const mapped = [undefined, "not-a-number", "-1", "1e21", "1048576", "0"].map((value) => {
++      if (value === undefined) delete process.env.QMD_SQLITE_MMAP_SIZE;
++      else process.env.QMD_SQLITE_MMAP_SIZE = value;
++      const db = openDatabase(path);
++      try {
++        return Object.values(db.prepare("PRAGMA mmap_size").get() as Record<string, number>)[0];
++      } finally {
++        db.close();
++      }
++    });
++    expect(mapped).toEqual([0x7fff0000, 0x7fff0000, 0x7fff0000, 0x7fff0000, 1048576, 0]);
++  });
++
++  test("changes no answer and survives a file that shrinks under it", async () => {
++    const writer = connect("0");
++    writer.ensureVecTable(DIMENSIONS);
++    writer.db.transaction(() => {
++      for (let i = 0; i < 1500; i++) add(writer, i < 100 ? `keep-${i}` : `temp-${i}`, i);
++    })();
++    writer.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
++    const mapped = connect();
++    for (const seed of [0, 42, 99, 700]) expect(await nearest(mapped, seed)).toEqual(await nearest(writer, seed));
++
++    const before = statSync(path).size;
++    writer.db.transaction(() => {
++      const drop = writer.db.prepare("DELETE FROM vectors_by_collection WHERE rowid = ?");
++      for (const row of writer.db.prepare("SELECT id FROM vector_rows WHERE hash LIKE 'temp-%'").all() as { id: number }[]) {
++        drop.run(BigInt(row.id) as unknown as number);
++      }
++      for (const table of ["vector_rows", "content_vectors", "documents", "content"]) writer.db.exec(`DELETE FROM ${table} WHERE hash LIKE 'temp-%'`);
++    })();
++    writer.db.exec("VACUUM");
++    writer.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
++    expect(statSync(path).size).toBeLessThan(before);
++
++    for (const seed of [0, 42, 99]) {
++      const found = await nearest(mapped, seed);
++      expect(found[0]?.[0]).toBe(`keep-${seed}`);
++      expect(found).toEqual(await nearest(writer, seed));
++    }
++  }, 120_000);
++});
