@@ -11,7 +11,7 @@
  * that write to the index watch for these changes and let them win.
  */
 import { inferMemoryStatus } from "../memory-lifecycle-ledger-utils.js";
-import { TimeSlice } from "../time-slice.js";
+import { BackgroundSlice } from "../recall-priority.js";
 import type { MemoryFile } from "../types.js";
 import type { ContentHashIndex } from "./content-hash-index.js";
 
@@ -29,7 +29,7 @@ export async function addCorpusHashesToIndex(
   registeredHashes: RegisteredHashes,
 ): Promise<number> {
   let legacyRecovered = 0;
-  const slice = new TimeSlice();
+  const slice = new BackgroundSlice();
   const watch = factHashIndex.watchDeltas();
   try {
     for (const memory of existing) {
@@ -75,7 +75,7 @@ export async function corpusHasActiveFactHash(
   targetHash: string,
   registeredHashes: RegisteredHashes,
 ): Promise<boolean> {
-  const slice = new TimeSlice();
+  const slice = new BackgroundSlice();
   for (const memory of existing) {
     if (slice.due()) await slice.pause();
     if (memory.frontmatter.category !== "fact") continue;
@@ -119,7 +119,7 @@ export async function removeFactHashesNoActiveFactHolds(removal: FactHashRemoval
     const generation = factHashIndex.rebuildGeneration;
     const remainingMemories = await removal.readCorpus();
     const remainingActiveHashes = new Set<string>();
-    const slice = new TimeSlice();
+    const slice = new BackgroundSlice();
     const watch = factHashIndex.watchDeltas();
     try {
       for (const memory of remainingMemories) {
