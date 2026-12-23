@@ -15,6 +15,7 @@ import {
   computeRateLimitDelayMs,
   endpointBackoffRemainingMs,
   extendEndpointBackoff,
+  getLocalLlmConcurrencyLimiter,
   isRateLimitedResponse,
   isTerminalLocalLlmProxyPoolError,
   parseRetryAfterMs,
@@ -583,4 +584,82 @@ test("#3841: unknown-model circuit is scoped to the requested model", () => {
   assert.ok(getLocalLlmTrippedBackendPoolState(now, chatUrl, "lcm-summarize", "jw-core-4b"));
   assert.equal(getLocalLlmTrippedBackendPoolState(now, chatUrl, "lcm-summarize", "MiniMax-M3.1-Flash"), null);
   assert.equal(getLocalLlmTrippedBackendPoolState(now, chatUrl, "lcm-summarize"), null);
+});
+
+// ---- concurrency lanes -------------------------------------------------------
+
+test("a single-class limiter gives every permit to background work, first come first served", async () => {
+  const limiter = new LocalLlmConcurrencyLimiter(2, { reserveCritical: false });
+  const first = await limiter.acquire();
+  const second = await limiter.acquire();
+  assert.ok(first && second, "both permits go to background callers: none is held in reserve");
+  assert.equal(limiter.inFlight, 2);
+  const order: string[] = [];
+  const third = limiter.acquire().then((release) => {
+    order.push("third");
+    return release;
+  });
+  const fourth = limiter.acquire({ highPriority: true }).then((release) => {
+    order.push("fourth");
+    return release;
+  });
+  assert.equal(limiter.queued, 2);
+  first();
+  (await third)?.();
+  (await fourth)?.();
+  second();
+  assert.deepEqual(order, ["third", "fourth"], "a later critical caller does not jump the lane's queue");
+  assert.equal(limiter.inFlight, 0);
+});
+
+test("the extraction lane's limiter is separate from the shared one", async () => {
+  resetLocalLlmRateLimitStateForTests();
+  try {
+    const shared = getLocalLlmConcurrencyLimiter(1);
+    const lane = getLocalLlmConcurrencyLimiter(2, "extraction");
+    assert.notEqual(lane, shared);
+    assert.equal(getLocalLlmConcurrencyLimiter(1, "shared"), shared);
+    assert.equal(getLocalLlmConcurrencyLimiter(2, "extraction"), lane);
+    const held = await shared.acquire();
+    assert.ok(held);
+    assert.equal(await shared.acquire({ timeoutMs: 0 }), null, "the shared lane is full");
+    const laneFirst = await lane.acquire({ timeoutMs: 0 });
+    const laneSecond = await lane.acquire({ timeoutMs: 0 });
+    assert.ok(laneFirst && laneSecond, "a full shared lane leaves the extraction lane's permits free");
+    assert.equal(await lane.acquire({ timeoutMs: 0 }), null, "the lane's own cap still holds");
+    assert.equal(shared.inFlight, 1);
+    laneFirst();
+    laneSecond();
+    held();
+    resetLocalLlmRateLimitStateForTests();
+    assert.notEqual(getLocalLlmConcurrencyLimiter(2, "extraction"), lane, "the test reset drops lane limiters too");
+  } finally {
+    resetLocalLlmRateLimitStateForTests();
+  }
+});
+
+test("rate-limit settings name the lane the concurrency cap belongs to", () => {
+  assert.equal(resolveRateLimitSettings({ localLlmMaxConcurrency: 4 }).lane, undefined, "absent means the shared lane");
+  const lane = resolveRateLimitSettings({ localLlmMaxConcurrency: 3, localLlmLane: "extraction" });
+  assert.equal(lane.lane, "extraction");
+  assert.equal(lane.maxConcurrency, 3);
+});
+
+test("a session on the extraction lane takes a lane permit, not a shared one", async () => {
+  resetLocalLlmRateLimitStateForTests();
+  try {
+    const shared = getLocalLlmConcurrencyLimiter(1);
+    const held = await shared.acquire();
+    assert.ok(held);
+    const settings = resolveRateLimitSettings({ localLlmMaxConcurrency: 1, localLlmLane: "extraction" });
+    const session = new LocalLlmRateLimitSession("http://127.0.0.1:1099/v1/chat/completions|op=extraction", settings, false, 50);
+    const gate = await session.beforeAttempt();
+    assert.equal(gate.kind, "go");
+    assert.equal(getLocalLlmConcurrencyLimiter(1, "extraction").inFlight, 1);
+    assert.equal(shared.inFlight, 1);
+    if (gate.kind === "go") gate.release();
+    held();
+  } finally {
+    resetLocalLlmRateLimitStateForTests();
+  }
 });

@@ -20,6 +20,10 @@
  *
  * State lives on `globalThis` so duplicated module copies in bundled output
  * still share one limiter.
+ *
+ * Concurrency is per lane: the dedicated extraction lane
+ * (`local-llm-extraction-lane.ts`) has a limiter of its own, so its requests
+ * neither wait for nor take the shared lane's permits.
  */
 
 export const RATE_LIMIT_STATUSES: ReadonlySet<number> = new Set([408, 429, 503]);
@@ -35,12 +39,17 @@ export const DEFAULT_RATE_LIMIT_BACKOFF_BASE_MS = 1_000;
 export const DEFAULT_RATE_LIMIT_BACKOFF_MAX_MS = 60_000;
 export const DEFAULT_MAX_CONCURRENCY = 4;
 
+/** A concurrency lane. Each lane has its own process-wide limiter. */
+export type LocalLlmLane = "shared" | "extraction";
+
 export interface LocalLlmRateLimitSettings {
   retryCount: number;
   backoffBaseMs: number;
   backoffMaxMs: number;
-  /** 0 disables the process-wide concurrency cap. */
+  /** 0 disables the lane's process-wide concurrency cap. */
   maxConcurrency: number;
+  /** Lane whose limiter `maxConcurrency` sizes. Absent means the shared lane. */
+  lane?: LocalLlmLane;
 }
 
 function nonNegativeInt(value: number | undefined, fallback: number): number {
@@ -53,6 +62,8 @@ export function resolveRateLimitSettings(config: {
   localLlmRateLimitBackoffBaseMs?: number;
   localLlmRateLimitBackoffMaxMs?: number;
   localLlmMaxConcurrency?: number;
+  /** Set on a lane client's config, where `localLlmMaxConcurrency` is that lane's cap. */
+  localLlmLane?: "extraction";
 }): LocalLlmRateLimitSettings {
   const backoffBaseMs = Math.max(
     1,
@@ -62,12 +73,14 @@ export function resolveRateLimitSettings(config: {
     backoffBaseMs,
     nonNegativeInt(config.localLlmRateLimitBackoffMaxMs, DEFAULT_RATE_LIMIT_BACKOFF_MAX_MS)
   );
-  return {
+  const settings: LocalLlmRateLimitSettings = {
     retryCount: nonNegativeInt(config.localLlmRateLimitRetryCount, DEFAULT_RATE_LIMIT_RETRY_COUNT),
     backoffBaseMs,
     backoffMaxMs,
     maxConcurrency: nonNegativeInt(config.localLlmMaxConcurrency, DEFAULT_MAX_CONCURRENCY),
   };
+  if (config.localLlmLane) settings.lane = config.localLlmLane;
+  return settings;
 }
 
 /**
@@ -196,15 +209,21 @@ export function computeRateLimitDelayMs(
 
 type Waiter = { highPriority: boolean; grant: () => void };
 
-/** Priority semaphore; finite caps above one protect recall capacity and queued background progress. */
+/**
+ * Priority semaphore; finite caps above one protect recall capacity and queued background progress.
+ * A single-class limiter (`reserveCritical: false`) serves one kind of work: every permit is
+ * usable by every caller, first come first served.
+ */
 export class LocalLlmConcurrencyLimiter {
   private active = 0;
   private activeBackground = 0;
   private max: number;
   private readonly waiters: Waiter[] = [];
+  private readonly reserveCritical: boolean;
 
-  constructor(max: number) {
+  constructor(max: number, options: { reserveCritical?: boolean } = {}) {
     this.max = max;
+    this.reserveCritical = options.reserveCritical !== false;
   }
 
   setMax(max: number): void {
@@ -228,7 +247,8 @@ export class LocalLlmConcurrencyLimiter {
     options: { highPriority?: boolean; signal?: AbortSignal; timeoutMs?: number } = {}
   ): Promise<(() => void) | null> {
     const { signal, timeoutMs } = options;
-    const highPriority = options.highPriority === true;
+    // With no reserve every caller is the same class, so none is held back for another.
+    const highPriority = !this.reserveCritical || options.highPriority === true;
     if (signal?.aborted) return Promise.resolve(null);
     if (
       this.canAcquire(highPriority) &&
@@ -310,8 +330,11 @@ interface EndpointBackoffState {
 }
 
 interface RateLimitGlobalState {
+  /** The shared lane's limiter. */
   limiter: LocalLlmConcurrencyLimiter;
   endpoints: Map<string, EndpointBackoffState>;
+  /** Limiters of the dedicated lanes, created on first use. */
+  laneLimiters?: Map<LocalLlmLane, LocalLlmConcurrencyLimiter>;
 }
 
 declare global {
@@ -327,9 +350,19 @@ function globalState(): RateLimitGlobalState {
   return globalThis.__remnicLocalLlmRateLimitState;
 }
 
-/** Process-wide limiter, resized to the caller's configured cap. */
-export function getLocalLlmConcurrencyLimiter(maxConcurrency: number): LocalLlmConcurrencyLimiter {
-  const { limiter } = globalState();
+/** The lane's process-wide limiter, resized to the caller's configured cap. */
+export function getLocalLlmConcurrencyLimiter(
+  maxConcurrency: number,
+  lane: LocalLlmLane = "shared",
+): LocalLlmConcurrencyLimiter {
+  const state = globalState();
+  let limiter = state.limiter;
+  if (lane !== "shared") {
+    state.laneLimiters ??= new Map();
+    // A dedicated lane carries one kind of work, so no permit is held in reserve.
+    limiter = state.laneLimiters.get(lane) ?? new LocalLlmConcurrencyLimiter(maxConcurrency, { reserveCritical: false });
+    state.laneLimiters.set(lane, limiter);
+  }
   limiter.setMax(maxConcurrency);
   return limiter;
 }
@@ -376,6 +409,7 @@ export function resetLocalLlmRateLimitStateForTests(): void {
   const state = globalState();
   state.endpoints.clear();
   state.limiter = new LocalLlmConcurrencyLimiter(DEFAULT_MAX_CONCURRENCY);
+  state.laneLimiters?.clear();
 }
 
 export type RateLimitAttemptGate =
@@ -411,7 +445,7 @@ export class LocalLlmRateLimitSession {
     private readonly waitBudgetMs: number = settings.backoffMaxMs
   ) {
     this.settings = settings;
-    this.limiter = getLocalLlmConcurrencyLimiter(settings.maxConcurrency);
+    this.limiter = getLocalLlmConcurrencyLimiter(settings.maxConcurrency, settings.lane);
   }
 
   get retryCount(): number {

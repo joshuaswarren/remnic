@@ -57,6 +57,30 @@ Use the fast local tier for short-turn helpers:
 - If reranking feels slow, lower `rerankTimeoutMs` before changing the main extraction timeout.
 - The local path is fail-open by default. If the endpoint disappears, Remnic should degrade rather than block the gateway.
 
+## Dedicated extraction lane
+
+By default every local LLM request shares one route: one request queue per client (one background request at a time), one set of process-wide concurrency permits (`localLlmMaxConcurrency`), one endpoint and one model name. On a model server that also serves other work, a single long or very large request — a summary or consolidation prompt of well over 100K tokens, for example — holds memory extraction back for as long as it runs, and a gateway that rate-limits or cools down that route answers extraction with the same 429.
+
+`localLlmExtractionLaneEnabled` (default `false`) gives the `extraction` operation a lane of its own:
+
+- **Own client.** Extraction no longer queues behind summaries and consolidation, and another operation's 400 cooldown or backend circuit does not switch it off.
+- **Own concurrency permits.** `localLlmExtractionMaxConcurrency` (default `2`) caps extraction requests in flight. They are not counted against `localLlmMaxConcurrency` and do not wait for it. Set it to the capacity you reserved for extraction: requests above the cap wait inside Remnic instead of being sent and refused.
+- **Own route (optional).** `localLlmExtractionUrl` and `localLlmExtractionModel` point the lane at a separate endpoint or a separate model name. Unset, the lane uses `localLlmUrl` and `localLlmModel`. Rate-limit backoff is tracked per endpoint and operation, so a 429 on either route never delays the other.
+
+Only the `extraction` operation moves. Judge, faithfulness, proactive, summary and consolidation requests stay on the shared route.
+
+```jsonc
+{
+  "localLlmUrl": "http://localhost:4000/v1",
+  "localLlmModel": "general-model",
+  "localLlmExtractionLaneEnabled": true,
+  "localLlmExtractionModel": "extraction-model",
+  "localLlmExtractionMaxConcurrency": 2
+}
+```
+
+Behind a gateway such as LiteLLM, give extraction its own model name backed by its own deployment: rate limits and cooldowns are tracked per model group there, so traffic on the general model name cannot exhaust or cool down the extraction one. If both names point at the same physical server, also limit how many slots each may use on the gateway or the server — the lane isolates Remnic's side and the route, it cannot create capacity the server does not have. The lane model should have the same context window as `localLlmModel`, or set `localLlmMaxContext`; extraction prompts are sized for the lane's model.
+
 ## Custom OpenAI-compatible endpoint (self-hosted)
 
 If you run a single OpenAI-compatible server (vLLM, Ollama, LM Studio, etc.) that serves both chat completions and embeddings, you can point everything at it with just `openaiBaseUrl`:

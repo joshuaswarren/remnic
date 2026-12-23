@@ -4,6 +4,7 @@ import { isAbortedAsrTurn } from "./buffer-turn-helpers.js";
 import { log } from "./logger.js";
 import { delinearize } from "./delinearize.js";
 import { LocalLlmClient } from "./local-llm.js";
+import { extractionModelFor } from "./local-llm-extraction-lane.js";
 import { shouldRunProactivePass } from "./proactive-contention.js";
 import { FallbackLlmClient, fallbackLlmRuntimeContextFromConfig, gatewayTaskChainOptions } from "./fallback-llm.js";
 import { revalidateDependentsViaLlm, type RevalidationFastChatCompletion } from "./orchestration/dependency-revalidation.js";
@@ -1206,13 +1207,13 @@ export class ExtractionEngine {
         if (localResult) {
           const durationMs = Date.now() - startTime;
           this.profiler.endSpan("local-llm", extractionTraceId);
-          this.emit({ kind: "llm_end", traceId, model: this.config.localLlmModel, operation: "extraction", durationMs });
+          this.emit({ kind: "llm_end", traceId, model: extractionModelFor(this.config), operation: "extraction", durationMs });
           log.debug(`extraction: used local LLM — ${localResult.facts.length} facts, ${localResult.entities.length} entities`);
           const localSpanTurns = bindLocalExtractionPrompt(
             conversation,
             boundedTurns,
             this.modelRegistry.calculateContextSizes(
-              this.config.localLlmModel,
+              extractionModelFor(this.config),
               this.config.localLlmMaxContext,
             ).maxInputChars,
             renderedConversation,
@@ -1449,12 +1450,12 @@ export class ExtractionEngine {
   ): Promise<ExtractionResult | null> {
     const lifecycleCaps = resolveMemoryLifecycleCapabilities(this.config);
     log.debug(
-      `extractWithLocalLlm: starting extraction, localLlmEnabled=${this.shouldUseLocalLlm}, model=${this.config.localLlmModel}`,
+      `extractWithLocalLlm: starting extraction, localLlmEnabled=${this.shouldUseLocalLlm}, model=${extractionModelFor(this.config)}`,
     );
 
     // Get dynamic context sizes based on model capabilities (with optional user override)
     const contextSizes = this.modelRegistry.calculateContextSizes(
-      this.config.localLlmModel,
+      extractionModelFor(this.config),
       this.config.localLlmMaxContext
     );
     log.debug(`Model context: ${contextSizes.description}`);

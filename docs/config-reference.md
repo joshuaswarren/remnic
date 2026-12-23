@@ -1036,6 +1036,10 @@ Set `modelSource` to `plugin` (or remove it) to restore the original behavior wh
 | `localLlmRateLimitBackoffBaseMs` | `1000` | Base delay for rate-limit backoff; the ceiling doubles per consecutive rate-limit response. |
 | `localLlmRateLimitBackoffMaxMs` | `60000` | Ceiling for rate-limit backoff. A server hint longer than this skips the retry instead of waiting. |
 | `localLlmMaxConcurrency` | `4` | Process-wide cap on concurrent local LLM HTTP attempts across all clients. Caps above `1` reserve one permit for recall-critical work; background requests share the remaining permits. `1` stays serial; `0` disables the cap. |
+| `localLlmExtractionLaneEnabled` | `false` | Runs the `extraction` operation on a dedicated lane: its own local LLM client (request queue, availability verdict, 400 cooldown, backend circuit) and its own concurrency permits, so summaries, consolidation and other local LLM work can neither queue ahead of extraction nor pass their rate limits on to it. Other operations are unchanged. See [Dedicated extraction lane](guides/local-llm.md#dedicated-extraction-lane). |
+| `localLlmExtractionUrl` | _(unset)_ | Base URL for the extraction lane (absolute `http://` or `https://`; anything else is rejected). Unset uses `localLlmUrl`. Ignored while `localLlmExtractionLaneEnabled` is `false`. |
+| `localLlmExtractionModel` | _(unset)_ | Model ID the extraction lane requests. Unset uses `localLlmModel`. Extraction prompt budgets are sized for this model. Ignored while `localLlmExtractionLaneEnabled` is `false`. |
+| `localLlmExtractionMaxConcurrency` | `2` | Extraction requests in flight on the lane, across all clients in the process. Not counted against `localLlmMaxConcurrency`; no permit is reserved for other work. `0` disables the cap. Must be a non-negative integer. Ignored while `localLlmExtractionLaneEnabled` is `false`. |
 | `extractionRetryEnabled` | `true` | Master gate for extraction retry backoff + circuit breaker. When `false`, the extractor is called on every triggered observe with no gate (config-only rollback, no redeploy). A failed extraction still retains the buffer for the next attempt (issue #3415); only a successful empty result clears it. |
 | `extractionRetryScheduleMs` | `[60000, 300000, 1800000, 7200000]` | Per-fingerprint exponential backoff schedule (1m, 5m, 30m, 2h), indexed by attempt. After a failed extraction, that fingerprint is not re-attempted until its backoff elapses. |
 | `extractionRetryMaxBackoffMs` | `21600000` | Upper bound (6h) on any single backoff interval, and the long-park interval once `parse_empty` exhausts its attempt cap. |
@@ -2348,6 +2352,10 @@ value matches the shipped default.
 | `localLlmRateLimitBackoffBaseMs` | `1000` | `1000` |
 | `localLlmRateLimitBackoffMaxMs` | `60000` | `60000` |
 | `localLlmMaxConcurrency` | `4` | `4` |
+| `localLlmExtractionLaneEnabled` | `false` | `false` (set `true` when extraction shares a model server with other work) |
+| `localLlmExtractionUrl` | _(unset)_ | _(unset)_ |
+| `localLlmExtractionModel` | _(unset)_ | _(unset)_ |
+| `localLlmExtractionMaxConcurrency` | `2` | `2` |
 | `extractionRetryEnabled` | `true` | `true` (set `false` for no backoff gate; failed extractions still retain the buffer — the config-only rollback) |
 | `extractionRetryScheduleMs` | `[60000, 300000, 1800000, 7200000]` | `[60000, 300000, 1800000, 7200000]` |
 | `extractionRetryMaxBackoffMs` | `21600000` | `21600000` |
