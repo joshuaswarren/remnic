@@ -114,3 +114,12 @@ test("a link from an active folder does not bring back an archived or cold memor
   assert.equal(await storage.getMemoryById("fact-file"), null);
   assert.equal(await new StorageManager(dir).getMemoryById("fact-folder"), null);
 });
+
+test("the projection finds a file that is not named after its id, without a full read", async (t) => {
+  const { dir, storage, fullReads } = await createStore(t);
+  await writeFact(dir, "facts/2026-03-01/imported-note.md", "fact-a", "odd name");
+  await rebuildMemoryProjection({ memoryDir: dir, dryRun: false });
+
+  assert.equal((await storage.getMemoryById("fact-a"))?.path, path.join(dir, "facts/2026-03-01/imported-note.md"));
+  assert.equal(fullReads(), 0);
+});
