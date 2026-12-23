@@ -1,10 +1,11 @@
 /**
- * Corpus-version-cached, single-flight reader for `category: rule` files directly
- * under `<memoryDir>/rules/`. Extracted as a neutral module so both
- * `semantic-rule-verifier.ts` and `correction/instant-rule-promoter.ts` share
- * it without any circular import. Reads only `<memoryDir>/rules/` (never the
- * full 100k+ memory corpus) with 32-way bounded concurrency, symlink checks,
- * and at most one concurrent scan per store directory.
+ * Corpus-version-cached, single-flight reader for the files directly under one
+ * category's directory: `<memoryDir>/rules/` or `<memoryDir>/procedures/`.
+ * Extracted as a neutral module so `semantic-rule-verifier.ts`,
+ * `correction/instant-rule-promoter.ts` and `category-memory-view.ts` share it
+ * without any circular import. Reads only that directory (never the full 100k+
+ * memory corpus) with 32-way bounded concurrency, symlink checks, and at most
+ * one concurrent scan per store directory and category.
  */
 import { lstat, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
@@ -16,6 +17,9 @@ export type RuleMemoryFastStorage = Pick<
 >;
 import type { MemoryFile } from "./types.js";
 import { getCategoryDir } from "./utils/category-dir.js";
+
+/** Categories small enough to list from their own directory on a recall. */
+export type DirScannedCategory = "rule" | "procedure";
 
 const MAX_RULE_CACHE_ENTRIES = 64;
 const READ_CONCURRENCY = 32;
@@ -76,6 +80,7 @@ function hasEnoentCode(err: NodeJS.ErrnoException): boolean {
 
 async function runRuleDirScan(
   storage: RuleMemoryFastStorage,
+  category: DirScannedCategory,
   cacheKey: string,
   startKeyId: string,
   version: number,
@@ -89,7 +94,7 @@ async function runRuleDirScan(
     if (err instanceof Error && hasEnoentCode(err)) return { rules: [], ioError: null, lockedError: null };
     return { rules: [], ioError: err instanceof Error ? err : new Error(String(err)), lockedError: null };
   }
-  const expectedRulesRoot = path.resolve(getCategoryDir(realMemoryDir, "rule"));
+  const expectedRulesRoot = path.resolve(getCategoryDir(realMemoryDir, category));
   let rulesRoot: string;
   try {
     const st = await lstat(expectedRulesRoot);
@@ -194,7 +199,7 @@ async function runRuleDirScan(
   const rules = loaded.filter(
     (m): m is MemoryFile =>
       m !== null &&
-      m.frontmatter.category === "rule" &&
+      m.frontmatter.category === category &&
       m.frontmatter.status !== "archived" &&
       m.frontmatter.status !== "forgotten",
   );
@@ -212,18 +217,27 @@ async function runRuleDirScan(
   return { rules, ioError: firstIoError, lockedError: firstLockedError };
 }
 
-export async function readRuleMemoriesFast(
+export function readRuleMemoriesFast(
   storage: RuleMemoryFastStorage,
   options: { throwOnIoError?: boolean } = {},
 ): Promise<MemoryFile[]> {
+  return readCategoryMemoriesFast(storage, "rule", options);
+}
+
+export async function readCategoryMemoriesFast(
+  storage: RuleMemoryFastStorage,
+  category: DirScannedCategory,
+  options: { throwOnIoError?: boolean } = {},
+): Promise<MemoryFile[]> {
   const storeKey = path.resolve(storage.dir);
+  const flightKey = `${storeKey}::${category}`;
 
   while (true) {
     const version = storage.getMemoryCorpusVersion();
     const ttlMs = storage.hotCacheTtlMs();
     const cacheEnabled = storage.isHotCacheEnabled() && ttlMs >= 0;
     const startKeyId = storage.hotCacheKeyId();
-    const cacheKey = `${storeKey}::${startKeyId}`;
+    const cacheKey = `${storeKey}::${category}::${startKeyId}`;
     if (cacheEnabled) {
       const cached = instantRulesDirCache.get(cacheKey);
       if (
@@ -235,7 +249,7 @@ export async function readRuleMemoriesFast(
       }
     }
 
-    const existing = inFlightRuleScans.get(storeKey);
+    const existing = inFlightRuleScans.get(flightKey);
     if (existing) {
       if (cacheEnabled && existing.cacheEnabled && existing.cacheKey === cacheKey && existing.version === version && existing.generation === cacheGeneration) {
         const result = await existing.promise;
@@ -252,7 +266,7 @@ export async function readRuleMemoriesFast(
     }
 
     const startGeneration = cacheGeneration;
-    const scanPromise = runRuleDirScan(storage, cacheKey, startKeyId, version, cacheEnabled, startGeneration);
+    const scanPromise = runRuleDirScan(storage, category, cacheKey, startKeyId, version, cacheEnabled, startGeneration);
     const flight: InFlightRuleScan = {
       cacheKey,
       version,
@@ -260,7 +274,7 @@ export async function readRuleMemoriesFast(
       generation: startGeneration,
       promise: scanPromise,
     };
-    inFlightRuleScans.set(storeKey, flight);
+    inFlightRuleScans.set(flightKey, flight);
     try {
       const result = await scanPromise;
       if (result.lockedError) throw result.lockedError;
@@ -269,8 +283,8 @@ export async function readRuleMemoriesFast(
       }
       return result.rules;
     } finally {
-      if (inFlightRuleScans.get(storeKey) === flight) {
-        inFlightRuleScans.delete(storeKey);
+      if (inFlightRuleScans.get(flightKey) === flight) {
+        inFlightRuleScans.delete(flightKey);
       }
     }
   }
