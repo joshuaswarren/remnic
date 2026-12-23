@@ -593,7 +593,7 @@ test("vector search serves the lex leg while the congestion window is open", asy
 });
 
 /** Rejects as the real session does: before dispatch when the signal is spent, else when it fires. */
-function realAbortShape(calls: CapturedCall[]): CallToolFn {
+function cancellableDaemon(calls: CapturedCall[]): CallToolFn {
   return async (name, args, _timeout, signal) => {
     if (signal?.aborted) throw new DOMException("aborted", "AbortError");
     calls.push({ name, args });
@@ -613,14 +613,14 @@ for (const [name, run] of [
   ["global search", (c: QmdClient, signal: AbortSignal) => c.searchGlobal("late", 3, { signal })],
 ] as const) {
   test(`a deadline that expired before ${name} starts opens no congestion window`, async () => {
-    const { client, internals } = makeClient(realAbortShape([]));
+    const { client, internals } = makeClient(cancellableDaemon([]));
     internals.daemonSlowQueryMs = 10_000;
     await assert.rejects(run(client, await expiredDeadline()), { name: "AbortError" });
     assert.equal(daemonCongestionForTest.get(internals.daemonSession), 0);
   });
 
   test(`a deadline that kills a running ${name} still opens the congestion window`, async () => {
-    const { client, internals } = makeClient(realAbortShape([]));
+    const { client, internals } = makeClient(cancellableDaemon([]));
     internals.daemonSlowQueryMs = 10_000;
     await assert.rejects(run(client, AbortSignal.timeout(20)), { name: "AbortError" });
     assert.ok(daemonCongestionForTest.get(internals.daemonSession) > performance.now());
@@ -629,7 +629,7 @@ for (const [name, run] of [
 
 test("a deadline on a lex-only plan is no evidence about the models", async () => {
   const calls: CapturedCall[] = [];
-  const { client, internals } = makeClient(realAbortShape(calls));
+  const { client, internals } = makeClient(cancellableDaemon(calls));
   internals.daemonSlowQueryMs = 10_000;
   const lexOnly = { structuredSearches: [{ type: "lex" as const, query: "ZX-417" }], rerank: false };
   await assert.rejects(
@@ -643,14 +643,14 @@ test("a deadline on a lex-only plan is no evidence about the models", async () =
 
 test("a deadline marks the session that ran the query, not its replacement", async () => {
   const calls: CapturedCall[] = [];
-  const { client, internals } = makeClient(realAbortShape(calls));
+  const { client, internals } = makeClient(cancellableDaemon(calls));
   internals.daemonSlowQueryMs = 10_000;
   const old = internals.daemonSession;
   const deadline = new AbortController();
   const pending = client.vectorSearch("in flight", "memories", 3, { signal: deadline.signal });
   while (calls.length === 0) await sleep(1);
   // SAFETY: a second fake session, used only as a congestion-map key.
-  internals.daemonSession = { isActive: () => true, callTool: realAbortShape([]) } as never;
+  internals.daemonSession = { isActive: () => true, callTool: cancellableDaemon([]) } as never;
   deadline.abort(new DOMException("deadline", "TimeoutError"));
   await assert.rejects(pending, { name: "AbortError" });
   assert.ok(daemonCongestionForTest.get(old) > performance.now());
@@ -659,7 +659,7 @@ test("a deadline marks the session that ran the query, not its replacement", asy
 
 test("an index update that interrupts a lexical search marks its session and does not throw", async () => {
   const calls: CapturedCall[] = [];
-  const { client, internals } = makeClient(realAbortShape(calls));
+  const { client, internals } = makeClient(cancellableDaemon(calls));
   // The subprocess fallback is not under test; it must not reach a real qmd.
   internals.available = false;
   const pending = client.bm25Search("ZX-417", "memories", 3);
