@@ -470,11 +470,11 @@ export class PersistenceIndexCoordinator {
     const needsFullRebuild = !(await indexesExistAsync(this.deps.config.memoryDir));
     if (!needsFullRebuild && persistedIds.length === 0) return;
     try {
-      // Read the corpus once to avoid N separate full-corpus scans.
-      // On full rebuild with namespaces enabled, span all configured namespaces so
-      // memories written to other namespaces before the index existed are also captured.
-      const allMemories =
-        needsFullRebuild && resolveNamespaceCapabilities(this.deps.config).namespaces
+      let pool: MemoryFile[] = [];
+      if (needsFullRebuild) {
+        // On full rebuild with namespaces enabled, span all configured namespaces so
+        // memories written to other namespaces before the index existed are also captured.
+        const allMemories = resolveNamespaceCapabilities(this.deps.config).namespaces
           ? await this.deps.readAllMemoriesForNamespaces(
               Array.from(
                 new Set<string>([
@@ -485,29 +485,16 @@ export class PersistenceIndexCoordinator {
               ),
             )
           : await storage.readAllMemories();
-
-      // Bootstrap: index only active (non-archived, non-superseded) memories.
-      // Incremental: index only the newly persisted IDs. `readAllMemories`
-      // is HOT-tier only, so an id that lives under `cold/` (e.g. a semantic
-      // merge's surviving target — PR #2771 round N+9 B) is missing from the
-      // pool and the index keeps serving the pre-merge row. Fetch each
-      // missing id through the same cold-aware lookup the merge path used
-      // (`getMemoryByIdIncludingArchived`) instead of scanning the whole
-      // cold tier per batch.
-      const pool = needsFullRebuild
-        ? allMemories.filter((m) => isActiveMemoryStatus(m.frontmatter.status))
-        : await (async () => {
-            const idSet = new Set(persistedIds);
-            const hot = allMemories.filter((m) => idSet.has(m.frontmatter.id));
-            for (const id of persistedIds) {
-              if (hot.some((m) => m.frontmatter.id === id)) continue;
-              const cold = await storage
-                .getMemoryByIdIncludingArchived(id)
-                .catch(() => null);
-              if (cold) hot.push(cold);
-            }
-            return hot;
-          })();
+        // Index only active (non-archived, non-superseded) memories.
+        pool = allMemories.filter((m) => isActiveMemoryStatus(m.frontmatter.status));
+      } else {
+        // An id can live under `cold/` (e.g. a semantic merge's surviving
+        // target — PR #2771 round N+9 B), so the lookup covers every tier.
+        for (const id of new Set(persistedIds)) {
+          const memory = await storage.getMemoryByIdIncludingArchived(id).catch(() => null);
+          if (memory) pool.push(memory);
+        }
+      }
 
       const entries: Array<{
         path: string;
