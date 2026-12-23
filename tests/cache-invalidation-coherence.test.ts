@@ -102,7 +102,7 @@ function seedAllLayers(dir: string): void {
     "derived-rule-memories": (baseDir: string) =>
       void setCachedRuleMemories(baseDir, [makeMemory("r1", `${baseDir}/facts/r1.md`)], 1),
     "reusable-reads": (baseDir: string) =>
-      void reusableReadsFor(baseDir, "").set(`${baseDir}/rules/r1.md`, { stamp: "1", memory: makeMemory("r1", `${baseDir}/rules/r1.md`) }),
+      void reusableReadsFor(baseDir, "").set(`${baseDir}/rules/r1.md`, { stamp: "1", readAtMs: 0, memory: makeMemory("r1", `${baseDir}/rules/r1.md`) }),
     "qmd-search": (baseDir: string) => setCachedQmdSearch(`qmd-search:${baseDir}`, [{ path: `${baseDir}/facts/h1.md` }]),
     "qmd-recall": (baseDir: string) => setCachedQmdRecall(`qmd-recall:${baseDir}`, { bundle: baseDir }, { maxEntries: 16 }),
   };

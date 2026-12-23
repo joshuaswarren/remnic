@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
+import { setHotReuseAllowed } from "./hot-cache-retention.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
-import { clearMemoryCache } from "./memory-cache.js";
+import { clearMemoryCache, forgetAllForDir } from "./memory-cache.js";
 import { searchVerifiedSemanticRules } from "./semantic-rule-verifier.js";
 import { StorageManager } from "./storage.js";
+import { expectRuleViewChange, ruleViewChangeAt, settleRuleViewChange } from "./storage/rule-view-changes.js";
 
 const QUERY = "When the Cursor deploy fails, what do we do before retrying?";
 
@@ -55,8 +57,12 @@ async function served(storage: StorageManager): Promise<string[]> {
     .sort();
 }
 
-/** Count memory-file reads by path lookup. Building the view reads files this way; serving it reads none. */
-function countReads(t: TestContext, beforeReturn?: () => Promise<void>): () => number {
+/**
+ * Count memory-file reads by path lookup. Building the view reads files this way; serving it reads none.
+ * Reuse of unchanged files is switched off, so that every rebuild shows up in the count.
+ */
+function countReads(t: TestContext, storage: StorageManager, beforeReturn?: () => Promise<void>): () => number {
+  setHotReuseAllowed(storage.dir, false);
   const read = StorageManager.prototype.readMemoryByPath;
   let reads = 0;
   t.mock.method(StorageManager.prototype, "readMemoryByPath", async function (this: StorageManager, file: string) {
@@ -80,7 +86,7 @@ function once(action: () => Promise<void>): () => Promise<void> {
 test("overlapping writes keep a warm rule view", async (t) => {
   await withStore(async (storage, sourceId) => {
     await served(storage);
-    const reads = countReads(t);
+    const reads = countReads(t, storage);
     await Promise.all([
       addRule(storage, sourceId, "roll back"),
       storage.writeMemory("fact", "The Oslo office handles billing exports.", { source: "test" }),
@@ -97,7 +103,7 @@ test("a rule removed while the view is being built is not served", async (t) => 
   await withStore(async (storage, sourceId) => {
     const doomed = await addRule(storage, sourceId, "restart everything");
     clearMemoryCache();
-    countReads(t, once(async () => void (await storage.invalidateMemory(doomed))));
+    countReads(t, storage, once(async () => void (await storage.invalidateMemory(doomed))));
     await served(storage);
     assert.ok((await served(storage)).every((rule) => !rule.includes("restart everything")));
   });
@@ -107,12 +113,32 @@ test("a write by another process during the build forces a rebuild", async (t) =
   await withStore(async (storage) => {
     const reads = countReads(
       t,
+      storage,
       once(() => appendFile(path.join(storage.dir, "state", ".memory-corpus-version.log"), "x")),
     );
     await served(storage);
     const afterBuild = reads();
     await served(storage);
     assert.ok(reads() > afterBuild, "the unknown change cannot be skipped");
+  });
+});
+
+test("a rule that another process writes during the build is in the next recall", async (t) => {
+  await withStore(async (storage) => {
+    const [ruleFile] = (await storage.collectActiveMemoryPaths()).filter((file) => path.basename(file).startsWith("rule-"));
+    assert.ok(ruleFile);
+    const { frontmatter } = (await storage.readMemoryByPath(ruleFile)) ?? {};
+    assert.ok(frontmatter);
+    const id = `${frontmatter.id}-peer`;
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 60_000 }); // the files count as settled, so they are kept
+    await served(storage);
+    const text = (await readFile(ruleFile, "utf8")).replaceAll(frontmatter.id, id).replace("check the logs", "ask the owner");
+    await appendFile(path.join(storage.dir, "state", ".memory-corpus-version.log"), "x");
+    const building = served(storage);
+    await writeFile(path.join(path.dirname(ruleFile), `${id}.md`), text);
+    await appendFile(path.join(storage.dir, "state", ".memory-corpus-version.log"), "x");
+    await building;
+    assert.ok((await served(storage)).some((rule) => rule.includes("ask the owner")));
   });
 });
 
@@ -123,7 +149,7 @@ test("an expired view is served at once and refreshed in the background", async 
     await sleep(20);
     const started = Promise.withResolvers<void>();
     const refresh = Promise.withResolvers<void>();
-    const reads = countReads(t, () => {
+    const reads = countReads(t, storage, () => {
       started.resolve();
       return refresh.promise;
     });
@@ -188,4 +214,20 @@ test("after random overlapping changes the cached view equals a fresh rebuild", 
     });
   }
   assert.ok(applied > refused * 4, `${applied} writes went through and ${refused} did not`);
+});
+
+test("a purge or a key change also forgets the recorded writes", () => {
+  const dir = "/synthetic/forgotten-store";
+  const other = "/synthetic/other-store";
+  for (const store of [dir, other]) {
+    expectRuleViewChange(store, 1, "");
+    settleRuleViewChange(store, 1, {});
+  }
+  expectRuleViewChange(dir, 2, "");
+  const waiting = ruleViewChangeAt(dir, 2, "");
+  forgetAllForDir(dir);
+  assert.equal(ruleViewChangeAt(dir, 1, ""), null);
+  assert.equal(ruleViewChangeAt(dir, 2, ""), null);
+  assert.deepEqual(ruleViewChangeAt(other, 1, ""), {});
+  return waiting; // a view that waits for the write must not wait forever
 });

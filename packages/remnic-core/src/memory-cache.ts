@@ -662,6 +662,8 @@ export interface MemoryCacheLayer {
 export interface ReusableRead {
   stamp: string;
   memory: MemoryFile;
+  /** When the file was last really read. */
+  readAtMs: number;
 }
 
 const reusableReadsByDir = new Map<string, { keyId: string; files: Map<string, ReusableRead> }>();
@@ -780,6 +782,8 @@ export function invalidateAllForDir(baseDir: string): void {
  */
 export function forgetAllForDir(baseDir: string): void {
   invalidateAllForDir(baseDir);
+  // The recorded writes hold the text of the memories they added.
+  forgetRuleViewChanges(baseDir);
   countRelease(baseDir);
 }
 
