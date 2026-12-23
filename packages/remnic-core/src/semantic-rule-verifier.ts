@@ -203,6 +203,27 @@ export function compareVerifiedSemanticRuleResults(
 }
 
 
+/**
+ * The rules one recall scores, from cache when it is current. `instantOnly`
+ * reads just the rules directory and resolves no source memories.
+ *
+ * Key the derived rule cache on the CORPUS version, not memory-status (Codex
+ * P1, #1902): rule memories are derived from the full corpus, and plain
+ * creates/writeChunk bump only the corpus sentinel. Keying on memory-status
+ * would let a peer process serve a stale rule set that omits newly created
+ * rule memories.
+ */
+export async function readRecallRules(storage: StorageManager, instantOnly: boolean): Promise<RuleView> {
+  if (instantOnly) return { all: await readRuleMemoriesFast(storage), byId: new Map() };
+  const version = storage.getMemoryCorpusVersion();
+  const keyId = storage.hotCacheKeyId();
+  if (!storage.isHotCacheEnabled()) return buildRuleView(storage, version, false, keyId);
+  return (
+    getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs()) ??
+    (await loadRuleView(storage, version, keyId))
+  );
+}
+
 export async function searchVerifiedSemanticRules(options: {
   memoryDir: string;
   query: string;
@@ -220,28 +241,8 @@ export async function searchVerifiedSemanticRules(options: {
   if (queryTokens.size === 0 || options.maxResults <= 0) return [];
 
   const storage = new StorageManager(options.memoryDir, undefined, options.hotMemoriesCacheEnabled);
-  // Key the derived rule cache on the CORPUS version, not memory-status (Codex
-  // P1, #1902): rule memories are derived from the full corpus, and plain
-  // creates/writeChunk bump only the corpus sentinel. Keying on memory-status
-  // would let a peer process serve a stale rule set that omits newly created
-  // rule memories.
   const instantOnly = options.instantOnly === true;
-  let ruleMemories: readonly MemoryFile[];
-  let memoryById: ReadonlyMap<string, MemoryFile>;
-  if (instantOnly) {
-    ruleMemories = await readRuleMemoriesFast(storage);
-    memoryById = new Map();
-  } else {
-    const version = storage.getMemoryCorpusVersion();
-    const cacheEnabled = storage.isHotCacheEnabled();
-    const keyId = storage.hotCacheKeyId();
-    let cachedRules = cacheEnabled ? getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs()) : null;
-    cachedRules ??= cacheEnabled
-      ? await loadRuleView(storage, version, keyId)
-      : await buildRuleView(storage, version, false, keyId);
-    ruleMemories = cachedRules.all;
-    memoryById = cachedRules.byId;
-  }
+  const { all: ruleMemories, byId: memoryById } = await readRecallRules(storage, instantOnly);
   const minEffectiveConfidence = options.minEffectiveConfidence ?? DEFAULT_MIN_EFFECTIVE_CONFIDENCE;
 
   const candidates: VerifiedSemanticRuleResult[] = [];

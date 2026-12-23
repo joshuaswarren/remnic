@@ -82,16 +82,36 @@ interface PreferenceSectionBuildOptions extends SectionBuildOptions {
   profileStorages: StorageManager[];
 }
 
+/**
+ * Consolidated preferences for these stores, or null when the section is off.
+ * Shared with the startup warm-up so both use the same cache key.
+ */
+export async function loadIrcPreferences(
+  deps: Pick<RecallInternalDeps, "config" | "isRecallSectionEnabled">,
+  storages: PreferenceStorage[],
+): Promise<ConsolidatedPreference[] | null> {
+  const { config } = deps;
+  if (
+    !resolveConsolidationCapabilities(config).irc ||
+    !deps.isRecallSectionEnabled("preferences", true)
+  ) {
+    return null;
+  }
+  return readConsolidatedPreferences(storages, {
+    maxPreferences: config.ircMaxPreferences,
+    includeCorrections: config.ircIncludeCorrections,
+    minConfidence: config.ircMinConfidence,
+  });
+}
+
 export async function buildIrcPreferencesRecallSection(
   options: PreferenceSectionBuildOptions,
 ): Promise<string | null> {
   const { deps, record, retrievalQuery, profileStorages, deadlineMs } = options;
   const t0 = Date.now();
   const config = deps.config;
-  if (
-    !resolveConsolidationCapabilities(config).irc ||
-    !deps.isRecallSectionEnabled("preferences", true)
-  ) {
+  let preferences = await loadIrcPreferences(deps, profileStorages);
+  if (preferences === null) {
     record({
       section: "preferences",
       priority: "enrichment",
@@ -103,11 +123,6 @@ export async function buildIrcPreferencesRecallSection(
     });
     return null;
   }
-  let preferences = await readConsolidatedPreferences(profileStorages, {
-    maxPreferences: config.ircMaxPreferences,
-    includeCorrections: config.ircIncludeCorrections,
-    minConfidence: config.ircMinConfidence,
-  });
   if (resolveConversationContextCapabilities(config).cmcBehaviorLearning) {
     preferences = await augmentWithCausalPreferences(preferences, {
       memoryDir: config.memoryDir,
