@@ -1390,6 +1390,41 @@ test("claims that never finish do not starve live sessions, and the largest live
   assert.deepEqual(order, ["claim-01", "live-large", "claim-02", "live-small"]);
 });
 
+test("a live session that becomes pending while every slot is busy gets the next turn", async () => {
+  const claimKeys = Array.from({ length: 16 }, (_, index) => `claim-${String(index + 1).padStart(2, "0")}`);
+  const state: StubState = {
+    counts: new Map(),
+    claimed: new Set(claimKeys),
+    claimTurns: new Map(claimKeys.map((key) => [key, 5])),
+    claimedThisRun: new Set(),
+    outcomes: [],
+    drained: [],
+  };
+  const order: string[] = [];
+  const firstDrain = Promise.withResolvers<void>();
+  const deps: BacklogSchedulerDeps = {
+    ...makeDeps(state, new ExtractionQueueCoordinator(1)),
+    drainKey: async (key) => {
+      order.push(key);
+      if (order.length === 1) await firstDrain.promise;
+      return emptyOutcome(key, { status: "deferred", turnsRemaining: 5, reason: "extraction_dead_letter" });
+    },
+  };
+  const scheduler = new BacklogScheduler(deps, { pollMs: 3_600_000 });
+  scheduler.start();
+  try {
+    await scheduler.tickForTest();
+    state.counts.set("live-new", { turns: 4, retainedTurns: 0 });
+    await scheduler.tickForTest();
+    firstDrain.resolve();
+    await scheduler.settleForTest();
+    assert.deepEqual(order.slice(0, 2), ["claim-01", "live-new"]);
+  } finally {
+    firstDrain.resolve();
+    await scheduler.stop();
+  }
+});
+
 // ── Provider-breaker churn guard ────────────────────────────────────────────
 //
 // While the shared provider breaker is OPEN inside its cooldown, a full

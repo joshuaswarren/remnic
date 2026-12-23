@@ -251,15 +251,17 @@ export class BacklogScheduler {
 
   private async tick(): Promise<void> {
     if (this.ticking || this.stopped) return;
-    // No free slot or no provider: discovery could submit nothing, so its I/O would be waste.
-    if (this.submissionBlocked()) return;
+    // No slots or no provider: discovery could submit nothing, so its I/O would be waste.
+    if (this.submissionLimit() === 0 || this.breakerOpen()) return;
     this.ticking = true;
     try {
       // A discovery failure (EACCES/EIO on the claims dir) must not reject
       // into a detached timer callback: it would be an unhandled rejection
       // that terminates the server. Log, skip this pass, retry next poll.
       try {
-        await this.discoverCandidates();
+        // Busy slots refill from the lists when a drain settles, so new live sessions must reach them now.
+        if (this.submissionBlocked()) await this.refreshLive();
+        else await this.discoverCandidates();
       } catch (err) {
         log.warn(
           `backlog drain: discovery failed; retrying next poll: ${err instanceof Error ? err.message : String(err)}`
@@ -290,6 +292,10 @@ export class BacklogScheduler {
       this.claimCursor = page.nextCursor;
       this.claimPage = page.entries.map((listed) => listed.key);
     }
+    await this.refreshLive();
+  }
+
+  private async refreshLive(): Promise<void> {
     const turnCap = this.deps.maxTurnsPerSession?.() ?? Number.POSITIVE_INFINITY;
     const capped: string[] = [];
     const live: { key: string; held: number }[] = [];
@@ -331,7 +337,10 @@ export class BacklogScheduler {
    * the breaker's half-open probe runs as usual.
    */
   private submissionBlocked(): boolean {
-    if (this.stopped || this.inFlight.size >= this.submissionLimit()) return true;
+    return this.stopped || this.inFlight.size >= this.submissionLimit() || this.breakerOpen();
+  }
+
+  private breakerOpen(): boolean {
     const breaker = this.deps.breakerSnapshot?.();
     return breaker !== undefined && breaker.state === "open" && this.now() < breaker.openUntilMs;
   }

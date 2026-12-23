@@ -76,9 +76,14 @@ function sessionTurns(key: string, stuck: boolean): BufferTurn[] {
   });
 }
 
+/** Batches the model finished, without the unparseable ones. A call still running at the end does not count. */
+const good: BufferTurn[][] = [];
+let failedCalls = 0;
+
 async function modelReply(turns: BufferTurn[]): Promise<ExtractionResult> {
   await sleep(MODEL_CALL_MS);
   if (turns.some((turn) => turn.content.startsWith(STUCK_MARK))) {
+    failedCalls += 1;
     return {
       facts: [],
       entities: [],
@@ -88,6 +93,7 @@ async function modelReply(turns: BufferTurn[]): Promise<ExtractionResult> {
       extractionFailureClass: "local_llm_parse_rejected",
     };
   }
+  good.push(turns);
   return singleFactResult(`fact from ${turns[0]?.content.slice(0, 60) ?? "nothing"}`);
 }
 
@@ -106,7 +112,7 @@ try {
       localLlmModel: "bench-model",
     })
   );
-  const calls = stubExtraction(orchestrator, modelReply);
+  stubExtraction(orchestrator, modelReply);
 
   // Claims are listed by file name, so the first names are the first page.
   const claimKeys = Array.from({ length: CLAIMS }, (_, index) => `claimed-${index}`).sort((left, right) =>
@@ -143,7 +149,6 @@ try {
   scheduler.start();
   await sleep(seconds * 1_000);
   const elapsed = (performance.now() - startedMs) / 1_000;
-  const good = calls.filter((turns) => !turns.some((turn) => turn.content.startsWith(STUCK_MARK)));
   const extracted = new Set(good.flat().map((turn) => `${turn.sessionKey} ${turn.timestamp}`));
   const sessions = new Set(good.flat().map((turn) => turn.sessionKey));
   await scheduler.stop();
@@ -157,8 +162,8 @@ try {
       turnsPerSecond: Number((extracted.size / elapsed).toFixed(2)),
       sessionsReached: sessions.size,
       liveSessionsReached: liveKeys.filter((key) => sessions.has(key)).length,
-      modelCalls: calls.length,
-      failedCalls: calls.length - good.length,
+      modelCalls: good.length + failedCalls,
+      failedCalls,
     })
   );
 } finally {

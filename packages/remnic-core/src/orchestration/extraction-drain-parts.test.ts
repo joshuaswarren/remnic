@@ -50,6 +50,8 @@ interface DrainOptions {
   saveCopies?: { reason: string; contents: string }[];
   /** Drain like a claim: failed chunks are kept, and the pass goes on behind them. */
   stuckChunks?: StuckChunkPolicy;
+  /** Hold the turns as deferred retention, as a claim can. */
+  retained?: boolean;
 }
 
 /** A real buffer on real storage, drained with a stub runExtraction that
@@ -65,7 +67,8 @@ async function withDrain(opts: DrainOptions): Promise<{
     new StorageManager(root),
   );
   try {
-    for (const entry of opts.turns) await buffer.addTurn("s1", entry);
+    if (opts.retained === true) await buffer.retainDeferredTurns("s1", opts.turns, opts.turns.length);
+    else for (const entry of opts.turns) await buffer.addTurn("s1", entry);
     await buffer.flushPendingSave();
     const drain = new ExtractionDrain({
       config: {
@@ -85,6 +88,8 @@ async function withDrain(opts: DrainOptions): Promise<{
             turns,
             options?.clearMatchingTurns === true ? { allowNonPrefix: true } : undefined,
           );
+          // The run layer replaces retention after a run with no deferred fact.
+          await buffer.retainDeferredTurns("s1", [], 0, options?.retentionWindow ?? turns);
         }
         return result;
       },
@@ -296,7 +301,7 @@ test("output_truncated never counts toward chunk drops: the run layer already lo
 
 // ── Claim drains step past a chunk that cannot be extracted ─────────────────
 
-const STUCK_POLICY: StuckChunkPolicy = { maxFailuresInRow: 3, sliceMs: 60_000, now: () => 0 };
+const STUCK_POLICY: StuckChunkPolicy = { maxFailuresInRow: 3, sliceEndMs: 60_000, finishedParts: new Set(), now: () => 0 };
 const DEAD_LETTER: ExtractionRunResult = {
   status: "skipped",
   reason: "extraction_dead_letter",
@@ -348,9 +353,56 @@ test("a claim pass ends at a chunk boundary when its time slice is over", async 
   const { calls, buffer } = await withDrain({
     turns,
     results: [],
-    // The clock moves 20 s per reading: one at the start, one before each later chunk.
-    stuckChunks: { maxFailuresInRow: 3, sliceMs: 40_000, now: () => (nowMs += 20_000) },
+    // The clock moves 20 s per reading: one before each later chunk.
+    stuckChunks: { maxFailuresInRow: 3, sliceEndMs: 40_000, finishedParts: new Set(), now: () => (nowMs += 20_000) },
   });
   assert.equal(calls.length, 2);
   assert.deepEqual(buffer.getTurns("s1").map((seen) => seen.content), turns.slice(2).map((seen) => seen.content));
+});
+
+test("retained turns of a skipped chunk survive the chunks that drain behind it", async () => {
+  const turns = oneChunkTurns(3);
+  const { calls, buffer } = await withDrain({
+    turns,
+    results: [FAILED, DONE, DONE],
+    retained: true,
+    stuckChunks: { ...STUCK_POLICY, finishedParts: new Set() },
+  });
+  assert.equal(calls.length, 3);
+  assert.deepEqual(
+    buffer.getRetainedDeferredTurns("s1").map((seen) => seen.content),
+    [turns[0]!.content],
+    "only the turn that was not extracted is left",
+  );
+});
+
+/** Six parts, one per chunk. */
+const SIX_PARTS = makeTurn(Array.from({ length: 6 }, (_, index) => `${index}${"x".repeat(57)}.`).join(" "));
+
+test("a split turn that outlasts the time slice goes on with its open parts", async () => {
+  let nowMs = 0;
+  const { calls, buffer } = await withDrain({
+    turns: [SIX_PARTS],
+    results: [],
+    budgetChars: 80,
+    runs: 3,
+    // Each pass is over after its first chunk or later: the clock is always past the end.
+    stuckChunks: { maxFailuresInRow: 3, sliceEndMs: 0, finishedParts: new Set(), now: () => (nowMs += 1) },
+  });
+  assert.deepEqual(calls.flat().map((part) => part.extractionPartOf?.part), [1, 2, 3], "no part is extracted twice");
+  assert.deepEqual(buffer.getTurns("s1").map((seen) => seen.content), [SIX_PARTS.content], "the turn stays until all parts are done");
+});
+
+test("a pass retries only the failed part, and the turn clears when that part drains", async () => {
+  const finishedParts = new Set<string>();
+  const { calls, buffer } = await withDrain({
+    turns: [SIX_PARTS],
+    results: [DONE, FAILED, DONE, DONE, DONE, DONE, DONE],
+    budgetChars: 80,
+    runs: 2,
+    stuckChunks: { ...STUCK_POLICY, finishedParts },
+  });
+  assert.deepEqual(calls.flat().map((part) => part.extractionPartOf?.part), [1, 2, 3, 4, 5, 6, 2]);
+  assert.deepEqual(buffer.getTurns("s1"), []);
+  assert.equal(finishedParts.size, 0, "a cleared turn leaves no record");
 });
