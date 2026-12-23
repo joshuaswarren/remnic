@@ -9,6 +9,7 @@ import {
   type GraphConfig,
   type GraphEdge,
   GraphIndex,
+  applyPageRankRefinement,
   graphFilePath,
   readEdges,
   reconstructActivationPath,
@@ -489,6 +490,26 @@ test("#1904: onMemoryWritten reloads when an equal-length atomic rewrite changed
   }
 });
 
+test("PageRank stops partway through a hub's links once its deadline passes", (t) => {
+  let linksRead = 0;
+  const links = Array.from({ length: 5_000 }, (_, i) =>
+    Object.defineProperty(makeEdge("hub", `s${i}`), "to", {
+      get: () => {
+        linksRead += 1;
+        return `s${i}`;
+      },
+    }),
+  );
+  const scores = new Map([["hub", 1], ...links.map((_, i): [string, number] => [`s${i}`, 0.5])]);
+  const before = new Map(scores);
+  // The first check is in time and every later one is not.
+  let checks = 0;
+  t.mock.method(Date, "now", () => (checks += 1));
+  applyPageRankRefinement(scores, new Map([["hub", links]]), { iterations: 1, floor: 0, damping: 0.85, deadlineAtMs: 2 });
+  assert.ok(linksRead <= 2 * 1_024, `${linksRead} endpoint reads after the deadline`);
+  assert.deepEqual(scores, before);
+});
+
 // ---------------------------------------------------------------------------
 // Past the edge-cache TTL the graph files are checked, not read again.
 // ---------------------------------------------------------------------------
@@ -557,6 +578,10 @@ test("past the TTL, a graph file whose first read failed is read again", async (
 });
 
 test("a write past the TTL extends the warm graph instead of dropping it", async (t) => {
+  if (process.platform === "win32" || process.getuid?.() === 0) {
+    t.skip("file modes do not stop this user from reading");
+    return;
+  }
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-graph-ttl-write-"));
   try {
     await writeGraphEdges(memoryDir, [makeEdge("seed", "old-sibling")]);
@@ -565,6 +590,8 @@ test("a write past the TTL extends the warm graph instead of dropping it", async
     const later = Date.now() + PAST_EDGE_CACHE_TTL_MS;
     t.mock.method(Date, "now", () => later);
     await graph.onMemoryWritten({ ...onWriteOpts, memoryPath: "facts/new.md", entitySiblings: ["seed"] });
+    // A dropped graph would have to be read again, and now it cannot be.
+    await chmod(graphFilePath(memoryDir, "entity"), 0o000);
     const activated = await graph.spreadingActivation(["facts/new.md"]);
     assert.deepEqual(activated.map((candidate) => candidate.path).sort(), ["old-sibling", "seed"]);
   } finally {

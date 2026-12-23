@@ -429,6 +429,8 @@ export class GraphRecallCoordinator {
       if (!scoringEnabled) {
         let eligibleCount = 0;
         for (const [index, candidate] of candidates.entries()) {
+          // Past the deadline, a read-ahead that failed must not discard the candidates already kept.
+          if (deadlineExpired()) break;
           if (seedSet.has(candidate.path)) continue;
           const window = Math.min(GRAPH_NODE_READ_AHEAD, perNamespaceExpandedCap - eligibleCount);
           readAhead(candidates.slice(index, index + window), false);

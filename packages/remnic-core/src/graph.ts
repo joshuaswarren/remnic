@@ -1105,7 +1105,8 @@ export function applyPageRankRefinement(
     if (deadlineExpired()) return;
     const flows: Array<{ neighbor: string; share: number }> = [];
     let total = 0;
-    for (const edge of adj.get(node) ?? []) {
+    for (const [index, edge] of (adj.get(node) ?? []).entries()) {
+      if ((index & 1023) === 1023 && deadlineExpired()) return;
       const confidence = readEdgeConfidence(edge);
       const neighbor = edge.to === node ? edge.from : edge.to;
       if (confidence < floor || !scores.has(neighbor)) continue;
@@ -1137,7 +1138,8 @@ export function applyPageRankRefinement(
         next.set(node, (next.get(node) ?? 0) + safeDamping * score);
         continue;
       }
-      for (const { neighbor, share } of flows) {
+      for (const [index, { neighbor, share }] of flows.entries()) {
+        if ((index & 1023) === 1023 && deadlineExpired()) return;
         next.set(neighbor, (next.get(neighbor) ?? 0) + safeDamping * score * share);
       }
     }

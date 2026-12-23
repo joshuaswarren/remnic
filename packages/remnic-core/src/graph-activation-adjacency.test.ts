@@ -108,13 +108,36 @@ test("a graph too large for one deadline is finished by later calls", () => {
       return checks > 1;
     });
   };
-  // Each call gets through 1,024 edges before its deadline, so no single call can finish.
-  for (let call = 1; call <= 5; call += 1) assert.equal(callWithRoomForOneSlice(), null, `call ${call}`);
-  // Nothing is left to fold in, so the same short deadline is now enough.
-  const adj = callWithRoomForOneSlice();
-  assert.ok(adj, "the sixth call finishes the graph");
+  // Each call gets through 1,024 edges or nodes before its deadline, so no single call can finish.
+  let adj = callWithRoomForOneSlice();
+  assert.equal(adj, null);
+  for (let call = 2; call <= 12 && !adj; call += 1) adj = callWithRoomForOneSlice();
+  assert.ok(adj, "twelve short calls finish the graph");
   // Compared as text: a failed deepEqual spends minutes printing 5,000 nodes.
   assert.ok(JSON.stringify(byNode(adj)) === JSON.stringify(byNode(referenceAdjacency(edges, 0))));
+});
+
+test("a hub's build cost follows its links, not their square", () => {
+  const spokes = Array.from({ length: 4_000 }, (_, i) => `s${i}.md`);
+  const mirrored = [
+    ...spokes.map((spoke) => ({ ...edge("hub.md", spoke), confidence: 0.5 })),
+    // Each stronger mirror replaces a row somewhere in the hub's list.
+    ...spokes.map((spoke) => edge(spoke, "hub.md")),
+    ...spokes.map((spoke): GraphEdge => ({ ...edge("hub.md", spoke), type: "causal" })),
+  ];
+  let endpointReads = 0;
+  const counted = mirrored.map((row) =>
+    Object.defineProperty({ ...row }, "to", {
+      enumerable: true,
+      get: () => {
+        endpointReads += 1;
+        return row.to;
+      },
+    }),
+  );
+  const adj = buildActivationAdjacency(counted, 0, () => false);
+  assert.equal(adj?.get("hub.md")?.length, 8_000);
+  assert.ok(endpointReads < mirrored.length * 10, `${endpointReads} endpoint reads for ${mirrored.length} rows`);
 });
 
 test("an unchanged edge list is not walked again", () => {

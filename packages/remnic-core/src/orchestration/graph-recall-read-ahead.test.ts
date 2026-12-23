@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -18,8 +18,10 @@ async function makeExpansion(
   t: TestContext,
   graphPathScoring: boolean,
   onRead: (rank: number) => Promise<void>,
+  onUse: (rank: number) => void = () => undefined,
 ) {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-graph-read-ahead-"));
+  // Node reads refuse a root reached through a symlink, which some temp directories are.
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "remnic-graph-read-ahead-")));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const storage = new StorageManager(dir);
   await storage.ensureDirectories();
@@ -31,8 +33,17 @@ async function makeExpansion(
   const relative = (file: string) => path.relative(dir, file).split(path.sep).join("/");
   const readMemoryByPath = storage.readMemoryByPath.bind(storage);
   storage.readMemoryByPath = async (file: string): Promise<MemoryFile | null> => {
-    await onRead(candidatePaths.indexOf(file));
-    return readMemoryByPath(file);
+    const rank = candidatePaths.indexOf(file);
+    await onRead(rank);
+    const memory = await readMemoryByPath(file);
+    if (!memory) return null;
+    const { content } = memory;
+    return Object.defineProperty(memory, "content", {
+      get: () => {
+        onUse(rank);
+        return content;
+      },
+    });
   };
   const config = parseConfig({
     memoryDir: dir,
@@ -63,8 +74,9 @@ async function makeExpansion(
   });
   return {
     candidatePaths,
-    expand: () =>
+    expand: (deadlineAtMs?: number) =>
       coordinator.expandResultsViaGraph({
+        deadlineAtMs,
         memoryResults: [{ docid: "seed", path: seedPath, snippet: "seed", score: 0.5, namespace: "default" }],
         recallNamespaces: ["default"],
         recallResultLimit: 5,
@@ -105,6 +117,26 @@ test("when several reads fail, the best-ranked failure is reported and the rest 
   await assert.rejects(expand(), /disk error at rank 3/);
   await delay(20);
   assert.equal(unhandled, 0);
+});
+
+test("a read-ahead that failed does not cost the candidates kept before the deadline", async (t) => {
+  let now = Date.now();
+  const deadlineAtMs = now + 60_000;
+  const { candidatePaths, expand } = await makeExpansion(
+    t,
+    false,
+    async (rank) => {
+      if (rank === 1) throw new Error("disk error at rank 1");
+      await delay(10);
+    },
+    // Time runs out while rank 0 is being kept, after its own deadline check.
+    () => {
+      now = deadlineAtMs;
+    },
+  );
+  t.mock.method(Date, "now", () => now);
+  const { expandedPaths } = await expand(deadlineAtMs);
+  assert.deepEqual(expandedPaths.map((entry) => entry.path), [candidatePaths[0]]);
 });
 
 test("path scoring reads its candidates ahead too", async (t) => {

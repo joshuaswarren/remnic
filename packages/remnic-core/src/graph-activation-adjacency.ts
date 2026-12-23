@@ -1,12 +1,20 @@
 import { readEdgeConfidence } from "./graph-edge-reinforcement.js";
 import type { GraphEdge } from "./graph.js";
 
+/** A node's undirected links. `peerAt[i]` is where the other half of `rows[i]` sits in the far node's rows. */
+interface LinkList {
+  rows: GraphEdge[];
+  peerAt: number[];
+}
+
 interface AdjacencyState {
   adj: Map<string, GraphEdge[]>;
-  /** Causal edges at the head of each node's list; undirected links follow them. */
-  causalCounts: Map<string, number>;
-  /** Edges of the list already folded into `adj`. */
+  /** Edges of the list already folded into the maps below. */
   processed: number;
+  causal: Map<string, GraphEdge[]>;
+  undirected: Map<string, LinkList>;
+  /** Nodes whose list in `adj` is missing folded edges. */
+  stale: Set<string>;
 }
 
 /**
@@ -18,34 +26,38 @@ const adjacencyByEdges = new WeakMap<readonly GraphEdge[], Map<number, Adjacency
 
 const strengthOf = (edge: GraphEdge): number => edge.weight * readEdgeConfidence(edge);
 
-/** Add an undirected link, or let it replace a weaker row of the same link in place. */
-function foldUndirected(adj: Map<string, GraphEdge[]>, edge: GraphEdge): void {
-  const reversed = { ...edge, from: edge.to, to: edge.from };
-  const fromList = adj.get(edge.from);
-  const toList = adj.get(edge.to);
-  const isSameLink = (kept: GraphEdge, oriented: GraphEdge): boolean =>
-    kept.to === oriented.to && kept.type === oriented.type && kept.label === oriented.label;
-
-  if (fromList && toList) {
-    // Both ends hold the link, so search the shorter list: one end is often a hub.
-    const [shorter, oriented] = fromList.length <= toList.length ? [fromList, edge] : [toList, reversed];
-    const kept = shorter.find((candidate) => isSameLink(candidate, oriented));
-    if (kept) {
-      if (strengthOf(edge) <= strengthOf(kept)) return;
-      for (const [list, replacement] of [[fromList, edge], [toList, reversed]] as const) {
-        for (let i = 0; i < list.length; i += 1) {
-          if (isSameLink(list[i], replacement)) list[i] = replacement;
-        }
-      }
-      return;
-    }
+function linksOf(undirected: Map<string, LinkList>, node: string): LinkList {
+  let links = undirected.get(node);
+  if (!links) {
+    links = { rows: [], peerAt: [] };
+    undirected.set(node, links);
   }
-  if (fromList) fromList.push(edge);
-  else adj.set(edge.from, [edge]);
-  // Look the far end up again: a self-link has just created its list.
-  const farList = adj.get(edge.to);
-  if (farList) farList.push(reversed);
-  else adj.set(edge.to, [reversed]);
+  return links;
+}
+
+/** Add an undirected link, or let a stronger row of a known link take its place at both ends. */
+function foldUndirected({ undirected, stale }: AdjacencyState, edge: GraphEdge): void {
+  const reversed = { ...edge, from: edge.to, to: edge.from };
+  const near = linksOf(undirected, edge.from);
+  const far = linksOf(undirected, edge.to);
+  // Both ends hold the link, so search the shorter list: one end is often a hub.
+  const [searched, row, other, otherRow] =
+    near.rows.length <= far.rows.length ? [near, edge, far, reversed] : [far, reversed, near, edge];
+  const at = searched.rows.findIndex(
+    (kept) => kept.to === row.to && kept.type === row.type && kept.label === row.label,
+  );
+  if (at === -1) {
+    const nearAt = near.rows.push(edge) - 1;
+    const farAt = far.rows.push(reversed) - 1;
+    near.peerAt[nearAt] = farAt;
+    far.peerAt[farAt] = nearAt;
+  } else if (strengthOf(row) > strengthOf(searched.rows[at])) {
+    searched.rows[at] = row;
+    other.rows[searched.peerAt[at]] = otherRow;
+  } else {
+    return;
+  }
+  stale.add(edge.from).add(edge.to);
 }
 
 /**
@@ -75,24 +87,33 @@ export function buildActivationAdjacency(
   }
   let state = byFloor.get(floor);
   if (!state) {
-    state = { adj: new Map(), causalCounts: new Map(), processed: 0 };
+    state = { adj: new Map(), processed: 0, causal: new Map(), undirected: new Map(), stale: new Set() };
     byFloor.set(floor, state);
   }
-  const { adj, causalCounts } = state;
+  const { adj, causal, undirected, stale } = state;
   for (let checked = 0; state.processed < allEdges.length; checked += 1) {
     if ((checked & 1023) === 0 && deadlineExpired()) return null;
     const edge = allEdges[state.processed];
     state.processed += 1;
     if (readEdgeConfidence(edge) < floor) continue;
     if (edge.type !== "causal") {
-      foldUndirected(adj, edge);
+      foldUndirected(state, edge);
       continue;
     }
-    const causalCount = causalCounts.get(edge.from) ?? 0;
-    const list = adj.get(edge.from);
-    if (list) list.splice(causalCount, 0, edge);
-    else adj.set(edge.from, [edge]);
-    causalCounts.set(edge.from, causalCount + 1);
+    const list = causal.get(edge.from);
+    if (list) list.push(edge);
+    else causal.set(edge.from, [edge]);
+    stale.add(edge.from);
   }
-  return deadlineExpired() ? null : adj;
+  let listed = 0;
+  for (const node of stale) {
+    if ((listed & 1023) === 0 && deadlineExpired()) return null;
+    listed += 1;
+    const causalEdges = causal.get(node);
+    const links = undirected.get(node)?.rows ?? [];
+    // Causal edges come first. A node without any shares its link list instead of copying it.
+    adj.set(node, causalEdges ? [...causalEdges, ...links] : links);
+    stale.delete(node);
+  }
+  return adj;
 }
