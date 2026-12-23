@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  CORPUS_LANGUAGE_RESAMPLE_MS,
   corpusDominantLanguage,
   detectLanguageHint,
   dominantCorpusLanguage,
@@ -128,8 +129,9 @@ test("stale version answers from cache while one background refresh runs", async
   storage.readGate = gate;
   const readsBeforeStaleCalls = storage.readStarts;
 
-  const staleCall = dominantCorpusLanguage(storage);
-  const secondCall = dominantCorpusLanguage(storage);
+  const later = Date.now() + CORPUS_LANGUAGE_RESAMPLE_MS;
+  const staleCall = dominantCorpusLanguage(storage, later);
+  const secondCall = dominantCorpusLanguage(storage, later);
   const gateReleased = gate.promise.then(() => "gate");
   const winner = await Promise.race([
     Promise.all([staleCall, secondCall]).then(() => "calls"),
@@ -148,6 +150,32 @@ test("stale version answers from cache while one background refresh runs", async
   await flushMicrotasks();
 });
 
+test("writes do not re-sample a known corpus language until the interval passes", async () => {
+  const storage = stubStorage({ dir: "/cl-test-interval", version: "v1", corpus: LATN_CORPUS });
+  const start = 1_000_000;
+  await dominantCorpusLanguage(storage, start);
+  await flushMicrotasks();
+  for (let write = 2; write < 10; write += 1) {
+    storage.version = `v${write}`;
+    assert.equal(await dominantCorpusLanguage(storage, start + CORPUS_LANGUAGE_RESAMPLE_MS - 1), "latn");
+  }
+  assert.equal(storage.readStarts, 1, "eight writes inside the interval start no new sample");
+  await dominantCorpusLanguage(storage, start + CORPUS_LANGUAGE_RESAMPLE_MS);
+  assert.equal(storage.readStarts, 2, "the first call after the interval samples again");
+});
+
+test("a corpus with no known language is sampled again after any write", async () => {
+  let corpus: MemoryFile[] = [];
+  const storage = stubStorage({ dir: "/cl-test-unknown", version: "v1", corpus: () => corpus });
+  await dominantCorpusLanguage(storage, 0);
+  await flushMicrotasks();
+  corpus = LATN_CORPUS();
+  storage.version = "v2";
+  assert.equal(await dominantCorpusLanguage(storage, 1), undefined);
+  await flushMicrotasks();
+  assert.equal(await dominantCorpusLanguage(storage, 2), "latn");
+});
+
 test("a failed background refresh clears the single-flight slot", async () => {
   const storage = stubStorage({ dir: "/cl-test-reject", version: "v1", corpus: LATN_CORPUS });
   await dominantCorpusLanguage(storage);
@@ -162,11 +190,12 @@ test("a failed background refresh clears the single-flight slot", async () => {
   };
 
   // Stale answer is served even though the refresh will fail.
-  assert.equal(await dominantCorpusLanguage(storage), "latn");
+  const later = Date.now() + CORPUS_LANGUAGE_RESAMPLE_MS;
+  assert.equal(await dominantCorpusLanguage(storage, later), "latn");
   await flushMicrotasks();
 
   // The rejected refresh must not wedge the slot: a later call refreshes again.
-  assert.equal(await dominantCorpusLanguage(storage), "latn");
+  assert.equal(await dominantCorpusLanguage(storage, later), "latn");
   await flushMicrotasks();
   assert.equal(reads, 2, "second stale call starts a fresh refresh after the failure");
 });
