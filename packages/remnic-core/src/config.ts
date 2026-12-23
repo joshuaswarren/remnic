@@ -1811,7 +1811,7 @@ export function parseConfig(
         : 3,
     rerankEnabled: cfg.rerankEnabled === true,
     rerankProvider:
-      cfg.rerankProvider === "cloud" ? "cloud" : "local",
+      cfg.rerankProvider === "cloud" || cfg.rerankProvider === "lexical" ? cfg.rerankProvider : "local",
     rerankMaxCandidates:
       typeof cfg.rerankMaxCandidates === "number" ? cfg.rerankMaxCandidates : 20,
     rerankTimeoutMs:

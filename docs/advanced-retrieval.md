@@ -21,7 +21,7 @@ Behavior:
 
 Config:
 - `rerankEnabled` (default `false`)
-- `rerankProvider` (default `"local"`)
+- `rerankProvider` (default `"local"`): `"local"`, `"cloud"` or `"lexical"`
 - `rerankMaxCandidates` (default `20`)
 - `rerankTimeoutMs` (default `8000`)
 - `rerankCacheEnabled` (default `true`)
@@ -31,10 +31,33 @@ Config:
 - `rerankCloudApiKeyEnv` (default unset) — env var NAME holding the bearer token
 
 Behavior:
-- Sends up to `rerankMaxCandidates` candidates (ID + snippet) to a short ranking prompt.
+- Sends up to 8 candidates (a number and the first 64 characters of each snippet) to a short ranking prompt.
 - **Fail-open**: on timeout/error, keeps the original ordering.
 - Recommended: `rerankProvider: "local"` so this never forces cloud calls.
 - `rerankProvider: "cloud"` sends the whole candidate batch in one `POST` to `rerankCloudUrl`, which must serve a Jina/Cohere-compatible `/v1/rerank` cross-encoder API (`{model?, query, documents, top_n}` → `{results: [{index, relevance_score}]}`). Native TEI speaks a different dialect (`{query, texts}` → `[{index, score}]`), so a native TEI endpoint needs a compatibility adapter in front that translates to the `{documents}`/`relevance_score` shape. The request timeout is capped at `min(rerankTimeoutMs, 2500)`; a non-2xx response, network error, or malformed payload is a debug-logged fail-open that keeps the pre-rerank order.
+
+#### In-process re-ranking (`rerankProvider: "lexical"`)
+
+Reorders the candidates by how much of the query each snippet covers, blended with the order
+retrieval gave. No model and no network call, so it cannot stall a recall: about 1 ms for 20
+candidates. `rerankTimeoutMs` and the rerank cache do not apply.
+
+Measured on LoCoMo's labelled evidence turns, conversations 6-10 (the ranker's weight was tuned on
+1-5), with the same 20 candidates before and after:
+
+| Candidates from | Questions | Right memory first | Recall@5 |
+|---|---|---|---|
+| FTS5 (BM25) | 776 | 27.3% -> 33.1% | 46.3% -> 48.2% |
+| FTS5 and vectors, fused | 775 | 30.1% -> 34.8% | 48.6% -> 51.8% |
+
+- It is better on average, not on every question: on the fused pool it corrected the first result 73
+  times and broke it 36 times.
+- It matches words, with English inflections folded. A paraphrase that shares no word with the query
+  gets no lift, and other languages get exact word matches only.
+- Against `"local"` with Qwen3-1.7B, on 78 of the held-out questions: both put the right memory first
+  for 44.9% (41.0% without re-ranking). The model needed seconds per recall on a CPU.
+- Reproduce the FTS5 row with `packages/remnic-core/scripts/bench-lexical-rerank.ts`. The fused row used
+  bge-small-en-v1.5 vectors and reciprocal rank fusion.
 
 ### Embedding-fallback ANN index (opt-in)
 

@@ -33,7 +33,7 @@ test("rerankLocalOrNoop tags rerank requests as recall-critical", async () => {
       async chatCompletion(messages, options) {
         calls.push({ messages, options });
         return {
-          content: JSON.stringify({ order: ["a", "b"] }),
+          content: JSON.stringify({ order: [1, 2] }),
         };
       },
     },
@@ -68,7 +68,7 @@ test("rerankLocalOrNoop caps payload at eight snippets and sixty-four chars", as
     local: {
       async chatCompletion(messages) {
         calls.push({ messages });
-        return { content: JSON.stringify({ order: candidates.slice(0, 8).map((c) => c.id) }) };
+        return { content: JSON.stringify({ order: candidates.slice(0, 8).map((_, i) => i + 1) }) };
       },
     },
     enabled: true,
@@ -80,8 +80,8 @@ test("rerankLocalOrNoop caps payload at eight snippets and sixty-four chars", as
   const user = JSON.parse(calls[0]?.messages[1]?.content ?? "{}");
   assert.equal(user.c.length, RERANK_LLM_MAX_CANDIDATES);
   assert.deepEqual(
-    user.c.map((row: [string, string]) => row[0]),
-    candidates.slice(0, RERANK_LLM_MAX_CANDIDATES).map((c) => c.id),
+    user.c.map((row: [number, string]) => row[0]),
+    candidates.slice(0, RERANK_LLM_MAX_CANDIDATES).map((_, i) => i + 1),
   );
   const normalized = longSnippet.replace(/\s+/g, " ").trim();
   assert.equal(user.c[0][1], normalized.slice(0, RERANK_LLM_SNIPPET_CHARS));
@@ -185,7 +185,7 @@ test("rerankLocalOrNoop caps timeout at 2500ms for fail-open", async () => {
     local: {
       async chatCompletion(_messages, options) {
         calls.push({ options });
-        return { content: JSON.stringify({ order: ["a", "b"] }) };
+        return { content: JSON.stringify({ order: [1, 2] }) };
       },
     },
     enabled: true,
@@ -210,7 +210,7 @@ test("rerankLocalOrNoop cache is isolated from caller mutations", async () => {
       async chatCompletion() {
         calls += 1;
         return {
-          content: JSON.stringify({ order: ["a", "b"] }),
+          content: JSON.stringify({ order: [1, 2] }),
         };
       },
     },
@@ -243,8 +243,8 @@ test("rerankLocalOrNoop cache keys distinguish candidate IDs containing commas",
         return {
           content:
             calls === 1
-              ? JSON.stringify({ order: ["c", "a,b"] })
-              : JSON.stringify({ order: ["b,c", "a"] }),
+              ? JSON.stringify({ order: [2, 1] })
+              : JSON.stringify({ order: [2, 1] }),
         };
       },
     },
@@ -274,4 +274,30 @@ test("rerankLocalOrNoop cache keys distinguish candidate IDs containing commas",
   });
   assert.deepEqual(second, ["b,c", "a"]);
   assert.equal(calls, 2);
+});
+
+test("rerankLocalOrNoop applies the model's order when ids are long paths", async () => {
+  // A 1.7B model shortened "|facts/D1-8.md" to "D1-8" when it was sent the ids. Nothing
+  // matched, and the ranking was dropped. The model now sees and returns numbers only.
+  const candidates = ["one", "two", "three"].map((snippet) => ({ id: `ns|facts/2026-12-23/${snippet}.md`, snippet }));
+  for (const order of [[3, 1, 2], ["3", "1", "2"]]) {
+    let prompt = "";
+    const ranked = await rerankLocalOrNoop({
+      query: "which one",
+      candidates,
+      local: {
+        async chatCompletion(messages) {
+          prompt = messages.map((m) => m.content).join("\n");
+          return { content: JSON.stringify({ order }) };
+        },
+      },
+      enabled: true,
+      timeoutMs: 1000,
+      maxCandidates: 8,
+      cacheEnabled: false,
+      cacheTtlMs: 0,
+    });
+    assert.deepEqual(ranked, [candidates[2]!.id, candidates[0]!.id, candidates[1]!.id]);
+    assert.doesNotMatch(prompt, /facts\//);
+  }
 });

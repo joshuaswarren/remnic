@@ -51,9 +51,8 @@ function tryParseOrderPayload(raw: string): RerankOrderPayload | null {
   if (!Array.isArray(orderField)) return null;
   const order: string[] = [];
   for (const entry of orderField) {
-    if (entry === null || entry === undefined) continue;
-    if (!Object.is(entry, String(entry))) continue;
-    order.push(String(entry));
+    // Models return the numeric labels of the prompt as numbers as often as strings.
+    if (Object.is(entry, String(entry)) || Object.is(entry, Number(entry))) order.push(String(entry));
   }
   if (order.length === 0) return null;
   return { order };
@@ -210,16 +209,15 @@ export async function rerankLocalOrNoop(opts: {
     if (cached) return cached;
   }
 
-  const payload = opts.candidates.slice(0, take).map((c) => ({
-    id: c.id,
-    snippet: clampSnippet(c.snippet, RERANK_LLM_SNIPPET_CHARS),
-  }));
-
+  // Candidates go to the model as "1", "2", ... and not by id. Ids are file paths:
+  // small models shorten them when they copy them back, a shortened id matches
+  // nothing, and the whole ranking was dropped without a word. Labels are also a
+  // fraction of the tokens, in the prompt and in the reply.
   const system =
-    'Return JSON only: {"order":["id",...]} with ids best-first. Every id exactly once.';
+    'Return JSON only: {"order":[number,...]} with the candidate numbers best-first. Every number exactly once.';
   const user = JSON.stringify({
     q: opts.query,
-    c: payload.map((p) => [p.id, p.snippet]),
+    c: opts.candidates.slice(0, take).map((c, i) => [i + 1, clampSnippet(c.snippet, RERANK_LLM_SNIPPET_CHARS)]),
   });
 
   const timeoutMs = Math.min(opts.timeoutMs, 2500);
@@ -230,7 +228,7 @@ export async function rerankLocalOrNoop(opts: {
       { role: "user", content: user },
     ],
     {
-      maxTokens: rerankOutputTokenBudget(payload.length),
+      maxTokens: rerankOutputTokenBudget(ids.length),
       temperature: 0.0,
       timeoutMs,
       operation: "rerank",
@@ -241,9 +239,9 @@ export async function rerankLocalOrNoop(opts: {
 
   const parsed = parseRerankResponse(
     res.content,
-    ids.map((id, i) => ({ id, originalIndex: i }))
+    ids.map((_, i) => ({ id: String(i + 1), originalIndex: i }))
   );
-  const rankedIds = parsed.map((p) => p.id);
+  const rankedIds = parsed.map((p) => ids[p.originalIndex]!);
 
   if (opts.cache && opts.cacheEnabled && rerankModelReplyIsStructured(res.content)) {
     opts.cache.set(key, rankedIds, opts.cacheTtlMs);
