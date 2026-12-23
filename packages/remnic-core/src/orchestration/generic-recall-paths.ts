@@ -309,6 +309,20 @@ const EXCLUDED_ANSWER_POLICIES = 8;
 const excludedAnswers = new Map<string, Map<string, boolean>>();
 
 /**
+ * The working directory, or "" when it cannot be read because it was removed.
+ * An answer that could be worked out then did not need it, so it holds for
+ * every working directory. The check throws for a path that does need it, as
+ * it did before the answers were remembered.
+ */
+function readableWorkingDirectory(): string {
+  try {
+    return process.cwd();
+  } catch {
+    return "";
+  }
+}
+
+/**
  * The remembered answers of `isGenericRecallExcludedPath` for one policy and
  * source. The answer for a path depends on nothing else, except the working
  * directory that relative paths are resolved against. An empty and a missing
@@ -320,7 +334,7 @@ function excludedAnswersFor(
 ): Map<string, boolean> {
   const key = [
     source,
-    process.cwd(),
+    readableWorkingDirectory(),
     policy.memoryDir ?? "",
     policy.qmdCollection ?? "",
     policy.qmdColdCollection ?? "",

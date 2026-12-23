@@ -73,6 +73,19 @@ test("a remembered answer is not reused after the working directory changed", as
   }
 });
 
+test("a working directory that cannot be read fails only the paths that need it", (t) => {
+  // What Node does when the working directory was removed before the process first read it.
+  t.mock.method(process, "cwd", () => {
+    throw Object.assign(new Error("ENOENT: no such file or directory, uv_cwd"), { code: "ENOENT" });
+  });
+  const policy = { memoryDir: "/removed-cwd-store" };
+  for (let round = 0; round < 2; round += 1) {
+    assert.equal(isGenericRecallExcludedPath("/removed-cwd-store/facts/2026-01-01/fact-1.md", policy, "qmd"), false);
+    assert.equal(isGenericRecallExcludedPath("/removed-cwd-store/activity/2026-01-01.md", policy, "qmd"), true);
+    assert.throws(() => isGenericRecallExcludedPath("facts/2026-01-01/fact-1.md", policy), { code: "ENOENT" });
+  }
+});
+
 test("the remembered answers stay within their bounds", () => {
   const policy = { memoryDir: "/bounded-store" };
   for (let index = 0; index < 20; index += 1) {
