@@ -7040,8 +7040,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       });
       if (!written) return false;
       exactReplay = written === "exact-replay";
-      const { entityRef, origin, confidence, mw_success, mw_fail } = currentBefore.frontmatter;
-      const mentionBefore = { entityRef, origin, confidence, mw_success, mw_fail };
+      const mentionBefore = { ...currentBefore.frontmatter };
       if (exactReplay && typeof updatedFm.entityRef === "string") {
         await this.entityRefRepair.repair(
           currentBefore.path,
