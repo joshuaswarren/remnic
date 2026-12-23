@@ -1,9 +1,11 @@
-import { getCachedRuleMemories, setCachedRuleMemories, setCachedRuleMemoriesView } from "./memory-cache.js";
+import { log } from "./logger.js";
+import { currentRuleView, publishRuleView, setCachedRuleMemories } from "./memory-cache.js";
 import { readCategoryMemories, readMemoriesByPath } from "./category-memory-view.js";
 import { readProjectedMemoryStates } from "./memory-projection-batch.js";
 import { readRuleMemoriesFast } from "./rule-memories-fast.js";
 import { readUnprojectedRuleSources } from "./rule-source-lookup.js";
 import { StorageManager } from "./storage.js";
+import { duringRuleViewBuild } from "./storage/rule-view-changes.js";
 import { humanAuthoredText } from "./source-tier.js";
 import type { MemoryFile } from "./types.js";
 import { countRecallTokenOverlap, normalizeRecallTokens } from "./recall-tokenization.js";
@@ -89,27 +91,55 @@ async function buildRuleViewFromIndex(storage: StorageManager): Promise<RuleView
   return { all: rules, byId };
 }
 
-async function buildRuleView(storage: StorageManager, version: number, cacheEnabled: boolean, keyId: string): Promise<RuleView> {
-  const indexed = await buildRuleViewFromIndex(storage);
-  return indexed
-    ? setCachedRuleMemoriesView(storage.dir, indexed, version, cacheEnabled, keyId)
-    : setCachedRuleMemories(storage.dir, await storage.readAllMemories(), version, cacheEnabled, keyId);
+/** An expired view is still served while it is refreshed in the background, up to this age. */
+const RULE_VIEW_MAX_AGE_MS = 10 * 60_000;
+
+/** Rule views being built, by store and secure-store key, with the corpus version each build started at. */
+const ruleViewBuilds = new Map<string, { version: number; view: Promise<RuleView> }>();
+
+async function readRuleView(storage: StorageManager): Promise<RuleView> {
+  return (
+    (await buildRuleViewFromIndex(storage)) ??
+    setCachedRuleMemories(storage.dir, await storage.readAllMemories(), 0, false)
+  );
+}
+
+function startRuleViewBuild(storage: StorageManager, keyId: string): Promise<RuleView> {
+  const key = JSON.stringify([storage.dir, keyId]);
+  const builtAt = { version: storage.getMemoryCorpusVersion(), loadedAt: Date.now(), keyId };
+  const view = duringRuleViewBuild(storage.dir, async () => {
+    const data = await readRuleView(storage);
+    if (storage.hotCacheKeyId() === keyId) publishRuleView(storage.dir, data, builtAt, storage.getMemoryCorpusVersion());
+    return data;
+  }).finally(() => ruleViewBuilds.delete(key));
+  ruleViewBuilds.set(key, { version: builtAt.version, view });
+  return view;
 }
 
 /**
- * Rule views being built, keyed by store, corpus version and secure-store key.
- * Recalls that miss the cache together wait for one build instead of each
- * reading every rule. A recall that sees a newer version starts its own.
+ * The rule view for a recall. Recalls that need a rebuild share one build. A recall never uses a build
+ * that started before the version it saw, unless the writes made since then were applied to the result.
  */
-const ruleViewBuilds = new Map<string, Promise<RuleView>>();
-
-function loadRuleView(storage: StorageManager, version: number, keyId: string): Promise<RuleView> {
-  const key = JSON.stringify([storage.dir, version, keyId]);
-  const running = ruleViewBuilds.get(key);
-  if (running) return running;
-  const build = buildRuleView(storage, version, true, keyId).finally(() => ruleViewBuilds.delete(key));
-  ruleViewBuilds.set(key, build);
-  return build;
+async function loadRuleView(storage: StorageManager): Promise<RuleView> {
+  if (!storage.isHotCacheEnabled()) return readRuleView(storage);
+  const keyId = storage.hotCacheKeyId();
+  const key = JSON.stringify([storage.dir, keyId]);
+  const seenVersion = storage.getMemoryCorpusVersion();
+  while (true) {
+    const cached = await currentRuleView(storage.dir, () => storage.getMemoryCorpusVersion(), keyId);
+    const ageMs = cached ? Date.now() - cached.loadedAt : 0;
+    const ttlMs = storage.hotCacheTtlMs();
+    const running = ruleViewBuilds.get(key);
+    if (cached && (ttlMs <= 0 || ageMs <= Math.max(ttlMs, RULE_VIEW_MAX_AGE_MS))) {
+      if (ttlMs > 0 && ageMs > ttlMs && !running) {
+        startRuleViewBuild(storage, keyId).catch((error) => log.debug(`rule view refresh failed: ${error}`));
+      }
+      return cached.data;
+    }
+    if (!running) return startRuleViewBuild(storage, keyId);
+    const view = await running.view;
+    if (running.version >= seenVersion) return view;
+  }
 }
 
 function verificationConfidenceMultiplier(status: SemanticRuleVerificationStatus): number {
@@ -215,13 +245,7 @@ export function compareVerifiedSemanticRuleResults(
  */
 export async function readRecallRules(storage: StorageManager, instantOnly: boolean): Promise<RuleView> {
   if (instantOnly) return { all: await readRuleMemoriesFast(storage), byId: new Map() };
-  const version = storage.getMemoryCorpusVersion();
-  const keyId = storage.hotCacheKeyId();
-  if (!storage.isHotCacheEnabled()) return buildRuleView(storage, version, false, keyId);
-  return (
-    getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs()) ??
-    (await loadRuleView(storage, version, keyId))
-  );
+  return loadRuleView(storage);
 }
 
 export async function searchVerifiedSemanticRules(options: {
