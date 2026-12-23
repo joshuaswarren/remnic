@@ -1,8 +1,10 @@
 import { stat } from "node:fs/promises";
+import { isScanForgotten } from "../hot-cache-retention.js";
 import {
   getCachedMemories,
   getHotCacheEntry,
   hotCacheReadStats,
+  keepOvertakenScan,
   promoteHotCacheVersion,
   setCachedMemories,
   type HotCacheStatEntry,
@@ -35,8 +37,9 @@ export interface HotCacheHost {
 /**
  * COS-825: publish a freshly scanned corpus with its scan-collected stat
  * snapshot. Counts one disk scan. The #1902 publish guards (version and key
- * identity unchanged through the scan) live here: the version guard prevents
- * clobbering a newer patched + re-keyed entry, the keyId guard prevents
+ * identity unchanged through the scan) live here: a scan that a write overtook
+ * is never published as current, only kept for reuse
+ * ({@link keepOvertakenScan}), the keyId guard prevents
  * publishing this key's decrypted corpus under a since-changed identity
  * (#1902 Codex Medium), and a cancelled scan never reaches this at all — the
  * checkpoints throw — so a partial corpus is never published.
@@ -50,11 +53,13 @@ export async function publishCorpusAfterScan(
   reuseLoadedAt?: number,
 ): Promise<void> {
   hotCacheReadStats.fullScans++;
-  if (
-    !host.isHotCacheEnabled() ||
-    host.getMemoryCorpusVersion() !== version ||
-    host.hotCacheKeyId() !== keyId
-  ) {
+  if (!host.isHotCacheEnabled() || host.hotCacheKeyId() !== keyId) return;
+  if (snapshot && isScanForgotten(host.dir, snapshot)) return;
+  const currentVersion = host.getMemoryCorpusVersion();
+  if (currentVersion !== version) {
+    if (snapshot) {
+      keepOvertakenScan(host.dir, memories, currentVersion, keyId, host.hotCacheTtlMs(), snapshot, reuseLoadedAt);
+    }
     return;
   }
   setCachedMemories(host.dir, memories, version, keyId, host.hotCacheTtlMs(), snapshot, reuseLoadedAt);
@@ -190,6 +195,6 @@ export async function serveHotMemoriesValidated(host: HotCacheHost, abortSignal?
     }
   }
   if (host.getMemoryCorpusVersion() !== versionAtStart) return null;
-  return promoteHotCacheVersion(host.dir, versionAtStart, keyId);
+  return promoteHotCacheVersion(host.dir, versionAtStart, keyId, entry);
 }
 

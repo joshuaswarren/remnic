@@ -5,12 +5,18 @@ import type { AmbientCaptureProvenance, AsrTurnProvenance, BufferTurnOwner } fro
  * re-exports it so existing `import type { BufferTurn } from "./types.js"`
  * callers are unchanged.
  */
+import type { SourceTier } from "./source-tier.js";
 import type { SourceConnectorProvenance } from "./types.js";
 
 /** What produced a turn's text, as the client reported it: the model that wrote it, or the tool that printed it. */
 export interface CapturedFrom {
   model?: string;
   tool?: string;
+}
+
+/** What a stored source says about where its quote came from. */
+export interface SourceLabels extends CapturedFrom {
+  tier?: SourceTier;
 }
 
 export interface BufferTurn extends SourceConnectorProvenance, BufferTurnOwner, AmbientCaptureProvenance, AsrTurnProvenance {

@@ -110,6 +110,7 @@ import {
 import type { RecallInternalDeps } from "./recall-internal-deps.js";
 import { appendEpisodicContextSection } from "./episodic-context-section.js";
 import { resolveCompositeProfileStorage } from "./recall-profile-storage.js";
+import { resolveVerifiedRulesPlan } from "./verified-rules-plan.js";
 import { fetchQmdMemoryResultsWithRecognitionSwap } from "./recall-recognition-search.js";
 import { createQmdPhaseWaits, logSlowQmdPhaseWaits, timedQmdPhaseWait, type QmdPhaseWaits } from "./recall-qmd-phase-waits.js";
 
@@ -1648,15 +1649,8 @@ export class RecallInternalCoordinator {
 
     const verifiedRulesPromise = (async (): Promise<string | null> => {
       const t0 = Date.now();
-      const semanticRuleVerificationOn =
-        resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification === true;
-      const instantRulesAllowed =
-        resolveRecallAuxiliaryCapabilities(this.deps.config).correction === true &&
-        this.deps.isRecallSectionEnabled("instant-rules", true);
-      const sectionEnabled = semanticRuleVerificationOn
-        ? this.deps.isRecallSectionEnabled("verified-rules", true) || instantRulesAllowed
-        : instantRulesAllowed;
-      if (!sectionEnabled) {
+      const { enabled, maxResults, instantOnly, includeInstantRules } = resolveVerifiedRulesPlan(this.deps);
+      if (!enabled) {
         recordRecallSectionMetric({
           section: "verifiedRules",
           priority: "core",
@@ -1668,8 +1662,6 @@ export class RecallInternalCoordinator {
         });
         return null;
       }
-      const maxResults =
-        this.deps.getRecallSectionNumber("verified-rules", "maxResults") ?? 3;
       if (maxResults <= 0) {
         recordRecallSectionMetric({
           section: "verifiedRules",
@@ -1693,7 +1685,8 @@ export class RecallInternalCoordinator {
               query: retrievalQuery,
               maxResults,
               hotMemoriesCacheEnabled: this.deps.config.hotMemoriesCacheEnabled,
-              instantOnly: !semanticRuleVerificationOn || !this.deps.isRecallSectionEnabled("verified-rules", true), includeInstantRules: instantRulesAllowed,
+              instantOnly,
+              includeInstantRules,
             }).catch((err) => {
               log.debug(`verified rules directory scan failed: ${err}`);
               return [] as VerifiedSemanticRuleResult[];
