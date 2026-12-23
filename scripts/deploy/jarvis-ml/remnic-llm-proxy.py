@@ -24,13 +24,15 @@ Remnic's `localLlmUrl` and `localLlmFastUrl` point here. One proxy, three rules:
    Dedicated extraction lane: when GENERAL_POOL_FILE is set, POOL_FILE serves
    the extraction family only and every other non-recall chat call (summary,
    consolidation, unlabelled) goes to the general pool. Each lane has its own
-   slots, queue and failure cooldowns — also when both files name the same
-   upstream, where the two slot counts partition that server — so a long or
-   oversized general prompt, or a busy answer it draws, cannot occupy or cool
-   down extraction capacity. The general pool must declare the trained
-   pool's model (the policy below) and must be a different file; a general
-   pool that is missing, disabled or refused fails 503 immediately and never
-   spills onto the extraction lane.
+   slots, queue and failure cooldowns in this proxy, so a long or oversized
+   general prompt, or a busy answer it draws, cannot take an extraction slot
+   or cool the extraction lane down here. That is proxy-side isolation only:
+   when both files name the same upstream, that server must really have at
+   least the two slot counts combined (or reserve them per lane itself), or
+   a general request can still delay extraction inside the server. The
+   general pool must resolve to the trained pool's model (the policy below)
+   and must be a different file; a general pool that is missing, disabled or
+   refused fails 503 immediately and never spills onto the extraction lane.
    Trained-model-only policy (Joshua, 2026-11-06): memory-writing paths stay
    on the trained pool; recall-side local LLM ops may use the recall pool.
    If RECALL_POOL_FILE is unset/disabled, recall ops get 503 immediately (no
@@ -389,9 +391,12 @@ def load_general_pool():
     """The general-lane pool, or (None, reason) when it must not be used.
 
     Refused when it is the extraction pool file itself (no isolation) or when
-    it declares another model than the trained pool (trained-model-only
-    policy). The reason keeps the "pool missing or disabled" wording the
-    caller treats as a terminal configuration error, not as saturation.
+    it does not resolve to the trained pool's model (trained-model-only
+    policy). Both pools are resolved the way calls are routed, so a model
+    named only on targets counts, and a general pool naming no model is
+    refused: its calls would otherwise run on whatever model the caller sent.
+    The reason keeps the "pool missing or disabled" wording the caller treats
+    as a terminal configuration error, not as saturation.
     """
     try:
         if os.path.samefile(GENERAL_POOL_FILE, POOL_FILE):
@@ -401,12 +406,16 @@ def load_general_pool():
     pool = _load_pool_file(GENERAL_POOL_FILE)
     if pool is None:
         return None, "file unreadable or not enabled"
-    trained = (load_pool() or {}).get("model")
-    declared = {t.get("model") or pool.get("model")
-                for t in (pool.get("targets") or pool.get("members") or [pool]) if isinstance(t, dict)}
-    declared.discard(None)
-    if trained and declared and declared != {trained}:
-        return None, "general pool declares another model than the trained pool"
+    targets, refuse_reason = pool_targets(pool, MAX_GENERAL_POOL_INFLIGHT)
+    if targets is None:
+        return None, refuse_reason
+    trained_targets, _ = pool_targets(load_pool(), MAX_POOL_INFLIGHT)
+    trained = trained_targets[0]["model"] if trained_targets else None
+    if not trained:
+        return None, "the trained pool resolves to no model to hold the general pool to"
+    # pool_targets leaves every target of a pool on that pool's one model.
+    if targets[0]["model"] != trained:
+        return None, "general pool does not resolve to the trained pool's model"
     return pool, None
 
 

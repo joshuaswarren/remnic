@@ -1,6 +1,6 @@
 {
   "enabled": true,
-  "base": "http://REPLACE_WITH_GENERAL_POOL_HOST:PORT",
+  "base": "https://REPLACE_WITH_GENERAL_POOL_HOST:PORT",
   "model": "REPLACE_WITH_TRAINED_MODEL_ID",
   "slots": 2,
   "key": "REPLACE_OR_OMIT",

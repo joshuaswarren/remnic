@@ -93,16 +93,19 @@ class ExtractionLaneTest(unittest.TestCase):
         self.addCleanup(self._stop, server)
         return server
 
-    def _pool(self, filename, upstream, *, slots=1, model="remnic-core", enabled=True):
+    def _pool(self, filename, upstream, *, slots=1, model="remnic-core", enabled=True, target_model=None):
+        """A single-target pool file; `target_model` names the model on a targets entry instead."""
         path = os.path.join(self.tmp.name, filename)
+        base = f"http://127.0.0.1:{upstream.server_address[1]}"
+        pool = {"enabled": enabled, "key": "lane-test-key-must-not-leak"}
+        if target_model is not None:
+            pool["targets"] = [{"base": base, "model": target_model, "slots": slots}]
+        else:
+            pool.update({"base": base, "slots": slots})
+            if model is not None:
+                pool["model"] = model
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump({
-                "enabled": enabled,
-                "base": f"http://127.0.0.1:{upstream.server_address[1]}",
-                "model": model,
-                "key": "lane-test-key-must-not-leak",
-                "slots": slots,
-            }, fh)
+            json.dump(pool, fh)
         return path
 
     def _post(self, operation, prompt="ping"):
@@ -252,7 +255,34 @@ class ExtractionLaneTest(unittest.TestCase):
 
     def test_general_pool_must_declare_the_trained_model(self):
         self.mod.GENERAL_POOL_FILE = self._pool("general-other.json", self.general_up, model="another-model")
-        self._assert_general_refused("another model than the trained pool")
+        self._assert_general_refused("does not resolve to the trained pool's model")
+
+    def test_general_pool_without_a_model_is_refused(self):
+        # Unrefused, its calls would run on whatever model name the caller sent.
+        self.mod.GENERAL_POOL_FILE = self._pool("general-unnamed.json", self.general_up, model=None)
+        self._assert_general_refused("does not resolve to the trained pool's model")
+
+    def test_models_named_only_on_targets_are_compared(self):
+        self.mod.POOL_FILE = self._pool("extraction-targets.json", self.extraction_up, target_model="remnic-core")
+        self.mod.GENERAL_POOL_FILE = self._pool("general-targets-other.json", self.general_up,
+                                                target_model="another-model")
+        self._assert_general_refused("does not resolve to the trained pool's model")
+        self.mod.GENERAL_POOL_FILE = self._pool("general-targets-same.json", self.general_up,
+                                                target_model="remnic-core")
+        status, body = self._post("lcm-summarize")
+        self.assertEqual((status, body["choices"][0]["message"]["content"]), (200, "general"))
+        self.assertEqual([hit[2] for hit in self.general_up.hits], ["remnic-core"])
+
+    def test_general_pool_is_refused_while_the_trained_model_is_unknown(self):
+        absent = os.path.join(self.tmp.name, "extraction-absent.json")  # never written
+        unnamed = self._pool("extraction-unnamed.json", self.extraction_up, model=None)
+        for pool_file in (absent, unnamed):
+            self.mod.POOL_FILE = pool_file
+            status, body = self._post("lcm-summarize")
+            self.assertEqual(status, 503, pool_file)
+            self.assertIn("general pool missing or disabled", body["error"])
+            self.assertIn("resolves to no model", body["error"])
+        self.assertEqual(self.general_up.hits, [])
 
     def test_health_reports_both_lanes_without_secrets(self):
         health = self._health()
