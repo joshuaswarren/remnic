@@ -794,7 +794,14 @@ export class OrchestratorInitCoordinator {
       warmupPromises.push(
         this.deps.embeddingFallback
           .isAvailable()
-          .then((ok) => {
+          .then(async (ok) => {
+            const mismatch = ok ? await this.deps.embeddingFallback.indexMismatch() : null;
+            if (mismatch) {
+              log.warn(
+                `Embedding fallback is off: ${mismatch}. Set embeddingFallbackModel to match, or move the old index away to start a new one.`,
+              );
+              return;
+            }
             log.info(
               `Embedding fallback warmup: ${ok ? "available" : "unavailable (no provider)"}`,
             );
