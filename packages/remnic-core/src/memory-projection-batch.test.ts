@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
-  __closeProjectedPathCensusesForTest,
+  __forgetProjectedPathCensusesForTest,
   readProjectedMemoryPaths,
   readProjectedMemoryStates,
   readProjectedMemoryStatesInSlices,
@@ -69,8 +69,8 @@ test("the projected path census is memoized until the projection database change
     await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
     const dbPath = getMemoryProjectionPath(memoryDir);
     // The memo keys on file stamps, which are only commit proxies under a
-    // rollback journal — this exercises the legacy-mode path (WAL files are
-    // memoized through PRAGMA data_version instead).
+    // rollback journal — this exercises the legacy-mode path (with WAL files
+    // present the memo also keys on the WAL index header).
     const modePin = openBetterSqlite3(dbPath, { fileMustExist: true });
     try {
       modePin.pragma("journal_mode = delete");
@@ -130,7 +130,7 @@ test("the projected path census is memoized until the projection database change
       assert.equal(opens, 3);
     } finally {
       restore();
-      __closeProjectedPathCensusesForTest();
+      __forgetProjectedPathCensusesForTest();
     }
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
@@ -163,6 +163,8 @@ test("the census memo sees uncheckpointed WAL commits from an open writer", asyn
 
       const warmed = await readProjectedMemoryPaths(memoryDir);
       assert.equal(warmed?.has(originalPath), true);
+      assert.equal(await readProjectedMemoryPaths(memoryDir), warmed);
+      assert.equal(opens, 1, "an unchanged WAL projection is not opened again");
 
       // Commit through the still-open writer: with auto-checkpoint off the page
       // lands in -wal and the main database file's stat does not move.
@@ -175,20 +177,105 @@ test("the census memo sees uncheckpointed WAL commits from an open writer", asyn
       };
       assert.equal(visible.path_rel, movedRel);
 
-      // Before any checkpoint or close: the WAL census memo revalidates through
-      // PRAGMA data_version on its persistent read-only connection, so the
-      // committed row is re-read on that same connection — no new open.
+      // Before any checkpoint or close: the commit changed the WAL index header,
+      // so the memo no longer matches and the row is read again.
       const after = await readProjectedMemoryPaths(memoryDir);
       assert.equal(after?.has(path.resolve(memoryDir, movedRel)), true);
       assert.equal(after?.has(originalPath), false);
-      // No commit since the rescan: data_version holds, so the memo answers
-      // with the same set and the database is not opened again.
+      assert.equal(opens, 2);
+      // No commit since: the memo answers with the same set and the database is not opened again.
       assert.equal(await readProjectedMemoryPaths(memoryDir), after, "the WAL memo hands back the same read-only set");
-      assert.equal(opens, 1, "the WAL census memo reuses one read-only connection");
+      assert.equal(opens, 2, "an unchanged WAL projection is not opened again");
     } finally {
       restore();
       writer.close();
-      __closeProjectedPathCensusesForTest();
+      __forgetProjectedPathCensusesForTest();
+    }
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a rebuild replaces the projection after the census has read it", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-projection-census-rebuild-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    await storage.writeMemory("fact", "first census payload", { source: "test" });
+    await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+    assert.equal((await readProjectedMemoryPaths(memoryDir))?.size, 1);
+
+    await storage.writeMemory("fact", "second census payload", { source: "test" });
+    // The swap needs every other connection closed. A connection kept by the
+    // census made this wait 30 s and then fail.
+    await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+
+    assert.equal((await readProjectedMemoryPaths(memoryDir))?.size, 2);
+  } finally {
+    __forgetProjectedPathCensusesForTest();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a WAL projection that nobody has open is read once", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-projection-census-idle-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    await storage.writeMemory("fact", "idle census payload", { source: "test" });
+    await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+
+    let opens = 0;
+    // SAFETY: the callback passes through to openBetterSqlite3 with the same
+    // `(file, options)` call shape the readonly seam holds; the cast only bridges
+    // the seam's parameter typing and restore() puts the previous opener back.
+    const restore = __setProjectionReadonlyOpenerForTest(((dbPath: string, options: never) => {
+      opens += 1;
+      return openBetterSqlite3(dbPath, options);
+    }) as never);
+    try {
+      const first = await readProjectedMemoryPaths(memoryDir);
+      assert.equal(first?.size, 1);
+      assert.equal(await readProjectedMemoryPaths(memoryDir), first);
+      assert.equal(opens, 1);
+    } finally {
+      restore();
+      __forgetProjectedPathCensusesForTest();
+    }
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a commit that lands while the census scans is read again by the next call", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-projection-census-race-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const source = await storage.writeMemory("fact", "race census payload", { source: "test" });
+    await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+    const state = readProjectedMemoryState(memoryDir, source.id);
+    assert.ok(state);
+    const originalPath = path.resolve(memoryDir, state.pathRel);
+    const movedRel = "facts/2026-12-20/moved-during-scan.md";
+
+    const writer = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+    try {
+      // The scan of a small table runs inside the call below. This microtask is
+      // queued first, so it runs after that scan and before the census checks
+      // whether the projection changed meanwhile.
+      queueMicrotask(() => {
+        writer.prepare("UPDATE memory_current SET path_rel = ? WHERE memory_id = ?").run(movedRel, source.id);
+      });
+      const scanned = await readProjectedMemoryPaths(memoryDir);
+      assert.equal(scanned?.has(originalPath), true, "the commit has to land after the scan for this test to mean anything");
+
+      const next = await readProjectedMemoryPaths(memoryDir);
+      assert.equal(next?.has(path.resolve(memoryDir, movedRel)), true, "the scan that the commit overtook was not kept");
+      assert.equal(next?.has(originalPath), false);
+    } finally {
+      writer.close();
+      __forgetProjectedPathCensusesForTest();
     }
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
