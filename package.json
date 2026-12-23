@@ -1,6 +1,6 @@
 {
   "name": "remnic-workspace",
-  "version": "10.0.242",
+  "version": "10.0.248",
   "private": true,
   "packageManager": "pnpm@10.32.1",
   "type": "module",
@@ -1633,6 +1633,7 @@
     "bench:memory-lift": "node --conditions=remnic-source --import tsx packages/bench/src/benchmarks/remnic/memory-lift/cli.ts",
     "bench:recall-latency": "node --conditions=remnic-source --import tsx scripts/bench/recall-index-latency.ts",
     "bench:recall-search-latency": "node --conditions=remnic-source --import tsx scripts/bench/recall-search-latency.ts",
+    "bench:recall-concurrency": "node --conditions=remnic-source --import tsx scripts/bench/recall-concurrency-stress.ts",
     "figures:paper": "node scripts/generate-paper-figures.mjs",
     "eval:ci-gate": "NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--conditions=remnic-source\" tsx scripts/eval-ci-gate.ts",
     "relay:fixtures": "NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--conditions=remnic-source\" tsx scripts/relay/fixture-manifest.ts",

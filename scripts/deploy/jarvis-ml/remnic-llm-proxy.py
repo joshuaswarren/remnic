@@ -13,6 +13,8 @@ Remnic's `localLlmUrl` and `localLlmFastUrl` point here. One proxy, three rules:
    target machinery): one member per request, EMBED_TIMEOUT_S per attempt,
    and a member returning vectors with the wrong `dimensions` count is
    cooled down like a failing one — wrong dims would corrupt the index.
+   An unset or unusable pool file answers 503 with the reason; /health lists
+   it under "pool_problems" and startup logs it to stderr.
    When RECALL_POOL_FILE is set and the caller sends `X-Remnic-Operation`
    matching recall-side ops (see `should_use_recall_pool`), the same request
    goes to the recall pool instead (e.g. jarvis-ml qwen 4-slot on :8091).
@@ -31,7 +33,8 @@ Remnic's `localLlmUrl` and `localLlmFastUrl` point here. One proxy, three rules:
    then 503. Caller deadlines are respected structurally: the disconnect
    watcher aborts any wait the moment the caller gives up (fast ops cap at
    localLlmFastTimeoutMs=150 s, task ops at localLlmTimeoutMs=600 s).
-2. Everything else (GET /v1/models, backend detection) passes to MiniMax.
+2. Every other GET (/v1/models, backend detection) passes to MiniMax. Any
+   other POST gets a 404 here, so no request text leaves through this route.
 3. GET /health reports queue depth (in-flight + busy-wait counters)
    without touching any upstream.
 
@@ -41,6 +44,7 @@ shortcut: non-streaming only; Remnic does not stream these calls.
 Cancellation: when the downstream caller disconnects, the pending upstream
 request is torn down promptly (see _cancellable_open); no fallback is sent.
 """
+import base64
 import contextlib
 import errno
 import functools
@@ -52,6 +56,7 @@ import random
 import select
 import socket
 import ssl
+import struct
 import sys
 import urllib.parse
 import threading
@@ -333,19 +338,43 @@ def _cancellable_open(req, timeout, downstream):
                 conn.close()
 
 
-def _pool_file_ok(pool):
-    return bool(pool.get("enabled") and (pool.get("base") or pool.get("targets") or pool.get("members")))
+def read_pool_file(env_name, path):
+    """Load one pool file: (pool, None), or (None, what the operator must fix).
+
+    Unset, missing, malformed and disabled used to look the same, so a pool
+    that was never configured answered 503 for weeks unnoticed. The reason
+    names the variable only; it never quotes the path or the file's contents.
+    """
+    if not path:
+        return None, f"{env_name} is not set"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            pool = json.load(fh)
+    except FileNotFoundError:
+        return None, f"the file {env_name} names does not exist"
+    except OSError as err:
+        return None, f"the file {env_name} names cannot be read: {err.strerror}"
+    except (ValueError, RecursionError):
+        return None, f"the file {env_name} names is not valid JSON"
+    if not isinstance(pool, dict):
+        return None, f"the file {env_name} names must hold a JSON object"
+    if not pool.get("enabled"):
+        return None, f"the pool {env_name} names is not enabled"
+    if not (pool.get("base") or pool.get("targets") or pool.get("members")):
+        return None, f"the pool {env_name} names lists no base, targets or members"
+    return pool, None
 
 
 def load_pool():
-    if not POOL_FILE:
-        return None
+    return read_pool_file("POOL_FILE", POOL_FILE)[0]
+
+
+def _host_of(url):
+    """Hostname to show in /health; None for anything that is not a usable URL."""
     try:
-        with open(POOL_FILE) as fh:
-            pool = json.load(fh)
-    except (OSError, ValueError):
+        return urllib.parse.urlparse(url).hostname if isinstance(url, str) else None
+    except ValueError:
         return None
-    return pool if _pool_file_ok(pool) else None
 
 
 def pool_health_public(pool, pool_file=""):
@@ -354,25 +383,25 @@ def pool_health_public(pool, pool_file=""):
         return None
     out = {
         "enabled": bool(pool.get("enabled")),
-        "base_host": urllib.parse.urlparse(pool.get("base", "")).hostname,
+        "base_host": _host_of(pool.get("base")),
         "model": pool.get("model"),
         "has_key": bool(pool.get("key")),
     }
     members = pool.get("targets") or pool.get("members")
-    if members:
+    if isinstance(members, list):
         now = time.monotonic()
         out["targets"] = [
             {
                 "name": t.get("name"),
-                "base_host": urllib.parse.urlparse(t.get("base") or t.get("url") or "").hostname,
+                "base_host": _host_of(base),
                 "model": t.get("model", pool.get("model")),
                 "slots": t.get("slots"),
-                "in_flight": _target_in_flight.get((pool_file, t.get("base") or t.get("url")), 0),
-                "down_for_s": round(max(0.0, _target_down_until.get((pool_file, t.get("base") or t.get("url")), 0.0) - now), 1),
+                "in_flight": _target_in_flight.get((pool_file, base), 0),
+                "down_for_s": round(max(0.0, _target_down_until.get((pool_file, base), 0.0) - now), 1),
                 "has_key": bool(t.get("key") or pool.get("key")),
             }
             for t in members
-            if isinstance(t, dict)
+            if isinstance(t, dict) and isinstance(base := t.get("base") or t.get("url") or "", str)
         ]
     return out
 
@@ -397,11 +426,25 @@ def pool_targets(pool, default_slots):
             "base": pool["base"], "key": pool.get("key"), "model": required,
             "slots": pool.get("slots"), "extra": pool.get("extra"),
         }]
+    if not isinstance(raw, list):
+        return None, "a pool's targets or members must be a list"
     targets = []
     for entry in raw:
         base = (entry.get("base") or entry.get("url")) if isinstance(entry, dict) else None
         if not base:
             return None, "a pool target has no base"
+        if not isinstance(base, str):
+            return None, "a pool target's base must be a string"
+        model = entry.get("model") or required
+        if model is not None and not isinstance(model, str):
+            return None, "a pool target's model must be a string"
+        try:
+            slots = int(entry.get("slots") or default_slots)
+            weight = int(entry.get("weight") or 1)
+        except (TypeError, ValueError, OverflowError):
+            return None, "a pool target's slots and weight must be whole numbers"
+        if slots < 1:
+            return None, "a pool target's slots must be at least 1"
         extra = entry.get("extra") or pool.get("extra") or {}
         if not isinstance(extra, dict):
             return None, "a pool target's extra must be an object"
@@ -412,9 +455,9 @@ def pool_targets(pool, default_slots):
             "base": base,
             "name": entry.get("name"),
             "key": key,
-            "model": entry.get("model") or required,
-            "slots": int(entry.get("slots") or default_slots),
-            "weight": int(entry.get("weight") or 1),
+            "model": model,
+            "slots": slots,
+            "weight": weight,
             "extra": extra,
         })
     declared = {t["model"] for t in targets if t["model"]}
@@ -506,30 +549,90 @@ def _acquire_target(pool_file, targets, downstream, deadline, queue_label, prior
 
 
 def load_recall_pool():
-    if not RECALL_POOL_FILE:
-        return None
-    try:
-        with open(RECALL_POOL_FILE) as fh:
-            pool = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    return pool if _pool_file_ok(pool) else None
+    return read_pool_file("RECALL_POOL_FILE", RECALL_POOL_FILE)[0]
 
 
 def load_embed_pool():
-    if not EMBED_POOL_FILE:
-        return None
+    return read_pool_file("EMBED_POOL_FILE", EMBED_POOL_FILE)[0]
+
+
+def _is_whole_number(value):
+    # JSON has one number type, so 768.0 counts. True is an int in Python, and does not.
+    return type(value) is int or (type(value) is float and value.is_integer())
+
+
+def embed_targets(pool):
+    """pool_targets for an embed pool, which also fixes the vector size every answer must have."""
+    dims = pool.get("dimensions")
+    # Text or a fraction never equals a vector's length: every good answer would
+    # look wrong and mark its member down.
+    if dims is not None and not (_is_whole_number(dims) and dims >= 0):
+        return None, "an embed pool's dimensions must be a whole number"
+    return pool_targets(pool, EMBED_MEMBER_SLOTS)
+
+
+def embed_request_problem(payload):
+    """Why no member could answer this request, or None.
+
+    A member whose answer has the wrong shape is marked down. For these requests
+    no answer has the right shape, so sending them on would mark down every member.
+    """
+    inputs = payload.get("input")
+    if not isinstance(inputs, (str, list)) or inputs == []:
+        return "input must be text or a non-empty list"
+    # A list mixing numbers with text could be one input or several, so there is
+    # no row count to check an answer against.
+    if isinstance(inputs, list) and any(isinstance(item, (int, float)) for item in inputs) \
+            and not all(type(item) is int for item in inputs):
+        return "a token list must hold whole numbers only"
+    if payload.get("encoding_format") not in (None, "float", "base64"):
+        return "encoding_format must be float or base64"
+    dims = payload.get("dimensions")
+    if dims is not None and not (_is_whole_number(dims) and dims >= 0):
+        return "dimensions must be a whole number"
+    return None
+
+
+def pool_problems():
+    """Why each pool cannot serve, or None when it can. Same checks a request runs."""
+    problems = {}
+    for field, env_name, path, slots in (
+        ("pool", "POOL_FILE", POOL_FILE, MAX_POOL_INFLIGHT),
+        ("recall_pool", "RECALL_POOL_FILE", RECALL_POOL_FILE, MAX_RECALL_POOL_INFLIGHT),
+        ("embed_pool", "EMBED_POOL_FILE", EMBED_POOL_FILE, EMBED_MEMBER_SLOTS),
+    ):
+        pool, problem = read_pool_file(env_name, path)
+        if pool:
+            _targets, problem = embed_targets(pool) if field == "embed_pool" else pool_targets(pool, slots)
+        problems[field] = problem
+    return problems
+
+
+def warn_unusable_pools():
+    """Say at startup which routes will answer 503, instead of on the first failed call."""
+    routes = {
+        "pool": "chat completions",
+        "recall_pool": "recall-marked chat completions",
+        "embed_pool": "POST /v1/embeddings",
+    }
+    for field, problem in pool_problems().items():
+        if problem:
+            print(f"remnic-llm-proxy: {routes[field]} will answer 503: {problem}", file=sys.stderr, flush=True)
+
+
+def _decode_vector(text):
+    """Numbers in a base64 embedding (little-endian float32), or None when it is not one."""
     try:
-        with open(EMBED_POOL_FILE) as fh:
-            pool = json.load(fh)
-    except (OSError, ValueError):
+        raw = base64.b64decode(text, validate=True)
+        return list(struct.unpack(f"<{len(raw) // 4}f", raw))
+    except (ValueError, struct.error):
         return None
-    return pool if _pool_file_ok(pool) else None
 
 
-def _embed_rows_ok(data, expected_dims, expected_count):
+def _embed_rows_ok(data, expected_dims, expected_count, allow_base64=False):
     """True only for a well-formed embedding batch: an object with a `data`
-    list of exactly one vector per input, each matching the expected dims."""
+    list of exactly one vector per input, each matching the expected dims.
+    A vector may be base64 text only when the caller asked for that."""
     try:
         parsed = json.loads(data)
     except (ValueError, TypeError):
@@ -540,14 +643,17 @@ def _embed_rows_ok(data, expected_dims, expected_count):
     if not isinstance(rows, list) or len(rows) != expected_count:
         return False
     for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("embedding"), list):
+        vector = row.get("embedding") if isinstance(row, dict) else None
+        if allow_base64 and isinstance(vector, str):
+            vector = _decode_vector(vector)
+        if not isinstance(vector, list):
             return False
-        if expected_dims and len(row["embedding"]) != expected_dims:
+        if expected_dims and len(vector) != expected_dims:
             return False
         try:
             components_ok = all(
                 isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-                for v in row["embedding"]
+                for v in vector
             )
         except OverflowError:
             # An oversized JSON int overflows the int->float conversion.
@@ -613,12 +719,14 @@ class Handler(BaseHTTPRequestHandler):
         busy_error,
         disconnect_label,
         priority=False,
+        pool_problem=None,
     ):
         targets, refuse_reason = pool_targets(pool, default_slots)
         if targets is None:
             with _lock:
                 _health[last_503_field] = time.time()
-            return 503, json.dumps({"error": f"{missing_error} ({refuse_reason})"}).encode()
+            # `pool_problem` is why the file gave no pool; without it the file loaded and its targets were refused.
+            return 503, json.dumps({"error": f"{missing_error} ({pool_problem or refuse_reason})"}).encode()
         deadline = time.monotonic() + CHAT_TIMEOUT_S
         with _lock:
             _health[in_flight_field] += 1
@@ -680,12 +788,17 @@ class Handler(BaseHTTPRequestHandler):
         vectors with the wrong dimension count is cooled down and the call
         moves to the next member — a wrong-dims answer would corrupt the index.
         """
-        pool = load_embed_pool()
-        targets, refuse_reason = pool_targets(pool, EMBED_MEMBER_SLOTS)
+        pool, refuse_reason = read_pool_file("EMBED_POOL_FILE", EMBED_POOL_FILE)
+        targets = None
+        if pool:
+            targets, refuse_reason = embed_targets(pool)
         if targets is None:
             with _lock:
                 _health["embed_last_503_unix"] = time.time()
             return 503, json.dumps({"error": f"embed pool missing or disabled ({refuse_reason})"}).encode()
+        problem = embed_request_problem(payload)
+        if problem:
+            return 400, json.dumps({"error": problem}).encode()
         pool_dims = pool.get("dimensions")
         req_dims = payload.get("dimensions")
         if pool_dims and req_dims and req_dims != pool_dims:
@@ -721,7 +834,8 @@ class Handler(BaseHTTPRequestHandler):
                         # a late attempt cannot hold the slot past the budget.
                         status, data = post(target["base"], self.path, body, auth, self.connection,
                                             min(EMBED_TIMEOUT_S, max(0.0, deadline - time.monotonic())))
-                        ok200 = status == 200 and _embed_rows_ok(data, expected_dims, expected_count)
+                        ok200 = status == 200 and _embed_rows_ok(
+                            data, expected_dims, expected_count, payload.get("encoding_format") == "base64")
                         mark_down = (status in BUSY_STATUSES or status == TIMEOUT_STATUS
                                      or (status == 200 and not ok200))
                     finally:
@@ -749,7 +863,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route_chat(self, payload):
         recall_op = should_use_recall_pool(self.headers)
-        recall_pool = load_recall_pool() if recall_op else None
+        recall_pool, recall_problem = (
+            read_pool_file("RECALL_POOL_FILE", RECALL_POOL_FILE) if recall_op else (None, None)
+        )
         if recall_op and not recall_pool:
             # Fail fast: a recall op on the shared extraction pool re-creates the
             # Spark queue stall this split removes (30–70 s recall waits measured).
@@ -758,7 +874,7 @@ class Handler(BaseHTTPRequestHandler):
             return 503, json.dumps({
                 "error": (
                     "recall pool missing or disabled; recall ops must not use "
-                    "the trained extraction pool (no fallback)"
+                    f"the trained extraction pool (no fallback): {recall_problem}"
                 ),
             }).encode()
         if recall_pool:
@@ -777,9 +893,11 @@ class Handler(BaseHTTPRequestHandler):
                 busy_error="recall pool busy beyond deadline; no fallback",
                 disconnect_label="downstream caller disconnected while waiting for recall pool",
             )
+        pool, pool_problem = read_pool_file("POOL_FILE", POOL_FILE)
         return self._chat_via_pool(
             payload,
-            load_pool(),
+            pool,
+            pool_problem=pool_problem,
             pool_file=POOL_FILE,
             default_slots=MAX_POOL_INFLIGHT,
             in_flight_field="extraction_in_flight",
@@ -801,10 +919,13 @@ class Handler(BaseHTTPRequestHandler):
             # Match pool endpoints on the parsed path: a query string or an
             # empty/invalid body must not fall through to the MiniMax
             # passthrough, which would forward the caller's Authorization.
-            route_path = urllib.parse.urlparse(self.path).path
+            # The same goes for a trailing slash, which is dropped here.
+            url = urllib.parse.urlparse(self.path)
+            route_path = url.path.rstrip("/")
             chat_op = method == "POST" and route_path.endswith("/chat/completions")
             embed_op = method == "POST" and route_path.endswith("/embeddings")
             if chat_op or embed_op:
+                self.path = url._replace(path=route_path).geturl()
                 try:
                     payload = json.loads(body) if body else None
                 except ValueError:
@@ -815,6 +936,10 @@ class Handler(BaseHTTPRequestHandler):
                     status, data = self._route_chat(payload)
                 else:
                     status, data = self._embed_via_pool(payload)
+            elif method == "POST":
+                # Only GETs may leave: a pool path spelled another way (/v1/Embeddings,
+                # an encoded slash) would send the caller's text and key to the cloud.
+                status, data = 404, json.dumps({"error": "unknown route; POST is served for pool endpoints only"}).encode()
             else:
                 status, data = self._passthrough(method, body)
         except CallerDisconnected:
@@ -842,6 +967,7 @@ class Handler(BaseHTTPRequestHandler):
                     "pool": pool_health_public(load_pool(), POOL_FILE),
                     "recall_pool": pool_health_public(load_recall_pool(), RECALL_POOL_FILE),
                     "embed_pool": pool_health_public(load_embed_pool(), EMBED_POOL_FILE),
+                    "pool_problems": pool_problems(),
                 }
             return self._send(200, json.dumps(snapshot).encode())
         self._forward("GET")
@@ -854,4 +980,5 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    warn_unusable_pools()
     ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 4399), Handler).serve_forever()

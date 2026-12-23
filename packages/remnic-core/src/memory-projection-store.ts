@@ -14,6 +14,7 @@ import type {
   MemoryStatus,
 } from "./types.js";
 import { log } from "./logger.js";
+import { applyProjectionRowUpdate } from "./memory-projection-row-updates.js";
 import { ensureMemoryCurrentCategoryStatusIndex } from "./memory-projection-indexes.js";
 import {
   displayErrorDetail,
@@ -504,32 +505,11 @@ export function probeProjectionHealth(memoryDir: string): ProjectionHealthProbe 
     db?.close();
   }
 }
-function updateProjectionBestEffort(
-  memoryDir: string,
-  sql: string,
-  params: unknown[],
-): void {
-  let db: BetterSqlite3Database | null = null;
-  try {
-    db = openBetterSqlite3(getMemoryProjectionPath(memoryDir), { fileMustExist: true });
-    db.prepare(sql).run(...params);
-    // Best-effort promotion of a legacy rollback-journal store; a busy flip is
-    // retried by the next call, and it must never delay the canonical write.
-    db.pragma("busy_timeout = 0");
-    db.pragma("journal_mode = WAL");
-  } catch {
-    // Projection updates must never block the canonical filesystem mutation.
-  } finally {
-    db?.close();
-  }
-}
-
 export function markProjectedMemoryPathInvalid(memoryDir: string, memoryId: string): void {
-  updateProjectionBestEffort(
-    memoryDir,
-    "UPDATE memory_current SET path_valid = 0 WHERE memory_id = ?",
-    [memoryId],
-  );
+  applyProjectionRowUpdate(getMemoryProjectionPath(memoryDir), memoryId, {
+    sql: "UPDATE memory_current SET path_valid = 0 WHERE memory_id = ?",
+    params: () => [memoryId],
+  });
 }
 
 export function updateProjectedMemoryPath(
@@ -537,12 +517,10 @@ export function updateProjectedMemoryPath(
   memoryId: string,
   pathRel: string,
 ): void {
-  const pathValid = isProjectedMemoryPathValid(memoryDir, pathRel) ? 1 : 0;
-  updateProjectionBestEffort(
-    memoryDir,
-    "UPDATE memory_current SET path_rel = ?, path_valid = ? WHERE memory_id = ?",
-    [pathRel, pathValid, memoryId],
-  );
+  applyProjectionRowUpdate(getMemoryProjectionPath(memoryDir), memoryId, {
+    sql: "UPDATE memory_current SET path_rel = ?, path_valid = ? WHERE memory_id = ?",
+    params: () => [pathRel, isProjectedMemoryPathValid(memoryDir, pathRel) ? 1 : 0, memoryId],
+  });
 }
 
 function withProjectionReadonly<T>(

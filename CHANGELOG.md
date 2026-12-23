@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v10.0.243] — 2026-12-23
+
 ### Added
 
 - A recall-latency regression suite and benchmark fixture now gate the sessionless QMD index-health probe and the standing-TOC freeze: sessionless vs sessioned recall (cold and warm), default vs `generalist` namespace recall, and a standing-block budget-overflow turn are each measured and fail CI when a leg crosses the 1 s recall budget. `node --conditions=remnic-source --import tsx scripts/bench/recall-latency.ts` prints the same legs.
