@@ -601,6 +601,26 @@ export interface MemoryCacheLayer {
   readonly hasEntriesFor: (baseDir: string) => boolean;
 }
 
+/** One memory file as it was parsed, with the stamp of the file version it came from. */
+export interface ReusableRead {
+  stamp: string;
+  memory: MemoryFile;
+}
+
+const reusableReadsByDir = new Map<string, { keyId: string; files: Map<string, ReusableRead> }>();
+
+/**
+ * Files read for the rule and procedure views, by path. Nothing here may be
+ * served without a fresh stat of the file: use `readMemoryUnlessUnchanged`.
+ */
+export function reusableReadsFor(baseDir: string, keyId: string): Map<string, ReusableRead> {
+  const entry = reusableReadsByDir.get(baseDir);
+  if (entry?.keyId === keyId) return entry.files;
+  const files = new Map<string, ReusableRead>();
+  reusableReadsByDir.set(baseDir, { keyId, files });
+  return files;
+}
+
 export const ALL_CACHE_LAYERS: readonly MemoryCacheLayer[] = [
   {
     name: "hot-memories",
@@ -648,6 +668,15 @@ export const ALL_CACHE_LAYERS: readonly MemoryCacheLayer[] = [
     invalidateForDir: (baseDir) => void ruleMemoriesByDir.delete(baseDir),
     clearAll: () => ruleMemoriesByDir.clear(),
     hasEntriesFor: (baseDir) => ruleMemoriesByDir.has(baseDir),
+  },
+  {
+    name: "reusable-reads",
+    scope: "dir",
+    // Each file is checked before use, so a write does not have to evict the others.
+    evictOn: { "secure-key-change": true },
+    invalidateForDir: (baseDir) => void reusableReadsByDir.delete(baseDir),
+    clearAll: () => reusableReadsByDir.clear(),
+    hasEntriesFor: (baseDir) => (reusableReadsByDir.get(baseDir)?.files.size ?? 0) > 0,
   },
   {
     name: "qmd-search",
@@ -754,10 +783,12 @@ export function invalidateDerivedAndGlobalForDir(
   // entities layer is keyed on memory-status, which plain create/content writes
   // deliberately do NOT bump (so entity retrieval stays warm); and the
   // archive-memories layer is version-keyed on the archive tier, untouched by a
-  // hot-tier write. Evict ONLY the derived (episode/rule) and global (QMD) views.
+  // hot-tier write. The reusable reads are checked against their file on every
+  // use. Evict ONLY the derived (episode/rule) and global (QMD) views.
   for (const layer of ALL_CACHE_LAYERS) {
     if (
       layer.name === "hot-memories" ||
+      layer.name === "reusable-reads" ||
       layer.name === "entities" ||
       layer.name === "archive-memories"
     ) {

@@ -32,6 +32,7 @@ import {
   getCachedEntities,
   getCachedEpisodeMap,
   getCachedRuleMemories,
+  reusableReadsFor,
   setCachedMemories,
   setCachedArchivedMemories,
   setCachedEntities,
@@ -100,6 +101,8 @@ function seedAllLayers(dir: string): void {
     "derived-episode-map": (baseDir: string) => void setCachedEpisodeMap(baseDir, [makeMemory("e1", `${baseDir}/facts/e1.md`)], 1),
     "derived-rule-memories": (baseDir: string) =>
       void setCachedRuleMemories(baseDir, [makeMemory("r1", `${baseDir}/facts/r1.md`)], 1),
+    "reusable-reads": (baseDir: string) =>
+      void reusableReadsFor(baseDir, "").set(`${baseDir}/rules/r1.md`, { stamp: "1", memory: makeMemory("r1", `${baseDir}/rules/r1.md`) }),
     "qmd-search": (baseDir: string) => setCachedQmdSearch(`qmd-search:${baseDir}`, [{ path: `${baseDir}/facts/h1.md` }]),
     "qmd-recall": (baseDir: string) => setCachedQmdRecall(`qmd-recall:${baseDir}`, { bundle: baseDir }, { maxEntries: 16 }),
   };
@@ -133,7 +136,8 @@ function assertAllLayersEmpty(dir: string, mutation: string): void {
  * version-dependent given the fake seed version).
  */
 function assertOnlyDerivedAndGlobalCleared(dir: string, mutation: string): void {
-  const keptWarm = ["entities", "archive-memories"];
+  // reusable-reads: each file is checked with a stat before it is used again.
+  const keptWarm = ["entities", "archive-memories", "reusable-reads"];
   for (const layer of ALL_CACHE_LAYERS) {
     if (layer.name === "hot-memories") continue;
     if (keptWarm.includes(layer.name)) {
@@ -164,7 +168,7 @@ function assertCreateScopeCleared(dir: string, mutation: string): void {
   // derived-rule-memories is patched in place + re-keyed by the single-file
   // write path (issue #15477): a create does not evict the rule view, it adds
   // the written memory to it, so a warm store never re-scans the corpus for it.
-  const keptWarm = ["entities", "archive-memories", "qmd-search", "qmd-recall", "derived-rule-memories"];
+  const keptWarm = ["entities", "archive-memories", "qmd-search", "qmd-recall", "derived-rule-memories", "reusable-reads"];
   for (const layer of ALL_CACHE_LAYERS) {
     if (layer.name === "hot-memories") continue;
     if (keptWarm.includes(layer.name)) {

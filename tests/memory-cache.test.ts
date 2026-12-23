@@ -9,6 +9,7 @@ import {
   getCachedEntities,
   setCachedEntities,
   setCachedEpisodeMap,
+  reusableReadsFor,
   setCachedRuleMemories,
   setCachedQmdSearch,
   getCachedQmdSearch,
@@ -296,6 +297,8 @@ const layerSeeders = {
   },
   "derived-episode-map": (dir: string) => void setCachedEpisodeMap(dir, [makeMemory("e1", `${dir}/facts/e1.md`)], 1),
   "derived-rule-memories": (dir: string) => void setCachedRuleMemories(dir, [makeMemory("r1", `${dir}/facts/r1.md`)], 1),
+  "reusable-reads": (dir: string) =>
+    void reusableReadsFor(dir, "").set(`${dir}/rules/r1.md`, { stamp: "1", memory: makeMemory("r1", `${dir}/rules/r1.md`) }),
   "qmd-search": (dir: string) => setCachedQmdSearch(`qmd-search:${dir}`, [{ path: `${dir}/facts/h1.md` }]),
   "qmd-recall": (dir: string) => setCachedQmdRecall(`qmd-recall:${dir}`, { bundle: dir }, { maxEntries: 16 }),
 };
