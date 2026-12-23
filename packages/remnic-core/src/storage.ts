@@ -6503,9 +6503,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   async flushAccessTracking(entries: AccessTrackingEntry[]): Promise<number> {
     if (entries.length === 0) return 0;
 
-    const paths = entries.flatMap((entry) => entry.memoryPath ?? []);
-    const memories = paths.length < entries.length ? await this.readAllMemories()
-      : (await Promise.all(paths.map((p) => this.isColdOrArchiveTierPath(p) ? null : this.readMemoryByPath(p)))).filter((m) => m !== null);
+    // With a path for every entry nothing is read up front: the write reads each file under its lock (#4031).
+    const everyPath = entries.every((entry) => entry.memoryPath !== undefined);
+    const memories = everyPath ? [] : await this.readAllMemories();
     const memoryMap = new Map(memories.map((m) => [m.frontmatter.id, m]));
     const memoryPathMap = new Map(memories.map((m) => [path.resolve(m.path), m]));
     let updated = 0;
@@ -6526,13 +6526,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const appliedPatches = new Map<string, { accessCount: number; lastAccessed: string }>();
 
     for (const entry of entries) {
-      const memory = entry.memoryPath
-        ? memoryPathMap.get(path.resolve(entry.memoryPath))
-        : memoryMap.get(entry.memoryId);
-      if (!memory) continue;
+      const known = entry.memoryPath ? memoryPathMap.get(path.resolve(entry.memoryPath)) : memoryMap.get(entry.memoryId);
+      const memoryPath = everyPath ? entry.memoryPath : known?.path;
+      if (!memoryPath || (everyPath && this.isColdOrArchiveTierPath(memoryPath))) continue;
 
       try {
-        const applied = await this.withTombstoneBlockedMemoryPathLock(memory.path, async (current) => {
+        const applied = await this.withTombstoneBlockedMemoryPathLock(memoryPath, async (current) => {
           if (current?.frontmatter.id !== entry.memoryId) return null;
           const rowIds = this.currentHistoricalIds();
           const newFm: MemoryFrontmatter = entityRefs.canonicalizeEntityRefOption(
@@ -6558,7 +6557,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         if (warm) {
           updateCacheOnWrite(this.baseDir, { ...applied.current, frontmatter: applied.newFm }, keyId);
         }
-        appliedPatches.set(path.resolve(memory.path), {
+        appliedPatches.set(path.resolve(memoryPath), {
           accessCount: entry.newCount,
           lastAccessed: entry.lastAccessed,
         });
