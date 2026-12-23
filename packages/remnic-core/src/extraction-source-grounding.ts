@@ -1,4 +1,4 @@
-import type { ExtractionResult, ProvenanceConfig } from "./types.js";
+import type { BufferTurn, ExtractionResult, ProvenanceConfig } from "./types.js";
 import { buildFactProvenance, type ProvenanceTurnInput } from "./provenance.js";
 import { delinearize } from "./delinearize.js";
 import {
@@ -54,6 +54,7 @@ export function attachExtractionProvenance(
     logicalSessionKey?: string;
     timestamp: string;
     turnFingerprint?: string;
+    capturedFrom?: BufferTurn["capturedFrom"];
   }>,
   provenanceConfig: ProvenanceConfig,
 ): ExtractionResult {
@@ -75,6 +76,7 @@ export function attachExtractionProvenance(
     logicalSessionKey: turn.logicalSessionKey,
     timestamp: turn.timestamp,
     turnId: turn.turnFingerprint,
+    capturedFrom: turn.capturedFrom,
   }));
   const facts = result.facts.map((fact) => {
     const built = buildFactProvenance(

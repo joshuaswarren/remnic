@@ -43,6 +43,8 @@ const PROVENANCE_SOURCE_KEY_ORDER = [
   "quote",
   "charStart",
   "charEnd",
+  "model",
+  "tool",
 ] as const;
 
 /**
@@ -442,6 +444,8 @@ const ProvenanceSourceSchema = z
     turnId: z.string().min(1).optional(),
     charStart: z.number().finite().nonnegative().int().optional(),
     charEnd: z.number().finite().nonnegative().int().optional(),
+    model: z.string().min(1).optional(),
+    tool: z.string().min(1).optional(),
   })
   .refine(
     (src) => src.charStart === undefined || src.charEnd === undefined || src.charEnd >= src.charStart,
@@ -584,6 +588,7 @@ export interface ProvenanceTurnInput {
   logicalSessionKey?: string;
   timestamp: string;
   turnId?: string;
+  capturedFrom?: import("./buffer-turn.js").CapturedFrom;
 }
 
 /**
@@ -853,6 +858,7 @@ export function buildFactProvenance(
         ...(located.offsets
           ? { charStart: located.offsets.charStart, charEnd: located.offsets.charEnd }
           : {}),
+        ...turn.capturedFrom,
       });
     }
 

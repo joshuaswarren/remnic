@@ -14,6 +14,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- The capture buffer keeps a turn's text and source and drops its raw payload, for new turns and for turns loaded from an older version. Extraction never read the payload, but it counted toward the buffer's size limit, so a server could refuse every new turn while most of the limit held unused data. The model or tool named in the payload now stays with the turn (`capturedFrom`) and with the source of each memory made from it.
 - HTTP recall checks local memories when QMD stalls and skips a locked search index. Each result includes its source and scope.
 - A buffer drain counts the turns it has left from the claim's `.count` sidecar instead of re-parsing the whole claim after every session; a claim body can be hundreds of MB, and each full load put all of it in the heap.
 - Concurrent recalls on a cold or just-invalidated consolidated-preferences cache share one corpus read instead of each re-reading the whole store; a recall that sees a newer memory-status version never joins an older read.

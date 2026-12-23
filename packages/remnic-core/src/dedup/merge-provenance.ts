@@ -25,6 +25,8 @@ export interface MergeProvenanceSource {
   turnId?: string;
   charStart?: number;
   charEnd?: number;
+  model?: string;
+  tool?: string;
 }
 
 export interface MergeFrontmatterUpdate {
@@ -93,6 +95,8 @@ function normalizeSource(source: MergeProvenanceSource, index: number): MergePro
   if (source.turnId !== undefined) copy.turnId = source.turnId;
   if (source.charStart !== undefined) copy.charStart = source.charStart;
   if (source.charEnd !== undefined) copy.charEnd = source.charEnd;
+  if (source.model !== undefined) copy.model = source.model;
+  if (source.tool !== undefined) copy.tool = source.tool;
   return copy;
 }
 

@@ -32,6 +32,7 @@ import {
   normalizeBufferState,
   probeWithTimeout,
   selectRetainedDeferredTurns,
+  withoutRawPayload,
   type BufferEntryCounts,
 } from "./buffer-turn-helpers.js";
 import { BufferAdmissionRefusedError, BufferSessionTurnRefusedError, canAdmitNewEntryUnlocked } from "./buffer-admission.js";
@@ -554,10 +555,8 @@ export class SmartBuffer {
     if (pinned.length <= target) this.pruneEntries([], target);
   }
 
-  async addTurnWithOutcome(
-    bufferKey: string,
-    turn: BufferTurn,
-  ): Promise<AddTurnOutcome> {
+  async addTurnWithOutcome(bufferKey: string, incoming: BufferTurn): Promise<AddTurnOutcome> {
+    const turn = withoutRawPayload(incoming);
     const mutation = await this.enqueueMutation(async () => {
       await this.loadUnlocked();
       if (

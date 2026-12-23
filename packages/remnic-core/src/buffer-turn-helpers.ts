@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import type { BufferEntryState, BufferState, BufferTurn, PluginConfig, SignalLevel } from "./types.js";
 import type { BufferEvictionHooks } from "./buffer-eviction.js";
 import type { TriggerDecision } from "./buffer-types.js";
@@ -117,6 +118,31 @@ export function describeError(err: unknown): string {
   }
 }
 
+/**
+ * What the buffer keeps of a turn. Extraction reads only `content`, and
+ * ingestion archives the raw payload to LCM from its own turn objects, so this
+ * returns a copy and never strips the caller's. The payload is also the only
+ * place that names the model or tool behind the text, so that is kept.
+ */
+export function withoutRawPayload(turn: BufferTurn): BufferTurn {
+  const { rawContent, parts: _parts, ...kept } = turn;
+  const capturedFrom = turn.capturedFrom ?? readCapturedFrom(rawContent);
+  return capturedFrom ? { ...kept, capturedFrom } : kept;
+}
+
+const sourceLabel = z.string().regex(/^[\x21-\x7e]{1,200}$/).optional().catch(undefined);
+const rawPayloadSchema = z.object({ provider: sourceLabel, model: sourceLabel, toolName: sourceLabel });
+
+/** Client-reported, so it describes a memory's source and never grants trust. */
+function readCapturedFrom(raw: BufferTurn["rawContent"]): BufferTurn["capturedFrom"] {
+  const parsed = rawPayloadSchema.safeParse(raw);
+  if (!parsed.success) return undefined;
+  const { provider, model, toolName } = parsed.data;
+  if (toolName) return { tool: toolName };
+  if (model) return { model: provider ? `${provider}/${model}` : model };
+  return undefined;
+}
+
 export function copyBufferTurn(turn: BufferTurn): BufferTurn {
   const copy: BufferTurn = {
     role: turn.role,
@@ -165,6 +191,9 @@ export function copyBufferTurn(turn: BufferTurn): BufferTurn {
   }
   if (turn.sourceFormat !== undefined) {
     copy.sourceFormat = turn.sourceFormat;
+  }
+  if (turn.capturedFrom !== undefined) {
+    copy.capturedFrom = turn.capturedFrom;
   }
   // #3251 scope pins: strings copy by value; the plan object is an immutable
   // config-derived identity passed by reference.
@@ -536,6 +565,11 @@ export function normalizeBufferState(state: BufferState): BufferState {
       lastExtractionAt: state.lastExtractionAt ?? null,
       extractionCount: state.extractionCount ?? 0,
     };
+  }
+  // Turns saved by older versions still carry the payload. A malformed entry is left for entryFor to discard.
+  for (const entry of Object.values(entries)) {
+    if (Array.isArray(entry?.turns)) entry.turns = entry.turns.map(withoutRawPayload);
+    if (Array.isArray(entry?.retainedTurns)) entry.retainedTurns = entry.retainedTurns.map(withoutRawPayload);
   }
   const normalized: BufferState = {
     turns: entries.default.turns,
