@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 
@@ -8,6 +8,7 @@ import { dominantCorpusLanguage } from "../cross-lingual-recall.js";
 import { persistedMentionIndexCachedFilesForTest } from "../entity-mention-index-cache.js";
 import { ENTITY_INDEX_VERSION } from "../entity-mention-index-state.js";
 import { rebuildMemoryProjection } from "../maintenance/rebuild-memory-projection.js";
+import { getMemoryProjectionPath } from "../memory-projection-store.js";
 import { Orchestrator } from "../orchestrator.js";
 import { readRecallRules } from "../semantic-rule-verifier.js";
 import { StorageManager } from "../storage.js";
@@ -57,6 +58,7 @@ async function withStore(
       isRecallSectionEnabled: (sectionId: string, defaultEnabled = true) =>
         options.sectionsOff?.includes(sectionId) ? false : defaultEnabled,
       getRecallSectionNumber: (_sectionId: string, _key: keyof RecallSectionConfig) => undefined,
+      storage,
     };
     await run({ memoryDir, storage, deps, reads });
   } finally {
@@ -113,6 +115,45 @@ test("the first recall already has a corpus language after the warm-up", async (
     await warmRecallCaches(deps, storage, NEVER_ABORTED);
     assert.equal(await dominantCorpusLanguage(storage), "latn");
   });
+});
+
+test("the corpus language is sampled from the primary storage, where recall reads it", async () => {
+  await withStore(async ({ storage, deps }) => {
+    const primaryDir = await mkTempMemoryDir("recall-cache-warmup-primary");
+    try {
+      const primary = new StorageManager(primaryDir);
+      await primary.ensureDirectories();
+      await primary.writeMemory("fact", "The primary store is written in English.", { source: "test" });
+      await warmRecallCaches({ ...deps, storage: primary }, storage, NEVER_ABORTED);
+      // Without a sample this first call answers undefined and only starts one.
+      assert.equal(await dominantCorpusLanguage(primary), "latn");
+    } finally {
+      await cleanupDir(primaryDir);
+    }
+  });
+});
+
+test("rules are not loaded under a secure-store key, where the rule search would not find them", async () => {
+  await withStore(
+    async ({ storage, deps, reads }) => {
+      storage.hotCacheKeyId = () => "secure-store:key:1";
+      await warmRecallCaches(deps, storage, NEVER_ABORTED);
+      assert.deepEqual(reads, { corpus: 0, files: 0 });
+    },
+    { sectionsOff: ["preferences", "procedure-recall", "entity-retrieval"] },
+  );
+});
+
+test("without a projection the procedure step reads the corpus, as procedure recall does", async () => {
+  await withStore(
+    async ({ memoryDir, storage, deps, reads }) => {
+      await rm(getMemoryProjectionPath(memoryDir), { force: true });
+      assert.equal(await readCategoryMemories(storage, "procedure"), null);
+      await warmRecallCaches(deps, storage, NEVER_ABORTED);
+      assert.equal(reads.corpus, 1);
+    },
+    { sectionsOff: ["preferences", "verified-rules", "instant-rules", "entity-retrieval"] },
+  );
 });
 
 for (const namespacesEnabled of [false, true]) {

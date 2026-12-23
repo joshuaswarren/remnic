@@ -11,7 +11,7 @@ import { resolveVerifiedRulesPlan } from "./verified-rules-plan.js";
 
 type RecallCacheWarmupDeps = Pick<
   RecallInternalDeps,
-  "config" | "isRecallSectionEnabled" | "getRecallSectionNumber"
+  "config" | "isRecallSectionEnabled" | "getRecallSectionNumber" | "storage"
 >;
 
 /**
@@ -26,6 +26,10 @@ type RecallCacheWarmupDeps = Pick<
  * Steps run one at a time so a recall that arrives meanwhile is not starved,
  * and it joins a load already in flight. A failed step is logged and skipped,
  * and the recall then loads that part itself.
+ *
+ * `storage` is the router's storage for the default namespace, which the
+ * sections read through. `deps.storage` is the primary storage: recall samples
+ * the corpus language from that one, and the two can be different directories.
  */
 export async function warmRecallCaches(
   deps: RecallCacheWarmupDeps,
@@ -39,11 +43,20 @@ export async function warmRecallCaches(
   if (storage.isHotCacheEnabled()) {
     steps.push(["preferences", async () => void (await loadIrcPreferences(deps, [storage]))]);
     const rules = resolveVerifiedRulesPlan(deps);
-    if (rules.enabled && rules.maxResults > 0) {
+    // The rule search opens its own storage without a secure-store key, so it
+    // looks its caches up under the empty key id. Rules loaded under a key
+    // would never be found there.
+    if (rules.enabled && rules.maxResults > 0 && storage.hotCacheKeyId() === "") {
       steps.push(["rules", async () => void (await readRecallRules(storage, rules.instantOnly))]);
     }
     if (config.procedural?.enabled === true && deps.isRecallSectionEnabled("procedure-recall", true)) {
-      steps.push(["procedures", async () => void (await readCategoryMemories(storage, "procedure"))]);
+      steps.push([
+        "procedures",
+        async () => {
+          // Without a projection, procedure recall reads the whole corpus.
+          if ((await readCategoryMemories(storage, "procedure")) === null) await storage.readAllMemories();
+        },
+      ]);
     }
   }
   // With namespaces on, recall never answers from the saved index, and it can be tens of MB.
@@ -54,7 +67,7 @@ export async function warmRecallCaches(
   ) {
     steps.push(["entity index", async () => void (await readEntityIndexState(storage, signal))]);
   }
-  steps.push(["corpus language", () => warmCorpusLanguage(storage)]);
+  steps.push(["corpus language", () => warmCorpusLanguage(deps.storage)]);
 
   const startedAt = Date.now();
   for (const [name, load] of steps) {
