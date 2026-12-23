@@ -37,7 +37,8 @@ function makeCodingGraphResolvable(): void {
     export async function resolve(specifier, context, next) {
       try { return await next(specifier, context); } catch (error) {
         if (specifier !== "@remnic/coding-graph") throw error;
-        return { url, shortCircuit: true };
+        // Not short-circuited: tsx has to see the URL too, or older Node cannot load the .ts source.
+        return next(url, context);
       }
     }`;
   register(`data:text/javascript,${encodeURIComponent(hook)}`, {

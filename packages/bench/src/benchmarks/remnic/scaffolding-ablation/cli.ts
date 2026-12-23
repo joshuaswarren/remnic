@@ -1,5 +1,9 @@
 import { open } from "node:fs/promises";
+import { createProvider } from "../../../providers/factory.js";
 import { type CliOptions, parseCliArgs, USAGE } from "./args.js";
+import { buildReport } from "./report.js";
+import { collectScaffolds } from "./scaffold.js";
+import { buildFixture } from "./tasks.js";
 
 let options: CliOptions | null;
 try {
@@ -12,13 +16,6 @@ try {
 if (options === null) {
   console.log(USAGE);
 } else {
-  // Loaded late so a bad flag fails before Remnic core and its native modules start.
-  const [{ createProvider }, { buildReport }, { collectScaffolds }, { buildFixture }] = await Promise.all([
-    import("../../../providers/factory.js"),
-    import("./report.js"),
-    import("./scaffold.js"),
-    import("./tasks.js"),
-  ]);
   const { provider, tasksPerSuite, trials, seed, margin, out } = options;
   // Opened before the run, so an existing or unwritable file fails before any model call is paid for.
   const outFile = out ? await open(out, "wx") : null;
