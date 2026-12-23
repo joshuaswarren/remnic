@@ -84,6 +84,7 @@ import { STANDUP_MCP_TOOLS } from "./standup/mcp-tools.js";
 import { RECALL_WHY_MCP_TOOLS } from "./access-recall-diagnostics.js";
 import { PROMOTION_CANDIDATES_MCP_TOOLS } from "./memory-subject.js";
 import { EXTERNAL_WIKI_MCP_TOOLS } from "./external-wiki-mcp-tools.js";
+import { MEMORY_WRITE_MCP_KEYS, MEMORY_WRITE_MCP_PROPS } from "./memory-write-mcp-props.js";
 import { abortError, isAbortError } from "./abort-error.js";
 import { SUPPORT_PASSPORT_MCP_MIGRATED_OPERATIONS, SUPPORT_PASSPORT_MCP_TOOLS } from "./support-passport/mcp-tools.js";
 type JsonRpcId = string | number | null;
@@ -331,54 +332,14 @@ function resolveChatGptInspectorRecallSessionKey(
   if (!authenticatedPrincipal) return undefined;
   return `remnic:chatgpt-memory-inspector:${randomUUID()}`;
 }
-const STRICT_MCP_SCHEMA_KEYS: Partial<Record<SchemaName, readonly string[]>> = {
-  daySummary: ["memories", "includeLocation", "sessionKey", "namespace", "timeZone", "cwd", "projectTag"],
-  memoryStore: [
-    "schemaVersion",
-    "idempotencyKey",
-    "dryRun",
-    "sessionKey",
-    "content",
-    "category",
-    "confidence",
-    "namespace",
-    "tags",
-    "entityRef",
-    "ttl",
-    "sourceReason",
-    "cwd",
-    "projectTag",
-  ],
-  suggestionSubmit: [
-    "schemaVersion",
-    "idempotencyKey",
-    "dryRun",
-    "sessionKey",
-    "content",
-    "category",
-    "confidence",
-    "namespace",
-    "tags",
-    "entityRef",
-    "ttl",
-    "sourceReason",
-    "cwd",
-    "projectTag",
-  ],
-  capsuleExport: [
-    "name",
-    "namespace",
-    "since",
-    "includeKinds",
-    "peerIds",
-    "includeTranscripts",
-    "encrypt",
-    "cwd",
-    "projectTag",
-  ],
-  capsuleImport: ["archivePath", "namespace", "mode", "passphrase", "cwd", "projectTag"],
-  capsuleList: ["namespace", "sessionKey", "cwd", "projectTag"],
-};
+const STRICT_MCP_SCHEMA_KEYS = new Map<SchemaName, readonly string[]>([
+  ["daySummary", ["memories", "includeLocation", "sessionKey", "namespace", "timeZone", "cwd", "projectTag"]],
+  ["memoryStore", MEMORY_WRITE_MCP_KEYS],
+  ["suggestionSubmit", MEMORY_WRITE_MCP_KEYS],
+  ["capsuleExport", ["name", "namespace", "since", "includeKinds", "peerIds", "includeTranscripts", "encrypt", "cwd", "projectTag"]],
+  ["capsuleImport", ["archivePath", "namespace", "mode", "passphrase", "cwd", "projectTag"]],
+  ["capsuleList", ["namespace", "sessionKey", "cwd", "projectTag"]],
+]);
 // Tools whose envelope parses through the canonical zod wire schema (issue
 // #2482) — the SAME validation the HTTP transport runs. Every other migrated
 // tool passes raw args; its boundary op schema validates them.
@@ -414,7 +375,7 @@ const MCP_GIT_CONTEXT_SCHEMA_PROPS_SCOPED: Record<string, unknown> = {
   },
 };
 function parseMcpRequest<N extends SchemaName>(schemaName: N, args: Record<string, unknown>): SchemaTypeFor<N> {
-  const allowedKeys = STRICT_MCP_SCHEMA_KEYS[schemaName];
+  const allowedKeys = STRICT_MCP_SCHEMA_KEYS.get(schemaName);
   if (allowedKeys) {
     const allowed = new Set(allowedKeys);
     const unexpected = Object.keys(args).filter((key) => !allowed.has(key));
@@ -991,18 +952,7 @@ export class EngramMcpServer {
         inputSchema: {
           type: "object",
           properties: {
-            schemaVersion: { type: "number" },
-            idempotencyKey: { type: "string" },
-            dryRun: { type: "boolean" },
-            sessionKey: { type: "string" },
-            content: { type: "string" },
-            category: { type: "string" },
-            confidence: { type: "number" },
-            namespace: { type: "string" },
-            tags: { type: "array", items: { type: "string" } },
-            entityRef: { type: "string" },
-            ttl: { type: "string" },
-            sourceReason: { type: "string" },
+            ...MEMORY_WRITE_MCP_PROPS,
             ...MCP_GIT_CONTEXT_SCHEMA_PROPS_SCOPED,
           },
           required: ["content"],
@@ -1015,18 +965,7 @@ export class EngramMcpServer {
         inputSchema: {
           type: "object",
           properties: {
-            schemaVersion: { type: "number" },
-            idempotencyKey: { type: "string" },
-            dryRun: { type: "boolean" },
-            sessionKey: { type: "string" },
-            content: { type: "string" },
-            category: { type: "string" },
-            confidence: { type: "number" },
-            namespace: { type: "string" },
-            tags: { type: "array", items: { type: "string" } },
-            entityRef: { type: "string" },
-            ttl: { type: "string" },
-            sourceReason: { type: "string" },
+            ...MEMORY_WRITE_MCP_PROPS,
             ...MCP_GIT_CONTEXT_SCHEMA_PROPS_SCOPED,
           },
           required: ["content"],

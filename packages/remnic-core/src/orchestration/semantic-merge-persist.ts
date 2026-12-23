@@ -23,6 +23,7 @@ import {
   FallbackLlmClient,
   fallbackLlmRuntimeContextFromConfig,
 } from "../fallback-llm.js";
+import { knowledgeKindOf } from "../knowledge-record.js";
 import { log } from "../logger.js";
 import { sanitizeMemoryContent } from "../sanitize.js";
 import { ContentHashIndex } from "../storage/content-hash-index.js";
@@ -420,6 +421,7 @@ export function createPathMergeParity(input: {
   if (md?.toolScoped === true && target.frontmatter.toolScoped !== true) {
     return { ok: false, field: "toolScoped" };
   }
+  if (knowledgeKindOf(target.frontmatter)) return { ok: false, field: "knowledge" }; // its evidence covers its own text only
   // Subject: the write path stamps `subject`, and the merge patch has no
   // carrier for it, so a fact whose EFFECTIVE subject differs from the
   // target's must be created. An absent subject resolves to the

@@ -576,6 +576,27 @@ Manually store a memory without going through the extraction pipeline.
 - `category` (string, required) — One of: `fact`, `preference`, `correction`, `entity`, `decision`, `relationship`, `principle`, `commitment`, `moment`, `skill`.
 - `confidence` (number, optional, default: 0.9) — Confidence score 0–1.
 - `tags` (string[], optional) — Tags to attach.
+- `knowledge` (string, optional): `know_fact` for a claim you confirmed, `know_fail` for a claim you ruled out. Requires `evidence`.
+- `evidence` (string, required with `knowledge`): how the claim was confirmed or ruled out, for example the command and its output.
+
+A knowledge record keeps what an agent checked apart from what it was told:
+
+```json
+{ "content": "The importer accepts gzip input.", "knowledge": "know_fail", "evidence": "import a.gz -> bad magic number" }
+```
+
+is stored and recalled as
+
+```text
+Ruled out: The importer accepts gzip input.
+Evidence this is ruled out: import a.gz -> bad magic number
+```
+
+- `know_fact` reads `Verified fact: ...`. "Verified" is the writer's word: Remnic stores the evidence and does not check it.
+- Leave `knowledge` out for a guess. Without evidence the write is refused.
+- The kind is also a reserved tag (`know_fact`, `know_fail`), which cannot be set by hand.
+- Other facts are never merged into a knowledge record. When a dead end is overturned, store the new record; both stay until one is forgotten or resolved as a contradiction.
+- Automatic extraction does not create knowledge records, because a conversation is not evidence.
 
 `memory_store` shares the same explicit-capture validation, sanitization, duplicate handling, lifecycle logging, and review-queue fallback used by `memory_capture`.
 

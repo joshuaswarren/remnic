@@ -3,6 +3,7 @@
 // field-level detail so consumers get clear feedback on malformed requests.
 
 import { z } from "zod";
+import { composeKnowledgeRecord, KnowledgeKindSchema, knowledgeKindOf } from "./knowledge-record.js";
 
 import { EngramAccessInputError, rejectReservedArgumentKey } from "./access-errors.js";
 import type { MemoryCategory } from "./types.js";
@@ -429,7 +430,7 @@ const entityRefSchema = z.string().trim().max(512).optional();
 const ttlSchema = z.string().trim().max(128).optional();
 const sourceReasonSchema = z.string().trim().max(2000).optional();
 
-const memoryStoreRequestShape = z.object({
+const memoryStoreRequestFields = z.object({
   schemaVersion: schemaVersionSchema,
   idempotencyKey: idempotencyKeySchema,
   dryRun: dryRunSchema,
@@ -442,12 +443,28 @@ const memoryStoreRequestShape = z.object({
   entityRef: entityRefSchema,
   ttl: ttlSchema,
   sourceReason: sourceReasonSchema,
+  // A knowledge record (knowledge-record.ts): `content` is the claim, and
+  // `evidence` says how it was confirmed or ruled out.
+  knowledge: KnowledgeKindSchema.optional(),
+  evidence: z.string().trim().min(1, "evidence must not be empty").max(2000).optional(),
   // Git/project context for project-scoped writes (#1434). When no explicit
   // `namespace` is given, these route the write to the same project namespace
   // recall/observe resolve from `cwd`/`projectTag` (issue #569, rule 42). Also
   // lets MCP clients that auto-inject `cwd` (e.g. Pi MCPorter) call write tools.
   cwd: cwdSchema,
   projectTag: projectTagSchema,
+}).superRefine((request, ctx) => {
+  const refuse = (path: string, message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
+  if (request.knowledge && !request.evidence) {
+    refuse("evidence", `knowledge "${request.knowledge}" needs evidence: how the claim was confirmed or ruled out`);
+  }
+  if (request.evidence && !request.knowledge) {
+    refuse("knowledge", 'evidence needs knowledge: "know_fact" or "know_fail"');
+  }
+  // Readers trust these tags, so only a complete record may carry one.
+  if (knowledgeKindOf(request)) {
+    refuse("tags", "know_fact and know_fail are reserved tags: set knowledge and evidence instead");
+  }
 });
 
 /**
@@ -458,13 +475,19 @@ const memoryStoreRequestShape = z.object({
  * (zod strips it from client bodies), for the write surface's coercion note
  * and idempotent-replay rebuild.
  */
-export type MemoryStoreParsedRequest = Omit<z.infer<typeof memoryStoreRequestShape>, "category"> & {
+export type MemoryStoreParsedRequest = Omit<z.infer<typeof memoryStoreRequestFields>, "category" | "knowledge" | "evidence"> & {
   category?: MemoryCategory;
   rawCategory?: MemoryCategoryAlias;
 };
 
-export const memoryStoreRequestSchema = memoryStoreRequestShape.transform(
-  (request): MemoryStoreParsedRequest => {
+export const memoryStoreRequestSchema = memoryStoreRequestFields.transform(
+  ({ knowledge, evidence, ...fields }): MemoryStoreParsedRequest => {
+    // Folded into the text and tags here, once, so that every later step (dedup,
+    // idempotency, secret scan, review queue) sees the record as it is stored.
+    const request =
+      knowledge && evidence
+        ? { ...fields, ...composeKnowledgeRecord({ kind: knowledge, claim: fields.content, evidence, tags: fields.tags }) }
+        : fields;
     if (request.category === undefined || !isMemoryCategoryAlias(request.category)) {
       // Spread so the narrowed canonical category, not the wide wire union,
       // becomes the output type.
