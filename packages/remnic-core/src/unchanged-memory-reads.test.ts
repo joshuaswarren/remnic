@@ -5,7 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { setHotReuseAllowed } from "./hot-cache-retention.js";
-import { clearMemoryCache, forgetAllForDir, invalidateForScope } from "./memory-cache.js";
+import { clearMemoryCache, forgetAllForDir, invalidateForScope, reusableReadsFor } from "./memory-cache.js";
 import { invalidateRuleMemoriesFastCache } from "./rule-memories-fast.js";
 import { searchVerifiedSemanticRules } from "./semantic-rule-verifier.js";
 import { StorageManager } from "./storage.js";
@@ -93,6 +93,7 @@ test("a memory read while the store is released is not kept", options, async (t)
   const { memoryDir, storage, rulePath, reads } = await makeStore(t);
   const releasing = {
     dir: storage.dir,
+    hotCacheTtlMs: () => 0,
     hotCacheKeyId: () => storage.hotCacheKeyId(),
     isHotCacheEnabled: () => true,
     readMemoryByPath: async (filePath: string) => {
@@ -106,11 +107,32 @@ test("a memory read while the store is released is not kept", options, async (t)
   assert.equal(reads(), 2);
 });
 
+test("a memory that a write overtook while it was read is not kept", options, async (t) => {
+  const { storage, rulePath } = await makeStore(t);
+  let overtake = true;
+  const overtaken = {
+    dir: storage.dir,
+    hotCacheTtlMs: () => 0,
+    hotCacheKeyId: () => storage.hotCacheKeyId(),
+    isHotCacheEnabled: () => true,
+    readMemoryByPath: async (filePath: string) => {
+      const memory = await storage.readMemoryByPath(filePath);
+      if (overtake) await writeFile(rulePath, (await readFile(rulePath, "utf8")).replace("AAAA", "BBBB"));
+      overtake = false;
+      return memory;
+    },
+  };
+  assert.match((await readMemoryUnlessUnchanged(overtaken, rulePath))?.content ?? "", /AAAA/);
+  assert.equal(reusableReadsFor(storage.dir, storage.hotCacheKeyId()).size, 0);
+  assert.match((await readMemoryUnlessUnchanged(overtaken, rulePath))?.content ?? "", /BBBB/);
+});
+
 test("a memory read with one encryption key is not served under another", options, async (t) => {
   const { storage, rulePath, reads } = await makeStore(t);
   let keyId = "key-a";
   const keyed = {
     dir: storage.dir,
+    hotCacheTtlMs: () => 0,
     hotCacheKeyId: () => keyId,
     isHotCacheEnabled: () => true,
     readMemoryByPath: (filePath: string) => storage.readMemoryByPath(filePath),

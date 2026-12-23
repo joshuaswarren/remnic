@@ -6,15 +6,16 @@
  * procedures. Hardly any of those files changed, but all of them were read and
  * parsed again while the recall waited.
  */
+import type { Stats } from "node:fs";
 import { stat } from "node:fs/promises";
 import { isHotReuseAllowed } from "./hot-cache-retention.js";
-import { reusableReadsFor } from "./memory-cache.js";
+import { type ReusableRead, reusableReadsFor } from "./memory-cache.js";
 import type { StorageManager } from "./storage.js";
 import type { MemoryFile } from "./types.js";
 
 export type UnchangedReadStorage = Pick<
   StorageManager,
-  "dir" | "hotCacheKeyId" | "isHotCacheEnabled" | "readMemoryByPath"
+  "dir" | "hotCacheKeyId" | "hotCacheTtlMs" | "isHotCacheEnabled" | "readMemoryByPath"
 >;
 
 /**
@@ -28,13 +29,51 @@ const MAX_FILES_PER_STORE = 20_000;
  * What identifies one version of a file. The change time is part of it because,
  * unlike the modification time, no program can set it back.
  */
-async function fileStamp(filePath: string): Promise<{ stamp: string; changedAtMs: number } | null> {
-  try {
-    const { ino, size, mtimeMs, ctimeMs } = await stat(filePath);
-    return { stamp: `${ino}:${size}:${mtimeMs}:${ctimeMs}`, changedAtMs: Math.max(mtimeMs, ctimeMs) };
-  } catch {
-    return null;
+function stampOf({ ino, size, mtimeMs, ctimeMs }: Stats): string {
+  return `${ino}:${size}:${mtimeMs}:${ctimeMs}`;
+}
+
+/** The files kept for this store, or null when the hot-memories cache or its reuse is switched off. */
+function keptReads(storage: UnchangedReadStorage): Map<string, ReusableRead> | null {
+  if (!storage.isHotCacheEnabled() || !isHotReuseAllowed(storage.dir)) return null;
+  return reusableReadsFor(storage.dir, storage.hotCacheKeyId());
+}
+
+/**
+ * The memory kept for this file if `current`, a stat the caller has just taken,
+ * shows the version it came from. Null when the file must be read. As a safety
+ * net for file systems without reliable times and inodes, a file is read again
+ * once per `hotMemoriesCacheTtlMs`.
+ */
+export function keptMemory(storage: UnchangedReadStorage, filePath: string, current: Stats): ReusableRead | null {
+  const kept = keptReads(storage)?.get(filePath);
+  if (!kept || kept.stamp !== stampOf(current)) return null;
+  const ttlMs = storage.hotCacheTtlMs();
+  return ttlMs === 0 || Date.now() - kept.readAtMs < ttlMs ? kept : null;
+}
+
+/** Read the file and keep the memory if no write overtook the read. `before` is a stat taken just before. */
+export async function readAndKeepMemory(
+  storage: UnchangedReadStorage,
+  filePath: string,
+  before: Stats,
+): Promise<MemoryFile | null> {
+  // Taken before the read: when the encryption key changes meanwhile, this map
+  // is dropped, and the memory goes with it.
+  const kept = keptReads(storage);
+  kept?.delete(filePath);
+  const readAtMs = Date.now();
+  const memory = await storage.readMemoryByPath(filePath);
+  if (kept === null || memory === null || Date.now() - Math.max(before.mtimeMs, before.ctimeMs) < SETTLE_MS) return memory;
+  const stamp = stampOf(before);
+  const after = await stat(filePath).catch(() => null);
+  if (after === null || stampOf(after) !== stamp) return memory;
+  kept.set(filePath, { stamp, memory, readAtMs });
+  for (const oldest of kept.keys()) {
+    if (kept.size <= MAX_FILES_PER_STORE) break;
+    kept.delete(oldest);
   }
+  return memory;
 }
 
 /**
@@ -46,23 +85,8 @@ export async function readMemoryUnlessUnchanged(
   storage: UnchangedReadStorage,
   filePath: string,
 ): Promise<MemoryFile | null> {
-  if (!storage.isHotCacheEnabled() || !isHotReuseAllowed(storage.dir)) return storage.readMemoryByPath(filePath);
-  // Taken before the read: when the encryption key changes meanwhile, this map
-  // is dropped, and the memory goes with it.
-  const kept = reusableReadsFor(storage.dir, storage.hotCacheKeyId());
-  const before = await fileStamp(filePath);
-  const earlier = kept.get(filePath);
-  if (before !== null && earlier?.stamp === before.stamp) return earlier.memory;
-  kept.delete(filePath);
-
-  const memory = await storage.readMemoryByPath(filePath);
-  if (memory === null || before === null || Date.now() - before.changedAtMs < SETTLE_MS) return memory;
-  const after = await fileStamp(filePath);
-  if (after?.stamp !== before.stamp) return memory;
-  kept.set(filePath, { stamp: before.stamp, memory });
-  for (const oldest of kept.keys()) {
-    if (kept.size <= MAX_FILES_PER_STORE) break;
-    kept.delete(oldest);
-  }
-  return memory;
+  if (keptReads(storage) === null) return storage.readMemoryByPath(filePath);
+  const current = await stat(filePath).catch(() => null);
+  if (current === null) return storage.readMemoryByPath(filePath);
+  return keptMemory(storage, filePath, current)?.memory ?? readAndKeepMemory(storage, filePath, current);
 }
