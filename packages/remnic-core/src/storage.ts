@@ -4741,7 +4741,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * corpus, unlike readAllMemories().
    */
   async collectActiveMemoryPaths(
-    options?: { propagateReadErrors?: boolean } & CorpusReadOptions,
+    options?: Parameters<MemoryReadStore["collectActiveMemoryPaths"]>[0],
   ): Promise<string[]> {
     return this.memoryReadStore.collectActiveMemoryPaths(options);
   }

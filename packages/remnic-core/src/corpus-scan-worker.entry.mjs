@@ -33,7 +33,7 @@ function isPropagatableReadError(error) {
   return error.code !== void 0 && error.code !== "ENOENT";
 }
 async function collectContainedMarkdownPaths(options) {
-  const { baseDir, startDirs, propagateReadErrors = false, checkCancelled } = options;
+  const { baseDir, startDirs, propagateReadErrors = false, checkCancelled, window } = options;
   const filePaths = [];
   try {
     await realpath(baseDir);
@@ -42,7 +42,8 @@ async function collectContainedMarkdownPaths(options) {
     if (propagateReadErrors && isPropagatableReadError(failure)) throw error;
     return filePaths;
   }
-  const collectPaths = async (dir) => {
+  const readContainedDir = async (dir) => {
+    const contained = { files: [], subdirs: [] };
     checkCancelled?.();
     let dirStat;
     try {
@@ -50,14 +51,14 @@ async function collectContainedMarkdownPaths(options) {
     } catch (error) {
       const failure = error;
       if (propagateReadErrors && isPropagatableReadError(failure)) throw error;
-      return;
+      return contained;
     }
-    if (dirStat.isSymbolicLink()) return;
+    if (dirStat.isSymbolicLink()) return contained;
     if (!dirStat.isDirectory()) {
       if (propagateReadErrors) {
         throw new Error(`corpus scan: expected a directory but found a non-directory at ${dir}`);
       }
-      return;
+      return contained;
     }
     let entries;
     try {
@@ -65,29 +66,66 @@ async function collectContainedMarkdownPaths(options) {
     } catch (error) {
       const failure = error;
       if (propagateReadErrors && isPropagatableReadError(failure)) throw error;
-      return;
+      return contained;
     }
-    const subdirs = [];
     for (const entry of entries) {
       checkCancelled?.();
       if (entry.isSymbolicLink()) continue;
       if (isMacOsReplicationJunkBasename(entry.name)) continue;
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        subdirs.push(fullPath);
+        contained.subdirs.push(fullPath);
       } else if (entry.name.endsWith(".md")) {
-        filePaths.push(fullPath);
+        contained.files.push(fullPath);
       }
     }
-    for (const subdir of subdirs) {
-      await collectPaths(subdir);
-    }
+    return contained;
   };
-  for (const dir of startDirs) {
-    await collectPaths(dir);
+  if (window && !propagateReadErrors && startDirs.includes(window.correctionsDir) && !pathOrderIgnoresSeparators) {
+    const others = startDirs.filter((dir) => dir !== window.correctionsDir);
+    for (const subdirs of [[window.correctionsDir], others]) {
+      const newest = await collectNewestPaths({ files: [], subdirs }, window.limit, readContainedDir);
+      for (const file of newest) filePaths.push(file);
+    }
+  } else {
+    const collectPaths = async (dir) => {
+      const { files, subdirs } = await readContainedDir(dir);
+      for (const file of files) filePaths.push(file);
+      for (const subdir of subdirs) {
+        await collectPaths(subdir);
+      }
+    };
+    for (const dir of startDirs) {
+      await collectPaths(dir);
+    }
   }
   checkCancelled?.();
   return filePaths;
+}
+var letterOrder = new Intl.Collator(void 0, { sensitivity: "base" });
+var pathOrderIgnoresSeparators = letterOrder.resolvedOptions().ignorePunctuation;
+async function collectNewestPaths(root, limit, readDir) {
+  const entries = [
+    ...root.files.map((file) => ({ key: file, dir: void 0 })),
+    ...root.subdirs.map((dir) => ({ key: `${dir}${path.sep}`, dir }))
+  ].sort((left, right) => right.key.localeCompare(left.key));
+  const newest = [];
+  for (let start = 0; start < entries.length && newest.length < limit; ) {
+    let end = start + 1;
+    while (end < entries.length && letterOrder.compare(entries[start].key, entries[end].key) === 0) end += 1;
+    const group = [];
+    for (const { key, dir } of entries.slice(start, end)) {
+      if (dir === void 0) {
+        group.push(key);
+        continue;
+      }
+      for (const file of await collectNewestPaths(await readDir(dir), limit - newest.length, readDir)) group.push(file);
+    }
+    if (end - start > 1) group.sort((left, right) => right.localeCompare(left));
+    for (const file of group) newest.push(file);
+    start = end;
+  }
+  return newest.slice(0, limit);
 }
 async function fingerprintEntityEntries(entitiesDir) {
   let names;
@@ -150,6 +188,7 @@ async function runJob(id, payload) {
         baseDir: payload.baseDir,
         startDirs: payload.startDirs,
         propagateReadErrors: payload.propagateReadErrors,
+        window: payload.window,
         checkCancelled
       });
     case "entity-entries-fingerprint":
