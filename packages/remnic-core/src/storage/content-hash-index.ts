@@ -163,6 +163,8 @@ export class ContentHashIndex {
   private factHashes: Set<string> = new Set();
   /** Scans that are running now and want to know what changes under them. */
   private readonly deltaWatches = new Set<ContentHashDeltaWatch>();
+  /** How often `clear()` ran, which is once per rebuild from the corpus. */
+  private rebuilds = 0;
   private dirty = false;
   /** True when load() found the pre-Unicode, markerless on-disk format. */
   private formatMigrationRequired = false;
@@ -358,8 +360,18 @@ export class ContentHashIndex {
     return this.hashes.size;
   }
 
+  /**
+   * Changes when a rebuild from the corpus starts. A scan that pauses compares
+   * it before and after: a rebuild in between worked from a newer list of
+   * memories than the scan did.
+   */
+  get rebuildGeneration(): number {
+    return this.rebuilds;
+  }
+
   /** Clear all loaded hashes so the next save rewrites the index from scratch. */
   clear(): void {
+    this.rebuilds += 1;
     if (this.hashes.size > 0) {
       this.hashes.clear();
     }

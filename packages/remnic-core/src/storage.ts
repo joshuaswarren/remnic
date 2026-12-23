@@ -1904,6 +1904,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   private factHashIndexLoadPromise: Promise<ContentHashIndex> | null = null;
   private factHashIndexAuthoritative: boolean | null = null;
   private factHashIndexAuthoritativePromise: Promise<boolean> | null = null;
+  /** Counts `markFactHashIndexNotAuthoritative()` calls, so a rebuild that one of them overtook is not trusted. */
+  private factHashIndexInvalidations = 0;
   /**
    * Fact-ONLY hash membership (PR #2016 / issue #2474) lives on the shared
    * `ContentHashIndex` fact-only partition (`addFact*` / `hasFact*` /
@@ -3253,6 +3255,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
   protected markFactHashIndexNotAuthoritative(): void {
     this.factHashIndexAuthoritative = false;
+    this.factHashIndexInvalidations += 1;
   }
   protected tombstoneBlockedCaptureIndexOptions(): TombstoneBlockedCaptureIndexOptions {
     return {
@@ -3377,17 +3380,23 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       const baseMs = this.factHashIndexLockOptions.retryBaseMs ?? FACT_HASH_INDEX_REBUILD_RETRY_BASE_MS;
       let published = false;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-        published = await factHashIndex.rebuildUnderLock(() =>
+        const invalidations = this.factHashIndexInvalidations;
+        const rebuilt = await factHashIndex.rebuildUnderLock(() =>
           this.rebuildFactHashIndexFromCorpus(factHashIndex)
         );
+        // The memory behind an invalidation that ran during the rebuild may be
+        // missing from the list the rebuild read, so that rebuild is not trusted.
+        published = rebuilt && invalidations === this.factHashIndexInvalidations;
         if (published || attempt === maxAttempts - 1) break;
+        if (rebuilt) continue;
         const wait = Math.min(baseMs * 2 ** attempt, CONTENT_HASH_INDEX_RETRY_MAX_DELAY_MS);
         await new Promise<void>((resolve) => setTimeout(resolve, wait));
       }
       this.factHashIndexAuthoritative = published;
       if (!published) {
         log.warn(
-          `ensureFactHashIndexAuthoritative: fact-hash index lock unavailable after ${maxAttempts} attempt(s); ` +
+          `ensureFactHashIndexAuthoritative: no trusted rebuild of the fact-hash index in ${maxAttempts} attempt(s), ` +
+            `the lock was unavailable or the index was invalidated during the rebuild; ` +
             `index left non-authoritative (reads verify against the durable corpus; next use retries the locked rebuild)`
         );
       }
@@ -4119,10 +4128,16 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
     if (removedHashes.size === 0) return;
 
-    const remainingMemories = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
-    await removeFactHashesNoActiveFactHolds(factHashIndex, remainingMemories, removedIds, removedHashes, (memory) =>
-      this.corpusRegisteredHashes(memory)
-    );
+    const settled = await removeFactHashesNoActiveFactHolds({
+      factHashIndex,
+      readCorpus: async () => [...(await this.readAllMemories()), ...(await this.readAllColdMemories())],
+      rebuildEnded: () => this.ensureFactHashIndexAuthoritative(),
+      removedIds,
+      removedHashes,
+      registeredHashes: (memory) => this.corpusRegisteredHashes(memory),
+    });
+    // A rebuild overtook every scan: let the next use rebuild from the store.
+    if (!settled) this.markFactHashIndexNotAuthoritative();
     // PR #2016 thread SDzOP: serialize the removal with the per-index lock via
     // the removal-aware reconcile, never the unlocked whole-file save(). The
     // unlocked overwrite republished this instance's stale in-memory set,

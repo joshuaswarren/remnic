@@ -5,6 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { ContentHashIndex, StorageManager } from "./storage.js";
+import { removeFactHashesNoActiveFactHolds } from "./storage/fact-hash-corpus-scan.js";
 import type { MemoryFile } from "./types.js";
 
 // The scans that hash every memory of the corpus pause between memories (#3903).
@@ -38,11 +39,14 @@ function memoryOf(memories: Map<string, MemoryFile>, content: string): MemoryFil
   return memory;
 }
 
-/** Runs `work` once, in the first event-loop turn after the next read of the cold tier returns. */
-function runAfterNextCorpusRead(t: TestContext, storage: StorageManager, work: () => void): void {
+/**
+ * Runs `work` once, in the first event-loop turn after the next read of the cold tier returns.
+ * Returns the mock, which counts the reads of the cold tier.
+ */
+function runAfterNextCorpusRead(t: TestContext, storage: StorageManager, work: () => void) {
   const readCold = storage.readAllColdMemories.bind(storage);
   let pending = true;
-  t.mock.method(storage, "readAllColdMemories", async () => {
+  return t.mock.method(storage, "readAllColdMemories", async () => {
     const cold = await readCold();
     if (pending) {
       pending = false;
@@ -143,6 +147,106 @@ test("removing fact hashes pauses between memories, and a hash registered in a p
     assert.equal(index.hasFact(fact), true, fact);
   }
   await index.flushReconcileRetry();
+});
+
+class InvalidatingStorage extends StorageManager {
+  /** What offline sync does after it replicated a memory file. */
+  invalidateFactHashIndex(): void {
+    this.markFactHashIndexNotAuthoritative();
+  }
+}
+
+test("a rebuild that an invalidation overtook runs again before the index is trusted", async (t) => {
+  const { dir } = await seededStorage(t);
+  const storage = new InvalidatingStorage(dir);
+  const coldReads = runAfterNextCorpusRead(t, storage, () => storage.invalidateFactHashIndex());
+  endEverySliceAtOnce(t);
+
+  const index = await storage.getSharedFactHashIndex();
+
+  assert.equal(coldReads.mock.callCount(), 2, "the store was read again after the invalidation");
+  assert.equal(await storage.isFactContentHashAuthoritative(), true);
+  for (const fact of FACTS) assert.equal(index.hasFact(fact), true, fact);
+});
+
+test("a removal that a rebuild overtook removes nothing from its older list and scans again", async (t) => {
+  const { dir, memories } = await seededStorage(t);
+  const [rewritten, other] = FACTS;
+  const removed = memoryOf(memories, rewritten);
+  // Another process wrote a fact with the same text. Only the newer list has it.
+  const newHolder: MemoryFile = { ...removed, frontmatter: { ...removed.frontmatter, id: "fact-written-by-another-process" } };
+  const olderList = [memoryOf(memories, other)];
+  const newerList = [memoryOf(memories, other), newHolder];
+  const hashOf = (memory: MemoryFile): string[] => [ContentHashIndex.computeHash(memory.content)];
+  const index = new ContentHashIndex(path.join(dir, "state-of-a-standalone-index"));
+  for (const fact of [rewritten, other]) index.addFact(fact);
+
+  let reads = 0;
+  let waitsForRebuild = 0;
+  endEverySliceAtOnce(t);
+  const settled = await removeFactHashesNoActiveFactHolds({
+    factHashIndex: index,
+    readCorpus: async () => {
+      reads += 1;
+      if (reads > 1) return newerList;
+      // A rebuild starts in the first pause of the scan and works from the newer list.
+      setImmediate(() => {
+        index.clear();
+        const watch = index.watchDeltas();
+        for (const memory of newerList) index.addFromCorpusScan(hashOf(memory)[0], true, watch);
+        index.unwatchDeltas(watch);
+      });
+      return olderList;
+    },
+    rebuildEnded: async () => {
+      waitsForRebuild += 1;
+      return true;
+    },
+    removedIds: new Set([removed.frontmatter.id]),
+    removedHashes: new Set(hashOf(removed)),
+    registeredHashes: hashOf,
+  });
+
+  assert.equal(settled, true);
+  assert.equal(reads, 2, "the store was read again after the rebuild");
+  assert.equal(waitsForRebuild, 1);
+  assert.equal(index.has(rewritten), true, "the hash of the new holder stays in the shared index");
+  assert.equal(index.hasFact(rewritten), true, "the hash of the new holder stays in the fact-only partition");
+  assert.equal(index.hasFact(other), true);
+});
+
+test("a removal that a rebuild overtakes on every scan removes from its last list and says so", async (t) => {
+  const { dir, memories } = await seededStorage(t);
+  const [rewritten, other] = FACTS;
+  const removed = memoryOf(memories, rewritten);
+  const hashOf = (memory: MemoryFile): string[] => [ContentHashIndex.computeHash(memory.content)];
+  const index = new ContentHashIndex(path.join(dir, "state-of-a-standalone-index"));
+
+  let reads = 0;
+  endEverySliceAtOnce(t);
+  const settled = await removeFactHashesNoActiveFactHolds({
+    factHashIndex: index,
+    readCorpus: async () => {
+      reads += 1;
+      // Every scan is overtaken by a rebuild whose list still has the removed fact.
+      setImmediate(() => {
+        index.clear();
+        const watch = index.watchDeltas();
+        for (const fact of [rewritten, other]) index.addFromCorpusScan(ContentHashIndex.computeHash(fact), true, watch);
+        index.unwatchDeltas(watch);
+      });
+      return [memoryOf(memories, other)];
+    },
+    rebuildEnded: async () => true,
+    removedIds: new Set([removed.frontmatter.id]),
+    removedHashes: new Set(hashOf(removed)),
+    registeredHashes: hashOf,
+  });
+
+  assert.equal(settled, false, "the caller is told to make the index rebuild");
+  assert.equal(reads, 3);
+  assert.equal(index.hasFact(rewritten), false);
+  assert.equal(index.hasFact(other), true);
 });
 
 test("the corpus check for one fact hash pauses between memories", async (t) => {

@@ -85,38 +85,64 @@ export async function corpusHasActiveFactHash(
   return false;
 }
 
+/** How often a removal scans the store when a rebuild overtakes each scan. */
+const FACT_HASH_REMOVAL_MAX_SCANS = 3;
+
+export interface FactHashRemoval {
+  factHashIndex: ContentHashIndex;
+  /** Reads the memories of the store. Called once per scan. */
+  readCorpus: () => Promise<readonly MemoryFile[]>;
+  /** Resolves when a rebuild of the index that runs now has ended, with whether the index can be trusted. */
+  rebuildEnded: () => Promise<boolean>;
+  /** The memories whose hashes are removed. They do not count as holders. */
+  removedIds: ReadonlySet<string>;
+  removedHashes: ReadonlySet<string>;
+  registeredHashes: RegisteredHashes;
+}
+
 /**
- * Remove `removedHashes` from the index, except those an active fact in
- * `remainingMemories` still holds. Memories in `removedIds` do not count as
- * holders. A hash another caller registers in a pause belongs to a memory
- * newer than `remainingMemories`, so it is kept.
+ * Remove `removedHashes` from the index, except those an active fact of the
+ * store still holds.
+ *
+ * - A hash another caller registers in a pause belongs to a memory newer than
+ *   the list this scan works from, so it is kept.
+ * - A rebuild that starts after the list was read works from a newer list and
+ *   may have registered a hash for a memory this list lacks. The scan then
+ *   removes nothing and runs again after the rebuild.
+ *
+ * Returns false when a rebuild overtook every scan. The hashes are removed
+ * then from the last list, and the caller must make the index rebuild.
  */
-export async function removeFactHashesNoActiveFactHolds(
-  factHashIndex: ContentHashIndex,
-  remainingMemories: readonly MemoryFile[],
-  removedIds: ReadonlySet<string>,
-  removedHashes: ReadonlySet<string>,
-  registeredHashes: RegisteredHashes,
-): Promise<void> {
-  const remainingActiveHashes = new Set<string>();
-  const slice = new TimeSlice();
-  const watch = factHashIndex.watchDeltas();
-  try {
-    for (const memory of remainingMemories) {
-      if (slice.due()) await slice.pause();
-      if (memory.frontmatter.category !== "fact") continue;
-      if (removedIds.has(memory.frontmatter.id)) continue;
-      if (inferMemoryStatus(memory.frontmatter, memory.path) !== "active") continue;
-      for (const hash of registeredHashes(memory)) {
-        remainingActiveHashes.add(hash);
+export async function removeFactHashesNoActiveFactHolds(removal: FactHashRemoval): Promise<boolean> {
+  const { factHashIndex, removedIds, removedHashes, registeredHashes } = removal;
+  for (let scan = 1; ; scan += 1) {
+    const generation = factHashIndex.rebuildGeneration;
+    const remainingMemories = await removal.readCorpus();
+    const remainingActiveHashes = new Set<string>();
+    const slice = new TimeSlice();
+    const watch = factHashIndex.watchDeltas();
+    try {
+      for (const memory of remainingMemories) {
+        if (slice.due()) await slice.pause();
+        if (memory.frontmatter.category !== "fact") continue;
+        if (removedIds.has(memory.frontmatter.id)) continue;
+        if (inferMemoryStatus(memory.frontmatter, memory.path) !== "active") continue;
+        for (const hash of registeredHashes(memory)) {
+          remainingActiveHashes.add(hash);
+        }
       }
+      const overtaken = factHashIndex.rebuildGeneration !== generation;
+      if (!overtaken || scan === FACT_HASH_REMOVAL_MAX_SCANS) {
+        for (const hash of removedHashes) {
+          if (remainingActiveHashes.has(hash)) continue;
+          if (!watch.added.has(hash)) factHashIndex.removeByHash(hash);
+          if (!watch.factAdded.has(hash)) factHashIndex.removeFactByHash(hash);
+        }
+        return !overtaken;
+      }
+    } finally {
+      factHashIndex.unwatchDeltas(watch);
     }
-    for (const hash of removedHashes) {
-      if (remainingActiveHashes.has(hash)) continue;
-      if (!watch.added.has(hash)) factHashIndex.removeByHash(hash);
-      if (!watch.factAdded.has(hash)) factHashIndex.removeFactByHash(hash);
-    }
-  } finally {
-    factHashIndex.unwatchDeltas(watch);
+    await removal.rebuildEnded();
   }
 }
