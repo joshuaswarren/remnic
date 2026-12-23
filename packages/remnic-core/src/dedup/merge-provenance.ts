@@ -10,6 +10,8 @@
  * counter would vanish on write. Pure — no I/O, no clock.
  */
 
+import type { SourceTier } from "../source-tier.js";
+
 /** The serializer's allow-listed operator for a create-or-update merge. */
 export const MERGE_DERIVED_VIA = "merge" as const;
 
@@ -27,6 +29,7 @@ export interface MergeProvenanceSource {
   charEnd?: number;
   model?: string;
   tool?: string;
+  tier?: SourceTier;
 }
 
 export interface MergeFrontmatterUpdate {
@@ -97,6 +100,7 @@ function normalizeSource(source: MergeProvenanceSource, index: number): MergePro
   if (source.charEnd !== undefined) copy.charEnd = source.charEnd;
   if (source.model !== undefined) copy.model = source.model;
   if (source.tool !== undefined) copy.tool = source.tool;
+  if (source.tier !== undefined) copy.tier = source.tier;
   return copy;
 }
 
@@ -144,6 +148,7 @@ export function buildMergeFrontmatterUpdate(input: {
         if (copy.model !== undefined) kept.model = copy.model;
         if (copy.tool !== undefined) kept.tool = copy.tool;
       }
+      kept.tier ??= copy.tier;
       return;
     }
     seen.set(key, copy);
