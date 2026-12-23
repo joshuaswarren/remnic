@@ -151,19 +151,46 @@ const PROJECTED_PATH_PAGE_ROWS = 2_000;
 // data_version` can be the commit token: it changes whenever another
 // connection commits, and in WAL mode commits from other processes count
 // too. An own-connection write would not bump it, so the memoized
-// connection is kept strictly read-only.
-type WalPathCensusEntry = { ino: number; dataVersion: number; db: BetterSqlite3Database; paths: Set<string> };
+// connection is kept strictly read-only. `borrowers` counts scans in
+// flight: a dropped entry closes only when its borrowers drain, so a
+// cancelled scan or an inode swap cannot close a connection another
+// caller is still paging through.
+type WalPathCensusEntry = {
+  ino: number;
+  dataVersion: number;
+  db: BetterSqlite3Database;
+  paths: Set<string>;
+  borrowers: number;
+  dead?: true;
+};
 const walPathCensuses = new Map<string, WalPathCensusEntry>();
+
+function releaseWalPathCensus(entry: WalPathCensusEntry): void {
+  if (--entry.borrowers === 0 && entry.dead) {
+    try {
+      entry.db.close();
+    } catch {
+      // A broken connection evicts all the same.
+    }
+  }
+}
+
+function retireWalPathCensus(entry: WalPathCensusEntry): void {
+  entry.dead = true;
+  if (entry.borrowers === 0) {
+    try {
+      entry.db.close();
+    } catch {
+      // A broken connection evicts all the same.
+    }
+  }
+}
 
 function dropWalPathCensus(dbPath: string): void {
   const entry = walPathCensuses.get(dbPath);
   if (entry === undefined) return;
   walPathCensuses.delete(dbPath);
-  try {
-    entry.db.close();
-  } catch {
-    // A broken connection evicts all the same.
-  }
+  retireWalPathCensus(entry);
 }
 
 export function __closeProjectedPathCensusesForTest(): void {
@@ -258,9 +285,14 @@ export async function readProjectedMemoryPaths(memoryDir: string, abortSignal?: 
       if (walCached.db.pragma("journal_mode", { simple: true }) === "wal") {
         const dataVersion = Number(walCached.db.pragma("data_version", { simple: true }));
         if (dataVersion === walCached.dataVersion) return walCached.paths;
-        walCached.paths = await scanProjectedPaths(walCached.db, memoryDir, abortSignal);
-        walCached.dataVersion = dataVersion;
-        return walCached.paths;
+        walCached.borrowers++;
+        try {
+          walCached.paths = await scanProjectedPaths(walCached.db, memoryDir, abortSignal);
+          walCached.dataVersion = dataVersion;
+          return walCached.paths;
+        } finally {
+          releaseWalPathCensus(walCached);
+        }
       }
       dropWalPathCensus(dbPath);
     } catch {
@@ -288,7 +320,14 @@ export async function readProjectedMemoryPaths(memoryDir: string, abortSignal?: 
     const dataVersion = wal ? Number(db.pragma("data_version", { simple: true })) : 0;
     const paths = await scanProjectedPaths(db, memoryDir, abortSignal);
     if (wal) {
-      walPathCensuses.set(dbPath, { ino: stamp.ino, dataVersion, db, paths });
+      const existing = walPathCensuses.get(dbPath);
+      if (existing !== undefined && existing.ino === stamp.ino) {
+        // A concurrent miss already cached a connection for this inode: keep
+        // it, and let the finally close the surplus local connection.
+        return paths;
+      }
+      if (existing !== undefined) retireWalPathCensus(existing);
+      walPathCensuses.set(dbPath, { ino: stamp.ino, dataVersion, db, paths, borrowers: 0 });
       keepConnection = true;
       while (walPathCensuses.size > PROJECTED_PATH_CENSUS_MAX_ENTRIES) {
         const oldest = walPathCensuses.keys().next().value;
