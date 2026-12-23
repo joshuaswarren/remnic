@@ -432,6 +432,7 @@ export class GraphIndex {
     complete: boolean;
   } | null = null;
   private static readonly EDGE_CACHE_TTL_MS = 300_000; // 5 minutes
+  private static readonly EDGE_CACHE_MAX_AGE_MS = 1_800_000; // 30 minutes
 
   constructor(memoryDir: string, cfg: GraphConfig) {
     this.memoryDir = memoryDir;
@@ -446,10 +447,16 @@ export class GraphIndex {
 
   private async loadEdgesCached(): Promise<GraphEdge[]> {
     const cached = this.edgeCache;
-    if (cached && Date.now() - cached.loadedAt < GraphIndex.EDGE_CACHE_TTL_MS) return cached.allEdges;
+    const age = cached ? Date.now() - cached.loadedAt : 0;
+    if (cached && age < GraphIndex.EDGE_CACHE_TTL_MS) return cached.allEdges;
     // Past the TTL, graph files that have not changed need no second read and parse.
-    if (cached?.complete && this.graphFileMetaEqual(cached.meta, await this.readEnabledGraphFileMeta())) {
-      cached.loadedAt = Date.now();
+    // A read that silently lost rows passes that check too, so `loadedAt` stays
+    // the time of the last real read and such a load still ages out.
+    if (
+      cached?.complete &&
+      age < GraphIndex.EDGE_CACHE_MAX_AGE_MS &&
+      this.graphFileMetaEqual(cached.meta, await this.readEnabledGraphFileMeta())
+    ) {
       return cached.allEdges;
     }
     // Consistent snapshot (issue #1904, Codex): capture file identity BEFORE and

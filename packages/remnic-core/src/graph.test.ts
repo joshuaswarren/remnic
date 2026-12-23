@@ -577,6 +577,32 @@ test("past the TTL, a graph file whose first read failed is read again", async (
   }
 });
 
+test("an unchanged graph file is read again once its last real read is 30 minutes old", async (t) => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-graph-ttl-backstop-"));
+  try {
+    const file = graphFilePath(memoryDir, "entity");
+    const writtenAt = new Date("2026-01-01T00:00:00.000Z");
+    // A read that lost rows looks like this: same file identity, fewer edges in memory.
+    await writeGraphEdges(memoryDir, [makeEdge("seed", "old-sibling")]);
+    await utimes(file, writtenAt, writtenAt);
+    const graph = new GraphIndex(memoryDir, makeGraphConfig());
+    const loadedAt = Date.now();
+    let now = loadedAt;
+    t.mock.method(Date, "now", () => now);
+    const reached = async () => (await graph.spreadingActivation(["seed"])).map((candidate) => candidate.path);
+    await reached();
+    await writeGraphEdges(memoryDir, [makeEdge("seed", "new-sibling")]);
+    await utimes(file, writtenAt, writtenAt);
+    now = loadedAt + PAST_EDGE_CACHE_TTL_MS;
+    assert.deepEqual(await reached(), ["old-sibling"]);
+    // The check above must not have restarted the clock.
+    now = loadedAt + 31 * 60_000;
+    assert.deepEqual(await reached(), ["new-sibling"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
 test("a write past the TTL extends the warm graph instead of dropping it", async (t) => {
   if (process.platform === "win32" || process.getuid?.() === 0) {
     t.skip("file modes do not stop this user from reading");

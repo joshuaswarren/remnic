@@ -410,6 +410,16 @@ export class GraphRecallCoordinator {
           readGraphNode(nodeId, allowArchiveLookup).catch(() => undefined);
         }
       };
+      // A read ahead can fail after the deadline. That ends the pass with what
+      // was already accepted; it must not fail the recall.
+      const readJudgedNode = async (nodeId: string, allowArchiveLookup: boolean): Promise<MemoryFile | null> => {
+        try {
+          return await readGraphNode(nodeId, allowArchiveLookup);
+        } catch (error) {
+          if (deadlineExpired()) return null;
+          throw error;
+        }
+      };
       const scoringEnabled = config.graphPathScoring.enabled;
       const expanded = await this.graphIndexFor(storage).spreadingActivation(
         seedRelativePaths,
@@ -434,7 +444,7 @@ export class GraphRecallCoordinator {
           if (seedSet.has(candidate.path)) continue;
           const window = Math.min(GRAPH_NODE_READ_AHEAD, perNamespaceExpandedCap - eligibleCount);
           readAhead(candidates.slice(index, index + window), false);
-          const memory = await readGraphNode(candidate.path, false);
+          const memory = await readJudgedNode(candidate.path, false);
           if (deadlineExpired()) break;
           if (!memory) continue;
           if (/(?:^|[\\/])artifacts(?:[\\/]|$)/i.test(memory.path)) continue;
@@ -503,7 +513,7 @@ export class GraphRecallCoordinator {
         if (deadlineExpired()) break;
         if (seedSet.has(candidate.path)) continue;
         readAhead(candidates.slice(index, index + GRAPH_NODE_READ_AHEAD), true);
-        const memory = await readGraphNode(candidate.path, true);
+        const memory = await readJudgedNode(candidate.path, true);
         if (deadlineExpired()) break;
         if (!memory) continue;
         if (/(?:^|[\\/])artifacts(?:[\\/]|$)/i.test(memory.path)) continue;
