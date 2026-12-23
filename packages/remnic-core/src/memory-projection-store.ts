@@ -1,3 +1,4 @@
+import { resolveProjectedMemoryPath } from "./projected-memory-path.js";
 import path from "node:path";
 import fs from "node:fs";
 import type {
@@ -576,37 +577,7 @@ function parseJsonObject<T>(value: unknown): T | undefined {
   }
 }
 
-function resolveMemoryDirRoot(memoryDir: string): string {
-  try {
-    return fs.realpathSync(memoryDir);
-  } catch {
-    return path.resolve(memoryDir);
-  }
-}
-
-function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
-  const relative = path.relative(rootPath, candidatePath);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
-export function resolveProjectedMemoryPath(
-  memoryDir: string,
-  pathRel: string,
-  requireExisting = false,
-): string | null {
-  if (path.isAbsolute(pathRel)) return null;
-  const root = resolveMemoryDirRoot(memoryDir);
-  const candidate = path.resolve(root, pathRel);
-  if (!isPathInsideRoot(candidate, root)) return null;
-  try {
-    const realCandidate = fs.realpathSync(candidate);
-    if (!isPathInsideRoot(realCandidate, root)) return null;
-  } catch {
-    if (requireExisting) return null;
-    // Missing files are handled by callers. Still keep the lexical guard above.
-  }
-  return candidate;
-}
+export { resolveProjectedMemoryPath };
 
 export function isProjectedMemoryPathValid(memoryDir: string, pathRel: string): boolean {
   return resolveProjectedMemoryPath(memoryDir, pathRel) !== null;
@@ -654,6 +625,7 @@ function projectedBrowsePathSqlClauses(): string[] {
 export function parseCurrentRow(
   memoryDir: string,
   row: Record<string, unknown> | undefined,
+  resolvePath: (pathRel: string) => string | null = (pathRel) => resolveProjectedMemoryPath(memoryDir, pathRel),
 ): MemoryProjectionCurrentState | null {
   if (!row) return null;
   if (
@@ -669,7 +641,7 @@ export function parseCurrentRow(
   ) {
     return null;
   }
-  const filePath = resolveProjectedMemoryPath(memoryDir, row.path_rel);
+  const filePath = resolvePath(row.path_rel);
   if (!filePath) return null;
 
   return {
