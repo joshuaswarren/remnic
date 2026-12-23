@@ -1624,11 +1624,7 @@ export class QmdClient
    * lex-only plan instead of lex+vec+hyde so a saturated embedding backend
    * cannot stall every recall stage serially.
    */
-  private markDaemonCongested(
-    session: QmdDaemonSession,
-    durationMs: number,
-    reason: "slow query" | "timeout",
-  ): void {
+  private markDaemonCongested(session: QmdDaemonSession, durationMs: number, reason: "slow query" | "timeout"): void {
     DAEMON_CONGESTED_UNTIL.set(session, performance.now() + this.daemonCongestionWindowMs);
     log.info(
       `QMD daemon congested (${reason}, ${durationMs}ms): lex-only searches for ${this.daemonCongestionWindowMs}ms`
@@ -2355,12 +2351,8 @@ export class QmdClient
         );
       } else {
         // QMD v1: dedicated `vsearch` tool for vector search
-        result = await session.callTool(
-          "vsearch",
-          { query, limit: maxResults, collection },
-          this.searchDaemonTimeoutMs(),
-          mutation.signal
-        );
+        const args = { query, limit: maxResults, collection };
+        result = await session.callTool("vsearch", args, this.searchDaemonTimeoutMs(), mutation.signal);
       }
       const durationMs = performance.now() - startedAtMs;
       const results = parseMcpSearchResult(result);
