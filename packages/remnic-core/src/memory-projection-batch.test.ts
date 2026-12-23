@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, utimes } from "node:fs/promises";
+import { renameSync, symlinkSync } from "node:fs";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { readProjectedMemoryPaths, readProjectedMemoryStates } from "./memory-projection-batch.js";
+import {
+  readProjectedMemoryPaths,
+  readProjectedMemoryStates,
+  readProjectedMemoryStatesInSlices,
+} from "./memory-projection-batch.js";
 import { __setProjectionReadonlyOpenerForTest, getMemoryProjectionPath, readProjectedMemoryState } from "./memory-projection-store.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
 import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
@@ -66,7 +71,7 @@ test("the projected path census is memoized until the projection database change
     // Age the database stamp past the timestamp-granularity guard so the memo can engage.
     await utimes(dbPath, settled, settled);
 
-    const first = readProjectedMemoryPaths(memoryDir);
+    const first = await readProjectedMemoryPaths(memoryDir);
     const state = readProjectedMemoryState(memoryDir, source.id);
     assert.ok(first && state);
     const originalPath = path.resolve(memoryDir, state.pathRel);
@@ -85,7 +90,7 @@ test("the projected path census is memoized until the projection database change
       // An unchanged projection must not be re-opened or re-scanned: the memo
       // answers from the stat signature (the census is hundreds of ms per build
       // on a 100k+ corpus and the harmonic graph rebuilds on every memory write).
-      const second = readProjectedMemoryPaths(memoryDir);
+      const second = await readProjectedMemoryPaths(memoryDir);
       assert.equal(opens, 0);
       assert.equal(second, first, "the memo hands back the same read-only set");
 
@@ -99,19 +104,19 @@ test("the projected path census is memoized until the projection database change
       }
       // A freshly-written stamp is within one filesystem timestamp tick, so it is
       // not trusted yet: the census re-reads until the stamp settles.
-      const fresh = readProjectedMemoryPaths(memoryDir);
+      const fresh = await readProjectedMemoryPaths(memoryDir);
       assert.equal(opens, 1);
       assert.equal(fresh?.has(path.resolve(memoryDir, "facts/2026-12-20/moved.md")), true);
       assert.equal(fresh?.has(originalPath), false);
-      assert.equal(readProjectedMemoryPaths(memoryDir)?.has(path.resolve(memoryDir, "facts/2026-12-20/moved.md")), true);
+      assert.equal((await readProjectedMemoryPaths(memoryDir))?.has(path.resolve(memoryDir, "facts/2026-12-20/moved.md")), true);
       assert.equal(opens, 2, "an unsettled stamp is not memoized");
 
       await utimes(dbPath, settled, settled);
-      const third = readProjectedMemoryPaths(memoryDir);
+      const third = await readProjectedMemoryPaths(memoryDir);
       assert.equal(opens, 3);
       assert.equal(third?.has(path.resolve(memoryDir, "facts/2026-12-20/moved.md")), true);
       assert.equal(third?.has(originalPath), false);
-      assert.equal(readProjectedMemoryPaths(memoryDir), third, "re-memoized at the settled signature");
+      assert.equal(await readProjectedMemoryPaths(memoryDir), third, "re-memoized at the settled signature");
       assert.equal(opens, 3);
     } finally {
       restore();
@@ -145,7 +150,7 @@ test("the census memo sees uncheckpointed WAL commits from an open writer", asyn
       assert.equal(writer.pragma("journal_mode = WAL", { simple: true }), "wal");
       writer.pragma("wal_autocheckpoint = 0");
 
-      const warmed = readProjectedMemoryPaths(memoryDir);
+      const warmed = await readProjectedMemoryPaths(memoryDir);
       assert.equal(warmed?.has(originalPath), true);
 
       // Commit through the still-open writer: with auto-checkpoint off the page
@@ -161,12 +166,12 @@ test("the census memo sees uncheckpointed WAL commits from an open writer", asyn
 
       // Before any checkpoint or close: WAL databases bypass the census memo (sidecar
       // stats are not a commit token), so this read re-reads the committed census.
-      const after = readProjectedMemoryPaths(memoryDir);
+      const after = await readProjectedMemoryPaths(memoryDir);
       assert.equal(after?.has(path.resolve(memoryDir, movedRel)), true);
       assert.equal(after?.has(originalPath), false);
       // No change since the last read: a memoized database would answer without an
       // open, but WAL census reads always come from the database.
-      assert.equal(readProjectedMemoryPaths(memoryDir)?.has(path.resolve(memoryDir, movedRel)), true);
+      assert.equal((await readProjectedMemoryPaths(memoryDir))?.has(path.resolve(memoryDir, movedRel)), true);
       assert.equal(opens, 3, "WAL reads open the database; the census memo stays off");
     } finally {
       restore();
@@ -174,5 +179,105 @@ test("the census memo sees uncheckpointed WAL commits from an open writer", asyn
     }
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("large projection reads let other work run in between and still return every row", async (t) => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-projection-slices-"));
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  const storage = new StorageManager(memoryDir);
+  await storage.ensureDirectories();
+  const source = await storage.writeMemory("fact", "slice source payload", { source: "test" });
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  const db = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+  // SAFETY: every table_info row has a text `name` column.
+  const columns = (db.prepare("PRAGMA table_info(memory_current)").all() as Array<{ name: string }>).map((column) => column.name);
+  const values = columns.map((name) =>
+    name === "memory_id" ? "'row-' || n.value" : name === "path_rel" ? "'facts/2026-01-01/row-' || n.value || '.md'" : `c.${name}`);
+  db.prepare(`WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 5000)
+    INSERT INTO memory_current (${columns.join(", ")}) SELECT ${values.join(", ")} FROM n, memory_current c WHERE c.memory_id = ?`).run(source.id);
+  db.close();
+
+  // Every look at the clock is 10 ms later, so each slice is over as soon as it is checked.
+  let clock = 0;
+  t.mock.method(performance, "now", () => (clock += 10));
+  let turns = 0;
+  let counting = true;
+  const count = () => {
+    turns += 1;
+    if (counting) setImmediate(count);
+  };
+  // Also after a failed assertion, or the worker would never exit.
+  t.after(() => {
+    counting = false;
+  });
+  setImmediate(count);
+
+  const ids = [source.id, "missing", ...Array.from({ length: 5000 }, (_, i) => `row-${i + 1}`)];
+  const sliced = await readProjectedMemoryStatesInSlices(memoryDir, ids);
+  assert.ok(turns >= 5, `other work ran ${turns} times during the state read`);
+  assert.equal(sliced?.states.size, 5001);
+  assert.deepEqual(sliced, readProjectedMemoryStates(memoryDir, ids));
+
+  turns = 0;
+  const paths = await readProjectedMemoryPaths(memoryDir);
+  assert.ok(turns >= 1, `other work ran ${turns} times during the path read`);
+  assert.equal(paths?.size, 5001);
+  assert.ok(paths?.has(path.resolve(memoryDir, "facts/2026-01-01/row-5000.md")));
+  counting = false;
+
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(readProjectedMemoryStatesInSlices(memoryDir, ids, controller.signal), { name: "AbortError" });
+});
+
+test("a folder swapped for a link to the outside during a pause is not trusted afterwards", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "remnic-projection-swap-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const memoryDir = path.join(base, "memory");
+  const storage = new StorageManager(memoryDir);
+  await storage.ensureDirectories();
+  const source = await storage.writeMemory("fact", "swap source payload", { source: "test" });
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  const day = path.join(memoryDir, "facts", "2026-01-01");
+  await mkdir(day, { recursive: true });
+  await mkdir(path.join(base, "outside"));
+  const db = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+  // SAFETY: every table_info row has a text `name` column.
+  const columns = (db.prepare("PRAGMA table_info(memory_current)").all() as Array<{ name: string }>).map((column) => column.name);
+  const values = columns.map((name) => (name === "memory_id" ? "?" : name === "path_rel" ? "?" : name));
+  const copy = db.prepare(`INSERT INTO memory_current (${columns.join(", ")}) SELECT ${values.join(", ")} FROM memory_current WHERE memory_id = ?`);
+  for (const id of ["early", "late"]) {
+    copy.run(...(columns.indexOf("memory_id") < columns.indexOf("path_rel") ? [id, `facts/2026-01-01/${id}.md`] : [`facts/2026-01-01/${id}.md`, id]), source.id);
+    await writeFile(path.join(day, `${id}.md`), "x");
+    await writeFile(path.join(base, "outside", `${id}.md`), "x");
+  }
+  db.close();
+
+  let clock = 0;
+  t.mock.method(performance, "now", () => (clock += 10));
+  // The first chunk ends with `early`; the swap happens in the pause before `late`.
+  const ids = [...Array.from({ length: 499 }, (_, i) => `absent-${i}`), "early", "late"];
+  setImmediate(() => {
+    renameSync(day, `${day}-moved`);
+    symlinkSync(path.join(base, "outside"), day);
+  });
+  const batch = await readProjectedMemoryStatesInSlices(memoryDir, ids);
+  assert.equal(batch?.states.has("early"), true);
+  assert.equal(batch?.states.has("late"), false, "the swapped folder leads outside the memory dir");
+});
+
+test("the path list resolves unusual relative paths like path.resolve", async (t) => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-projection-odd-paths-"));
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  const storage = new StorageManager(memoryDir);
+  await storage.ensureDirectories();
+  const source = await storage.writeMemory("fact", "odd path payload", { source: "test" });
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  for (const relative of ["facts/a.md", "./facts/b.md", "facts//c.md", "facts/./d.md", "facts/x/../e.md", "../f.md", "facts/..g.md", "facts/h.md/", ".hidden/i.md", "/j.md", "facts/new\nline.md"]) {
+    const db = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+    db.prepare("UPDATE memory_current SET path_rel = ? WHERE memory_id = ?").run(relative, source.id);
+    db.close();
+    assert.deepEqual([...((await readProjectedMemoryPaths(memoryDir)) ?? [])], [path.resolve(memoryDir, relative)], relative);
   }
 });

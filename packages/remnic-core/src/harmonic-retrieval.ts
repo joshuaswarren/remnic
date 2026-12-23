@@ -20,12 +20,19 @@ import { isValidityExpiredNow } from "./temporal-validity.js";
 import { assertSafePathSegment, isRecord } from "./store-contract.js";
 import { isSupportPassportPrivateMemory } from "./support-passport/card-projection.js";
 import type { MemoryFile } from "./types.js";
-import { readProjectedMemoryStates } from "./memory-projection-batch.js";
+import { readProjectedMemoryStatesInSlices } from "./memory-projection-batch.js";
 import { SecureStoreLockedError } from "./secure-store/secure-fs.js";
 import { StorageManager } from "./storage.js";
 import { RECALL_FALLBACK_DIRS } from "./utils/category-dir.js";
 import { readHarmonicSourceMemory, readUnresolvedHarmonicSources } from "./harmonic-source-lookup.js";
+import {
+  harmonicSearchIndex,
+  matchingPositions,
+  type HarmonicAnchorTokens,
+  type HarmonicNodeTokens,
+} from "./harmonic-search-index.js";
 import { mapInBatches } from "./map-in-batches.js";
+import { TimeSlice } from "./time-slice.js";
 
 
 type SourceMemoryMap = Map<string, MemoryFile>;
@@ -68,7 +75,7 @@ async function readIndexedSourceMemories(options: {
   nowMs: number;
 }): Promise<SourceMemoryMap | null> {
   // The ids go to SQL as bound parameters, so any id the projection holds is safe to look up.
-  const batch = readProjectedMemoryStates(options.memoryDir, options.sourceMemoryIds);
+  const batch = await readProjectedMemoryStatesInSlices(options.memoryDir, options.sourceMemoryIds, options.abortSignal);
   const rebuiltMs = Date.parse(batch?.rebuiltAt ?? "");
   if (!batch?.complete || !batch.rebuiltAt || !Number.isFinite(rebuiltMs) || options.nowMs - rebuiltMs > INDEX_MAX_AGE_MS) return null;
   const rootReal = await realpath(options.memoryDir).catch(() => null);
@@ -300,71 +307,7 @@ function tokenOverlap(queryTokens: Set<string>, fieldTokens: ReadonlySet<string>
   return matches;
 }
 
-interface HarmonicNodeTokens {
-  title: ReadonlySet<string>;
-  summary: ReadonlySet<string>;
-  tags: ReadonlySet<string>;
-  entities: ReadonlySet<string>;
-  kind: ReadonlySet<string>;
-}
-
-interface HarmonicAnchorTokens {
-  value: ReadonlySet<string>;
-  normalized: ReadonlySet<string>;
-  type: ReadonlySet<string>;
-  eligibleTags: ReadonlySet<string>;
-}
-
-interface HarmonicSearchIndex {
-  nodesById: Map<string, AbstractionNode>;
-  nodeTokens: HarmonicNodeTokens[];
-  anchorTokens: HarmonicAnchorTokens[];
-}
-
-export const harmonicSearchIndexStats = { builds: 0 };
-
-/**
- * Per-graph scoring index, keyed on the frozen graph object itself. Scoring a
- * recall tokenizes every node's title/summary/tags/entities/kind and every
- * anchor's value/cue/type/eligible tags; on a cache hit that repeated the
- * whole normalization for each recall (~0.75 s on a ~2.5k node, ~10k anchor
- * corpus, issue #3450). The sets are identical to what `countRecallTokenOverlap`
- * computed from the raw fields, so scores and matchedFields are unchanged.
- * For an uncached graph the index is built per call — the same work the old
- * code did inline.
- */
-const harmonicSearchIndexes = new WeakMap<ProjectedHarmonicGraph, HarmonicSearchIndex>();
-
-function getHarmonicSearchIndex(graph: ProjectedHarmonicGraph): HarmonicSearchIndex {
-  const cached = harmonicSearchIndexes.get(graph);
-  if (cached) return cached;
-  harmonicSearchIndexStats.builds += 1;
-  const nodesById = new Map(graph.nodes.map((node) => [node.nodeId, node]));
-  // Node ids are only unique per record day (nodes/<day>/<nodeId>.json), so
-  // tokens are indexed by position in graph.nodes.
-  const nodeTokens = graph.nodes.map((node) => ({
-    title: normalizeRecallTokenSet(node.title ?? ""),
-    summary: normalizeRecallTokenSet(node.summary ?? ""),
-    tags: normalizeRecallTokenSet(node.tags?.join(" ") ?? ""),
-    entities: normalizeRecallTokenSet(node.entityRefs?.join(" ") ?? ""),
-    kind: normalizeRecallTokenSet(`${node.kind} ${node.abstractionLevel}`),
-  }));
-  // Anchor ids are only unique per anchorType (cue-anchors dedups by
-  // type+id), so tokens are indexed by position in graph.anchors.
-  const anchorTokens = graph.anchors.map((anchor) => {
-    const eligibleNodeTags = new Set(anchor.nodeRefs.flatMap((nodeRef) => nodesById.get(nodeRef)?.tags ?? []));
-    const eligibleAnchorTags = anchor.tags?.filter((tag) => eligibleNodeTags.has(tag)) ?? [];
-    return {
-      value: normalizeRecallTokenSet(anchor.anchorValue ?? ""),
-      normalized: normalizeRecallTokenSet(anchor.normalizedCue ?? ""),
-      type: normalizeRecallTokenSet(anchor.anchorType),
-      eligibleTags: normalizeRecallTokenSet(eligibleAnchorTags.join(" ")),
-    };
-  });
-  const index: HarmonicSearchIndex = { nodesById, nodeTokens, anchorTokens };
-  harmonicSearchIndexes.set(graph, index);
-  return index;
-}
+export { harmonicSearchIndexStats } from "./harmonic-search-index.js";
 
 function scoreNode(tokens: HarmonicNodeTokens, queryTokens: Set<string>): { score: number; matchedFields: string[] } {
   const matchedFields: string[] = [];
@@ -585,9 +528,15 @@ interface ExpiringHarmonicGraph extends ProjectedHarmonicGraph {
   validUntilMs: number;
 }
 
-function earliestInvalidAtMs(sourceMemories: SourceMemoryMap, memoryDir: string, nowMs: number): number {
+async function earliestInvalidAtMs(
+  sourceMemories: SourceMemoryMap,
+  memoryDir: string,
+  nowMs: number,
+  slice: TimeSlice,
+): Promise<number> {
   let earliest = Number.POSITIVE_INFINITY;
   for (const memory of sourceMemories.values()) {
+    if (slice.due()) await slice.pause();
     // An ineligible source drops out of the projection whatever its `invalid_at`, so its deadline changes nothing.
     if (!isEligibleSourceMemory(memory, memoryDir)) continue;
     const invalidAtMs = Date.parse(memory.frontmatter.invalid_at?.trim() ?? "");
@@ -632,14 +581,19 @@ async function buildExpiringHarmonicGraph(options: {
       })
     : new Map();
   const nowMs = options.nowMs ?? Date.now();
+  // The projection is CPU work over every node, source and anchor: other requests run between slices.
+  const slice = new TimeSlice(options.abortSignal);
   // With temporalExpiredInInjection the validity filter is off, so no `invalid_at` can age the graph.
   const validUntilMs = options.temporalExpiredInInjection === true
     ? Number.POSITIVE_INFINITY
-    : earliestInvalidAtMs(sourceMemories, options.memoryDir, nowMs);
+    : await earliestInvalidAtMs(sourceMemories, options.memoryDir, nowMs, slice);
   // A node whose full stored source set survived projection keeps legacy
   // anchor attribution (an anchor written before per-node source ids existed).
   const legacyCompatibleNodeRefs = new Set<string>();
-  const projectedNodes = nodes.flatMap((node) => {
+  const projectedNodes: AbstractionNode[] = [];
+  for (const node of nodes) {
+    if (slice.due()) await slice.pause();
+    throwIfAborted(options.abortSignal, "harmonic retrieval aborted");
     const projected = projectSourceBackedNode(
       node,
       sourceMemories,
@@ -654,12 +608,14 @@ async function buildExpiringHarmonicGraph(options: {
     ) {
       legacyCompatibleNodeRefs.add(node.nodeId);
     }
-    return projected ? [projected] : [];
-  });
+    if (projected) projectedNodes.push(projected);
+  }
   if (!options.anchorsEnabled) return { nodes: projectedNodes, anchors: [], validUntilMs };
   throwIfAborted(options.abortSignal, "harmonic retrieval aborted");
   const nodeIndex = new Map(projectedNodes.map((node) => [node.nodeId, node]));
-  const anchors = (await readCueAnchors(options)).flatMap((anchor) => {
+  const anchors: CueAnchor[] = [];
+  for (const anchor of await readCueAnchors(options)) {
+    if (slice.due()) await slice.pause();
     throwIfAborted(options.abortSignal, "harmonic retrieval aborted");
     const nodeRefs = anchor.nodeRefs.filter((nodeRef) => {
       const node = nodeIndex.get(nodeRef);
@@ -668,8 +624,8 @@ async function buildExpiringHarmonicGraph(options: {
         anchorMatchesProjectedNode(anchor, nodeRef, node, legacyCompatibleNodeRefs.has(nodeRef))
       );
     });
-    return nodeRefs.length > 0 ? [{ ...anchor, nodeRefs }] : [];
-  });
+    if (nodeRefs.length > 0) anchors.push({ ...anchor, nodeRefs });
+  }
   return { nodes: projectedNodes, anchors, validUntilMs };
 }
 
@@ -727,7 +683,11 @@ function rememberRefreshFailure(key: string): void {
  * that joined this build a graph that is already expired. Rebuild until the graph is unexpired at completion.
  * Each round drops the sources that expired, so the set of future deadlines shrinks and the loop ends.
  */
-async function buildUnexpiredHarmonicGraph(options: GraphReadOptions, abortSignal: AbortSignal): Promise<ExpiringHarmonicGraph> {
+async function buildUnexpiredHarmonicGraph(
+  options: GraphReadOptions,
+  abortSignal: AbortSignal,
+  previous: ProjectedHarmonicGraph | undefined,
+): Promise<{ graph: ProjectedHarmonicGraph; validUntilMs: number }> {
   for (;;) {
     const built = await buildExpiringHarmonicGraph({
       memoryDir: options.memoryDir,
@@ -736,7 +696,16 @@ async function buildUnexpiredHarmonicGraph(options: GraphReadOptions, abortSigna
       temporalExpiredInInjection: options.temporalExpiredInInjection,
       abortSignal,
     });
-    if (Date.now() < built.validUntilMs) return built;
+    const slice = new TimeSlice(abortSignal);
+    for (const item of [...built.nodes, ...built.anchors]) {
+      if (slice.due()) await slice.pause();
+      deepFreeze(item);
+    }
+    // Every item is frozen already, so only the two arrays are left.
+    const graph = { nodes: deepFreeze(built.nodes), anchors: deepFreeze(built.anchors) };
+    // Indexed here, behind the callers, so the first recall on the new graph does not pay for it.
+    await harmonicSearchIndex(graph, previous, abortSignal);
+    if (Date.now() < built.validUntilMs) return { graph, validUntilMs: built.validUntilMs };
   }
 }
 /** Counters for tests and diagnostics. `stale` hits also count as `hits`. */
@@ -797,14 +766,14 @@ type GraphReadOptions = Parameters<typeof buildProjectedHarmonicGraph>[0];
 function startGraphBuild(key: string, stamp: string, options: GraphReadOptions): GraphBuild {
   harmonicGraphCacheStats.misses++;
   const controller = new AbortController();
-  const promise: Promise<ProjectedHarmonicGraph> = buildUnexpiredHarmonicGraph(options, controller.signal)
-    .then((built) => {
-      const graph = { nodes: deepFreeze(built.nodes), anchors: deepFreeze(built.anchors) };
+  const previous = graphCache.get(key)?.graph;
+  const promise: Promise<ProjectedHarmonicGraph> = buildUnexpiredHarmonicGraph(options, controller.signal, previous)
+    .then(({ graph, validUntilMs }) => {
       // A cleared cache or a newer build for this key has replaced this one: do not store a stale graph.
       if (graphBuilds.get(key)?.promise !== promise) return graph;
       refreshFailedAtMs.delete(key);
       graphCache.delete(key);
-      graphCache.set(key, { stamp, builtAtMs: Date.now(), validUntilMs: built.validUntilMs, graph });
+      graphCache.set(key, { stamp, builtAtMs: Date.now(), validUntilMs, graph });
       while (graphCache.size > GRAPH_CACHE_MAX_ENTRIES) {
         const oldest = graphCache.keys().next().value;
         if (oldest === undefined) break;
@@ -1013,12 +982,15 @@ export async function searchHarmonicRetrieval(options: {
       options.waitBudgetMs === undefined ? HARMONIC_GRAPH_WAIT_BUDGET_MS : options.waitBudgetMs,
   });
   const { nodes: eligibleNodes, anchors } = graph;
-  const searchIndex = getHarmonicSearchIndex(graph);
+  // A cached graph is shared with other recalls, so one caller's signal must not cancel its index.
+  const searchIndex = await harmonicSearchIndex(graph, undefined, options.useGraphCache === true ? undefined : options.abortSignal);
+  throwIfAborted(options.abortSignal, "harmonic retrieval aborted");
   const candidates = new Map<string, HarmonicCandidate>();
 
-  for (const [nodeIndexPos, node] of eligibleNodes.entries()) {
+  for (const position of matchingPositions(searchIndex.nodePostings, queryTokens)) {
     throwIfAborted(options.abortSignal, "harmonic retrieval aborted");
-    const tokens = searchIndex.nodeTokens[nodeIndexPos];
+    const node = eligibleNodes[position];
+    const tokens = searchIndex.nodeTokens[position];
     const { score, matchedFields } = scoreNode(tokens, queryTokens);
     if (score <= 0) continue;
     candidates.set(node.nodeId, {
@@ -1032,11 +1004,12 @@ export async function searchHarmonicRetrieval(options: {
 
   if (options.anchorsEnabled) {
     throwIfAborted(options.abortSignal, "harmonic retrieval aborted");
-    for (const [anchorIndex, anchor] of anchors.entries()) {
+    for (const position of matchingPositions(searchIndex.anchorPostings, queryTokens)) {
       throwIfAborted(options.abortSignal, "harmonic retrieval aborted");
+      const anchor = anchors[position];
       // `nodeRefs` are the projection's surviving references already.
       const eligibleNodeRefs = anchor.nodeRefs;
-      const anchorTokens = searchIndex.anchorTokens[anchorIndex];
+      const anchorTokens = searchIndex.anchorTokens[position];
       const { score, matchedFields } = scoreAnchor(anchorTokens, queryTokens);
       if (score <= 0) continue;
       for (const nodeRef of eligibleNodeRefs) {

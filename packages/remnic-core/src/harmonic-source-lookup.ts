@@ -106,7 +106,7 @@ export async function readUnresolvedHarmonicSources(options: {
 
   // Opaque legacy ids previously used the full scan, including edited projected files.
   const inspectProjected = [...pending].some((id) => !isSafeLegacyPathSegment(id));
-  const projectedPaths = readProjectedMemoryPaths(storage.dir);
+  const projectedPaths = await readProjectedMemoryPaths(storage.dir, abortSignal);
   const walked = [
     ...(await storage.collectActiveMemoryPaths({ abortSignal, propagateReadErrors: true })),
     ...(await storage.collectColdMemoryPaths({ abortSignal, propagateReadErrors: true })),
