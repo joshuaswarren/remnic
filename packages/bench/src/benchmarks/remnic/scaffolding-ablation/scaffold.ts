@@ -1,0 +1,154 @@
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { register } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { EngramAccessHttpServer, EngramAccessService, Orchestrator, parseConfig } from "@remnic/core";
+import type { EngramAccessRecallResponse } from "@remnic/core";
+import { closeAllCodegraphStores } from "@remnic/core/coding/codegraph-runtime.js";
+import type { CodegraphSurfaceRequest } from "@remnic/core/coding/codegraph-surfaces.js";
+import { rebuildMemoryProjection } from "@remnic/core/maintenance/rebuild-memory-projection.js";
+import { composeMemoryEnvelope } from "@remnic/core/write-envelope";
+import type { ComponentId } from "./arms.js";
+import type { AblationFixture, AblationTask } from "./tasks.js";
+
+export interface ScaffoldBlock {
+  /** What the component would put in the prompt. Empty when it has nothing to say about the task. */
+  text: string;
+  latencyMs: number;
+}
+export type TaskScaffold = Record<ComponentId, ScaffoldBlock>;
+
+const SESSION = "scaffolding-ablation";
+const TOKEN = "scaffolding-ablation";
+const TOP_K = 4;
+
+/**
+ * Core loads the optional engine from its own location, where a workspace checkout
+ * has no link to it. This hook only supplies the location of the real package that
+ * bench already depends on, and only after normal resolution fails.
+ */
+function makeCodingGraphResolvable(): void {
+  const hook = `
+    let url;
+    export function initialize(data) { url = data.url; }
+    export async function resolve(specifier, context, next) {
+      try { return await next(specifier, context); } catch (error) {
+        if (specifier !== "@remnic/coding-graph") throw error;
+        return { url, shortCircuit: true };
+      }
+    }`;
+  register(`data:text/javascript,${encodeURIComponent(hook)}`, {
+    data: { url: import.meta.resolve("@remnic/coding-graph") },
+  });
+}
+
+async function writeRepository(repoRoot: string, files: ReadonlyMap<string, string>): Promise<void> {
+  for (const [file, body] of files) {
+    const target = path.join(repoRoot, file);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, body);
+  }
+  // Ignore the caller's git config, hooks and GIT_DIR so the fixture is the same everywhere.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  const git = (...args: string[]) =>
+    execFileSync("git", args, {
+      cwd: repoRoot,
+      env: { ...env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1" },
+      stdio: "pipe",
+    });
+  git("init", "-q");
+  git("add", "-A");
+  git("-c", "user.name=bench", "-c", "user.email=bench@example.com", "commit", "-qm", "fixture");
+}
+
+/**
+ * Runs real Remnic recall (over HTTP, as hosts do) and the real codegraph tools for
+ * every task. Each block is collected once and reused by every arm and trial, so arms
+ * differ only in which blocks they include.
+ */
+export async function collectScaffolds(fixture: AblationFixture): Promise<Map<string, TaskScaffold>> {
+  makeCodingGraphResolvable();
+  const root = await mkdtemp(path.join(os.tmpdir(), "remnic-ablation-"));
+  const repoRoot = path.join(root, "repo");
+  const memoryDir = path.join(root, "memory");
+  const orchestrator = new Orchestrator(parseConfig({
+    memoryDir,
+    workspaceDir: path.join(root, "workspace"),
+    qmdEnabled: false,
+    embeddingFallbackEnabled: false,
+    namespacesEnabled: false,
+    codingKnowledge: { enabled: true, codegraphTools: true },
+  }));
+  const service = new EngramAccessService(orchestrator);
+  const server = new EngramAccessHttpServer({ service, port: 0, authToken: TOKEN, adminConsoleEnabled: false });
+
+  try {
+    await writeRepository(repoRoot, fixture.files);
+    await orchestrator.initialize();
+    await orchestrator.deferredReady;
+    for (const fact of fixture.facts) {
+      await orchestrator.storage.writeSealedMemory(
+        composeMemoryEnvelope({ content: fact, category: "fact" }, { source: "runbook" }),
+      );
+    }
+    await rebuildMemoryProjection({ memoryDir, storage: orchestrator.storage, dryRun: false });
+    orchestrator.setCodingContextForSession(SESSION, {
+      projectId: "scaffolding-ablation",
+      branch: "main",
+      rootPath: repoRoot,
+      defaultBranch: "main",
+    });
+    const { port } = await server.start();
+
+    const recall = async (query: string): Promise<string> => {
+      const response = await fetch(`http://127.0.0.1:${port}/engram/v1/recall`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify({ query, mode: "full", namespace: "default", topK: TOP_K, disclosure: "section" }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) throw new Error(`memory_recall failed: HTTP ${response.status}`);
+      // SAFETY: only `context` is read, and its type is checked on the next line.
+      const { context } = await response.json() as EngramAccessRecallResponse;
+      if (typeof context !== "string") throw new Error("memory_recall returned no context field");
+      return context;
+    };
+    const codegraph = async (request: CodegraphSurfaceRequest): Promise<string> => {
+      const response = await service.codegraphTool({ ...request, repoRoot, sessionKey: SESSION });
+      if (!response.ok) throw new Error(`codegraph_${request.tool} failed: ${response.code}: ${response.message}`);
+      return JSON.stringify(response.result);
+    };
+    const timed = async (call: () => Promise<string>): Promise<ScaffoldBlock> => {
+      const started = performance.now();
+      const text = await call();
+      return { text, latencyMs: performance.now() - started };
+    };
+    const collect = async ({ question, symbol }: AblationTask): Promise<TaskScaffold> => {
+      const aboutSymbol = (request: (name: string) => CodegraphSurfaceRequest) =>
+        symbol === undefined ? { text: "", latencyMs: 0 } : timed(() => codegraph(request(symbol)));
+      return {
+        memory_recall: await timed(() => recall(question)),
+        codegraph_search_graph: await aboutSymbol((name) => ({ tool: "search_graph", query: name, limit: 5 })),
+        codegraph_trace_path: await aboutSymbol((name) => ({ tool: "trace_path", start: name, direction: "inbound", depth: 2 })),
+        codegraph_get_snippet: await aboutSymbol((name) => ({ tool: "get_snippet", qualifiedName: name })),
+        codegraph_get_architecture: await timed(() => codegraph({ tool: "get_architecture" })),
+      };
+    };
+
+    await codegraph({ tool: "index", mode: "full" });
+    // Discard one pass per suite so first-call warm-up is not charged to whichever task runs first.
+    for (const suite of new Set(fixture.tasks.map((task) => task.suite))) {
+      const first = fixture.tasks.find((task) => task.suite === suite);
+      if (first) await collect(first);
+    }
+    const scaffolds = new Map<string, TaskScaffold>();
+    for (const task of fixture.tasks) scaffolds.set(task.id, await collect(task));
+    return scaffolds;
+  } finally {
+    await server.stop();
+    await closeAllCodegraphStores();
+    await orchestrator.destroy();
+    await rm(root, { recursive: true, force: true });
+  }
+}
