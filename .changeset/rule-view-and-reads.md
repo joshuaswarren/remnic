@@ -2,12 +2,9 @@
 "@remnic/core": patch
 ---
 
-Recall no longer waits for all rule files to be read again after writes to the store.
+Recall no longer waits for the verified-rule view to be rebuilt on a store with steady writes.
 
-- Writes by the same process are applied to the verified-rule view, also when they overlap or land while the view is being built. Recalls that need a rebuild share one. A view older than `hotMemoriesCacheTtlMs` is served while it is refreshed in the background, for up to ten minutes.
-- After a write by another process the view is still rebuilt, but only rule, procedure and rule source files that changed are read. Every file is checked, so an edit by any process or editor is seen at the next rebuild. An unchanged file is read again once per `hotMemoriesCacheTtlMs`.
-- The dated rule folders are listed together instead of one after another.
-
-With the hot-memories cache off every file is read as before. With `scopedCacheInvalidationEnabled: false` no parsed files are kept.
+- Writes by the same process are applied to the view, also when they overlap or land while it is being built. Recalls that need a rebuild share one. A view older than `hotMemoriesCacheTtlMs` is served while it is refreshed in the background, for up to ten minutes. A write by another process still forces a rebuild.
+- A rebuild lists the dated rule folders together instead of one after another, and checks each unchanged file with one call instead of three. An unchanged file is still read again once per `hotMemoriesCacheTtlMs`, for file systems without reliable times.
 
 Stability: stable

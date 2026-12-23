@@ -9,6 +9,7 @@ import {
   ruleViewChangeAt,
   settleRuleViewChange,
 } from "./storage/rule-view-changes.js";
+import { clearEntityFiles, forgetEntityFiles } from "./storage/entity-file-reuse.js";
 import { clearQmdRecallCache, qmdRecallCacheSize } from "./qmd-recall-cache.js";
 
 interface CacheEntry {
@@ -786,6 +787,7 @@ export function forgetAllForDir(baseDir: string): void {
   invalidateAllForDir(baseDir);
   // The recorded writes hold the text of the memories they added.
   forgetRuleViewChanges(baseDir);
+  forgetEntityFiles(baseDir);
   countRelease(baseDir);
 }
 
@@ -911,6 +913,7 @@ export function clearMemoryCache(baseDir?: string): void {
   for (const layer of ALL_CACHE_LAYERS) {
     layer.clearAll();
   }
+  clearEntityFiles();
   hotCacheReadStats.validatedHits = 0;
   hotCacheReadStats.fullScans = 0;
   entityCacheStats.hits = 0;
