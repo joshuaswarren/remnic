@@ -33,7 +33,8 @@ Remnic's `localLlmUrl` and `localLlmFastUrl` point here. One proxy, three rules:
    then 503. Caller deadlines are respected structurally: the disconnect
    watcher aborts any wait the moment the caller gives up (fast ops cap at
    localLlmFastTimeoutMs=150 s, task ops at localLlmTimeoutMs=600 s).
-2. Everything else (GET /v1/models, backend detection) passes to MiniMax.
+2. Every other GET (/v1/models, backend detection) passes to MiniMax. Any
+   other POST gets a 404 here, so no request text leaves through this route.
 3. GET /health reports queue depth (in-flight + busy-wait counters)
    without touching any upstream.
 
@@ -43,6 +44,7 @@ shortcut: non-streaming only; Remnic does not stream these calls.
 Cancellation: when the downstream caller disconnects, the pending upstream
 request is torn down promptly (see _cancellable_open); no fallback is sent.
 """
+import base64
 import contextlib
 import errno
 import functools
@@ -54,6 +56,7 @@ import random
 import select
 import socket
 import ssl
+import struct
 import sys
 import urllib.parse
 import threading
@@ -553,6 +556,43 @@ def load_embed_pool():
     return read_pool_file("EMBED_POOL_FILE", EMBED_POOL_FILE)[0]
 
 
+def _is_whole_number(value):
+    # JSON has one number type, so 768.0 counts. True is an int in Python, and does not.
+    return type(value) is int or (type(value) is float and value.is_integer())
+
+
+def embed_targets(pool):
+    """pool_targets for an embed pool, which also fixes the vector size every answer must have."""
+    dims = pool.get("dimensions")
+    # Text or a fraction never equals a vector's length: every good answer would
+    # look wrong and mark its member down.
+    if dims is not None and not (_is_whole_number(dims) and dims >= 0):
+        return None, "an embed pool's dimensions must be a whole number"
+    return pool_targets(pool, EMBED_MEMBER_SLOTS)
+
+
+def embed_request_problem(payload):
+    """Why no member could answer this request, or None.
+
+    A member whose answer has the wrong shape is marked down. For these requests
+    no answer has the right shape, so sending them on would mark down every member.
+    """
+    inputs = payload.get("input")
+    if not isinstance(inputs, (str, list)) or inputs == []:
+        return "input must be text or a non-empty list"
+    # A list mixing numbers with text could be one input or several, so there is
+    # no row count to check an answer against.
+    if isinstance(inputs, list) and any(isinstance(item, (int, float)) for item in inputs) \
+            and not all(type(item) is int for item in inputs):
+        return "a token list must hold whole numbers only"
+    if payload.get("encoding_format") not in (None, "float", "base64"):
+        return "encoding_format must be float or base64"
+    dims = payload.get("dimensions")
+    if dims is not None and not (_is_whole_number(dims) and dims >= 0):
+        return "dimensions must be a whole number"
+    return None
+
+
 def pool_problems():
     """Why each pool cannot serve, or None when it can. Same checks a request runs."""
     problems = {}
@@ -563,7 +603,7 @@ def pool_problems():
     ):
         pool, problem = read_pool_file(env_name, path)
         if pool:
-            _targets, problem = pool_targets(pool, slots)
+            _targets, problem = embed_targets(pool) if field == "embed_pool" else pool_targets(pool, slots)
         problems[field] = problem
     return problems
 
@@ -580,9 +620,19 @@ def warn_unusable_pools():
             print(f"remnic-llm-proxy: {routes[field]} will answer 503: {problem}", file=sys.stderr, flush=True)
 
 
-def _embed_rows_ok(data, expected_dims, expected_count):
+def _decode_vector(text):
+    """Numbers in a base64 embedding (little-endian float32), or None when it is not one."""
+    try:
+        raw = base64.b64decode(text, validate=True)
+        return list(struct.unpack(f"<{len(raw) // 4}f", raw))
+    except (ValueError, struct.error):
+        return None
+
+
+def _embed_rows_ok(data, expected_dims, expected_count, allow_base64=False):
     """True only for a well-formed embedding batch: an object with a `data`
-    list of exactly one vector per input, each matching the expected dims."""
+    list of exactly one vector per input, each matching the expected dims.
+    A vector may be base64 text only when the caller asked for that."""
     try:
         parsed = json.loads(data)
     except (ValueError, TypeError):
@@ -593,14 +643,17 @@ def _embed_rows_ok(data, expected_dims, expected_count):
     if not isinstance(rows, list) or len(rows) != expected_count:
         return False
     for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("embedding"), list):
+        vector = row.get("embedding") if isinstance(row, dict) else None
+        if allow_base64 and isinstance(vector, str):
+            vector = _decode_vector(vector)
+        if not isinstance(vector, list):
             return False
-        if expected_dims and len(row["embedding"]) != expected_dims:
+        if expected_dims and len(vector) != expected_dims:
             return False
         try:
             components_ok = all(
                 isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-                for v in row["embedding"]
+                for v in vector
             )
         except OverflowError:
             # An oversized JSON int overflows the int->float conversion.
@@ -736,11 +789,14 @@ class Handler(BaseHTTPRequestHandler):
         pool, refuse_reason = read_pool_file("EMBED_POOL_FILE", EMBED_POOL_FILE)
         targets = None
         if pool:
-            targets, refuse_reason = pool_targets(pool, EMBED_MEMBER_SLOTS)
+            targets, refuse_reason = embed_targets(pool)
         if targets is None:
             with _lock:
                 _health["embed_last_503_unix"] = time.time()
             return 503, json.dumps({"error": f"embed pool missing or disabled ({refuse_reason})"}).encode()
+        problem = embed_request_problem(payload)
+        if problem:
+            return 400, json.dumps({"error": problem}).encode()
         pool_dims = pool.get("dimensions")
         req_dims = payload.get("dimensions")
         if pool_dims and req_dims and req_dims != pool_dims:
@@ -776,7 +832,8 @@ class Handler(BaseHTTPRequestHandler):
                         # a late attempt cannot hold the slot past the budget.
                         status, data = post(target["base"], self.path, body, auth, self.connection,
                                             min(EMBED_TIMEOUT_S, max(0.0, deadline - time.monotonic())))
-                        ok200 = status == 200 and _embed_rows_ok(data, expected_dims, expected_count)
+                        ok200 = status == 200 and _embed_rows_ok(
+                            data, expected_dims, expected_count, payload.get("encoding_format") == "base64")
                         mark_down = (status in BUSY_STATUSES or status == TIMEOUT_STATUS
                                      or (status == 200 and not ok200))
                     finally:
@@ -856,10 +913,13 @@ class Handler(BaseHTTPRequestHandler):
             # Match pool endpoints on the parsed path: a query string or an
             # empty/invalid body must not fall through to the MiniMax
             # passthrough, which would forward the caller's Authorization.
-            route_path = urllib.parse.urlparse(self.path).path
+            # The same goes for a trailing slash, which is dropped here.
+            url = urllib.parse.urlparse(self.path)
+            route_path = url.path.rstrip("/")
             chat_op = method == "POST" and route_path.endswith("/chat/completions")
             embed_op = method == "POST" and route_path.endswith("/embeddings")
             if chat_op or embed_op:
+                self.path = url._replace(path=route_path).geturl()
                 try:
                     payload = json.loads(body) if body else None
                 except ValueError:
@@ -870,6 +930,10 @@ class Handler(BaseHTTPRequestHandler):
                     status, data = self._route_chat(payload)
                 else:
                     status, data = self._embed_via_pool(payload)
+            elif method == "POST":
+                # Only GETs may leave: a pool path spelled another way (/v1/Embeddings,
+                # an encoded slash) would send the caller's text and key to the cloud.
+                status, data = 404, json.dumps({"error": "unknown route; POST is served for pool endpoints only"}).encode()
             else:
                 status, data = self._passthrough(method, body)
         except CallerDisconnected:
