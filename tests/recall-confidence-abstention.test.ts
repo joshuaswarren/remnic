@@ -134,10 +134,10 @@ test("only crossing the reliability line moves the entity mention epoch", () => 
   assert.equal(entityMentionEpoch.neutral(base, { ...base, confidence: 0.3 }), false);
 });
 
-test("the next recall after an outcome write judges the entity on that outcome", async () => {
+test("confidence and outcome writes reach the next entity recall", async () => {
   const orchestrator = await seed([STRONG], { gate: true });
   const { storage } = orchestrator;
-  const record = async (outcomes: { mw_success: number; mw_fail: number }) => {
+  const record = async (outcomes: Pick<Parameters<typeof storage.writeMemoryFrontmatter>[1], "confidence" | "mw_success" | "mw_fail">) => {
     const memory = (await storage.readAllMemories()).find((m) => m.content.includes("strongclaim"));
     assert.ok(memory);
     await storage.writeMemoryFrontmatter(memory, outcomes);
@@ -153,6 +153,11 @@ test("the next recall after an outcome write judges the entity on that outcome",
   assert.match(refuted, /not reliable enough/);
   assert.doesNotMatch(refuted, /strongclaim|entityclaim/);
   assert.match(await record({ mw_success: 9, mw_fail: 6 }), /strongclaim/);
+  assert.match(await record({ confidence: 0.9, mw_success: 0, mw_fail: 0 }), /strongclaim/);
+  const downgraded = await record({ confidence: 0.2 });
+  assert.match(downgraded, /not reliable enough/);
+  assert.doesNotMatch(downgraded, /strongclaim|entityclaim/);
+  assert.match(await record({ confidence: 0.9 }), /strongclaim/);
 });
 
 test("a rebuild that finishes during a recall does not leave it on the old outcome", async (t) => {
@@ -311,6 +316,41 @@ test("an outcome written during the reliability read does not leave a stale pair
   assert.equal(wrote, true, "the outcome landed during the read");
   assert.doesNotMatch(await recall(), /savedrationale/);
 });
+
+for (const [gate, confidence, reconstructs] of [
+  [true, 0.2, false], [true, 0.9, true], [true, undefined, true], [false, 0.2, true],
+] as const) {
+  test(`reconstruction seeds respect confidence: gate=${gate} confidence=${confidence}`, async () => {
+    const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-reconstruction-confidence-"));
+    const orchestrator = new Orchestrator(parseConfig({
+      memoryDir, workspaceDir: path.join(memoryDir, "workspace"), qmdEnabled: true,
+      memoryReconstructionEnabled: true, entityRetrievalEnabled: false, knowledgeIndexEnabled: false,
+      embeddingFallbackEnabled: false, initGateTimeoutMs: 1_000,
+      recallConfidenceGateEnabled: gate, recallConfidenceGateThreshold: 0,
+    }));
+    try {
+      const { storage } = orchestrator;
+      const entityRef = await storage.writeEntity("Project Orion", "project", ["Project Orion ships entityclaim."]);
+      const { id, memory } = await storage.writeMemory("fact", `The ${entityRef} team ships reconstructionseed.`, { confidence });
+      const hits = [{ docid: id, path: memory.path, snippet: memory.content, score: 0.9, confidence }];
+      const qmd: Pick<typeof orchestrator.qmd, "isAvailable" | "hybridSearch" | "search"> = {
+        isAvailable: () => true,
+        hybridSearch: async (...args) => { assert.match(args[0], /orion/i); return hits; },
+        search: async (...args) => { assert.match(args[0], /orion/i); return hits; },
+      };
+      Object.assign(orchestrator, { qmd });
+      const context = await orchestrator.recall(QUERY, "reconstruction", { mode: "full" });
+      assert.equal(context.includes("[Entity: "), reconstructs, context);
+      if (reconstructs) assert.match(context, /entityclaim/);
+      else {
+        assert.match(context, ABSTENTION);
+        assert.doesNotMatch(context, /entityclaim|reconstructionseed/);
+      }
+    } finally {
+      await orchestrator.destroy();
+    }
+  });
+}
 
 test("with the gate off, recall is unchanged", async () => {
   const context = await recallWith([WEAK, REFUTED], { gate: false });

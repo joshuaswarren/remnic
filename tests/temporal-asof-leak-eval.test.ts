@@ -167,6 +167,22 @@ test("asOf eval: a pinned recall leaves recovery state for the next unpinned one
   await assert.rejects(stat(signalPath), { code: "ENOENT" }, "an unpinned recall still consumes the signal");
 });
 
+test("asOf eval: compaction recovery survives a pin with transcripts disabled", async () => {
+  const orchestrator = await makeOrchestrator({ transcriptEnabled: false, compactionResetEnabled: true });
+  const session = "compaction-only";
+  const { workspaceDir } = orchestrator.config;
+  await mkdir(workspaceDir, { recursive: true });
+  const signalPath = path.join(workspaceDir, `.compaction-reset-signal-${sanitizeSessionKeyForFilename(session)}`);
+  await writeFile(signalPath, JSON.stringify({ sessionKey: session, compactedAt: new Date().toISOString() }));
+  await writeFile(path.join(workspaceDir, "BOOT.md"), "independentrecovery");
+  const pinned = await orchestrator.recall(QUERY, session, { mode: "full", asOf: TIMELINE[1].from });
+  assert.doesNotMatch(pinned, /independentrecovery/);
+  assert.ok((await stat(signalPath)).isFile());
+  const current = await orchestrator.recall(QUERY, session, { mode: "full" });
+  assert.match(current, /independentrecovery/);
+  await assert.rejects(stat(signalPath), { code: "ENOENT" });
+});
+
 test("asOf eval: diagnostics do not report sections the pin removed", async () => {
   const orchestrator = await makeOrchestrator({
     identityContinuityEnabled: true,

@@ -146,22 +146,26 @@ test("episodic context: flag on injects grouped episodes within budget", async (
 });
 
 test("episodic context: a memory the confidence gate dropped contributes no episode", async () => {
-  for (const gate of [false, true]) {
+  for (const [gate, confidence, failures, expected] of [
+    [false, 0.2, 0, true], [true, 0.2, 0, false],
+    [true, 0.9, 3, false], [true, 0.9, 0, true],
+  ] as const) {
     const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-episodic-gate-"));
+    const orchestrator = await buildOrchestrator(memoryDir, true, gate);
     try {
-      const orchestrator = await buildOrchestrator(memoryDir, true, gate);
       await seedArchive(orchestrator);
       const storage = await orchestrator.getStorage("default");
       await storage.ensureDirectories();
-      await storage.writeMemory("fact", "The atlas cluster stores its graph in postgres.", {
+      const { memory } = await storage.writeMemory("fact", "The atlas cluster stores its graph in postgres.", {
         source: "test",
-        confidence: 0.2,
+        confidence,
         sources: [provenance(1)],
       });
+      if (failures > 0) await storage.writeMemoryFrontmatter(memory, { mw_fail: failures });
       const context = await orchestrator.recall("where does the atlas cluster store data?", SESSION_KEY);
-      assert.equal(context.includes("## Source Episodes"), !gate, `gate=${gate}\n${context}`);
-      await orchestrator.destroy();
+      assert.equal(context.includes("## Source Episodes"), expected, `gate=${gate} confidence=${confidence} failures=${failures}\n${context}`);
     } finally {
+      await orchestrator.destroy();
       await rm(memoryDir, { recursive: true, force: true });
     }
   }
