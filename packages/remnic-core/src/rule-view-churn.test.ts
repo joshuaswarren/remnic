@@ -216,7 +216,7 @@ test("after random overlapping changes the cached view equals a fresh rebuild", 
   assert.ok(applied > refused * 4, `${applied} writes went through and ${refused} did not`);
 });
 
-test("a purge or a key change also forgets the recorded writes", () => {
+test("a purge or a key change also forgets the recorded writes", async () => {
   const dir = "/synthetic/forgotten-store";
   const other = "/synthetic/other-store";
   for (const store of [dir, other]) {
@@ -229,5 +229,5 @@ test("a purge or a key change also forgets the recorded writes", () => {
   assert.equal(ruleViewChangeAt(dir, 1, ""), null);
   assert.equal(ruleViewChangeAt(dir, 2, ""), null);
   assert.deepEqual(ruleViewChangeAt(other, 1, ""), {});
-  return waiting; // a view that waits for the write must not wait forever
+  await waiting; // a view that waits for the write must not wait forever
 });
