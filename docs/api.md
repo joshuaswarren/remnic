@@ -594,7 +594,8 @@ Evidence this is ruled out: import a.gz -> bad magic number
 
 - `know_fact` reads `Verified fact: ...`. "Verified" is the writer's word: Remnic stores the evidence and does not check it.
 - Leave `knowledge` out for a guess. Without evidence the write is refused.
-- The kind is also a reserved tag (`know_fact`, `know_fail`), which cannot be set by hand.
+- The kind is also a reserved tag (`know_fact`, `know_fail`), which cannot be set without a matching `knowledge` value.
+- `suggestion_submit` and `POST /engram/v1/suggestions` take the same two parameters.
 - Other facts are never merged into a knowledge record. When a dead end is overturned, store the new record; both stay until one is forgotten or resolved as a contradiction.
 - Automatic extraction does not create knowledge records, because a conversation is not evidence.
 

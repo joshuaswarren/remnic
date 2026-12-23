@@ -40,7 +40,16 @@ test("a guess is refused: a kind needs evidence, evidence needs a kind, and the 
   assert.match(issues({ content: CLAIM, knowledge: "know_fail", evidence: "   " }).join(), /evidence/);
   assert.match(issues({ content: CLAIM, evidence: "seen" }).join(), /knowledge: evidence needs knowledge/);
   assert.match(issues({ content: CLAIM, knowledge: "maybe", evidence: "seen" }).join(), /knowledge/);
-  assert.match(issues({ content: CLAIM, tags: ["know_fact"] }).join(), /tags: know_fact and know_fail are reserved/);
+  const reserved = /tags: know_fact and know_fail are reserved/;
+  assert.match(issues({ content: CLAIM, tags: ["know_fact"] }).join(), reserved);
+  assert.match(issues({ content: CLAIM, knowledge: "know_fact", evidence: "seen", tags: ["know_fail"] }).join(), reserved);
+});
+
+test("a record sent again with its own tag is the same record", () => {
+  const record = { content: CLAIM, knowledge: "know_fail" as const, evidence: "bad magic", tags: ["importer"] };
+  const first = memoryStoreRequestSchema.parse(record);
+  const again = memoryStoreRequestSchema.parse({ ...record, tags: first.tags });
+  assert.deepEqual(again, first);
 });
 
 test("a write without the new fields parses to exactly what it did before", () => {

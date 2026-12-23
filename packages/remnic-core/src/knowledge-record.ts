@@ -51,6 +51,6 @@ export function composeKnowledgeRecord(record: KnowledgeRecordInput): StoredKnow
   const [claim, evidence] = [record.claim, record.evidence].map((text) => text.replace(/\s+/g, " ").trim());
   return {
     content: `${label.claim}: ${claim}\n${label.evidence}: ${evidence}`,
-    tags: [record.kind, ...(record.tags ?? [])],
+    tags: [...new Set([record.kind, ...(record.tags ?? [])])],
   };
 }
