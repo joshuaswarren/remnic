@@ -132,6 +132,12 @@ async function timeIt<T>(fn: () => Promise<T>): Promise<number> {
   return performance.now() - t0;
 }
 
+async function timeItValue<T>(fn: () => Promise<T>): Promise<[number, T]> {
+  const t0 = performance.now();
+  const value = await fn();
+  return [performance.now() - t0, value];
+}
+
 function leg(name: string, ms: number[]): SearchLatencyLeg {
   if (ms.length === 0) throw new Error(`no samples were recorded for ${name}`);
   const sorted = [...ms].sort((a, b) => a - b);
@@ -177,6 +183,13 @@ async function makeHarness(memoryDir: string, corpusSize: number): Promise<Harne
     }),
   );
   try {
+    // Stub the daemon probe BEFORE initialize(): on a host with qmd installed
+    // the startup probe would exec the real binary and could register this
+    // throwaway memoryDir as a host collection. probe=false also skips the
+    // startup collection ensure and swaps deps.qmd to NoopSearchBackend, which
+    // stubQmd re-arms below once init is done.
+    orchestrator.qmd.probe = async () => false;
+    orchestrator.qmd.isAvailable = () => false;
     await orchestrator.initialize();
     for (let index = 0; index < corpusSize; index += 1) {
       const envelope = composeMemoryEnvelope(
@@ -260,7 +273,11 @@ async function qmdClientLegs(dir: string, samples: number, results: number) {
   const daemonSession = {
     isActive: () => true,
     isLoading: () => false,
-    callTool: async () => mcpPayload(results),
+    calls: 0,
+    callTool: async () => {
+      daemonSession.calls += 1;
+      return mcpPayload(results);
+    },
   };
   // SAFETY: the leg drives the daemon path with no real qmd process; these are
   // the only private members `search()` reads for availability and transport,
@@ -273,8 +290,30 @@ async function qmdClientLegs(dir: string, samples: number, results: number) {
   for (let index = 0; index < samples; index += 1) {
     // A distinct query per sample keeps the cold leg off the QMD search cache.
     const query = `${recallQuery(index)} sample ${index}`;
-    cold.push(await timeIt(() => client.search(query)));
-    warm.push(await timeIt(() => client.search(query)));
+    const callsBeforeCold = daemonSession.calls;
+    const [coldMs, coldResult] = await timeItValue(() => client.search(query));
+    cold.push(coldMs);
+    // The leg must actually parse the fake daemon's payload: an empty answer
+    // would let the leg pass while measuring nothing.
+    if (coldResult.length !== results) {
+      throw new Error(`qmd client cold search returned ${JSON.stringify(coldResult)}, ` +
+        `expected ${results} parsed results`);
+    }
+    if (coldResult[0]?.path !== "facts/doc0.md") {
+      throw new Error("qmd client cold search did not return the synthetic payload");
+    }
+    if (daemonSession.calls !== callsBeforeCold + 1) {
+      throw new Error("qmd client cold search did not call the fake daemon");
+    }
+    const callsBeforeWarm = daemonSession.calls;
+    const [warmMs, warmResult] = await timeItValue(() => client.search(query));
+    warm.push(warmMs);
+    if (warmResult.length !== results) {
+      throw new Error("qmd client warm search lost the cached results");
+    }
+    if (daemonSession.calls !== callsBeforeWarm) {
+      throw new Error("qmd client warm search hit the daemon instead of the search cache");
+    }
   }
   return { cold: leg("qmd_client_search_cold", cold), warm: leg("qmd_client_search_warm", warm) };
 }

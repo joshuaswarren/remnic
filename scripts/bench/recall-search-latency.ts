@@ -13,6 +13,7 @@
 
 import {
   RECALL_SEARCH_LATENCY_BUDGET_MS,
+  RECALL_SEARCH_LATENCY_SAMPLES,
   runRecallSearchLatencyFixture,
 } from "../../packages/remnic-core/src/testing/recall-search-latency-fixture.js";
 
@@ -37,7 +38,32 @@ console.log(`hybrid top-up calls ${JSON.stringify(report.hybridTopUpCalls)}`);
 console.log(`source misses per leg ${JSON.stringify(report.sourceMisses)}`);
 console.log(`source retries per sample ${JSON.stringify(report.sourceRetries)}`);
 
-if (breached > 0) {
-  console.error(`${breached} leg(s) crossed the ${RECALL_SEARCH_LATENCY_BUDGET_MS}ms recall budget`);
+// A fast-but-wrong path must fail too: the suite's source/top-up guards, not
+// just the timing gate. A leg that silently fell back still exits non-zero.
+let pathFailures = 0;
+for (const [name, misses] of Object.entries(report.sourceMisses)) {
+  if (misses > 0) {
+    console.error(`${name} missed its required source on ${misses} sample(s)`);
+    pathFailures += 1;
+  }
+}
+const wantTopUps = {
+  recall_qmd_cold: 0,
+  recall_qmd_warm: 0,
+  recall_hybrid_topup_cold: RECALL_SEARCH_LATENCY_SAMPLES,
+  recall_hybrid_topup_warm: 0,
+};
+for (const [name, want] of Object.entries(wantTopUps)) {
+  const got = report.hybridTopUpCalls[name] ?? 0;
+  if (got !== want) {
+    console.error(`${name} ran ${got} hybrid top-up(s), expected ${want}`);
+    pathFailures += 1;
+  }
+}
+
+if (breached > 0 || pathFailures > 0) {
+  if (breached > 0) {
+    console.error(`${breached} leg(s) crossed the ${RECALL_SEARCH_LATENCY_BUDGET_MS}ms recall budget`);
+  }
   process.exit(1);
 }
