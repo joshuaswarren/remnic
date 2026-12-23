@@ -163,7 +163,7 @@ class ChatPoolProblemsTest(unittest.TestCase):
         self.assertEqual(self._health()["pool_problems"], {"pool": None, "recall_pool": None, "embed_pool": None})
 
     def test_embed_dimensions_that_are_not_a_number_refuse_the_pool(self):
-        reason = "an embed pool's dimensions must be a number of at least 1"
+        reason = "an embed pool's dimensions must be a whole number"
         for name, dimensions in (("text", "768"), ("flag", True), ("list", [768]), ("negative", -2)):
             with self.subTest(case=name):
                 self.mod.EMBED_POOL_FILE = self._write(f"dims-{name}", {**self.good, "dimensions": dimensions})

@@ -210,6 +210,33 @@ test("with scoped invalidation off, nothing is kept for reuse", async () => {
   });
 });
 
+test("turning scoped invalidation back on during a read does not keep that read", async () => {
+  await withStore(async (storage) => {
+    StorageManager.setScopedCacheInvalidationDefault(storage.dir, false);
+    await readWhile(storage, async () => {
+      bumpMemoryCorpusVersionForDir(storage.dir);
+      StorageManager.setScopedCacheInvalidationDefault(storage.dir, true);
+    });
+    assert.equal(getHotCacheEntry(storage.dir, storage.hotCacheKeyId()), null);
+  });
+});
+
+test("a change that does not name its file is seen even with the old size and modification time", async () => {
+  await withStore(async (storage) => {
+    const alpha = byName(await storage.readAllMemories(), "alpha").path;
+    const pinned = new Date(Math.floor(Date.now() / 1000) * 1000);
+    await utimes(alpha, pinned, pinned);
+    bumpMemoryCorpusVersionForDir(storage.dir);
+    assert.deepEqual(names(await storage.readAllMemories()), ["alpha", "bravo", "charlie"]);
+
+    // What offline sync does: replace a file, restore its time, then invalidate without a path.
+    const raw = await readFile(alpha, "utf8");
+    await writeFile(alpha, raw.replace("alpha overtaken", "omega overtaken"));
+    await utimes(alpha, pinned, pinned);
+    storage.invalidateAllMemoriesCacheForDir();
+    assert.deepEqual(names(await storage.readAllMemories()), ["bravo", "charlie", "omega"]);
+  });
+});
 test("a read that was running when the memories were released does not bring them back", async () => {
   await withStore(async (storage) => {
     await readWhile(storage, async () => {

@@ -154,14 +154,25 @@ export function keepOvertakenScan(
 }
 
 /**
- * A memory changed: stop serving the entry, but keep it as a reuse source like
- * {@link keepOvertakenScan} does. An entry without a snapshot cannot be checked
- * against disk, so it is dropped.
+ * Run an invalidation for a change to exactly one known file. The entry is no
+ * longer served, but stays as a reuse source like {@link keepOvertakenScan}
+ * leaves one, without the stamp of that file.
+ *
+ * Only for a known file: a change that does not name its files may have restored
+ * a file's old size and modification time, as offline sync can, and then the
+ * stamps prove nothing. `changedPath` undefined drops the entry.
  */
-function retireHotEntry(baseDir: string): void {
+export function invalidateForChangedFile(
+  baseDir: string,
+  changedPath: string | undefined,
+  invalidate: (baseDir: string) => void,
+): void {
   const entry = hotCacheByDir.get(baseDir);
-  if (entry?.stats && isHotReuseAllowed(baseDir)) entry.version = 0;
-  else hotCacheByDir.delete(baseDir);
+  invalidate(baseDir);
+  if (changedPath === undefined || !entry?.stats || !isHotReuseAllowed(baseDir)) return;
+  entry.version = 0;
+  entry.stats.delete(changedPath);
+  hotCacheByDir.set(baseDir, entry);
 }
 
 /**
@@ -595,7 +606,7 @@ export const ALL_CACHE_LAYERS: readonly MemoryCacheLayer[] = [
     name: "hot-memories",
     scope: "dir",
     evictOn: { "memory-create": true, "memory-mutate": true, "secure-key-change": true },
-    invalidateForDir: retireHotEntry,
+    invalidateForDir: (baseDir) => void hotCacheByDir.delete(baseDir),
     clearAll: () => hotCacheByDir.clear(),
     // A retired entry is never served, only checked file by file for reuse.
     hasEntriesFor: (baseDir) => (hotCacheByDir.get(baseDir)?.version ?? 0) !== 0,
@@ -674,13 +685,12 @@ export function invalidateAllForDir(baseDir: string): void {
 }
 
 /**
- * {@link invalidateAllForDir}, and also release the memories themselves instead
- * of keeping them for reuse. For a changed encryption key, after which decrypted
+ * {@link invalidateAllForDir}, and also keep a read that is running from bringing
+ * the memories back. For a changed encryption key and a purge, after which the
  * text must not stay in this process.
  */
 export function forgetAllForDir(baseDir: string): void {
   invalidateAllForDir(baseDir);
-  hotCacheByDir.delete(baseDir);
   countRelease(baseDir);
 }
 

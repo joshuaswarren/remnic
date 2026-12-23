@@ -85,6 +85,7 @@ import {
   invalidateDerivedAndGlobalForDir,
   layersKeptAfterAccessFlush,
   withFlushedAccess,
+  invalidateForChangedFile,
   invalidateForScope,
   invalidateForScopeExceptHot,
   setCachedMemories,
@@ -2407,7 +2408,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
   }
 
-  protected bumpMemoryStatusVersion(): void {
+  protected bumpMemoryStatusVersion(changedPath?: string): void {
     this.bumpSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir);
     // Corpus sentinel too: peers rescan after status/lifecycle/bulk mutations
     // (#1902); invalidateAllForDir below stops serving the hot layer locally.
@@ -2415,7 +2416,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // Invalidation chokepoint (#1535): several status mutations (supersede,
     // archiveMemories, commitment cleanup) never call invalidateAllMemoriesCache;
     // the TTL-based QMD caches need this eager clear.
-    invalidateAllForDir(this.baseDir);
+    invalidateForChangedFile(this.baseDir, changedPath, invalidateAllForDir);
   }
 
   /** An entity file changed. Memory-status moves for the entity views keyed on it, but no memory file did. */
@@ -4551,7 +4552,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    *  exclusively by invalidateColdMemoriesCache(), which is called only when
    *  cold content actually changes (hot→cold demotions, writeMemoryFileAtomic
    *  inside cold/, archiveMemory, etc.). */
-  protected invalidateAllMemoriesCache(opts?: { indexedText?: boolean }): void {
+  protected invalidateAllMemoriesCache(opts?: { indexedText?: boolean; changedPath?: string }): void {
     deleteInFlightReadsForDir(this.baseDir);
     // The hot layer is no longer served (below); the corpus sentinel makes PEER
     // processes rescan as well (#1902).
@@ -4563,7 +4564,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // touch entity-derived state also bump the status version.
     // scopedCacheInvalidationEnabled=false clears every layer (rollback lever).
     if (StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true) {
-      invalidateForScope(this.baseDir, "memory-mutate");
+      invalidateForChangedFile(this.baseDir, opts?.changedPath, (dir) => invalidateForScope(dir, "memory-mutate"));
     } else {
       invalidateAllForDir(this.baseDir);
     }
@@ -4740,7 +4741,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * corpus, unlike readAllMemories().
    */
   async collectActiveMemoryPaths(
-    options?: { propagateReadErrors?: boolean } & CorpusReadOptions,
+    options?: Parameters<MemoryReadStore["collectActiveMemoryPaths"]>[0],
   ): Promise<string[]> {
     return this.memoryReadStore.collectActiveMemoryPaths(options);
   }
@@ -5448,7 +5449,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     );
     if (beforeStatus !== afterStatus) {
       // Status change bumps memory-status; a corpus bump does not cover it (#1902).
-      this.bumpMemoryStatusVersion();
+      this.bumpMemoryStatusVersion(memory.path);
     }
     return true;
   }
@@ -7071,7 +7072,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         readMemoryByPath: (filePath) => this.readMemoryByPath(filePath),
         isColdOrArchiveTierPath: (memoryPath) => this.isColdOrArchiveTierPath(memoryPath),
         invalidateColdMemoriesCache: () => this.invalidateColdMemoriesCache(),
-        invalidateAllMemoriesCache: () => this.invalidateAllMemoriesCache({ indexedText: mentionUnchanged ? false : undefined }),
+        invalidateAllMemoriesCache: () => this.invalidateAllMemoriesCache({ indexedText: mentionUnchanged ? false : undefined, changedPath: currentBefore.path }),
         bumpMemoryCorpusVersion: () => this.bumpMemoryCorpusVersion({ indexedText: mentionUnchanged ? false : undefined }),
         appendLifecycleEvent: async () => {
           let lifecycleEvents: MemoryLifecycleEvent[] = [];
@@ -7106,7 +7107,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
             correlationId: operationId,
           });
         },
-        bumpMemoryStatusVersion: () => (unvouchHotPath(this.baseDir, currentBefore.path), this.bumpMemoryStatusVersion()),
+        bumpMemoryStatusVersion: () => this.bumpMemoryStatusVersion(currentBefore.path),
         hasExactTombstone: (input) => this.hasExactTombstone(input),
         appendTombstone: (input) => this.appendTombstone(input),
         writeSealedMemory: (envelope, extras) => this.writeSealedMemory(envelope, extras),
