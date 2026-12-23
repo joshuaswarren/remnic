@@ -13,6 +13,7 @@ import {
 import { log } from "../logger.js";
 import { createRecallSectionMetricRecorder } from "../recall-qos.js";
 import type { StorageManager } from "../storage.js";
+import type { MemoryFile } from "../types.js";
 import type { RecallInternalDeps } from "./recall-internal-deps.js";
 
 type RecordRecallSectionMetric = ReturnType<
@@ -153,45 +154,96 @@ export const PREFERENCE_REFRESH_MS = 5 * 60_000;
 
 type PreferenceStorage = Pick<
   StorageManager,
-  "dir" | "hotCacheKeyId" | "isHotCacheEnabled" | "getMemoryLifecycleVersion" | "readAllMemories"
+  "dir" | "hotCacheKeyId" | "isHotCacheEnabled" | "getMemoryLifecycleVersion" | "readAllMemories" | "readMemoryByPath"
 >;
 
-interface PreferenceEntry {
-  preferences: ConsolidatedPreference[];
+/** One memory file behind a preference, and what it said when it was read. */
+interface PreferenceSource {
+  storage: PreferenceStorage;
+  path: string;
+  mark: string;
+}
+
+interface SourcedPreference {
+  preference: ConsolidatedPreference;
+  sources: PreferenceSource[];
+}
+
+interface PreferenceResult {
+  sourced: SourcedPreference[];
+  /** When the corpus was read, or 0 when a preference was left out since then. */
   loadedAt: number;
+  /** The memory lifecycle version up to which every source is known to be unchanged. */
   statusVersion: string;
+}
+
+interface PreferenceEntry extends PreferenceResult {
   refresh: Promise<void> | null;
 }
 
 const preferencesByKey = new Map<string, PreferenceEntry>();
 /**
- * Cold or status-moved reads in flight, keyed by cache key plus the memory-status version the read started
- * under. Recalls that miss while one is running wait for it instead of each re-reading the whole corpus
- * (a read takes tens of seconds on a large store, and a burst of recalls multiplied that load). A recall that
- * sees a newer status version never joins an older read, so a deletion cannot be missed.
+ * First corpus reads in flight, by cache key. Recalls that miss while one is running wait for it instead
+ * of each re-reading the whole corpus (a read takes tens of seconds on a large store, and a burst of
+ * recalls multiplied that load). Each of them then checks the result against the version it sees, so a
+ * deletion cannot be missed.
  */
-const preferenceBuilds = new Map<string, Promise<ConsolidatedPreference[]>>();
+const preferenceBuilds = new Map<string, Promise<PreferenceEntry>>();
+
+/** Everything in a memory that decides whether it still supports its preference. */
+function preferenceMark({ content, frontmatter }: MemoryFile): string {
+  return JSON.stringify([frontmatter.id, frontmatter.category, frontmatter.status ?? "active", frontmatter.confidence, content]);
+}
 
 async function consolidateFrom(
   storages: PreferenceStorage[],
   options: PreferenceConsolidationOptions,
-): Promise<ConsolidatedPreference[]> {
+): Promise<SourcedPreference[]> {
   const memoryGroups = await Promise.all(storages.map((storage) => storage.readAllMemories()));
-  return consolidatePreferences(memoryGroups.flat(), options).preferences;
+  const { preferences } = consolidatePreferences(memoryGroups.flat(), options);
+  const sourcesById = new Map<string, PreferenceSource[]>();
+  for (const id of preferences.flatMap((preference) => preference.sourceIds)) sourcesById.set(id, []);
+  for (const [index, storage] of storages.entries()) {
+    for (const memory of memoryGroups[index] ?? []) {
+      sourcesById.get(memory.frontmatter.id)?.push({ storage, path: memory.path, mark: preferenceMark(memory) });
+    }
+  }
+  return preferences.map((preference) => ({
+    preference,
+    sources: preference.sourceIds.flatMap((id) => sourcesById.get(id) ?? []),
+  }));
+}
+
+/** The preferences whose memory files still say what they said. Reads only those files. */
+async function withUnchangedSources(sourced: SourcedPreference[]): Promise<SourcedPreference[]> {
+  const unchanged = await Promise.all(
+    sourced.map(async ({ sources }) => {
+      const current = await Promise.all(sources.map(({ storage, path }) => storage.readMemoryByPath(path)));
+      return sources.every(({ mark }, index) => {
+        const memory = current[index];
+        return memory ? preferenceMark(memory) === mark : false;
+      });
+    }),
+  );
+  return unchanged.includes(false) ? sourced.filter((_, index) => unchanged[index]) : sourced;
 }
 
 /**
  * Preferences come from the whole corpus but change slowly, and a corpus
  * re-read takes tens of seconds on a large store. Recall waits for the
- * consolidation only the first time and after a deletion or status change
- * (the memory lifecycle version moved), so a removed or superseded preference
- * never reaches a prompt. Otherwise it gets the last result at once, and a
- * result older than {@link PREFERENCE_REFRESH_MS} starts one background
- * rebuild for new memories (#3752). The key includes each store's
- * secure-store key identity, so a locked store never receives preferences
- * that another key decrypted. A store with the hot-memories cache turned off
- * (`hotMemoriesCacheEnabled=false`) keeps the uncached behavior: every recall
- * reads disk, and nothing is stored.
+ * consolidation only the first time. After a deletion or status change (the
+ * memory lifecycle version moved) it reads the few memory files behind the last
+ * result again and leaves out each preference whose file changed, so a removed
+ * or superseded preference never reaches a prompt. Extraction supersedes
+ * memories all the time, so re-reading the corpus there would stall recall for
+ * as long as extraction runs.
+ *
+ * One background rebuild starts when a preference was left out, or when the
+ * result is older than {@link PREFERENCE_REFRESH_MS}. It picks up new memories
+ * (#3752). The key includes each store's secure-store key identity, so a locked
+ * store never receives preferences that another key decrypted. A store with the
+ * hot-memories cache turned off (`hotMemoriesCacheEnabled=false`) keeps the
+ * uncached behavior: every recall reads disk, and nothing is stored.
  */
 export async function readConsolidatedPreferences(
   storages: PreferenceStorage[],
@@ -199,56 +251,56 @@ export async function readConsolidatedPreferences(
   now: number = Date.now(),
 ): Promise<ConsolidatedPreference[]> {
   if (storages.some((storage) => !storage.isHotCacheEnabled())) {
-    return consolidateFrom(storages, options);
+    return (await consolidateFrom(storages, options)).map(({ preference }) => preference);
   }
   const key = JSON.stringify([
     storages.map((storage) => [storage.dir, storage.hotCacheKeyId()]),
     options,
   ]);
   const statusOf = () => storages.map((storage) => storage.getMemoryLifecycleVersion()).join(",");
+  const readCorpus = async (): Promise<PreferenceResult> => {
+    // Taken before the read, so a change that lands during it is checked for afterwards.
+    const statusVersion = statusOf();
+    const sourced = await consolidateFrom(storages, options);
+    return { sourced, statusVersion, loadedAt: Date.now() };
+  };
+
+  let entry = preferencesByKey.get(key);
+  if (!entry) {
+    let build = preferenceBuilds.get(key);
+    if (!build) {
+      build = readCorpus()
+        .then((result) => {
+          const built = { ...result, refresh: null };
+          preferencesByKey.set(key, built);
+          return built;
+        })
+        .finally(() => preferenceBuilds.delete(key));
+      preferenceBuilds.set(key, build);
+    }
+    entry = await build;
+  }
+
   const statusVersion = statusOf();
-  const entry = preferencesByKey.get(key);
-  if (!entry || entry.statusVersion !== statusVersion) {
-    const buildKey = `${key}\u0000${statusVersion}`;
-    const inflight = preferenceBuilds.get(buildKey);
-    if (inflight) return inflight;
-    const startedUnder = statusVersion;
-    const build = (async () => {
-      let version = startedUnder;
-      let preferences = await consolidateFrom(storages, options);
-      const after = statusOf();
-      if (after !== version) {
-        // A newer read may already have built the entry for this version while this one was slow: use
-        // it rather than read the corpus again, and do not overwrite it with an older read's result.
-        const newer = preferencesByKey.get(key);
-        if (newer && newer.statusVersion === after) return newer.preferences;
-        // A deletion or status change landed during the read: read once more so
-        // this answer reflects it. A change during the second read leaves the
-        // entry keyed to the older version, so the next recall rebuilds again.
-        version = after;
-        preferences = await consolidateFrom(storages, options);
-      }
-      preferencesByKey.set(key, { preferences, loadedAt: Date.now(), statusVersion: version, refresh: null });
-      return preferences;
-    })();
-    preferenceBuilds.set(buildKey, build);
-    try {
-      return await build;
-    } finally {
-      if (preferenceBuilds.get(buildKey) === build) preferenceBuilds.delete(buildKey);
+  const before = entry.sourced;
+  let served = before;
+  if (entry.statusVersion !== statusVersion) {
+    served = await withUnchangedSources(before);
+    // A rebuild may have replaced the result meanwhile. That one was not checked here.
+    if (entry.sourced === before) {
+      entry.sourced = served;
+      entry.statusVersion = statusVersion;
+      if (served !== before) entry.loadedAt = 0;
     }
   }
   if (entry.refresh === null && now - entry.loadedAt >= PREFERENCE_REFRESH_MS) {
-    entry.refresh = (async () => {
-      try {
-        entry.preferences = await consolidateFrom(storages, options);
-        entry.loadedAt = Date.now();
-      } catch (err) {
-        log.debug(`preferences refresh failed (previous result kept): ${err}`);
-      } finally {
-        entry.refresh = null;
-      }
-    })();
+    const stale = entry;
+    stale.refresh = readCorpus()
+      .then((result) => void Object.assign(stale, result))
+      .catch((err) => log.debug(`preferences refresh failed (previous result kept): ${err}`))
+      .finally(() => {
+        stale.refresh = null;
+      });
   }
-  return entry.preferences;
+  return served.map(({ preference }) => preference);
 }
