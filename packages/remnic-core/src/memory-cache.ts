@@ -176,6 +176,8 @@ export function invalidateForChangedFile(
 ): void {
   const entry = hotCacheByDir.get(baseDir);
   invalidate(baseDir);
+  // A read that is running may already hold the old record of the unnamed file. It must not be kept either.
+  if (changedPath === undefined) countRelease(baseDir);
   if (changedPath === undefined || !entry?.stats || !isHotReuseAllowed(baseDir)) return;
   entry.version = 0;
   entry.stats.delete(changedPath);
