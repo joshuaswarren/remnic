@@ -12,7 +12,9 @@ import { eventually } from "./testing/orchestrator-lite.js";
 import { LcmArchive } from "./lcm/archive.js";
 import { LcmDag } from "./lcm/dag.js";
 import { LcmEngine } from "./lcm/engine.js";
+import { LcmWorkQueue } from "./lcm/queue.js";
 import { ensureLcmStateDir, openLcmDatabase } from "./lcm/schema.js";
+import { log } from "./logger.js";
 import { LcmSummarizer } from "./lcm/summarizer.js";
 
 function createConfig(memoryDir: string) {
@@ -897,27 +899,41 @@ test("the restart resume lets other work run between sessions and still summariz
   });
 });
 
-test("a session someone waits for is resumed first and never queued again behind them", async () => {
+test("a session someone waits for is resumed first and never queued again behind them", async (t) => {
+  const enqueue = t.mock.method(LcmWorkQueue.prototype, "enqueue");
+  const queued = (session: string) => enqueue.mock.calls.filter((call) => call.arguments[0] === session).length;
   const sessions = Array.from({ length: 40 }, (_, i) => `session-${String(i).padStart(2, "0")}`);
-  const wanted = "session-39";
+  const wanted = "session-10";
   await withUnsummarizedArchive(sessions, async (dir) => {
     let passes = 0;
+    const summarizing = Promise.withResolvers<void>();
     const engine = new LcmEngine(createConfig(dir), async (text) => {
-      if (text.includes(wanted)) passes += 1;
+      if (text.includes(wanted)) {
+        passes += 1;
+        await summarizing.promise;
+      }
       return "summary";
     });
     try {
-      await engine.waitForSessionObserveIdle(wanted);
+      const idle = engine.waitForSessionObserveIdle(wanted);
+      // The walk passes this session before its summary is written, so its turns still look unsummarized.
+      await eventually(async () => queued("session-39") > 0, "the walk to reach the last session", 30_000);
+      summarizing.resolve();
+      await idle;
       assert.equal(passes, 1, "the wait must cover the resumed work of this session");
       await engine.waitForObserveQueueIdle();
+      assert.equal(queued(wanted), 1, "the walk must skip a session that was resumed ahead of it");
+      assert.equal(queued("session-20"), 1);
       assert.equal(passes, 1);
     } finally {
+      summarizing.resolve();
       engine.close();
     }
   });
 });
 
-test("closing the engine during the resume walk stops it quietly", async () => {
+test("closing the engine during the resume walk stops it quietly", async (t) => {
+  const errors = t.mock.method(log, "error", () => undefined);
   const sessions = Array.from({ length: 200 }, (_, i) => `session-${i}`);
   await withUnsummarizedArchive(sessions, async (dir) => {
     let failures = 0;
@@ -931,6 +947,8 @@ test("closing the engine during the resume walk stops it quietly", async () => {
       engine.close();
       await sleep(50);
       assert.equal(failures, 0);
+      const walkErrors = errors.mock.calls.filter((call) => String(call.arguments[0]).includes("resume walk"));
+      assert.equal(walkErrors.length, 0, "a step on the closed database would be logged");
     } finally {
       process.off("unhandledRejection", onRejection);
     }

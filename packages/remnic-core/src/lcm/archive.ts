@@ -267,7 +267,9 @@ export class LcmArchive {
    * No statement stays open between steps, so the caller may pause for as long as it likes.
    */
   *walkUnsummarizedSessions(minTurns: number): Generator<string | null, void, void> {
-    if (minTurns <= 0) return;
+    // SQLite takes only whole numbers as LIMIT. A session has "at least 2.5" turns when it has 3.
+    const needed = Math.ceil(minTurns);
+    if (!Number.isSafeInteger(needed) || needed <= 0) return;
     const following = this.db.prepare(FOLLOWING_SESSION_SQL);
     const tail = this.db.prepare(UNSUMMARIZED_TAIL_SQL);
     // SAFETY: both statements return one row with a nullable `session_id` (MIN over no rows is NULL).
@@ -275,8 +277,8 @@ export class LcmArchive {
     while (row.session_id !== null) {
       const sessionId = row.session_id;
       // SAFETY: COUNT(*) always returns one numeric row.
-      const { n } = tail.get(sessionId, sessionId, minTurns) as { n: number };
-      yield n >= minTurns ? sessionId : null;
+      const { n } = tail.get(sessionId, sessionId, needed) as { n: number };
+      yield n >= needed ? sessionId : null;
       // SAFETY: MIN always returns one row, with NULL when no id follows.
       row = following.get(sessionId) as { session_id: string | null };
     }

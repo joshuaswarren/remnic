@@ -115,7 +115,7 @@ test("resume scan returns exactly the sessions the old statement returned", asyn
   for (const seed of [1, 2, 3, 7, 42, 99]) {
     await withDb(({ archive, db }) => {
       seedScenario(db, seed);
-      for (const minTurns of [1, 2, 3, 8, 20]) {
+      for (const minTurns of [1, 2, 3, 8, 20, 0.5, 2.5, Number.POSITIVE_INFINITY, Number.NaN]) {
         const expected = // SAFETY: the statement selects one `session_id` column.
         (db.prepare(OLD_UNSUMMARIZED_SESSIONS_SQL).all(minTurns) as SessionRow[])
           .map((r) => r.session_id)
