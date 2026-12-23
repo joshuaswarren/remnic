@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { rebuildMemoryProjection } from "../maintenance/rebuild-memory-projection.js";
+import { StorageManager } from "../storage.js";
+
+async function writeFact(dir: string, relPath: string, id: string, content: string): Promise<void> {
+  const file = path.join(dir, relPath);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(
+    file,
+    `---\nid: ${id}\ncategory: fact\ncreated: 2026-03-01T00:00:00.000Z\nupdated: 2026-03-01T00:00:00.000Z\nsource: test\nconfidence: 0.8\nconfidenceTier: implied\ntags: []\n---\n\n${content}\n`,
+  );
+}
+
+async function createStore(t: TestContext): Promise<{ dir: string; storage: StorageManager; fullReads: () => number }> {
+  const dir = await mkdtemp(path.join(tmpdir(), "remnic-memory-by-id-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const storage = new StorageManager(dir);
+  let count = 0;
+  const readAll = storage.readAllMemories.bind(storage);
+  storage.readAllMemories = async (options) => {
+    count += 1;
+    return readAll(options);
+  };
+  return { dir, storage, fullReads: () => count };
+}
+
+test("reading and changing one memory by id does not read the whole store", async (t) => {
+  const { dir, storage, fullReads } = await createStore(t);
+  await writeFact(dir, "facts/2026-03-01/fact-a.md", "fact-a", "before");
+  await writeFact(dir, "facts/2026-03-01/fact-b.md", "fact-b", "untouched");
+  await rebuildMemoryProjection({ memoryDir: dir, dryRun: false });
+  await writeFact(dir, "facts/2026-03-02/fact-new.md", "fact-new", "newer than the projection");
+
+  assert.equal((await storage.getMemoryById("fact-a"))?.content.trim(), "before");
+  assert.equal((await storage.getMemoryById("fact-new"))?.content.trim(), "newer than the projection");
+  assert.equal(await storage.updateMemory("fact-a", "after"), true);
+  assert.equal(await storage.updateMemoryFrontmatter("fact-a", { tags: ["changed"] }), true);
+  assert.equal(fullReads(), 0);
+
+  const changed = await storage.getMemoryById("fact-a");
+  assert.equal(changed?.content.trim(), "after");
+  assert.deepEqual(changed?.frontmatter.tags, ["changed"]);
+  assert.equal((await storage.getMemoryById("fact-b"))?.content.trim(), "untouched");
+});
+
+test("a memory that moved after the projection was built is found at its new place", async (t) => {
+  const { dir, storage, fullReads } = await createStore(t);
+  await writeFact(dir, "facts/2026-03-01/fact-a.md", "fact-a", "moved");
+  await rebuildMemoryProjection({ memoryDir: dir, dryRun: false });
+  await mkdir(path.join(dir, "facts/2026-03-09"), { recursive: true });
+  const target = path.join(dir, "facts/2026-03-09/fact-a.md");
+  await rename(path.join(dir, "facts/2026-03-01/fact-a.md"), target);
+
+  assert.equal((await storage.getMemoryById("fact-a"))?.path, target);
+  assert.equal(fullReads(), 0);
+});
+
+test("a file that is not named after its id is still found, and a file name alone is not trusted", async (t) => {
+  const { dir, storage } = await createStore(t);
+  await writeFact(dir, "facts/2026-03-01/imported-note.md", "fact-a", "odd name");
+  await writeFact(dir, "facts/2026-03-01/fact-b.md", "fact-c", "name of another id");
+
+  assert.equal((await storage.getMemoryById("fact-a"))?.content.trim(), "odd name");
+  assert.equal(await storage.getMemoryById("fact-b"), null);
+});
+
+test("archived and cold memories stay out of the lookup by id", async (t) => {
+  const { dir, storage } = await createStore(t);
+  await writeFact(dir, "archive/2026-03-01/fact-old.md", "fact-old", "archived");
+  await writeFact(dir, "cold/facts/2026-03-01/fact-cold.md", "fact-cold", "cold");
+  await rebuildMemoryProjection({ memoryDir: dir, dryRun: false });
+
+  assert.equal(await storage.getMemoryById("fact-old"), null);
+  assert.equal(await storage.getMemoryById("fact-cold"), null);
+  assert.equal(await storage.updateMemory("fact-old", "changed"), false);
+  assert.equal(await storage.updateMemoryFrontmatter("fact-cold", { tags: ["changed"] }), false);
+});
+
+test("a cached full read answers a lookup by id, and not after the memory changed", async (t) => {
+  const { dir, storage } = await createStore(t);
+  const { id } = await storage.writeMemory("fact", "The first version of this memory.", { source: "test" });
+  await storage.readAllMemories();
+  let fileReads = 0;
+  const readOne = storage.readMemoryByPath.bind(storage);
+  storage.readMemoryByPath = async (filePath) => {
+    fileReads += 1;
+    return readOne(filePath);
+  };
+
+  assert.equal((await storage.getMemoryById(id))?.content.trim(), "The first version of this memory.");
+  assert.equal(await storage.getMemoryById("fact-missing"), null);
+  assert.equal(fileReads, 0);
+
+  await new StorageManager(dir).updateMemory(id, "The second version of this memory.");
+  assert.equal((await storage.getMemoryById(id))?.content.trim(), "The second version of this memory.");
+});
+
+test("a link from an active folder does not bring back an archived or cold memory", async (t) => {
+  const { dir, storage } = await createStore(t);
+  await writeFact(dir, "facts/2026-03-01/fact-file.md", "fact-file", "active");
+  await writeFact(dir, "facts/2026-03-02/fact-folder.md", "fact-folder", "active");
+  await rebuildMemoryProjection({ memoryDir: dir, dryRun: false });
+  await mkdir(path.join(dir, "archive"), { recursive: true });
+  await mkdir(path.join(dir, "cold"), { recursive: true });
+  await rename(path.join(dir, "facts/2026-03-01/fact-file.md"), path.join(dir, "archive/fact-file.md"));
+  await symlink(path.join(dir, "archive/fact-file.md"), path.join(dir, "facts/2026-03-01/fact-file.md"));
+  await rename(path.join(dir, "facts/2026-03-02"), path.join(dir, "cold/2026-03-02"));
+  await symlink(path.join(dir, "cold/2026-03-02"), path.join(dir, "facts/2026-03-02"));
+
+  assert.equal(await storage.getMemoryById("fact-file"), null);
+  assert.equal(await new StorageManager(dir).getMemoryById("fact-folder"), null);
+});
+
+test("the projection finds a file that is not named after its id, without a full read", async (t) => {
+  const { dir, storage, fullReads } = await createStore(t);
+  await writeFact(dir, "facts/2026-03-01/imported-note.md", "fact-a", "odd name");
+  await rebuildMemoryProjection({ memoryDir: dir, dryRun: false });
+
+  assert.equal((await storage.getMemoryById("fact-a"))?.path, path.join(dir, "facts/2026-03-01/imported-note.md"));
+  assert.equal(fullReads(), 0);
+});
