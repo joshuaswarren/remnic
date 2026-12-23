@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { copyFileSync, existsSync, renameSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -134,6 +135,35 @@ test("updates that arrive while others wait are queued without a try of their ow
   assert.equal(row(second).path_valid, 0);
   assert.deepEqual(row(third), { path_rel: "cold/facts/third.md", path_valid: 1 });
   assert.equal(projectionRowUpdateStats.dropped, before.dropped);
+});
+
+test("an update whose file a rebuild replaces right after it was opened lands in the new file", async (t) => {
+  const { memoryDir, ids: [id], row } = await projectionWithThreeMemories(t);
+  __setProjectionRowUpdateRetryDelaysForTest([5, 5]);
+  const dbPath = getMemoryProjectionPath(memoryDir);
+  const rebuilt = `${dbPath}.rebuilt`;
+  copyFileSync(dbPath, rebuilt);
+  const probe = openBetterSqlite3(dbPath);
+  const proto: BetterSqlite3Database = Object.getPrototypeOf(probe);
+  probe.close();
+  const { transaction } = proto;
+  // The update has opened the old file and has not locked it yet.
+  t.mock.method(proto, "transaction", function (this: BetterSqlite3Database, ...args: Parameters<typeof transaction>) {
+    if (existsSync(rebuilt)) {
+      const swapper = openBetterSqlite3(dbPath, { timeout: 0 });
+      swapper.pragma("journal_mode = DELETE");
+      swapper.exec("BEGIN EXCLUSIVE");
+      renameSync(rebuilt, dbPath);
+      swapper.close();
+    }
+    return transaction.apply(this, args);
+  });
+
+  updateProjectedMemoryPath(memoryDir, id, "cold/facts/moved.md");
+
+  assert.equal(existsSync(rebuilt), false, "the file was replaced during the update");
+  await whenProjectionRowUpdatesSettled();
+  assert.equal(row(id).path_rel, "cold/facts/moved.md");
 });
 
 test("row updates that never get the lock are counted and logged, and the next one lands", async (t) => {
