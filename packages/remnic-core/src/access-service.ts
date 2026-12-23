@@ -288,6 +288,7 @@ import {
   createOfflineSyncManifestStream,
 } from "./access-offline-manifest.js";
 import { AccessRecallSurface, type RecallSerializationContext } from "./access-recall-surface.js";
+import type { RecallXrayAttributionMode } from "./access-recall-xray-attribution.js";
 import {
   type ActionConfidenceInput,
   type ActionConfidenceResult,
@@ -2845,8 +2846,8 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     currentContextScopes?: readonly unknown[];
     /** Internal inspector affordance: include a recall-shaped response derived from the same X-ray snapshot; off by default so the other surfaces keep their payload shape. */
     includeRecall?: boolean;
-    /** Opt-in counterfactual attribution diagnostic (issue #15827): `"counterfactual-logprob"` attaches each result's leave-one-out support-score drop + share. Diagnostic only; never on the hot path. */
-    attribution?: "counterfactual-logprob";
+    /** Opt-in counterfactual attribution diagnostic (issue #15827): `"counterfactual-logprob"` attaches each result's leave-one-out support-score drop + share; `"counterfactual-answer"` also asks the fast model again without each suspect memory and flags one that a newer memory contradicts. Diagnostic only; never on the hot path. */
+    attribution?: RecallXrayAttributionMode;
     /** Optional candidate answer the counterfactual scorer grades; absent → relevance is attributed against the query. Requires `attribution`. */
     attributionAnswer?: string;
     /** Cancel the capture before it starts and propagate cancellation to recall. */
