@@ -276,6 +276,8 @@ import { inferMemoryStatus, isArchivedMemoryPath, toMemoryPathRel } from "./memo
 import { normalizeProjectionPreview, normalizeProjectionTags } from "./memory-projection-format.js";
 import { isSupportPassportPrivateMemory } from "./support-passport/card-projection.js";
 import { parseFlexibleIsoTimestamp } from "./utils/iso-timestamp.js";
+import { offerFactHashIndex, takeFactHashIndex, withdrawFactHashIndex } from "./storage/fact-hash-index-handover.js";
+import { keptMemories } from "./unchanged-memory-reads.js";
 import { parseOriginClass } from "./security/origin-authority.js";
 import { detectLanguageHint } from "./cross-lingual-recall.js";
 import {
@@ -3252,6 +3254,23 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   protected markFactHashIndexNotAuthoritative(): void {
     this.factHashIndexAuthoritative = false;
     this.factHashIndexInvalidations += 1;
+    withdrawFactHashIndex(this.stateDir);
+  }
+  /** Everything a rebuild of the fact-hash index depends on; null when a change of the store would go unnoticed. */
+  private factHashIndexBasis(): string | null {
+    if (this.getMemoryCorpusVersion() === 0) return null;
+    return JSON.stringify([this.getCorpusScanVersion(), this.hotCacheKeyId(), this.citationTemplate, this.citationTemplateHistory]);
+  }
+  /** On the first use: take the index another storage object of this store has just rebuilt, if it is still current. */
+  private async takeOverFactHashIndex(): Promise<boolean> {
+    if (this.factHashIndex || this.factHashIndexLoadPromise) return false;
+    const invalidations = this.factHashIndexInvalidations;
+    const taken = await takeFactHashIndex(this.stateDir, () => this.factHashIndexBasis(), () => this.createContentHashIndex());
+    // Meanwhile a lookup may have started to load an index of its own, which others then hold.
+    if (!taken || this.factHashIndex || this.factHashIndexLoadPromise || invalidations !== this.factHashIndexInvalidations) return false;
+    this.factHashIndex = taken;
+    this.factHashIndexAuthoritative = true;
+    return true;
   }
   protected tombstoneBlockedCaptureIndexOptions(): TombstoneBlockedCaptureIndexOptions {
     return {
@@ -3371,18 +3390,21 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       // non-authoritative: getAuthoritativeFactHashIndex() fails explicitly and
       // hasFactContentHash()/isFactContentHashAuthoritative() fall back to the
       // durable corpus so a stale loaded snapshot never answers as current.
+      if (await this.takeOverFactHashIndex()) return true;
       const factHashIndex = await this.getFactHashIndex();
       const maxAttempts = this.factHashIndexLockOptions.retryMaxAttempts ?? FACT_HASH_INDEX_REBUILD_MAX_ATTEMPTS;
       const baseMs = this.factHashIndexLockOptions.retryBaseMs ?? FACT_HASH_INDEX_REBUILD_RETRY_BASE_MS;
       let published = false;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         const invalidations = this.factHashIndexInvalidations;
+        const basis = this.factHashIndexBasis();
         const rebuilt = await factHashIndex.rebuildUnderLock(() =>
           this.rebuildFactHashIndexFromCorpus(factHashIndex)
         );
         // The memory behind an invalidation that ran during the rebuild may be
         // missing from the list the rebuild read, so that rebuild is not trusted.
         published = rebuilt && invalidations === this.factHashIndexInvalidations;
+        if (published) offerFactHashIndex(this.stateDir, factHashIndex, basis);
         if (published || attempt === maxAttempts - 1) break;
         if (rebuilt) continue;
         const wait = Math.min(baseMs * 2 ** attempt, CONTENT_HASH_INDEX_RETRY_MAX_DELAY_MS);
@@ -4816,7 +4838,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       index += candidatePaths.length;
       if (candidatePaths.length === 0) break;
       filePaths.push(...candidatePaths);
-      const parsedMemories = await this.readParsedMemoriesFromPaths(candidatePaths, candidatePaths.length, options);
+      const kept = await keptMemories(this, candidatePaths);
+      const unread = candidatePaths.filter((_, position) => kept[position] === null);
+      const read = new Map(
+        (await this.readParsedMemoriesFromPaths(unread, unread.length, options)).map((memory) => [memory.path, memory]),
+      );
+      const parsedMemories = candidatePaths.flatMap((filePath, position) => kept[position] ?? read.get(filePath) ?? []);
       if (parsedMemories.length === 0) continue;
       memories.push(...parsedMemories.slice(0, availableSlots));
     }

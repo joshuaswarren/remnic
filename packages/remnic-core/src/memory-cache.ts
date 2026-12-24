@@ -36,6 +36,12 @@ interface CacheEntry {
 export interface HotCacheStatEntry {
   mtimeMs: number;
   size: number;
+  /**
+   * With `ctimeMs`: which version of the file was read. Only there when the file had not changed for a
+   * while before the read, so that `keptMemory` may use the record in place of a read of its own.
+   */
+  ino?: number;
+  ctimeMs?: number;
 }
 
 /** COS-825: per-file stat snapshot carried by a hot-cache entry. */

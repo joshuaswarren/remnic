@@ -1,3 +1,4 @@
+import type { Stats } from "node:fs";
 import { stat } from "node:fs/promises";
 import { isScanForgotten } from "../hot-cache-retention.js";
 import {
@@ -11,6 +12,7 @@ import {
   type HotCacheStatsSnapshot,
 } from "../memory-cache.js";
 import type { MemoryFile } from "../types.js";
+import { hasSettled } from "../unchanged-memory-reads.js";
 
 /**
  * The slice of StorageManager the hot-cache read path needs. Structural, so
@@ -76,25 +78,26 @@ export async function readWithStableStat(
   fullPath: string,
   snapshot: HotCacheStatsSnapshot | undefined,
   read: () => Promise<string>,
-): Promise<{ raw: string; stat: { mtimeMs: number; size: number } } | null> {
+): Promise<{ raw: string; stat: HotCacheStatEntry } | null> {
   if (!snapshot) return { raw: await read(), stat: { mtimeMs: 0, size: 0 } };
   // One retry when a write straddled the read: the retried read pairs fresh
   // content with a fresh stat, so the file stays in the corpus instead of
   // being dropped from recall until the next full scan. A second straddle
   // skips the file entirely — fail closed (COS-825 review round 4).
   for (let attempt = 0; attempt < 2; attempt++) {
-    let before: HotCacheStatEntry;
+    let before: Stats;
     try {
-      const st = await stat(fullPath);
-      before = { mtimeMs: st.mtimeMs, size: st.size };
+      before = await stat(fullPath);
     } catch {
       return null;
     }
+    const settled = hasSettled(before, Date.now());
     const raw = await read();
     try {
-      const st = await stat(fullPath);
-      if (st.mtimeMs === before.mtimeMs && st.size === before.size) {
-        return { raw, stat: before };
+      const { mtimeMs, size, ino, ctimeMs } = await stat(fullPath);
+      if (mtimeMs === before.mtimeMs && size === before.size) {
+        const sameVersion = settled && ino === before.ino && ctimeMs === before.ctimeMs;
+        return { raw, stat: sameVersion ? { mtimeMs, size, ino, ctimeMs } : { mtimeMs, size } };
       }
     } catch {
       // The file vanished after a successful read: skip it entirely so
@@ -142,7 +145,8 @@ export async function reuseUnchangedMemory(
     if (first.mtimeMs !== stamp.mtimeMs || first.size !== stamp.size) return null;
     const second = await stat(fullPath);
     if (second.mtimeMs !== stamp.mtimeMs || second.size !== stamp.size) return null;
-    snapshot.set(fullPath, { mtimeMs: second.mtimeMs, size: second.size });
+    // The stamp of the read the record came from, not of these stats: `ino` and `ctimeMs` are not compared here.
+    snapshot.set(fullPath, stamp);
     reuse.reused += 1;
     return cached;
   } catch {

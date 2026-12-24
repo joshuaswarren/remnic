@@ -253,6 +253,21 @@ export class ContentHashIndex {
     await this.captureSyncedFingerprint();
   }
 
+  /**
+   * Fill this new index with what `other`, an index of the same file, holds, as if both had read it from
+   * the same corpus. False, and nothing is copied, when `other` has changes that are not on disk yet.
+   *
+   * @internal Only called from fact-hash-index-handover.ts, which checks that `other` is current.
+   */
+  copyFrom(other: ContentHashIndex): boolean {
+    if (other.filePath !== this.filePath || other.dirty) return false;
+    this.hashes = new Set(other.hashes);
+    this.factHashes = new Set(other.factHashes);
+    this.formatMigrationRequired = other.formatMigrationRequired;
+    this.lastSyncedFingerprint = other.lastSyncedFingerprint;
+    return true;
+  }
+
   /** Cheap `stat` of the durable index file; null when it does not exist yet. */
   private async statIndexFile(): Promise<DiskFingerprint | null> {
     try {
