@@ -518,6 +518,7 @@ def pool_targets(pool, default_slots):
     if not isinstance(raw, list):
         return None, "a pool's targets or members must be a list"
     targets = []
+    seen_bases = set()
     for entry in raw:
         base = (entry.get("base") or entry.get("url")) if isinstance(entry, dict) else None
         if not base:
@@ -527,6 +528,10 @@ def pool_targets(pool, default_slots):
         base = _clean_base(base)
         if problem := _base_problem(base):
             return None, problem
+        # Slots and cooldowns are shared by normalized base, not by entry.
+        if base in seen_bases:
+            return None, "pool targets must have distinct bases"
+        seen_bases.add(base)
         model = entry.get("model") or required
         if model is not None and not isinstance(model, str):
             return None, "a pool target's model must be a string"
