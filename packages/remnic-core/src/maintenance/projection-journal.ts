@@ -1,4 +1,4 @@
-import { copyFileSync, linkSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { copyFileSync, linkSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -167,14 +167,9 @@ export async function publishPreparedProjection(
   let keptBackupPath: string | undefined;
   try {
     for (;;) {
+      // From here to the rename nothing else runs in this process, so a cancellation cannot be missed.
       await beforeSwap?.();
-      const exists = await stat(outputPath).then(
-        () => true,
-        (err) => {
-          if (isErrnoCode(err, "ENOENT")) return false;
-          throw err;
-        },
-      );
+      const exists = statSync(outputPath, { throwIfNoEntry: false }) !== undefined;
       const live = exists ? takeOverLiveProjection(outputPath) : undefined;
       if (live === "busy") {
         if (Date.now() >= giveUpAt) {

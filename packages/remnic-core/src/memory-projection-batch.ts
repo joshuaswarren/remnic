@@ -194,6 +194,8 @@ function isPlainRelativePath(relative: string): boolean {
 
 interface ProjectionCensusToken {
   token: string;
+  /** Which file this is. A rebuilt projection is another file. */
+  file: number;
   /** False while this state cannot be told from the next one. */
   memoizable: boolean;
 }
@@ -220,6 +222,7 @@ function projectionCensusToken(dbPath: string): ProjectionCensusToken | null {
     }
     const settled = Date.now() - main.mtimeMs > PROJECTED_PATH_CENSUS_SETTLE_MS;
     return {
+      file: main.ino,
       token: `${main.ino}:${main.size}:${main.mtimeMs}:${main.ctimeMs}|${wal}|${header.state === "written" ? header.hex : header.state}`,
       memoizable: header.state === "written" || (header.state === "absent" && wal === "-" && settled),
     };
@@ -268,7 +271,9 @@ async function scanProjectedPaths(
  * The memo is checked against `projectionCensusToken` instead, which costs two
  * `stat` calls and one small read. A scan is memoized only when the token was
  * the same before and after it, so a commit that lands during a scan is read
- * again on the next call.
+ * again on the next call. The file must also be the one seen before the open:
+ * until its first read, a connection does not stop a swap by another process,
+ * and would then read the replaced file.
  *
  * The scan runs in short slices, so requests are served while it runs. A row
  * written during a pause may be missing. That is safe: the caller then reads that
@@ -309,7 +314,8 @@ export async function readProjectedMemoryPaths(memoryDir: string, abortSignal?: 
     db.close();
   }
   const after = projectionCensusToken(dbPath);
-  if (before === null || after === null || !after.memoizable || before.token !== after.token) {
+  const sameFile = before?.file === current.file;
+  if (!sameFile || before === null || after === null || !after.memoizable || before.token !== after.token) {
     projectedPathCensuses.delete(dbPath);
     return paths;
   }

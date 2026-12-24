@@ -401,7 +401,25 @@ test("a projection that stays in use is left as it is", async (t) => {
   });
 });
 
-test("a write that waited out a swap goes to the rebuilt file", async () => {
+test("no event loop turn passes between the last cancellation check and the swap", async () => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    await createProjection(dbPath, "live");
+    await createProjection(staged, "rebuilt");
+    const nextTurn = Promise.withResolvers<boolean>();
+    await publishPreparedProjection(staged, dbPath, undefined, () => {
+      setImmediate(() => nextTurn.resolve(existsSync(staged)));
+    });
+    assert.equal(await nextTurn.promise, false, "a cancellation in the next turn would come before the swap");
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+  });
+});
+
+// Windows does not replace an open file, so there a swap cannot hold its lock across the rename.
+const lockCoversRename = { skip: process.platform === "win32" };
+
+test("a write that waited out a swap goes to the rebuilt file", lockCoversRename, async () => {
   await withMemoryDir(async (memoryDir) => {
     const dbPath = getMemoryProjectionPath(memoryDir);
     const staged = `${dbPath}.tmp`;

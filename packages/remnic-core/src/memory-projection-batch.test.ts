@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { renameSync, symlinkSync } from "node:fs";
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -238,6 +238,55 @@ test("a WAL projection that nobody has open is read once", async () => {
       assert.equal(first?.size, 1);
       assert.equal(await readProjectedMemoryPaths(memoryDir), first);
       assert.equal(opens, 1);
+    } finally {
+      restore();
+      __forgetProjectedPathCensusesForTest();
+    }
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+// Windows does not replace an open file, so there this order of events cannot happen.
+const openFileCanBeReplaced = { skip: process.platform === "win32" };
+
+test("a census of a file that was replaced right after the open is not kept", openFileCanBeReplaced, async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-projection-census-replaced-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const source = await storage.writeMemory("fact", "replaced census payload", { source: "test" });
+    await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+    const state = readProjectedMemoryState(memoryDir, source.id);
+    assert.ok(state);
+    const originalPath = path.resolve(memoryDir, state.pathRel);
+    const movedRel = "facts/2026-12-20/moved-by-rebuild.md";
+
+    const live = getMemoryProjectionPath(memoryDir);
+    const staged = `${live}.staged`;
+    await copyFile(live, staged);
+    const rebuilt = openBetterSqlite3(staged);
+    rebuilt.prepare("UPDATE memory_current SET path_rel = ? WHERE memory_id = ?").run(movedRel, source.id);
+    rebuilt.close();
+    // Old enough for its timestamp to be trusted, as after a wait for other connections.
+    const longAgo = new Date("2026-01-01T00:00:00Z");
+    await utimes(staged, longAgo, longAgo);
+
+    let opens = 0;
+    // SAFETY: the callback opens the file with the `(file, options)` it was given;
+    // the cast only bridges the seam's parameter typing.
+    const restore = __setProjectionReadonlyOpenerForTest(((dbPath: string, options: never) => {
+      const db = openBetterSqlite3(dbPath, options);
+      opens += 1;
+      if (opens === 1) renameSync(staged, live);
+      return db;
+    }) as never);
+    try {
+      const replaced = await readProjectedMemoryPaths(memoryDir);
+      assert.equal(replaced?.has(originalPath), true, "the first read has to see the old file for this test to mean anything");
+      const next = await readProjectedMemoryPaths(memoryDir);
+      assert.equal(next?.has(path.resolve(memoryDir, movedRel)), true, "the old list was kept for the new file");
+      assert.equal(next?.has(originalPath), false);
     } finally {
       restore();
       __forgetProjectedPathCensusesForTest();
