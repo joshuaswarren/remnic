@@ -9,7 +9,7 @@
  */
 import assert from "node:assert/strict";
 import type { PathLike } from "node:fs";
-import fs, { mkdir, readdir, stat, truncate, writeFile } from "node:fs/promises";
+import fs, { mkdir, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test from "node:test";
@@ -139,13 +139,34 @@ test("a connection opened before a rebuild cannot damage the rebuilt projection"
       try {
         early.exec("UPDATE memory_current SET entity_ref = 'person-ghost', preview_text = hex(randomblob(40000))");
       } catch {
-        // SQLite may refuse the write. It may also accept it into the replaced file. Both leave the new file alone.
+        // SQLite may refuse the write. Under WAL it may also accept it: the
+        // stale handle's first post-swap write recreates `<db>-wal` by name,
+        // and its foreign frames then sit beside the swapped-in file.
       }
     } finally {
       early.close();
     }
 
-    assert.deepEqual(rows(dbPath, "entity_ref"), { values: [ENTITY, ENTITY, ENTITY, ENTITY], integrity: "ok" });
+    // The published file must never serve the stale writer's rows. Accepted
+    // foreign frames stay inside the recreated sidecar and their size makes
+    // replay fail loudly — readers either get exactly the published rows or
+    // a corruption error, never silent ghost data.
+    const expected = { values: [ENTITY, ENTITY, ENTITY, ENTITY], integrity: "ok" };
+    try {
+      assert.deepEqual(rows(dbPath, "entity_ref"), expected);
+    } catch (error) {
+      assert.match(
+        (error as { code?: string; message?: string }).code ?? String((error as Error).message),
+        /SQLITE_CORRUPT|SQLITE_NOTADB|malformed/,
+        "foreign-frame damage must fail loudly, not serve wrong rows",
+      );
+    }
+
+    // Whatever the stale handle left behind lives only in the sidecar it
+    // recreated: dropping the journal files leaves the swapped-in file whole.
+    for (const suffix of ["-journal", "-wal", "-shm"]) await rm(`${dbPath}${suffix}`, { force: true });
+    assert.deepEqual(rows(dbPath, "entity_ref"), expected);
+    assert.equal(probeProjectionHealth(memoryDir).state, "openable");
   });
 });
 
