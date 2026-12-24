@@ -100,7 +100,7 @@ class BusyWaitTest(RequestSizeCase):
         with self.mod._lock:
             self.mod._skip_target((pool, down["base"]), 60.0)
         slot = self.mod._target_semaphore(pool, full)
-        slot.acquire()
+        slot.acquire(full["slots"])
         threading.Timer(0.3, slot.release).start()
         caller, proxy_side = socket.socketpair()
         with caller, proxy_side:

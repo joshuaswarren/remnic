@@ -35,6 +35,9 @@ class _Embedder(BaseHTTPRequestHandler):
         kind = getattr(self.server, "pool_kind", "unknown")
         payload_in = json.loads(body.decode()) if body else {}
         _Embedder.hits.append((kind, payload_in))
+        hold = getattr(self.server, "hold", None)
+        if hold is not None:
+            hold.wait(30)
         delay = getattr(self.server, "delay", 0.0)
         if delay:
             time.sleep(delay)
@@ -410,6 +413,82 @@ class EmbedPoolTest(unittest.TestCase):
             urllib.request.urlopen(req, timeout=10)
         self.assertEqual(caught.exception.code, 400)
         self.assertEqual(_Embedder.hits, [])
+
+    def _wait_until(self, predicate, timeout=3.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_gate_cap_follows_live_file_edits(self):
+        # Directly on the shared gate: active leases are counted across a
+        # reload, the cap is read per acquire, and a reload never double-admits
+        # past the new cap.
+        target = {"base": "b", "slots": 1}
+        gate = self.mod._target_semaphore("p", target)
+        self.assertTrue(gate.acquire(blocking=False))
+        self.assertFalse(gate.acquire(blocking=False))  # full at the live cap
+        target["slots"] = 2
+        self.assertIs(self.mod._target_semaphore("p", target), gate)  # the reload resizes the same gate
+        self.assertTrue(gate.acquire(blocking=False))   # slots 1 -> 2: one more beside the held lease
+        self.assertFalse(gate.acquire(blocking=False))  # 2 == 2: no double-admit after the reload
+        gate.release()
+        self.assertTrue(gate.acquire(blocking=False))   # the freed room is admitted
+        target["slots"] = 1
+        self.assertIs(self.mod._target_semaphore("p", target), gate)
+        self.assertFalse(gate.acquire(blocking=False))  # slots 2 -> 1: leases keep running, nothing new
+        gate.release()
+        self.assertFalse(gate.acquire(blocking=False))
+        gate.release()
+        self.assertTrue(gate.acquire(blocking=False))   # served again under the lowered cap
+        gate.release()
+        with self.assertRaises(ValueError):   # bounded strictness kept
+            gate.release()
+
+    def test_a_live_slot_edit_takes_effect_without_a_restart(self):
+        # The HTTP path re-reads the file per request: after slots 1 -> 2 a
+        # second call runs beside the one already held — which the first-seen
+        # cap of 1 never admits. The member waits on an Event, not a sleep.
+        hold = threading.Event()
+        self.up_a.hold = hold
+        self.addCleanup(hold.set)
+        self.addCleanup(setattr, self.up_a, "hold", None)
+        self._write_pool({
+            "enabled": True, "model": "embeddinggemma-300m", "dimensions": 768,
+            "members": [{"name": "a", "url": self.base_a, "slots": 1}],
+        })
+        results = []
+
+        def call():
+            try:
+                with self._post("ping") as resp:
+                    resp.read()
+                    results.append(resp.status)
+            except urllib.error.URLError as err:
+                results.append(err)
+
+        def in_flight():
+            return self.mod._target_in_flight.get((self.mod.EMBED_POOL_FILE, self.base_a), 0)
+
+        first = threading.Thread(target=call)
+        first.start()
+        self.assertTrue(self._wait_until(lambda: in_flight() == 1), "the first call never took its slot")
+        self._write_pool({
+            "enabled": True, "model": "embeddinggemma-300m", "dimensions": 768,
+            "members": [{"name": "a", "url": self.base_a, "slots": 2}],
+        })
+        second = threading.Thread(target=call)
+        second.start()
+        # The live cap is 2 total: the held lease plus one more, never three.
+        self.assertTrue(self._wait_until(lambda: in_flight() == 2),
+                        "the live slot increase did not take effect")
+        hold.set()
+        first.join(30)
+        second.join(30)
+        self.assertEqual(results, [200, 200])
+        self.assertEqual(sum(1 for k, _ in _Embedder.hits if k == "a"), 2)
 
 
 class EnvFloatConfigTest(unittest.TestCase):
