@@ -12,6 +12,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 
 def load_proxy_module():
@@ -407,6 +408,64 @@ class EmbedPoolTest(unittest.TestCase):
             urllib.request.urlopen(req, timeout=10)
         self.assertEqual(caught.exception.code, 400)
         self.assertEqual(_Embedder.hits, [])
+
+
+def test_pool_wait_does_not_miss_a_cooldown_before_the_deadline(monkeypatch):
+    mod = load_proxy_module()
+    now = [10.0]
+    target = {"base": "http://embed.example", "slots": 1, "weight": 1}
+    ready_at = 10.03125
+    mod._target_down_until[("pool", target["base"])] = ready_at
+
+    def advance(seconds):
+        now[0] += seconds
+
+    def poll(_socket, wait=0.0):
+        advance(wait)
+        return False
+
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=advance))
+    monkeypatch.setattr(mod, "_caller_eof", poll)
+    picked = mod._acquire_target("pool", [target], None, 10.0625, "embed pool")
+    assert picked is not None and picked[0] == target
+    picked[1].release()
+    assert now[0] == ready_at
+
+
+def test_pool_failover_does_not_wait_before_trying_a_ready_member(tmp_path, monkeypatch):
+    mod = load_proxy_module()
+    mod.random = _PickFirst
+    bases = ["http://first.example", "http://second.example"]
+    pool_file = tmp_path / "pool.json"
+    pool_file.write_text(json.dumps({
+        "enabled": True, "model": "m", "targets": [{"base": base} for base in bases],
+    }))
+    mod.EMBED_POOL_FILE = mod.POOL_FILE = str(pool_file)
+    handler = object.__new__(mod.Handler)
+    handler.connection = None
+    handler.headers = {}
+    calls, waits = [], []
+
+    def post(base, *_args):
+        calls.append(base)
+        return (503, b"{}", None) if base == bases[0] else (200, b'{"data":[{"embedding":[1]}]}', None)
+
+    def poll(_socket, wait=0.0):
+        waits.append(wait)
+        return False
+
+    monkeypatch.setattr(mod, "post", post)
+    monkeypatch.setattr(mod, "_caller_eof", poll)
+    for path, route, payload in (
+        ("/v1/embeddings", handler._embed_via_pool, {"input": "sample"}),
+        ("/v1/chat/completions", handler._route_chat, {"messages": []}),
+    ):
+        handler.path = path
+        mod._target_down_until.clear()
+        calls.clear()
+        assert route(payload)[0] == 200
+        assert calls == bases
+    assert not any(waits), "only queueing should wait for caller EOF"
 
 
 if __name__ == "__main__":

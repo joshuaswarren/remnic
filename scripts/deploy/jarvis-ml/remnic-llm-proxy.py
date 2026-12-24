@@ -699,18 +699,17 @@ def _acquire_target(pool_file, targets, downstream, deadline, queue_label, prior
                     if still_up:
                         return target, sem
                     sem.release()
-            if _caller_eof(downstream, CANCEL_POLL):
-                raise CallerDisconnected(f"downstream caller disconnected while queued for {queue_label}")
-            # Bound the retry wait by the cancel cadence and the earliest wake
-            # (cooldown end or deadline); a readable-but-not-EOF caller socket
-            # makes the poll return instantly and would otherwise spin the CPU.
-            wake = deadline
+            wake = min(deadline, time.monotonic() + CANCEL_POLL)
             with _lock:
                 for t in targets:
                     until = _target_down_until.get((pool_file, t["base"]), 0.0)
                     if until > now:
                         wake = min(wake, until)
-            time.sleep(min(CANCEL_POLL, max(0.0, wake - now)))
+            if _caller_eof(downstream, max(0.0, wake - time.monotonic())):
+                raise CallerDisconnected(f"downstream caller disconnected while queued for {queue_label}")
+            # Queued bytes can make select return early without a disconnect.
+            if (remaining := wake - time.monotonic()) > 0:
+                time.sleep(remaining)
     finally:
         if priority:
             with _lock:
@@ -1003,7 +1002,7 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     _health[busy_waits_field] += 1
                     _health[last_busy_field] = time.time()
-                if _caller_eof(self.connection, CANCEL_POLL):
+                if _caller_eof(self.connection):
                     raise CallerDisconnected(disconnect_label)
         finally:
             with _lock:
@@ -1131,7 +1130,7 @@ class Handler(BaseHTTPRequestHandler):
                     with _lock:
                         _health["embed_last_503_unix"] = time.time()
                     return 503, json.dumps({"error": "embed pool members unavailable; no fallback"}).encode()
-                if _caller_eof(self.connection, CANCEL_POLL):
+                if _caller_eof(self.connection):
                     raise CallerDisconnected("downstream caller disconnected while waiting for embed pool")
         finally:
             with _lock:
