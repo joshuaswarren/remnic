@@ -900,6 +900,7 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       // `updated` line keeps its real age for recall ordering and age-based clean-up instead of
       // counting as just-written on every read.
       updated: decodeTimestampScalar(fm.updated) ?? decodeTimestampScalar(fm.created) ?? new Date().toISOString(),
+
       source: fm.source ?? "unknown",
       confidence: conf,
       confidenceTier: (fm.confidenceTier as ConfidenceTier) || confidenceTier(conf),

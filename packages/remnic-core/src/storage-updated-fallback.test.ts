@@ -96,20 +96,19 @@ test("cleanExpiredCommitments ages a fulfilled commitment that has no updated li
   }
 });
 
-test("a quoted created line stays a parseable updated fallback: Date.parse never sees the quotes (#4080)", () => {
-  // SAFETY: tuple rows pair each memory id with its YAML-quoted created scalar.
-  for (const [id, created] of [
-    ["oslo", '"2026-01-01T00:00:00.000Z"'],
-    ["turin", "'2026-04-01T00:00:00.000Z'"],
-  ] as Array<[string, string]>) {
-    const parsed = parseFrontmatter(rawMemory(id, created));
-    assert.ok(parsed);
-    const decoded = created.slice(1, -1);
-    assert.equal(parsed.frontmatter.updated, decoded);
-    assert.ok(Number.isFinite(Date.parse(parsed.frontmatter.updated)), `${id} updated must parse`);
-  }
-  // An explicit updated line still wins, quoted or not.
-  const dated = parseFrontmatter(rawMemory("paris", "2026-01-01T00:00:00.000Z", '"2026-08-01T00:00:00.000Z"'));
-  assert.ok(dated);
-  assert.equal(dated.frontmatter.updated, "2026-08-01T00:00:00.000Z");
+test("a quoted created or updated timestamp is decoded before use (#4080)", () => {
+  const quotedCreated = parseFrontmatter(rawMemory("oslo", '"2026-01-01T00:00:00.000Z"'))!.frontmatter;
+  assert.equal(quotedCreated.updated, "2026-01-01T00:00:00.000Z");
+  assert.ok(!Number.isNaN(Date.parse(quotedCreated.updated)));
+
+  const quotedUpdated = parseFrontmatter(
+    rawMemory("paris", "2025-01-01T00:00:00.000Z", '"2026-06-01T00:00:00.000Z"'),
+  )!.frontmatter;
+  assert.equal(quotedUpdated.updated, "2026-06-01T00:00:00.000Z");
+  assert.ok(!Number.isNaN(Date.parse(quotedUpdated.updated)));
+
+  const singleQuoted = parseFrontmatter(rawMemory("rome", "'2025-03-04T05:06:07.000Z'"))!.frontmatter;
+  assert.equal(singleQuoted.updated, "2025-03-04T05:06:07.000Z");
+  assert.ok(!Number.isNaN(Date.parse(singleQuoted.updated)));
+
 });
