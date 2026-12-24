@@ -5,9 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { LOADS, memoryIdsOf, type Restart, type RestartSample, summarize } from "./recall-after-restart.js";
+import { LOADS, memoryIdsOf, type Restart, type RestartSample, runQueueMsOf, summarize } from "./recall-after-restart.js";
 
-const good = (ms: number): RestartSample => ({ ms, answered: true });
+const good = (ms: number, hostWaitMs: number | null = null): RestartSample => ({ ms, hostWaitMs, answered: true });
 const restart = (first: RestartSample, following: RestartSample[] = [good(50)]): Restart => ({
   load: "none",
   listenMs: 1_000,
@@ -18,17 +18,33 @@ const restart = (first: RestartSample, following: RestartSample[] = [good(50)]):
 
 test("a fast answer without the asked memory is a failure, not a good time", () => {
   assert.equal(summarize([restart(good(50))], 200)[0]?.verdict, "ok");
-  const empty = summarize([restart({ ms: 5, answered: false })], 200)[0];
+  const empty = summarize([restart({ ...good(5), answered: false })], 200)[0];
   assert.equal(empty?.verdict, "BAD");
   assert.equal(empty?.first.wrong, 1);
-  assert.equal(summarize([restart(good(50), [good(50), { ms: 5, answered: false }])], 200)[0]?.verdict, "BAD");
-  assert.equal(summarize([restart({ ms: 900, answered: false })], 200)[0]?.verdict, "BAD", "wrong outranks slow");
+  assert.equal(summarize([restart(good(50), [good(50), { ...good(5), answered: false }])], 200)[0]?.verdict, "BAD");
+  assert.equal(summarize([restart({ ...good(900), answered: false })], 200)[0]?.verdict, "BAD", "wrong outranks slow");
 });
 
 test("the budget applies to the first recall and to the following ones, and is exclusive", () => {
   assert.equal(summarize([restart(good(200))], 200)[0]?.verdict, "OVER");
   assert.equal(summarize([restart(good(50), [good(200)])], 200)[0]?.verdict, "OVER");
   assert.equal(summarize([restart(good(199))], 200)[0]?.verdict, "ok");
+});
+
+test("waiting for a core on a busy host is not charged to the server, and everything else is", () => {
+  const verdictOf = (first: RestartSample, following?: RestartSample[]) => summarize([restart(first, following)], 200)[0]?.verdict;
+  assert.equal(verdictOf(good(900, 750), [good(900, 750)]), "ok");
+  assert.equal(verdictOf(good(900, 700), [good(50, 0)]), "OVER", "200 ms of its own is over budget");
+  assert.equal(verdictOf(good(50, 0), [good(900, 700)]), "OVER");
+  assert.equal(verdictOf(good(250, 0), [good(50, 0)]), "OVER", "a slow answer on an idle host");
+  const unmeasured = summarize([restart(good(900, 750)), restart(good(50))], 200)[0];
+  assert.equal(unmeasured?.first.adjustedP95, null, "one sample without a measurement leaves only the wall clock");
+  assert.equal(unmeasured?.verdict, "OVER");
+});
+
+test("the wait for a core is the second number the kernel reports", () => {
+  assert.equal(runQueueMsOf("1500000 250000000 42\n"), 250);
+  for (const line of ["", "1 2", "a b c", "1 2 3 4"]) assert.equal(runQueueMsOf(line), null);
 });
 
 test("a response that is not a recall holds no memories", () => {
@@ -57,6 +73,7 @@ test("real server restarts answer every recall under each load", async () => {
       assert.equal(row.first.samples, 1);
       assert.equal(row.following.samples, 4);
       assert.equal(row.first.wrong + row.following.wrong, 0);
+      if (process.platform === "linux") assert.notEqual(row.first.adjustedP95, null, "the wait for a core was not measured");
       if (row.load !== "none") assert.ok(row.writes > 0, `${row.load} wrote nothing`);
     }
   } finally {

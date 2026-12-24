@@ -18,13 +18,16 @@
  *   as the extraction worker does. It keeps running through the restart.
  *
  * Exits non-zero when a recall failed or came back without the memory it asked
- * for, or when a p95 is over budget. A fast empty answer is a failure. The
- * numbers are wall clock, so a busy host raises them: compare two builds in
- * turns on the same host.
+ * for, or when a p95 is over budget. A fast empty answer is a failure.
+ *
+ * On Linux the budget applies to the time without the server's main thread
+ * waiting for a core ("adj"), as in `recall-concurrency-stress`. Elsewhere it
+ * applies to the wall clock. Disk speed and processor speed still count, so
+ * compare two builds in turns on the same host.
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -66,6 +69,8 @@ export type Load = (typeof LOADS)[number];
 
 export interface RestartSample {
   ms: number;
+  /** Part of `ms` in which the server's main thread was ready to run but had no core; null where unavailable. */
+  hostWaitMs: number | null;
   /** True when the answer holds the memory that was asked for. */
   answered: boolean;
   /** For a wrong answer: what came back instead. */
@@ -88,6 +93,8 @@ export interface PhaseReport {
   p50: number;
   p95: number;
   max: number;
+  /** The p95 without the wait for a core; null unless every sample measured it. */
+  adjustedP95: number | null;
   wrong: number;
 }
 
@@ -103,13 +110,21 @@ export interface LoadReport {
 function phase(samples: readonly RestartSample[]): PhaseReport {
   const ms = samples.map((sample) => sample.ms);
   const at = (rank: number) => Math.round(percentile(ms, rank));
+  const adjusted = samples.flatMap((sample) =>
+    sample.hostWaitMs === null ? [] : [Math.max(0, sample.ms - sample.hostWaitMs)]);
   return {
     samples: samples.length,
     p50: at(0.5),
     p95: at(0.95),
     max: at(1),
+    adjustedP95: adjusted.length === samples.length ? Math.round(percentile(adjusted, 0.95)) : null,
     wrong: samples.filter((sample) => !sample.answered).length,
   };
+}
+
+/** The p95 the verdict reads: without the wait for a core where that can be measured. */
+function decidingP95(report: PhaseReport): number {
+  return report.adjustedP95 ?? report.p95;
 }
 
 /** One report per load. A wrong answer outranks a slow one: it may be fast because it is wrong. */
@@ -119,7 +134,7 @@ export function summarize(restarts: readonly Restart[], budgetMs: number): LoadR
     if (runs.length === 0) return [];
     const first = phase(runs.map((run) => run.first));
     const following = phase(runs.flatMap((run) => run.following));
-    const slow = first.p95 >= budgetMs || (following.samples > 0 && following.p95 >= budgetMs);
+    const slow = decidingP95(first) >= budgetMs || (following.samples > 0 && decidingP95(following) >= budgetMs);
     return [{
       load,
       verdict: first.wrong + following.wrong > 0 ? "BAD" : slow ? "OVER" : "ok",
@@ -146,6 +161,15 @@ function describeAnswer(status: number, body: unknown): string {
     if ("error" in body) parts.push(`error ${JSON.stringify(body.error).slice(0, 200)}`);
   }
   return parts.join(", ");
+}
+
+/**
+ * The run-queue time in a `/proc/<pid>/task/<tid>/schedstat` line, in milliseconds: how long the thread was
+ * ready to run and had no core. Null when the line is not one.
+ */
+export function runQueueMsOf(schedstat: string): number | null {
+  const fields = /^\d+ (\d+) \d+\s*$/.exec(schedstat);
+  return fields ? Number(fields[1]) / 1e6 : null;
 }
 
 /** The standalone server as plain JavaScript, so a restart does not time a TypeScript loader. */
@@ -247,6 +271,12 @@ class Server {
     }
   }
 
+  /** How long the server's main thread has waited for a core so far, or null where the kernel does not say. */
+  async runQueueMs(): Promise<number | null> {
+    const { pid } = this.child;
+    return runQueueMsOf(await readFile(`/proc/${pid}/task/${pid}/schedstat`, "utf8").catch(() => ""));
+  }
+
   async post(route: string, body: unknown): Promise<{ ok: boolean; status: number; body: unknown }> {
     const response = await fetch(this.base + route, {
       method: "POST",
@@ -306,13 +336,19 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
     const recall = async (server: Server, scheduledAt: number): Promise<RestartSample> => {
       const subject = cursor;
       cursor += 1;
+      const waitedBefore = await server.runQueueMs();
+      const timed = async () => {
+        const ms = performance.now() - scheduledAt;
+        const waited = await server.runQueueMs();
+        return { ms, hostWaitMs: waited === null || waitedBefore === null ? null : waited - waitedBefore };
+      };
       try {
         const answer = await server.post("/recall", { query: recallQuery(subject), sessionKey: `restart-${subject}` });
-        const ms = performance.now() - scheduledAt;
-        if (answer.ok && memoryIdsOf(answer.body).includes(subjects[subject]?.id ?? "")) return { ms, answered: true };
-        return { ms, answered: false, problem: describeAnswer(answer.status, answer.body) };
+        const time = await timed();
+        if (answer.ok && memoryIdsOf(answer.body).includes(subjects[subject]?.id ?? "")) return { ...time, answered: true };
+        return { ...time, answered: false, problem: describeAnswer(answer.status, answer.body) };
       } catch (error) {
-        return { ms: performance.now() - scheduledAt, answered: false, problem: String(error) };
+        return { ...(await timed()), answered: false, problem: String(error) };
       }
     };
 
@@ -437,18 +473,21 @@ async function main(): Promise<void> {
   );
   console.log(
     `\n${"".padEnd(5)} ${"load".padEnd(15)} ${"recalls".padEnd(10)} ${cell("n", 4)} ${cell("p50", 6)} ${cell("p95", 6)} ` +
-      `${cell("max", 6)} ${cell("wrong", 6)} ${cell("writes", 7)} ${cell("listen", 7)}`,
+      `${cell("max", 6)} ${cell("adj p95", 7)} ${cell("wrong", 6)} ${cell("writes", 7)} ${cell("listen", 7)}`,
   );
   for (const row of report) {
     for (const [name, part] of [["first", row.first], ["following", row.following]] as const) {
       console.log(
         `${(name === "first" ? row.verdict : "").padEnd(5)} ${row.load.padEnd(15)} ${name.padEnd(10)} ${cell(part.samples, 4)} ` +
-          `${cell(part.p50, 6)} ${cell(part.p95, 6)} ${cell(part.max, 6)} ${cell(part.wrong, 6)} ` +
+          `${cell(part.p50, 6)} ${cell(part.p95, 6)} ${cell(part.max, 6)} ${cell(part.adjustedP95 ?? "-", 7)} ${cell(part.wrong, 6)} ` +
           `${cell(name === "first" ? row.writes : "", 7)} ${cell(name === "first" ? row.listenP50Ms : "", 7)}`,
       );
     }
   }
-  console.log("\ntimes in ms from the scheduled start; wrong = failed, or answered without the memory that was asked for");
+  console.log(
+    "\ntimes in ms from the scheduled start; adj = without the server's wait for a core, and what the budget applies to; " +
+      "wrong = failed, or answered without the memory that was asked for",
+  );
   for (const load of loads) {
     const wrong = restarts
       .filter((restart) => restart.load === load)
