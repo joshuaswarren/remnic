@@ -89,15 +89,29 @@ CHAT_TIMEOUT_S = 600.0  # total budget per chat request including busy waits (ca
 TIMEOUT_STATUS = 504    # computed upstream timeout expired; the call is not retried
 MAX_POOL_INFLIGHT = int(os.environ.get("POOL_MAX_INFLIGHT", "2"))  # Studio chat requests in flight at once
 MAX_RECALL_POOL_INFLIGHT = int(os.environ.get("RECALL_MAX_POOL_INFLIGHT", "4"))
-FAIL_COOLDOWN_S = float(os.environ.get("POOL_FAIL_COOLDOWN_S", "30"))  # a failing target is skipped this long
-EMBED_TIMEOUT_S = float(os.environ.get("EMBED_TIMEOUT_S", "3"))  # per-member embed attempt; timeout fails over
-EMBED_DEADLINE_S = float(os.environ.get("EMBED_DEADLINE_S", "30"))  # total embed budget; under the daemon's ~60 s query budget
+def _env_float(name, default):
+    """One numeric knob from the environment; a value float() refuses falls back
+    to the default with a stderr note instead of a traceback at import: a typo
+    in one knob must not take the whole proxy down before it can serve /health."""
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return float(default)
+    try:
+        return float(raw)
+    except ValueError:
+        print(f"WARN: {name}={raw!r} is not a number; using {default}", file=sys.stderr)
+        return float(default)
+
+
+FAIL_COOLDOWN_S = _env_float("POOL_FAIL_COOLDOWN_S", "30")  # a failing target is skipped this long
+EMBED_TIMEOUT_S = _env_float("EMBED_TIMEOUT_S", "3")  # per-member embed attempt; timeout fails over
+EMBED_DEADLINE_S = _env_float("EMBED_DEADLINE_S", "30")  # total embed budget; under the daemon's ~60 s query budget
 EMBED_MEMBER_SLOTS = int(os.environ.get("EMBED_MEMBER_SLOTS", "8"))  # default concurrency per embed member
-PREFILL_TOK_S = float(os.environ.get("PREFILL_TOK_S", "129.0"))   # prompt processing rate of the pool (default: Studio)
-DECODE_TOK_S = float(os.environ.get("DECODE_TOK_S", "19.9"))     # generation rate of the pool (default: Studio; Spark under load measured about 2)
+PREFILL_TOK_S = _env_float("PREFILL_TOK_S", "129.0")   # prompt processing rate of the pool (default: Studio)
+DECODE_TOK_S = _env_float("DECODE_TOK_S", "19.9")     # generation rate of the pool (default: Studio; Spark under load measured about 2)
 TIMEOUT_MARGIN = 1.25   # multiplier on prefill + decode time
 TIMEOUT_FLOOR_S = 15.0  # seconds added on top (connect, queueing inside the engine)
-QUEUE_BUDGET_S = float(os.environ.get("QUEUE_BUDGET_S", "300"))  # added to request_timeout_s (not a wall-clock queue cap; verified 322s wall under load)
+QUEUE_BUDGET_S = _env_float("QUEUE_BUDGET_S", "300")  # added to request_timeout_s (not a wall-clock queue cap; verified 322s wall under load)
 CHARS_PER_TOKEN = 3.0   # conservative: overestimates prompt tokens, lengthens the timeout
 DEFAULT_MAX_TOKENS = 4096
 _lock = threading.Lock()

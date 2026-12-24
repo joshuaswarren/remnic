@@ -411,3 +411,39 @@ class EmbedPoolTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EnvFloatConfigTest(unittest.TestCase):
+    """A numeric knob with a typo'd value must not traceback at import: the
+    proxy falls back to the default and says so on stderr."""
+
+    def _load_with(self, **env):
+        here = os.path.dirname(os.path.abspath(__file__))
+        spec = importlib.util.spec_from_file_location(
+            "remnic_llm_proxy_env", os.path.join(here, "remnic-llm-proxy.py"))
+        old = {k: os.environ.get(k) for k in env}
+        for k, v in env.items():
+            os.environ[k] = v
+        try:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        return mod
+
+    def test_garbage_knob_falls_back_to_default(self):
+        mod = self._load_with(EMBED_TIMEOUT_S="3s", EMBED_DEADLINE_S="", POOL_FAIL_COOLDOWN_S="30s")
+        self.assertEqual(mod.EMBED_TIMEOUT_S, 3.0)
+        self.assertEqual(mod.EMBED_DEADLINE_S, 30.0)
+        self.assertEqual(mod.FAIL_COOLDOWN_S, 30.0)
+
+    def test_valid_knob_and_empty_value_are_honoured(self):
+        mod = self._load_with(EMBED_TIMEOUT_S="7.5", EMBED_DEADLINE_S="60")
+        self.assertEqual(mod.EMBED_TIMEOUT_S, 7.5)
+        self.assertEqual(mod.EMBED_DEADLINE_S, 60.0)
+        clean = self._load_with()
+        self.assertEqual(clean.EMBED_TIMEOUT_S, 3.0)
