@@ -73,7 +73,7 @@ import { isErrnoCode } from "./utils/errno.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
 import { findActiveMemoryById } from "./storage/memory-by-id.js";
 import { getCategoryDir, categoryDirName } from "./utils/category-dir.js";
-import { decodeYamlScalar } from "./utils/yaml-scalar.js";
+import { decodeTimestampScalar, decodeYamlScalar } from "./utils/yaml-scalar.js";
 import { qmdCollectionPathParts, qmdResultPathCandidates } from "./orchestration/qmd-result-resolver.js";
 import { beginScanSnapshot, resetHotReuse, setHotReuseAllowed } from "./hot-cache-retention.js";
 import {
@@ -899,7 +899,7 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       // #4080: fall back to `created` before the current time, so a memory file written without an
       // `updated` line keeps its real age for recall ordering and age-based clean-up instead of
       // counting as just-written on every read.
-      updated: fm.updated ?? fm.created ?? new Date().toISOString(),
+      updated: decodeTimestampScalar(fm.updated) ?? decodeTimestampScalar(fm.created) ?? new Date().toISOString(),
       source: fm.source ?? "unknown",
       confidence: conf,
       confidenceTier: (fm.confidenceTier as ConfidenceTier) || confidenceTier(conf),
