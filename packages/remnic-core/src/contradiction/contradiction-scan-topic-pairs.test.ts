@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { parseConfig } from "../config.js";
-import type { StorageManager } from "../storage.js";
+import { StorageManager } from "../storage.js";
 import { makeTempDir } from "../testing/tmp-dir.js";
 import type { MemoryFile } from "../types.js";
 import { listPairs, writePairs, type ContradictionPair } from "./contradiction-review.js";
@@ -92,7 +92,8 @@ async function scanPairs(corpus: MemoryFile[], floor: number, maxPairs: number):
     contradictionScan: { enabled: true, topicOverlapFloor: floor, maxPairsPerRun: maxPairs },
   });
   // The scan reads the corpus through this one method; no LLM means every candidate is queued for a person.
-  const storage = { readAllMemories: async () => corpus } as unknown as StorageManager;
+  const storage = new StorageManager(dir);
+  storage.readAllMemories = async () => corpus;
   const result = await runContradictionScan({ storage, config, memoryDir: dir, localLlm: null, fallbackLlm: null });
   const queued = listPairs(dir, { limit: 1_000_000 }).pairs.map((pair) => [...pair.memoryIds].sort().join("|")).sort();
   assert.equal(result.queued, queued.length);

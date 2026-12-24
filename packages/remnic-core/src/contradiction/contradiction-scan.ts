@@ -302,7 +302,7 @@ async function generatePairs(
   // Strategy 2: Tag/topic overlap for memories without a shared entityRef
   if (hasCapacity()) {
     const tagSets = orderedMemories.map(
-      (memory) => new Set(((memory.frontmatter.tags as string[]) ?? []).map((tag) => tag.toLowerCase())),
+      (memory) => new Set((memory.frontmatter.tags ?? []).map((tag) => tag.toLowerCase())),
     );
     // Above a zero floor only memories that share a tag can pass, so each
     // memory is scored against those alone. At a zero floor every pair
@@ -339,8 +339,8 @@ async function generatePairs(
           idB: b.frontmatter.id!,
           textA: a.content,
           textB: b.content,
-          categoryA: a.frontmatter.category as string | undefined,
-          categoryB: b.frontmatter.category as string | undefined,
+          categoryA: a.frontmatter.category,
+          categoryB: b.frontmatter.category,
         });
       }
     }

@@ -18,7 +18,7 @@ export interface JaccardCandidateIndex {
 
 export interface JaccardCandidateIndexOptions {
   /** Sets are only paired with sets whose value here is the same. */
-  partitionOf?: (index: number) => unknown;
+  partitionOf?: (index: number) => string | undefined;
 }
 
 /**
@@ -53,7 +53,7 @@ export function buildJaccardCandidateIndex(
   }
 
   const partitionOf = options.partitionOf;
-  const postingsByPartition = new Map<unknown, Map<string, number[]>>();
+  const postingsByPartition = new Map<string | undefined, Map<string, number[]>>();
   const listedTokens: Array<string[] | null> = [];
 
   for (let index = 0; index < sets.length; index += 1) {
