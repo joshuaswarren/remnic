@@ -173,7 +173,9 @@ export async function runDirectAgent(
       scored.push({ nameWithoutExt, safePath, score });
     }
 
-    scored.sort((a, b) => b.score - a.score);
+    // #23 (AGENTS.md): sort keys are total with stable tiebreakers — equal-score entities
+    // keep a canonical order regardless of readdir order on the machine that scanned them.
+    scored.sort((a, b) => b.score - a.score || a.nameWithoutExt.localeCompare(b.nameWithoutExt));
     const results: ParallelSearchResult[] = [];
     for (const hit of scored) {
       if (results.length >= maxResults) break;
@@ -357,8 +359,10 @@ export async function runTemporalAgent(
       );
     }
 
+    // #23 (AGENTS.md): total sort keys — equal recency scores (same index date, same boost)
+    // order by docid instead of by the index file's insertion order.
     return results
-      .sort((a, b) => b.score - a.score)
+      .sort((a, b) => b.score - a.score || a.docid.localeCompare(b.docid))
       .slice(0, maxResults);
   } catch (err) {
     log.debug(`TemporalAgent error: ${err}`);
