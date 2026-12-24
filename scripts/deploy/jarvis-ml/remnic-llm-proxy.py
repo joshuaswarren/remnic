@@ -766,6 +766,15 @@ def embed_request_problem(payload):
     return None
 
 
+def _input_too_large(status, data):
+    """Whether a member refused this input for its length, which says nothing about the member.
+
+    llama.cpp's server answered 500 for that until autumn 2026. Newer builds
+    answer 400, which goes back to the caller like any other client error.
+    """
+    return status == 500 and b"too large to process" in data
+
+
 def embed_pieces(inputs, max_tokens):
     """The batch cut into consecutive parts of at most max_tokens. A longer input goes alone."""
     pieces, room = [], 0.0
@@ -1049,20 +1058,28 @@ class Handler(BaseHTTPRequestHandler):
         When the same input runs out of time on every member, the input is too
         slow, not the members. They go back into rotation and the call ends
         with a 504, so one large input cannot stop everyone's embeddings.
+
+        A member that says the input is too large for it stays in rotation. The
+        call moves on to members that have not said so, since their limits can
+        differ, and ends with a 413 when all of them have.
         """
         ran_out = {}  # member -> the cooldown this call set when it ran out of time there
+        refused = set()  # members this input is too large for
         with _lock:
             _health["embed_in_flight"] += 1
         try:
             while True:
-                picked = _acquire_target(EMBED_POOL_FILE, targets, self.connection, deadline, "embed pool")
+                left_to_try = [t for t in targets if (EMBED_POOL_FILE, t["base"]) not in refused]
+                if not left_to_try:
+                    return 413, json.dumps({"error": "the input is too large for every embed member"}).encode()
+                picked = _acquire_target(EMBED_POOL_FILE, left_to_try, self.connection, deadline, "embed pool")
                 if picked is None:
                     with _lock:
                         _health["embed_last_503_unix"] = time.time()
                     return 503, json.dumps({"error": "embed pool members unavailable; no fallback"}).encode()
                 target, sem = picked
                 target_key = (EMBED_POOL_FILE, target["base"])
-                mark_down = False
+                mark_down = too_large = False
                 try:
                     auth = "Bearer " + target["key"] if target.get("key") else None
                     body = {**payload,
@@ -1078,10 +1095,12 @@ class Handler(BaseHTTPRequestHandler):
                             target["base"], self.path, body, auth, self.connection, min(EMBED_TIMEOUT_S, left))
                         ok200 = status == 200 and _embed_rows_ok(
                             data, expected_dims, expected_count, payload.get("encoding_format") == "base64")
+                        too_large = _input_too_large(status, data)
                         # A timeout the call's own deadline cut short says nothing about the member.
-                        mark_down = (status in BUSY_STATUSES
-                                     or (status == TIMEOUT_STATUS and left >= EMBED_TIMEOUT_S)
-                                     or (status == 200 and not ok200))
+                        mark_down = not too_large and (
+                            status in BUSY_STATUSES
+                            or (status == TIMEOUT_STATUS and left >= EMBED_TIMEOUT_S)
+                            or (status == 200 and not ok200))
                     finally:
                         with _lock:
                             _target_in_flight[target_key] -= 1
@@ -1091,7 +1110,11 @@ class Handler(BaseHTTPRequestHandler):
                                 until = _skip_target(target_key, cooldown_s(status, retry_after, data))
                                 if status == TIMEOUT_STATUS:
                                     ran_out[target_key] = until
-                            too_slow = len(ran_out) == len({t["base"] for t in targets})
+                            if too_large:
+                                refused.add(target_key)
+                            # Members that refused the input for its size cannot speak for its speed.
+                            could_answer = {(EMBED_POOL_FILE, t["base"]) for t in targets} - refused
+                            too_slow = bool(ran_out) and ran_out.keys() == could_answer
                             if too_slow:
                                 for key, until in ran_out.items():
                                     if _target_down_until.get(key) == until:
@@ -1102,7 +1125,7 @@ class Handler(BaseHTTPRequestHandler):
                     return status, data
                 if too_slow or (status == TIMEOUT_STATUS and not mark_down):
                     return TIMEOUT_STATUS, json.dumps({"error": "no embed member finished this input in time"}).encode()
-                if not mark_down:
+                if not mark_down and not too_large:
                     return status, data  # client errors (4xx) pass through unretried
                 if time.monotonic() >= deadline:
                     with _lock:
