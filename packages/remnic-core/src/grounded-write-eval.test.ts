@@ -129,6 +129,19 @@ test("throwing writers count as invalid responses without crashing the eval", as
   assert.equal(r.axes.abstentionCalibration, 0);
 });
 
+test("a BOM- or NBSP-prefixed answer parses instead of crashing the run", async () => {
+  const bomWriter: WriterCandidate = {
+    name: "writer-bom",
+    family: "qwen",
+    write: (input) =>
+      input.currentTurn.includes("dark mode") ? `\uFEFF${goodWrite()}` : `\u00A0{"memories": []}`,
+  };
+  const report = await runGroundedWriteEval({ cases: CASES, candidates: [bomWriter], judge });
+  const r = report.candidates[0];
+  assert.equal(r.invalidResponses, 0);
+  assert.equal(r.axes.conformance, 1);
+});
+
 // ---------------------------------------------------------------------------
 // Pareto
 // ---------------------------------------------------------------------------

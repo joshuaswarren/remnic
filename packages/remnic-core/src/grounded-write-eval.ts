@@ -231,7 +231,9 @@ async function evaluateCandidate(
     // Score each attempted write on both axes independently: conformance
     // ignores the quote-vs-source check; groundedness checks only the quote.
     // SAFETY: parsed.kind === "writes" proves rawText is this envelope.
-    const emitted = EmittedWrites.parse(JSON.parse(rawText)).memories;
+    // trim() mirrors parseGroundedWriteResponse: a leading BOM or no-break
+    // space makes bare JSON.parse throw and would crash the whole run.
+    const emitted = EmittedWrites.parse(JSON.parse(rawText.trim())).memories;
     attempted += emitted.length;
     for (const rawWrite of emitted) {
       if (validateGroundedWriteFields(rawWrite).ok) schemaOk++;
@@ -265,16 +267,12 @@ async function evaluateCandidate(
         judgeErrors++;
         continue;
       }
-      if (
-        typeof scored?.quality !== "number" ||
-        !Number.isFinite(scored.quality) ||
-        scored.quality < 0 ||
-        scored.quality > 1
-      ) {
+      const quality = z.number().finite().min(0).max(1).safeParse(scored?.quality);
+      if (!quality.success) {
         judgeErrors++;
         continue;
       }
-      qualitySum += scored.quality;
+      qualitySum += quality.data;
       judged++;
     }
   }

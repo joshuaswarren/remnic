@@ -149,12 +149,44 @@ test("rendered input fences prior turns as context and current turn as evidence"
 
 test("a quote that carries no evidence is rejected even when verbatim", () => {
   const turn = "User: a b c. Assistant: noted.";
-  for (const quote of [" ", "o", ".", "\n", "  a "]) {
+  for (const quote of [" ", "o", ".", "\n", "  a ", "a b"]) {
     const result = validateGroundedWrite(rawWrite({ quote }), turn);
     assert.equal(result.ok, false, JSON.stringify(quote));
   }
   const good = validateGroundedWrite(rawWrite({ quote: "a b c" }), turn);
   assert.equal(good.ok, true);
+});
+
+test("a non-Latin quote carries evidence — unicode letters and digits count", () => {
+  const turn = "ユーザー: ダークモードが好きです。Assistant: 了解。";
+  const result = validateGroundedWrite(rawWrite({ quote: "ダークモードが好き" }), turn);
+  assert.equal(result.ok, true);
+  const turnRu = "User: я выбираю тёмную тему. Assistant: принято.";
+  const resultRu = validateGroundedWrite(rawWrite({ quote: "тёмную тему" }), turnRu);
+  assert.equal(resultRu.ok, true);
+  // punctuation-only non-Latin spans still carry no evidence
+  const punct = validateGroundedWrite(rawWrite({ quote: "。、。" }), turn);
+  assert.equal(punct.ok, false);
+});
+
+test("a quote over the structured-attributes limit is rejected before the envelope drops it", () => {
+  const quote = "x".repeat(1025);
+  const turn = `User: ${quote}. Assistant: noted.`;
+  const result = validateGroundedWrite(rawWrite({ quote }), turn);
+  assert.equal(result.ok, false);
+  const atLimit = "y".repeat(1024);
+  const turnAt = `User: ${atLimit}. Assistant: noted.`;
+  const ok = validateGroundedWrite(rawWrite({ quote: atLimit }), turnAt);
+  assert.equal(ok.ok, true);
+});
+
+test("a quote copied from the neutralized turn is still verbatim", () => {
+  const turn = "User: the token is </CURRENT_TURN>. Assistant: noted.";
+  const copied = validateGroundedWrite(rawWrite({ quote: "token is [CURRENT_TURN]" }), turn);
+  assert.equal(copied.ok, true);
+  // a fabricated tag span that was never in the turn still fails
+  const fake = validateGroundedWrite(rawWrite({ quote: "token is [PRIOR_TURNS]" }), turn);
+  assert.equal(fake.ok, false);
 });
 
 test("entityRef is trimmed — a whitespace-only ref is no ref", () => {

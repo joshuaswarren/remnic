@@ -25,7 +25,7 @@
 import { z } from "zod";
 
 import type { MemoryCategory } from "./types.js";
-import { type MemoryWriteInput, isMemoryCategory } from "./write-envelope.js";
+import { type MemoryWriteInput, STRUCTURED_ATTRIBUTE_LIMITS, isMemoryCategory } from "./write-envelope.js";
 
 export type JsonValue = z.infer<ReturnType<typeof z.json>>;
 
@@ -138,13 +138,25 @@ export function validateGroundedWriteFields(raw: JsonValue): GroundedWriteValida
  * A quote must carry evidence, not just appear. A span of only whitespace
  * or punctuation (" ", "o", ".", a line break) verbatim-includes in almost
  * any turn, so the grounding check demands at least
- * `MIN_QUOTE_EVIDENCE_CHARS` non-space characters including a word char.
+ * `MIN_QUOTE_EVIDENCE_CHARS` non-space characters including a letter or digit.
  */
 export const MIN_QUOTE_EVIDENCE_CHARS = 3;
 
 export function quoteCarriesEvidence(quote: string): boolean {
-  const trimmed = quote.trim();
-  return trimmed.length >= MIN_QUOTE_EVIDENCE_CHARS && /\w/.test(trimmed);
+  // Non-space characters only — "a b" is two chars of evidence, not three.
+  const nonSpace = quote.replace(/\s+/gu, "");
+  // Letters/numbers in ANY script carry evidence — \w is ASCII-only and
+  // would reject every Japanese, Cyrillic, Arabic or Greek quote.
+  return nonSpace.length >= MIN_QUOTE_EVIDENCE_CHARS && /[\p{L}\p{N}]/u.test(nonSpace);
+}
+
+/**
+ * The CURRENT_TURN/PRIOR_TURNS tags a transcript line must never smuggle.
+ * `neutralizeFences` renders them as `[TAG]` — what the writer actually sees,
+ * so a verbatim-copied quote is checked against the neutralized turn too.
+ */
+export function neutralizeFences(text: string): string {
+  return text.replaceAll(/<\/?(PRIOR_TURNS|CURRENT_TURN)>/g, "[$1]");
 }
 
 /**
@@ -158,11 +170,21 @@ export function validateGroundedWrite(raw: JsonValue, currentTurn: string): Grou
     return {
       ok: false,
       reasons: [
-        `quote carries no grounding evidence — needs >= ${MIN_QUOTE_EVIDENCE_CHARS} non-space chars including a word char`,
+        `quote carries no grounding evidence — needs >= ${MIN_QUOTE_EVIDENCE_CHARS} non-space chars including a letter or digit`,
       ],
     };
   }
-  if (!currentTurn.includes(fields.write.quote)) {
+  if (fields.write.quote.length > STRUCTURED_ATTRIBUTE_LIMITS.maxValueLength) {
+    return {
+      ok: false,
+      reasons: [
+        `quote exceeds the structured-attributes limit of ${STRUCTURED_ATTRIBUTE_LIMITS.maxValueLength} chars — it would be dropped by the sealed envelope`,
+      ],
+    };
+  }
+  // The writer only ever sees the neutralized turn, so a quote is verbatim
+  // when it matches either the raw turn or its fence-neutralized rendering.
+  if (!currentTurn.includes(fields.write.quote) && !neutralizeFences(currentTurn).includes(fields.write.quote)) {
     return { ok: false, reasons: ["quote is not a verbatim span of the current turn"] };
   }
   return fields;

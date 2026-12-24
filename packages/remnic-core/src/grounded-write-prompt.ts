@@ -8,7 +8,7 @@
  * same way extraction-prompt.ts owns the frontier extraction text.
  */
 
-import { GROUNDED_WRITE_ABSTENTION, GROUNDED_WRITE_RESPONSE_TEMPLATE } from "./grounded-write-contract.js";
+import { GROUNDED_WRITE_ABSTENTION, GROUNDED_WRITE_RESPONSE_TEMPLATE, neutralizeFences } from "./grounded-write-contract.js";
 
 export interface CurrentTurnWritePromptOptions {
   /** Canonical category names the writer may use; injected by the caller. */
@@ -69,6 +69,4 @@ export function renderCurrentTurnWriteInput(input: {
   return `${priorSection}<CURRENT_TURN>\n${neutralizeFences(input.currentTurn)}\n</CURRENT_TURN>`;
 }
 
-function neutralizeFences(text: string): string {
-  return text.replaceAll(/<\/?(PRIOR_TURNS|CURRENT_TURN)>/g, "[$1]");
-}
+
