@@ -895,7 +895,11 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       updated: fm.updated ?? new Date().toISOString(),
       source: fm.source ?? "unknown",
       confidence: conf,
-      confidenceTier: (fm.confidenceTier as ConfidenceTier) || confidenceTier(conf),
+      // A non-finite confidence (NaN, unparseable) derives the default tier, as an absent one does:
+      // confidenceTier(NaN) is "speculative" since every threshold comparison fails.
+      confidenceTier:
+        (fm.confidenceTier as ConfidenceTier) ||
+        confidenceTier(Number.isFinite(conf) ? conf : 0.8),
       tags,
       entityRef: fm.entityRef || undefined,
       origin: fm.origin !== undefined ? parseOriginClass(decodeYamlScalar(fm.origin)) : undefined,

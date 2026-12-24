@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { openProjectionReadonly } from "../memory-projection-store.js";
 import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 
 const FIXED_NOW = "2026-06-01T00:00:00.000Z";
@@ -40,6 +41,25 @@ test("projection rebuild tolerates non-finite confidence values", async () => {
       now: new Date(FIXED_NOW),
     });
     assert.equal(result.currentRows, cases.length);
+    // The stored pair must stay consistent: a substituted 0.8 carries the implied tier, not the
+    // speculative tier confidenceTier(NaN) would have produced.
+    const db = openProjectionReadonly(memoryDir);
+    try {
+      const rows = db
+        .prepare("SELECT memory_id, confidence, confidence_tier FROM memory_current")
+        .all() as Array<{ memory_id: string; confidence: number; confidence_tier: string }>;
+      const byId = new Map(rows.map((row) => [row.memory_id, row]));
+      assert.deepEqual(byId.get("fact-1767225600000-aaaa"), {
+        memory_id: "fact-1767225600000-aaaa",
+        confidence: 0.5,
+        confidence_tier: "inferred",
+      });
+      for (const id of ["fact-1767225600000-bbbb", "fact-1767225600000-cccc", "fact-1767225600000-dddd"]) {
+        assert.deepEqual(byId.get(id), { memory_id: id, confidence: 0.8, confidence_tier: "implied" });
+      }
+    } finally {
+      db.close();
+    }
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }
