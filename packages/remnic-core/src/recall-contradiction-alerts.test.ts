@@ -79,6 +79,7 @@ test("queue alerts only include contradicts and needs-user pairs the recall touc
     { pairId: "p-verdict", memoryIds: ["m-1", "m-3"], ...base, verdict: "duplicate" },
     { pairId: "p-unrelated", memoryIds: ["m-8", "m-9"], ...base },
   ];
+  // SAFETY: the saved-pairs queue is a hand-built fixture that only needs the fields collectRecallContradictionAlerts reads.
   const got = collectRecallContradictionAlerts({
     memoryDir: "/tmp/unused-saved-pairs-replace-the-read",
     savedPairs: saved as never,
@@ -102,6 +103,7 @@ test("a queue pair also matches when the query alone names its conflict", () => 
       rationale: "deployment cadence disagrees between runbooks",
     },
   ];
+  // SAFETY: the saved-pairs queue is a hand-built fixture that only needs the fields collectRecallContradictionAlerts reads.
   const got = collectRecallContradictionAlerts({
     memoryDir: "/tmp/unused-saved-pairs-replace-the-read",
     savedPairs: saved as never,
@@ -132,6 +134,7 @@ test("queue alerts fill the cap first and the same pair never appears twice", ()
       rationale: "conflicting install steps",
     },
   ];
+  // SAFETY: the saved-pairs queue is a hand-built fixture that only needs the fields collectRecallContradictionAlerts reads.
   const got = collectRecallContradictionAlerts({
     memoryDir: "/tmp/unused-saved-pairs-replace-the-read",
     savedPairs: saved as never,
@@ -153,6 +156,7 @@ test("alerts come back confidence-descending with the id as the deterministic ti
     { pairId: "p-a", memoryIds: ["a-1", "a-2"], verdict: "contradicts", confidence: 0.9, rationale: "r" },
     { pairId: "p-c", memoryIds: ["c-1", "c-2"], verdict: "contradicts", confidence: 0.95, rationale: "r" },
   ];
+  // SAFETY: the saved-pairs queue is a hand-built fixture that only needs the fields collectRecallContradictionAlerts reads.
   const got = collectRecallContradictionAlerts({
     memoryDir: "/tmp/unused-saved-pairs-replace-the-read",
     savedPairs: saved as never,
@@ -172,6 +176,7 @@ test("alerts come back confidence-descending with the id as the deterministic ti
 
 test("the rendered section is null when empty and lists both claims otherwise", () => {
   assert.equal(formatContradictionAlertsSection([]), null);
+  // SAFETY: the saved-pairs queue is a hand-built fixture that only needs the fields collectRecallContradictionAlerts reads.
   const alerts = collectRecallContradictionAlerts({
     memoryDir: "/tmp/unused-saved-pairs-replace-the-read",
     savedPairs: [
