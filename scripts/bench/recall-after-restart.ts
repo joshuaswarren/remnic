@@ -48,6 +48,7 @@ import {
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const TOKEN = "recall-after-restart";
+const AUTHORIZED = { authorization: `Bearer ${TOKEN}` };
 const RECALL_INTERVAL_MS = 250;
 const WRITE_PAUSE_MS = 100;
 const FOREIGN_RULE_EVERY = 5;
@@ -67,6 +68,8 @@ export interface RestartSample {
   ms: number;
   /** True when the answer holds the memory that was asked for. */
   answered: boolean;
+  /** For a wrong answer: what came back instead. */
+  problem?: string;
 }
 
 export interface Restart {
@@ -132,6 +135,17 @@ export function summarize(restarts: readonly Restart[], budgetMs: number): LoadR
 export function memoryIdsOf(body: unknown): string[] {
   if (typeof body !== "object" || body === null || !("memoryIds" in body) || !Array.isArray(body.memoryIds)) return [];
   return body.memoryIds.filter((id: unknown): id is string => typeof id === "string");
+}
+
+/** What a wrong answer was: how many memories came back, from where, and what the server says it did. */
+function describeAnswer(status: number, body: unknown): string {
+  const parts = [`HTTP ${status}`, `${memoryIdsOf(body).length} other memories`];
+  if (typeof body === "object" && body !== null) {
+    if ("sourcesUsed" in body) parts.push(`sources ${JSON.stringify(body.sourcesUsed)}`);
+    if ("timings" in body) parts.push(`timings ${JSON.stringify(body.timings).slice(0, 300)}`);
+    if ("error" in body) parts.push(`error ${JSON.stringify(body.error).slice(0, 200)}`);
+  }
+  return parts.join(", ");
 }
 
 /** The standalone server as plain JavaScript, so a restart does not time a TypeScript loader. */
@@ -207,8 +221,10 @@ class Server {
     }));
     const startedAt = performance.now();
     // A home of its own: never the configuration or state of a server on this host.
+    // The recall time limits can be raised from outside, to check answers on a slow host.
+    const { PATH, REMNIC_RECALL_QMD_MS, REMNIC_RECALL_LOCAL_READ_MS } = process.env;
     const child = spawn(process.execPath, [entry, "--config", configPath], {
-      env: { PATH: process.env.PATH, HOME: home },
+      env: { PATH, HOME: home, REMNIC_RECALL_QMD_MS, REMNIC_RECALL_LOCAL_READ_MS },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let log = "";
@@ -224,20 +240,21 @@ class Server {
         child.kill("SIGKILL");
         throw new Error(`the server did not listen within ${LISTEN_TIMEOUT_MS} ms:\n${log}`);
       }
-      const live = await fetch(`${base}/live`, { signal: AbortSignal.timeout(5_000) }).then((response) => response.ok, () => false);
+      const live = await fetch(`${base}/live`, { headers: AUTHORIZED, signal: AbortSignal.timeout(5_000) })
+        .then((response) => response.ok, () => false);
       if (live) return new Server(child, base, performance.now() - startedAt);
       await sleep(5);
     }
   }
 
-  async post(route: string, body: unknown): Promise<{ ok: boolean; body: unknown }> {
+  async post(route: string, body: unknown): Promise<{ ok: boolean; status: number; body: unknown }> {
     const response = await fetch(this.base + route, {
       method: "POST",
-      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      headers: { ...AUTHORIZED, "content-type": "application/json" },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(60_000),
     });
-    return { ok: response.ok, body: await response.json() };
+    return { ok: response.ok, status: response.status, body: await response.json() };
   }
 
   async stop(): Promise<void> {
@@ -289,13 +306,14 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
     const recall = async (server: Server, scheduledAt: number): Promise<RestartSample> => {
       const subject = cursor;
       cursor += 1;
-      const answer = await server
-        .post("/recall", { query: recallQuery(subject), sessionKey: `restart-${subject}` })
-        .catch(() => undefined);
-      return {
-        ms: performance.now() - scheduledAt,
-        answered: answer?.ok === true && memoryIdsOf(answer.body).includes(subjects[subject]?.id ?? ""),
-      };
+      try {
+        const answer = await server.post("/recall", { query: recallQuery(subject), sessionKey: `restart-${subject}` });
+        const ms = performance.now() - scheduledAt;
+        if (answer.ok && memoryIdsOf(answer.body).includes(subjects[subject]?.id ?? "")) return { ms, answered: true };
+        return { ms, answered: false, problem: describeAnswer(answer.status, answer.body) };
+      } catch (error) {
+        return { ms: performance.now() - scheduledAt, answered: false, problem: String(error) };
+      }
     };
 
     const restartOnce = async (load: Load): Promise<Restart> => {
@@ -431,6 +449,13 @@ async function main(): Promise<void> {
     }
   }
   console.log("\ntimes in ms from the scheduled start; wrong = failed, or answered without the memory that was asked for");
+  for (const load of loads) {
+    const wrong = restarts
+      .filter((restart) => restart.load === load)
+      .flatMap((restart) => [restart.first, ...restart.following])
+      .filter((sample) => !sample.answered);
+    for (const sample of wrong.slice(0, 3)) console.log(`wrong, ${load}: ${Math.round(sample.ms)}ms, ${sample.problem}`);
+  }
   if (values.json) await writeFile(values.json, `${JSON.stringify({ budgetMs, report, restarts }, null, 2)}\n`);
   if (report.some((row) => row.verdict !== "ok")) process.exitCode = 1;
 }

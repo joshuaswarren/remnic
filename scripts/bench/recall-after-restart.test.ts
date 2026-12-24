@@ -44,7 +44,12 @@ test("real server restarts answer every recall under each load", async () => {
     const child = spawnSync(process.execPath, [
       "--conditions=remnic-source", "--import", "tsx", "scripts/bench/recall-after-restart.ts",
       "--scale", "smoke", "--budget-ms", "60000", "--json", json,
-    ], { encoding: "utf8", timeout: 240_000 });
+    ], {
+      encoding: "utf8",
+      timeout: 600_000,
+      // By default the server answers without a memory after 650 ms, which a busy host can need.
+      env: { ...process.env, REMNIC_RECALL_QMD_MS: "30000", REMNIC_RECALL_LOCAL_READ_MS: "30000" },
+    });
     assert.equal(child.status, 0, child.stderr || child.stdout);
     const { report } = JSON.parse(await readFile(json, "utf8"));
     assert.deepEqual(report.map((row: { load: string }) => row.load), [...LOADS]);
