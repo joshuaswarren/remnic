@@ -127,6 +127,36 @@ test("the indexed pass pairs the same memories as comparing every memory to ever
   assert.ok(pairsSeen > 50, `the corpora must hold near-duplicates to compare (saw ${pairsSeen})`);
 });
 
+test("copies of one memory are not normalized again for every other copy", () => {
+  const copies = 60;
+  const text = "The deployment pipeline publishes release candidates every Tuesday morning after review";
+  let contentReads = 0;
+  const corpus = Array.from({ length: copies }, (_, index): MemoryFile => {
+    const copy = memory(`copy-${index}`, text, { created: new Date(1_750_000_000_000 + index * 1000).toISOString() });
+    Object.defineProperty(copy, "content", {
+      get() {
+        contentReads += 1;
+        return text;
+      },
+    });
+    return copy;
+  });
+  corpus.push(
+    memory("reworded", text.replace("morning", "evening"), { created: "2026-12-01T00:00:00.000Z", confidence: 0.5 }),
+  );
+
+  const pairs = findSemanticDuplicatePairs(corpus);
+
+  // The copies are left to the exact-duplicate rule; the rewording repeats the first of them.
+  assert.deepEqual(
+    pairs.map(({ candidate, canonical }) => [candidate.frontmatter.id, canonical.frontmatter.id]),
+    [["reworded", "copy-0"]],
+  );
+  // Once for its words and once for its normalized text. Normalizing the
+  // earlier copy for every pair read each text about `copies / 2` times more.
+  assert.ok(contentReads <= copies * 3, `read the text of ${copies} copies ${contentReads} times`);
+});
+
 test("a reworded memory is paired with the preferred memory it repeats", () => {
   const preferred = memory(
     "preferred",

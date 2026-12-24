@@ -105,6 +105,19 @@ function pairKey(idA: string, idB: string): string {
   return `${sorted[0]}:${sorted[1]}`;
 }
 
+/**
+ * The inputs by pair key, so a verdict finds its input without walking the
+ * batch. The first input under a key is kept, as a walk from the start finds.
+ */
+function inputsByPairKey(inputs: readonly ContradictionJudgeInput[]): Map<string, ContradictionJudgeInput> {
+  const byKey = new Map<string, ContradictionJudgeInput>();
+  for (const input of inputs) {
+    const key = pairKey(input.memoryIdA, input.memoryIdB);
+    if (!byKey.has(key)) byKey.set(key, input);
+  }
+  return byKey;
+}
+
 function contentHash(a: ContradictionJudgeInput): string {
   // Sort each side pair to be order-independent (matching pairKey behavior)
   const sides = [
@@ -202,16 +215,15 @@ export async function judgeContradictionPairs(
   // Parse response or default to needs-user
   if (llmResponse) {
     const candidates = extractJsonCandidates(llmResponse);
-    const parsed = parseJudgeResponse(candidates, toJudge);
+    const toJudgeByKey = inputsByPairKey(toJudge);
+    const parsed = parseJudgeResponse(candidates, toJudge, toJudgeByKey);
 
     for (const result of parsed) {
       const key = pairKey(result.memoryIdA, result.memoryIdB);
       results.set(key, result);
 
       // Update cache
-      const input = toJudge.find(
-        (p) => pairKey(p.memoryIdA, p.memoryIdB) === key,
-      );
+      const input = toJudgeByKey.get(key);
       if (input) {
         const hash = contentHash(input);
         if (activeCache.size >= CACHE_MAX) {
@@ -271,6 +283,7 @@ async function callLlm(
 function parseJudgeResponse(
   candidates: string[],
   inputs: ContradictionJudgeInput[],
+  inputByKey: ReadonlyMap<string, ContradictionJudgeInput>,
 ): ContradictionJudgeResult[] {
   const VALID_VERDICTS: ContradictionVerdict[] = ["contradicts", "independent", "duplicates", "needs-user"];
   let conservativeFallback: ContradictionJudgeResult[] | null = null;
@@ -292,9 +305,7 @@ function parseJudgeResponse(
         const pairKeyVal = typeof item.pairKey === "string" && item.pairKey.length > 0
           ? item.pairKey
           : null;
-        const input = pairKeyVal
-          ? inputs.find((p) => pairKey(p.memoryIdA, p.memoryIdB) === pairKeyVal)
-          : null;
+        const input = pairKeyVal ? inputByKey.get(pairKeyVal) : null;
 
         if (!input) continue;
 
