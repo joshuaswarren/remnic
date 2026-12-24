@@ -22,7 +22,7 @@ import { withHeldFileLock } from "../utils/serialize-mutations.js";
 import { RECALL_FALLBACK_DIRS } from "../utils/category-dir.js";
 import { assertPathInsideRoot } from "../utils/path-containment.js";
 import { withEntityCanonicalMutationLock } from "./entity-canonical-id-lock.js";
-import { conflictCopyOriginalId } from "../entity-conflict-copy.js";
+import { findConflictCopyOriginal } from "../entity-conflict-copy.js";
 import { assertSafeEntityId } from "./entity-id-safety.js";
 import { isMalformedEntityRecord } from "../utils/malformed-entity-record.js";
 import {
@@ -383,20 +383,14 @@ interface EntityScanNotes {
   malformed: Set<string>;
 }
 
-/** The original of a conflict copy, or null when `id` is no copy or its original is gone. */
-async function findConflictCopyOriginal(
-  deps: EntityCanonicalIdMigrationDependencies,
-  id: string,
-  mappings: Readonly<Record<string, string>>,
-): Promise<string | null> {
-  const originalId = conflictCopyOriginalId(id, mappings);
-  const originalPath = originalId === null ? null : deps.resolveEntityFilePath(originalId);
-  return originalPath !== null && (await fileExists(originalPath)) ? originalId : null;
+async function entityFileExists(deps: EntityCanonicalIdMigrationDependencies, id: string): Promise<boolean> {
+  const filePath = deps.resolveEntityFilePath(id);
+  return filePath !== null && (await fileExists(filePath));
 }
 
 async function discoverMappings(
   deps: EntityCanonicalIdMigrationDependencies,
-  knownMappings: Readonly<Record<string, string>> = {},
+  journal: Pick<EntityCanonicalIdMigrationState, "mappings" | "blocked">,
   blocked: BlockedEntityPairs = new Map(),
   scanNotes?: EntityScanNotes,
 ): Promise<Record<string, string>> {
@@ -442,7 +436,9 @@ async function discoverMappings(
     // that name splits one entity into two and rewrites every reference to the
     // wrong id. Park it against the original instead: once an operator deletes
     // the copy, pruneBlocked sends its references to the parked target.
-    const originalId = await findConflictCopyOriginal(deps, legacyId, knownMappings);
+    const originalId = await findConflictCopyOriginal(
+      legacyId, canonicalId, journal, (id) => entityFileExists(deps, id),
+    );
     if (originalId !== null && originalId !== canonicalId) {
       blocked.set(legacyId, originalId);
       continue;
@@ -453,7 +449,7 @@ async function discoverMappings(
     if (
       canonicalExists
       && await sameFileIdentity(legacyPath, canonicalPath)
-      && knownMappings[legacyId] === canonicalId
+      && journal.mappings[legacyId] === canonicalId
     ) continue;
     if (canonicalExists) {
       const canonicalContent = await deps.readStorageSecureFile(canonicalPath);
@@ -1003,14 +999,19 @@ export async function migrateLegacyEntityCanonicalIds(
           // out-of-band. Only a target with no surviving file may drop.
           // An older build parked a conflict copy against the name stored in
           // it, so for a copy the original overrides the parked target.
-          let target = (await findConflictCopyOriginal(deps, legacyId, active)) ?? canonicalId;
+          let target = await findConflictCopyOriginal(
+            legacyId, canonicalId, { mappings: active, blocked: parked }, (id) => entityFileExists(deps, id),
+          ) ?? canonicalId;
+          // A move can be recorded before its file is renamed, so a file under
+          // any id on the way counts: this run still makes that rename.
+          let survives = await entityFileExists(deps, target);
           const seenTargets = new Set<string>();
           while (active[target] !== undefined && !seenTargets.has(target)) {
             seenTargets.add(target);
             target = active[target]!;
+            survives ||= await entityFileExists(deps, target);
           }
-          const targetPath = deps.resolveEntityFilePath(target);
-          if (targetPath === null || !(await fileExists(targetPath))) {
+          if (!survives) {
             staleParked.set(legacyId, canonicalId);
             continue;
           }
@@ -1035,7 +1036,9 @@ export async function migrateLegacyEntityCanonicalIds(
         // alias/activity/relationship mutation on a now-unrelated canonical
         // claimant — the reconcile pass rewrites references, it cannot move
         // a misplaced mutation. publishState serializes under the lock.
-        state = { ...current, mappings: collapsed, blocked: parked };
+        // A promoted park still owes its rewrite, so the same publish has to
+        // say so: a crash after it must not leave a journal that looks done.
+        state = { ...current, complete: current.complete && !revived, mappings: collapsed, blocked: parked };
         await publishState(deps, state);
         return revived;
       };
@@ -1051,7 +1054,7 @@ export async function migrateLegacyEntityCanonicalIds(
         if (!(await lock.refresh())) throw new Error("Lost entity canonical-id migration lock.");
         const discoveredBefore = rejectMappingCycles(
           state.mappings,
-          await discoverMappings(deps, state.mappings, blocked, scanNotes),
+          await discoverMappings(deps, state, blocked, scanNotes),
         );
         const revivedBefore = await pruneBlocked();
         const mergedBefore = collapseMappings(mergeDiscoveredMappings(state.mappings, discoveredBefore));
@@ -1100,7 +1103,7 @@ export async function migrateLegacyEntityCanonicalIds(
           if (!(await lock.refresh())) throw new Error("Lost entity canonical-id migration lock.");
           const discoveredAfter = rejectMappingCycles(
             state.mappings,
-            await discoverMappings(deps, state.mappings, blocked, scanNotes),
+            await discoverMappings(deps, state, blocked, scanNotes),
           );
           // Reconcile before declaring completion: this rescan can resolve a
           // park (another writer removed the legacy file), and completing
@@ -1161,7 +1164,7 @@ export async function migrateLegacyEntityCanonicalIds(
         if (!(await lock.refresh())) throw new Error("Lost entity canonical-id migration lock.");
         const discoveredAfter = rejectMappingCycles(
           state.mappings,
-          await discoverMappings(deps, state.mappings, blocked, scanNotes),
+          await discoverMappings(deps, state, blocked, scanNotes),
         );
         // A park resolved after the rewrite pass is promoted here, and a
         // promotion still has to be APPLIED. Completing on `discoveredAfter`

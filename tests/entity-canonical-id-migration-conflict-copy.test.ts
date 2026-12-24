@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import fsPromises, { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -16,7 +17,14 @@ interface Corpus {
   restart(): Promise<void>;
   entityIds(): Promise<string[]>;
   factEntityRef(): Promise<string | undefined>;
-  journal(): Promise<{ mappings: Record<string, string>; blocked?: Record<string, string> }>;
+  journal(): Promise<Journal>;
+  writeJournal(journal: Journal): Promise<void>;
+}
+
+interface Journal {
+  complete: boolean;
+  mappings: Record<string, string>;
+  blocked?: Record<string, string>;
 }
 
 async function withCorpus(run: (corpus: Corpus) => Promise<void>): Promise<void> {
@@ -51,6 +59,7 @@ async function withCorpus(run: (corpus: Corpus) => Promise<void>): Promise<void>
         (await readdir(entities)).filter((name) => name.endsWith(".md")).map((name) => name.slice(0, -3)).sort(),
       factEntityRef: async () => /^entityRef: (.*)$/m.exec(await readFile(factPath, "utf8"))?.[1],
       journal: async () => JSON.parse(await readFile(journalPath, "utf8")),
+      writeJournal: (journal) => writeFile(journalPath, JSON.stringify({ version: 1, ...journal })),
     });
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -108,10 +117,7 @@ test("a park written by an older build is corrected when the copy is already gon
     await corpus.writeEntity("person-jane", "Jane");
     await corpus.writeEntity("person-alex", "Alex");
     await corpus.writeFact(copyId);
-    await writeFile(
-      corpus.journalPath,
-      JSON.stringify({ version: 1, complete: true, mappings: {}, blocked: { [copyId]: "person-alex" } }),
-    );
+    await corpus.writeJournal({ complete: true, mappings: {}, blocked: { [copyId]: "person-alex" } });
 
     await corpus.restart();
 
@@ -158,5 +164,130 @@ test("a copy whose original is gone still migrates by its own name", async () =>
     await corpus.restart();
 
     assert.deepEqual(await corpus.entityIds(), ["person-jane"]);
+  });
+});
+
+test("a custom type that contains .from- is not a conflict copy, in the scan or after a deletion", async () => {
+  await withCorpus(async (corpus) => {
+    const type = "project-api.from-sdk";
+    const legacyId = `${type}-caf`;
+    const canonicalId = normalizeEntityName("Café", type);
+    await corpus.writeEntity("project-api", "Api", "project");
+    await corpus.writeEntity(legacyId, "Café", type);
+    // Different content under the canonical id: an ordinary collision.
+    await corpus.writeEntity(canonicalId, "Café", type);
+    await corpus.writeFact(legacyId);
+
+    await corpus.restart();
+    assert.equal((await corpus.journal()).blocked?.[legacyId], canonicalId);
+
+    await unlink(path.join(corpus.entities, `${legacyId}.md`));
+    await corpus.restart();
+    assert.equal(await corpus.factEntityRef(), canonicalId);
+  });
+});
+
+test("a copy stays parked when a crash left its original's rename recorded but not made", async () => {
+  await withCorpus(async (corpus) => {
+    const renamedId = normalizeEntityName("Café", "person");
+    const copyId = `person-caf${SYNC_SUFFIX}`;
+    await corpus.writeEntity("person-caf", "Café");
+    await corpus.writeEntity(copyId, "Alex");
+    await corpus.writeJournal({ complete: false, mappings: { "person-caf": renamedId } });
+
+    await corpus.restart();
+
+    assert.deepEqual(await corpus.entityIds(), [renamedId, copyId].sort());
+    assert.equal((await corpus.journal()).blocked?.[copyId], renamedId);
+  });
+});
+
+test("a copy deleted while its original's rename is pending still hands over its references", async () => {
+  await withCorpus(async (corpus) => {
+    const renamedId = normalizeEntityName("Café", "person");
+    const copyId = `person-caf${SYNC_SUFFIX}`;
+    await corpus.writeEntity("person-caf", "Café");
+    await corpus.writeFact(copyId);
+    await corpus.writeJournal({
+      complete: false,
+      mappings: { "person-caf": renamedId },
+      blocked: { [copyId]: "person-caf" },
+    });
+
+    await corpus.restart();
+
+    assert.deepEqual(await corpus.entityIds(), [renamedId]);
+    assert.equal(await corpus.factEntityRef(), renamedId);
+  });
+});
+
+for (const copyFirst of [true, false]) {
+  test(`a copy and its original deleted together both resolve, copy ${copyFirst ? "first" : "last"} in the journal`, async () => {
+    await withCorpus(async (corpus) => {
+      const keptId = normalizeEntityName("Café", "person");
+      const copyId = `person-caf${SYNC_SUFFIX}`;
+      const parks: Array<[string, string]> = [[copyId, "person-caf"], ["person-caf", keptId]];
+      await corpus.writeEntity(keptId, "Café");
+      await corpus.writeFact(copyId);
+      await corpus.writeJournal({
+        complete: true,
+        mappings: {},
+        blocked: Object.fromEntries(copyFirst ? parks : parks.reverse()),
+      });
+
+      await corpus.restart();
+
+      assert.equal(await corpus.factEntityRef(), keptId);
+    });
+  });
+}
+
+test("a copy stays parked when only the old file of its original is deleted", async () => {
+  await withCorpus(async (corpus) => {
+    const keptId = normalizeEntityName("Café", "person");
+    const copyId = `person-caf${SYNC_SUFFIX}`;
+    await corpus.writeEntity(keptId, "Café");
+    await corpus.writeEntity(copyId, "Alex");
+    await corpus.writeJournal({
+      complete: true,
+      mappings: {},
+      blocked: { [copyId]: "person-caf", "person-caf": keptId },
+    });
+
+    await corpus.restart();
+
+    assert.deepEqual(await corpus.entityIds(), [keptId, copyId].sort());
+    assert.equal((await corpus.journal()).blocked?.[copyId], keptId);
+  });
+});
+
+test("a promoted park is never published in a journal that says it is complete", async (t) => {
+  await withCorpus(async (corpus) => {
+    const copyId = `person-jane${SYNC_SUFFIX}`;
+    await corpus.writeEntity("person-jane", "Jane");
+    await corpus.writeFact(copyId);
+    await corpus.writeJournal({ complete: true, mappings: {}, blocked: { [copyId]: "person-jane" } });
+
+    // A crash can stop the migration after any publish, so look at each one.
+    const published: Array<{ complete: boolean; factEntityRef: string | undefined }> = [];
+    const rename = fsPromises.rename;
+    const mocked = t.mock.method(fsPromises, "rename", async (from: string, to: string) => {
+      await rename(from, to);
+      if (to !== corpus.journalPath) return;
+      const { complete, mappings } = await corpus.journal();
+      if (mappings[copyId] !== undefined) published.push({ complete, factEntityRef: await corpus.factEntityRef() });
+    });
+    syncBuiltinESMExports();
+    try {
+      await corpus.restart();
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(published[0]?.factEntityRef, copyId, "the redirect is published before the rewrite");
+    for (const { complete, factEntityRef } of published) {
+      if (complete) assert.equal(factEntityRef, "person-jane");
+    }
   });
 });
