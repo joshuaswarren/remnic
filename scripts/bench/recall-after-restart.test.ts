@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { LOADS, memoryIdsOf, type Restart, type RestartSample, runQueueMsOf, summarize } from "./recall-after-restart.js";
+import { AnswerSchema, LOADS, type Restart, type RestartSample, runQueueMsOf, summarize } from "./recall-after-restart.js";
 
 const good = (ms: number, hostWaitMs: number | null = null): RestartSample => ({ ms, hostWaitMs, answered: true });
 const restart = (first: RestartSample, following: RestartSample[] = [good(50)]): Restart => ({
@@ -48,8 +48,8 @@ test("the wait for a core is the second number the kernel reports", () => {
 });
 
 test("a response that is not a recall holds no memories", () => {
-  assert.deepEqual(memoryIdsOf({ memoryIds: ["a", 1, "b"] }), ["a", "b"]);
-  for (const body of [null, "text", {}, { memoryIds: "a" }]) assert.deepEqual(memoryIdsOf(body), []);
+  assert.deepEqual(AnswerSchema.parse({ memoryIds: ["a", "b"], count: 2 }).memoryIds, ["a", "b"]);
+  for (const body of [null, "text", {}, { memoryIds: "a" }, { memoryIds: [1] }]) assert.deepEqual(AnswerSchema.parse(body).memoryIds, []);
 });
 
 test("real server restarts answer every recall under each load", async () => {

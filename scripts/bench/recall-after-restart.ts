@@ -37,6 +37,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 import { build } from "esbuild";
+import { z } from "zod";
 
 import { parseConfig } from "../../packages/remnic-core/src/config.js";
 import { Orchestrator } from "../../packages/remnic-core/src/orchestrator.js";
@@ -146,20 +147,21 @@ export function summarize(restarts: readonly Restart[], budgetMs: number): LoadR
   });
 }
 
-/** The ids in a recall response, or none when the body is not one. */
-export function memoryIdsOf(body: unknown): string[] {
-  if (typeof body !== "object" || body === null || !("memoryIds" in body) || !Array.isArray(body.memoryIds)) return [];
-  return body.memoryIds.filter((id: unknown): id is string => typeof id === "string");
-}
+/** The parts of a server response the benchmark reads. A body that is not a recall answer holds no memories. */
+export const AnswerSchema = z.object({
+  memoryIds: z.array(z.string()).catch([]),
+  sourcesUsed: z.unknown(),
+  timings: z.unknown(),
+  error: z.unknown(),
+}).partial({ sourcesUsed: true, timings: true, error: true }).catch({ memoryIds: [] });
+type Answer = z.infer<typeof AnswerSchema>;
 
 /** What a wrong answer was: how many memories came back, from where, and what the server says it did. */
-function describeAnswer(status: number, body: unknown): string {
-  const parts = [`HTTP ${status}`, `${memoryIdsOf(body).length} other memories`];
-  if (typeof body === "object" && body !== null) {
-    if ("sourcesUsed" in body) parts.push(`sources ${JSON.stringify(body.sourcesUsed)}`);
-    if ("timings" in body) parts.push(`timings ${JSON.stringify(body.timings).slice(0, 300)}`);
-    if ("error" in body) parts.push(`error ${JSON.stringify(body.error).slice(0, 200)}`);
-  }
+function describeAnswer(status: number, { memoryIds, sourcesUsed, timings, error }: Answer): string {
+  const parts = [`HTTP ${status}`, `${memoryIds.length} other memories`];
+  if (sourcesUsed !== undefined) parts.push(`sources ${JSON.stringify(sourcesUsed)}`);
+  if (timings !== undefined) parts.push(`timings ${JSON.stringify(timings).slice(0, 300)}`);
+  if (error !== undefined) parts.push(`error ${JSON.stringify(error).slice(0, 200)}`);
   return parts.join(", ");
 }
 
@@ -207,12 +209,11 @@ async function freePort(): Promise<number> {
   probe.once("error", listening.reject);
   probe.listen(0, "127.0.0.1", listening.resolve);
   await listening.promise;
-  const address = probe.address();
+  const { port } = z.object({ port: z.number() }).parse(probe.address());
   const closed = Promise.withResolvers<void>();
   probe.close(() => closed.resolve());
   await closed.promise;
-  if (address === null || typeof address === "string") throw new Error("no free port");
-  return address.port;
+  return port;
 }
 
 class Server {
@@ -277,14 +278,14 @@ class Server {
     return runQueueMsOf(await readFile(`/proc/${pid}/task/${pid}/schedstat`, "utf8").catch(() => ""));
   }
 
-  async post(route: string, body: unknown): Promise<{ ok: boolean; status: number; body: unknown }> {
+  async post(route: string, body: Record<string, string>): Promise<{ ok: boolean; status: number; answer: Answer }> {
     const response = await fetch(this.base + route, {
       method: "POST",
       headers: { ...AUTHORIZED, "content-type": "application/json" },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(60_000),
     });
-    return { ok: response.ok, status: response.status, body: await response.json() };
+    return { ok: response.ok, status: response.status, answer: AnswerSchema.parse(await response.json()) };
   }
 
   async stop(): Promise<void> {
@@ -343,10 +344,10 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
         return { ms, hostWaitMs: waited === null || waitedBefore === null ? null : waited - waitedBefore };
       };
       try {
-        const answer = await server.post("/recall", { query: recallQuery(subject), sessionKey: `restart-${subject}` });
+        const { ok, status, answer } = await server.post("/recall", { query: recallQuery(subject), sessionKey: `restart-${subject}` });
         const time = await timed();
-        if (answer.ok && memoryIdsOf(answer.body).includes(subjects[subject]?.id ?? "")) return { ...time, answered: true };
-        return { ...time, answered: false, problem: describeAnswer(answer.status, answer.body) };
+        if (ok && answer.memoryIds.includes(subjects[subject]?.id ?? "")) return { ...time, answered: true };
+        return { ...time, answered: false, problem: describeAnswer(status, answer) };
       } catch (error) {
         return { ...(await timed()), answered: false, problem: String(error) };
       }
