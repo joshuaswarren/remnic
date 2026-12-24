@@ -100,22 +100,11 @@ async function readWindowTimestamp(memory: MemoryFile): Promise<number | null> {
   }
 }
 
+/** Cached memories in the order in which a read from disk returns them. */
 function orderWindowMemories(memories: MemoryFile[], baseDir: string): MemoryFile[] {
-  const correctionsRoot = path.join(baseDir, "corrections");
-  const corrections = memories
-    .filter((memory) => memory.path === correctionsRoot || memory.path.startsWith(`${correctionsRoot}${path.sep}`))
-    .sort((left, right) => right.path.localeCompare(left.path));
-  const facts = memories
-    .filter((memory) => memory.path !== correctionsRoot && !memory.path.startsWith(`${correctionsRoot}${path.sep}`))
-    .sort((left, right) => right.path.localeCompare(left.path));
-  const ordered: MemoryFile[] = [];
-  for (let index = 0; index < Math.max(corrections.length, facts.length); index += 1) {
-    const correction = corrections[index];
-    if (correction) ordered.push(correction);
-    const fact = facts[index];
-    if (fact) ordered.push(fact);
-  }
-  return ordered;
+  const byPath = new Map(memories.map((memory) => [memory.path, memory]));
+  return orderWindowPaths([...byPath.keys()], path.join(baseDir, "corrections"))
+    .flatMap((filePath) => byPath.get(filePath) ?? []);
 }
 
 // ---------------------------------------------------------------------------
