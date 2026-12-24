@@ -174,6 +174,47 @@ test("a waiting verdict stored without content hashes is judged once more, and t
   assert.deepEqual(Object.keys(refreshed?.memoryContentHashes ?? {}).sort(), ["m1", "m2"]);
 });
 
+test("a waiting verdict stored without content hashes outlasts a run in which no model classified its pair", async (t) => {
+  // What the judge got back for the pair. In each case it writes a stand-in, and a stand-in is no verdict.
+  const replies: Array<[string, string | null]> = [
+    ["no model answers", null],
+    ["the reply does not parse", "I cannot classify these."],
+    ["the reply leaves the pair out", "[]"],
+  ];
+  for (const [name, content] of replies) {
+    await t.test(name, async () => {
+      const { dir, judgeCalls, judge, scan, storePair } = await scanHarness(10);
+      const corpus = [memory("m1"), memory("m2")];
+      storePair({
+        memoryIds: ["m1", "m2"],
+        verdict: "contradicts",
+        rationale: "stored",
+        confidence: 0.9,
+        detectedAt: "2026-01-01T00:00:00.000Z",
+      });
+      let judgeWithoutVerdict: FallbackLlmClient | null = null;
+      if (content !== null) {
+        judgeWithoutVerdict = new FallbackLlmClient();
+        judgeWithoutVerdict.chatCompletion = async () => ({ modelUsed: "test", content });
+      }
+
+      await scan(corpus, judgeWithoutVerdict);
+
+      // Replaced, the user read "LLM call failed" where the model's verdict and its reasons had been.
+      const kept = readPair(dir, computePairId("m1", "m2"));
+      assert.deepEqual(
+        [kept?.verdict, kept?.rationale, kept?.confidence, kept?.detectedAt],
+        ["contradicts", "stored", 0.9, "2026-01-01T00:00:00.000Z"],
+      );
+
+      // The pair is judged again once a model answers, and that verdict takes its place.
+      await scan(corpus, judge("duplicates", 0.5));
+      assert.deepEqual(judgeCalls, [["m1:m2"]]);
+      assert.equal(readPair(dir, computePairId("m1", "m2"))?.verdict, "duplicates");
+    });
+  }
+});
+
 test("a scan that walks past thousands of queued pairs lets other work run meanwhile", async () => {
   const { judgeCalls, judge, scan, storePair } = await scanHarness(1);
   const ids = Array.from({ length: 100 }, (_, index) => `m${String(index).padStart(3, "0")}`);
