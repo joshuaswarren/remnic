@@ -73,7 +73,7 @@ test("generatePairs spends its cap on unseen pairs while judged pairs wait for r
   assert.equal(new Set(judged).size, 6);
 });
 
-test("a finally resolved pair is not re-judged until its memories change (#4084)", async () => {
+test("a finally resolved pair stays final even when one of its memories changes (#4084)", async () => {
   const memories = ["m1", "m2"].map((id) => memory(id, "entity:shared"));
   const hashes = new Map(memories.map((m) => [m.frontmatter.id ?? "", `hash-${m.frontmatter.id}`]));
   const stored = new Map<string, ContradictionPair>();
@@ -83,10 +83,11 @@ test("a finally resolved pair is not re-judged until its memories change (#4084)
   const unchanged = await generatePairs(memories, getExistingPair, scanConfig, undefined, hashes);
   assert.equal(unchanged.pairs.length, 0);
 
-  // The memory changed after the resolution: the pair is worth a fresh look again.
+  // Deliberate finality (issue #2371): a terminal resolution leaves the unresolved queue
+  // for good, so even an edit to one of the memories does not re-propose the pair.
   hashes.set("m1", "hash-after-edit");
   const reopened = await generatePairs(memories, getExistingPair, scanConfig, undefined, hashes);
-  assert.deepEqual([reopened.pairs[0]!.idA, reopened.pairs[0]!.idB].sort(), ["m1", "m2"]);
+  assert.equal(reopened.pairs.length, 0);
 });
 
 test("an independent verdict still cools down through lastReviewedAt, unchanged (#4084)", async () => {
@@ -99,4 +100,41 @@ test("an independent verdict still cools down through lastReviewedAt, unchanged 
   const result = await generatePairs(memories, getExistingPair, scanConfig, undefined, hashes);
   // A pair the user just reviewed keeps its cooldown even though the verdict is actionable.
   assert.equal(result.pairs.length, 0);
+});
+
+test("maxPairsPerRun 0 candidates nothing (#4084 edge)", async () => {
+  const memories = ["m1", "m2"].map((id) => memory(id, "entity:shared"));
+  const hashes = new Map(memories.map((m) => [m.frontmatter.id ?? "", `hash-${m.frontmatter.id}`]));
+  const zero = { ...scanConfig, maxPairsPerRun: 0 } as typeof scanConfig;
+  const result = await generatePairs(memories, () => undefined, zero, undefined, hashes);
+  assert.deepEqual(result.pairs, []);
+  assert.equal(result.skipped, 0);
+});
+
+test("a waiting verdict stored without hashes cannot show what it covers: it is judged again", async () => {
+  // contradiction-review-state: a stand-in for a pair no model classified does not wait
+  // on the user, and a waiting verdict stored without hashes cannot show what it covers.
+  const memories = ["m1", "m2"].map((id) => memory(id, "entity:shared"));
+  const hashes = new Map(memories.map((m) => [m.frontmatter.id ?? "", `hash-${m.frontmatter.id}`]));
+  const stored = new Map<string, ContradictionPair>();
+  const legacy = judgedPair("m1", "m2", hashes);
+  delete legacy.memoryContentHashes;
+  stored.set(computePairId("m1", "m2"), legacy);
+  const result = await generatePairs(memories, (pairId) => stored.get(pairId), scanConfig, undefined, hashes);
+  assert.equal(result.pairs.length, 1);
+});
+
+test("a hash change reopens a pair that was held back (#4084 edge)", async () => {
+  const memories = ["m1", "m2"].map((id) => memory(id, "entity:shared"));
+  const hashes = new Map(memories.map((m) => [m.frontmatter.id ?? "", `hash-${m.frontmatter.id}`]));
+  const stored = new Map<string, ContradictionPair>();
+  stored.set(computePairId("m1", "m2"), judgedPair("m1", "m2", hashes));
+  const getExistingPair = (pairId: string): ContradictionPair | undefined => stored.get(pairId);
+
+  const held = await generatePairs(memories, getExistingPair, scanConfig, undefined, hashes);
+  assert.equal(held.pairs.length, 0);
+
+  hashes.set("m2", "hash-after-edit");
+  const reopened = await generatePairs(memories, getExistingPair, scanConfig, undefined, hashes);
+  assert.equal(reopened.pairs.length, 1);
 });
