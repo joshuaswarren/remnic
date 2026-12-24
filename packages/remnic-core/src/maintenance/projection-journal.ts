@@ -1,4 +1,4 @@
-import { copyFileSync, linkSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -138,6 +138,22 @@ function keepAsBackup(outputPath: string, backupPath: string): void {
 }
 
 /**
+ * Put the rebuilt file at a path that was free a moment ago. False when another process has used it since:
+ * a hard link fails then, while a rename would replace that file and leave its open connections behind.
+ */
+function installAtFreePath(tempPath: string, outputPath: string): boolean {
+  try {
+    linkSync(tempPath, outputPath);
+    return true;
+  } catch (err) {
+    if (isErrnoCode(err, "EEXIST")) return false;
+    log.debug(`memory projection: renaming into place, a hard link failed: ${displayErrorDetail(err)}`);
+    renameSync(tempPath, outputPath);
+    return true;
+  }
+}
+
+/**
  * Put a rebuilt projection in place of the live one.
  *
  * Between deleting a `-wal` and the rename, another connection could open the
@@ -169,8 +185,16 @@ export async function publishPreparedProjection(
     for (;;) {
       // From here to the rename nothing else runs in this process, so a cancellation cannot be missed.
       await beforeSwap?.();
-      const exists = statSync(outputPath, { throwIfNoEntry: false }) !== undefined;
-      const live = exists ? takeOverLiveProjection(outputPath) : undefined;
+      const sideFiles = PROJECTION_SIDECARS.map((suffix) => `${outputPath}${suffix}`).filter((file) => existsSync(file));
+      // `lstat`, because a symlink that leads nowhere takes up the path too.
+      if (lstatSync(outputPath, { throwIfNoEntry: false }) === undefined) {
+        // These were there before the look at the main file, so they belong to none. A file that another
+        // process puts here from now on keeps its own.
+        for (const file of sideFiles) rmSync(file, { force: true });
+        if (installAtFreePath(tempPath, outputPath)) break;
+        continue;
+      }
+      const live = takeOverLiveProjection(outputPath);
       if (live === "busy") {
         if (Date.now() >= giveUpAt) {
           throw new Error("the live memory projection stayed in use, so the rebuilt one was not put in place");
@@ -185,7 +209,7 @@ export async function publishPreparedProjection(
       const connection = live === "damaged" || live === "unreadable" ? undefined : live;
       let connected = connection !== undefined;
       try {
-        if (exists && backupPath) {
+        if (backupPath) {
           keepAsBackup(outputPath, backupPath);
           keptBackupPath = backupPath;
         }
@@ -193,7 +217,7 @@ export async function publishPreparedProjection(
           connection?.close();
           connected = false;
         }
-        // With a live connection these are gone already. An unreadable or missing file can leave some.
+        // With a live connection these are gone already. An unreadable file can leave some.
         for (const suffix of PROJECTION_SIDECARS) rmSync(`${outputPath}${suffix}`, { force: true });
         renameSync(tempPath, outputPath);
       } catch (err) {
@@ -207,8 +231,11 @@ export async function publishPreparedProjection(
       break;
     }
   } catch (err) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
+    // The live file stays in use, and a hard link to it is no backup.
+    if (keptBackupPath) await rm(keptBackupPath, { force: true }).catch(() => undefined);
     throw err;
+  } finally {
+    await rm(tempPath, { force: true }).catch(() => undefined);
   }
   await syncDirectory(path.dirname(outputPath));
   return keptBackupPath;

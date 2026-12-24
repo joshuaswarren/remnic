@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import fsSync, { existsSync, type PathLike } from "node:fs";
+import fsSync, { existsSync, type PathLike, type Stats, type StatSyncOptions, symlinkSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -398,6 +398,74 @@ test("a projection that stays in use is left as it is", async (t) => {
     }
     assert.equal(readMeta(dbPath, "source"), "live");
     assert.equal(existsSync(staged), false, "the staged file is removed");
+  });
+});
+
+test("a swap that fails leaves no second name of the live file as a backup", async () => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const backupPath = path.join(memoryDir, "backup", "memory-projection.sqlite");
+    await createProjection(dbPath, "live");
+    await assert.rejects(publishPreparedProjection(`${dbPath}.missing`, dbPath, backupPath), /ENOENT/);
+    assert.equal(existsSync(backupPath), false, "later writes to the live file would change this backup");
+    assert.equal(readMeta(dbPath, "source"), "live");
+  });
+});
+
+test("a first projection does not replace one that another process put there meanwhile", async (t) => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    const backupPath = path.join(memoryDir, "backup", "memory-projection.sqlite");
+    await createProjection(staged, "rebuilt");
+    await createProjection(`${dbPath}.other`, "other");
+
+    // The other process wins right after this one has seen a free path, and keeps a commit in its -wal.
+    const realStat = fsSync.lstatSync;
+    const look = (file: PathLike, options?: StatSyncOptions): Stats | undefined => realStat(file, { ...options, bigint: false });
+    let otherWriter: ReturnType<typeof openBetterSqlite3> | undefined;
+    t.mock.method(fsSync, "lstatSync", (file: PathLike, options?: StatSyncOptions) => {
+      const found = look(file, options);
+      if (file === dbPath && found === undefined) {
+        fsSync.renameSync(`${dbPath}.other`, dbPath);
+        otherWriter = openBetterSqlite3(dbPath, { fileMustExist: true });
+        otherWriter.prepare("INSERT INTO meta(key, value) VALUES ('late', 'commit')").run();
+      }
+      return found;
+    });
+    syncBuiltinESMExports();
+    let attempts = 0;
+    try {
+      await publishPreparedProjection(staged, dbPath, backupPath, () => {
+        attempts += 1;
+        if (attempts === 3) otherWriter?.close();
+      });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      otherWriter?.close();
+    }
+    assert.equal(attempts, 3, "the swap waited for the other connection");
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+    assert.deepEqual([readMeta(backupPath, "source"), readMeta(backupPath, "late")], ["other", "commit"]);
+    assert.equal(existsSync(staged), false, "the staged name is gone");
+  });
+});
+
+test("a symlink that leads nowhere is replaced at the end of the wait", { skip: process.platform === "win32" }, async (t) => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    await createProjection(staged, "rebuilt");
+    symlinkSync(path.join(memoryDir, "gone.sqlite"), dbPath);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    let attempts = 0;
+    await publishPreparedProjection(staged, dbPath, undefined, () => {
+      attempts += 1;
+      if (attempts > 5) throw new Error("the swap does not end");
+      t.mock.timers.tick(20_000);
+    });
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
   });
 });
 
