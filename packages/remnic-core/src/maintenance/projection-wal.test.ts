@@ -26,7 +26,7 @@ import {
   openProjectionReadonly,
 } from "../memory-projection-store.js";
 import { rewriteProjectedMemoryEntityReference } from "../memory-projection-mutations.js";
-import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
+import { type BetterSqlite3Database, openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { publishPreparedProjection } from "./projection-journal.js";
 import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 
@@ -423,7 +423,7 @@ test("a first projection does not replace one that another process put there mea
     // The other process wins right after this one has seen a free path, and keeps a commit in its -wal.
     const realStat = fsSync.lstatSync;
     const look = (file: PathLike, options?: StatSyncOptions): Stats | undefined => realStat(file, { ...options, bigint: false });
-    let otherWriter: ReturnType<typeof openBetterSqlite3> | undefined;
+    let otherWriter: BetterSqlite3Database | undefined;
     t.mock.method(fsSync, "lstatSync", (file: PathLike, options?: StatSyncOptions) => {
       const found = look(file, options);
       if (file === dbPath && found === undefined) {
@@ -449,6 +449,36 @@ test("a first projection does not replace one that another process put there mea
     assert.equal(readMeta(dbPath, "source"), "rebuilt");
     assert.deepEqual([readMeta(backupPath, "source"), readMeta(backupPath, "late")], ["other", "commit"]);
     assert.equal(existsSync(staged), false, "the staged name is gone");
+  });
+});
+
+test("the wait also ends when another process takes the free path again and again", async (t) => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    await createProjection(dbPath, "other");
+    await createProjection(staged, "rebuilt");
+    // The path looks free each time, and is taken by the time the file is to go there.
+    const realStat = fsSync.lstatSync;
+    t.mock.method(fsSync, "lstatSync", (file: PathLike, options?: StatSyncOptions) =>
+      file === dbPath ? undefined : realStat(file, { ...options, bigint: false }));
+    syncBuiltinESMExports();
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    let attempts = 0;
+    try {
+      await assert.rejects(
+        publishPreparedProjection(staged, dbPath, undefined, () => {
+          attempts += 1;
+          if (attempts > 5) throw new Error("the swap does not end");
+          t.mock.timers.tick(20_000);
+        }),
+        /stayed in use/,
+      );
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(readMeta(dbPath, "source"), "other");
   });
 });
 

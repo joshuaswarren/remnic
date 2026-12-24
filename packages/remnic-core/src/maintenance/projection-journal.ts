@@ -89,6 +89,9 @@ export async function settleProjectionJournal(dbPath: string): Promise<void> {
   }
 }
 
+/** A connection that is the only user of the live projection, or why there is none. */
+type LiveProjection = BetterSqlite3Database | "busy" | "unreadable" | "damaged";
+
 /**
  * Try to become the only user of the live projection. Synchronous, and never
  * waits for a lock.
@@ -101,7 +104,7 @@ export async function settleProjectionJournal(dbPath: string): Promise<void> {
  * "damaged" is a file that is no usable database. "unreadable" is any other
  * failure to open it, which can pass, such as too many open files.
  */
-function takeOverLiveProjection(dbPath: string): BetterSqlite3Database | "busy" | "unreadable" | "damaged" {
+function takeOverLiveProjection(dbPath: string): LiveProjection {
   let db: BetterSqlite3Database | undefined;
   try {
     db = openBetterSqlite3(dbPath, { fileMustExist: true, timeout: 0 });
@@ -186,15 +189,17 @@ export async function publishPreparedProjection(
       // From here to the rename nothing else runs in this process, so a cancellation cannot be missed.
       await beforeSwap?.();
       const sideFiles = PROJECTION_SIDECARS.map((suffix) => `${outputPath}${suffix}`).filter((file) => existsSync(file));
+      let live: LiveProjection;
       // `lstat`, because a symlink that leads nowhere takes up the path too.
       if (lstatSync(outputPath, { throwIfNoEntry: false }) === undefined) {
         // These were there before the look at the main file, so they belong to none. A file that another
         // process puts here from now on keeps its own.
         for (const file of sideFiles) rmSync(file, { force: true });
         if (installAtFreePath(tempPath, outputPath)) break;
-        continue;
+        live = "busy"; // Another process was faster.
+      } else {
+        live = takeOverLiveProjection(outputPath);
       }
-      const live = takeOverLiveProjection(outputPath);
       if (live === "busy") {
         if (Date.now() >= giveUpAt) {
           throw new Error("the live memory projection stayed in use, so the rebuilt one was not put in place");
