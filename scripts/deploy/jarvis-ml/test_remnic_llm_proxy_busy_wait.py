@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """A full server is skipped for as long as it asks, not as long as a broken one (no external network)."""
 import json
+import socket
+import threading
 import time
 import unittest
 
@@ -81,6 +83,30 @@ class BusyWaitTest(RequestSizeCase):
             (200, None, named, 60.0),  # a malformed answer
         ):
             self.assertEqual(self.mod.cooldown_s(status, retry_after, body), expected, (status, retry_after, body))
+
+    def test_a_call_ends_at_once_when_no_target_can_be_back_in_time(self):
+        # Down for 60 s, and either call gives up after 20 s: waiting cannot help.
+        for call in (self.embed, self.extract):
+            self.mod._target_down_until.clear()
+            self.a.hits.clear()
+            self.a.refusals = [(500, {}, b"{}")]
+            start = time.monotonic()
+            self.assertEqual(call(), 503)
+            self.assertLess(time.monotonic() - start, 10)
+            self.assertEqual(len(self.a.hits), 1)
+
+    def test_a_call_still_waits_for_a_target_that_is_only_full(self):
+        pool, down, full = "pool.json", {"base": "http://down", "slots": 1, "weight": 1}, {"base": "http://full", "slots": 1, "weight": 1}
+        with self.mod._lock:
+            self.mod._skip_target((pool, down["base"]), 60.0)
+        slot = self.mod._target_semaphore(pool, full)
+        slot.acquire()
+        threading.Timer(0.3, slot.release).start()
+        caller, proxy_side = socket.socketpair()
+        with caller, proxy_side:
+            picked = self.mod._acquire_target(pool, [down, full], proxy_side, time.monotonic() + 20, "test pool")
+        self.assertIsNotNone(picked, "the full target was free again long before the deadline")
+        self.assertIs(picked[0], full)
 
     def test_a_short_wait_does_not_cut_a_longer_cooldown_short(self):
         key = (self.mod.POOL_FILE, self.a.url)

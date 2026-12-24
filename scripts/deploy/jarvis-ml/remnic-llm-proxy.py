@@ -38,7 +38,8 @@ Remnic's `localLlmUrl` and `localLlmFastUrl` point here. One proxy, three rules:
    fallback: pool missing/disabled fails 503 immediately; a target that is
    busy or failing (429/5xx/transport error) is skipped for a while (see
    `cooldown_s`: a full one only as long as it asks) and tried again until
-   CHAT_TIMEOUT_S, then 503. Caller deadlines are respected structurally: the disconnect
+   CHAT_TIMEOUT_S, then 503. The 503 comes sooner when no target can be back
+   by then. Caller deadlines are respected structurally: the disconnect
    watcher aborts any wait the moment the caller gives up (fast ops cap at
    localLlmFastTimeoutMs=150 s, task ops at localLlmTimeoutMs=600 s).
 2. Every other GET (/v1/models, backend detection) passes to MiniMax. Any
@@ -531,7 +532,9 @@ def _acquire_target(pool_file, targets, downstream, deadline, queue_label, prior
 
     A target inside its failure cooldown is skipped. When every target is
     busy or down the caller waits (cancel-aware) — for a down-only pool it
-    wakes no later than the earliest cooldown end. A priority caller gets
+    wakes no later than the earliest cooldown end. When every target is down
+    until the deadline or later, the answer is None at once: waiting cannot
+    help, and the caller can use its own fallback now. A priority caller gets
     first claim on the next freed slot: ordinary callers hold back while
     any priority caller is queued, so queued extraction drains ahead of
     summary work.
@@ -545,6 +548,8 @@ def _acquire_target(pool_file, targets, downstream, deadline, queue_label, prior
             if now >= deadline:
                 return None
             with _lock:
+                if all(_target_down_until.get((pool_file, t["base"]), 0.0) >= deadline for t in targets):
+                    return None
                 hold_back = not priority and _priority_waiters.get(pool_file, 0) > 0
                 # Available targets tried in weighted-random order (weight: more
                 # free capacity on a stronger box pulls proportionally more calls).
