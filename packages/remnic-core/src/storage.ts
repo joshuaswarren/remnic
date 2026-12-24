@@ -102,6 +102,8 @@ import {
   serveHotMemoriesValidated,
   type HotCacheReuseSource,
 } from "./storage/hot-cache-validation.js";
+import { TimeSlice } from "./time-slice.js";
+import { unchangedMemory } from "./unchanged-memory-reads.js";
 import {
   attachInFlightReader,
   beginCoalescedScan,
@@ -4755,6 +4757,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
               const reused = await reuseUnchangedMemory(fullPath, reuse, snapshot);
               if (reused) return reused;
             }
+            if (options?.reuseUnchanged) {
+              const unchanged = await unchangedMemory(this, fullPath);
+              if (unchanged) return unchanged;
+            }
             const read = await readWithStableStat(fullPath, snapshot, () =>
               readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir));
             if (read === null) return null;
@@ -6611,7 +6617,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const filePaths = await this.collectActiveMemoryPaths();
     const pathsById = new Map<string, string[]>();
     const filePathsById = new Map<string, string[]>();
+    // 150,000 paths held the event loop for about 70 ms, and a recall waited.
+    const slice = new TimeSlice();
     for (const filePath of filePaths) {
+      if (slice.due()) await slice.pause();
       const memoryId = path.basename(filePath, ".md");
       if (!wantedIds.has(memoryId)) continue;
       const paths = filePathsById.get(memoryId) ?? [];

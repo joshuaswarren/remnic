@@ -36,6 +36,8 @@ interface CacheEntry {
 export interface HotCacheStatEntry {
   mtimeMs: number;
   size: number;
+  /** Lets `keptMemory` reuse the scan's read. Absent when the file had changed too shortly before that read. */
+  settledRead?: { ino: number; ctimeMs: number; readAtMs: number };
 }
 
 /** COS-825: per-file stat snapshot carried by a hot-cache entry. */
