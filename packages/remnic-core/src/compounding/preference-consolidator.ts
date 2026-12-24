@@ -185,6 +185,24 @@ export interface PreferenceConsolidationOptions {
 }
 
 /**
+ * Whether a memory can support a preference: a preference, a correction where those are included, or a
+ * fact in preference language. {@link consolidatePreferences} uses these memories and ignores the rest.
+ */
+export function isPreferenceEvidence(
+  { content, frontmatter }: MemoryFile,
+  opts?: PreferenceConsolidationOptions,
+): boolean {
+  const { category, status, confidence } = frontmatter;
+  const isFact = category === "fact";
+  const isStated = category === "preference" || (category === "correction" && (opts?.includeCorrections ?? true));
+  if (!isFact && !isStated) return false;
+  if (status && status !== "active") return false;
+  if ((confidence ?? 0) < (opts?.minConfidence ?? 0.3)) return false;
+  if (isFact) return FACT_PREFERENCE_LANGUAGE_PATTERN.test(content) || FACT_USE_CONTEXT_PATTERN.test(content);
+  return Boolean(content) && content.trim().length >= 10;
+}
+
+/**
  * Consolidate preference and correction memories into explicit preference statements.
  *
  * @param memories - All memories from storage
@@ -196,34 +214,12 @@ export function consolidatePreferences(
   opts?: PreferenceConsolidationOptions,
 ): PreferenceConsolidationResult {
   const maxPreferences = opts?.maxPreferences ?? 20;
-  const includeCorrections = opts?.includeCorrections ?? true;
-  const minConfidence = opts?.minConfidence ?? 0.3;
-
-  // Filter to preference and correction memories
-  const relevantCategories: MemoryCategory[] = includeCorrections
-    ? ["preference", "correction"]
-    : ["preference"];
-
-  const relevant = memories.filter((m) => {
-    if (!relevantCategories.includes(m.frontmatter.category)) return false;
-    if (m.frontmatter.status && m.frontmatter.status !== "active") return false;
-    if ((m.frontmatter.confidence ?? 0) < minConfidence) return false;
-    if (!m.content || m.content.trim().length < 10) return false;
-    return true;
-  });
-
-  // Also include fact memories that contain preference-like language
-  const preferenceFactMemories = memories.filter((m) => {
-    if (m.frontmatter.category !== "fact") return false;
-    if (m.frontmatter.status && m.frontmatter.status !== "active") return false;
-    if ((m.frontmatter.confidence ?? 0) < minConfidence) return false;
-    return (
-      FACT_PREFERENCE_LANGUAGE_PATTERN.test(m.content) ||
-      FACT_USE_CONTEXT_PATTERN.test(m.content)
-    );
-  });
-
-  const allRelevant = [...relevant, ...preferenceFactMemories];
+  // Stated preferences and corrections first, then facts in preference language.
+  const evidence = memories.filter((memory) => isPreferenceEvidence(memory, opts));
+  const allRelevant = [
+    ...evidence.filter((memory) => memory.frontmatter.category !== "fact"),
+    ...evidence.filter((memory) => memory.frontmatter.category === "fact"),
+  ];
 
   if (allRelevant.length === 0) {
     return { preferences: [], recallSection: null };
