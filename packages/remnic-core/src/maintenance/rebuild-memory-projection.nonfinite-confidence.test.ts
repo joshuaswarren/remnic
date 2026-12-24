@@ -45,9 +45,11 @@ test("projection rebuild tolerates non-finite confidence values", async () => {
     try {
       // SAFETY: memory_current is written by this rebuild with NOT NULL confidence
       // and confidence_tier columns; the SELECT reads back those columns plus memory_id.
-      const rows = db
-        .prepare("SELECT memory_id, confidence, confidence_tier FROM memory_current")
-        .all() as Array<{ memory_id: string; confidence: number; confidence_tier: string }>;
+      const rows = db.prepare("SELECT memory_id, confidence, confidence_tier FROM memory_current").all() as Array<{
+        memory_id: string;
+        confidence: number;
+        confidence_tier: string;
+      }>;
       const byId = new Map(rows.map((row) => [row.memory_id, row]));
       assert.deepEqual(byId.get("fact-1767225600000-aaaa"), {
         memory_id: "fact-1767225600000-aaaa",
