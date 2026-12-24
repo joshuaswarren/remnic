@@ -40,13 +40,18 @@ function isAwaitingReview(pair: ContradictionPair): boolean {
  * against it. A stand-in holds no verdict, so any verdict a model reached
  * replaces it. A waiting verdict stored without content hashes cannot show
  * which text it was reached on, so a verdict that can replaces it.
+ *
+ * A new stand-in replaces neither. It carries hashes like any entry a scan
+ * writes, but no model reached it: taking the place of a waiting verdict, it
+ * would show the user "LLM call failed" where the verdict had been.
  */
 export function replacesUnfoundedEntry(
   existing: ContradictionPair,
   pair: Omit<ContradictionPair, "pairId">,
 ): boolean {
   if (existing.resolution !== undefined || isDeferred(existing)) return false;
-  if (isJudgeStandIn(existing)) return !isJudgeStandIn(pair);
+  if (isJudgeStandIn(pair)) return false;
+  if (isJudgeStandIn(existing)) return true;
   return isAwaitingReview(existing) && !existing.memoryContentHashes && Boolean(pair.memoryContentHashes);
 }
 
