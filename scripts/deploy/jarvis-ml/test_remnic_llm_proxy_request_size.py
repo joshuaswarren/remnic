@@ -20,8 +20,16 @@ def load_proxy_module():
     return mod
 
 
+# What llama.cpp's server sent, with status 500, for an input over its physical batch size.
+TOO_LARGE = {"error": {"code": 500, "type": "server_error", "message": (
+    "input (2068 tokens) is too large to process. increase the physical batch size (current batch size: 2048)")}}
+
+
 class _Upstream(BaseHTTPRequestHandler):
-    """Answers at once, or never (until the test ends) when `hangs(payload)` is true."""
+    """Answers at once, or never (until the test ends) when `hangs(payload)` is true.
+
+    Refuses with a 500 and `refusal` when `refuses(payload)` is true.
+    """
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -29,7 +37,10 @@ class _Upstream(BaseHTTPRequestHandler):
         if self.server.hangs(payload):
             self.server.released.wait(30)
             return
-        if "input" in payload:
+        refused = self.server.refuses(payload)
+        if refused:
+            out = self.server.refusal
+        elif "input" in payload:
             # Each vector holds its own text's length, so a mixed-up order shows.
             out = {
                 "model": payload["model"],
@@ -39,7 +50,7 @@ class _Upstream(BaseHTTPRequestHandler):
         else:
             out = {"choices": [{"message": {"content": "ok"}}]}
         data = json.dumps(out).encode()
-        self.send_response(self.server.status)
+        self.send_response(500 if refused else self.server.status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -72,7 +83,8 @@ class RequestSizeCase(unittest.TestCase):
     def upstream(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
         server.hits, server.status, server.released = [], 200, self.released
-        server.hangs = lambda _payload: False
+        server.hangs = server.refuses = lambda _payload: False
+        server.refusal = TOO_LARGE
         server.url = self.serve(server)
         return server
 
@@ -128,6 +140,34 @@ class EmbedSizeTest(RequestSizeCase):
         self.b.hangs = lambda _payload: True
         self.assertEqual(self.embed(["x"])[0], 503)
         self.assertEqual(self.members_down(), {self.a.url, self.b.url})
+
+    def test_an_input_too_large_for_every_member_leaves_the_pool_up(self):
+        self.pool()
+        self.a.refuses = self.b.refuses = lambda payload: len(payload["input"][0]) > 5
+        self.assertEqual(self.embed(["x" * 6]), (413, {"error": "the input is too large for every embed member"}))
+        self.assertEqual((len(self.a.hits), len(self.b.hits)), (1, 1))  # tried once on each, not again
+        self.assertEqual(self.members_down(), set())
+        self.assertEqual(self.embed(["x"])[0], 200)
+
+    def test_an_input_too_large_for_one_member_is_answered_by_another(self):
+        self.pool(members=[{"url": self.a.url, "weight": 10**9}, {"url": self.b.url}])
+        self.a.refuses = lambda _payload: True
+        self.assertEqual(self.embed(["x"])[0], 200)
+        self.assertEqual((len(self.a.hits), len(self.b.hits)), (1, 1))
+        self.assertEqual(self.members_down(), set())
+
+    def test_an_input_too_large_for_one_member_and_too_slow_for_the_rest_leaves_the_pool_up(self):
+        for first, second in ((self.a, self.b), (self.b, self.a)):  # whichever answer comes first
+            self.pool(members=[{"url": first.url, "weight": 10**9}, {"url": second.url}])
+            self.a.refuses = self.b.hangs = lambda _payload: True
+            self.assertEqual(self.embed(["x"])[0], 504)
+            self.assertEqual(self.members_down(), set())
+
+    def test_any_other_500_still_marks_the_member_down(self):
+        self.pool(members=[{"url": self.a.url, "weight": 10**9}, {"url": self.b.url}])
+        self.a.refuses, self.a.refusal = lambda _payload: True, {"error": {"code": 500, "message": "out of memory"}}
+        self.assertEqual(self.embed(["x"])[0], 200)
+        self.assertEqual(self.members_down(), {self.a.url})
 
     def test_an_attempt_cut_short_by_the_calls_own_deadline_marks_nobody_down(self):
         self.mod.EMBED_DEADLINE_S = 0.5
