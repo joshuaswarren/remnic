@@ -735,6 +735,8 @@ export function readProjectedMemoryTimeline(
   if (!db) return null;
 
   try {
+    // The projection inserts in canonical ledger order; rowid preserves append order within ties.
+    // SAFETY: SQLite returns named column objects here; parseTimelineRows validates their fields.
     const rows = db
       .prepare(
         `
@@ -745,6 +747,7 @@ export function readProjectedMemoryTimeline(
               event_type,
               timestamp,
               event_order,
+              rowid AS append_order,
               actor,
               reason_code,
               rule_version,
@@ -754,10 +757,10 @@ export function readProjectedMemoryTimeline(
               correlation_id
             FROM memory_timeline
             WHERE memory_id = ?
-            ORDER BY timestamp DESC, event_order DESC
+            ORDER BY timestamp DESC, event_order DESC, append_order DESC
             LIMIT ?
           )
-          ORDER BY timestamp ASC, event_order ASC
+          ORDER BY timestamp ASC, event_order ASC, append_order ASC
         `,
       )
       .all(memoryId, limit) as Array<Record<string, unknown>>;
