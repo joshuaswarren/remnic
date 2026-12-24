@@ -239,7 +239,7 @@ interface PairGenResult {
   leftToUser: number;
 }
 
-async function generatePairs(
+export async function generatePairs(
   memories: MemoryFile[],
   getExistingPair: (pairId: string) => ContradictionPair | undefined,
   scanConfig: PluginConfig["contradictionScan"],

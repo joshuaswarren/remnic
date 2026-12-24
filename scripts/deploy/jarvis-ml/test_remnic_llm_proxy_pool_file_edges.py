@@ -139,6 +139,24 @@ class PoolFileEdgesTest(unittest.TestCase):
                     self.assertNotIn("some", text)
                 self.assertEqual(self.member.hits, [])
 
+    def test_duplicate_bases_are_refused_until_the_pool_file_is_fixed(self):
+        with open(self.mod.EMBED_POOL_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"enabled": True, "model": "e", "dimensions": 4, "members": [
+                {"base": self.member_url, "slots": 1},
+                {"url": f" {self.member_url}/ ", "slots": 4},
+            ]}, fh)
+
+        status, body = self.embed()
+        problem = "pool targets must have distinct bases"
+        self.assertEqual(status, 503)
+        self.assertIn(problem, body["error"])
+        self.assertEqual(self.health()["pool_problems"]["embed_pool"], problem)
+        self.assertEqual(self.member.hits, [])
+
+        self.pool(slots=1)
+        self.assertIsNone(self.health()["pool_problems"]["embed_pool"])
+        self.assertEqual(self.embed()[0], 200)
+
     def test_blanks_around_a_key_or_a_base_are_no_part_of_it(self):
         # A key read from a file ends in a line break. It used to close the caller's connection.
         self.pool(url=f" {self.member_url}\n", key="sk-from-a-file\n")
