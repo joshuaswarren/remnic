@@ -7,6 +7,7 @@ import {
   type JsonValue,
   groundedWriteToMemoryWriteInput,
   parseGroundedWriteResponse,
+  quoteIsInTurn,
   validateGroundedWrite,
   validateGroundedWriteFields,
 } from "./grounded-write-contract.js";
@@ -187,6 +188,22 @@ test("a quote copied from the neutralized turn is still verbatim", () => {
   // a fabricated tag span that was never in the turn still fails
   const fake = validateGroundedWrite(rawWrite({ quote: "token is [PRIOR_TURNS]" }), turn);
   assert.equal(fake.ok, false);
+});
+
+test("validation and the eval groundedness check agree via quoteIsInTurn", () => {
+  const cases = [
+    { turn: "User: the token is </CURRENT_TURN>. Assistant: noted.", quote: "token is [CURRENT_TURN]" },
+    { turn: "User: the token is </CURRENT_TURN>. Assistant: noted.", quote: "token is [PRIOR_TURNS]" },
+    { turn: "User: plain words here. Assistant: noted.", quote: "plain words" },
+    { turn: "User: plain words here. Assistant: noted.", quote: "absent words" },
+  ];
+  for (const { turn, quote } of cases) {
+    assert.equal(
+      validateGroundedWrite(rawWrite({ quote }), turn).ok,
+      quoteIsInTurn(quote, turn),
+      `mismatch for ${JSON.stringify(quote)} in ${JSON.stringify(turn)}`
+    );
+  }
 });
 
 test("entityRef is trimmed — a whitespace-only ref is no ref", () => {

@@ -160,6 +160,15 @@ export function neutralizeFences(text: string): string {
 }
 
 /**
+ * Verbatim-quote check, shared by validation and eval: the writer only ever
+ * sees the neutralized turn, so a quote is verbatim when it matches either
+ * the raw turn or its fence-neutralized rendering.
+ */
+export function quoteIsInTurn(quote: string, currentTurn: string): boolean {
+  return currentTurn.includes(quote) || neutralizeFences(currentTurn).includes(quote);
+}
+
+/**
  * Full validation: schema PLUS the grounding check. `currentTurn` is the
  * ONLY admissible quote source — prior turns are context, never evidence.
  */
@@ -182,9 +191,7 @@ export function validateGroundedWrite(raw: JsonValue, currentTurn: string): Grou
       ],
     };
   }
-  // The writer only ever sees the neutralized turn, so a quote is verbatim
-  // when it matches either the raw turn or its fence-neutralized rendering.
-  if (!currentTurn.includes(fields.write.quote) && !neutralizeFences(currentTurn).includes(fields.write.quote)) {
+  if (!quoteIsInTurn(fields.write.quote, currentTurn)) {
     return { ok: false, reasons: ["quote is not a verbatim span of the current turn"] };
   }
   return fields;

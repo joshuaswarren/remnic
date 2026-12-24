@@ -31,6 +31,7 @@ import {
   groundedWriteToMemoryWriteInput,
   parseGroundedWriteResponse,
   quoteCarriesEvidence,
+  quoteIsInTurn,
   validateGroundedWriteFields,
 } from "./grounded-write-contract.js";
 import type { MemoryWriteInput } from "./write-envelope.js";
@@ -241,7 +242,7 @@ async function evaluateCandidate(
       if (
         extracted.success &&
         quoteCarriesEvidence(extracted.data.quote) &&
-        evalCase.currentTurn.includes(extracted.data.quote)
+        quoteIsInTurn(extracted.data.quote, evalCase.currentTurn)
       ) {
         quoteOk++;
       }
