@@ -11,13 +11,16 @@ function memoryDir(): string {
   return mkdtempSync(join(tmpdir(), "resolution-verbs-"));
 }
 
-function writePair(dir: string, pairId: string, body: Record<string, unknown>): void {
+type PairField = string | number | boolean | null | undefined | string[];
+
+function writePair(dir: string, pairId: string, body: Record<string, PairField>): void {
   const review = join(dir, ".review", "contradictions");
   mkdirSync(review, { recursive: true });
   writeFileSync(join(review, `${pairId}.json`), JSON.stringify(body));
 }
 
-const storage = {} as never; // the verb gates below all return before any storage call
+// SAFETY: the verb gates below all return before any storage call.
+const storage = {} as never;
 
 test("the verb gate accepts exactly the verbs of the two review-item kinds", () => {
   for (const verb of [...CONTRADICTION_VERBS, ...PREFERENCE_DRIFT_VERBS]) {
@@ -29,6 +32,7 @@ test("the verb gate accepts exactly the verbs of the two review-item kinds", () 
 });
 
 test("an unknown verb is a throw that names what arrived", async () => {
+  // SAFETY: "explode" is intentionally not a valid verb; the test asserts the throw names it.
   await assert.rejects(
     executeResolution(memoryDir(), storage, "p-1", "explode" as never),
     /Invalid contradiction resolution verb: explode/
@@ -78,6 +82,7 @@ test("a needs-more-context pair is still actionable", async () => {
 test("a preference-drift item refuses a contradiction verb and names its own", async () => {
   const dir = memoryDir();
   writePair(dir, "p-kind", { memoryIds: ["m-1", "m-2"], kind: "preference-drift" });
+  // SAFETY: "keep-a" is deliberately the wrong kind's verb; the gate must refuse it.
   const got = await executeResolution(dir, storage, "p-kind", "keep-a" as never);
   assert.deepEqual(got.affectedIds, []); // refused before anything was touched
   assert.match(got.message ?? "", /not valid for a preference-drift item\. Valid: keep, supersede, archive/);
