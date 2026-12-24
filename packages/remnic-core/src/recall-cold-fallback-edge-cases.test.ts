@@ -8,18 +8,15 @@ import test from "node:test";
 
 import { RecallSearchPipelineCoordinator, type RecallSearchPipelineDeps } from "./orchestration/recall-search-pipeline.js";
 import { Orchestrator } from "./orchestrator.js";
-import type { SearchDegradation } from "./search/port.js";
-import type { StorageManager } from "./storage.js";
+import type { SearchBackend, SearchDegradation } from "./search/port.js";
 import { cleanupDir, makeLifecycleConfig, mkTempMemoryDir } from "./testing/orchestrator-lite.js";
 import type { QmdSearchResult } from "./types.js";
 
 type ColdLookup = RecallSearchPipelineDeps["fetchQmdMemoryResultsWithArtifactTopUp"];
 type ColdLookupOptions = Parameters<ColdLookup>[3];
 
-/** The private orchestrator members the namespace test replaces or calls. */
-interface ColdRecallSeam extends Pick<RecallSearchPipelineCoordinator, "applyColdFallbackPipeline" | "searchQueryAwareFallback"> {
-  storageRouter: { storageFor(namespace: string): Promise<StorageManager> };
-}
+type ColdDeps = Pick<RecallSearchPipelineDeps, "config" | "qmd" | "namespaceFromPath" | "buildConfiguredQmdSearchOptions" |
+  "fetchQmdMemoryResultsWithArtifactTopUp" | "searchQueryAwareFallback">;
 
 const LATE_HIT: QmdSearchResult = { docid: "late", path: "/facts/late.md", snippet: "late", score: 1 };
 
@@ -27,9 +24,10 @@ const LATE_HIT: QmdSearchResult = { docid: "late", path: "/facts/late.md", snipp
 function coldPipeline(lookup: (options: ColdLookupOptions) => Promise<QmdSearchResult[]>) {
   const calls = { queryAware: 0 };
   const fetchQmdMemoryResultsWithArtifactTopUp: ColdLookup = (_prompt, _limit, _hybridLimit, options) => lookup(options);
-  const coordinator = new RecallSearchPipelineCoordinator({
+  const deps: ColdDeps = {
     config: makeLifecycleConfig("/nonexistent/remnic-cold-fallback", { qmdEnabled: true, qmdColdTierEnabled: true }),
-    qmd: { isAvailable: () => true },
+    // SAFETY: the cold pipeline only calls qmd.isAvailable on this stub.
+    qmd: { isAvailable: () => true } as SearchBackend,
     namespaceFromPath: () => "default",
     buildConfiguredQmdSearchOptions: () => undefined,
     fetchQmdMemoryResultsWithArtifactTopUp,
@@ -37,7 +35,10 @@ function coldPipeline(lookup: (options: ColdLookupOptions) => Promise<QmdSearchR
       calls.queryAware += 1;
       return [];
     },
-  } as unknown as RecallSearchPipelineDeps);
+  };
+  // SAFETY: applyColdFallbackPipeline reads only the deps fields stubbed above; the rest of
+  // RecallSearchPipelineDeps is not touched by these tests.
+  const coordinator = new RecallSearchPipelineCoordinator(deps as RecallSearchPipelineDeps);
   const run = (options: {
     deadlineAtMs?: number;
     abortSignal?: AbortSignal;
@@ -131,15 +132,16 @@ test("a namespace that cannot be opened does not hide the others", async () => {
     const { id } = await shared.writeMemory("fact", "The archive opens at nine.", { source: "test" });
     const memory = await shared.getMemoryById(id);
     assert.ok(memory);
-    const seam = orchestrator as unknown as ColdRecallSeam;
-    seam.searchQueryAwareFallback = async () => [{ docid: id, path: memory.path, snippet: memory.content, score: 0.9 }];
-    const storageFor = seam.storageRouter.storageFor.bind(seam.storageRouter);
-    seam.storageRouter.storageFor = async (namespace) => {
+    orchestrator["searchQueryAwareFallback"] = async () =>
+      [{ docid: id, path: memory.path, snippet: memory.content, score: 0.9 }];
+    const storageRouter = orchestrator["storageRouter"];
+    const storageFor = storageRouter.storageFor.bind(storageRouter);
+    storageRouter.storageFor = async (namespace) => {
       if (namespace === "broken") throw new Error("synthetic open failure");
       return storageFor(namespace);
     };
 
-    const results = await seam.applyColdFallbackPipeline({
+    const results = await orchestrator["applyColdFallbackPipeline"]({
       prompt: "when does the archive open",
       recallNamespaces: ["broken", "shared"],
       recallResultLimit: 5,
