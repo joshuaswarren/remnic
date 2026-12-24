@@ -22,6 +22,7 @@ import { withHeldFileLock } from "../utils/serialize-mutations.js";
 import { RECALL_FALLBACK_DIRS } from "../utils/category-dir.js";
 import { assertPathInsideRoot } from "../utils/path-containment.js";
 import { withEntityCanonicalMutationLock } from "./entity-canonical-id-lock.js";
+import { conflictCopyOriginalId } from "../entity-conflict-copy.js";
 import { assertSafeEntityId } from "./entity-id-safety.js";
 import { isMalformedEntityRecord } from "../utils/malformed-entity-record.js";
 import {
@@ -382,32 +383,14 @@ interface EntityScanNotes {
   malformed: Set<string>;
 }
 
-/**
- * What replication appends to the id of a file it could not merge: Syncthing's
- * `.sync-conflict-<date>-<time>-<device>`, or `.from-<host>`. A dot alone is
- * not enough, because a custom entity type may contain one.
- */
-const CONFLICT_COPY_SUFFIX = /\.(?:sync-conflict-\d{8}-\d{6}|from-[^.])/u;
-
-/**
- * The entity a replication conflict copy was made from, under the id it has
- * now: `mappings` covers an original that was itself renamed. Null when `id`
- * is not a conflict copy, or when its original no longer exists.
- */
+/** The original of a conflict copy, or null when `id` is no copy or its original is gone. */
 async function findConflictCopyOriginal(
   deps: EntityCanonicalIdMigrationDependencies,
   id: string,
   mappings: Readonly<Record<string, string>>,
 ): Promise<string | null> {
-  const suffixStart = id.search(CONFLICT_COPY_SUFFIX);
-  if (suffixStart <= 0) return null;
-  let originalId = id.slice(0, suffixStart);
-  const seen = new Set<string>();
-  while (Object.hasOwn(mappings, originalId) && !seen.has(originalId)) {
-    seen.add(originalId);
-    originalId = mappings[originalId]!;
-  }
-  const originalPath = deps.resolveEntityFilePath(originalId);
+  const originalId = conflictCopyOriginalId(id, mappings);
+  const originalPath = originalId === null ? null : deps.resolveEntityFilePath(originalId);
   return originalPath !== null && (await fileExists(originalPath)) ? originalId : null;
 }
 
