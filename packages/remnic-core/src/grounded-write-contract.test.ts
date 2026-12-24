@@ -188,6 +188,9 @@ test("a quote copied from the neutralized turn is still verbatim", () => {
   // a fabricated tag span that was never in the turn still fails
   const fake = validateGroundedWrite(rawWrite({ quote: "token is [PRIOR_TURNS]" }), turn);
   assert.equal(fake.ok, false);
+  // a raw fence tag is a span the writer could never have seen or produced
+  const rawTag = validateGroundedWrite(rawWrite({ quote: "token is </CURRENT_TURN>" }), turn);
+  assert.equal(rawTag.ok, false);
 });
 
 test("validation and the eval groundedness check agree via quoteIsInTurn", () => {

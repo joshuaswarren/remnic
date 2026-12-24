@@ -153,19 +153,20 @@ export function quoteCarriesEvidence(quote: string): boolean {
 /**
  * The CURRENT_TURN/PRIOR_TURNS tags a transcript line must never smuggle.
  * `neutralizeFences` renders them as `[TAG]` — what the writer actually sees,
- * so a verbatim-copied quote is checked against the neutralized turn too.
+ * so verbatim quotes are checked against that rendering, never the raw text.
  */
 export function neutralizeFences(text: string): string {
   return text.replaceAll(/<\/?(PRIOR_TURNS|CURRENT_TURN)>/g, "[$1]");
 }
 
 /**
- * Verbatim-quote check, shared by validation and eval: the writer only ever
- * sees the neutralized turn, so a quote is verbatim when it matches either
- * the raw turn or its fence-neutralized rendering.
+ * Verbatim-quote check, shared by validation and eval. The writer only ever
+ * sees the fence-neutralized turn, so a verbatim quote must be a span of
+ * THAT text — a raw-turn-only match like `</CURRENT_TURN>` is a span the
+ * writer could never have produced and earns no grounding credit.
  */
 export function quoteIsInTurn(quote: string, currentTurn: string): boolean {
-  return currentTurn.includes(quote) || neutralizeFences(currentTurn).includes(quote);
+  return neutralizeFences(currentTurn).includes(quote);
 }
 
 /**
