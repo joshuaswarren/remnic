@@ -200,13 +200,9 @@ function inferProjectedStatus(pathRel: string, memory: MemoryFile): MemoryStatus
 // Fall back to the same default the frontmatter parser uses for an absent key.
 const PROJECTION_DEFAULT_CONFIDENCE = 0.8;
 
-function toProjectedConfidence(memory: MemoryFile): {
-  confidence: number;
-  confidenceTier: MemoryProjectionCurrentState["confidenceTier"];
-} {
+function toProjectedConfidence(memory: MemoryFile) {
   const raw = memory.frontmatter.confidence;
-  const confidence =
-    typeof raw === "number" && Number.isFinite(raw) ? raw : PROJECTION_DEFAULT_CONFIDENCE;
+  const confidence = Number.isFinite(raw) ? raw : PROJECTION_DEFAULT_CONFIDENCE;
   return {
     confidence,
     confidenceTier: memory.frontmatter.confidenceTier || confidenceTier(confidence),
