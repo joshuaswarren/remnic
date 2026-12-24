@@ -414,7 +414,9 @@ async function runCodexSubscriptionRequest(
     throw error;
   } finally {
     if (tempDir) {
-      const cleanup = rm(tempDir, { force: true, recursive: true }).catch(() => {});
+      // A timed-out child can write until its SIGKILL, up to 1 s later. The
+      // retries outlast that, so a write during the delete leaves nothing behind.
+      const cleanup = rm(tempDir, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
       // The caller waits at most 25 ms past its deadline. A slow delete must
       // not use that up and turn the typed timeout into an empty result.
       if (!timedOut) await cleanup;
