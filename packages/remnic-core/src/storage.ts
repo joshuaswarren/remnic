@@ -655,12 +655,10 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
   // working.  A key like
   //     derived_from:
   //       - facts/a.md:2
-  //       - facts/b.md:5
   // becomes
-  //     derived_from: ["facts/a.md:2", "facts/b.md:5"]
-  // before the line-split.  Only applies when the key's own line has an
-  // empty scalar — any inline value or explicit flow sequence short-circuits
-  // this and is parsed as-is.
+  //     derived_from: ["facts/a.md:2"]
+  // before the line-split; only applies when the key's own line has an
+  // empty scalar — inline values and flow sequences short-circuit this.
   const rawLines = fmBlock.split("\n");
   const lines: string[] = [];
   let i = 0;
@@ -745,7 +743,6 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
   // / malformed entries survive a read, but serialization validates on
   // write (see serializeFrontmatter).  `derived_via` is a single operator
   // string; unknown values become `undefined` on read rather than raising.
-  //
   // Tokenization handles every inline-YAML flavor we may encounter from
   // external editors and older builds:
   //   - our canonical escape:   ["facts/a.md:2", "facts/b.md:5"]
@@ -896,11 +893,8 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       created: fm.created ?? new Date().toISOString(),
       language: fm.language || undefined,
       type: parseFrontmatterStringValue(fm.type),
-      // #4080: fall back to `created` before the current time, so a memory file written without an
-      // `updated` line keeps its real age for recall ordering and age-based clean-up instead of
-      // counting as just-written on every read.
+      // #4080: no `updated` line falls back to `created` so the file keeps its real age; both may arrive YAML-quoted, so decode first.
       updated: decodeTimestampScalar(fm.updated) ?? decodeTimestampScalar(fm.created) ?? new Date().toISOString(),
-
       source: fm.source ?? "unknown",
       confidence: conf,
       // A non-finite confidence (NaN, unparseable) derives the default tier, as an absent one does:
