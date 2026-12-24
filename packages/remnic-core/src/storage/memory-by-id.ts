@@ -9,6 +9,7 @@ import path from "node:path";
 import { readProjectedMemoryState } from "../memory-projection-store.js";
 import type { MemoryFile } from "../types.js";
 import { RECALL_FALLBACK_DIRS } from "../utils/category-dir.js";
+import { probeUsualPaths } from "./usual-memory-path.js";
 
 interface MemoryByIdStorage {
   readonly dir: string;
@@ -38,7 +39,13 @@ export async function findActiveMemoryById(storage: MemoryByIdStorage, id: strin
     const memory = await storage.readMemoryByPath(path.join(storage.dir, pathRel));
     if (memory?.frontmatter.id === id) return memory;
   }
-  // Written or moved since the projection was built.
+  // Written since the projection was built.
+  const usualPath = (await probeUsualPaths(storage.dir, [id])).get(id);
+  if (usualPath !== undefined && ACTIVE_DIRS.has(path.relative(storage.dir, usualPath).split(path.sep)[0])) {
+    const memory = await storage.readMemoryByPath(usualPath);
+    if (memory?.frontmatter.id === id) return memory;
+  }
+  // Moved since then.
   for (const filePath of (await storage.findExistingMemoryPaths([id])).get(id) ?? []) {
     const memory = await storage.readMemoryByPath(filePath);
     if (memory?.frontmatter.id === id) return memory;

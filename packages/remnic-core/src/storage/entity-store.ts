@@ -16,7 +16,8 @@ import { checkCorpusReadAbort, type CorpusReadOptions } from "../corpus-read-can
 import { normalizeEntityStructuredSection, sortStructuredSectionsBySchema } from "../entity-schema.js";
 import { withEntityCanonicalMutationLock } from "./entity-canonical-id-lock.js";
 import { assertSafeEntityId } from "./entity-id-safety.js";
-import { entitiesListingUnchanged, scanEntitiesDir } from "./entity-listing.js";
+import { beginEntityFiles, keepEntityFiles, reusableEntityFiles } from "./entity-file-reuse.js";
+import { isSameListing, scanEntitiesDir, warnIgnoredEntityFiles } from "./entity-listing.js";
 import { createStoreFileScanner } from "../secure-store/entity-file-read.js";
 import {
   EntityMigrationCompletionCache,
@@ -675,32 +676,36 @@ export class EntityStore {
    * Parsing is fast (~50-100ms for ~1,800 files) since entity files are small.
    *
    * COS-825: the parsed cache is validated by an entities-dir listing snapshot
-   * (name, mtime, size) plus the entity-mutation version — NOT the memory-status
-   * version, which churns with unrelated memory lifecycle writes and used to
-   * force a full re-read on every recall under observe traffic.
+   * plus the entity-mutation version — NOT the memory-status version, which
+   * churns with unrelated memory lifecycle writes and used to force a full
+   * re-read on every recall under observe traffic. When it does not match, only
+   * the files whose stamp changed are read again.
    */
   async readAllEntityFiles(options?: CorpusReadOptions): Promise<EntityFile[]> {
     checkCorpusReadAbort(options);
-    const cacheKey = [
+    const reuseKey = [
       this.deps.getEntityCacheSecureStoreKey(),
       buildEntitySchemaCacheKey(this.deps.entitySchemas),
-      this.deps.getEntityMutationVersion(),
     ].join("\u0000");
-    const cached = getCachedEntities(this.deps.baseDir, cacheKey);
-    if (cached && (await entitiesListingUnchanged(this.deps, cached.listing, options))) {
-      entityCacheStats.hits++;
-      return cached.entities;
-    }
-    entityCacheStats.rebuilds++;
+    const cacheKey = [reuseKey, this.deps.getEntityMutationVersion()].join("\u0000");
+    const read = beginEntityFiles(this.deps.baseDir);
 
     try {
-      const scanned = await scanEntitiesDir(this.deps, /* warn */ true, options);
+      const scanned = await scanEntitiesDir(this.deps, /* warn */ false, options);
       checkCorpusReadAbort(options);
+      const cached = getCachedEntities(this.deps.baseDir, cacheKey);
+      if (cached && scanned && isSameListing(scanned.listing, cached.listing)) {
+        entityCacheStats.hits++;
+        return cached.entities;
+      }
+      entityCacheStats.rebuilds++;
       // A symlinked/replaced entities root has no readable entries (merged
       // #3207 semantics): resolve empty rather than following it. Within a
       // trusted root, readdir directly so planted entries reach the secure
       // read instead of being swallowed by the listing guards.
       if (!scanned) return [];
+      warnIgnoredEntityFiles(this.deps.entitiesDir, scanned.ignored);
+      const reusable = reusableEntityFiles(this.deps.baseDir, reuseKey);
       const mdFiles = scanned.names.filter((e) => e.endsWith(".md"));
       if (mdFiles.length === 0) {
         setCachedEntities(this.deps.baseDir, [], cacheKey, scanned.listing);
@@ -728,9 +733,11 @@ export class EntityStore {
         checkCorpusReadAbort(options);
         const batch = mdFiles.slice(i, i + BATCH_SIZE);
         const results = await Promise.all(
-          batch.map(async (entry) => {
+          batch.map(async (entry): Promise<{ id: string; content: string; entity?: EntityFile } | null> => {
             const entityId = entry.slice(0, -".md".length);
             const entryPath = path.join(this.deps.entitiesDir, entry);
+            const known = reusable.get(entry);
+            if (known && known.stamp === scanned.listing.get(entry)) return known;
             try {
               if (!(await this.isContainedRegularEntityFile(entry))) {
                 // A listed entry that vanished races a background migration
@@ -756,8 +763,15 @@ export class EntityStore {
             }
           }),
         );
-        for (const result of results) {
+        for (const [index, result] of results.entries()) {
           if (result === null) continue;
+          const entry = batch[index];
+          const stamp = scanned.listing.get(entry);
+          const entity = result.entity ?? parseEntityFile(result.content, this.deps.entitySchemas);
+          // Not a file resolved through a rename: its stamp belongs to another name.
+          if (stamp && stamp !== "missing" && !scanned.unsettled.has(entry) && result.id === entry.slice(0, -".md".length)) {
+            read.set(entry, { stamp, id: result.id, content: result.content, entity });
+          }
           const canonical = resolveHistoricalEntityCanonicalId(result.id, historicalIds);
           let contents = seen.get(canonical);
           if (contents?.has(result.content)) continue;
@@ -766,7 +780,6 @@ export class EntityStore {
             seen.set(canonical, contents);
           }
           contents.add(result.content);
-          const entity = parseEntityFile(result.content, this.deps.entitySchemas);
           if (!entity.name.trim() || !entity.type.trim()) continue;
           entities.push(entity);
         }
@@ -781,6 +794,7 @@ export class EntityStore {
       // A signal that fired during the last batch's await would otherwise publish
       // and return as if uncancelled (issue #2307 review).
       checkCorpusReadAbort(options);
+      keepEntityFiles(this.deps.baseDir, reuseKey, read);
       setCachedEntities(this.deps.baseDir, entities, cacheKey, scanned.listing);
       return entities;
     } catch (err) {

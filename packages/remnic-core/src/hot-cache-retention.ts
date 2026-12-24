@@ -7,8 +7,13 @@
 /** Dirs whose memories are released on every change instead of kept for reuse. */
 const releaseOnChange = new Set<string>();
 
-/** `scopedCacheInvalidationEnabled: false` restores the full clear, so nothing is kept for reuse either. */
+/**
+ * `scopedCacheInvalidationEnabled: false` restores the full clear, so nothing is
+ * kept for reuse either. A read that began under the other setting is not kept.
+ */
 export function setHotReuseAllowed(baseDir: string, allowed: boolean): void {
+  if (allowed === isHotReuseAllowed(baseDir)) return;
+  countRelease(baseDir);
   if (allowed) releaseOnChange.delete(baseDir);
   else releaseOnChange.add(baseDir);
 }

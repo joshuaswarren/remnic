@@ -2,6 +2,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import type { EntityFile, MemoryFile } from "./types.js";
 import { countRelease, isHotReuseAllowed } from "./hot-cache-retention.js";
+import {
+  type RuleViewChange,
+  expectRuleViewChange,
+  forgetRuleViewChanges,
+  ruleViewChangeAt,
+  settleRuleViewChange,
+} from "./storage/rule-view-changes.js";
+import { clearEntityFiles, forgetEntityFiles } from "./storage/entity-file-reuse.js";
 import { clearQmdRecallCache, qmdRecallCacheSize } from "./qmd-recall-cache.js";
 
 interface CacheEntry {
@@ -154,14 +162,27 @@ export function keepOvertakenScan(
 }
 
 /**
- * A memory changed: stop serving the entry, but keep it as a reuse source like
- * {@link keepOvertakenScan} does. An entry without a snapshot cannot be checked
- * against disk, so it is dropped.
+ * Run an invalidation for a change to exactly one known file. The entry is no
+ * longer served, but stays as a reuse source like {@link keepOvertakenScan}
+ * leaves one, without the stamp of that file.
+ *
+ * Only for a known file: a change that does not name its files may have restored
+ * a file's old size and modification time, as offline sync can, and then the
+ * stamps prove nothing. `changedPath` undefined drops the entry.
  */
-function retireHotEntry(baseDir: string): void {
+export function invalidateForChangedFile(
+  baseDir: string,
+  changedPath: string | undefined,
+  invalidate: (baseDir: string) => void,
+): void {
   const entry = hotCacheByDir.get(baseDir);
-  if (entry?.stats && isHotReuseAllowed(baseDir)) entry.version = 0;
-  else hotCacheByDir.delete(baseDir);
+  invalidate(baseDir);
+  // A read that is running may already hold the old record of the unnamed file. It must not be kept either.
+  if (changedPath === undefined) countRelease(baseDir);
+  if (changedPath === undefined || !entry?.stats || !isHotReuseAllowed(baseDir)) return;
+  entry.version = 0;
+  entry.stats.delete(changedPath);
+  hotCacheByDir.set(baseDir, entry);
 }
 
 /**
@@ -327,6 +348,7 @@ interface DerivedCacheEntry<T> {
   version: number; // matches the hot cache version it was derived from
   keyId: string; // secure-store key identity of the corpus it was derived from (#1902)
   loadedAt: number; // build time — bounds staleness from external edits via ttlMs (#1902)
+  finishedAt?: number; // end of the build, when `loadedAt` is its start
 }
 
 const episodeMapByDir = new Map<string, DerivedCacheEntry<Map<string, MemoryFile>>>();
@@ -371,26 +393,67 @@ export function getCachedRuleMemories(
   return entry ? entry.data : null;
 }
 
-/** Build and cache the rule memories from the full memory list. */
 export const DERIVED_RULE_MEMORIES_LAYER = "derived-rule-memories";
 
+type RuleMemoriesView = { all: MemoryFile[]; byId: Map<string, MemoryFile> };
+
 /**
- * Cache a rule view that was built incrementally (issue #15477) — the rule
- * list and its source-memory id map come from the projection index plus the
- * rules-directory scan instead of a full-corpus scan. Same version/key contract
- * as {@link setCachedRuleMemories}.
+ * Apply recorded writes to the cached rule view until it reaches `version`. True means it is at least
+ * that new. False means a change in between is unknown: the view is dropped and must be rebuilt. A
+ * promise means a write in between is still being read back; ask again once it settles.
  */
-export function setCachedRuleMemoriesView(
-  baseDir: string,
-  data: { all: MemoryFile[]; byId: Map<string, MemoryFile> },
-  version: number,
-  cache = true,
-  keyId = "",
-): { all: MemoryFile[]; byId: Map<string, MemoryFile> } {
-  if (cache) ruleMemoriesByDir.set(baseDir, { data, version, keyId, loadedAt: Date.now() });
-  return data;
+export function advanceRuleView(baseDir: string, version: number): boolean | Promise<void> {
+  const entry = ruleMemoriesByDir.get(baseDir);
+  if (!entry) return false;
+  while (entry.version < version) {
+    const change = ruleViewChangeAt(baseDir, entry.version + 1, entry.keyId);
+    if (change instanceof Promise) return change;
+    if (change === null || !applyRuleViewChange(entry.data, change)) {
+      ruleMemoriesByDir.delete(baseDir);
+      return false;
+    }
+    entry.version += 1;
+  }
+  return true;
 }
 
+/** The cached rule view, brought up to the store's current version, or null if it must be rebuilt. */
+export async function currentRuleView(
+  baseDir: string,
+  readVersion: () => number,
+  keyId: string,
+): Promise<DerivedCacheEntry<RuleMemoriesView> | null> {
+  while (true) {
+    const version = readVersion();
+    const entry = ruleMemoriesByDir.get(baseDir);
+    if (version === 0 || !entry || entry.keyId !== keyId) return null;
+    const advanced = advanceRuleView(baseDir, version);
+    if (advanced === true) return entry;
+    if (advanced === false) return null;
+    await advanced;
+  }
+}
+
+/**
+ * Cache a rule view that was read while the store was at `builtAt.version`, then apply the writes
+ * made since. If one of those is unknown, a view that was already cached stays in place.
+ */
+export function publishRuleView(
+  baseDir: string,
+  data: RuleMemoriesView,
+  builtAt: { version: number; loadedAt: number; keyId: string },
+  currentVersion: number,
+): void {
+  const previous = ruleMemoriesByDir.get(baseDir);
+  ruleMemoriesByDir.set(baseDir, { data, ...builtAt, finishedAt: Date.now() });
+  if (advanceRuleView(baseDir, currentVersion) === false && previous) ruleMemoriesByDir.set(baseDir, previous);
+}
+
+export function ruleViewCached(baseDir: string): boolean {
+  return ruleMemoriesByDir.has(baseDir);
+}
+
+/** Build and cache the rule memories from the full memory list. */
 export function setCachedRuleMemories(
   baseDir: string,
   memories: MemoryFile[],
@@ -453,12 +516,18 @@ export function patchCachedRuleMemoriesOnWrite(
 ): boolean {
   const entry = ruleMemoriesByDir.get(baseDir);
   if (!entry || entry.keyId !== keyId || entry.version !== prevVersion) return false;
+  if (!applyRuleViewChange(entry.data, change)) return false;
+  entry.version = nextVersion;
+  return true;
+}
 
-  // Mutate the view in place: `byId` holds every memory (140k+ on a busy store)
-  // and `all` holds only the rules, so a patch touches O(rules) entries and
-  // never copies the id map.
-  const view = entry.data;
-  const added = change.added;
+/**
+ * Mutate the view in place: `byId` can hold every memory (140k+ on a busy store)
+ * and `all` holds only the rules, so a patch touches O(rules) entries and never
+ * copies the id map. False means the view cannot absorb the change.
+ */
+function applyRuleViewChange(view: RuleMemoriesView, change: RuleViewChange): boolean {
+  const { added, access } = change;
   if (added !== undefined) {
     // The index-built view holds only the rules plus their source memories. A
     // new rule whose source memory is not in `byId` would verify as
@@ -499,7 +568,10 @@ export function patchCachedRuleMemoriesOnWrite(
     );
     if (isRuleMemoriesViewCandidate(added)) view.all.push(added);
   }
-  entry.version = nextVersion;
+  if (access !== undefined) {
+    for (const [id, memory] of view.byId) view.byId.set(id, withFlushedAccess(memory, access));
+    view.all = view.all.map((memory) => withFlushedAccess(memory, access));
+  }
   return true;
 }
 
@@ -590,12 +662,34 @@ export interface MemoryCacheLayer {
   readonly hasEntriesFor: (baseDir: string) => boolean;
 }
 
+/** One memory file as it was parsed, with the stamp of the file version it came from. */
+export interface ReusableRead {
+  stamp: string;
+  memory: MemoryFile;
+  /** When the file was last really read. */
+  readAtMs: number;
+}
+
+const reusableReadsByDir = new Map<string, { keyId: string; files: Map<string, ReusableRead> }>();
+
+/**
+ * Files read for the rule and procedure views, by path. Nothing here may be
+ * served without a fresh stat of the file: use `readMemoryUnlessUnchanged`.
+ */
+export function reusableReadsFor(baseDir: string, keyId: string): Map<string, ReusableRead> {
+  const entry = reusableReadsByDir.get(baseDir);
+  if (entry?.keyId === keyId) return entry.files;
+  const files = new Map<string, ReusableRead>();
+  reusableReadsByDir.set(baseDir, { keyId, files });
+  return files;
+}
+
 export const ALL_CACHE_LAYERS: readonly MemoryCacheLayer[] = [
   {
     name: "hot-memories",
     scope: "dir",
     evictOn: { "memory-create": true, "memory-mutate": true, "secure-key-change": true },
-    invalidateForDir: retireHotEntry,
+    invalidateForDir: (baseDir) => void hotCacheByDir.delete(baseDir),
     clearAll: () => hotCacheByDir.clear(),
     // A retired entry is never served, only checked file by file for reuse.
     hasEntriesFor: (baseDir) => (hotCacheByDir.get(baseDir)?.version ?? 0) !== 0,
@@ -635,8 +729,20 @@ export const ALL_CACHE_LAYERS: readonly MemoryCacheLayer[] = [
     scope: "dir",
     evictOn: { "memory-create": true, "memory-mutate": true, "secure-key-change": true },
     invalidateForDir: (baseDir) => void ruleMemoriesByDir.delete(baseDir),
-    clearAll: () => ruleMemoriesByDir.clear(),
+    clearAll: () => {
+      ruleMemoriesByDir.clear();
+      forgetRuleViewChanges();
+    },
     hasEntriesFor: (baseDir) => ruleMemoriesByDir.has(baseDir),
+  },
+  {
+    name: "reusable-reads",
+    scope: "dir",
+    // Each file is checked before use, so a write does not have to evict the others.
+    evictOn: { "secure-key-change": true },
+    invalidateForDir: (baseDir) => void reusableReadsByDir.delete(baseDir),
+    clearAll: () => reusableReadsByDir.clear(),
+    hasEntriesFor: (baseDir) => (reusableReadsByDir.get(baseDir)?.files.size ?? 0) > 0,
   },
   {
     name: "qmd-search",
@@ -674,13 +780,15 @@ export function invalidateAllForDir(baseDir: string): void {
 }
 
 /**
- * {@link invalidateAllForDir}, and also release the memories themselves instead
- * of keeping them for reuse. For a changed encryption key, after which decrypted
+ * {@link invalidateAllForDir}, and also keep a read that is running from bringing
+ * the memories back. For a changed encryption key and a purge, after which the
  * text must not stay in this process.
  */
 export function forgetAllForDir(baseDir: string): void {
   invalidateAllForDir(baseDir);
-  hotCacheByDir.delete(baseDir);
+  // The recorded writes hold the text of the memories they added.
+  forgetRuleViewChanges(baseDir);
+  forgetEntityFiles(baseDir);
   countRelease(baseDir);
 }
 
@@ -744,10 +852,12 @@ export function invalidateDerivedAndGlobalForDir(
   // entities layer is keyed on memory-status, which plain create/content writes
   // deliberately do NOT bump (so entity retrieval stays warm); and the
   // archive-memories layer is version-keyed on the archive tier, untouched by a
-  // hot-tier write. Evict ONLY the derived (episode/rule) and global (QMD) views.
+  // hot-tier write. The reusable reads are checked against their file on every
+  // use. Evict ONLY the derived (episode/rule) and global (QMD) views.
   for (const layer of ALL_CACHE_LAYERS) {
     if (
       layer.name === "hot-memories" ||
+      layer.name === "reusable-reads" ||
       layer.name === "entities" ||
       layer.name === "archive-memories"
     ) {
@@ -789,13 +899,9 @@ export function layersKeptAfterAccessFlush(
     episodes.version = rekey.to;
     kept.push("derived-episode-map");
   }
-  const rules = ruleMemoriesByDir.get(baseDir);
-  if (rules && isCurrent(rules)) {
-    for (const [id, memory] of rules.data.byId) rules.data.byId.set(id, withFlushedAccess(memory, flushed));
-    rules.data.all = rules.data.all.map((memory) => withFlushedAccess(memory, flushed));
-    rules.version = rekey.to;
-    kept.push(DERIVED_RULE_MEMORIES_LAYER);
-  }
+  expectRuleViewChange(baseDir, rekey.to, rekey.keyId);
+  settleRuleViewChange(baseDir, rekey.to, { access: flushed });
+  if (advanceRuleView(baseDir, rekey.to) !== false) kept.push(DERIVED_RULE_MEMORIES_LAYER);
   return kept;
 }
 
@@ -808,6 +914,7 @@ export function clearMemoryCache(baseDir?: string): void {
   for (const layer of ALL_CACHE_LAYERS) {
     layer.clearAll();
   }
+  clearEntityFiles();
   hotCacheReadStats.validatedHits = 0;
   hotCacheReadStats.fullScans = 0;
   entityCacheStats.hits = 0;

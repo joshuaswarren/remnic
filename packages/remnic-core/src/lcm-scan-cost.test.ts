@@ -190,6 +190,53 @@ test("last leaf end per session is answered from an index without reading summar
   });
 });
 
+test("every LCM read behind recall and extraction seeks an index", async () => {
+  await withDb(({ archive, dag, db }) => {
+    for (let turn = 0; turn < 12; turn += 1) archive.appendMessage("chat:a", turn, "user", `deploy pipeline marker${turn} quokka`);
+    const statements = new Set<string>();
+    const prepare = db.prepare.bind(db);
+    // SAFETY: records the SQL and forwards it unchanged, so the prepared statement keeps its type.
+    db.prepare = ((sql: string) => {
+      statements.add(sql);
+      return prepare(sql);
+    }) as typeof db.prepare;
+
+    // Both searches return [] on a SQL error, so check that they found rows.
+    for (const scope of [["chat:a", undefined], [undefined, "chat:"], [undefined, undefined]] as const) {
+      assert.ok(archive.search("deploy pipeline", 5, scope[0], scope[1]).length > 0);
+      assert.ok(archive.searchWithContent("deploy pipeline", 5, scope[0], 1000, scope[1]).length > 0);
+    }
+    archive.searchStructuredParts("src/deploy.ts", 5, "chat:a");
+    archive.getMaxTurnIndex("chat:a");
+    archive.getMessages("chat:a", 0, 5);
+    archive.getUnsummarizedMessages("chat:a");
+    archive.getUnsummarizedMessages("chat:a", 5);
+    archive.countUnsummarizedMessages("chat:a");
+    archive.listSessionsWithUnsummarizedTurns(1);
+    archive.getMessageCount("chat:a");
+    dag.getOrphanNodesAtDepth("chat:a", 0);
+    dag.getNodesAtDepth("chat:a", 0);
+    dag.getDeepestNodes("chat:a");
+    dag.getMaxDepth("chat:a");
+    dag.getCoveringNodes("chat:a", 0, 5);
+    dag.getAllNodes("chat:a");
+    dag.getNodeCount("chat:a");
+
+    const searches = [...statements].filter((sql) => /lcm_messages_fts MATCH|lcm_message_parts p/.test(sql));
+    assert.equal(searches.length, 7, "three scopes of each search, plus structured parts");
+    for (const sql of statements) {
+      const unbound = Array.from(sql.matchAll(/\?/g), () => null);
+      // SAFETY: EXPLAIN QUERY PLAN rows carry a `detail` column.
+      const plan = (prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...unbound) as PlanRow[]).map((r) => r.detail);
+      const text = `${sql}\n${plan.join("\n")}`;
+      assert.doesNotMatch(text, /AUTOMATIC/, text);
+      // `INDEX n:M…` is an FTS5 MATCH lookup, and a subquery scan reads rows an inner SEARCH already found.
+      const fullScans = plan.filter((d) => /^SCAN /.test(d) && !/VIRTUAL TABLE INDEX \d+:M|^SCAN \(subquery/.test(d));
+      assert.deepEqual(fullScans, [], text);
+    }
+  });
+});
+
 test("an existing v3 database gains fallback_reason on upgrade", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "lcm-fallback-reason-upgrade-"));
   try {

@@ -65,6 +65,7 @@ async function runJob(id: number, payload: CorpusScanPayload): Promise<CorpusSca
         baseDir: payload.baseDir,
         startDirs: payload.startDirs,
         propagateReadErrors: payload.propagateReadErrors,
+        window: payload.window,
         checkCancelled,
       });
     case "entity-entries-fingerprint":

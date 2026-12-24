@@ -47,6 +47,54 @@ test("reading and changing one memory by id does not read the whole store", asyn
   assert.equal((await storage.getMemoryById("fact-b"))?.content.trim(), "untouched");
 });
 
+test("replacing, linking and invalidating one memory by id does not read the whole store", async (t) => {
+  const { dir, storage, fullReads } = await createStore(t);
+  await storage.ensureDirectories();
+  await writeFact(dir, "facts/2026-03-01/fact-old.md", "fact-old", "The port is 8312.");
+  await writeFact(dir, "facts/2026-03-01/fact-link.md", "fact-link", "The port is documented.");
+  await writeFact(dir, "facts/2026-03-01/fact-wrong.md", "fact-wrong", "The port is closed.");
+  await rebuildMemoryProjection({ memoryDir: dir, dryRun: false });
+  await writeFact(dir, "facts/2026-03-02/fact-new.md", "fact-new", "The port is 9000.");
+
+  assert.equal(await storage.supersedeMemory("fact-old", "fact-new", "the port changed"), true);
+  assert.equal(await storage.addLinksToMemory("fact-link", [{ targetId: "fact-new", linkType: "supports", strength: 1 }]), true);
+  assert.equal(await storage.invalidateMemory("fact-wrong"), true);
+  assert.equal(fullReads(), 0);
+
+  const old = await storage.getMemoryById("fact-old");
+  assert.deepEqual([old?.frontmatter.status, old?.frontmatter.supersededBy], ["superseded", "fact-new"]);
+  assert.equal((await storage.getMemoryById("fact-link"))?.frontmatter.links?.[0]?.targetId, "fact-new");
+  assert.equal(await storage.getMemoryById("fact-wrong"), null);
+});
+
+test("replacing a memory picks its active copy over a replaced one with the same id", async (t) => {
+  const { dir, storage } = await createStore(t);
+  await storage.ensureDirectories();
+  await writeFact(dir, "facts/2026-03-01/fact-a.md", "fact-a", "The port is 8312.");
+  await rebuildMemoryProjection({ memoryDir: dir, dryRun: false });
+  assert.equal(await storage.supersedeMemory("fact-a", "fact-b", "first change"), true);
+  await writeFact(dir, "cold/facts/2026-03-01/fact-a.md", "fact-a", "The port is 8312.");
+
+  assert.equal(await storage.supersedeMemory("fact-a", "fact-c", "second change"), true);
+  const cold = (await storage.readAllColdMemories()).find((memory) => memory.frontmatter.id === "fact-a");
+  assert.equal(cold?.frontmatter.supersededBy, "fact-c");
+  assert.equal((await storage.getMemoryById("fact-a"))?.frontmatter.supersededBy, "fact-b");
+});
+
+test("a memory written since the projection was built is found without listing the store", async (t) => {
+  const { storage } = await createStore(t);
+  await storage.ensureDirectories();
+  const { id } = await storage.writeMemory("fact", "Written a moment ago.", { source: "test" });
+  let walks = 0;
+  const walk = storage.findExistingMemoryPaths.bind(storage);
+  storage.findExistingMemoryPaths = async (ids, preferred) => {
+    walks += 1;
+    return walk(ids, preferred);
+  };
+  assert.equal((await storage.getMemoryById(id))?.content.trim(), "Written a moment ago.");
+  assert.equal(walks, 0);
+});
+
 test("a memory that moved after the projection was built is found at its new place", async (t) => {
   const { dir, storage, fullReads } = await createStore(t);
   await writeFact(dir, "facts/2026-03-01/fact-a.md", "fact-a", "moved");

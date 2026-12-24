@@ -339,6 +339,15 @@ export function writePair(
   if (pair.namespace === undefined) {
     clearUnscopedMigrationMarkers(memoryDir);
   }
+  return writePairIntoPreparedQueue(memoryDir, pair, options);
+}
+
+/** The queue directory exists and its migration markers are already cleared. */
+function writePairIntoPreparedQueue(
+  memoryDir: string,
+  pair: Omit<ContradictionPair, "pairId"> & { memoryIds: [string, string] },
+  options: WritePairOptions,
+): ContradictionPair {
   const pairId = computePairId(pair.memoryIds[0], pair.memoryIds[1], pair.namespace);
   const existing = readPair(memoryDir, pairId);
 
@@ -415,12 +424,23 @@ export function writePairs(
 ): ContradictionPair[] {
   const seen = new Set<string>();
   const results: ContradictionPair[] = [];
+  if (pairs.length === 0) return results;
 
-  for (const pair of pairs) {
-    const key = computePairId(pair.memoryIds[0], pair.memoryIds[1], pair.namespace);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    results.push(writePair(memoryDir, pair, options));
+  // Clearing the migration markers lists the whole queue directory. One
+  // listing covers the batch; a marker a peer writes while the batch runs is
+  // cleared by a second listing at the end, as the per-pair clear did.
+  const unscopedCount = pairs.filter((pair) => pair.namespace === undefined).length;
+  ensureDir(memoryDir);
+  if (unscopedCount > 0) clearUnscopedMigrationMarkers(memoryDir);
+  try {
+    for (const pair of pairs) {
+      const key = computePairId(pair.memoryIds[0], pair.memoryIds[1], pair.namespace);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      results.push(writePairIntoPreparedQueue(memoryDir, pair, options));
+    }
+  } finally {
+    if (unscopedCount > 1) clearUnscopedMigrationMarkers(memoryDir);
   }
 
   return results;

@@ -210,6 +210,69 @@ test("with scoped invalidation off, nothing is kept for reuse", async () => {
   });
 });
 
+test("turning scoped invalidation back on during a read does not keep that read", async () => {
+  await withStore(async (storage) => {
+    StorageManager.setScopedCacheInvalidationDefault(storage.dir, false);
+    await readWhile(storage, async () => {
+      bumpMemoryCorpusVersionForDir(storage.dir);
+      StorageManager.setScopedCacheInvalidationDefault(storage.dir, true);
+    });
+    assert.equal(getHotCacheEntry(storage.dir, storage.hotCacheKeyId()), null);
+  });
+});
+
+test("a change that does not name its file is seen even with the old size and modification time", async () => {
+  await withStore(async (storage) => {
+    const alpha = byName(await storage.readAllMemories(), "alpha").path;
+    const pinned = new Date(Math.floor(Date.now() / 1000) * 1000);
+    await utimes(alpha, pinned, pinned);
+    bumpMemoryCorpusVersionForDir(storage.dir);
+    assert.deepEqual(names(await storage.readAllMemories()), ["alpha", "bravo", "charlie"]);
+
+    // What offline sync does: replace a file, restore its time, then invalidate without a path.
+    const raw = await readFile(alpha, "utf8");
+    await writeFile(alpha, raw.replace("alpha overtaken", "omega overtaken"));
+    await utimes(alpha, pinned, pinned);
+    storage.invalidateAllMemoriesCacheForDir();
+    assert.deepEqual(names(await storage.readAllMemories()), ["bravo", "charlie", "omega"]);
+  });
+});
+test("a change that does not name its file, made while a full read is running, is seen by the next read", async () => {
+  await withStore(async (storage) => {
+    const alpha = byName(await storage.readAllMemories(), "alpha").path;
+    const pinned = new Date(Math.floor(Date.now() / 1000) * 1000);
+    await utimes(alpha, pinned, pinned);
+    bumpMemoryCorpusVersionForDir(storage.dir);
+    assert.deepEqual(names(await storage.readAllMemories()), ["alpha", "bravo", "charlie"]);
+
+    // Another process adds a memory, so the next read is a full scan that reuses the files it holds.
+    const raw = await readFile(alpha, "utf8");
+    const added = path.join(path.dirname(alpha), "peer-added.md");
+    await writeFile(added, raw.replace(/^id: .*$/m, "id: peer-added").replace("alpha overtaken", "delta overtaken"));
+    bumpMemoryCorpusVersionForDir(storage.dir);
+
+    // The first listing is the stamp check, which the added file fails. The second is the full scan.
+    const listPaths = storage.collectActiveMemoryPaths.bind(storage);
+    let listings = 0;
+    storage.collectActiveMemoryPaths = async (options) => {
+      const paths = await listPaths(options);
+      listings += 1;
+      if (listings === 2) {
+        await writeFile(alpha, raw.replace("alpha overtaken", "omega overtaken"));
+        await utimes(alpha, pinned, pinned);
+        storage.invalidateAllMemoriesCacheForDir();
+      }
+      return paths;
+    };
+    try {
+      await storage.readAllMemories();
+    } finally {
+      storage.collectActiveMemoryPaths = listPaths;
+    }
+    assert.equal(listings, 2, "the change ran during the full scan");
+    assert.deepEqual(names(await storage.readAllMemories()), ["bravo", "charlie", "delta", "omega"]);
+  });
+});
 test("a read that was running when the memories were released does not bring them back", async () => {
   await withStore(async (storage) => {
     await readWhile(storage, async () => {
