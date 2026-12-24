@@ -84,8 +84,8 @@ export interface RestartSample {
   hostWaitMs: number | null;
   /** True when the answer holds the memory that was asked for. */
   answered: boolean;
-  /** True when the server found the memories through the projection's text index. */
-  indexed: boolean;
+  /** True when the server found the memories through the projection's text index; null when the recall threw and nothing is known. */
+  indexed: boolean | null;
   /** For a wrong answer: what came back instead. */
   problem?: string;
 }
@@ -122,7 +122,7 @@ export interface LoadReport {
 
 /** Whether a restart met what its load promises: something was written, or a recall had no index. */
 function hadItsLoad({ load, writes, first, following }: Restart): boolean {
-  if (load === "no_index") return [first, ...following].some((sample) => !sample.indexed);
+  if (load === "no_index") return [first, ...following].some((sample) => sample.indexed === false);
   return load === "none" || writes > 0;
 }
 
@@ -196,10 +196,15 @@ export function runQueueMsOf(schedstat: string): number | null {
   return fields ? Number(fields[1]) / 1e6 : null;
 }
 
+/** The pid-named directory the server bundle is built into; removed on every exit path. */
+function bundleDir(): string {
+  return path.join(REPO, "node_modules", ".cache", "recall-after-restart", String(process.pid));
+}
+
 /** The standalone server as plain JavaScript, so a restart does not time a TypeScript loader. */
 async function bundleServer(): Promise<string> {
   // Inside the repo, so that the native modules left out of the bundle resolve.
-  const dir = path.join(REPO, "node_modules", ".cache", "recall-after-restart", String(process.pid));
+  const dir = bundleDir();
   await mkdir(dir, { recursive: true });
   const outfile = path.join(dir, "server.mjs");
   await build({
@@ -353,8 +358,15 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
   const interrupted = (): void => {
     runningServer?.kill("SIGKILL");
     foreign?.dispose();
-    if (entry !== undefined) rmSync(path.dirname(entry), { recursive: true, force: true });
-    rmSync(dir, { recursive: true, force: true });
+    // The bundle dir exists from the start of bundleServer, before entry is set, and a removal can
+    // race a writer and throw ENOTEMPTY — the exit must still run.
+    for (const gone of [bundleDir(), dir]) {
+      try {
+        rmSync(gone, { recursive: true, force: true });
+      } catch (error) {
+        console.error(`could not remove ${gone}: ${error}`);
+      }
+    }
     process.exit(130);
   };
   process.once("SIGINT", interrupted);
@@ -389,7 +401,7 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
         if (ok && answer.memoryIds.includes(wanted?.id ?? "")) return { ...time, answered: true };
         return { ...time, answered: false, problem: describeAnswer(status, answer) };
       } catch (error) {
-        return { ...(await timed()), indexed: false, answered: false, problem: String(error) };
+        return { ...(await timed()), indexed: null, answered: false, problem: String(error) };
       }
     };
 
@@ -464,7 +476,8 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
     process.off("SIGINT", interrupted);
     process.off("SIGTERM", interrupted);
     foreign?.dispose();
-    if (entry !== undefined) await rm(path.dirname(entry), { recursive: true, force: true });
+    // bundleDir() exists before entry is assigned, so a build that fails leaves it behind either way.
+    await rm(bundleDir(), { recursive: true, force: true });
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
