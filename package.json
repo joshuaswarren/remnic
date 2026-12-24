@@ -1634,6 +1634,7 @@
     "bench:recall-latency": "node --conditions=remnic-source --import tsx scripts/bench/recall-index-latency.ts",
     "bench:recall-search-latency": "node --conditions=remnic-source --import tsx scripts/bench/recall-search-latency.ts",
     "bench:recall-concurrency": "node --conditions=remnic-source --import tsx scripts/bench/recall-concurrency-stress.ts",
+    "bench:recall-after-restart": "node --conditions=remnic-source --import tsx scripts/bench/recall-after-restart.ts",
     "figures:paper": "node scripts/generate-paper-figures.mjs",
     "eval:ci-gate": "NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--conditions=remnic-source\" tsx scripts/eval-ci-gate.ts",
     "relay:fixtures": "NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--conditions=remnic-source\" tsx scripts/relay/fixture-manifest.ts",

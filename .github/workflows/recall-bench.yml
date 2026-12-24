@@ -1,0 +1,99 @@
+name: Recall Bench
+
+# Recall right after a server restart, on a machine that nothing else uses.
+#
+# By hand: pick the scale, and a base ref to compare with. Both builds then run
+# in turns on the same machine, which is the only fair comparison.
+# On a pull request that changes the benchmark: a short run. Only a wrong
+# answer fails it. The times are printed and decide nothing, because a shared
+# runner's speed varies.
+
+on:
+  workflow_dispatch:
+    inputs:
+      scale:
+        description: Store size
+        type: choice
+        options: [standard, deployment]
+        default: standard
+      restarts:
+        description: Restarts per load and turn
+        type: string
+        default: "5"
+      base:
+        description: Ref to compare with, it must contain this benchmark (empty for none)
+        type: string
+        default: ""
+  pull_request:
+    paths:
+      - scripts/bench/recall-after-restart.ts
+      - .github/workflows/recall-bench.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recall-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  recall-after-restart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      SCALE: ${{ inputs.scale || 'standard' }}
+      RESTARTS: ${{ inputs.restarts || '3' }}
+      BASE: ${{ inputs.base }}
+      # Only wrong answers fail a pull request run.
+      BUDGET_MS: ${{ github.event_name == 'pull_request' && '60000' || '200' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: head
+
+      - name: Checkout the base ref
+        if: inputs.base != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base }}
+          path: base
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: head/package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+          cache-dependency-path: head/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: |
+          (cd head && pnpm install --frozen-lockfile)
+          if [ -n "$BASE" ]; then (cd base && pnpm install --frozen-lockfile); fi
+
+      - name: Run
+        run: |
+          status=0
+          run() {
+            echo "### $1" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            (cd "$1" && npm run -s bench:recall-after-restart -- --scale "$SCALE" --restarts "$RESTARTS" --budget-ms "$BUDGET_MS") \
+              | tee -a "$GITHUB_STEP_SUMMARY" || return 1
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          }
+          set -o pipefail
+          if [ -n "$BASE" ]; then
+            # A base may be slow or wrong: that is what the comparison is for.
+            run base || echo '```' >> "$GITHUB_STEP_SUMMARY"
+            run head || { status=1; echo '```' >> "$GITHUB_STEP_SUMMARY"; }
+            run head || { status=1; echo '```' >> "$GITHUB_STEP_SUMMARY"; }
+            run base || echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            run head || { status=1; echo '```' >> "$GITHUB_STEP_SUMMARY"; }
+          fi
+          exit "$status"
