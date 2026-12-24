@@ -97,8 +97,11 @@ export async function settleProjectionJournal(dbPath: string): Promise<void> {
  * when no other connection exists in any process. It folds the `-wal` into the
  * main file and deletes the side files. The exclusive transaction then keeps
  * everyone else out until the returned connection is closed.
+ *
+ * "damaged" is a file that is no usable database. "unreadable" is any other
+ * failure to open it, which can pass, such as too many open files.
  */
-function takeOverLiveProjection(dbPath: string): BetterSqlite3Database | "busy" | "unreadable" {
+function takeOverLiveProjection(dbPath: string): BetterSqlite3Database | "busy" | "unreadable" | "damaged" {
   let db: BetterSqlite3Database | undefined;
   try {
     db = openBetterSqlite3(dbPath, { fileMustExist: true, timeout: 0 });
@@ -111,16 +114,16 @@ function takeOverLiveProjection(dbPath: string): BetterSqlite3Database | "busy" 
     return "busy";
   } catch (err) {
     db?.close();
-    if (err instanceof Error && "code" in err && String(err.code).startsWith("SQLITE_BUSY")) return "busy";
-    log.warn(`memory projection: could not open the live file before the swap: ${displayErrorDetail(err)}`);
-    return "unreadable";
+    const code = err instanceof Error && "code" in err ? String(err.code) : "";
+    if (code.startsWith("SQLITE_BUSY")) return "busy";
+    if (code !== "SQLITE_NOTADB" && !code.startsWith("SQLITE_CORRUPT")) return "unreadable";
+    log.warn(`memory projection: the live file is damaged and is replaced: ${displayErrorDetail(err)}`);
+    return "damaged";
   }
 }
 
 /** What Windows answers when a file that some process has open is to be replaced or removed. */
-function isOpenElsewhere(err: unknown): boolean {
-  return ["EPERM", "EACCES", "EBUSY"].some((code) => isErrnoCode(err, code));
-}
+const OPEN_ELSEWHERE_CODES = ["EPERM", "EACCES", "EBUSY"] as const;
 
 /** Keep the replaced file under a second name. Opening it to copy would drop this process's SQLite locks. */
 function keepAsBackup(outputPath: string, backupPath: string): void {
@@ -145,6 +148,10 @@ function keepAsBackup(outputPath: string, backupPath: string): void {
  * synchronous step. If another connection stays open, it gives up and leaves
  * the live file as it is; the caller retries later.
  *
+ * A damaged file is replaced at once. A file that cannot be opened for another
+ * reason may still be in use, so the swap tries again first and replaces it
+ * only at the end of the wait: a file nobody can open must not stay forever.
+ *
  * Windows does not replace a file that is open, not even for the process that
  * has it open. There the swap closes its own connection first. Another
  * connection that opens the file in between makes Windows refuse the rename,
@@ -168,7 +175,7 @@ export async function publishPreparedProjection(
           throw err;
         },
       );
-      let live = exists ? takeOverLiveProjection(outputPath) : undefined;
+      const live = exists ? takeOverLiveProjection(outputPath) : undefined;
       if (live === "busy") {
         if (Date.now() >= giveUpAt) {
           throw new Error("the live memory projection stayed in use, so the rebuilt one was not put in place");
@@ -176,24 +183,31 @@ export async function publishPreparedProjection(
         await sleep(SWAP_POLL_MS);
         continue;
       }
+      if (live === "unreadable" && Date.now() < giveUpAt) {
+        await sleep(SWAP_POLL_MS);
+        continue;
+      }
+      const connection = live === "damaged" || live === "unreadable" ? undefined : live;
+      let connected = connection !== undefined;
       try {
         if (exists && backupPath) {
           keepAsBackup(outputPath, backupPath);
           keptBackupPath = backupPath;
         }
-        if (process.platform === "win32" && live !== undefined && live !== "unreadable") {
-          live.close();
-          live = undefined;
+        if (process.platform === "win32" && connected) {
+          connection?.close();
+          connected = false;
         }
         // With a live connection these are gone already. An unreadable or missing file can leave some.
         for (const suffix of PROJECTION_SIDECARS) rmSync(`${outputPath}${suffix}`, { force: true });
         renameSync(tempPath, outputPath);
       } catch (err) {
-        if (process.platform !== "win32" || !isOpenElsewhere(err) || Date.now() >= giveUpAt) throw err;
+        const openElsewhere = process.platform === "win32" && OPEN_ELSEWHERE_CODES.some((code) => isErrnoCode(err, code));
+        if (!openElsewhere || Date.now() >= giveUpAt) throw err;
         await sleep(SWAP_POLL_MS);
         continue;
       } finally {
-        if (live !== undefined && live !== "unreadable") live.close();
+        if (connected) connection?.close();
       }
       break;
     }

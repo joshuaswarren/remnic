@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fsSync, { existsSync, type PathLike } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -329,6 +329,52 @@ test("on Windows the swap closes its own connection first, and waits while the r
     assert.equal(otherHandles, 0, "both refusals were waited out");
     assert.equal(readMeta(dbPath, "source"), "rebuilt");
     assert.equal(existsSync(staged), false);
+  });
+});
+
+/** File permissions stand in for an error that passes, such as too many open files. They do not stop root, nor Windows. */
+const canLockOut = process.platform !== "win32" && process.getuid?.() !== 0;
+
+test("a projection that cannot be opened for a moment is not taken from a connection that uses it", { skip: !canLockOut }, async () => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    const backupPath = path.join(memoryDir, "backup", "memory-projection.sqlite");
+    await createProjection(dbPath, "live");
+    await createProjection(staged, "rebuilt");
+    const writer = openBetterSqlite3(dbPath, { fileMustExist: true });
+    writer.prepare("SELECT count(*) FROM meta").get();
+    await chmod(dbPath, 0o000);
+    let attempts = 0;
+    await publishPreparedProjection(staged, dbPath, backupPath, async () => {
+      attempts += 1;
+      if (attempts === 3) await chmod(dbPath, 0o644);
+      if (attempts === 5) {
+        writer.prepare("INSERT INTO meta(key, value) VALUES ('late', 'commit')").run();
+        writer.close();
+      }
+    });
+    assert.equal(attempts, 5, "it waited for the file and then for the connection");
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+    assert.equal(readMeta(backupPath, "late"), "commit", "the last commit reached the replaced file");
+  });
+});
+
+test("a projection that nobody can open is replaced at the end of the wait", { skip: !canLockOut }, async (t) => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    await createProjection(dbPath, "live");
+    await createProjection(staged, "rebuilt");
+    await chmod(dbPath, 0o000);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    let attempts = 0;
+    await publishPreparedProjection(staged, dbPath, undefined, () => {
+      attempts += 1;
+      t.mock.timers.tick(20_000);
+    });
+    assert.equal(attempts, 2);
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
   });
 });
 
