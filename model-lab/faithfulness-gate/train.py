@@ -240,9 +240,7 @@ def main(argv: list[str] | None = None) -> int:
         per_device_train_batch_size=hyperparams.train_batch_size,
         per_device_eval_batch_size=hyperparams.eval_batch_size,
         learning_rate=hyperparams.learning_rate,
-        # transformers >=5.25 dropped ``warmup_ratio``; ``warmup_steps``
-        # accepts a float below 1 as a share of total steps.
-        warmup_steps=hyperparams.warmup_ratio,
+        warmup_ratio=hyperparams.warmup_ratio,
         weight_decay=hyperparams.weight_decay,
         label_smoothing_factor=hyperparams.label_smoothing,
         # transformers 5.x API: ``eval_strategy`` (``evaluation_strategy`` was
