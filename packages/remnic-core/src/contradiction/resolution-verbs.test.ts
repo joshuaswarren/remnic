@@ -68,12 +68,14 @@ test("a pair that already settled answers with the verb that settled it", async 
 test("a needs-more-context pair is still actionable", async () => {
   const dir = memoryDir();
   writePair(dir, "p-deferred", { memoryIds: ["m-1", "m-2"], resolution: "needs-more-context" });
-  // keep-a proceeds past the gate; the verb is valid for the kind, so the refusal must not fire
+  // keep-a is valid for the kind, so the verb refusal must not fire; "already resolved"
+  // must not fire either, or a future exemption in resolution.ts would pass silently
   const got = await executeResolution(dir, storage, "p-deferred", "keep-a");
-  assert.notEqual((got.message ?? "").includes("not valid for"), true);
+  assert.equal((got.message ?? "").includes("not valid for"), false);
+  assert.equal((got.message ?? "").includes("already resolved"), false);
 });
 
-test("a contradiction pair refuses a preference-drift verb and names its own", async () => {
+test("a preference-drift item refuses a contradiction verb and names its own", async () => {
   const dir = memoryDir();
   writePair(dir, "p-kind", { memoryIds: ["m-1", "m-2"], kind: "preference-drift" });
   const got = await executeResolution(dir, storage, "p-kind", "keep-a" as never);
@@ -81,10 +83,10 @@ test("a contradiction pair refuses a preference-drift verb and names its own", a
   assert.match(got.message ?? "", /not valid for a preference-drift item\. Valid: keep, supersede, archive/);
 });
 
-test("a preference-drift item refuses a contradiction verb and names its own", async () => {
+test("a contradiction pair refuses a preference-drift verb and names its own", async () => {
   const dir = memoryDir();
-  writePair(dir, "p-drift", { memoryIds: ["m-1", "witness"], kind: "preference-drift" });
-  const got = await executeResolution(dir, storage, "p-drift", "merge");
+  writePair(dir, "p-drift", { memoryIds: ["m-1", "witness"] }); // no kind: a contradiction item
+  const got = await executeResolution(dir, storage, "p-drift", "keep");
   assert.match(
     got.message ?? "",
     /not valid for a contradiction item\. Valid: keep-a, keep-b, merge, both-valid, needs-more-context/
