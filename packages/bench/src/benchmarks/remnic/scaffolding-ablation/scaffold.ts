@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { register } from "node:module";
 import os from "node:os";
@@ -23,7 +24,6 @@ type CodegraphRequest = Parameters<EngramAccessService["codegraphTool"]>[0];
 const recallResponse = z.object({ context: z.string() });
 const PROJECT = "scaffolding-ablation";
 const SESSION = "scaffolding-ablation";
-const TOKEN = "scaffolding-ablation";
 const TOP_K = 4;
 
 /**
@@ -85,7 +85,9 @@ export async function collectScaffolds(fixture: AblationFixture): Promise<Map<st
     codingKnowledge: { enabled: true, codegraphTools: true },
   }));
   const service = new EngramAccessService(orchestrator);
-  const server = new EngramAccessHttpServer({ service, port: 0, authToken: TOKEN, adminConsoleEnabled: false });
+  // Random per run: any local process can reach the listener, and this token grants full operator access.
+  const authToken = randomUUID();
+  const server = new EngramAccessHttpServer({ service, port: 0, authToken, adminConsoleEnabled: false });
 
   try {
     await writeRepository(repoRoot, fixture.files);
@@ -108,7 +110,7 @@ export async function collectScaffolds(fixture: AblationFixture): Promise<Map<st
     const recall = async (query: string): Promise<string> => {
       const response = await fetch(`http://127.0.0.1:${port}/engram/v1/recall`, {
         method: "POST",
-        headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${authToken}`, "content-type": "application/json" },
         body: JSON.stringify({ query, mode: "full", namespace: "default", topK: TOP_K, disclosure: "section" }),
         signal: AbortSignal.timeout(30_000),
       });
@@ -147,10 +149,13 @@ export async function collectScaffolds(fixture: AblationFixture): Promise<Map<st
     for (const task of fixture.tasks) scaffolds.set(task.id, await collect(task));
     return scaffolds;
   } finally {
-    await server.stop();
-    // Closes the graph database, which core keeps open for the life of the process.
-    await service.codegraphTool({ tool: "delete_project", project: PROJECT, confirm: true });
-    await orchestrator.destroy();
-    await rm(root, { recursive: true, force: true });
+    try {
+      await server.stop();
+      // Closes the graph database, which core keeps open for the life of the process.
+      await service.codegraphTool({ tool: "delete_project", project: PROJECT, confirm: true });
+      await orchestrator.destroy();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   }
 }

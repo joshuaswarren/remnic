@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { Orchestrator } from "@remnic/core";
 import { parseCliArgs } from "./args.js";
 import { ARMS } from "./arms.js";
 import type { AblationReport } from "./report.js";
+import { collectScaffolds } from "./scaffold.js";
 import { buildFixture } from "./tasks.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -76,7 +78,26 @@ test("a run that fails leaves no report file behind, and never touches an existi
   }
 });
 
-test("a reply that never ends costs one block, and the command still reports and exits", { timeout: 120_000 }, async () => {
+test("the temporary store is removed even when another cleanup step fails", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "remnic-ablation-cleanup-"));
+  const previous = process.env.TMPDIR;
+  const destroy = Orchestrator.prototype.destroy;
+  t.mock.method(Orchestrator.prototype, "destroy", async function (this: Orchestrator) {
+    await destroy.call(this);
+    throw new Error("destroy failed");
+  });
+  process.env.TMPDIR = dir;
+  try {
+    await assert.rejects(collectScaffolds(buildFixture(1, 1)), /destroy failed/);
+    assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith("remnic-ablation-")), []);
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a reply that never ends costs one block, and the command still reports and exits", { timeout: 120_000 }, async (t) => {
   let calls = 0;
   // A stand-in for a model endpoint. Its third reply starts and never ends.
   const server = createServer((request, response) => {
@@ -104,7 +125,8 @@ test("a reply that never ends costs one block, and the command still reports and
   try {
     let stdout = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
-    const [code] = await once(child, "close");
+    // With the signal, a test timeout ends the wait and reaches the cleanup below.
+    const [code] = await once(child, "close", { signal: t.signal });
     assert.equal(code, 1);
     // SAFETY: the CLI prints exactly one AblationReport, and the assertions below check the fields used.
     const report = JSON.parse(stdout.slice(stdout.indexOf("{"))) as AblationReport;
