@@ -213,16 +213,14 @@ import type {
   ProvenanceSource,
 } from "./types.js";
 import { confidenceTier, SPECULATIVE_TTL_DAYS } from "./types.js";
+import { listStaleEntitySynthesisNames } from "./storage/entity-synthesis-queue.js";
 import {
   collectStructuredSectionFacts,
-  compareEntityTimestamps,
   compileEntityFacts,
   ENTITY_TIMELINE_METADATA_MARKER,
   escapeEntityTimelineMetadataValue,
   escapeEntityTimelineText,
-  isEntitySynthesisStale,
   isEntitySynthesisTimelinePromotionBullet,
-  latestEntityTimelineTimestamp,
   normalizeEntitySectionFact,
   normalizeStructuredSectionFacts,
   normalizeStructuredSectionFactsWithOrigins,
@@ -6320,26 +6318,13 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
 
   async refreshEntitySynthesisQueue(): Promise<string[]> {
-    const entityNames = await this.listEntityNames();
-    const entityQueueEntries = await Promise.all(
-      entityNames.map(async (entityName) => {
+    const staleEntityNames = await listStaleEntitySynthesisNames(
+      await this.listEntityNames(),
+      async (entityName) => {
         const raw = await this.readEntity(entityName);
-        if (!raw) return null;
-        return {
-          entityName,
-          entity: parseEntityFile(raw, this.entitySchemas),
-        };
-      })
+        return raw ? parseEntityFile(raw, this.entitySchemas) : null;
+      },
     );
-    const staleEntityNames = entityQueueEntries
-      .filter((entry): entry is { entityName: string; entity: EntityFile } => entry !== null)
-      .filter(({ entity }) => isEntitySynthesisStale(entity))
-      .sort((left, right) => {
-        const leftTs = latestEntityTimelineTimestamp(left.entity) ?? "";
-        const rightTs = latestEntityTimelineTimestamp(right.entity) ?? "";
-        return compareEntityTimestamps(rightTs, leftTs);
-      })
-      .map(({ entityName }) => entityName);
 
     await mkdir(this.stateDir, { recursive: true });
     await this.writeStorageSecureFile(
