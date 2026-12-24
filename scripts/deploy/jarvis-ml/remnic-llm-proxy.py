@@ -91,31 +91,45 @@ BUSY_WAIT_S = 10.0      # a target that answers 429 without naming a wait is ski
 MIN_BUSY_WAIT_S = 1.0   # shortest skip, whatever wait the target names
 CHAT_TIMEOUT_S = 600.0  # total budget per chat request including busy waits (caller caps: 150 s fast / 600 s task; abort ends waits)
 TIMEOUT_STATUS = 504    # computed upstream timeout expired; the call is not retried
-MAX_POOL_INFLIGHT = int(os.environ.get("POOL_MAX_INFLIGHT", "2"))  # Studio chat requests in flight at once
-MAX_RECALL_POOL_INFLIGHT = int(os.environ.get("RECALL_MAX_POOL_INFLIGHT", "4"))
-def _env_float(name, default):
-    """One numeric knob from the environment; a value float() refuses falls back
-    to the default with a stderr note instead of a traceback at import: a typo
-    in one knob must not take the whole proxy down before it can serve /health."""
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return float(default)
+
+
+def _env_number(name, default, zero_ok=False):
+    """One numeric knob from the environment, of the type of its default.
+
+    A value the proxy cannot use falls back to the default with a stderr note
+    instead of a traceback at import: a typo in one knob must not take the whole
+    proxy down before it can serve /health. A float is a time or a rate, so nan
+    and numbers below zero are no use either, nor is zero unless `zero_ok`; inf
+    is taken, as no limit. A whole number below 1 is left alone: it is a default
+    for `slots`, and the pool check names it as the reason when a pool uses it.
+    """
+    raw = os.environ.get(name, "")
+    if not raw.strip():
+        return default
+    whole = isinstance(default, int)
     try:
-        return float(raw)
+        value = int(raw) if whole else float(raw)
     except ValueError:
-        print(f"WARN: {name}={raw!r} is not a number; using {default}", file=sys.stderr)
-        return float(default)
+        problem = "is not a whole number" if whole else "is not a number"
+    else:
+        if whole or value > 0 or (zero_ok and value == 0):  # nan is neither
+            return value
+        problem = "must be zero or more" if zero_ok else "must be more than zero"
+    print(f"WARN: {name}={raw!r} {problem}; using {default}", file=sys.stderr)
+    return default
 
 
-FAIL_COOLDOWN_S = _env_float("POOL_FAIL_COOLDOWN_S", "30")  # a failing target is skipped this long
-EMBED_TIMEOUT_S = _env_float("EMBED_TIMEOUT_S", "3")  # per-member embed attempt; timeout fails over
-EMBED_DEADLINE_S = _env_float("EMBED_DEADLINE_S", "30")  # total embed budget; under the daemon's ~60 s query budget
-EMBED_MEMBER_SLOTS = int(os.environ.get("EMBED_MEMBER_SLOTS", "8"))  # default concurrency per embed member
-PREFILL_TOK_S = _env_float("PREFILL_TOK_S", "129.0")   # prompt processing rate of the pool (default: Studio)
-DECODE_TOK_S = _env_float("DECODE_TOK_S", "19.9")     # generation rate of the pool (default: Studio; Spark under load measured about 2)
+MAX_POOL_INFLIGHT = _env_number("POOL_MAX_INFLIGHT", 2)  # Studio chat requests in flight at once
+MAX_RECALL_POOL_INFLIGHT = _env_number("RECALL_MAX_POOL_INFLIGHT", 4)
+FAIL_COOLDOWN_S = _env_number("POOL_FAIL_COOLDOWN_S", 30.0, zero_ok=True)  # a failing target is skipped this long
+EMBED_TIMEOUT_S = _env_number("EMBED_TIMEOUT_S", 3.0)  # per-member embed attempt; timeout fails over
+EMBED_DEADLINE_S = _env_number("EMBED_DEADLINE_S", 30.0)  # total embed budget; under the daemon's ~60 s query budget
+EMBED_MEMBER_SLOTS = _env_number("EMBED_MEMBER_SLOTS", 8)  # default concurrency per embed member
+PREFILL_TOK_S = _env_number("PREFILL_TOK_S", 129.0)   # prompt processing rate of the pool (default: Studio)
+DECODE_TOK_S = _env_number("DECODE_TOK_S", 19.9)     # generation rate of the pool (default: Studio; Spark under load measured about 2)
 TIMEOUT_MARGIN = 1.25   # multiplier on prefill + decode time
 TIMEOUT_FLOOR_S = 15.0  # seconds added on top (connect, queueing inside the engine)
-QUEUE_BUDGET_S = _env_float("QUEUE_BUDGET_S", "300")  # added to request_timeout_s (not a wall-clock queue cap; verified 322s wall under load)
+QUEUE_BUDGET_S = _env_number("QUEUE_BUDGET_S", 300.0, zero_ok=True)  # added to request_timeout_s (not a wall-clock queue cap; verified 322s wall under load)
 CHARS_PER_TOKEN = 3.0   # conservative: overestimates prompt tokens, lengthens the timeout
 DEFAULT_MAX_TOKENS = 4096
 _lock = threading.Lock()
