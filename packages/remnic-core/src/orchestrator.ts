@@ -1988,7 +1988,7 @@ export class Orchestrator {
   get fastLlmForRerank(): {
     chatCompletion: (
       messages: Array<{ role: string; content: string }>,
-      options?: { maxTokens?: number; temperature?: number; timeoutMs?: number; operation?: string; priority?: "recall-critical" | "background" },
+      options?: { maxTokens?: number; temperature?: number; timeoutMs?: number; operation?: string; priority?: "recall-critical" | "background"; signal?: AbortSignal },
     ) => Promise<{ content: string } | null>;
   } {
     if (this._fastGatewayLlm && this.config.modelSource === "gateway") {

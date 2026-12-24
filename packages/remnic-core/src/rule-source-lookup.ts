@@ -6,14 +6,13 @@
  * the rule view used to walk the whole store for those ids. On a store with
  * 150k files that took up to several seconds, and the recall waited.
  */
-import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { readMemoriesByPath } from "./category-memory-view.js";
 import { log } from "./logger.js";
 import type { StorageManager } from "./storage.js";
+import { probeUsualPaths } from "./storage/usual-memory-path.js";
 import type { MemoryFile } from "./types.js";
 import type { UnchangedReadStorage } from "./unchanged-memory-reads.js";
-import { categoryDirName } from "./utils/category-dir.js";
 
 type RuleSourceStorage = UnchangedReadStorage & Pick<StorageManager, "findExistingMemoryPaths">;
 
@@ -21,7 +20,6 @@ type RuleSourceStorage = UnchangedReadStorage & Pick<StorageManager, "findExisti
 export const ABSENT_SOURCE_RECHECK_MS = 10 * 60_000;
 const MAX_STORES = 64;
 const MAX_IDS_PER_STORE = 20_000;
-const PROBE_CONCURRENCY = 32;
 
 /** What the last walk found out about an id: its file, or null when it has none. No memory content is kept. */
 interface WalkResult {
@@ -40,35 +38,6 @@ export function clearRuleSourceLookups(): void {
 /** Resolves when no background recheck is running. For tests. */
 export async function ruleSourceRechecksSettled(): Promise<void> {
   await Promise.all(rechecks.values());
-}
-
-/**
- * The place where `writeMemory` puts this id: `<category dir>/<day>/<id>.md`.
- * Null when the id does not have that form. The id comes from a memory file, so
- * it must not lead out of the store: the pattern allows no path separator.
- */
-function usualRelativePath(id: string): string | null {
-  const match = /^([a-z_]{1,32})-(\d{13})-[0-9a-f-]{1,64}$/.exec(id);
-  if (!match?.[1] || !match[2]) return null;
-  const dir = categoryDirName(match[1]);
-  const day = new Date(Number(match[2])).toISOString().slice(0, 10);
-  return dir === "corrections" ? path.join(dir, `${id}.md`) : path.join(dir, day, `${id}.md`);
-}
-
-/** Files that are at their usual place. As in the walk, a path through a symlink does not count. */
-async function probeUsualPaths(memoryDir: string, ids: readonly string[]): Promise<Map<string, string>> {
-  const found = new Map<string, string>();
-  const root = await realpath(memoryDir).catch(() => null);
-  if (root === null) return found;
-  for (let start = 0; start < ids.length; start += PROBE_CONCURRENCY) {
-    await Promise.all(ids.slice(start, start + PROBE_CONCURRENCY).map(async (id) => {
-      const relative = usualRelativePath(id);
-      if (relative === null) return;
-      const real = await realpath(path.join(root, relative)).catch(() => null);
-      if (real === path.join(root, relative)) found.set(id, path.join(memoryDir, relative));
-    }));
-  }
-  return found;
 }
 
 /** Read each id's file into `sources` when the file really holds that id. */

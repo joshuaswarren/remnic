@@ -509,10 +509,12 @@ export class EntityStore {
       const mdFiles = entries.filter((e) => e.endsWith(".md"));
       const names: string[] = [];
       const batchSize = 100;
+      // Once per listing: built per batch, a 10,000-file directory copies its
+      // names 100 times over.
+      const snapshotIds = new Set(mdFiles.map((file) => file.slice(0, -3)));
       for (let i = 0; i < mdFiles.length; i += batchSize) {
-        // Journal table snapshot once per call (per-entry reads are quadratic).
+        // Journal table snapshot once per batch (per-entry reads are quadratic).
         const historicalIds = this.deps.currentHistoricalIds();
-        const snapshotIds = new Set(mdFiles.map((file) => file.slice(0, -3)));
         const journalComplete = this.deps.entityCanonicalMigrationComplete();
         const resolveCanonical = (entityId: string): string => {
           const canonical = resolveHistoricalEntityCanonicalId(entityId, historicalIds);

@@ -117,7 +117,10 @@ for (const leg of report.legs) {
   const load = Object.entries(leg.actorCycles)
     .map(([actor, cycles]) => `${actor}×${cycles}(${longest.get(actor) ?? 0}ms)`)
     .join(" ") || "-";
-  const failures = Object.entries(leg.actorFailures).map(([actor, count]) => `${actor} failed×${count}`).join(" ");
+  const reasons = new Map(Object.entries(leg.actorFailureReasons));
+  const failures = Object.entries(leg.actorFailures)
+    .map(([actor, count]) => `${actor} failed×${count} (${reasons.get(actor) ?? "no reason given"})`)
+    .join(" ");
   console.log(
     `${verdict.padEnd(5)} ${leg.name.padEnd(30)} ${cell(leg.samples, 5)} ${cell(leg.response.p50, 7)} ` +
       `${cell(leg.response.p95, 7)} ${cell(leg.response.p99, 7)} ${cell(leg.response.max, 7)} ` +

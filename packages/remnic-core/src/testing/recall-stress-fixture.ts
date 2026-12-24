@@ -230,6 +230,8 @@ export interface StressLegReport {
   /** The longest completed cycle per actor, in ms. */
   actorLongestMs: Partial<Record<StressActor, number>>;
   actorFailures: Partial<Record<StressActor, number>>;
+  /** The error message of each actor's first failed cycle in the leg. */
+  actorFailureReasons: Partial<Record<StressActor, string>>;
   /** Recalls whose window overlapped at least one actor cycle. */
   recallsUnderLoad: number;
   spikes: StressSpike[];
@@ -257,7 +259,7 @@ export interface RecallStressReport {
   legs: StressLegReport[];
 }
 
-interface SubjectMemory {
+export interface SubjectMemory {
   id: string;
   path: string;
 }
@@ -394,6 +396,30 @@ async function writeRule(orchestrator: Orchestrator, label: string): Promise<str
   return sourcePath;
 }
 
+/** Fill an empty store with subjects and rules, and build its projection as a scheduled rebuild leaves it. */
+export async function buildStressStore(
+  orchestrator: Orchestrator,
+  memoryDir: string,
+  corpusSize: number,
+  ruleCount: number,
+): Promise<{ subjects: SubjectMemory[]; setupMs: RecallStressReport["setupMs"] }> {
+  const seedStartMs = performance.now();
+  const subjects = await seedSubjects(orchestrator, corpusSize);
+  const sourcePaths: string[] = [];
+  for (let rule = 0; rule < ruleCount; rule += 1) sourcePaths.push(await writeRule(orchestrator, `seed${rule}`));
+  // One rule in twenty points at a source that is gone.
+  for (let rule = 0; rule < ruleCount; rule += 20) await rm(sourcePaths[rule] ?? "");
+  const seedMs = performance.now() - seedStartMs;
+
+  const projectionStartMs = performance.now();
+  await rebuildMemoryProjection({ memoryDir, storage: orchestrator.storage, dryRun: false });
+  const projectionMs = performance.now() - projectionStartMs;
+  // A few rule sources newer than the projection, as after any write since the last rebuild.
+  for (let rule = 0; rule < Math.min(UNPROJECTED_RULE_SOURCES, ruleCount); rule += 1) await writeRule(orchestrator, `late${rule}`);
+  bumpMemoryCorpusVersionForDir(memoryDir);
+  return { subjects, setupMs: { seed: Math.round(seedMs), projection: Math.round(projectionMs) } };
+}
+
 /** A loopback endpoint in place of the model API: nothing leaves the host, and calls are counted. */
 async function startModelStub(): Promise<{ url: string; calls: () => number; close: () => Promise<void> }> {
   let calls = 0;
@@ -420,7 +446,7 @@ async function startModelStub(): Promise<{ url: string; calls: () => number; clo
 }
 
 /** The second process: forked once, told per leg which actors to run. */
-class ForeignProcess {
+export class ForeignProcess {
   private stopped: (() => void) | undefined;
   private stopping: Promise<void> | undefined;
 
@@ -484,6 +510,7 @@ interface Harness {
   sched: ThreadSchedReader;
   events: ActorEvent[];
   failures: Map<StressActor, number>;
+  failureReasons: Map<StressActor, string>;
   nextSubject: () => number;
   /** Makes the next extraction run report an entity the store has not seen. */
   introduceEntity: () => void;
@@ -516,8 +543,11 @@ function startInProcessActor(
       try {
         await cycle(count);
         harness.events.push({ actor, startMs, endMs: performance.now() });
-      } catch {
+      } catch (error) {
         harness.failures.set(actor, (harness.failures.get(actor) ?? 0) + 1);
+        if (!harness.failureReasons.has(actor)) {
+          harness.failureReasons.set(actor, error instanceof Error ? error.message : String(error));
+        }
       }
       await sleep(pauseMs);
     }
@@ -637,6 +667,7 @@ async function runLeg(
   await recallOnce(harness, mode, performance.now());
   harness.events.length = 0;
   harness.failures.clear();
+  harness.failureReasons.clear();
   harness.legPlanMet = false;
 
   const stops = plan.actors.map((actor) => startActor(harness, actor, `${mode}-${scenario}`));
@@ -763,6 +794,7 @@ async function runLeg(
     actorCycles,
     actorLongestMs,
     actorFailures: Object.fromEntries(harness.failures),
+    actorFailureReasons: Object.fromEntries(harness.failureReasons),
     recallsUnderLoad: samples.filter((sample) => overlapping(sample).length > 0).length,
     spikes,
     spikeCauses,
@@ -860,20 +892,7 @@ export async function runRecallStressFixture(options: RecallStressOptions = {}):
     Object.assign(live, { extraction });
     for (let round = 0; round < KNOWN_ENTITIES.length; round += 1) await extractOnce(live, "stress-setup", round);
 
-    const seedStartMs = performance.now();
-    const subjects = await seedSubjects(live, corpusSize);
-    const sourcePaths: string[] = [];
-    for (let rule = 0; rule < ruleCount; rule += 1) sourcePaths.push(await writeRule(live, `seed${rule}`));
-    // One rule in twenty points at a source that is gone.
-    for (let rule = 0; rule < ruleCount; rule += 20) await rm(sourcePaths[rule] ?? "");
-    const seedMs = performance.now() - seedStartMs;
-
-    const projectionStartMs = performance.now();
-    await rebuildMemoryProjection({ memoryDir, storage: live.storage, dryRun: false });
-    const projectionMs = performance.now() - projectionStartMs;
-    // A few rule sources newer than the projection, as after any write since the last rebuild.
-    for (let rule = 0; rule < Math.min(UNPROJECTED_RULE_SOURCES, ruleCount); rule += 1) await writeRule(live, `late${rule}`);
-    bumpMemoryCorpusVersionForDir(memoryDir);
+    const { subjects, setupMs } = await buildStressStore(live, memoryDir, corpusSize, ruleCount);
 
     const projection = openBetterSqlite3(getMemoryProjectionPath(memoryDir), { readonly: true, fileMustExist: true });
     let journalMode: string;
@@ -885,10 +904,12 @@ export async function runRecallStressFixture(options: RecallStressOptions = {}):
 
     const events: ActorEvent[] = [];
     const failures = new Map<StressActor, number>();
+    const failureReasons = new Map<StressActor, string>();
     foreign = await ForeignProcess.start((message) => {
       const actor: StressActor = message.actor === "store_writer" ? "foreign_writer" : "projection_writer";
       if (message.failed !== undefined) {
         failures.set(actor, (failures.get(actor) ?? 0) + 1);
+        if (!failureReasons.has(actor)) failureReasons.set(actor, message.failed);
         return;
       }
       // The child reports wall-clock times; this process measures from its own time origin.
@@ -909,6 +930,7 @@ export async function runRecallStressFixture(options: RecallStressOptions = {}):
       sched,
       events,
       failures,
+      failureReasons,
       nextSubject: () => subjectCursor++,
       introduceEntity: () => {
         introduceEntity = true;
@@ -979,7 +1001,7 @@ export async function runRecallStressFixture(options: RecallStressOptions = {}):
       journalMode,
       threadAccounting: sched.available,
       host: { platform: process.platform, cpus: os.availableParallelism(), loadAverage: os.loadavg().map(round1) },
-      setupMs: { seed: Math.round(seedMs), projection: Math.round(projectionMs) },
+      setupMs,
       firstRecallMs,
       modelCalls: model.calls(),
       legs,

@@ -3,8 +3,9 @@ import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { CAPSULE_SCHEMA_VERSION, EXPORT_FORMAT } from "./constants.js";
 import {
+  decodeUtf8Strict,
   listFilesRecursive,
-  sha256File,
+  sha256Bytes,
   toPosixRelPath,
   writeJsonFile,
 } from "./fs-utils.js";
@@ -20,6 +21,7 @@ import {
 } from "./types.js";
 import { encryptCapsuleFile } from "./capsule-crypto.js";
 import { computeTransferOutputRel, DEFAULT_TRANSFER_EXCLUDE_DIRS } from "./exclusions.js";
+import { isNodeLocalStatePath } from "./node-local-state.js";
 
 /**
  * Default subdirectory excludes applied to every capsule export. These match
@@ -204,10 +206,22 @@ export async function exportCapsule(
       if (st.mtimeMs < sinceMs) continue;
     }
 
-    const content = await readFile(abs, "utf-8");
+    // One read feeds both the record and its checksum, so the manifest always
+    // describes the content the archive carries. A record is a JSON string, so
+    // bytes that are not UTF-8 cannot be carried: decoding them loosely would
+    // write an archive whose checksums never match, and import would reject
+    // the whole capsule. Refuse here, before anything is written.
+    const raw = await readFile(abs);
+    const content = decodeUtf8Strict(raw);
+    if (content === null) {
+      throw new Error(
+        `exportCapsule: cannot export '${relPosix}': it is not UTF-8 text, and a capsule ` +
+          "carries text records only. Use 'includeKinds' to export just the directories " +
+          "that hold memory records (for example facts, entities, corrections).",
+      );
+    }
     records.push({ path: relPosix, content });
-    const { sha256, bytes } = await sha256File(abs);
-    manifestFiles.push({ path: relPosix, sha256, bytes });
+    manifestFiles.push({ path: relPosix, ...sha256Bytes(raw) });
   }
 
   records.sort((a, b) => a.path.localeCompare(b.path));
@@ -445,6 +459,10 @@ function shouldInclude(
 ): boolean {
   const parts = relPosix.split("/");
   if (parts.some((p) => DEFAULT_EXCLUDE_DIRS.has(p))) return false;
+
+  // Runtime state that belongs to one node (live SQLite indexes, locks,
+  // staging directories, version sentinels) never leaves it.
+  if (isNodeLocalStatePath(relPosix)) return false;
 
   // Exclude the output directory subtree. Without this, re-running against
   // the same root packages prior `.capsule.json.gz` archives and sidecar

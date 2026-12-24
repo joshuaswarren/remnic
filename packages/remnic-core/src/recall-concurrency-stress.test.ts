@@ -167,7 +167,11 @@ test("recalls never fail, and every leg ran its load while recalls were in fligh
   for (const leg of rep.legs) {
     assert.ok(leg.samples >= SAMPLES_PER_LEG * leg.readers, `${leg.name} issued its planned recalls`);
     assert.equal(leg.errors, 0, `${leg.name}: a recall threw`);
-    assert.deepEqual(leg.actorFailures, {}, `${leg.name}: an actor cycle failed`);
+    assert.deepEqual(
+      leg.actorFailures,
+      {},
+      `${leg.name}: an actor cycle failed: ${JSON.stringify(leg.actorFailureReasons)}`,
+    );
   }
 
   const expectedActors = {

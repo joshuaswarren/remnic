@@ -46,6 +46,57 @@ test("a window walk holds the head of the full order for nested, mixed-case and 
   });
 });
 
+test("a window walk holds the newest memories of all categories together", async () => {
+  await withStore(async (baseDir) => {
+    const correctionsDir = path.join(baseDir, "corrections");
+    const roots = ["corrections", "decisions", "facts", "rules"];
+    const startDirs = roots.map((dir) => path.join(baseDir, dir));
+    let next = 0;
+    const file = async (...parts: string[]) => {
+      const target = path.join(baseDir, ...parts);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, "", "utf-8");
+    };
+    for (let day = 1; day <= 6; day += 1) {
+      for (let i = 0; i < 12; i += 1) {
+        next += 1;
+        // Any order of categories within a day, and some days without some categories.
+        const dir = roots[(next * 7 + day) % roots.length] ?? "facts";
+        const name = `${i % 3 ? "fact" : "rule"}-${1_798_000_000_000 + ((next * 37) % 101)}-${next}.md`;
+        await file(dir, `2026-12-0${day}`, ...(i % 5 ? [] : ["deep"]), name);
+      }
+    }
+    for (const dir of roots) for (const name of ["x.md", "rule-1798999999999-z.md"]) await file(dir, name);
+    await file("facts", "imported", "2026-12-09", "fact-1798999999999-y.md");
+
+    const full = orderWindowPaths(await collectContainedMarkdownPaths({ baseDir, startDirs }), correctionsDir);
+    assert.equal(full.length, 72 + 8 + 1);
+    for (let limit = 1; limit <= full.length + 1; limit += 1) {
+      const walked = await collectContainedMarkdownPaths({ baseDir, startDirs, window: { correctionsDir, limit } });
+      assert.deepEqual(orderWindowPaths(walked, correctionsDir, limit).slice(0, limit), full.slice(0, limit), `limit ${limit}`);
+    }
+  });
+});
+
+test("many older rules do not push the newest facts out of a bounded window", async () => {
+  await withStore(async (baseDir) => {
+    const memory = async (category: string, dir: string, day: string, createdMs: number) => {
+      const id = `${category}-${createdMs}-a`;
+      const created = new Date(createdMs).toISOString();
+      await mkdir(path.join(baseDir, dir, day), { recursive: true });
+      const body = `---\nid: ${id}\ncategory: ${category}\ncreated: ${created}\n---\n\n${id}\n`;
+      await writeFile(path.join(baseDir, dir, day, `${id}.md`), body, "utf-8");
+      return id;
+    };
+    for (let i = 0; i < 60; i += 1) await memory("rule", "rules", "2026-12-23", 1_798_000_000_000 + i);
+    const newest = [await memory("fact", "facts", "2026-12-24", 1_798_080_000_000), await memory("fact", "facts", "2026-12-23", 1_798_000_000_100)];
+
+    const { memories } = await new StorageManager(baseDir).readMemoriesWindow({ maxMemories: 48 });
+    assert.equal(memories.length, 48);
+    assert.deepEqual(memories.slice(0, 2).map(({ frontmatter }) => frontmatter.id), newest);
+  });
+});
+
 test("a window walk opens the newest directories only, and a strict scan opens all of them", async () => {
   await withStore(async (baseDir) => {
     const startDirs = ["facts", "corrections"].map((dir) => path.join(baseDir, dir));

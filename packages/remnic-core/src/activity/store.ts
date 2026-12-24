@@ -352,7 +352,11 @@ export class ActivityStore {
    */
   snapshotCaptureExtent(): { firstUtc: string; lastUtc: string } | null {
     const row = this.db
-      .prepare("SELECT MIN(captured_at_utc) AS first, MAX(captured_at_utc) AS last FROM activity_snapshots")
+      // SQLite seeks an index for a lone MIN or MAX, but scans all of it when one SELECT asks for both.
+      .prepare(
+        `SELECT (SELECT MIN(captured_at_utc) FROM activity_snapshots) AS first,
+                (SELECT MAX(captured_at_utc) FROM activity_snapshots) AS last`,
+      )
       .get();
     if (!isRecord(row) || typeof row.first !== "string" || typeof row.last !== "string") {
       return null;

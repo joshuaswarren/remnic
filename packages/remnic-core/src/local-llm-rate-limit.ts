@@ -78,10 +78,27 @@ export function resolveRateLimitSettings(config: {
  */
 const POOL_MISSING_PATTERN = /pool missing or disabled/i;
 
+/** oMLX's memory guard refuses a prompt with a 400: "prefill memory guard rejected this prompt". */
+const MEMORY_GUARD_PATTERN = /memory guard rejected/i;
+const MEMORY_GUARD_SIZES = /KV\+SDPA (\d+(?:\.\d+)?) GB\) but the prefill limit is (\d+(?:\.\d+)?) GB/i;
+
+/**
+ * True when a 400 says the server lacks free memory for the prompt right now.
+ * The guard adds the prompt's need to the memory in use, so the same prompt
+ * passes once other requests finish. False when the need alone reaches the
+ * limit: that prompt never fits, however long the caller waits.
+ */
+export function isMemoryGuardRefusal(status: number, bodyText: string): boolean {
+  if (status !== 400 || !MEMORY_GUARD_PATTERN.test(bodyText)) return false;
+  const sizes = MEMORY_GUARD_SIZES.exec(bodyText);
+  return sizes === null || Number(sizes[1]) < Number(sizes[2]);
+}
+
 /**
  * True for responses that mean "the endpoint is saturated, slow down":
- * 408/429/503, or a 5xx whose body carries LiteLLM's cooldown wording.
- * 400s are never rate limits (context-window errors mention fallbacks).
+ * 408/429/503, a 5xx whose body carries LiteLLM's cooldown wording, or a
+ * memory guard's 400. No other 400 is a rate limit (context-window errors
+ * mention fallbacks).
  */
 /** Proxy 503 with a pool-config error code is terminal; do not enter rate-limit retries. */
 const TERMINAL_PROXY_POOL_CODES: ReadonlySet<string> = new Set([
@@ -121,7 +138,7 @@ export function isRateLimitedResponse(status: number, bodyText: string): boolean
   // Pool-side refusals carry "pool missing or disabled" as text: a config
   // failure, not endpoint saturation. Substring check, no regex.
   if (bodyText.toLowerCase().includes("pool missing or disabled")) return false;
-  if (RATE_LIMIT_STATUSES.has(status)) return true;
+  if (RATE_LIMIT_STATUSES.has(status) || isMemoryGuardRefusal(status, bodyText)) return true;
   return status >= 500 && RATE_LIMIT_BODY_PATTERN.test(bodyText);
 }
 
@@ -400,6 +417,9 @@ export class LocalLlmRateLimitSession {
   readonly settings: LocalLlmRateLimitSettings;
 
   /**
+   * @param highPriority a recall waits for this call. It never waits for a
+   * full server: it skips the request while a backoff runs and does not retry a
+   * rate-limit response, because the recall can go on without the answer.
    * @param waitBudgetMs the caller's per-attempt time budget. Waiting for the
    * endpoint backoff or a concurrency slot never exceeds it, and a backoff
    * longer than it skips the request instead (fail open to the caller).
@@ -425,7 +445,7 @@ export class LocalLlmRateLimitSession {
     for (;;) {
       const remainingMs = endpointBackoffRemainingMs(this.endpoint);
       if (remainingMs > 0) {
-        if (remainingMs > Math.min(this.settings.backoffMaxMs, deadlineMs - Date.now())) {
+        if (this.highPriority || remainingMs > Math.min(this.settings.backoffMaxMs, deadlineMs - Date.now())) {
           return { kind: "skip", reason: "backoff", remainingMs };
         }
         if (!(await waitWithSignal(remainingMs, signal))) return { kind: "aborted" };
@@ -458,7 +478,7 @@ export class LocalLlmRateLimitSession {
     const hintMs = serverRetryHintMs(retryAfterHeader, bodyText);
     const delayMs = computeRateLimitDelayMs(consecutive, this.settings, hintMs);
     extendEndpointBackoff(this.endpoint, delayMs);
-    if (this.retries >= this.settings.retryCount || delayMs > Math.min(this.settings.backoffMaxMs, this.waitBudgetMs)) {
+    if (this.highPriority || this.retries >= this.settings.retryCount || delayMs > Math.min(this.settings.backoffMaxMs, this.waitBudgetMs)) {
       return { kind: "give-up", delayMs, retries: this.retries };
     }
     this.retries += 1;

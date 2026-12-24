@@ -13,6 +13,7 @@ import {
 } from "./capabilities.js";
 import type { Orchestrator } from "./orchestrator.js";
 import { EngramAccessInputError } from "./access-service.js";
+import { CONTINUITY_LOOP_CADENCES, CONTINUITY_LOOP_STATUSES } from "./identity-continuity.js";
 import { runStandingWatchdogScan, upsertStandingWatchdogRuleForStorage } from "./watchdog.js";
 import type { WatchdogRuleUpsertInput, WatchdogRuleUpsertResult, WatchdogScanResult } from "./types-watchdog.js";
 
@@ -24,6 +25,22 @@ export interface AccessIdentityContinuitySurfaceDeps {
     sessionKey: string | undefined,
     authenticatedPrincipal?: string
   ): string;
+}
+
+/** A caller-supplied review time must parse; a bad one is refused, not replaced with "now". */
+function optionalIsoTimestamp(value: string | undefined, field: string): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  if (!Number.isFinite(Date.parse(trimmed))) {
+    throw new EngramAccessInputError(`${field} must be an ISO 8601 timestamp`);
+  }
+  return trimmed;
+}
+
+function assertOneOf(value: string | undefined, allowed: readonly string[], field: string): void {
+  if (value === undefined || !allowed.includes(value)) {
+    throw new EngramAccessInputError(`${field} must be one of: ${allowed.join(", ")}`);
+  }
 }
 
 export class AccessIdentityContinuitySurface {
@@ -150,15 +167,26 @@ export class AccessIdentityContinuitySurface {
     if (!resolveIdentityContinuityCapabilities(this.deps.orchestrator.config).identityContinuity) {
       return { enabled: false, reason: "Identity continuity is disabled." };
     }
+    // Refuse a bad request by name. Storage rejects the same inputs with one
+    // generic error, which the transports report as an internal failure.
+    const id = request.id?.trim();
+    if (!id) throw new EngramAccessInputError("id is required");
+    const purpose = request.purpose?.trim();
+    if (!purpose) throw new EngramAccessInputError("purpose is required");
+    const killCondition = request.killCondition?.trim();
+    if (!killCondition) throw new EngramAccessInputError("killCondition is required");
+    assertOneOf(request.cadence, CONTINUITY_LOOP_CADENCES, "cadence");
+    assertOneOf(request.status, CONTINUITY_LOOP_STATUSES, "status");
+    const lastReviewed = optionalIsoTimestamp(request.lastReviewed, "lastReviewed");
     const resolvedNs = this.deps.writableNamespaceFor(request.namespace, undefined, request.principal);
     const storage = await this.deps.orchestrator.getStorage(resolvedNs);
     const loop = await storage.upsertIdentityImprovementLoop({
-      id: request.id?.trim() || "",
+      id,
       cadence: request.cadence,
-      purpose: request.purpose?.trim() || "",
+      purpose,
       status: request.status,
-      killCondition: request.killCondition?.trim() || "",
-      lastReviewed: request.lastReviewed?.trim() || undefined,
+      killCondition,
+      lastReviewed,
       notes: request.notes?.trim() || undefined,
     });
     return { saved: true, loop };
@@ -177,12 +205,14 @@ export class AccessIdentityContinuitySurface {
     }
     const id = request.id?.trim();
     if (!id) throw new EngramAccessInputError("id is required");
+    if (request.status !== undefined) assertOneOf(request.status, CONTINUITY_LOOP_STATUSES, "status");
+    const reviewedAt = optionalIsoTimestamp(request.reviewedAt, "reviewedAt");
     const resolvedNs = this.deps.writableNamespaceFor(request.namespace, undefined, request.principal);
     const storage = await this.deps.orchestrator.getStorage(resolvedNs);
     const reviewed = await storage.reviewIdentityImprovementLoop(id, {
       status: request.status,
       notes: request.notes?.trim() || undefined,
-      reviewedAt: request.reviewedAt?.trim() || undefined,
+      reviewedAt,
     });
     if (!reviewed) return { reviewed: false, reason: `Continuity loop not found: ${id}` };
     return { reviewed: true, loop: reviewed };

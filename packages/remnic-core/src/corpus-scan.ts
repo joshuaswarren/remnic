@@ -159,23 +159,16 @@ export async function collectContainedMarkdownPaths(options: CorpusScanWalkOptio
 
   // A strict census has to see every directory, so it never takes the short walk.
   if (window && !propagateReadErrors && startDirs.includes(window.correctionsDir) && !pathOrderIgnoresSeparators) {
+    const storeDir = path.dirname(window.correctionsDir);
     const others = startDirs.filter((dir) => dir !== window.correctionsDir);
-    for (const subdirs of [[window.correctionsDir], others]) {
-      const newest = await collectNewestPaths({ files: [], subdirs }, window.limit, readContainedDir);
-      for (const file of newest) filePaths.push(file);
+    for (const dirs of [[window.correctionsDir], others]) {
+      const candidates: string[] = [];
+      for (const dir of dirs) await collectNewestInCategory(dir, storeDir, window.limit, readContainedDir, candidates);
+      for (const file of newestMemories(candidates, storeDir, window.limit)) filePaths.push(file);
     }
   } else {
-    const collectPaths = async (dir: string): Promise<void> => {
-      const { files, subdirs } = await readContainedDir(dir);
-      for (const file of files) filePaths.push(file);
-      // Recurse into real subdirectories regardless of any single poisoned entry
-      // above, so valid nested in-store memories are never dropped.
-      for (const subdir of subdirs) {
-        await collectPaths(subdir);
-      }
-    };
     for (const dir of startDirs) {
-      await collectPaths(dir);
+      await collectAllPaths(dir, readContainedDir, filePaths);
     }
   }
   // A signal that fired during the last directory read would otherwise return a
@@ -190,6 +183,92 @@ interface ContainedDir {
   subdirs: string[];
 }
 
+type ReadDir = (dir: string) => Promise<ContainedDir>;
+
+async function collectAllPaths(dir: string, readDir: ReadDir, into: string[]): Promise<void> {
+  const { files, subdirs } = await readDir(dir);
+  for (const file of files) into.push(file);
+  // Recurse into real subdirectories regardless of any single poisoned entry
+  // above, so valid nested in-store memories are never dropped.
+  for (const subdir of subdirs) {
+    await collectAllPaths(subdir, readDir, into);
+  }
+}
+
+const DAY_DIR = /^\d{4}-\d{2}-\d{2}$/;
+/** The start of a memory's file name: its category, then its creation time in ms. */
+const CREATED_IN_NAME = /^[a-z_]+-(\d{13})-/;
+
+/** What orders a memory file by age: `<store>/<category dir>/<day>/<category>-<ms>-<random>.md`. */
+interface DatedPath {
+  path: string;
+  /** Empty for a file that is not in a day directory. Such files count as the oldest. */
+  day: string;
+  createdMs: number;
+}
+
+function datePath(filePath: string, storeDir: string): DatedPath {
+  const dayStart = filePath.indexOf(path.sep, storeDir.length + 1) + 1;
+  const day = filePath.slice(dayStart, filePath.indexOf(path.sep, dayStart));
+  if (dayStart === 0 || !DAY_DIR.test(day)) return { path: filePath, day: "", createdMs: 0 };
+  const created = CREATED_IN_NAME.exec(path.basename(filePath));
+  return { path: filePath, day, createdMs: created ? Number(created[1]) : 0 };
+}
+
+/**
+ * Newest day first, then newest creation time. The category must not decide: `rules/` sorts after
+ * `facts/`, so in path order every rule counts as newer than every fact (#4063).
+ */
+function newestFirst(left: DatedPath, right: DatedPath): number {
+  if (left.day !== right.day) return left.day > right.day ? -1 : 1;
+  return right.createdMs - left.createdMs || right.path.localeCompare(left.path);
+}
+
+/**
+ * The newest `limit` of these memory files, newest first. Sorting every path of a 150k-file store
+ * blocks the event loop for about half a second when the directory listing is unordered.
+ */
+export function newestMemories(
+  filePaths: readonly string[],
+  storeDir: string,
+  limit = Number.POSITIVE_INFINITY,
+): string[] {
+  let kept: DatedPath[] = [];
+  let last: DatedPath | undefined;
+  for (const filePath of filePaths) {
+    const memory = datePath(filePath, storeDir);
+    if (last !== undefined && newestFirst(memory, last) > 0) continue;
+    kept.push(memory);
+    if (kept.length >= limit * 2) {
+      kept = kept.sort(newestFirst).slice(0, limit);
+      last = kept[limit - 1];
+    }
+  }
+  return kept.sort(newestFirst).slice(0, limit).map((memory) => memory.path);
+}
+
+/** Every file of one category that can be among its newest `limit`. Opens day directories only until there are enough. */
+async function collectNewestInCategory(
+  categoryDir: string,
+  storeDir: string,
+  limit: number,
+  readDir: ReadDir,
+  into: string[],
+): Promise<void> {
+  const { files, subdirs } = await readDir(categoryDir);
+  const isDay = (dir: string) => DAY_DIR.test(path.basename(dir));
+  const found: string[] = [];
+  for (const day of subdirs.filter(isDay).sort().reverse()) {
+    if (found.length >= limit) break;
+    await collectAllPaths(day, readDir, found);
+  }
+  if (found.length < limit) {
+    const undated = { files, subdirs: subdirs.filter((dir) => !isDay(dir)) };
+    for (const file of await collectNewestPaths(undated, limit - found.length, readDir)) found.push(file);
+  }
+  for (const file of newestMemories(found, storeDir, limit)) into.push(file);
+}
+
 const letterOrder = new Intl.Collator(undefined, { sensitivity: "base" });
 
 /**
@@ -200,7 +279,7 @@ const pathOrderIgnoresSeparators = letterOrder.resolvedOptions().ignorePunctuati
 
 /**
  * The first `limit` paths under `root` in descending `localeCompare` order,
- * opening only the directories that can hold them.
+ * opening only the directories that can hold them. For files without a day directory.
  *
  * `localeCompare` settles two strings at their first differing letter. So when
  * two entries differ by more than case or accents, everything below one sorts
@@ -211,7 +290,7 @@ const pathOrderIgnoresSeparators = letterOrder.resolvedOptions().ignorePunctuati
 async function collectNewestPaths(
   root: ContainedDir,
   limit: number,
-  readDir: (dir: string) => Promise<ContainedDir>,
+  readDir: ReadDir,
 ): Promise<string[]> {
   const entries = [
     ...root.files.map((file) => ({ key: file, dir: undefined })),

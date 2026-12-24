@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
@@ -14,7 +14,8 @@ import type { RecallInternalDeps } from "./recall-internal-deps.js";
 import { recordCausalTrajectory } from "../causal-trajectory.js";
 import type { CompoundingEngine } from "../compounding/engine.js";
 import { parseConfig } from "../config.js";
-import { createRecallSectionMetricRecorder, type RecallSectionMetric } from "../recall-qos.js";
+import { asRunningRecall } from "../recall-priority.js";
+import { createRecallSectionMetricRecorder, type RecallSectionMetric, yieldToEventLoop } from "../recall-qos.js";
 import { StorageManager } from "../storage.js";
 import type { MemoryFile, PluginConfig, RecallSectionConfig } from "../types.js";
 
@@ -198,6 +199,102 @@ test("a deletion that lands during the rebuild read is reflected in the answer a
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
   assert.equal(store.reads, 2, "one background rebuild, then the cached answer is current");
+});
+
+/** Every look at the clock takes 1 ms, so a slice holds as many memories on a busy host as on an idle one. */
+function tickingClock(t: TestContext): void {
+  let nowMs = 0;
+  t.mock.method(performance, "now", () => (nowMs += 1));
+}
+
+/** Memories that count how often their text is read, in total and at most within one event-loop turn. */
+function countedCorpus(size: number, text: (index: number) => string) {
+  const reads = { total: 0, inTurn: 0, mostInTurn: 0 };
+  const corpus = Array.from({ length: size }, (_, index) => {
+    const entry = memory(text(index));
+    const { content } = entry;
+    return Object.defineProperty(entry, "content", {
+      get() {
+        if (reads.inTurn === 0) setImmediate(() => { reads.inTurn = 0; });
+        reads.total += 1;
+        reads.inTurn += 1;
+        reads.mostInTurn = Math.max(reads.mostInTurn, reads.inTurn);
+        return content;
+      },
+    });
+  });
+  return { corpus, reads };
+}
+
+async function turns(count: number): Promise<void> {
+  for (let turn = 0; turn < count; turn += 1) await yieldToEventLoop();
+}
+
+const plainFact = (index: number) => `Build ${index} finished in the usual time.`;
+
+test("a corpus scan lets other work in after a few memories, however large the store is", async (t) => {
+  tickingClock(t);
+  for (const size of [200, 2_000]) {
+    const { corpus, reads } = countedCorpus(size, plainFact);
+    assert.deepEqual(await readConsolidatedPreferences([fakeStore(`/prefs-sliced-${size}`, corpus)], {}, Date.now()), []);
+    assert.ok(reads.total >= size, "every memory was read");
+    assert.ok(reads.mostInTurn <= 20, `${reads.mostInTurn} reads in one turn of a store of ${size}`);
+  }
+});
+
+test("a warmup scan stands still while a recall runs that does not need it", async (t) => {
+  tickingClock(t);
+  const { corpus, reads } = countedCorpus(500, plainFact);
+  const answer = Promise.withResolvers<void>();
+  const recall = asRunningRecall(() => answer.promise);
+  const warmup = readConsolidatedPreferences([fakeStore("/prefs-gives-way", corpus)], {}, Date.now(), "warmup");
+  await turns(5);
+  const before = reads.total;
+  await turns(100);
+  assert.equal(reads.total, before, "the scan went on during the recall");
+  assert.ok(before <= 20, `${before} reads before the scan gave way`);
+  answer.resolve();
+  await recall;
+  await warmup;
+  assert.ok(reads.total >= 500);
+});
+
+test("a recall that needs a warmup scan is not held up by it standing still", async (t) => {
+  tickingClock(t);
+  // Standing still ends by a timer or with the recall. No timer fires here, so waiting for each other would hang.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { corpus } = countedCorpus(500, (index) => (index === 400 ? "The user likes React for dashboards." : plainFact(index)));
+  const store = fakeStore("/prefs-joined", corpus);
+  const other = Promise.withResolvers<void>();
+  const otherRecall = asRunningRecall(() => other.promise);
+  const warmup = readConsolidatedPreferences([store], {}, Date.now(), "warmup");
+  await turns(20);
+  let answered: string[] | undefined;
+  const recall = asRunningRecall(async () => {
+    answered = statements(await readConsolidatedPreferences([store], {}, Date.now()));
+  });
+  await turns(1_000);
+  assert.equal(answered?.length, 1, "the recall got its preferences while both recalls were running");
+  assert.equal(store.reads, 1, "it joined the warmup scan");
+  other.resolve();
+  await Promise.all([otherRecall, recall, warmup]);
+});
+
+test("a write during a paused scan makes it neither skip a memory nor keep a deleted one", async (t) => {
+  tickingClock(t);
+  const kept = memory("The user likes React for dashboards.");
+  const deleted = memory("The user likes Vim for quick edits.");
+  const corpus = Array.from({ length: 200 }, (_, index) => memory(plainFact(index)));
+  corpus[40] = kept;
+  corpus[41] = deleted;
+  const store = fakeStore("/prefs-write-while-paused", corpus);
+  const scan = readConsolidatedPreferences([store], {}, Date.now());
+  await turns(3);
+  // The cache changes its list in place, so everything behind the removed memories moves up.
+  corpus.splice(41, 1);
+  corpus.splice(0, 40);
+  store.statusVersion += 1;
+  assert.deepEqual((await scan).flatMap((preference) => preference.sourceIds), [kept.frontmatter.id]);
 });
 
 test("a different secure-store key identity never receives another key's preferences", async () => {
