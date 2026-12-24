@@ -38,10 +38,10 @@ export function buildJaccardCandidateIndex(
   minJaccard: number,
   options: JaccardCandidateIndexOptions = {},
 ): JaccardCandidateIndex {
-  if (!(minJaccard > 0) || minJaccard > 1) {
-    throw new RangeError(
-      `minJaccard must be above 0 and at most 1 (got ${String(minJaccard)}); every pair reaches a floor of 0`,
-    );
+  // A floor above 1 is reached by no pair, and lists none. A floor of 0 is
+  // reached by every pair, which this index cannot list.
+  if (!(minJaccard > 0)) {
+    throw new RangeError(`minJaccard must be above 0 (got ${String(minJaccard)}); every pair reaches a floor of 0`);
   }
 
   const frequency = new Map<string, number>();

@@ -103,7 +103,13 @@ test("sets are only paired inside their partition", () => {
 });
 
 test("a floor that cannot prune is refused", () => {
-  for (const minJaccard of [0, -0.1, 1.01, Number.NaN]) {
+  for (const minJaccard of [0, -0.1, Number.NaN]) {
     assert.throws(() => buildJaccardCandidateIndex([new Set(["a"])], minJaccard), RangeError);
   }
+});
+
+test("a floor above 1 lists no pair, since none can reach it", () => {
+  const index = buildJaccardCandidateIndex([new Set(["a", "b"]), new Set(["a", "b"])], 1.5);
+  assert.deepEqual(index.after(0), []);
+  assert.deepEqual(index.before(1), []);
 });
