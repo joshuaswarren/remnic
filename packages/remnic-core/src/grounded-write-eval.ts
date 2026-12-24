@@ -26,11 +26,12 @@
 import { z } from "zod";
 
 import {
-  groundedWriteToMemoryWriteInput,
-  parseGroundedWriteResponse,
-  validateGroundedWriteFields,
   type GroundedWrite,
   type JsonValue,
+  groundedWriteToMemoryWriteInput,
+  parseGroundedWriteResponse,
+  quoteCarriesEvidence,
+  validateGroundedWriteFields,
 } from "./grounded-write-contract.js";
 import type { MemoryWriteInput } from "./write-envelope.js";
 
@@ -150,6 +151,9 @@ export interface CandidateEvalResult {
   readonly abstained: number;
   /** Responses that were not parseable contract JSON. */
   readonly invalidResponses: number;
+  /** Judge calls that threw or returned a score outside [0, 1] — the write
+   * counts as accepted but unjudged; the run continues with partials. */
+  readonly judgeErrors: number;
   readonly labeledCases: number;
 }
 
@@ -176,7 +180,7 @@ async function evaluateCandidate(
   cases: readonly WriteEvalCase[],
   judge: CrossFamilyJudge,
   downstream: DownstreamAdapter,
-  now: () => number,
+  now: () => number
 ): Promise<CandidateEvalResult> {
   let schemaOk = 0;
   let quoteOk = 0;
@@ -188,6 +192,7 @@ async function evaluateCandidate(
   let labeledCorrect = 0;
   let qualitySum = 0;
   let judged = 0;
+  let judgeErrors = 0;
   let latencySum = 0;
 
   for (const evalCase of cases) {
@@ -203,9 +208,10 @@ async function evaluateCandidate(
     }
     latencySum += now() - start;
 
-    const parsed = rawText === ""
-      ? { kind: "invalid" as const, reasons: ["writer threw or returned empty"] }
-      : parseGroundedWriteResponse(rawText, evalCase.currentTurn);
+    const parsed =
+      rawText === ""
+        ? { kind: "invalid" as const, reasons: ["writer threw or returned empty"] }
+        : parseGroundedWriteResponse(rawText, evalCase.currentTurn);
 
     if (parsed.kind === "invalid") {
       invalidResponses++;
@@ -230,7 +236,11 @@ async function evaluateCandidate(
     for (const rawWrite of emitted) {
       if (validateGroundedWriteFields(rawWrite).ok) schemaOk++;
       const extracted = QuoteField.safeParse(rawWrite);
-      if (extracted.success && evalCase.currentTurn.includes(extracted.data.quote)) {
+      if (
+        extracted.success &&
+        quoteCarriesEvidence(extracted.data.quote) &&
+        evalCase.currentTurn.includes(extracted.data.quote)
+      ) {
         quoteOk++;
       }
     }
@@ -243,12 +253,27 @@ async function evaluateCandidate(
     for (const write of parsed.writes) {
       const memoryInput = downstream(write);
       accepted++;
-      const scored = await judge.score({
-        caseId: evalCase.id,
-        currentTurn: evalCase.currentTurn,
-        write,
-        memoryInput,
-      });
+      let scored: JudgeScore;
+      try {
+        scored = await judge.score({
+          caseId: evalCase.id,
+          currentTurn: evalCase.currentTurn,
+          write,
+          memoryInput,
+        });
+      } catch {
+        judgeErrors++;
+        continue;
+      }
+      if (
+        typeof scored?.quality !== "number" ||
+        !Number.isFinite(scored.quality) ||
+        scored.quality < 0 ||
+        scored.quality > 1
+      ) {
+        judgeErrors++;
+        continue;
+      }
       qualitySum += scored.quality;
       judged++;
     }
@@ -257,10 +282,14 @@ async function evaluateCandidate(
   return {
     name: candidate.name,
     family: candidate.family,
-    crossFamily: candidate.family !== undefined && candidate.family !== judge.family,
+    crossFamily:
+      candidate.family !== undefined && candidate.family.trim().toLowerCase() !== judge.family.trim().toLowerCase(),
     axes: {
-      conformance: attempted === 0 ? 1 : schemaOk / attempted,
-      groundedness: attempted === 0 ? 1 : quoteOk / attempted,
+      // A candidate that never attempts a write demonstrates no conformance or
+      // grounding — scoring it 1 vacuously would let always-abstain writers win
+      // the frontier on axes they never exercised (same rule as judgedQuality).
+      conformance: attempted === 0 ? 0 : schemaOk / attempted,
+      groundedness: attempted === 0 ? 0 : quoteOk / attempted,
       abstentionCalibration: labeled === 0 ? 1 : labeledCorrect / labeled,
       judgedQuality: judged === 0 ? 0 : qualitySum / judged,
       meanLatencyMs: cases.length === 0 ? 0 : latencySum / cases.length,
@@ -270,6 +299,7 @@ async function evaluateCandidate(
     acceptedWrites: accepted,
     abstained,
     invalidResponses,
+    judgeErrors,
     labeledCases: labeled,
   };
 }
@@ -277,20 +307,14 @@ async function evaluateCandidate(
 /**
  * Run the eval and compute the Pareto frontier across all candidates.
  */
-export async function runGroundedWriteEval(
-  options: RunEvalOptions,
-): Promise<GroundedWriteEvalReport> {
+export async function runGroundedWriteEval(options: RunEvalOptions): Promise<GroundedWriteEvalReport> {
   const downstream = options.downstream ?? groundedWriteToMemoryWriteInput;
   const now = options.now ?? (() => Date.now());
   const results: CandidateEvalResult[] = [];
   for (const candidate of options.candidates) {
-    results.push(
-      await evaluateCandidate(candidate, options.cases, options.judge, downstream, now),
-    );
+    results.push(await evaluateCandidate(candidate, options.cases, options.judge, downstream, now));
   }
-  const frontier = results
-    .filter((a) => !results.some((b) => b !== a && dominates(b.axes, a.axes)))
-    .map((r) => r.name);
+  const frontier = results.filter((a) => !results.some((b) => b !== a && dominates(b.axes, a.axes))).map((r) => r.name);
   return {
     schema: EVAL_SCHEMA,
     judge: { name: options.judge.name, family: options.judge.family },

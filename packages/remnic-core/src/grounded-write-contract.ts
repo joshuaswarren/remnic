@@ -24,8 +24,8 @@
 
 import { z } from "zod";
 
-import { isMemoryCategory, type MemoryWriteInput } from "./write-envelope.js";
 import type { MemoryCategory } from "./types.js";
+import { type MemoryWriteInput, isMemoryCategory } from "./write-envelope.js";
 
 export type JsonValue = z.infer<ReturnType<typeof z.json>>;
 
@@ -34,13 +34,7 @@ export type JsonValue = z.infer<ReturnType<typeof z.json>>;
 // ---------------------------------------------------------------------------
 
 /** The five required fields, in contract order. */
-export const GROUNDED_WRITE_FIELD_NAMES = [
-  "category",
-  "content",
-  "entityRef",
-  "confidence",
-  "quote",
-] as const;
+export const GROUNDED_WRITE_FIELD_NAMES = ["category", "content", "entityRef", "confidence", "quote"] as const;
 
 /**
  * One emitted memory write. `entityRef` may be the empty string when no
@@ -92,15 +86,11 @@ const GroundedWritePayload = z
   })
   .strict();
 
-const ResponseEnvelope = z
-  .object({ memories: z.array(z.json()) })
-  .loose();
+const ResponseEnvelope = z.object({ memories: z.array(z.json()) }).loose();
 
 function issueReasons(error: z.ZodError): string[] {
   return error.issues.map((issue) =>
-    issue.path.length === 0
-      ? issue.message
-      : `${issue.path.join(".")}: ${issue.message}`,
+    issue.path.length === 0 ? issue.message : `${issue.path.join(".")}: ${issue.message}`
   );
 }
 
@@ -117,9 +107,7 @@ export type GroundedWriteValidation =
  * non-empty strings — everything except the quote-vs-source check. The eval
  * harness uses this to score conformance independently of groundedness.
  */
-export function validateGroundedWriteFields(
-  raw: JsonValue,
-): GroundedWriteValidation {
+export function validateGroundedWriteFields(raw: JsonValue): GroundedWriteValidation {
   const parsed = GroundedWritePayload.safeParse(raw);
   if (!parsed.success) {
     return { ok: false, reasons: issueReasons(parsed.error) };
@@ -139,7 +127,7 @@ export function validateGroundedWriteFields(
       // SAFETY: data.category passed isMemoryCategory above.
       category: data.category as MemoryCategory,
       content: data.content.trim(),
-      entityRef: data.entityRef,
+      entityRef: data.entityRef.trim(),
       confidence: data.confidence,
       quote: data.quote,
     },
@@ -147,15 +135,33 @@ export function validateGroundedWriteFields(
 }
 
 /**
+ * A quote must carry evidence, not just appear. A span of only whitespace
+ * or punctuation (" ", "o", ".", a line break) verbatim-includes in almost
+ * any turn, so the grounding check demands at least
+ * `MIN_QUOTE_EVIDENCE_CHARS` non-space characters including a word char.
+ */
+export const MIN_QUOTE_EVIDENCE_CHARS = 3;
+
+export function quoteCarriesEvidence(quote: string): boolean {
+  const trimmed = quote.trim();
+  return trimmed.length >= MIN_QUOTE_EVIDENCE_CHARS && /\w/.test(trimmed);
+}
+
+/**
  * Full validation: schema PLUS the grounding check. `currentTurn` is the
  * ONLY admissible quote source — prior turns are context, never evidence.
  */
-export function validateGroundedWrite(
-  raw: JsonValue,
-  currentTurn: string,
-): GroundedWriteValidation {
+export function validateGroundedWrite(raw: JsonValue, currentTurn: string): GroundedWriteValidation {
   const fields = validateGroundedWriteFields(raw);
   if (!fields.ok) return fields;
+  if (!quoteCarriesEvidence(fields.write.quote)) {
+    return {
+      ok: false,
+      reasons: [
+        `quote carries no grounding evidence — needs >= ${MIN_QUOTE_EVIDENCE_CHARS} non-space chars including a word char`,
+      ],
+    };
+  }
   if (!currentTurn.includes(fields.write.quote)) {
     return { ok: false, reasons: ["quote is not a verbatim span of the current turn"] };
   }
@@ -186,10 +192,7 @@ export type GroundedWriteParseResult =
  * tolerated; markdown fences are not — the contract requires bare JSON so a
  * small model has exactly one format to learn.
  */
-export function parseGroundedWriteResponse(
-  rawText: string,
-  currentTurn: string,
-): GroundedWriteParseResult {
+export function parseGroundedWriteResponse(rawText: string, currentTurn: string): GroundedWriteParseResult {
   let json: JsonValue;
   try {
     // SAFETY: z.json() below re-validates whatever JSON.parse produced.
@@ -226,9 +229,7 @@ export function parseGroundedWriteResponse(
  * verbatim quote travels in `structuredAttributes.quote` so downstream
  * provenance never re-derives it.
  */
-export function groundedWriteToMemoryWriteInput(
-  write: GroundedWrite,
-): MemoryWriteInput {
+export function groundedWriteToMemoryWriteInput(write: GroundedWrite): MemoryWriteInput {
   return {
     content: write.content,
     category: write.category,

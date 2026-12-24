@@ -8,10 +8,7 @@
  * same way extraction-prompt.ts owns the frontier extraction text.
  */
 
-import {
-  GROUNDED_WRITE_ABSTENTION,
-  GROUNDED_WRITE_RESPONSE_TEMPLATE,
-} from "./grounded-write-contract.js";
+import { GROUNDED_WRITE_ABSTENTION, GROUNDED_WRITE_RESPONSE_TEMPLATE } from "./grounded-write-contract.js";
 
 export interface CurrentTurnWritePromptOptions {
   /** Canonical category names the writer may use; injected by the caller. */
@@ -36,9 +33,7 @@ Rules:
  * Build the writer system prompt. The response shape is embedded verbatim so
  * the contract text the model sees is the same text the parser enforces.
  */
-export function buildCurrentTurnWritePrompt(
-  options: CurrentTurnWritePromptOptions,
-): string {
+export function buildCurrentTurnWritePrompt(options: CurrentTurnWritePromptOptions): string {
   const maxWrites = options.maxWrites ?? 4;
   return `${WRITER_INSTRUCTIONS}
 9. Emit at most ${String(maxWrites)} memories per turn.
@@ -56,15 +51,24 @@ ${GROUNDED_WRITE_ABSTENTION}`;
  * Wrap a transcript segment for the writer: prior turns fenced as context,
  * the current turn fenced as the sole evidence section. The fences are the
  * anchor the parser's quote check enforces.
+ *
+ * Turn text is sanitized: a literal `</PRIOR_TURNS>` (or the CURRENT_TURN
+ * tags) inside transcript content would otherwise break out of its fence and
+ * smuggle context into the evidence section. Fence-shaped tags inside the
+ * text are neutralized to `[TAG]` form before rendering.
  */
 export function renderCurrentTurnWriteInput(input: {
   readonly currentTurn: string;
   readonly priorTurns?: readonly string[];
 }): string {
-  const prior = input.priorTurns ?? [];
+  const prior = (input.priorTurns ?? []).map(neutralizeFences);
   const priorSection =
     prior.length === 0
       ? "<PRIOR_TURNS>\n(none)\n</PRIOR_TURNS>\n\n"
       : `<PRIOR_TURNS>\n${prior.join("\n---\n")}\n</PRIOR_TURNS>\n\n`;
-  return `${priorSection}<CURRENT_TURN>\n${input.currentTurn}\n</CURRENT_TURN>`;
+  return `${priorSection}<CURRENT_TURN>\n${neutralizeFences(input.currentTurn)}\n</CURRENT_TURN>`;
+}
+
+function neutralizeFences(text: string): string {
+  return text.replaceAll(/<\/?(PRIOR_TURNS|CURRENT_TURN)>/g, "[$1]");
 }
