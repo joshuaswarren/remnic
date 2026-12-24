@@ -24,6 +24,7 @@ export interface RecallRerankLocalClient {
       timeoutMs?: number;
       operation?: string;
       priority?: "recall-critical" | "background";
+      signal?: AbortSignal;
     },
   ) => Promise<{ content: string } | null>;
 }
@@ -41,7 +42,7 @@ export interface RecallRerankProviderOptions {
   cache?: RerankCache;
   cacheEnabled: boolean;
   cacheTtlMs: number;
-  /** Step deadline/request signal forwarded to the cloud transport. */
+  /** Step deadline/request signal, forwarded to the local client and the cloud transport. */
   signal?: AbortSignal;
 }
 
@@ -71,7 +72,7 @@ export async function applyRecallRerankProvider(
   if (provider === "lexical") {
     ranked = rerankLexical(shared.query, shared.candidates);
   } else if (provider === "local") {
-    ranked = await rerankLocalOrNoop({ ...shared, local: opts.local });
+    ranked = await rerankLocalOrNoop({ ...shared, local: opts.local, signal: opts.signal });
   } else {
     ranked = await rerankCloudOrNoop({
       ...shared,

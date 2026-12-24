@@ -1133,7 +1133,7 @@ See [advanced-retrieval.md](advanced-retrieval.md) for guidance.
 | `rerankCloudModel` | `(none)` | Optional model name sent as `model` in the rerank request body |
 | `rerankCloudApiKeyEnv` | `(none)` | Env var NAME holding the bearer token for the cloud rerank endpoint (never the token itself) |
 | `rerankMaxCandidates` | `20` | Max candidates sent to reranker |
-| `rerankTimeoutMs` | `8000` | Rerank timeout (ms); cloud requests are capped at `min(rerankTimeoutMs, 2500)` |
+| `rerankTimeoutMs` | `8000` | Rerank timeout (ms), capped at 2500 for `local` and `cloud`. For `local` it includes the wait behind other recalls' reranks; a rerank over the limit keeps the order it was given |
 | `rerankCacheEnabled` | `true` | Cache reranks in-memory |
 | `rerankCacheTtlMs` | `3600000` | Rerank cache TTL (ms) |
 | `feedbackEnabled` | `true` | Enable `memory_feedback` tool and ranking bias |
