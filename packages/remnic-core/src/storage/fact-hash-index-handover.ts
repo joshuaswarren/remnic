@@ -20,19 +20,15 @@
  * caches of a store also ends its offer.
  */
 import type { ContentHashIndex } from "./content-hash-index.js";
-
-/** What a rebuild works from. Two rebuilds with the same input end with the same index. */
-export interface RebuildInput {
-  /** Names the state of the store and the settings that matter. Null when a change of the store would go unnoticed. */
-  basis: string | null;
-  /** Names the reads of the store that the caches serve. Null when a rebuild would have to read the disk. */
-  corpusReads: string | null;
-}
+import type { CorpusIdentity, ServedCorpus } from "./served-corpus.js";
 
 export interface FactHashIndexOffer {
   /** Weak, so that an offer does not keep the index of a closed store in memory. */
   index: WeakRef<ContentHashIndex>;
-  input: RebuildInput;
+  /** Names the state of the store and the settings that matter, as they were before the rebuild read anything. */
+  basis: string;
+  /** The records the rebuild has indexed. */
+  corpus: CorpusIdentity;
   /** The `changeCount` of the index when its rebuild began, so a change during the rebuild counts too. */
   changeCount: number;
 }
@@ -62,19 +58,22 @@ export async function findFactHashIndexOffer(baseDir: string): Promise<FactHashI
 }
 
 /**
- * Fill the new `index` with the offered one. False, and the caller has to rebuild, when a rebuild from `current`
- * could end differently. This does not pause, so a caller that puts the index to use in the same turn cannot be
- * overtaken by a write or a key change.
+ * Fill the new `index` with the offered one. False, and the caller has to rebuild, when a rebuild could end
+ * differently: it would get other records than the offered index was built from, or read them with other settings.
+ * This does not pause, so a caller that puts the index to use in the same turn cannot be overtaken by a write or
+ * a key change.
  */
 export function fillFromOffer(
   baseDir: string,
-  { index: offeredRef, input, changeCount }: FactHashIndexOffer,
-  current: RebuildInput,
+  { index: offeredRef, basis, corpus, changeCount }: FactHashIndexOffer,
+  currentBasis: string | null,
+  served: ServedCorpus,
   index: ContentHashIndex,
 ): boolean {
   const offered = offeredRef.deref();
   if (!offered || offers.get(baseDir)?.index !== offeredRef || offered.changeCount !== changeCount) return false;
-  if (input.basis === null || input.basis !== current.basis) return false;
-  if (input.corpusReads === null || input.corpusReads !== current.corpusReads) return false;
+  if (basis !== currentBasis) return false;
+  if (served.hot === null || served.hot !== corpus.hot.deref()) return false;
+  if (served.cold === null || served.cold !== corpus.cold.deref()) return false;
   return index.copyFrom(offered);
 }

@@ -108,7 +108,8 @@ function seedAllLayers(dir: string): void {
     "fact-hash-index-offer": (baseDir: string) =>
       offerFactHashIndex(baseDir, {
         index: new WeakRef(new ContentHashIndex(`${baseDir}/state`)),
-        input: { basis: "1", corpusReads: "1:1" },
+        basis: "1",
+        corpus: { hot: new WeakRef(new Map()), cold: new WeakRef([]) },
         changeCount: 0,
       }),
     "qmd-search": (baseDir: string) => setCachedQmdSearch(`qmd-search:${baseDir}`, [{ path: `${baseDir}/facts/h1.md` }]),

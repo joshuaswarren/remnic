@@ -105,6 +105,16 @@ export function getCachedMemories(
   return entry ? [...entry.memories.values()] : null;
 }
 
+/** What {@link getCachedMemories} would copy right now, or null. The same map means the same read of the store. */
+export function servedHotMemories(
+  baseDir: string,
+  currentVersion: number,
+  keyId: string,
+  ttlMs: number,
+): ReadonlyMap<string, MemoryFile> | null {
+  return getVersionedCacheEntry(hotCacheByDir, baseDir, currentVersion, keyId, ttlMs)?.memories ?? null;
+}
+
 export function setCachedMemories(
   baseDir: string,
   memories: MemoryFile[],

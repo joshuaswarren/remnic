@@ -304,7 +304,8 @@ const layerSeeders = {
   "fact-hash-index-offer": (dir: string) =>
     offerFactHashIndex(dir, {
       index: new WeakRef(new ContentHashIndex(`${dir}/state`)),
-      input: { basis: "1", corpusReads: "1:1" },
+      basis: "1",
+      corpus: { hot: new WeakRef(new Map()), cold: new WeakRef([]) },
       changeCount: 0,
     }),
   "qmd-search": (dir: string) => setCachedQmdSearch(`qmd-search:${dir}`, [{ path: `${dir}/facts/h1.md` }]),
