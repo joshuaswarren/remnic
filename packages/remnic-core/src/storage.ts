@@ -2637,8 +2637,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     attributeUpdates: Record<string, string>,
     confidence?: number
   ): Promise<boolean> {
-    const memories = await this.readAllMemories();
-    const memory = memories.find((entry) => entry.frontmatter.id === id);
+    const memory = await this.getMemoryById(id);
     if (!memory) return false;
     if (memory.frontmatter.status !== "pending_review") return false;
     if (memory.frontmatter.verificationState === "disputed") return false;
@@ -2665,8 +2664,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * supersession own active-row retirement).
    */
   async demoteWearableMemory(id: string, attributeUpdates: Record<string, string>): Promise<boolean> {
-    const memories = await this.readAllMemories();
-    const memory = memories.find((entry) => entry.frontmatter.id === id);
+    const memory = await this.getMemoryById(id);
     if (!memory) return false;
     if (memory.frontmatter.status !== "pending_review") return false;
     return this.writeMemoryFrontmatter(memory, {
@@ -5222,7 +5220,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   ): Promise<boolean> {
     const memory = expectedSnapshot?.path
       ? await this.readMemoryByPath(expectedSnapshot.path)
-      : (await this.readAllMemories()).find((candidate) => candidate.frontmatter.id === id) ?? null;
+      : await this.getMemoryById(id);
     if (!memory || memory.frontmatter.id !== id) return false;
 
     return await this.runTombstoneBlockedInvalidation(memory, async (current, rebuildMarker, markDurable) => {
@@ -6503,9 +6501,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   async flushAccessTracking(entries: AccessTrackingEntry[]): Promise<number> {
     if (entries.length === 0) return 0;
 
-    const paths = entries.flatMap((entry) => entry.memoryPath ?? []);
-    const memories = paths.length < entries.length ? await this.readAllMemories()
-      : (await Promise.all(paths.map((p) => this.isColdOrArchiveTierPath(p) ? null : this.readMemoryByPath(p)))).filter((m) => m !== null);
+    // With a path for every entry nothing is read up front: the write reads each file under its lock (#4031).
+    const everyPath = entries.every((entry) => entry.memoryPath !== undefined);
+    const memories = everyPath ? [] : await this.readAllMemories();
     const memoryMap = new Map(memories.map((m) => [m.frontmatter.id, m]));
     const memoryPathMap = new Map(memories.map((m) => [path.resolve(m.path), m]));
     let updated = 0;
@@ -6526,13 +6524,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const appliedPatches = new Map<string, { accessCount: number; lastAccessed: string }>();
 
     for (const entry of entries) {
-      const memory = entry.memoryPath
-        ? memoryPathMap.get(path.resolve(entry.memoryPath))
-        : memoryMap.get(entry.memoryId);
-      if (!memory) continue;
+      const known = entry.memoryPath ? memoryPathMap.get(path.resolve(entry.memoryPath)) : memoryMap.get(entry.memoryId);
+      const memoryPath = everyPath ? entry.memoryPath : known?.path;
+      if (!memoryPath || (everyPath && this.isColdOrArchiveTierPath(memoryPath))) continue;
 
       try {
-        const applied = await this.withTombstoneBlockedMemoryPathLock(memory.path, async (current) => {
+        const applied = await this.withTombstoneBlockedMemoryPathLock(memoryPath, async (current) => {
           if (current?.frontmatter.id !== entry.memoryId) return null;
           const rowIds = this.currentHistoricalIds();
           const newFm: MemoryFrontmatter = entityRefs.canonicalizeEntityRefOption(
@@ -6558,7 +6555,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         if (warm) {
           updateCacheOnWrite(this.baseDir, { ...applied.current, frontmatter: applied.newFm }, keyId);
         }
-        appliedPatches.set(path.resolve(memory.path), {
+        appliedPatches.set(path.resolve(memoryPath), {
           accessCount: entry.newCount,
           lastAccessed: entry.lastAccessed,
         });
@@ -6902,6 +6899,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
           memory.frontmatter.invalidatedBy === supersessionMetadata.invalidatedBy));
     const isExactReplay = (memory: MemoryFile): boolean =>
       options.acceptExactReplay === true && matchesSupersession(memory);
+    const isActive = (memory: MemoryFile): boolean =>
+      inferMemoryStatus(memory.frontmatter, toMemoryPathRel(this.baseDir, memory.path)) === "active";
     let oldMemory: MemoryFile | undefined;
     if (options.expectedSnapshot?.path) {
       const selected = await this.readMemoryByPath(options.expectedSnapshot.path);
@@ -6916,19 +6915,19 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       }
       oldMemory = selected;
     } else {
-      const memories = [
-        ...(await this.readAllMemories()),
-        ...(await this.readAllColdMemories()),
-        ...(await this.readArchivedMemories()),
-      ];
-      const candidates = memories.filter((memory) => memory.frontmatter.id === oldMemoryId);
-      oldMemory =
-        candidates.find(
-          (memory) =>
-            inferMemoryStatus(memory.frontmatter, toMemoryPathRel(this.baseDir, memory.path)) === "active",
-        ) ??
-        candidates.find(isExactReplay) ??
-        candidates[0];
+      const found = await this.getMemoryById(oldMemoryId);
+      if (found && isActive(found)) {
+        oldMemory = found;
+      } else {
+        // Another copy may be the active one, also in the cold or archive tier.
+        const memories = [
+          ...(await this.readAllMemories()),
+          ...(await this.readAllColdMemories()),
+          ...(await this.readArchivedMemories()),
+        ];
+        const candidates = memories.filter((memory) => memory.frontmatter.id === oldMemoryId);
+        oldMemory = candidates.find(isActive) ?? candidates.find(isExactReplay) ?? candidates[0];
+      }
       if (
         oldMemory &&
         options.expectedSnapshot &&
@@ -6939,9 +6938,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       }
     }
     if (!oldMemory) return false;
-    const requireActiveAtWrite =
-      options.requireActive === true ||
-      inferMemoryStatus(oldMemory.frontmatter, toMemoryPathRel(this.baseDir, oldMemory.path)) === "active";
+    const requireActiveAtWrite = options.requireActive === true || isActive(oldMemory);
 
     const operationId = createHash("sha256")
       .update(
@@ -7206,8 +7203,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     links: MemoryLink[],
     lifecycle?: MemoryLifecycleEventWriteOptions
   ): Promise<boolean> {
-    const memories = await this.readAllMemories();
-    const memory = memories.find((m) => m.frontmatter.id === memoryId);
+    const memory = await this.getMemoryById(memoryId);
     if (!memory) return false;
 
     const existingLinks = memory.frontmatter.links ?? [];

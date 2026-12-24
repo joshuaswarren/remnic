@@ -8,8 +8,8 @@
  * caller throw, or stay broken after the next rebuild.
  */
 import assert from "node:assert/strict";
-import fs, { type PathLike } from "node:fs";
-import { mkdir, readdir, stat, truncate, writeFile } from "node:fs/promises";
+import fsSync, { type PathLike } from "node:fs";
+import fs, { mkdir, readdir, stat, truncate, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test from "node:test";
@@ -81,11 +81,19 @@ function visibleEntityRefs(memoryDir: string): Array<string | undefined> | null 
 test("a publish that fails at the rename keeps the live projection and leaves no staged file", async (t) => {
   await withProjection(async (memoryDir, dbPath) => {
     await writeFact(memoryDir, "fact-d");
-    // The swap renames synchronously, while it holds the lock on the live file.
-    const rename = fs.renameSync;
-    t.mock.method(fs, "renameSync", (from: PathLike, to: PathLike) => {
+    // The publish may rename with either call, so both fail for the projection's path.
+    const refuse = (to: PathLike) => {
       if (to === dbPath) throw Object.assign(new Error("EIO: i/o error, rename"), { code: "EIO" });
-      rename(from, to);
+    };
+    const rename: (from: PathLike, to: PathLike) => Promise<void> = fs.rename;
+    const renameSync: (from: PathLike, to: PathLike) => void = fsSync.renameSync;
+    t.mock.method(fs, "rename", async (from: PathLike, to: PathLike) => {
+      refuse(to);
+      return rename(from, to);
+    });
+    t.mock.method(fsSync, "renameSync", (from: PathLike, to: PathLike) => {
+      refuse(to);
+      renameSync(from, to);
     });
     syncBuiltinESMExports();
     t.after(() => {
