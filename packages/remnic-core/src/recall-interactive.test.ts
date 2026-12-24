@@ -266,6 +266,30 @@ test("an empty QMD answer still serves local memories when the parallel local re
   assert.match(result.context, /8312/);
 });
 
+test("interactive recall does not start a second local read after its retrieval ceiling", async (t) => {
+  const { orchestrator } = await fixture(t);
+  orchestrator.qmd.search = async () => [];
+  const storage = await orchestrator.getStorage(orchestrator.config.defaultNamespace);
+  const readWindow = storage.readMemoriesWindow.bind(storage);
+  const realNow = Date.now;
+  let elapsedOffset = 0;
+  let reads = 0;
+  t.mock.method(Date, "now", () => realNow() + elapsedOffset);
+  t.mock.method(storage, "readMemoriesWindow", (options: Parameters<typeof readWindow>[0]) => {
+    if (++reads !== 1) return readWindow(options);
+    options?.abortSignal?.addEventListener("abort", () => {
+      // Model an overdue callback without sleeping past the full request ceiling.
+      elapsedOffset = 10_000;
+    }, { once: true });
+    return new Promise<never>(() => {});
+  });
+
+  await orchestrator.recall("Citrine launch port", "expired-retry", {
+    interactiveRecall: true, mode: "full", topK: 1, ensureMinimumRetrieval: true,
+  });
+  assert.equal(reads, 1, "a timed-out first read must not renew an exhausted budget");
+});
+
 test("a slow QMD search is dropped once local memory already has an answer", async (t) => {
   const { id, orchestrator, recall } = await fixture(t);
   orchestrator.config.qmdRecallCacheTtlMs = 0;

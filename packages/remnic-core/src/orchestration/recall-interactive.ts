@@ -323,15 +323,19 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   // read again now, inside what is left of this request's budget.
   if (!current.rows.length && (failures.length || !partialAdmitted.length) && local.timedOut) {
     throwIfAborted(options.abortSignal);
-    const retry = createEnrichmentAbortHandle(options.abortSignal,
-      Math.max(LOCAL_READ_MS, resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs)));
-    try {
-      current = await raceAbort(readLocal(retry.signal), retry.signal);
-    } catch (error) {
-      throwIfAborted(options.abortSignal);
-      log.debug(`Interactive local recall retry failed: ${error}`);
-    } finally {
-      retry.dispose();
+    const remainingMs = resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs);
+    // The initial local slice is not a minimum for a retry. A zero timeout
+    // would not arm the child timer at all.
+    if (remainingMs > 0) {
+      const retry = createEnrichmentAbortHandle(options.abortSignal, remainingMs);
+      try {
+        current = await raceAbort(readLocal(retry.signal), retry.signal);
+      } catch (error) {
+        throwIfAborted(options.abortSignal);
+        log.debug(`Interactive local recall retry failed: ${error}`);
+      } finally {
+        retry.dispose();
+      }
     }
   }
   if (current.rows.length) return current;
