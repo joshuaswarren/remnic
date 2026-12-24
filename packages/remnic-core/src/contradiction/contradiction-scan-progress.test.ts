@@ -3,9 +3,9 @@ import test from "node:test";
 
 import type { PluginConfig } from "../types.js";
 import type { MemoryFile } from "../types.js";
-import { generatePairs } from "./contradiction-scan.js";
 import { computePairId } from "./contradiction-review.js";
 import type { ContradictionPair } from "./contradiction-review.js";
+import { generatePairs } from "./contradiction-scan.js";
 
 function memory(id: string, entityRef: string): MemoryFile {
   return {
@@ -33,7 +33,12 @@ const scanConfig = {
   similarityFloor: 0,
 } as PluginConfig["contradictionScan"];
 
-function judgedPair(idA: string, idB: string, hashes: Map<string, string>, extra: Partial<ContradictionPair> = {}): ContradictionPair {
+function judgedPair(
+  idA: string,
+  idB: string,
+  hashes: Map<string, string>,
+  extra: Partial<ContradictionPair> = {}
+): ContradictionPair {
   return {
     pairId: `${idA}:${idB}`,
     memoryIds: [idA, idB],
@@ -94,7 +99,10 @@ test("an independent verdict still cools down through lastReviewedAt, unchanged 
   const memories = ["m1", "m2"].map((id) => memory(id, "entity:shared"));
   const hashes = new Map(memories.map((m) => [m.frontmatter.id ?? "", `hash-${m.frontmatter.id}`]));
   const stored = new Map<string, ContradictionPair>();
-  stored.set(computePairId("m1", "m2"), judgedPair("m1", "m2", hashes, { verdict: "contradicts", lastReviewedAt: new Date().toISOString() }));
+  stored.set(
+    computePairId("m1", "m2"),
+    judgedPair("m1", "m2", hashes, { verdict: "contradicts", lastReviewedAt: new Date().toISOString() })
+  );
   const getExistingPair = (pairId: string): ContradictionPair | undefined => stored.get(pairId);
 
   const result = await generatePairs(memories, getExistingPair, scanConfig, undefined, hashes);
@@ -118,7 +126,7 @@ test("a waiting verdict stored without hashes cannot show what it covers: it is 
   const hashes = new Map(memories.map((m) => [m.frontmatter.id ?? "", `hash-${m.frontmatter.id}`]));
   const stored = new Map<string, ContradictionPair>();
   const legacy = judgedPair("m1", "m2", hashes);
-  delete legacy.memoryContentHashes;
+  legacy.memoryContentHashes = undefined; // an entry stored before the queue kept hashes
   stored.set(computePairId("m1", "m2"), legacy);
   const result = await generatePairs(memories, (pairId) => stored.get(pairId), scanConfig, undefined, hashes);
   assert.equal(result.pairs.length, 1);

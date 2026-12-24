@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { parseFrontmatter, StorageManager } from "./storage.js";
+import { StorageManager, parseFrontmatter } from "./storage.js";
 
 function rawMemory(id: string, created: string, updated?: string): string {
   const lines = ["---", `id: ${id}`, "category: fact", `created: ${created}`];
@@ -69,10 +69,19 @@ test("cleanExpiredCommitments ages a fulfilled commitment that has no updated li
       fs.writeFileSync(memory.path, rewritten);
       const current = await storage.getMemoryById(id);
       assert.ok(current);
-      assert.equal(await storage.writeMemoryFrontmatter(current, { category: "commitment", tags: ["fulfilled"] }), true);
+      assert.equal(
+        await storage.writeMemoryFrontmatter(current, { category: "commitment", tags: ["fulfilled"] }),
+        true
+      );
       // writeMemoryFrontmatter re-stamps `updated`; strip it again so the file stays hand-written.
       const text = fs.readFileSync(memory.path, "utf8");
-      fs.writeFileSync(memory.path, text.split("\n").filter((line) => !line.startsWith("updated:")).join("\n"));
+      fs.writeFileSync(
+        memory.path,
+        text
+          .split("\n")
+          .filter((line) => !line.startsWith("updated:"))
+          .join("\n")
+      );
     }
 
     // A fulfilled commitment from January is thirty days past a 30-day decay window once its
