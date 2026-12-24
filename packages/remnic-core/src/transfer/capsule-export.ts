@@ -21,7 +21,7 @@ import {
 } from "./types.js";
 import { encryptCapsuleFile } from "./capsule-crypto.js";
 import { computeTransferOutputRel, DEFAULT_TRANSFER_EXCLUDE_DIRS } from "./exclusions.js";
-import { matchesOfflineSyncDefaultExclude } from "../offline-sync-exclude-globs.js";
+import { isNodeLocalStatePath } from "./node-local-state.js";
 
 /**
  * Default subdirectory excludes applied to every capsule export. These match
@@ -461,10 +461,8 @@ function shouldInclude(
   if (parts.some((p) => DEFAULT_EXCLUDE_DIRS.has(p))) return false;
 
   // Runtime state that belongs to one node (live SQLite indexes, locks,
-  // staging directories) is rebuilt on each node and never leaves it. Offline
-  // sync owns that list; a capsule is meant to be opened elsewhere, so it
-  // follows the same list rather than keeping a second one.
-  if (matchesOfflineSyncDefaultExclude(relPosix)) return false;
+  // staging directories, version sentinels) never leaves it.
+  if (isNodeLocalStatePath(relPosix)) return false;
 
   // Exclude the output directory subtree. Without this, re-running against
   // the same root packages prior `.capsule.json.gz` archives and sidecar
