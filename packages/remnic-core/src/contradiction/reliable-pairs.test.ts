@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { test } from "node:test";
 
-import { listReliablePairs } from "./reliable-pairs.js";
 import type { StorageManager } from "../storage.js";
+import { listReliablePairs } from "./reliable-pairs.js";
 
 function storage(overrides: Partial<StorageManager> = {}): StorageManager {
   return {
