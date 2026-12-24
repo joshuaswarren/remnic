@@ -111,6 +111,19 @@ test("an independent verdict still cools down through lastReviewedAt, unchanged 
   assert.equal(result.pairs.length, 0);
 });
 
+test("non-finite embedding scores cannot consume the judge budget", async () => {
+  const memories = ["m1", "m2", "m3", "m4"].map((id) => memory(id, `entity:${id}`));
+  const config = { ...scanConfig, maxPairsPerRun: 1, topicOverlapFloor: 0.5, similarityFloor: 0.8 };
+  for (const malformed of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    const { pairs } = await generatePairs(memories, () => undefined, config, undefined, new Map(), async (content) =>
+      content === memories[0].content
+        ? [{ id: "m2", score: malformed }, { id: "m3", score: 0.8 }, { id: "m4", score: 0.79 }]
+        : [],
+    );
+    assert.deepEqual(pairs.map(({ idA, idB }) => [idA, idB]), [["m1", "m3"]]);
+  }
+});
+
 test("maxPairsPerRun 0 candidates nothing (#4084 edge)", async () => {
   const memories = ["m1", "m2"].map((id) => memory(id, "entity:shared"));
   const hashes = new Map(memories.map((m) => [m.frontmatter.id ?? "", `hash-${m.frontmatter.id}`]));
