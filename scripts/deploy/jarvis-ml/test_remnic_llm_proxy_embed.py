@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Embed-pool routing tests for remnic-llm-proxy (no external network)."""
 import base64
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import re
 import struct
 import tempfile
 import threading
@@ -407,6 +410,101 @@ class EmbedPoolTest(unittest.TestCase):
             urllib.request.urlopen(req, timeout=10)
         self.assertEqual(caught.exception.code, 400)
         self.assertEqual(_Embedder.hits, [])
+
+
+class EnvFloatConfigTest(unittest.TestCase):
+    """A numeric knob with a typo'd value must not traceback at import: the
+    proxy falls back to the default and says so on stderr."""
+
+    def _load_with(self, **env):
+        here = os.path.dirname(os.path.abspath(__file__))
+        spec = importlib.util.spec_from_file_location(
+            "remnic_llm_proxy_env", os.path.join(here, "remnic-llm-proxy.py"))
+        old = {k: os.environ.get(k) for k in env}
+        for k, v in env.items():
+            if v is None:
+                os.environ.pop(k, None)  # a knob may be absent in a clean environment
+            else:
+                os.environ[k] = v
+        try:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        return mod
+
+    def test_garbage_knob_falls_back_to_default(self):
+        mod = self._load_with(EMBED_TIMEOUT_S="3s", EMBED_DEADLINE_S="", POOL_FAIL_COOLDOWN_S="30s")
+        self.assertEqual(mod.EMBED_TIMEOUT_S, 3.0)
+        self.assertEqual(mod.EMBED_DEADLINE_S, 30.0)
+        self.assertEqual(mod.FAIL_COOLDOWN_S, 30.0)
+
+    def test_valid_knob_and_empty_value_are_honoured(self):
+        mod = self._load_with(EMBED_TIMEOUT_S="7.5", EMBED_DEADLINE_S="60")
+        self.assertEqual(mod.EMBED_TIMEOUT_S, 7.5)
+        self.assertEqual(mod.EMBED_DEADLINE_S, 60.0)
+        clean = self._load_with(EMBED_TIMEOUT_S=None)
+        self.assertEqual(clean.EMBED_TIMEOUT_S, 3.0)
+
+    # knob in the environment -> name in the module, default, whether zero means something
+    KNOBS = {
+        "POOL_MAX_INFLIGHT": ("MAX_POOL_INFLIGHT", 2, True),
+        "RECALL_MAX_POOL_INFLIGHT": ("MAX_RECALL_POOL_INFLIGHT", 4, True),
+        "GENERAL_MAX_POOL_INFLIGHT": ("MAX_GENERAL_POOL_INFLIGHT", 2, True),
+        "EMBED_MEMBER_SLOTS": ("EMBED_MEMBER_SLOTS", 8, True),
+        "POOL_FAIL_COOLDOWN_S": ("FAIL_COOLDOWN_S", 30.0, True),
+        "EMBED_TIMEOUT_S": ("EMBED_TIMEOUT_S", 3.0, False),
+        "EMBED_DEADLINE_S": ("EMBED_DEADLINE_S", 30.0, False),
+        "PREFILL_TOK_S": ("PREFILL_TOK_S", 129.0, False),
+        "DECODE_TOK_S": ("DECODE_TOK_S", 19.9, False),
+        "QUEUE_BUDGET_S": ("QUEUE_BUDGET_S", 300.0, True),
+    }
+
+    def _value(self, knob, raw):
+        """The value the module takes for `knob`, and what it says on stderr."""
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            mod = self._load_with(**{knob: raw})
+        return getattr(mod, self.KNOBS[knob][0]), said.getvalue()
+
+    def test_every_numeric_knob_survives_a_value_it_cannot_use(self):
+        for knob, (_, default, zero_ok) in self.KNOBS.items():
+            bad = ["3s", "1,5", "nan"] + ([] if isinstance(default, int) else ["-3"] + ([] if zero_ok else ["0"]))
+            for raw in bad:
+                with self.subTest(knob=knob, raw=raw):
+                    value, said = self._value(knob, raw)
+                    self.assertEqual((value, type(value)), (default, type(default)))
+                    self.assertIn(f"WARN: {knob}={raw!r}", said)
+
+    def test_a_knob_that_is_unset_blank_or_usable_is_taken_without_a_word(self):
+        for knob, (_, default, zero_ok) in self.KNOBS.items():
+            usable = {None: default, "": default, " ": default, " 7 ": type(default)(7)}
+            if zero_ok:
+                usable["0"] = type(default)(0)
+            if isinstance(default, float):
+                usable["inf"] = float("inf")  # no limit
+            for raw, expected in usable.items():
+                with self.subTest(knob=knob, raw=raw):
+                    self.assertEqual(self._value(knob, raw), (expected, ""))
+
+    def test_every_number_from_the_environment_goes_through_the_helper(self):
+        """A new knob read with a bare int() or float() would bring the traceback back."""
+        with open(self._load_with().__file__, encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertEqual(re.findall(r"(?:int|float)\(\s*os\.(?:environ|getenv)[^\n]*", source), [])
+        self.assertEqual(set(re.findall(r'_env_number\("(\w+)"', source)), set(self.KNOBS))
+
+    def test_a_default_of_no_slots_is_a_reason_and_not_a_silent_eight(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pool = os.path.join(folder, "pool.json")
+            with open(pool, "w", encoding="utf-8") as fh:
+                json.dump({"enabled": True, "targets": [{"base": "http://127.0.0.1:9", "model": "m"}]}, fh)
+            mod = self._load_with(EMBED_MEMBER_SLOTS="0", EMBED_POOL_FILE=pool)
+            self.assertIn("slots must be at least 1", mod.pool_problems()["embed_pool"])
 
 
 if __name__ == "__main__":
