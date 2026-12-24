@@ -86,12 +86,15 @@ test("a cold QMD lookup that outlives the deadline is cancelled and reported onc
 
 test("a degradation observer that throws does not break a recall that ran out of time", async () => {
   const { run } = coldPipeline(() => Promise.withResolvers<QmdSearchResult[]>().promise);
+  let observed = 0;
   const results = await run({
     deadlineAtMs: Date.now() + 50,
     onDegradation: () => {
+      observed += 1;
       throw new Error("synthetic observer failure");
     },
   });
+  assert.equal(observed > 0, true);
   assert.deepEqual(results, []);
 });
 
