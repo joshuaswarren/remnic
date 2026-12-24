@@ -37,6 +37,7 @@ import {
   readProjectionLifecycleLedgerHighWater,
 } from "./maintenance/projection-support.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
+import { readProjectedMemoryTimeline } from "./memory-projection-store.js";
 
 function lifecycleEvent(
   eventId: string,
@@ -225,6 +226,23 @@ test("getMemoryTimeline fallback streams per-memory rows and warns", async () =>
     const timeline = await storage.getMemoryTimeline(target, 5);
     assert.deepEqual(timeline, expected);
     assert.ok(timeline.every((e) => e.memoryId === target));
+  });
+});
+
+test("projected timeline preserves ledger append order for events of the same type and timestamp", async () => {
+  const memoryId = "timeline-tie";
+  const timestamp = "2026-01-01T00:00:00.000Z";
+  const events = ["third-by-id", "first-by-id", "second-by-id"].map((id) => ({
+    ...lifecycleEvent(id, memoryId, timestamp),
+    eventType: "updated" as const,
+  }));
+  await withLifecycleLedger(events.map((event) => JSON.stringify(event)), async (storage) => {
+    const tail = await storage.getMemoryTimeline(memoryId, 2);
+    assert.deepEqual(tail.map((event) => event.eventId), ["first-by-id", "second-by-id"]);
+
+    await rebuildMemoryProjection({ memoryDir: storage.dir, dryRun: false });
+    const projected = readProjectedMemoryTimeline(storage.dir, memoryId, 2);
+    assert.deepEqual(projected?.map((event) => event.eventId), tail.map((event) => event.eventId));
   });
 });
 
