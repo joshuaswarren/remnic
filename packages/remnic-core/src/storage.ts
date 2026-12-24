@@ -102,6 +102,8 @@ import {
   serveHotMemoriesValidated,
   type HotCacheReuseSource,
 } from "./storage/hot-cache-validation.js";
+import { TimeSlice } from "./time-slice.js";
+import { unchangedMemory } from "./unchanged-memory-reads.js";
 import {
   attachInFlightReader,
   beginCoalescedScan,
@@ -277,7 +279,6 @@ import { normalizeProjectionPreview, normalizeProjectionTags } from "./memory-pr
 import { isSupportPassportPrivateMemory } from "./support-passport/card-projection.js";
 import { parseFlexibleIsoTimestamp } from "./utils/iso-timestamp.js";
 import { offerFactHashIndex, takeFactHashIndex, withdrawFactHashIndex } from "./storage/fact-hash-index-handover.js";
-import { keptMemories } from "./unchanged-memory-reads.js";
 import { parseOriginClass } from "./security/origin-authority.js";
 import { detectLanguageHint } from "./cross-lingual-recall.js";
 import {
@@ -4777,6 +4778,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
               const reused = await reuseUnchangedMemory(fullPath, reuse, snapshot);
               if (reused) return reused;
             }
+            if (options?.reuseUnchanged) {
+              const unchanged = await unchangedMemory(this, fullPath);
+              if (unchanged) return unchanged;
+            }
             const read = await readWithStableStat(fullPath, snapshot, () =>
               readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir));
             if (read === null) return null;
@@ -4838,12 +4843,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       index += candidatePaths.length;
       if (candidatePaths.length === 0) break;
       filePaths.push(...candidatePaths);
-      const kept = await keptMemories(this, candidatePaths);
-      const unread = candidatePaths.filter((_, position) => kept[position] === null);
-      const read = new Map(
-        (await this.readParsedMemoriesFromPaths(unread, unread.length, options)).map((memory) => [memory.path, memory]),
-      );
-      const parsedMemories = candidatePaths.flatMap((filePath, position) => kept[position] ?? read.get(filePath) ?? []);
+      const parsedMemories = await this.readParsedMemoriesFromPaths(candidatePaths, candidatePaths.length, options);
       if (parsedMemories.length === 0) continue;
       memories.push(...parsedMemories.slice(0, availableSlots));
     }
@@ -6638,7 +6638,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const filePaths = await this.collectActiveMemoryPaths();
     const pathsById = new Map<string, string[]>();
     const filePathsById = new Map<string, string[]>();
+    // 150,000 paths held the event loop for about 70 ms, and a recall waited.
+    const slice = new TimeSlice();
     for (const filePath of filePaths) {
+      if (slice.due()) await slice.pause();
       const memoryId = path.basename(filePath, ".md");
       if (!wantedIds.has(memoryId)) continue;
       const paths = filePathsById.get(memoryId) ?? [];

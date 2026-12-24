@@ -70,6 +70,48 @@ test("a file that has just changed is not kept", options, async (t) => {
   assert.equal(reads(), 2);
 });
 
+test("a file the corpus scan has read is not read again", options, async (t) => {
+  const { storage, rulePath, reads } = await makeStore(t);
+  const scanned = (await storage.readAllMemories()).find((memory) => memory.path === rulePath);
+  assert.ok(scanned);
+  assert.equal(await readMemoryUnlessUnchanged(storage, rulePath), scanned);
+  assert.equal(reads(), 0);
+  const window = await storage.readMemoriesWindow({ maxMemories: 10, reuseUnchanged: true });
+  assert.ok(window.memories.includes(scanned));
+  assert.ok(!(await storage.readMemoriesWindow({ maxMemories: 10 })).memories.includes(scanned), "other window reads go to disk");
+});
+
+test("an edit after the corpus scan is seen even when size and modification time stay the same", options, async (t) => {
+  const { storage, rulePath } = await makeStore(t);
+  const modified = new Date(1_700_000_000_000);
+  await utimes(rulePath, modified, modified);
+  await storage.readAllMemories();
+  await writeFile(rulePath, (await readFile(rulePath, "utf8")).replace("AAAA", "BBBB"));
+  await utimes(rulePath, modified, modified);
+  assert.match((await readMemoryUnlessUnchanged(storage, rulePath))?.content ?? "", /BBBB/);
+  const window = await storage.readMemoriesWindow({ maxMemories: 10, reuseUnchanged: true });
+  assert.match(window.memories.find((memory) => memory.path === rulePath)?.content ?? "", /BBBB/);
+});
+
+test("a file that had just changed when the corpus scan read it is read again", options, async (t) => {
+  const { storage, rulePath, reads } = await makeStore(t);
+  const { ctimeMs, mtimeMs } = await stat(rulePath);
+  t.mock.timers.setTime(Math.ceil(Math.max(ctimeMs, mtimeMs)) + 1_000);
+  await storage.readAllMemories();
+  t.mock.timers.setTime(Date.now() + 10_000);
+  await readMemoryUnlessUnchanged(storage, rulePath);
+  assert.equal(reads(), 1);
+});
+
+test("a file is read again once the corpus scan's read is older than the time limit", options, async (t) => {
+  const { memoryDir, storage, rulePath, reads } = await makeStore(t);
+  StorageManager.setHotMemoriesCacheDefault(memoryDir, true, 5_000);
+  await storage.readAllMemories();
+  t.mock.timers.setTime(Date.now() + 5_000);
+  await readMemoryUnlessUnchanged(storage, rulePath);
+  assert.equal(reads(), 1);
+});
+
 test("a deleted file is null", options, async (t) => {
   const { storage, rulePath } = await makeStore(t);
   await readMemoryUnlessUnchanged(storage, rulePath);

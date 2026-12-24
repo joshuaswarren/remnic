@@ -69,7 +69,7 @@ async function withStore(
 test("a warmed store answers the first recall's preferences, rules and procedures without reading memory files", async () => {
   await withStore(async ({ storage, deps, reads }) => {
     await warmRecallCaches(deps, storage, NEVER_ABORTED);
-    assert.ok(reads.corpus > 0 && reads.files > 0, "the warm-up itself must do the reading");
+    assert.ok(reads.corpus > 0, "the warm-up itself must do the reading");
     reads.corpus = 0;
     reads.files = 0;
 

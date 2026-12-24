@@ -21,7 +21,7 @@ type CorpusLanguageStorage = {
   dir: string;
   readAllMemories: () => Promise<MemoryFile[]>;
   /** Bounded windowed read; when present the sample reads only what it needs. */
-  readMemoriesWindow?: (options: { maxMemories: number }) => Promise<{ memories: MemoryFile[] }>;
+  readMemoriesWindow?: (options: { maxMemories: number; reuseUnchanged: boolean }) => Promise<{ memories: MemoryFile[] }>;
   getCorpusScanVersion: () => string;
 };
 
@@ -177,7 +177,7 @@ const corpusLanguageRefreshInFlight = new Map<string, Promise<void>>();
 /** Read only what the sample needs when the storage offers a bounded windowed read. */
 async function readCorpusLanguageSample(storage: CorpusLanguageStorage): Promise<MemoryFile[]> {
   if (storage.readMemoriesWindow) {
-    return (await storage.readMemoriesWindow({ maxMemories: CORPUS_SAMPLE_CAP })).memories;
+    return (await storage.readMemoriesWindow({ maxMemories: CORPUS_SAMPLE_CAP, reuseUnchanged: true })).memories;
   }
   return storage.readAllMemories();
 }

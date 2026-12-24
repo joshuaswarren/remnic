@@ -1,4 +1,3 @@
-import type { Stats } from "node:fs";
 import { stat } from "node:fs/promises";
 import { isScanForgotten } from "../hot-cache-retention.js";
 import {
@@ -12,7 +11,7 @@ import {
   type HotCacheStatsSnapshot,
 } from "../memory-cache.js";
 import type { MemoryFile } from "../types.js";
-import { hasSettled } from "../unchanged-memory-reads.js";
+import { hadSettled } from "../unchanged-memory-reads.js";
 
 /**
  * The slice of StorageManager the hot-cache read path needs. Structural, so
@@ -85,19 +84,20 @@ export async function readWithStableStat(
   // being dropped from recall until the next full scan. A second straddle
   // skips the file entirely — fail closed (COS-825 review round 4).
   for (let attempt = 0; attempt < 2; attempt++) {
-    let before: Stats;
+    let before: HotCacheStatEntry;
     try {
-      before = await stat(fullPath);
+      const st = await stat(fullPath);
+      const readAtMs = Date.now();
+      before = { mtimeMs: st.mtimeMs, size: st.size };
+      if (hadSettled(st, readAtMs)) before.settledRead = { ino: st.ino, ctimeMs: st.ctimeMs, readAtMs };
     } catch {
       return null;
     }
-    const settled = hasSettled(before, Date.now());
     const raw = await read();
     try {
-      const { mtimeMs, size, ino, ctimeMs } = await stat(fullPath);
-      if (mtimeMs === before.mtimeMs && size === before.size) {
-        const sameVersion = settled && ino === before.ino && ctimeMs === before.ctimeMs;
-        return { raw, stat: sameVersion ? { mtimeMs, size, ino, ctimeMs } : { mtimeMs, size } };
+      const st = await stat(fullPath);
+      if (st.mtimeMs === before.mtimeMs && st.size === before.size) {
+        return { raw, stat: before };
       }
     } catch {
       // The file vanished after a successful read: skip it entirely so
@@ -145,7 +145,7 @@ export async function reuseUnchangedMemory(
     if (first.mtimeMs !== stamp.mtimeMs || first.size !== stamp.size) return null;
     const second = await stat(fullPath);
     if (second.mtimeMs !== stamp.mtimeMs || second.size !== stamp.size) return null;
-    // The stamp of the read the record came from, not of these stats: `ino` and `ctimeMs` are not compared here.
+    // The stamp of the real read: these stats prove less than `settledRead` does.
     snapshot.set(fullPath, stamp);
     reuse.reused += 1;
     return cached;
