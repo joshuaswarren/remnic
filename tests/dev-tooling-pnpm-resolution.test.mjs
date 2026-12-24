@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -54,6 +54,14 @@ test(
     }
   },
 );
+
+test("no root test launches a bare pnpm", () => {
+  const bareLaunch = /spawnSync\(\s*(process\.platform === "win32" \? "pnpm\.cmd" : )?"pnpm"/;
+  const offenders = readdirSync(path.join(repoRoot, "tests"))
+    .filter((name) => /\.test\.(ts|mjs)$/.test(name))
+    .filter((name) => bareLaunch.test(read(path.join("tests", name))));
+  assert.deepEqual(offenders, []);
+});
 
 test("connector-weclone cli.test.ts builds through scripts/pnpm.mjs wrapper", () => {
   const source = read(path.join("packages", "connector-weclone", "src", "cli.test.ts"));
