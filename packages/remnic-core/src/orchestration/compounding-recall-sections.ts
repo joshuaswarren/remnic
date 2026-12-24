@@ -8,11 +8,14 @@ import {
   buildQueryAwarePreferenceSection,
   consolidatePreferences,
   type ConsolidatedPreference,
+  isPreferenceEvidence,
   type PreferenceConsolidationOptions,
 } from "../compounding/preference-consolidator.js";
 import { log } from "../logger.js";
+import { BackgroundSlice, RecallPriority } from "../recall-priority.js";
 import { createRecallSectionMetricRecorder } from "../recall-qos.js";
 import type { StorageManager } from "../storage.js";
+import { TimeSlice } from "../time-slice.js";
 import type { MemoryFile } from "../types.js";
 import type { RecallInternalDeps } from "./recall-internal-deps.js";
 
@@ -90,6 +93,7 @@ interface PreferenceSectionBuildOptions extends SectionBuildOptions {
 export async function loadIrcPreferences(
   deps: Pick<RecallInternalDeps, "config" | "isRecallSectionEnabled">,
   storages: PreferenceStorage[],
+  caller: "recall" | "warmup" = "recall",
 ): Promise<ConsolidatedPreference[] | null> {
   const { config } = deps;
   if (
@@ -98,11 +102,12 @@ export async function loadIrcPreferences(
   ) {
     return null;
   }
-  return readConsolidatedPreferences(storages, {
+  const options = {
     maxPreferences: config.ircMaxPreferences,
     includeCorrections: config.ircIncludeCorrections,
     minConfidence: config.ircMinConfidence,
-  });
+  };
+  return readConsolidatedPreferences(storages, options, Date.now(), caller);
 }
 
 export async function buildIrcPreferencesRecallSection(
@@ -188,23 +193,68 @@ const preferencesByKey = new Map<string, PreferenceEntry>();
  * recalls multiplied that load). Each of them then checks the result against the version it sees, so a
  * deletion cannot be missed.
  */
-const preferenceBuilds = new Map<string, Promise<PreferenceEntry>>();
+const preferenceBuilds = new Map<string, PreferenceBuild>();
+
+/** Short, because a recall in progress takes many event-loop turns and can wait for one slice at each. */
+const BUILD_SLICE_MS = 4;
+
+/**
+ * Pauses for the first corpus read. It stands still while recalls run, until one of them waits for the
+ * result: from then on standing still would hold up the recall it makes room for, so it only takes turns.
+ */
+class PreferenceBuildSlice extends TimeSlice {
+  private readonly recalls = new RecallPriority();
+  private readonly joined = Promise.withResolvers<void>();
+  private isJoined = false;
+
+  constructor() {
+    super(undefined, BUILD_SLICE_MS);
+  }
+
+  /** A recall waits for the result from now on. */
+  join(): void {
+    this.isJoined = true;
+    this.joined.resolve();
+  }
+
+  override async pause(): Promise<void> {
+    await super.pause();
+    if (!this.isJoined) await Promise.race([this.recalls.giveWay(), this.joined.promise]);
+  }
+}
+
+interface PreferenceBuild {
+  slice: PreferenceBuildSlice;
+  result: Promise<PreferenceEntry>;
+}
 
 /** Everything in a memory that decides whether it still supports its preference. */
 function preferenceMark({ content, frontmatter }: MemoryFile): string {
   return JSON.stringify([frontmatter.id, frontmatter.category, frontmatter.status ?? "active", frontmatter.confidence, content]);
 }
 
+/** Looking at every memory in one go held the event loop for about 150 ms at 150,000 memories, so `slice` splits it. */
 async function consolidateFrom(
   storages: PreferenceStorage[],
   options: PreferenceConsolidationOptions,
+  slice: TimeSlice,
 ): Promise<SourcedPreference[]> {
-  const memoryGroups = await Promise.all(storages.map((storage) => storage.readAllMemories()));
-  const { preferences } = consolidatePreferences(memoryGroups.flat(), options);
+  const corpora = await Promise.all(storages.map((storage) => storage.readAllMemories()));
+  // Copies, because a write can change a cached list during a pause.
+  const memoryGroups = corpora.map((memories) => [...memories]);
+  const evidence: MemoryFile[] = [];
+  for (const memories of memoryGroups) {
+    for (const memory of memories) {
+      if (slice.due()) await slice.pause();
+      if (isPreferenceEvidence(memory, options)) evidence.push(memory);
+    }
+  }
+  const { preferences } = consolidatePreferences(evidence, options);
   const sourcesById = new Map<string, PreferenceSource[]>();
   for (const id of preferences.flatMap((preference) => preference.sourceIds)) sourcesById.set(id, []);
   for (const [index, storage] of storages.entries()) {
     for (const memory of memoryGroups[index] ?? []) {
+      if (slice.due()) await slice.pause();
       sourcesById.get(memory.frontmatter.id)?.push({ storage, path: memory.path, mark: preferenceMark(memory) });
     }
   }
@@ -244,24 +294,28 @@ async function withUnchangedSources(sourced: SourcedPreference[]): Promise<Sourc
  * store never receives preferences that another key decrypted. A store with the
  * hot-memories cache turned off (`hotMemoriesCacheEnabled=false`) keeps the
  * uncached behavior: every recall reads disk, and nothing is stored.
+ *
+ * The startup warmup passes `caller` "warmup": its corpus read stands still while recalls run that do not
+ * need the result.
  */
 export async function readConsolidatedPreferences(
   storages: PreferenceStorage[],
   options: PreferenceConsolidationOptions,
   now: number = Date.now(),
+  caller: "recall" | "warmup" = "recall",
 ): Promise<ConsolidatedPreference[]> {
   if (storages.some((storage) => !storage.isHotCacheEnabled())) {
-    return (await consolidateFrom(storages, options)).map(({ preference }) => preference);
+    return (await consolidateFrom(storages, options, new TimeSlice())).map(({ preference }) => preference);
   }
   const key = JSON.stringify([
     storages.map((storage) => [storage.dir, storage.hotCacheKeyId()]),
     options,
   ]);
   const statusOf = () => storages.map((storage) => storage.getMemoryLifecycleVersion()).join(",");
-  const readCorpus = async (): Promise<PreferenceResult> => {
+  const readCorpus = async (slice: TimeSlice): Promise<PreferenceResult> => {
     // Taken before the read, so a change that lands during it is checked for afterwards.
     const statusVersion = statusOf();
-    const sourced = await consolidateFrom(storages, options);
+    const sourced = await consolidateFrom(storages, options, slice);
     return { sourced, statusVersion, loadedAt: Date.now() };
   };
 
@@ -269,16 +323,19 @@ export async function readConsolidatedPreferences(
   if (!entry) {
     let build = preferenceBuilds.get(key);
     if (!build) {
-      build = readCorpus()
-        .then((result) => {
-          const built = { ...result, refresh: null };
+      const slice = new PreferenceBuildSlice();
+      const result = readCorpus(slice)
+        .then((read) => {
+          const built = { ...read, refresh: null };
           preferencesByKey.set(key, built);
           return built;
         })
         .finally(() => preferenceBuilds.delete(key));
+      build = { slice, result };
       preferenceBuilds.set(key, build);
     }
-    entry = await build;
+    if (caller === "recall") build.slice.join();
+    entry = await build.result;
   }
 
   const statusVersion = statusOf();
@@ -295,7 +352,7 @@ export async function readConsolidatedPreferences(
   }
   if (entry.refresh === null && now - entry.loadedAt >= PREFERENCE_REFRESH_MS) {
     const stale = entry;
-    stale.refresh = readCorpus()
+    stale.refresh = readCorpus(new BackgroundSlice())
       .then((result) => void Object.assign(stale, result))
       .catch((err) => log.debug(`preferences refresh failed (previous result kept): ${err}`))
       .finally(() => {
