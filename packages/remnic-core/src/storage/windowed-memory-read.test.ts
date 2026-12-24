@@ -40,6 +40,19 @@ test("a limited window order starts with exactly the paths of the full order", (
   }
 });
 
+test("the window order follows the age of a memory, not its category", () => {
+  const newestFirst = [
+    "/store/facts/2026-12-24/fact-1798080430034-c.md",
+    "/store/rules/2026-12-24/rule-1798080427364-b.md",
+    "/store/facts/2026-12-24/entity-1798080427000-b.md",
+    "/store/decisions/2026-12-24/decision-1798080420000-a.md",
+    "/store/facts/2026-12-23/fact-1797993600000-a.md",
+    "/store/skills/2026-01-01/skill-1767225600000-a.md",
+    "/store/rules/no-day/rule-1798080430099-d.md",
+  ];
+  assert.deepEqual(orderWindowPaths([...newestFirst].reverse(), "/store/corrections"), newestFirst);
+});
+
 test("a limited window order does not sort the whole store", (t) => {
   const paths = listing(1, 50_000);
   const compare = String.prototype.localeCompare;
