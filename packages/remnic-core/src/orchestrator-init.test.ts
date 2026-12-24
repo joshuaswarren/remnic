@@ -1645,6 +1645,8 @@ test("daemon start builds the fact-hash index once in the background and a save 
   let releaseCorpus: (() => void) | undefined;
   try {
     const storage = await orchestrator.getStorage("default");
+    // Storage objects that strip citations differently cannot share an index, so this one has to build its own.
+    storage.citationTemplateHistory = ["[[{sessionId}]]"];
     const realRead = storage.readAllMemories.bind(storage);
     let corpusReads = 0;
     let signalStarted!: () => void;

@@ -47,9 +47,11 @@ Remnic's `localLlmUrl` and `localLlmFastUrl` point here. One proxy, three rules:
    If RECALL_POOL_FILE is unset/disabled, recall ops get 503 immediately (no
    fallback to the extraction pool — that path recreates 30–70 s recall stalls).
    remnic-server is the only client of this proxy. NO MiniMax or other
-   fallback: pool missing/disabled fails 503 immediately; engine busy
-   (429/5xx/transport error) waits 10 s per retry until CHAT_TIMEOUT_S,
-   then 503. Caller deadlines are respected structurally: the disconnect
+   fallback: pool missing/disabled fails 503 immediately; a target that is
+   busy or failing (429/5xx/transport error) is skipped for a while (see
+   `cooldown_s`: a full one only as long as it asks) and tried again until
+   CHAT_TIMEOUT_S, then 503. The 503 comes sooner when no target can be back
+   by then. Caller deadlines are respected structurally: the disconnect
    watcher aborts any wait the moment the caller gives up (fast ops cap at
    localLlmFastTimeoutMs=150 s, task ops at localLlmTimeoutMs=600 s).
 2. Every other GET (/v1/models, backend detection) passes to MiniMax. Any
@@ -72,6 +74,7 @@ import json
 import math
 import os
 import random
+import re
 import select
 import socket
 import ssl
@@ -95,7 +98,8 @@ GENERAL_POOL_FILE = os.environ.get("GENERAL_POOL_FILE", "")
 
 CANCEL_POLL = 0.1  # downstream liveness poll cadence; bounds cancel latency and watcher join
 BUSY_STATUSES = {429, 500, 502, 503}  # engine busy/unavailable: wait and retry, never fall back
-BUSY_WAIT_S = 10.0      # pause between retries while the engine is busy
+BUSY_WAIT_S = 10.0      # a target that answers 429 without naming a wait is skipped this long
+MIN_BUSY_WAIT_S = 1.0   # shortest skip, whatever wait the target names
 CHAT_TIMEOUT_S = 600.0  # total budget per chat request including busy waits (caller caps: 150 s fast / 600 s task; abort ends waits)
 TIMEOUT_STATUS = 504    # computed upstream timeout expired; the call is not retried
 MAX_POOL_INFLIGHT = int(os.environ.get("POOL_MAX_INFLIGHT", "2"))  # Studio chat requests in flight at once
@@ -566,12 +570,45 @@ def _target_semaphore(pool_file, target):
         return sem
 
 
+def cooldown_s(status, retry_after, data):
+    """How long to skip a target that just failed.
+
+    A 429 or 503 may say when to come back: Retry-After in seconds, or
+    LiteLLM's "Try again in N seconds" in the text. That wait counts, up to
+    FAIL_COOLDOWN_S. A 429 without one comes from a server that works but is
+    full, so it gets BUSY_WAIT_S. The full FAIL_COOLDOWN_S is as long as a whole
+    embed call may take: one 429 used to fail every embedding for that long.
+    """
+    if status not in (429, 503):
+        return FAIL_COOLDOWN_S
+    named = (re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*", retry_after or "")
+             or re.search(r"try again in (\d+(?:\.\d+)?) ?s(?:ec(?:ond)?s?)?\b",
+                          data.decode("utf-8", "replace"), re.IGNORECASE))
+    if named:
+        wait = max(MIN_BUSY_WAIT_S, float(named[1]))
+    else:
+        wait = BUSY_WAIT_S if status == 429 else FAIL_COOLDOWN_S
+    return min(FAIL_COOLDOWN_S, wait)
+
+
+def _skip_target(target_key, seconds):
+    """Skip a target for a while and return when that ends. The caller holds _lock.
+
+    Calls overlap: a short wait must not end the longer cooldown another call set.
+    """
+    until = max(_target_down_until.get(target_key, 0.0), time.monotonic() + seconds)
+    _target_down_until[target_key] = until
+    return until
+
+
 def _acquire_target(pool_file, targets, downstream, deadline, queue_label, priority=False):
     """First target with a free slot; None once the deadline passes.
 
     A target inside its failure cooldown is skipped. When every target is
     busy or down the caller waits (cancel-aware) — for a down-only pool it
-    wakes no later than the earliest cooldown end. A priority caller gets
+    wakes no later than the earliest cooldown end. When every target is down
+    until the deadline or later, the answer is None at once: waiting cannot
+    help, and the caller can use its own fallback now. A priority caller gets
     first claim on the next freed slot: ordinary callers hold back while
     any priority caller is queued, so queued extraction drains ahead of
     summary work.
@@ -585,6 +622,8 @@ def _acquire_target(pool_file, targets, downstream, deadline, queue_label, prior
             if now >= deadline:
                 return None
             with _lock:
+                if all(_target_down_until.get((pool_file, t["base"]), 0.0) >= deadline for t in targets):
+                    return None
                 hold_back = not priority and _priority_waiters.get(pool_file, 0) > 0
                 # Available targets tried in weighted-random order (weight: more
                 # free capacity on a stronger box pulls proportionally more calls).
@@ -802,20 +841,21 @@ def _timed_out(err):
 
 
 def post(base, path, payload, auth, downstream, timeout=CHAT_TIMEOUT_S):
+    """One upstream call: (status, body, the Retry-After header of a refusal or None)."""
     headers = {"Content-Type": "application/json"}
     if auth:
         headers["Authorization"] = auth
     req = urllib.request.Request(base + path, data=json.dumps(payload).encode(), headers=headers, method="POST")
     try:
         with _cancellable_open(req, timeout, downstream) as resp:
-            return resp.status, resp.read()
+            return resp.status, resp.read(), None
     except urllib.error.HTTPError as err:
-        return err.code, getattr(err, "drained_body", b"")
+        return err.code, getattr(err, "drained_body", b""), err.headers.get("Retry-After")
     except CallerDisconnected:
         raise
     except (OSError, http.client.HTTPException) as err:
         status = TIMEOUT_STATUS if _timed_out(err) else 502
-        return status, json.dumps({"error": str(err)}).encode()
+        return status, json.dumps({"error": str(err)}).encode(), None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -886,8 +926,9 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         # Cap the attempt by the pool deadline so a late attempt
                         # cannot hold the slot past the aggregate budget.
-                        status, data = post(target["base"], self.path, body, auth, self.connection,
-                                            min(request_timeout_s(payload), max(0.0, deadline - time.monotonic())))
+                        status, data, retry_after = post(
+                            target["base"], self.path, body, auth, self.connection,
+                            min(request_timeout_s(payload), max(0.0, deadline - time.monotonic())))
                         mark_down = status in BUSY_STATUSES
                     finally:
                         with _lock:
@@ -896,7 +937,7 @@ class Handler(BaseHTTPRequestHandler):
                             # Publish the cooldown before the slot is released
                             # so a queued waiter cannot claim a known-bad target.
                             if mark_down:
-                                _target_down_until[target_key] = time.monotonic() + FAIL_COOLDOWN_S
+                                _skip_target(target_key, cooldown_s(status, retry_after, data))
                 finally:
                     sem.release()
                 if not mark_down:
@@ -989,8 +1030,8 @@ class Handler(BaseHTTPRequestHandler):
                         # Per-attempt timeout is capped by the pool deadline so
                         # a late attempt cannot hold the slot past the budget.
                         left = max(0.0, deadline - time.monotonic())
-                        status, data = post(target["base"], self.path, body, auth, self.connection,
-                                            min(EMBED_TIMEOUT_S, left))
+                        status, data, retry_after = post(
+                            target["base"], self.path, body, auth, self.connection, min(EMBED_TIMEOUT_S, left))
                         ok200 = status == 200 and _embed_rows_ok(
                             data, expected_dims, expected_count, payload.get("encoding_format") == "base64")
                         # A timeout the call's own deadline cut short says nothing about the member.
@@ -1003,8 +1044,7 @@ class Handler(BaseHTTPRequestHandler):
                             # Publish cooldown before the slot is released so a
                             # queued waiter cannot claim a known-bad target.
                             if mark_down:
-                                until = time.monotonic() + FAIL_COOLDOWN_S
-                                _target_down_until[target_key] = until
+                                until = _skip_target(target_key, cooldown_s(status, retry_after, data))
                                 if status == TIMEOUT_STATUS:
                                     ran_out[target_key] = until
                             too_slow = len(ran_out) == len({t["base"] for t in targets})

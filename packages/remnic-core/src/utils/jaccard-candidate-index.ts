@@ -3,15 +3,27 @@
  * comparing every set to every other one.
  *
  * Two sets at or above the floor must share most of their tokens. So each set
- * is listed under only its few rarest tokens, and two sets that can reach the
- * floor are always listed under a token they share. A pair that is returned
- * may still fall short: the caller scores it. A pair that is not returned
- * cannot reach the floor.
+ * is listed under only a run of its rarest tokens, and two sets that can reach
+ * the floor always meet under a token they share. A pair that is returned may
+ * still fall short: the caller scores it. A pair that is not returned cannot
+ * reach the floor.
+ *
+ * Each set has two runs. Against any set it must share `floor × size` tokens,
+ * which gives the long run. Against a set at least as large it must share
+ * `2 × floor / (1 + floor) × size`, which is more, so a shorter run is enough.
+ * The rarest token a pair shares is in the smaller set's short run and in the
+ * larger set's long run, so a pair is looked up only where those two meet. A
+ * tag most sets carry then stays out of the short runs, and sets that share
+ * nothing else are not paired through it.
  */
 
 export interface JaccardCandidateIndex {
-  /** Positions below `index` that may reach the floor with it, ascending. */
-  before(index: number): number[];
+  /**
+   * Positions below `index` that may reach the floor with it, ascending. Each
+   * is found when the caller asks for it, so a caller that stops at its first
+   * match does not pay for the rest of a long list.
+   */
+  before(index: number): Iterable<number>;
   /** Positions above `index` that may reach the floor with it, ascending. */
   after(index: number): number[];
 }
@@ -31,6 +43,28 @@ const OVERLAP_ROUNDING_SLACK = 1e-9;
 function compareCodeUnits(left: string, right: string): number {
   if (left === right) return 0;
   return left < right ? -1 : 1;
+}
+
+/** Sets listed under each token: by their long run, and by their short run. */
+interface TokenPostings {
+  long: Map<string, number[]>;
+  short: Map<string, number[]>;
+}
+
+function appendPosting(postings: Map<string, number[]>, token: string, index: number): void {
+  const posting = postings.get(token);
+  if (posting) posting.push(index);
+  else postings.set(token, [index]);
+}
+
+/**
+ * A set that must share `minShared` tokens has `minShared - 1` of them after
+ * the rarest one it shares. So that rarest shared token is among the set's
+ * first `size - minShared + 1` tokens, rarest first.
+ */
+function runLength(size: number, minSharedRatio: number): number {
+  const minShared = Math.max(1, Math.ceil(minSharedRatio * size - OVERLAP_ROUNDING_SLACK));
+  return Math.max(0, size - minShared + 1);
 }
 
 export function buildJaccardCandidateIndex(
@@ -53,60 +87,82 @@ export function buildJaccardCandidateIndex(
   }
 
   const partitionOf = options.partitionOf;
-  const postingsByPartition = new Map<string | undefined, Map<string, number[]>>();
-  const listedTokens: Array<string[] | null> = [];
+  const minSharedWithLargerRatio = (2 * minJaccard) / (1 + minJaccard);
+  const postingsByPartition = new Map<string | undefined, TokenPostings>();
+  const listed: Array<{ longRun: string[]; shortRunLength: number } | null> = [];
 
   for (let index = 0; index < sets.length; index += 1) {
     const set = sets[index];
     if (!set || set.size === 0) {
-      listedTokens.push(null);
+      listed.push(null);
       continue;
     }
     const rarestFirst = [...set].sort(
       (left, right) =>
         (frequency.get(left) ?? 0) - (frequency.get(right) ?? 0) || compareCodeUnits(left, right),
     );
-    const minShared = Math.max(1, Math.ceil(minJaccard * set.size - OVERLAP_ROUNDING_SLACK));
-    const tokens = rarestFirst.slice(0, Math.max(0, set.size - minShared + 1));
-    listedTokens.push(tokens);
+    const longRun = rarestFirst.slice(0, runLength(set.size, minJaccard));
+    const shortRunLength = Math.min(longRun.length, runLength(set.size, minSharedWithLargerRatio));
+    listed.push({ longRun, shortRunLength });
 
     const partition = partitionOf ? partitionOf(index) : undefined;
     let postings = postingsByPartition.get(partition);
     if (!postings) {
-      postings = new Map();
+      postings = { long: new Map(), short: new Map() };
       postingsByPartition.set(partition, postings);
     }
-    for (const token of tokens) {
-      const posting = postings.get(token);
-      if (posting) posting.push(index);
-      else postings.set(token, [index]);
+    for (let at = 0; at < longRun.length; at += 1) {
+      appendPosting(postings.long, longRun[at], index);
+      if (at < shortRunLength) appendPosting(postings.short, longRun[at], index);
     }
   }
 
-  const collect = (index: number, above: boolean): number[] => {
-    const tokens = listedTokens[index];
-    if (!tokens) return [];
+  /** The listings that can hold a set `index` reaches the floor with. Each is ascending. */
+  const peerListings = (index: number): number[][] => {
+    const entry = listed[index];
+    if (!entry) return [];
     const postings = postingsByPartition.get(partitionOf ? partitionOf(index) : undefined);
     if (!postings) return [];
+    const listings: number[][] = [];
+    for (let run = 0; run < entry.longRun.length; run += 1) {
+      // This set's short run meets the other set's long run, and its long run
+      // the other's short run. A short run is the start of the long one, so a
+      // token in both needs only the long listing.
+      const posting = (run < entry.shortRunLength ? postings.long : postings.short).get(entry.longRun[run]);
+      if (posting) listings.push(posting);
+    }
+    return listings;
+  };
+
+  function* before(index: number): Generator<number> {
+    const listings = peerListings(index);
+    const cursors = new Int32Array(listings.length);
+    let last = -1;
+    for (;;) {
+      // The lowest position not yet returned, across the listings.
+      let next = index;
+      for (let listing = 0; listing < listings.length; listing += 1) {
+        const posting = listings[listing];
+        let at = cursors[listing];
+        while (at < posting.length && posting[at] <= last) at += 1;
+        cursors[listing] = at;
+        if (at < posting.length && posting[at] < next) next = posting[at];
+      }
+      if (next >= index) return;
+      last = next;
+      yield next;
+    }
+  }
+
+  const after = (index: number): number[] => {
     const found = new Set<number>();
-    for (const token of tokens) {
-      const posting = postings.get(token);
-      if (!posting) continue;
-      if (above) {
-        for (let at = posting.length - 1; at >= 0 && posting[at] > index; at -= 1) {
-          found.add(posting[at]);
-        }
-      } else {
-        for (let at = 0; at < posting.length && posting[at] < index; at += 1) {
-          found.add(posting[at]);
-        }
+    for (const posting of peerListings(index)) {
+      for (let at = posting.length - 1; at >= 0 && posting[at] > index; at -= 1) {
+        found.add(posting[at]);
       }
     }
     return [...found].sort((left, right) => left - right);
   };
 
-  return {
-    before: (index) => collect(index, false),
-    after: (index) => collect(index, true),
-  };
+  return { before, after };
 }

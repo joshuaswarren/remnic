@@ -57,6 +57,25 @@ test("the store is walked once for a source that does not exist", options, async
   assert.equal(walks(), 1);
 });
 
+test("a walk lets other work run between the files of the store", options, async (t) => {
+  const { storage } = await makeStore(t);
+  const { id, filePath } = await writeSource(storage);
+  const listed = [`${filePath}.other.md`, filePath];
+  let walking = true;
+  let ranDuringWalk = false;
+  t.mock.method(storage, "collectActiveMemoryPaths", async () => {
+    setImmediate(() => (ranDuringWalk = walking));
+    return listed;
+  });
+  // Every look at the clock is 10 ms later, so each slice is over as soon as it is checked.
+  let clock = 0;
+  t.mock.method(performance, "now", () => (clock += 10));
+  const found = await storage.findExistingMemoryPaths([id]);
+  walking = false;
+  assert.deepEqual(found, new Map([[id, [filePath]]]));
+  assert.ok(ranDuringWalk);
+});
+
 test("a source that comes back to its usual place is found at once", options, async (t) => {
   const { storage, walks } = await makeStore(t);
   const { id, filePath } = await writeSource(storage);

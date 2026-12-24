@@ -451,6 +451,9 @@ export class LocalLlmRateLimitSession {
   readonly settings: LocalLlmRateLimitSettings;
 
   /**
+   * @param highPriority a recall waits for this call. It never waits for a
+   * full server: it skips the request while a backoff runs and does not retry a
+   * rate-limit response, because the recall can go on without the answer.
    * @param waitBudgetMs the caller's per-attempt time budget. Waiting for the
    * endpoint backoff or a concurrency slot never exceeds it, and a backoff
    * longer than it skips the request instead (fail open to the caller).
@@ -476,7 +479,7 @@ export class LocalLlmRateLimitSession {
     for (;;) {
       const remainingMs = endpointBackoffRemainingMs(this.endpoint);
       if (remainingMs > 0) {
-        if (remainingMs > Math.min(this.settings.backoffMaxMs, deadlineMs - Date.now())) {
+        if (this.highPriority || remainingMs > Math.min(this.settings.backoffMaxMs, deadlineMs - Date.now())) {
           return { kind: "skip", reason: "backoff", remainingMs };
         }
         if (!(await waitWithSignal(remainingMs, signal))) return { kind: "aborted" };
@@ -509,7 +512,7 @@ export class LocalLlmRateLimitSession {
     const hintMs = serverRetryHintMs(retryAfterHeader, bodyText);
     const delayMs = computeRateLimitDelayMs(consecutive, this.settings, hintMs);
     extendEndpointBackoff(this.endpoint, delayMs);
-    if (this.retries >= this.settings.retryCount || delayMs > Math.min(this.settings.backoffMaxMs, this.waitBudgetMs)) {
+    if (this.highPriority || this.retries >= this.settings.retryCount || delayMs > Math.min(this.settings.backoffMaxMs, this.waitBudgetMs)) {
       return { kind: "give-up", delayMs, retries: this.retries };
     }
     this.retries += 1;

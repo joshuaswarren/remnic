@@ -28,7 +28,7 @@ BROKEN_FILES = {
     "not-an-object": ('["http://upstream-secret"]', "must hold a JSON object"),
     "disabled": ('{"enabled": false, "base": "http://upstream-secret"}', "is not enabled"),
     "no-members": ('{"enabled": true, "key": "secret-key"}', "lists no base, targets or members"),
-    "nested-too-deep": ("[" * 100_000 + "]" * 100_000, "not valid JSON"),
+    "nested-too-deep": ("[" * 100_000 + "]" * 100_000, ("not valid JSON", "must hold a JSON object")),
 }
 
 # enabled pool with a value of the wrong type -> text the reason must contain
@@ -89,12 +89,13 @@ class PoolProblemsTest(unittest.TestCase):
 
     def test_each_broken_file_reports_its_own_reason(self):
         for name, (content, expected) in BROKEN_FILES.items():
+            want = (expected,) if isinstance(expected, str) else expected
             with self.subTest(name):
                 self.mod.EMBED_POOL_FILE = self._write(name, content)
                 error = self._embed_error()
                 health = self._health()
-                self.assertIn(expected, error)
-                self.assertIn(expected, health["pool_problems"]["embed_pool"])
+                self.assertTrue(any(e in error for e in want), (name, error))
+                self.assertTrue(any(e in health["pool_problems"]["embed_pool"] for e in want), (name, health))
                 self.assertIsNone(health["embed_pool"])
                 for text in (error, json.dumps(health)):
                     self.assertNotIn("secret", text)

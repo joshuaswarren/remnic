@@ -78,6 +78,20 @@ export function findSemanticDuplicatePairs(activeMemories: MemoryFile[]): Semant
     partitionOf: (index) => ordered[index].frontmatter.category,
   });
 
+  // Memories with the same normalized content share a number. Each memory is
+  // normalized at most once, and only if it has a look-alike to be compared with.
+  const numberByContent = new Map<string, number>();
+  const contentNumbers = new Int32Array(ordered.length).fill(-1);
+  const contentNumberAt = (index: number): number => {
+    if (contentNumbers[index] === -1) {
+      const normalized = normalizeContent(ordered[index].content);
+      const known = numberByContent.get(normalized);
+      contentNumbers[index] = known ?? numberByContent.size;
+      if (known === undefined) numberByContent.set(normalized, numberByContent.size);
+    }
+    return contentNumbers[index];
+  };
+
   const pairs: SemanticDuplicatePair[] = [];
   const claimed = new Set<string>();
 
@@ -86,7 +100,6 @@ export function findSemanticDuplicatePairs(activeMemories: MemoryFile[]): Semant
     if (claimed.has(candidate.frontmatter.id)) continue;
     const candidateTokens = tokens[candidateIndex];
     if (!candidateTokens) continue;
-    let candidateNormalized: string | undefined;
 
     for (const canonicalIndex of lookAlikes.before(candidateIndex)) {
       const canonical = ordered[canonicalIndex];
@@ -97,10 +110,11 @@ export function findSemanticDuplicatePairs(activeMemories: MemoryFile[]): Semant
       const shorter = Math.min(candidateTokens.size, canonicalTokens.size);
       const longer = Math.max(candidateTokens.size, canonicalTokens.size);
       if (shorter / longer < SEMANTIC_DUPLICATE_MIN_LENGTH_RATIO) continue;
+      // Exact copies belong to the exact-duplicate rule. Checked before the
+      // words are scored: every copy of one memory is a look-alike of every
+      // other, and a number compare is all a pair of copies should cost.
+      if (contentNumberAt(canonicalIndex) === contentNumberAt(candidateIndex)) continue;
       if (jaccardSimilarity(candidateTokens, canonicalTokens) < SEMANTIC_DUPLICATE_MIN_JACCARD) continue;
-      // Exact copies belong to the exact-duplicate rule. Few pairs get this far.
-      candidateNormalized ??= normalizeContent(candidate.content);
-      if (normalizeContent(canonical.content) === candidateNormalized) continue;
 
       pairs.push({ candidate, canonical });
       claimed.add(candidate.frontmatter.id);

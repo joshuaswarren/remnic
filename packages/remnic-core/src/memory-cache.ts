@@ -10,6 +10,11 @@ import {
   settleRuleViewChange,
 } from "./storage/rule-view-changes.js";
 import { clearEntityFiles, forgetEntityFiles } from "./storage/entity-file-reuse.js";
+import {
+  isFactHashIndexOffered,
+  withdrawAllFactHashIndexes,
+  withdrawFactHashIndex,
+} from "./storage/fact-hash-index-handover.js";
 import { clearQmdRecallCache, qmdRecallCacheSize } from "./qmd-recall-cache.js";
 
 interface CacheEntry {
@@ -36,6 +41,8 @@ interface CacheEntry {
 export interface HotCacheStatEntry {
   mtimeMs: number;
   size: number;
+  /** Lets `keptMemory` reuse the scan's read. Absent when the file had changed too shortly before that read. */
+  settledRead?: { ino: number; ctimeMs: number; readAtMs: number };
 }
 
 /** COS-825: per-file stat snapshot carried by a hot-cache entry. */
@@ -96,6 +103,16 @@ export function getCachedMemories(
 ): MemoryFile[] | null {
   const entry = getVersionedCacheEntry(hotCacheByDir, baseDir, currentVersion, keyId, ttlMs);
   return entry ? [...entry.memories.values()] : null;
+}
+
+/** What {@link getCachedMemories} would copy right now, or null. The same map means the same read of the store. */
+export function servedHotMemories(
+  baseDir: string,
+  currentVersion: number,
+  keyId: string,
+  ttlMs: number,
+): ReadonlyMap<string, MemoryFile> | null {
+  return getVersionedCacheEntry(hotCacheByDir, baseDir, currentVersion, keyId, ttlMs)?.memories ?? null;
 }
 
 export function setCachedMemories(
@@ -743,6 +760,14 @@ export const ALL_CACHE_LAYERS: readonly MemoryCacheLayer[] = [
     invalidateForDir: (baseDir) => void reusableReadsByDir.delete(baseDir),
     clearAll: () => reusableReadsByDir.clear(),
     hasEntriesFor: (baseDir) => (reusableReadsByDir.get(baseDir)?.files.size ?? 0) > 0,
+  },
+  {
+    name: "fact-hash-index-offer",
+    scope: "dir",
+    evictOn: { "memory-create": true, "memory-mutate": true, "secure-key-change": true },
+    invalidateForDir: withdrawFactHashIndex,
+    clearAll: withdrawAllFactHashIndexes,
+    hasEntriesFor: isFactHashIndexOffered,
   },
   {
     name: "qmd-search",

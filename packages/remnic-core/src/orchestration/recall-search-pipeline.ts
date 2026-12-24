@@ -140,7 +140,7 @@ export interface RecallSearchPipelineDeps {
   readonly fastLlmForRerank: {
     chatCompletion: (
       messages: Array<{ role: string; content: string }>,
-      options?: { maxTokens?: number; temperature?: number; timeoutMs?: number; operation?: string; priority?: "recall-critical" | "background" },
+      options?: { maxTokens?: number; temperature?: number; timeoutMs?: number; operation?: string; priority?: "recall-critical" | "background"; signal?: AbortSignal },
     ) => Promise<{ content: string } | null>;
   };
   fetchQmdMemoryResultsWithArtifactTopUp(

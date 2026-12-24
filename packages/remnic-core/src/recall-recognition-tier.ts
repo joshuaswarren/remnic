@@ -59,7 +59,7 @@ const RECOGNITION_INDEX_FILE = "index_recognition.json";
 export const RECOGNITION_PROMPT_HEADER =
   "Memory index — one line per memory. Name the ids that bear on the question.";
 export const RECOGNITION_PROMPT_FOOTER =
-  "Answer with the relevant ids only, comma-separated. If none bear on the question, answer with nothing.";
+  "Answer with the relevant ids only, comma-separated. If none bear on the question, answer with [].";
 
 export interface RecognitionIndexEntry {
   /** Stable memory id. Candidates always come back in index order. */
@@ -306,6 +306,11 @@ export interface RecognitionRunResult {
  * Run the recognition pass: the FULL index goes into one prompt, the
  * recognizer names ids, unknown ids are dropped, and the kept ids come
  * back in index order so downstream merging stays deterministic.
+ *
+ * Throws when the recognizer gives no answer. A client answers null when its
+ * model is full, too slow or off, and also when the model says nothing at all.
+ * None of that is a verdict on the memories, so the caller falls back to vector
+ * search. "None of them" is an answer of its own, `[]`.
  */
 export async function runRecognitionTier(
   query: string,
@@ -315,7 +320,9 @@ export async function runRecognitionTier(
   if (entries.length === 0) {
     return { ids: [], dropped: [], skipped: true };
   }
-  const raw = parseRecognizerIds(await recognize(buildRecognitionPrompt(query, entries)));
+  const output = await recognize(buildRecognitionPrompt(query, entries));
+  if (output === null || output === undefined) throw new Error("the model gave no answer");
+  const raw = parseRecognizerIds(output);
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
   const picked = new Set(raw.filter((token) => byId.has(token)));
   return {

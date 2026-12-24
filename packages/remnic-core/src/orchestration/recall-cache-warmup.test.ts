@@ -69,7 +69,7 @@ async function withStore(
 test("a warmed store answers the first recall's preferences, rules and procedures without reading memory files", async () => {
   await withStore(async ({ storage, deps, reads }) => {
     await warmRecallCaches(deps, storage, NEVER_ABORTED);
-    assert.ok(reads.corpus > 0 && reads.files > 0, "the warm-up itself must do the reading");
+    assert.ok(reads.corpus > 0, "the warm-up itself must do the reading");
     reads.corpus = 0;
     reads.files = 0;
 
@@ -233,7 +233,8 @@ test("startup warms the storage that recall reads through, without holding the r
 
     await orchestrator.initialize();
     await orchestrator.deferredReady;
-    await eventually(async () => reads === 2, "the fact-hash build and the preference warm-up to start reading");
+    // The fact-hash index is taken from the primary storage, so only the preferences read the corpus here.
+    await eventually(async () => reads === 1, "the preference warm-up to start reading");
 
     // A recall that arrives now waits for the read already running; a later one reads nothing.
     const preferenceDeps = {
@@ -244,7 +245,7 @@ test("startup warms the storage that recall reads through, without holding the r
     corpus.resolve();
     assert.equal((await early)?.length, 1);
     assert.equal((await loadIrcPreferences(preferenceDeps, [recallStorage]))?.length, 1);
-    assert.equal(reads, 2);
+    assert.equal(reads, 1);
   } finally {
     corpus.resolve();
     await orchestrator.destroy().catch(() => undefined);

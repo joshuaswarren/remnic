@@ -9,7 +9,7 @@
 import type { Stats } from "node:fs";
 import { stat } from "node:fs/promises";
 import { isHotReuseAllowed } from "./hot-cache-retention.js";
-import { type ReusableRead, reusableReadsFor } from "./memory-cache.js";
+import { getHotCacheEntry, type ReusableRead, reusableReadsFor } from "./memory-cache.js";
 import type { StorageManager } from "./storage.js";
 import type { MemoryFile } from "./types.js";
 
@@ -29,8 +29,13 @@ const MAX_FILES_PER_STORE = 20_000;
  * What identifies one version of a file. The change time is part of it because,
  * unlike the modification time, no program can set it back.
  */
-function stampOf({ ino, size, mtimeMs, ctimeMs }: Stats): string {
+function stampOf({ ino, size, mtimeMs, ctimeMs }: Pick<Stats, "ino" | "size" | "mtimeMs" | "ctimeMs">): string {
   return `${ino}:${size}:${mtimeMs}:${ctimeMs}`;
+}
+
+/** True when the file last changed long enough before the read for its times to tell the next change apart. */
+export function hadSettled({ mtimeMs, ctimeMs }: Pick<Stats, "mtimeMs" | "ctimeMs">, readAtMs: number): boolean {
+  return readAtMs - Math.max(mtimeMs, ctimeMs) >= SETTLE_MS;
 }
 
 /** The files kept for this store, or null when the hot-memories cache or its reuse is switched off. */
@@ -40,16 +45,42 @@ function keptReads(storage: UnchangedReadStorage): Map<string, ReusableRead> | n
 }
 
 /**
+ * What the last corpus scan read from this file. After a restart the scan has read every rule and procedure
+ * before the first view of them is built, and reading them all again slowed the first recall (#4066).
+ */
+function scannedRead(storage: UnchangedReadStorage, filePath: string): ReusableRead | undefined {
+  const entry = getHotCacheEntry(storage.dir, storage.hotCacheKeyId());
+  const memory = entry?.memories.get(filePath);
+  const stamp = entry?.stats.get(filePath);
+  if (!memory || !stamp?.settledRead) return undefined;
+  const { readAtMs } = stamp.settledRead;
+  return { stamp: stampOf({ ...stamp, ...stamp.settledRead }), memory, readAtMs };
+}
+
+/**
  * The memory kept for this file if `current`, a stat the caller has just taken,
  * shows the version it came from. Null when the file must be read. As a safety
  * net for file systems without reliable times and inodes, a file is read again
  * once per `hotMemoriesCacheTtlMs`.
  */
 export function keptMemory(storage: UnchangedReadStorage, filePath: string, current: Stats): ReusableRead | null {
-  const kept = keptReads(storage)?.get(filePath);
-  if (!kept || kept.stamp !== stampOf(current)) return null;
+  const files = keptReads(storage);
+  if (files === null) return null;
+  const stamp = stampOf(current);
   const ttlMs = storage.hotCacheTtlMs();
-  return ttlMs === 0 || Date.now() - kept.readAtMs < ttlMs ? kept : null;
+  const isCurrent = (read: ReusableRead | undefined): read is ReusableRead =>
+    read !== undefined && read.stamp === stamp && (ttlMs === 0 || Date.now() - read.readAtMs < ttlMs);
+  const kept = files.get(filePath);
+  if (isCurrent(kept)) return kept;
+  const scanned = scannedRead(storage, filePath);
+  return isCurrent(scanned) ? scanned : null;
+}
+
+/** The memory read from this file earlier, or null when the file must be read. */
+export async function unchangedMemory(storage: UnchangedReadStorage, filePath: string): Promise<MemoryFile | null> {
+  if (keptReads(storage) === null) return null;
+  const current = await stat(filePath).catch(() => null);
+  return current === null ? null : (keptMemory(storage, filePath, current)?.memory ?? null);
 }
 
 /** Read the file and keep the memory if no write overtook the read. `before` is a stat taken just before. */
@@ -64,7 +95,7 @@ export async function readAndKeepMemory(
   kept?.delete(filePath);
   const readAtMs = Date.now();
   const memory = await storage.readMemoryByPath(filePath);
-  if (kept === null || memory === null || Date.now() - Math.max(before.mtimeMs, before.ctimeMs) < SETTLE_MS) return memory;
+  if (kept === null || memory === null || !hadSettled(before, Date.now())) return memory;
   const stamp = stampOf(before);
   const after = await stat(filePath).catch(() => null);
   if (after === null || stampOf(after) !== stamp) return memory;

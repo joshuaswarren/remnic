@@ -41,7 +41,7 @@ export async function warmRecallCaches(
 
   // With the hot-memories cache off these reads are never kept.
   if (storage.isHotCacheEnabled()) {
-    steps.push(["preferences", async () => void (await loadIrcPreferences(deps, [storage]))]);
+    steps.push(["preferences", async () => void (await loadIrcPreferences(deps, [storage], "warmup"))]);
     const rules = resolveVerifiedRulesPlan(deps);
     // The rule search opens its own storage without a secure-store key, so it
     // looks its caches up under the empty key id. Rules loaded under a key

@@ -1,3 +1,5 @@
+import { log } from "./logger.js";
+
 export interface RerankCandidate {
   id: string;
   originalIndex: number;
@@ -187,15 +189,19 @@ export async function rerankLocalOrNoop(opts: {
         timeoutMs?: number;
         operation?: string;
         priority?: "recall-critical" | "background";
+        signal?: AbortSignal;
       }
     ) => Promise<{ content: string } | null>;
   };
   enabled: boolean;
+  /** Limit for the whole rerank, the wait for the model included. */
   timeoutMs: number;
   maxCandidates: number;
   cache?: RerankCache;
   cacheEnabled: boolean;
   cacheTtlMs: number;
+  /** Aborts when the recall no longer waits for this rerank. */
+  signal?: AbortSignal;
 }): Promise<string[] | null> {
   if (!opts.enabled) return null;
 
@@ -222,19 +228,37 @@ export async function rerankLocalOrNoop(opts: {
 
   const timeoutMs = Math.min(opts.timeoutMs, 2500);
 
-  const res = await opts.local.chatCompletion(
-    [
-      { role: "system", content: system },
-      { role: "user", content: user },
-    ],
-    {
-      maxTokens: rerankOutputTokenBudget(ids.length),
-      temperature: 0.0,
-      timeoutMs,
-      operation: "rerank",
-      priority: "recall-critical",
-    }
-  );
+  // The client runs one recall-critical request at a time and starts its own
+  // timer only when a request's turn comes. Without a signal, a rerank that no
+  // recall waits for any more still takes its turn, and the next recalls wait
+  // behind it. Not AbortSignal.timeout(): it throws on a fractional limit.
+  const limit = new AbortController();
+  const limitTimer = setTimeout(() => limit.abort(), timeoutMs);
+  const signal = opts.signal ? AbortSignal.any([opts.signal, limit.signal]) : limit.signal;
+  let res: { content: string } | null;
+  try {
+    res = await opts.local.chatCompletion(
+      [
+        { role: "system", content: system },
+        { role: "user", content: user },
+      ],
+      {
+        maxTokens: rerankOutputTokenBudget(ids.length),
+        temperature: 0.0,
+        timeoutMs,
+        operation: "rerank",
+        priority: "recall-critical",
+        signal,
+      }
+    );
+  } catch (err) {
+    // The local client answers an abort with null, the gateway chain rejects.
+    if (!signal.aborted) throw err;
+    log.debug("local rerank stopped before it had an answer; keeping pre-rerank order");
+    return null;
+  } finally {
+    clearTimeout(limitTimer);
+  }
   if (!res?.content) return null;
 
   const parsed = parseRerankResponse(
