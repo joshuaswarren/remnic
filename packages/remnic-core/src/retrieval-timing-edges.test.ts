@@ -12,6 +12,7 @@ import {
 import { RETRIEVAL_TIERS, isRetrievalTier } from "./retrieval-tiers.js";
 
 function config(principal?: string): never {
+  // SAFETY: the tested functions read only agentAccessHttp.principal from config.
   return { agentAccessHttp: { principal } } as never;
 }
 
@@ -136,5 +137,5 @@ test("the status payload counts the kept records", () => {
   const status = getRecallTimingStatus(cfg);
   assert.equal(status.count, 2);
   assert.equal(status.capacity, 50);
-  assert.equal(typeof status.generatedAt, "string");
+  assert.match(status.generatedAt, /^\d{4}-\d{2}-\d{2}T/);
 });
