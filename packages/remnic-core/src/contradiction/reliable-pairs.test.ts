@@ -14,6 +14,7 @@ function storage(overrides: Partial<StorageManager> = {}): StorageManager {
     readAllMemories: async () => [],
     readAllColdMemories: async () => [],
     ...overrides,
+    // SAFETY: the tests only call the memory-read paths stubbed above.
   } as StorageManager;
 }
 
