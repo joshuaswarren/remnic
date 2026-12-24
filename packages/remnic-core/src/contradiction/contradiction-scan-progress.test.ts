@@ -25,6 +25,7 @@ function memory(id: string, entityRef: string): MemoryFile {
   };
 }
 
+// SAFETY: literal carries every contradictionScan field; the assertion ties it to PluginConfig so a schema change fails typecheck here.
 const scanConfig = {
   enabled: true,
   cooldownDays: 30,
@@ -113,6 +114,7 @@ test("an independent verdict still cools down through lastReviewedAt, unchanged 
 test("maxPairsPerRun 0 candidates nothing (#4084 edge)", async () => {
   const memories = ["m1", "m2"].map((id) => memory(id, "entity:shared"));
   const hashes = new Map(memories.map((m) => [m.frontmatter.id ?? "", `hash-${m.frontmatter.id}`]));
+  // SAFETY: spread of scanConfig preserves the full config shape; only maxPairsPerRun is overridden for the zero-cap edge.
   const zero = { ...scanConfig, maxPairsPerRun: 0 } as typeof scanConfig;
   const result = await generatePairs(memories, () => undefined, zero, undefined, hashes);
   assert.deepEqual(result.pairs, []);

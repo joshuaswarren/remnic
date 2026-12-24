@@ -54,6 +54,7 @@ test("cleanExpiredCommitments ages a fulfilled commitment that has no updated li
 
     const old = await storage.writeMemory("fact", "an old promise, fulfilled long ago", { source: "test" });
     const recent = await storage.writeMemory("fact", "a fresh promise, fulfilled today", { source: "test" });
+    // SAFETY: tuple rows pair each memory id (optional in the type, asserted below) with its backdated ISO timestamp.
     for (const [id, created] of [
       [old.id, "2026-01-01T00:00:00.000Z"],
       [recent.id, new Date().toISOString()],
