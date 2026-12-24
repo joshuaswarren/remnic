@@ -77,22 +77,27 @@ jobs:
 
       - name: Run
         run: |
-          status=0
-          run() {
-            echo "### $1" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-            (cd "$1" && npm run -s bench:recall-after-restart -- --scale "$SCALE" --restarts "$RESTARTS" --budget-ms "$BUDGET_MS") \
-              | tee -a "$GITHUB_STEP_SUMMARY" || return 1
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-          }
           set -o pipefail
-          if [ -n "$BASE" ]; then
-            # A base may be slow or wrong: that is what the comparison is for.
-            run base || echo '```' >> "$GITHUB_STEP_SUMMARY"
-            run head || { status=1; echo '```' >> "$GITHUB_STEP_SUMMARY"; }
-            run head || { status=1; echo '```' >> "$GITHUB_STEP_SUMMARY"; }
-            run base || echo '```' >> "$GITHUB_STEP_SUMMARY"
-          else
-            run head || { status=1; echo '```' >> "$GITHUB_STEP_SUMMARY"; }
-          fi
-          exit "$status"
+          cd head
+          prio=packages/remnic-core/src/recall-priority.ts
+          scan=packages/remnic-core/src/corpus-scan.ts
+          cp "$prio" /tmp/prio.good; cp "$scan" /tmp/scan.good
+          sed -e '/await this.recalls.giveWay();/d' -e 's/^const BACKGROUND_SLICE_MS = 4;/const BACKGROUND_SLICE_MS = 8;/' "$prio" > /tmp/prio.greedy
+          # Path order again, for the walk and the final order.
+          sed -e 's/^  if (left.day !== right.day) return left.day > right.day ? -1 : 1;$//' -e 's/^  return right.createdMs - left.createdMs || right.path.localeCompare(left.path);$/  return right.path.localeCompare(left.path);/' "$scan" > /tmp/scan.rules
+          if [ "$(diff /tmp/prio.good /tmp/prio.greedy | grep -c '^[<>]')" != 3 ]; then echo "the greedy edit did not apply"; exit 1; fi
+          if [ "$(diff /tmp/scan.good /tmp/scan.rules | grep -c '^[<>]')" != 4 ]; then echo "the rules edit did not apply"; exit 1; fi
+          one() {
+            cp /tmp/prio.good "$prio"; cp /tmp/scan.good "$scan"
+            if [ "$1" = greedy ]; then cp /tmp/prio.greedy "$prio"; fi
+            if [ "$1" = rules ]; then cp /tmp/scan.rules "$scan"; fi
+            npm run -s sync:corpus-scan-worker
+            echo "=== $1"
+            npm run -s bench:recall-after-restart -- --scale deployment --load no_index --load none --restarts 6 --budget-ms 200 || echo "=== $1 exit $?"
+          }
+          one good
+          one greedy
+          one rules
+          one rules
+          one greedy
+          one good

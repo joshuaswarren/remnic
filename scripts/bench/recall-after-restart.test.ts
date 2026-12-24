@@ -25,6 +25,15 @@ test("a fast answer without the asked memory is a failure, not a good time", () 
   assert.equal(summarize([restart({ ...good(900), answered: false })], 200)[0]?.verdict, "BAD", "wrong outranks slow");
 });
 
+test("a load that wrote nothing is a failure, in any one of its restarts", () => {
+  const under = (writes: number): Restart => ({ ...restart(good(50)), load: "writes", writes });
+  assert.equal(summarize([under(3), under(5)], 200)[0]?.verdict, "ok");
+  assert.equal(summarize([under(3), under(0)], 200)[0]?.verdict, "BAD");
+  for (const load of ["none", "no_index"] as const) {
+    assert.equal(summarize([{ ...restart(good(50)), load }], 200)[0]?.verdict, "ok", `${load} needs no writes`);
+  }
+});
+
 test("the budget applies to the first recall and to the following ones, and is exclusive", () => {
   assert.equal(summarize([restart(good(200))], 200)[0]?.verdict, "OVER");
   assert.equal(summarize([restart(good(50), [good(200)])], 200)[0]?.verdict, "OVER");
@@ -66,7 +75,8 @@ test("real server restarts answer every recall under each load", async () => {
       // By default the server answers without a memory after 650 ms, which a busy host can need.
       env: { ...process.env, REMNIC_RECALL_QMD_MS: "30000", REMNIC_RECALL_LOCAL_READ_MS: "30000" },
     });
-    assert.equal(child.status, 0, child.stderr || child.stdout);
+    // Progress goes to stderr. What a wrong answer was goes to stdout.
+    assert.equal(child.status, 0, `${child.stderr}\n${child.stdout}`);
     const { report } = JSON.parse(await readFile(json, "utf8"));
     assert.deepEqual(report.map((row: { load: string }) => row.load), [...LOADS]);
     for (const row of report) {
@@ -74,7 +84,7 @@ test("real server restarts answer every recall under each load", async () => {
       assert.equal(row.following.samples, 4);
       assert.equal(row.first.wrong + row.following.wrong, 0);
       if (process.platform === "linux") assert.notEqual(row.first.adjustedP95, null, "the wait for a core was not measured");
-      if (row.load !== "none") assert.ok(row.writes > 0, `${row.load} wrote nothing`);
+      if (row.load === "writes" || row.load === "foreign_writer") assert.ok(row.writes > 0, `${row.load} wrote nothing`);
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
