@@ -278,6 +278,8 @@ import { inferMemoryStatus, isArchivedMemoryPath, toMemoryPathRel } from "./memo
 import { normalizeProjectionPreview, normalizeProjectionTags } from "./memory-projection-format.js";
 import { isSupportPassportPrivateMemory } from "./support-passport/card-projection.js";
 import { parseFlexibleIsoTimestamp } from "./utils/iso-timestamp.js";
+import { fillFromOffer, findFactHashIndexOffer, offerFactHashIndex, withdrawFactHashIndex } from "./storage/fact-hash-index-handover.js";
+import { type CorpusIdentity, readIdentifiedCorpus, type ServedCorpus, servedHotRead } from "./storage/served-corpus.js";
 import { parseOriginClass } from "./security/origin-authority.js";
 import { detectLanguageHint } from "./cross-lingual-recall.js";
 import {
@@ -3254,6 +3256,32 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   protected markFactHashIndexNotAuthoritative(): void {
     this.factHashIndexAuthoritative = false;
     this.factHashIndexInvalidations += 1;
+    withdrawFactHashIndex(this.baseDir);
+  }
+  /** The state of the store and the settings a rebuild of the fact-hash index depends on; null without a version to go by. */
+  private factHashIndexBasis(): string | null {
+    if (this.getMemoryCorpusVersion() === 0) return null;
+    return JSON.stringify([this.getCorpusScanVersion(), this.hotCacheKeyId(), this.citationTemplate, this.citationTemplateHistory]);
+  }
+  /** What `readAllColdMemories` would serve from its cache now. */
+  private servedColdRead(): ServedCorpus["cold"] {
+    const cold = StorageManager.coldMemoriesCache.get(this.resolveTierRootDir("cold"));
+    if (cold?.keyId !== this.hotCacheKeyId() || cold.coldVersion !== this.readColdWriteVersion()) return null;
+    return Date.now() - cold.loadedAt < StorageManager.COLD_SCAN_CACHE_TTL_MS ? cold.memories : null;
+  }
+  /** On the first use: take the index another storage object of this store has rebuilt, if a rebuild would end with the same. */
+  private async takeOverFactHashIndex(): Promise<boolean> {
+    if (this.factHashIndex || this.factHashIndexLoadPromise) return false;
+    const offer = await findFactHashIndexOffer(this.baseDir);
+    // No pause from here on: what is checked now still holds when the index is in use.
+    // Meanwhile a lookup may have started to load an index of its own, which others then hold.
+    if (!offer || this.factHashIndex || this.factHashIndexLoadPromise) return false;
+    const index = this.createContentHashIndex();
+    const served = { hot: servedHotRead(this), cold: this.servedColdRead() };
+    if (!fillFromOffer(this.baseDir, offer, this.factHashIndexBasis(), served, index)) return false;
+    this.factHashIndex = index;
+    this.factHashIndexAuthoritative = true;
+    return true;
   }
   protected tombstoneBlockedCaptureIndexOptions(): TombstoneBlockedCaptureIndexOptions {
     return {
@@ -3373,18 +3401,24 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       // non-authoritative: getAuthoritativeFactHashIndex() fails explicitly and
       // hasFactContentHash()/isFactContentHashAuthoritative() fall back to the
       // durable corpus so a stale loaded snapshot never answers as current.
+      if (await this.takeOverFactHashIndex()) return true;
       const factHashIndex = await this.getFactHashIndex();
       const maxAttempts = this.factHashIndexLockOptions.retryMaxAttempts ?? FACT_HASH_INDEX_REBUILD_MAX_ATTEMPTS;
       const baseMs = this.factHashIndexLockOptions.retryBaseMs ?? FACT_HASH_INDEX_REBUILD_RETRY_BASE_MS;
       let published = false;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         const invalidations = this.factHashIndexInvalidations;
-        const rebuilt = await factHashIndex.rebuildUnderLock(() =>
-          this.rebuildFactHashIndexFromCorpus(factHashIndex)
-        );
+        const [basis, changeCount] = [this.factHashIndexBasis(), factHashIndex.changeCount];
+        let corpus: CorpusIdentity | null = null;
+        const rebuilt = await factHashIndex.rebuildUnderLock(async () => {
+          corpus = await this.rebuildFactHashIndexFromCorpus(factHashIndex);
+        });
         // The memory behind an invalidation that ran during the rebuild may be
         // missing from the list the rebuild read, so that rebuild is not trusted.
         published = rebuilt && invalidations === this.factHashIndexInvalidations;
+        if (published && basis !== null && corpus !== null) {
+          offerFactHashIndex(this.baseDir, { index: new WeakRef(factHashIndex), basis, corpus, changeCount });
+        }
         if (published || attempt === maxAttempts - 1) break;
         if (rebuilt) continue;
         const wait = Math.min(baseMs * 2 ** attempt, CONTENT_HASH_INDEX_RETRY_MAX_DELAY_MS);
@@ -3408,9 +3442,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * Repopulate `factHashIndex` in memory from the durable HOT+COLD corpus. Runs
    * WHILE the per-index cross-process lock is held (see
    * ContentHashIndex.rebuildUnderLock, which publishes the rebuilt set); this
-   * method itself never writes to disk.
+   * method itself never writes to disk. Returns which records it has indexed.
    */
-  private async rebuildFactHashIndexFromCorpus(factHashIndex: ContentHashIndex): Promise<void> {
+  private async rebuildFactHashIndexFromCorpus(factHashIndex: ContentHashIndex): Promise<CorpusIdentity | null> {
     factHashIndex.clear();
     // Fact-ONLY membership is rebuilt in lockstep (PR #2016 / issue #2474):
     // hasFactContentHash reads the index's fact-only partition, never the
@@ -3425,7 +3459,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // survive the corpus rebuild, or a restart would drop the hash and let the
     // next extraction re-create the demoted memory. Matches the hot+cold union
     // that removeFactContentHashesForMemories already reconciles against.
-    const existing = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
+    const { memories: existing, identity } = await readIdentifiedCorpus(this, () => this.servedColdRead());
     const legacyRecovered = await addCorpusHashesToIndex(factHashIndex, existing, (memory) =>
       this.corpusRegisteredHashes(memory)
     );
@@ -3434,6 +3468,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         `ensureFactHashIndexAuthoritative: skipped ${legacyRecovered} legacy memory(ies) with no contentHash in frontmatter`
       );
     }
+    return identity;
   }
   private storedContentIdentityCandidates(content: string): string[] {
     return storedContentIdentityCandidates(content, (value) =>
