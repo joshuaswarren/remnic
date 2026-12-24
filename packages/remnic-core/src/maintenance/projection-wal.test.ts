@@ -276,6 +276,13 @@ test("settling a projection that is in use loses no commit of either process", a
         assert.equal(worker.status, 0, worker.stderr);
       }
       assert.deepEqual(keys(), ["from-daemon-1", "from-daemon-2", "from-worker-1", "from-worker-2"]);
+      // The held-open census connection must see every commit too — this
+      // catches a stale -shm view on the holder directly, not only through
+      // freshly opened readers or the checkpoint that runs when it closes.
+      assert.deepEqual(
+        census.prepare("SELECT key FROM meta WHERE key LIKE 'from-%' ORDER BY key").pluck().all(),
+        ["from-daemon-1", "from-daemon-2", "from-worker-1", "from-worker-2"],
+      );
     } finally {
       census.close();
     }
