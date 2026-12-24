@@ -1045,6 +1045,27 @@ export function migrateUnscopedPairsToNamespace(memoryDir: string, namespace: st
   return migrated;
 }
 
+// ── Scan eligibility ───────────────────────────────────────────────────────────
+
+/**
+ * Whether a scan leaves the pair to the user instead of judging it again.
+ *
+ * It does when the user gave a final answer: `writePair` keeps that entry
+ * whatever a later verdict says. It also does when a verdict the judge
+ * reached waits for the user (not answered, not deferred, not a dormant
+ * "independent") and both memories read as they did when it was judged.
+ *
+ * A verdict with no confidence is the judge's stand-in for a call that
+ * failed or left the pair out. That pair does not wait on the user; it is
+ * judged again.
+ */
+export function isLeftToUser(pair: ContradictionPair, contentChanged: boolean): boolean {
+  if (isTerminalResolution(pair.resolution)) return true;
+  if (contentChanged || pair.resolution !== undefined || isDeferred(pair)) return false;
+  if (pair.verdict === "independent") return false;
+  return !(pair.verdict === "needs-user" && pair.confidence === 0);
+}
+
 // ── Cooldown ───────────────────────────────────────────────────────────────────
 
 /**

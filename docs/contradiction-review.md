@@ -37,6 +37,16 @@ The contradiction scan closes this gap by:
 | `cooldownDays` | `14` | Days before re-evaluating a pair judged independent/both-valid. `0` disables cooldown. |
 | `autoMergeDuplicates` | `false` | Auto-flag pairs judged "duplicates" for dedup (still needs user approval) |
 
+## Which pairs a run judges
+
+A run judges up to `maxPairsPerRun` pairs. It sends them to the model 20 at a time, and fewer when the memories are long. It leaves out:
+
+- a pair inside its cooldown or deferral;
+- a pair resolved with `keep-a`, `keep-b` or `merge`;
+- a pair whose verdict is still waiting in the review queue, until one of its two memories changes.
+
+A pair the judge could not reach, because the model was down or its reply left the pair out, is queued as `needs-user` with confidence 0. It is judged again on the next run.
+
 ## Surfaces
 
 ### CLI (hosted)

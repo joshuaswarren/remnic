@@ -94,6 +94,47 @@ IMPORTANT:
 - Temporal changes ("Joshua uses pnpm" vs "Joshua switched to npm") ARE contradictions.
 - Different aspects of the same entity ("Joshua uses pnpm" vs "Joshua works on Remnic") are "independent".`;
 
+// ── Call size ──────────────────────────────────────────────────────────────────
+
+/** The reply budget of one judge call, in tokens. */
+const JUDGE_MAX_TOKENS = 4096;
+/**
+ * Pairs one judge call carries. A verdict is about 250 characters when its
+ * pair key holds two full memory ids, so 20 verdicts are about 5,000
+ * characters, which `JUDGE_MAX_TOKENS` holds with room to spare. A reply that
+ * runs out of tokens loses every verdict after the cut.
+ */
+const JUDGE_CALL_MAX_PAIRS = 20;
+/**
+ * Memory text one judge call carries, in characters. It keeps the prompt of a
+ * call near 4,000 tokens, so a scan never puts one request of hundreds of
+ * thousands of tokens on a model server that extraction and recall share. A
+ * pair longer than this goes in a call of its own.
+ */
+const JUDGE_CALL_MAX_CHARS = 16_000;
+
+/** Split the pairs into calls, in order, each within the two bounds above. */
+function splitIntoJudgeCalls(pairs: readonly ContradictionJudgeInput[]): ContradictionJudgeInput[][] {
+  const calls: ContradictionJudgeInput[][] = [];
+  let current: ContradictionJudgeInput[] = [];
+  let currentChars = 0;
+  for (const pair of pairs) {
+    const pairChars = pair.textA.length + pair.textB.length;
+    const full =
+      current.length >= JUDGE_CALL_MAX_PAIRS ||
+      (current.length > 0 && currentChars + pairChars > JUDGE_CALL_MAX_CHARS);
+    if (full) {
+      calls.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(pair);
+    currentChars += pairChars;
+  }
+  if (current.length > 0) calls.push(current);
+  return calls;
+}
+
 // ── Cache ──────────────────────────────────────────────────────────────────────
 
 /** Module-level fallback cache — only used when caller does not supply one. */
@@ -150,7 +191,10 @@ export function verdictCacheSize(): number {
  * Judge a batch of memory pairs for contradiction.
  *
  * Uses content-hash caching to skip pairs already judged in a prior run.
- * On any LLM failure, all unresolved pairs default to "needs-user".
+ * The pairs left go to the model in calls of bounded size, one at a time.
+ * On any LLM failure, all unresolved pairs default to "needs-user": the
+ * pairs of the call that got no reply, and the pairs of every call after it,
+ * which are not sent.
  */
 export async function judgeContradictionPairs(
   pairs: ContradictionJudgeInput[],
@@ -183,17 +227,77 @@ export async function judgeContradictionPairs(
     return { results, cached, judged, elapsed: Date.now() - startTime };
   }
 
-  // Build the prompt with all pairs
-  const pairDescriptions = toJudge.map((p, i) => {
+  // Two inputs for one pair share one verdict, so only the first is sent;
+  // split first, they could fall in different calls and be judged twice.
+  const onePerPair = [...inputsByPairKey(toJudge).values()];
+
+  // A call that gets no reply from either client ends the calls: a model
+  // that is down would otherwise be asked once more for every call left.
+  let modelAnswers = true;
+  for (const call of splitIntoJudgeCalls(onePerPair)) {
+    const llmResponse = modelAnswers ? await askJudge(call, config, localLlm, fallbackLlm) : null;
+
+    // Parse response or default to needs-user
+    if (llmResponse) {
+      const candidates = extractJsonCandidates(llmResponse);
+      const callByKey = inputsByPairKey(call);
+      const parsed = parseJudgeResponse(candidates, call, callByKey);
+
+      for (const result of parsed) {
+        const key = pairKey(result.memoryIdA, result.memoryIdB);
+        results.set(key, result);
+
+        // Update cache
+        const input = callByKey.get(key);
+        if (input) {
+          const hash = contentHash(input);
+          if (activeCache.size >= CACHE_MAX) {
+            const firstKey = activeCache.keys().next().value;
+            if (firstKey !== undefined) activeCache.delete(firstKey);
+          }
+          activeCache.set(hash, result);
+        }
+        judged++;
+      }
+    } else {
+      modelAnswers = false;
+      // All unresolved → needs-user (rule 48)
+      for (const pair of call) {
+        const key = pairKey(pair.memoryIdA, pair.memoryIdB);
+        const result: ContradictionJudgeResult = {
+          memoryIdA: pair.memoryIdA,
+          memoryIdB: pair.memoryIdB,
+          verdict: "needs-user",
+          rationale: "LLM call failed; requires manual review",
+          confidence: 0,
+        };
+        results.set(key, result);
+        judged++;
+      }
+    }
+  }
+
+  return { results, cached, judged, elapsed: Date.now() - startTime };
+}
+
+// ── Internals ──────────────────────────────────────────────────────────────────
+
+/** One judge call: the local model first, then the fallback. Null when neither replies. */
+async function askJudge(
+  call: readonly ContradictionJudgeInput[],
+  config: PluginConfig,
+  localLlm: LocalLlmClient | ContradictionJudgeClient | null,
+  fallbackLlm: FallbackLlmClient | null,
+): Promise<string | null> {
+  const pairDescriptions = call.map((p, i) => {
     const pk = pairKey(p.memoryIdA, p.memoryIdB);
     const catA = p.categoryA ? ` [${p.categoryA}]` : "";
     const catB = p.categoryB ? ` [${p.categoryB}]` : "";
     return `Pair ${i + 1} (pairKey: "${pk}"):${catA} "${p.textA}"${catB} "${p.textB}"`;
   });
 
-  const userMessage = `Classify these ${toJudge.length} memory pair(s):\n\n${pairDescriptions.join("\n\n")}`;
+  const userMessage = `Classify these ${call.length} memory pair(s):\n\n${pairDescriptions.join("\n\n")}`;
 
-  // Try LLM call
   let llmResponse: string | null = null;
 
   if (localLlm) {
@@ -212,48 +316,8 @@ export async function judgeContradictionPairs(
     }
   }
 
-  // Parse response or default to needs-user
-  if (llmResponse) {
-    const candidates = extractJsonCandidates(llmResponse);
-    const toJudgeByKey = inputsByPairKey(toJudge);
-    const parsed = parseJudgeResponse(candidates, toJudge, toJudgeByKey);
-
-    for (const result of parsed) {
-      const key = pairKey(result.memoryIdA, result.memoryIdB);
-      results.set(key, result);
-
-      // Update cache
-      const input = toJudgeByKey.get(key);
-      if (input) {
-        const hash = contentHash(input);
-        if (activeCache.size >= CACHE_MAX) {
-          const firstKey = activeCache.keys().next().value;
-          if (firstKey !== undefined) activeCache.delete(firstKey);
-        }
-        activeCache.set(hash, result);
-      }
-      judged++;
-    }
-  } else {
-    // All unresolved → needs-user (rule 48)
-    for (const pair of toJudge) {
-      const key = pairKey(pair.memoryIdA, pair.memoryIdB);
-      const result: ContradictionJudgeResult = {
-        memoryIdA: pair.memoryIdA,
-        memoryIdB: pair.memoryIdB,
-        verdict: "needs-user",
-        rationale: "LLM call failed; requires manual review",
-        confidence: 0,
-      };
-      results.set(key, result);
-      judged++;
-    }
-  }
-
-  return { results, cached, judged, elapsed: Date.now() - startTime };
+  return llmResponse || null;
 }
-
-// ── Internals ──────────────────────────────────────────────────────────────────
 
 async function callLlm(
   client: LocalLlmClient | ContradictionJudgeClient | FallbackLlmClient,
@@ -267,7 +331,7 @@ async function callLlm(
   if ("chatCompletion" in client && typeof client.chatCompletion === "function") {
     const result = await client.chatCompletion(messages, {
       temperature: 0.1,
-      maxTokens: 4096,
+      maxTokens: JUDGE_MAX_TOKENS,
       operation: "contradiction-judge",
     });
     return result?.content ?? "";
