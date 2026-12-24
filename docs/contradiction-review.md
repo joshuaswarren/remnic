@@ -45,7 +45,7 @@ A run judges up to `maxPairsPerRun` pairs. It sends them to the model 20 at a ti
 - a pair with a final answer: `keep-a`, `keep-b` or `merge`, and `keep`, `supersede` or `archive` on a preference-drift item. A final answer stands when a memory changes later;
 - a pair whose verdict is still waiting in the review queue, until one of its two memories changes.
 
-A pair no model classified, because the model did not reply or its reply left the pair out, is queued as `needs-user` with confidence 0 and a rationale that says so. It is judged again on the next run.
+A pair no model classified, because the model did not reply or its reply left the pair out, is queued as `needs-user` with confidence 0 and a rationale that says so. It is judged again on the next run. One case is not queued this way: a verdict that waits in the queue from before the queue stored content hashes keeps its place until a model reaches a new verdict.
 
 ## Surfaces
 

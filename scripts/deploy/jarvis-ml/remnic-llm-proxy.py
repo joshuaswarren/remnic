@@ -14,7 +14,10 @@ Remnic's `localLlmUrl` and `localLlmFastUrl` point here. One proxy, three rules:
    and a member returning vectors with the wrong `dimensions` count is
    cooled down like a failing one — wrong dims would corrupt the index.
    An unset or unusable pool file answers 503 with the reason; /health lists
-   it under "pool_problems" and startup logs it to stderr.
+   it under "pool_problems" and startup logs it to stderr. That includes a
+   base that is no http(s) URL and a key that no HTTP header can carry.
+   A pool file is read again for every request: a changed `slots` counts for
+   the next call, with no restart.
    Two optional limits in a pool file keep one large request from holding a
    pool back (unset or 0: no limit). Both count tokens by estimate, 3
    characters each, which is high.
@@ -71,6 +74,7 @@ import sys
 import urllib.parse
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -196,14 +200,26 @@ def _teardown(conn):
     conn.sock = None
 
 
-def _watch_caller(downstream, cancel, conns):
-    """Bounded select(MSG_PEEK) watcher: caller EOF cancels and tears down the upstream links."""
-    while not cancel.is_set():
-        if _caller_eof(downstream, CANCEL_POLL):
-            cancel.set()
-            for conn in list(conns):
-                _teardown(conn)
-            return
+def _watch_caller(downstream, cancel, conns, wake):
+    """Bounded select(MSG_PEEK) watcher: caller EOF cancels and tears down the upstream links.
+
+    `wake` turns readable when the upstream call is over. Without it the watcher
+    sat out its poll, and the answer to the caller waited for that: every call
+    through the proxy ended on a multiple of CANCEL_POLL.
+    """
+    try:
+        while not cancel.is_set():
+            try:
+                ready, _, _ = select.select([downstream, wake], [], [], CANCEL_POLL)
+            except (OSError, ValueError):
+                ready = [downstream]  # a dead caller socket: _caller_eof says so
+            if downstream in ready and _caller_eof(downstream):
+                cancel.set()
+                for conn in list(conns):
+                    _teardown(conn)
+                return
+    finally:
+        wake.close()
 
 
 class _UpstreamConnection(http.client.HTTPConnection):
@@ -223,9 +239,31 @@ class _UpstreamConnection(http.client.HTTPConnection):
         self.live_sock = self.sock
 
     def _dial(self):
+        """Connect to the first address of the host that answers.
+
+        A name can have several addresses, and a server may listen on one of
+        them only: `localhost` is ::1 before 127.0.0.1 on most hosts, and most
+        model servers listen on 127.0.0.1. Each address gets an equal share of
+        the time that is left, so one that never answers cannot use all of it.
+        """
         timeout_s = float(self.timeout) if self.timeout is not None else 0.0
         deadline = time.monotonic() + timeout_s
-        family, *_rest, addr = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)[0]
+        addresses = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        for position, (family, *_rest, addr) in enumerate(addresses):
+            last = position == len(addresses) - 1
+            now = time.monotonic()
+            try:
+                sock = self._dial_one(family, addr, deadline if last else now + (deadline - now) / (len(addresses) - position))
+            except OSError:
+                if last:
+                    raise
+                continue
+            sock.setblocking(True)
+            sock.settimeout(self.timeout)
+            return sock
+        raise OSError(errno.EADDRNOTAVAIL, "the upstream host has no address")
+
+    def _dial_one(self, family, addr, deadline):
         sock = socket.socket(family, socket.SOCK_STREAM)
         sock.setblocking(False)
         try:
@@ -252,8 +290,6 @@ class _UpstreamConnection(http.client.HTTPConnection):
                 continue
             sock.close()
             raise OSError(err, os.strerror(err))
-        sock.setblocking(True)
-        sock.settimeout(self.timeout)
         return sock
 
 
@@ -319,7 +355,8 @@ def _cancellable_open(req, timeout, downstream):
     cancel = threading.Event()
     watcher = None
     if downstream is not None:
-        watcher = threading.Thread(target=_watch_caller, args=(downstream, cancel, conns), daemon=True)
+        wake, call_over = socket.socketpair()
+        watcher = threading.Thread(target=_watch_caller, args=(downstream, cancel, conns, wake), daemon=True)
         watcher.start()
     keep_response = False
     try:
@@ -344,6 +381,7 @@ def _cancellable_open(req, timeout, downstream):
     finally:
         cancel.set()
         if watcher is not None:
+            call_over.close()  # the watcher's poll ends now, not when its time is up
             watcher.join(CANCEL_POLL * 3)
         if not keep_response:
             for conn in conns:
@@ -389,6 +427,41 @@ def _host_of(url):
         return None
 
 
+def _clean_base(base):
+    """A target's base as it is dialed and counted: no blanks around it and no slash at its end."""
+    return base.strip().rstrip("/")
+
+
+def _base_problem(base):
+    """Why no request could be sent to this base, or None. Never quotes the base."""
+    if any(ch.isspace() or not ch.isprintable() for ch in base):
+        return "a pool target's base must not hold blanks or control characters"
+    try:
+        url = urllib.parse.urlsplit(base)
+        _port = url.port  # raises for a port that is no number or out of range
+        named_user = url.username is not None or url.password is not None
+    except ValueError:
+        return "a pool target's base is not a valid URL"
+    if url.scheme not in ("http", "https") or not url.hostname:
+        return "a pool target's base must be an http or https URL with a host"
+    if named_user:
+        return "a pool target's base must not hold a user name or password; use key"
+    if "?" in base or "#" in base:
+        return "a pool target's base must not have a query or a fragment"
+    return None
+
+
+def _key_problem(key):
+    """Why this key could not be sent as a bearer token, or None. Never quotes the key."""
+    try:
+        key.encode("latin-1")
+    except UnicodeEncodeError:
+        return "a pool target's key holds characters that an HTTP header cannot carry"
+    if "\r" in key or "\n" in key:
+        return "a pool target's key must not hold a line break"
+    return None
+
+
 def pool_health_public(pool, pool_file=""):
     """Health snapshot without secrets or full upstream URLs."""
     if not pool:
@@ -408,8 +481,8 @@ def pool_health_public(pool, pool_file=""):
                 "base_host": _host_of(base),
                 "model": t.get("model", pool.get("model")),
                 "slots": t.get("slots"),
-                "in_flight": _target_in_flight.get((pool_file, base), 0),
-                "down_for_s": round(max(0.0, _target_down_until.get((pool_file, base), 0.0) - now), 1),
+                "in_flight": _target_in_flight.get((pool_file, _clean_base(base)), 0),
+                "down_for_s": round(max(0.0, _target_down_until.get((pool_file, _clean_base(base)), 0.0) - now), 1),
                 "has_key": bool(t.get("key") or pool.get("key")),
             }
             for t in members
@@ -451,6 +524,9 @@ def pool_targets(pool, default_slots):
             return None, "a pool target has no base"
         if not isinstance(base, str):
             return None, "a pool target's base must be a string"
+        base = _clean_base(base)
+        if problem := _base_problem(base):
+            return None, problem
         model = entry.get("model") or required
         if model is not None and not isinstance(model, str):
             return None, "a pool target's model must be a string"
@@ -467,6 +543,10 @@ def pool_targets(pool, default_slots):
         key = entry.get("key") or pool.get("key")
         if key is not None and not isinstance(key, str):
             return None, "a pool target's key must be a string"
+        # A key read from a file often ends in a line break, which is no part of it.
+        key = key.strip() if key else None
+        if key and (problem := _key_problem(key)):
+            return None, problem
         targets.append({
             "base": base,
             "name": entry.get("name"),
@@ -476,6 +556,11 @@ def pool_targets(pool, default_slots):
             "weight": weight,
             "extra": extra,
         })
+    try:
+        # The pick among free targets draws a float up to the sum of their weights.
+        float(sum(max(1, t["weight"]) for t in targets))
+    except OverflowError:
+        return None, "the weights of a pool's targets are too large"
     declared = {t["model"] for t in targets if t["model"]}
     if len(declared) > 1:
         return None, "pool targets declare different models; refusing the pool"
@@ -486,14 +571,51 @@ def pool_targets(pool, default_slots):
     return targets, None
 
 
+class _Slots:
+    """A target's call slots. The limit can change while calls hold slots.
+
+    A pool file is read again for every request, so an operator can lower
+    `slots` on a server that is short of memory without a restart. Calls that
+    already hold a slot keep it, and no new call starts above the new limit.
+    """
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.used = 0
+        self._changed = threading.Condition()
+
+    def resize(self, limit):
+        with self._changed:
+            if limit != self.limit:
+                self.limit = limit
+                self._changed.notify_all()
+
+    def acquire(self, blocking=True):
+        with self._changed:
+            while self.used >= self.limit:
+                if not blocking:
+                    return False
+                self._changed.wait()
+            self.used += 1
+            return True
+
+    def release(self):
+        with self._changed:
+            if self.used < 1:
+                raise ValueError("slot released more often than it was taken")
+            self.used -= 1
+            self._changed.notify()
+
+
 def _target_semaphore(pool_file, target):
     key = (pool_file, target["base"])
     with _lock:
-        sem = _target_semaphores.get(key)
-        if sem is None:
-            sem = threading.BoundedSemaphore(target["slots"])
-            _target_semaphores[key] = sem
-        return sem
+        slots = _target_semaphores.get(key)
+        if slots is None:
+            slots = _target_semaphores[key] = _Slots(target["slots"])
+        else:
+            slots.resize(target["slots"])
+        return slots
 
 
 def cooldown_s(status, retry_after, data):
@@ -642,6 +764,15 @@ def embed_request_problem(payload):
     if dims is not None and not (_is_whole_number(dims) and dims >= 0):
         return "dimensions must be a whole number"
     return None
+
+
+def _input_too_large(status, data):
+    """Whether a member refused this input for its length, which says nothing about the member.
+
+    llama.cpp's server answered 500 for that until autumn 2026. Newer builds
+    answer 400, which goes back to the caller like any other client error.
+    """
+    return status == 500 and b"too large to process" in data
 
 
 def embed_pieces(inputs, max_tokens):
@@ -927,20 +1058,28 @@ class Handler(BaseHTTPRequestHandler):
         When the same input runs out of time on every member, the input is too
         slow, not the members. They go back into rotation and the call ends
         with a 504, so one large input cannot stop everyone's embeddings.
+
+        A member that says the input is too large for it stays in rotation. The
+        call moves on to members that have not said so, since their limits can
+        differ, and ends with a 413 when all of them have.
         """
         ran_out = {}  # member -> the cooldown this call set when it ran out of time there
+        refused = set()  # members this input is too large for
         with _lock:
             _health["embed_in_flight"] += 1
         try:
             while True:
-                picked = _acquire_target(EMBED_POOL_FILE, targets, self.connection, deadline, "embed pool")
+                left_to_try = [t for t in targets if (EMBED_POOL_FILE, t["base"]) not in refused]
+                if not left_to_try:
+                    return 413, json.dumps({"error": "the input is too large for every embed member"}).encode()
+                picked = _acquire_target(EMBED_POOL_FILE, left_to_try, self.connection, deadline, "embed pool")
                 if picked is None:
                     with _lock:
                         _health["embed_last_503_unix"] = time.time()
                     return 503, json.dumps({"error": "embed pool members unavailable; no fallback"}).encode()
                 target, sem = picked
                 target_key = (EMBED_POOL_FILE, target["base"])
-                mark_down = False
+                mark_down = too_large = False
                 try:
                     auth = "Bearer " + target["key"] if target.get("key") else None
                     body = {**payload,
@@ -956,10 +1095,12 @@ class Handler(BaseHTTPRequestHandler):
                             target["base"], self.path, body, auth, self.connection, min(EMBED_TIMEOUT_S, left))
                         ok200 = status == 200 and _embed_rows_ok(
                             data, expected_dims, expected_count, payload.get("encoding_format") == "base64")
+                        too_large = _input_too_large(status, data)
                         # A timeout the call's own deadline cut short says nothing about the member.
-                        mark_down = (status in BUSY_STATUSES
-                                     or (status == TIMEOUT_STATUS and left >= EMBED_TIMEOUT_S)
-                                     or (status == 200 and not ok200))
+                        mark_down = not too_large and (
+                            status in BUSY_STATUSES
+                            or (status == TIMEOUT_STATUS and left >= EMBED_TIMEOUT_S)
+                            or (status == 200 and not ok200))
                     finally:
                         with _lock:
                             _target_in_flight[target_key] -= 1
@@ -969,7 +1110,11 @@ class Handler(BaseHTTPRequestHandler):
                                 until = _skip_target(target_key, cooldown_s(status, retry_after, data))
                                 if status == TIMEOUT_STATUS:
                                     ran_out[target_key] = until
-                            too_slow = len(ran_out) == len({t["base"] for t in targets})
+                            if too_large:
+                                refused.add(target_key)
+                            # Members that refused the input for its size cannot speak for its speed.
+                            could_answer = {(EMBED_POOL_FILE, t["base"]) for t in targets} - refused
+                            too_slow = bool(ran_out) and ran_out.keys() == could_answer
                             if too_slow:
                                 for key, until in ran_out.items():
                                     if _target_down_until.get(key) == until:
@@ -980,7 +1125,7 @@ class Handler(BaseHTTPRequestHandler):
                     return status, data
                 if too_slow or (status == TIMEOUT_STATUS and not mark_down):
                     return TIMEOUT_STATUS, json.dumps({"error": "no embed member finished this input in time"}).encode()
-                if not mark_down:
+                if not mark_down and not too_large:
                     return status, data  # client errors (4xx) pass through unretried
                 if time.monotonic() >= deadline:
                     with _lock:
@@ -1046,6 +1191,7 @@ class Handler(BaseHTTPRequestHandler):
     def _forward(self, method):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else None
+        route_path = "?"
         try:
             # Match pool endpoints on the parsed path: a query string or an
             # empty/invalid body must not fall through to the MiniMax
@@ -1076,6 +1222,14 @@ class Handler(BaseHTTPRequestHandler):
         except CallerDisconnected:
             self.close_connection = True
             return
+        except Exception as err:  # noqa: BLE001
+            # The caller gets an answer whatever went wrong here: a connection
+            # closed without one reads as a network fault. The exception's text
+            # stays out of the answer and the log, since it can quote a key.
+            print(f"remnic-llm-proxy: {method} {route_path} failed: {type(err).__name__}", file=sys.stderr)
+            traceback.print_tb(err.__traceback__, file=sys.stderr)
+            sys.stderr.flush()
+            status, data = 500, json.dumps({"error": f"the proxy failed on this request ({type(err).__name__})"}).encode()
         self._send(status, data)
 
     def _passthrough(self, method, body):
