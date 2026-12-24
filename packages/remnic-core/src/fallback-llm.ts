@@ -13,6 +13,7 @@ import {
 import {
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   codexSubscriptionBuiltinProviderConfig,
+  TaskLlmDeadlineError,
 } from "./providers/codex-subscription.js";
 import { loadModelsJsonProviders } from "./models-json.js";
 import {
@@ -394,10 +395,7 @@ export class FallbackLlmClient {
         return null;
       });
       try {
-        const timeoutError = Object.assign(
-          new Error(`task LLM timed out after ${options.timeoutMs}ms`),
-          { name: "TimeoutError" },
-        );
+        const timeoutError = new TaskLlmDeadlineError(options.timeoutMs);
         const outcome = await raceFallbackLlmDeadline(
           guarded,
           options.timeoutMs,
