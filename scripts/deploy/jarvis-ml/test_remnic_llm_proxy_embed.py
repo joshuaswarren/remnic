@@ -468,5 +468,27 @@ def test_pool_failover_does_not_wait_before_trying_a_ready_member(tmp_path, monk
     assert not any(waits), "only queueing should wait for caller EOF"
 
 
+def test_embed_response_identifies_every_input_once():
+    mod = load_proxy_module()
+    first, second = {"embedding": [1], "index": 0}, {"embedding": [2], "index": 1}
+
+    def valid(*rows):
+        return mod._embed_rows_ok(json.dumps({"data": rows}), None, len(rows))
+
+    assert valid(second, first)  # explicit indices still allow responses out of order
+    assert valid({"embedding": [1]}, {"embedding": [2]})  # implicit positions
+    assert not valid(first, {**second, "index": 0})
+    assert not valid(first, {**second, "index": 2})
+    assert not valid(first, {**second, "index": True})
+    assert not valid(second, {"embedding": [1]})  # implicit position collides with explicit index
+
+
+def test_embed_response_requires_nonempty_vectors_of_one_size():
+    mod = load_proxy_module()
+    for vectors in ([[]], [[1], [1, 2]]):
+        body = json.dumps({"data": [{"embedding": vector} for vector in vectors]})
+        assert not mod._embed_rows_ok(body, None, len(vectors)), vectors
+
+
 if __name__ == "__main__":
     unittest.main()
