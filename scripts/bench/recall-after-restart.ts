@@ -397,7 +397,7 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
       };
       try {
         const { ok, status, answer } = await server.post("/recall", { query: wanted?.query ?? "", sessionKey: `restart-${subject}` });
-        const time = { ...(await timed()), indexed: answer.sourcesUsed?.includes("local_fts5") ?? false };
+        const time = { ...(await timed()), indexed: ok ? (answer.sourcesUsed?.includes("local_fts5") ?? false) : null };
         if (ok && answer.memoryIds.includes(wanted?.id ?? "")) return { ...time, answered: true };
         return { ...time, answered: false, problem: describeAnswer(status, answer) };
       } catch (error) {

@@ -30,10 +30,12 @@ test("a load that was not there is a failure, in any one of its restarts", () =>
   assert.equal(summarize([under(3), under(5)], 200)[0]?.verdict, "ok");
   assert.equal(summarize([under(3), under(0)], 200)[0]?.verdict, "BAD");
   assert.equal(summarize([restart(good(50))], 200)[0]?.verdict, "ok", "no load at all needs no writes");
-  const lookup = (indexed: boolean): RestartSample => ({ ...good(50), indexed });
+  const lookup = (indexed: boolean | null): RestartSample => ({ ...good(50), indexed });
   const without = (...samples: RestartSample[]): Restart => ({ ...restart(lookup(true), samples), load: "no_index" });
   assert.equal(summarize([without(lookup(false)), without(lookup(true), lookup(false))], 200)[0]?.verdict, "ok");
   assert.equal(summarize([without(lookup(false)), without(lookup(true))], 200)[0]?.verdict, "BAD", "an index all the time");
+  assert.equal(summarize([without(lookup(null))], 200)[0]?.verdict, "BAD", "unknown is not a confirmed unindexed recall");
+  assert.equal(summarize([without(lookup(null), lookup(false))], 200)[0]?.verdict, "ok", "a confirmed unindexed recall counts even when others are unknown");
 });
 
 test("the budget applies to the first recall and to the following ones, and is exclusive", () => {
