@@ -3254,7 +3254,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   protected markFactHashIndexNotAuthoritative(): void {
     this.factHashIndexAuthoritative = false;
     this.factHashIndexInvalidations += 1;
-    withdrawFactHashIndex(this.stateDir);
+    withdrawFactHashIndex(this.baseDir);
   }
   /** Everything a rebuild of the fact-hash index depends on; null when a change of the store would go unnoticed. */
   private factHashIndexBasis(): string | null {
@@ -3265,7 +3265,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   private async takeOverFactHashIndex(): Promise<boolean> {
     if (this.factHashIndex || this.factHashIndexLoadPromise) return false;
     const invalidations = this.factHashIndexInvalidations;
-    const taken = await takeFactHashIndex(this.stateDir, () => this.factHashIndexBasis(), () => this.createContentHashIndex());
+    const taken = await takeFactHashIndex(this.baseDir, () => this.factHashIndexBasis(), () => this.createContentHashIndex());
     // Meanwhile a lookup may have started to load an index of its own, which others then hold.
     if (!taken || this.factHashIndex || this.factHashIndexLoadPromise || invalidations !== this.factHashIndexInvalidations) return false;
     this.factHashIndex = taken;
@@ -3397,14 +3397,14 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       let published = false;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         const invalidations = this.factHashIndexInvalidations;
-        const basis = this.factHashIndexBasis();
+        const start = { basis: this.factHashIndexBasis(), changeCount: factHashIndex.changeCount };
         const rebuilt = await factHashIndex.rebuildUnderLock(() =>
           this.rebuildFactHashIndexFromCorpus(factHashIndex)
         );
         // The memory behind an invalidation that ran during the rebuild may be
         // missing from the list the rebuild read, so that rebuild is not trusted.
         published = rebuilt && invalidations === this.factHashIndexInvalidations;
-        if (published) offerFactHashIndex(this.stateDir, factHashIndex, basis);
+        if (published) offerFactHashIndex(this.baseDir, factHashIndex, start);
         if (published || attempt === maxAttempts - 1) break;
         if (rebuilt) continue;
         const wait = Math.min(baseMs * 2 ** attempt, CONTENT_HASH_INDEX_RETRY_MAX_DELAY_MS);

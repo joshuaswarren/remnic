@@ -8,44 +8,64 @@
  * one the namespace router makes. Both rebuilt the index at each start, the
  * second one while the first recalls were waiting for the event loop.
  *
- * The second rebuild may be left out only when it would read exactly what the
- * first one read. Every memory write and removal, by any process, moves the
- * version that is part of the `basis`, so the handover ends with the first change.
+ * The second rebuild may be left out only when it would end with exactly what the
+ * first one ended with. Every memory write and removal, by any process, moves the
+ * version that is part of the `basis`. A hash can also be registered without a
+ * write to a memory, and a rebuild would not find that one, so the index itself
+ * must not have changed either.
+ *
+ * The offers are a layer of `ALL_CACHE_LAYERS`, so whatever empties the memory
+ * caches of a store also ends its offer.
  */
 import type { ContentHashIndex } from "./content-hash-index.js";
+
+/** What a rebuild started from. Taken before it reads the corpus, so a change during the rebuild counts too. */
+export interface RebuildStart {
+  /** Names everything in the store and its settings that the result depends on; null when a change would go unnoticed. */
+  basis: string | null;
+  changeCount: number;
+}
 
 interface Offer {
   /** Weak, so that an offer does not keep the index of a closed store in memory. */
   index: WeakRef<ContentHashIndex>;
-  basis: string;
+  start: RebuildStart;
 }
 
 const offers = new Map<string, Offer>();
 
-/** `basis` names everything the rebuild depended on, as it was before the rebuild read the corpus. */
-export function offerFactHashIndex(stateDir: string, index: ContentHashIndex, basis: string | null): void {
-  if (basis === null) offers.delete(stateDir);
-  else offers.set(stateDir, { index: new WeakRef(index), basis });
+export function offerFactHashIndex(baseDir: string, index: ContentHashIndex, start: RebuildStart): void {
+  offers.set(baseDir, { index: new WeakRef(index), start });
 }
 
-export function withdrawFactHashIndex(stateDir: string): void {
-  offers.delete(stateDir);
+export function withdrawFactHashIndex(baseDir: string): void {
+  offers.delete(baseDir);
+}
+
+export function withdrawAllFactHashIndexes(): void {
+  offers.clear();
+}
+
+export function isFactHashIndexOffered(baseDir: string): boolean {
+  return offers.has(baseDir);
 }
 
 /**
  * Fills `createIndex()` with the offered index, or returns null when the caller has to rebuild its own:
- * nothing is offered, something in the basis or the index file changed, or the offered index has unsaved changes.
+ * nothing is offered, or the basis, the offered index or the index file changed since that rebuild began.
  */
 export async function takeFactHashIndex(
-  stateDir: string,
+  baseDir: string,
   currentBasis: () => string | null,
   createIndex: () => ContentHashIndex,
 ): Promise<ContentHashIndex | null> {
-  const offer = offers.get(stateDir);
+  const offer = offers.get(baseDir);
   const offered = offer?.index.deref();
   if (!offer || !offered || !(await offered.isDiskFingerprintCurrent())) return null;
   // Only now, and with no pause until the copy is made: a write can land while the file is checked.
-  if (offers.get(stateDir) !== offer || offer.basis !== currentBasis()) return null;
+  const { basis, changeCount } = offer.start;
+  if (offers.get(baseDir) !== offer || offered.changeCount !== changeCount) return null;
+  if (basis === null || basis !== currentBasis()) return null;
   const index = createIndex();
   return index.copyFrom(offered) ? index : null;
 }

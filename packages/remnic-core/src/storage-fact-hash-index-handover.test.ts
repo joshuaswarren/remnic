@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile, utimes } from "node:fs/promises";
+import { appendFile, readFile, rm, utimes } from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 
+import { invalidateAllForDir } from "./memory-cache.js";
 import { Orchestrator } from "./orchestrator.js";
 import { StorageManager } from "./storage.js";
 import { ContentHashIndex } from "./storage/content-hash-index.js";
@@ -102,10 +103,27 @@ const changes: Array<[name: string, change: (store: RebuiltStore) => Promise<voi
     assert.ok(fact);
     await seed.archiveMemory(fact);
   }],
+  ["another process removed a memory", async ({ seed, factId }) => {
+    const fact = await seed.getMemoryById(factId);
+    assert.ok(fact);
+    await rm(fact.path);
+    // All that this process can see of it: the file is gone, and the version log of the store grew.
+    await appendFile(path.join(seed.dir, "state", ".memory-corpus-version.log"), "x");
+  }],
   ["the index file changed", ({ indexPath }) => utimes(indexPath, new Date(1_700_000_000_000), new Date(1_700_000_000_000))],
   ["the first one has a change it has not saved", async ({ first }) => {
     (await first.getAuthoritativeFactHashIndex()).addFact("Not on disk yet.");
   }],
+  ["the first one saved a hash that no memory in the store has", async ({ first }) => {
+    const index = await first.getAuthoritativeFactHashIndex();
+    index.addFact("Registered, but in no memory.");
+    await index.saveMergingWithDisk();
+    assert.equal(index.hasPendingChanges, false);
+  }],
+  ["the first one dropped a hash from its fact-only part, which is never saved", async ({ first }) => {
+    (await first.getAuthoritativeFactHashIndex()).removeFactByHash(ContentHashIndex.computeHash(FACT));
+  }],
+  ["the memory caches of the store were emptied", ({ seed }) => invalidateAllForDir(seed.dir)],
   ["the first one no longer trusts its index", ({ first }) => first.invalidateFactHashes()],
   ["the second one reads with another key", ({ second }) => {
     second.hotCacheKeyId = () => "secure-store:key:1";
@@ -124,5 +142,8 @@ for (const [name, change] of changes) {
     assert.equal(store.moreRebuilds() - before, 1);
     const factIsActive = (await store.second.readAllMemories()).some(({ frontmatter }) => frontmatter.id === store.factId);
     assert.equal(await store.second.hasFactContentHash(FACT), factIsActive);
+    for (const content of ["Not on disk yet.", "Registered, but in no memory."]) {
+      assert.equal((await store.second.lookupContentHash(content)).present, false, content);
+    }
   });
 }

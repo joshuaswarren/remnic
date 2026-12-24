@@ -42,6 +42,8 @@ import {
 } from "@remnic/core/memory-cache";
 import { parseConfig } from "@remnic/core/config";
 import type { EntityFile, MemoryFile } from "@remnic/core/types";
+import { ContentHashIndex } from "../packages/remnic-core/src/storage/content-hash-index.js";
+import { offerFactHashIndex } from "../packages/remnic-core/src/storage/fact-hash-index-handover.js";
 
 const RECALL_TTLS = { freshTtlMs: 60_000, staleTtlMs: 600_000 };
 
@@ -103,6 +105,8 @@ function seedAllLayers(dir: string): void {
       void setCachedRuleMemories(baseDir, [makeMemory("r1", `${baseDir}/facts/r1.md`)], 1),
     "reusable-reads": (baseDir: string) =>
       void reusableReadsFor(baseDir, "").set(`${baseDir}/rules/r1.md`, { stamp: "1", readAtMs: 0, memory: makeMemory("r1", `${baseDir}/rules/r1.md`) }),
+    "fact-hash-index-offer": (baseDir: string) =>
+      offerFactHashIndex(baseDir, new ContentHashIndex(`${baseDir}/state`), { basis: "1", changeCount: 0 }),
     "qmd-search": (baseDir: string) => setCachedQmdSearch(`qmd-search:${baseDir}`, [{ path: `${baseDir}/facts/h1.md` }]),
     "qmd-recall": (baseDir: string) => setCachedQmdRecall(`qmd-recall:${baseDir}`, { bundle: baseDir }, { maxEntries: 16 }),
   };
@@ -627,6 +631,7 @@ test("fitness: every module-level cache store is registered in ALL_CACHE_LAYERS 
   const cacheModules = [
     new URL("../packages/remnic-core/src/memory-cache.ts", import.meta.url),
     new URL("../packages/remnic-core/src/qmd-recall-cache.ts", import.meta.url),
+    new URL("../packages/remnic-core/src/storage/fact-hash-index-handover.ts", import.meta.url),
   ];
   let moduleLevelStores = 0;
   for (const moduleUrl of cacheModules) {
@@ -638,7 +643,7 @@ test("fitness: every module-level cache store is registered in ALL_CACHE_LAYERS 
   assert.equal(
     moduleLevelStores,
     ALL_CACHE_LAYERS.length,
-    "a module-level cache store in memory-cache.ts / qmd-recall-cache.ts is not registered in " +
+    "a module-level cache store in one of the modules above is not registered in " +
       "ALL_CACHE_LAYERS (or a layer was removed without deleting its store). Register the layer " +
       "and add a seeder to the mutation-matrix tests in this file.",
   );

@@ -25,6 +25,8 @@ import {
   setCachedQmdRecall,
 } from "@remnic/core/qmd-recall-cache";
 import type { EntityFile, MemoryFile } from "@remnic/core/types";
+import { ContentHashIndex } from "../packages/remnic-core/src/storage/content-hash-index.js";
+import { offerFactHashIndex } from "../packages/remnic-core/src/storage/fact-hash-index-handover.js";
 
 function makeMemory(id: string, filePath: string): MemoryFile {
   return {
@@ -299,6 +301,8 @@ const layerSeeders = {
   "derived-rule-memories": (dir: string) => void setCachedRuleMemories(dir, [makeMemory("r1", `${dir}/facts/r1.md`)], 1),
   "reusable-reads": (dir: string) =>
     void reusableReadsFor(dir, "").set(`${dir}/rules/r1.md`, { stamp: "1", readAtMs: 0, memory: makeMemory("r1", `${dir}/rules/r1.md`) }),
+  "fact-hash-index-offer": (dir: string) =>
+    offerFactHashIndex(dir, new ContentHashIndex(`${dir}/state`), { basis: "1", changeCount: 0 }),
   "qmd-search": (dir: string) => setCachedQmdSearch(`qmd-search:${dir}`, [{ path: `${dir}/facts/h1.md` }]),
   "qmd-recall": (dir: string) => setCachedQmdRecall(`qmd-recall:${dir}`, { bundle: dir }, { maxEntries: 16 }),
 };

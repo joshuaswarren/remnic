@@ -165,6 +165,8 @@ export class ContentHashIndex {
   private readonly deltaWatches = new Set<ContentHashDeltaWatch>();
   /** How often `clear()` ran, which is once per rebuild from the corpus. */
   private rebuilds = 0;
+  /** How many hashes callers added or removed. What a rebuild reads from the corpus does not count. */
+  private changes = 0;
   private dirty = false;
   /** True when load() found the pre-Unicode, markerless on-disk format. */
   private formatMigrationRequired = false;
@@ -382,6 +384,14 @@ export class ContentHashIndex {
    */
   get rebuildGeneration(): number {
     return this.rebuilds;
+  }
+
+  /**
+   * Moves with every hash that a caller adds or removes, saved or not. While it stands still, the index
+   * holds what its last rebuild read from the corpus and nothing else.
+   */
+  get changeCount(): number {
+    return this.changes;
   }
 
   /** Clear all loaded hashes so the next save rewrites the index from scratch. */
@@ -770,6 +780,7 @@ export class ContentHashIndex {
   }
 
   private noteSharedChange(hash: string, added: boolean): void {
+    this.changes += 1;
     for (const watch of this.deltaWatches) {
       (added ? watch.removed : watch.added).delete(hash);
       (added ? watch.added : watch.removed).add(hash);
@@ -777,6 +788,7 @@ export class ContentHashIndex {
   }
 
   private noteFactChange(hash: string, added: boolean): void {
+    this.changes += 1;
     for (const watch of this.deltaWatches) {
       (added ? watch.factRemoved : watch.factAdded).delete(hash);
       (added ? watch.factAdded : watch.factRemoved).add(hash);
