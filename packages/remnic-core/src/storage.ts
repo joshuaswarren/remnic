@@ -642,6 +642,16 @@ function parseReinforcementCountField(raw: string | undefined): number | undefin
   return n;
 }
 
+function stripMatchingQuotes(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  for (const q of ['"', "'"]) {
+    if (value.length >= 2 && value.startsWith(q) && value.endsWith(q)) {
+      return value.slice(1, -1);
+    }
+  }
+  return value;
+}
+
 export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter; content: string } | null {
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/);
   if (!match) return null;
@@ -898,8 +908,12 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       type: parseFrontmatterStringValue(fm.type),
       // #4080: fall back to `created` before the current time, so a memory file written without an
       // `updated` line keeps its real age for recall ordering and age-based clean-up instead of
-      // counting as just-written on every read.
-      updated: fm.updated ?? fm.created ?? new Date().toISOString(),
+      // counting as just-written on every read. The line parser keeps YAML quoting, so decode a
+      // symmetric-quoted timestamp before it reaches Date.parse consumers (recall sort, purge).
+      updated:
+        stripMatchingQuotes(fm.updated) ??
+        stripMatchingQuotes(fm.created) ??
+        new Date().toISOString(),
       source: fm.source ?? "unknown",
       confidence: conf,
       confidenceTier: (fm.confidenceTier as ConfidenceTier) || confidenceTier(conf),

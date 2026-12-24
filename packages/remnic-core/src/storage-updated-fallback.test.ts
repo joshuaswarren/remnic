@@ -95,3 +95,19 @@ test("cleanExpiredCommitments ages a fulfilled commitment that has no updated li
     await fs.promises.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("a quoted created or updated timestamp is decoded before use (#4080)", () => {
+  const quotedCreated = parseFrontmatter(rawMemory("oslo", '"2026-01-01T00:00:00.000Z"'))!.frontmatter;
+  assert.equal(quotedCreated.updated, "2026-01-01T00:00:00.000Z");
+  assert.ok(!Number.isNaN(Date.parse(quotedCreated.updated)));
+
+  const quotedUpdated = parseFrontmatter(
+    rawMemory("paris", "2025-01-01T00:00:00.000Z", '"2026-06-01T00:00:00.000Z"'),
+  )!.frontmatter;
+  assert.equal(quotedUpdated.updated, "2026-06-01T00:00:00.000Z");
+  assert.ok(!Number.isNaN(Date.parse(quotedUpdated.updated)));
+
+  const singleQuoted = parseFrontmatter(rawMemory("rome", "'2025-03-04T05:06:07.000Z'"))!.frontmatter;
+  assert.equal(singleQuoted.updated, "2025-03-04T05:06:07.000Z");
+  assert.ok(!Number.isNaN(Date.parse(singleQuoted.updated)));
+});
