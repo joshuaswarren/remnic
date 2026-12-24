@@ -95,7 +95,7 @@ export async function fetchQmdMemoryResultsWithRecognitionSwap(
       [{ role: "user", content: recognitionPrompt }],
       { operation: "recognition-tier", priority: "recall-critical", signal: options.abortSignal },
     );
-    // The local client answers an abort with null, which would read as "nothing recognized".
+    // The local client answers an abort with null, which would read as a failing recognizer and start a vector search.
     throwIfRecallAborted(options.abortSignal);
     return reply?.content;
   };
