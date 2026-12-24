@@ -15,6 +15,7 @@ overrides:
   "@hono/node-server": "2.1.6"
   "ip-address@<=10.7.3": "10.7.6"
   "proxy-addr@>=1.1.0 <2.0.8": "2.0.8"
+  "cross-spawn@>=7.0.0 <7.1.0": "7.1.0"
   "browserslist@<=4.28.6": "4.28.7"
   "baseline-browser-mapping@>=2.0.0 <2.11.0": "2.11.0"
   "qs@>=2.2.5 <=6.16.0": "6.17.1"
