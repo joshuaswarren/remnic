@@ -159,7 +159,7 @@ async function localCandidates(
     const paths = (await projectedPaths(storage.dir, query, signal)).filter(allowed);
     const memories = paths.length
       ? await Promise.all(paths.map(file => storage.readMemoryByPath(file)))
-      : (await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, abortSignal: signal })).memories;
+      : (await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, fewestRounds: true, abortSignal: signal })).memories;
     throwIfAborted(signal);
     const rows: QmdSearchResult[] = [];
     for (const memory of memories) {

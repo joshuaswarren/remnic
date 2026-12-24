@@ -4848,8 +4848,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       if (memories.length >= remainingSlots || filePaths.length >= remainingInspectionBudget) break;
       const availableSlots = remainingSlots - memories.length;
       const availableInspectionBudget = remainingInspectionBudget - filePaths.length;
-      const parallelWindow =
-        availableSlots >= 4 && availableInspectionBudget >= 4 ? Math.min(normalizedReadBatchSize, 4) : 1;
+      const parallelWindow = options?.fewestRounds
+        ? Math.min(normalizedReadBatchSize, availableSlots)
+        : availableSlots >= 4 && availableInspectionBudget >= 4 ? Math.min(normalizedReadBatchSize, 4) : 1;
       const candidatePaths = candidateBatchPaths.slice(
         index,
         index + Math.min(parallelWindow, availableInspectionBudget)
