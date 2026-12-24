@@ -4,17 +4,18 @@ import { test } from "node:test";
 import {
   buildRecallQueryPolicy,
   clampInstructionHeavyTokenCap,
-  classifyRecallPromptShape,
+  classifyRecallPromptShape as classifyRecallPromptKind,
+  type RecallQueryPolicyConfig,
 } from "./recall-query-policy.js";
 
-function cfg(over: Record<string, unknown> = {}): never {
+function cfg(over: Partial<RecallQueryPolicyConfig> = {}): RecallQueryPolicyConfig {
   return {
     cronRecallPolicyEnabled: true,
     cronRecallNormalizedQueryMaxChars: 120,
     cronRecallInstructionHeavyTokenCap: 8,
     cronConversationRecallMode: "auto",
     ...over,
-  } as never;
+  } satisfies RecallQueryPolicyConfig;
 }
 
 function instructionHeavyPrompt(): string {
@@ -35,14 +36,14 @@ test("the token cap rounds, and floors at eight; non-finite answers eight", () =
 });
 
 test("a plain question classifies standard; a dense instruction sheet does not", () => {
-  assert.equal(classifyRecallPromptShape("what did we decide about the deploy?"), "standard");
-  assert.equal(classifyRecallPromptShape(instructionHeavyPrompt()), "instruction_heavy");
+  assert.equal(classifyRecallPromptKind("what did we decide about the deploy?"), "standard");
+  assert.equal(classifyRecallPromptKind(instructionHeavyPrompt()), "instruction_heavy");
 });
 
 test("four weighted signals land exactly on the standard side of the gate", () => {
   const lines = ["goal: deploy the service"];
   for (let n = 0; n < 23; n++) lines.push(`- run the pnpm check ${n}`); // 24 lines +2, 23 bullets +1, 8+ imperatives +1 = 4
-  assert.equal(classifyRecallPromptShape(lines.join("\n")), "standard");
+  assert.equal(classifyRecallPromptKind(lines.join("\n")), "standard");
 });
 
 test("outside a cron session the policy is a full passthrough, verbatim", () => {
