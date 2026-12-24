@@ -16,6 +16,7 @@ import type {
   MemoryProjectionCurrentState,
   MemoryStatus,
 } from "../types.js";
+import { confidenceTier } from "../types.js";
 import {
   inferMemoryStatus,
   MEMORY_LIFECYCLE_EVENT_SORT_ORDER,
@@ -192,8 +193,29 @@ function inferProjectedStatus(pathRel: string, memory: MemoryFile): MemoryStatus
   return inferMemoryStatus(memory.frontmatter, pathRel);
 }
 
+// `confidence` and `confidence_tier` are NOT NULL in the projection schema, and
+// node:sqlite binds a non-finite number (NaN) as NULL.  A single hand-edited or
+// externally generated file with `confidence: NaN` (or an unparseable value)
+// would otherwise abort the whole rebuild with a NOT NULL constraint failure.
+// Fall back to the same default the frontmatter parser uses for an absent key.
+const PROJECTION_DEFAULT_CONFIDENCE = 0.8;
+
+function toProjectedConfidence(memory: MemoryFile): {
+  confidence: number;
+  confidenceTier: MemoryProjectionCurrentState["confidenceTier"];
+} {
+  const raw = memory.frontmatter.confidence;
+  const confidence =
+    typeof raw === "number" && Number.isFinite(raw) ? raw : PROJECTION_DEFAULT_CONFIDENCE;
+  return {
+    confidence,
+    confidenceTier: memory.frontmatter.confidenceTier || confidenceTier(confidence),
+  };
+}
+
 function toCurrentStateRow(memoryDir: string, memory: MemoryFile): MemoryProjectionCurrentState {
   const pathRel = toMemoryPathRel(memoryDir, memory.path);
+  const projectedConfidence = toProjectedConfidence(memory);
   return {
     memoryId: memory.frontmatter.id,
     category: memory.frontmatter.category,
@@ -207,8 +229,8 @@ function toCurrentStateRow(memoryDir: string, memory: MemoryFile): MemoryProject
     supersededAt: memory.frontmatter.supersededAt,
     entityRef: memory.frontmatter.entityRef,
     source: memory.frontmatter.source,
-    confidence: memory.frontmatter.confidence,
-    confidenceTier: memory.frontmatter.confidenceTier,
+    confidence: projectedConfidence.confidence,
+    confidenceTier: projectedConfidence.confidenceTier,
     memoryKind: memory.frontmatter.memoryKind,
     accessCount: memory.frontmatter.accessCount,
     lastAccessed: memory.frontmatter.lastAccessed,
