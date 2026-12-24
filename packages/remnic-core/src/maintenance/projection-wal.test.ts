@@ -13,8 +13,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, renameSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import fsSync, { existsSync, renameSync, type PathLike, type Stats, type StatSyncOptions, symlinkSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -25,7 +26,7 @@ import {
   openProjectionReadonly,
 } from "../memory-projection-store.js";
 import { rewriteProjectedMemoryEntityReference } from "../memory-projection-mutations.js";
-import { openBetterSqlite3, type BetterSqlite3Database } from "../runtime/better-sqlite.js";
+import { type BetterSqlite3Database, openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { publishPreparedProjection } from "./projection-journal.js";
 import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 
@@ -283,6 +284,100 @@ test("the swap waits for an open connection and keeps what that connection commi
   });
 });
 
+test("on Windows the swap closes its own connection first, and waits while the rename is refused", async (t) => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp-windows`;
+    await createProjection(dbPath, "live");
+    await createProjection(staged, "rebuilt");
+
+    // Windows refuses to replace a file that is open. An open swap connection holds the exclusive lock,
+    // so a write lock that cannot be taken shows it. The first two renames meet another program's handle.
+    const rename: (from: PathLike, to: PathLike) => void = fsSync.renameSync;
+    let otherHandles = 2;
+    let refusedForOwnConnection = 0;
+    t.mock.method(fsSync, "renameSync", (from: PathLike, to: PathLike) => {
+      if (to !== dbPath) return rename(from, to);
+      const probe = openBetterSqlite3(dbPath, { fileMustExist: true, timeout: 0 });
+      try {
+        probe.exec("BEGIN IMMEDIATE; ROLLBACK");
+      } catch {
+        refusedForOwnConnection += 1;
+        throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
+      } finally {
+        probe.close();
+      }
+      if (otherHandles > 0) {
+        otherHandles -= 1;
+        throw Object.assign(new Error("EBUSY: resource busy or locked, rename"), { code: "EBUSY" });
+      }
+      rename(from, to);
+    });
+    syncBuiltinESMExports();
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    assert.ok(platform);
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      await publishPreparedProjection(staged, dbPath, undefined);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(refusedForOwnConnection, 0, "the swap had closed its own connection");
+    assert.equal(otherHandles, 0, "both refusals were waited out");
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+    assert.equal(existsSync(staged), false);
+  });
+});
+
+/** File permissions stand in for an error that passes, such as too many open files. They do not stop root, nor Windows. */
+const canLockOut = process.platform !== "win32" && process.getuid?.() !== 0;
+
+test("a projection that cannot be opened for a moment is not taken from a connection that uses it", { skip: !canLockOut }, async () => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    const backupPath = path.join(memoryDir, "backup", "memory-projection.sqlite");
+    await createProjection(dbPath, "live");
+    await createProjection(staged, "rebuilt");
+    const writer = openBetterSqlite3(dbPath, { fileMustExist: true });
+    writer.prepare("SELECT count(*) FROM meta").get();
+    await chmod(dbPath, 0o000);
+    let attempts = 0;
+    await publishPreparedProjection(staged, dbPath, backupPath, async () => {
+      attempts += 1;
+      if (attempts === 3) await chmod(dbPath, 0o644);
+      if (attempts === 5) {
+        writer.prepare("INSERT INTO meta(key, value) VALUES ('late', 'commit')").run();
+        writer.close();
+      }
+    });
+    assert.equal(attempts, 5, "it waited for the file and then for the connection");
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+    assert.equal(readMeta(backupPath, "late"), "commit", "the last commit reached the replaced file");
+  });
+});
+
+test("a projection that nobody can open is replaced at the end of the wait", { skip: !canLockOut }, async (t) => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    await createProjection(dbPath, "live");
+    await createProjection(staged, "rebuilt");
+    await chmod(dbPath, 0o000);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    let attempts = 0;
+    await publishPreparedProjection(staged, dbPath, undefined, () => {
+      attempts += 1;
+      t.mock.timers.tick(20_000);
+    });
+    assert.equal(attempts, 2);
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+  });
+});
+
 test("a projection that stays in use is left as it is", async (t) => {
   await withMemoryDir(async (memoryDir) => {
     const dbPath = getMemoryProjectionPath(memoryDir);
@@ -303,6 +398,173 @@ test("a projection that stays in use is left as it is", async (t) => {
     }
     assert.equal(readMeta(dbPath, "source"), "live");
     assert.equal(existsSync(staged), false, "the staged file is removed");
+  });
+});
+
+
+test("a swap that fails leaves no second name of the live file as a backup", async () => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const backupPath = path.join(memoryDir, "backup", "memory-projection.sqlite");
+    await createProjection(dbPath, "live");
+    await assert.rejects(publishPreparedProjection(`${dbPath}.missing`, dbPath, backupPath), /ENOENT/);
+    assert.equal(existsSync(backupPath), false, "later writes to the live file would change this backup");
+    assert.equal(readMeta(dbPath, "source"), "live");
+  });
+});
+
+test("a first projection does not replace one that another process put there meanwhile", async (t) => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    const backupPath = path.join(memoryDir, "backup", "memory-projection.sqlite");
+    await createProjection(staged, "rebuilt");
+    await createProjection(`${dbPath}.other`, "other");
+
+    // The other process wins right after this one has seen a free path, and keeps a commit in its -wal.
+    const realStat = fsSync.lstatSync;
+    const look = (file: PathLike, options?: StatSyncOptions): Stats | undefined => realStat(file, { ...options, bigint: false });
+    let otherWriter: BetterSqlite3Database | undefined;
+    t.mock.method(fsSync, "lstatSync", (file: PathLike, options?: StatSyncOptions) => {
+      const found = look(file, options);
+      if (file === dbPath && found === undefined) {
+        fsSync.renameSync(`${dbPath}.other`, dbPath);
+        otherWriter = openBetterSqlite3(dbPath, { fileMustExist: true });
+        otherWriter.prepare("INSERT INTO meta(key, value) VALUES ('late', 'commit')").run();
+      }
+      return found;
+    });
+    syncBuiltinESMExports();
+    let attempts = 0;
+    try {
+      await publishPreparedProjection(staged, dbPath, backupPath, () => {
+        attempts += 1;
+        if (attempts === 3) otherWriter?.close();
+      });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      otherWriter?.close();
+    }
+    assert.equal(attempts, 3, "the swap waited for the other connection");
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+    assert.deepEqual([readMeta(backupPath, "source"), readMeta(backupPath, "late")], ["other", "commit"]);
+    assert.equal(existsSync(staged), false, "the staged name is gone");
+  });
+});
+
+test("the wait also ends when another process takes the free path again and again", async (t) => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    await createProjection(dbPath, "other");
+    await createProjection(staged, "rebuilt");
+    // The path looks free each time, and is taken by the time the file is to go there.
+    const realStat = fsSync.lstatSync;
+    t.mock.method(fsSync, "lstatSync", (file: PathLike, options?: StatSyncOptions) =>
+      file === dbPath ? undefined : realStat(file, { ...options, bigint: false }));
+    syncBuiltinESMExports();
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    let attempts = 0;
+    try {
+      await assert.rejects(
+        publishPreparedProjection(staged, dbPath, undefined, () => {
+          attempts += 1;
+          if (attempts > 5) throw new Error("the swap does not end");
+          t.mock.timers.tick(20_000);
+        }),
+        /stayed in use/,
+      );
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(readMeta(dbPath, "source"), "other");
+  });
+});
+
+test("a symlink that leads nowhere is replaced at the end of the wait", { skip: process.platform === "win32" }, async (t) => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    await createProjection(staged, "rebuilt");
+    symlinkSync(path.join(memoryDir, "gone.sqlite"), dbPath);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    let attempts = 0;
+    await publishPreparedProjection(staged, dbPath, undefined, () => {
+      attempts += 1;
+      if (attempts > 5) throw new Error("the swap does not end");
+      t.mock.timers.tick(20_000);
+    });
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+  });
+});
+
+test("no event loop turn passes between the last cancellation check and the swap", async () => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    await createProjection(dbPath, "live");
+    await createProjection(staged, "rebuilt");
+    const nextTurn = Promise.withResolvers<boolean>();
+    await publishPreparedProjection(staged, dbPath, undefined, () => {
+      setImmediate(() => nextTurn.resolve(existsSync(staged)));
+    });
+    assert.equal(await nextTurn.promise, false, "a cancellation in the next turn would come before the swap");
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+  });
+});
+
+// Windows does not replace an open file, so there a swap cannot hold its lock across the rename.
+const lockCoversRename = { skip: process.platform === "win32" };
+
+test("a write that waited out a swap goes to the rebuilt file", lockCoversRename, async () => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp`;
+    for (const file of [dbPath, staged]) {
+      await createProjection(file, file === staged ? "rebuilt" : "live");
+      const db = openBetterSqlite3(file);
+      try {
+        db.prepare(`
+          INSERT INTO memory_current
+            (memory_id, category, status, path_rel, created_at, updated_at, source, confidence, confidence_tier, entity_ref)
+          VALUES ('fact-a', 'fact', 'active', 'facts/fact-a.md', '2026-01-01', '2026-01-01', 'test', 0.8, 'implied', 'person-old')
+        `).run();
+      } finally {
+        db.close();
+      }
+    }
+    // The write below blocks this process while it waits for the lock, so another process swaps.
+    // The pause lets it open the old file first. Without that overlap the test passes trivially.
+    const swapper = await spawnSqliteScript(`
+      import { renameSync } from "node:fs";
+      const db = new Database(${JSON.stringify(dbPath)}, { timeout: 0 });
+      db.pragma("locking_mode = EXCLUSIVE");
+      db.pragma("journal_mode = DELETE");
+      db.exec("BEGIN EXCLUSIVE");
+      process.stdin.once("data", () => setTimeout(() => {
+        renameSync(${JSON.stringify(staged)}, ${JSON.stringify(dbPath)});
+        db.close();
+        process.exit(0);
+      }, 50));
+      console.log("locked");
+    `);
+    try {
+      const swapped = once(swapper, "exit");
+      swapper.stdin.write("swap\n");
+      await rewriteProjectedMemoryEntityReference(memoryDir, "fact-a", "person-old", "person-new");
+      await swapped;
+    } finally {
+      swapper.kill();
+    }
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+    const db = openBetterSqlite3(dbPath, { readonly: true, fileMustExist: true });
+    try {
+      assert.equal(db.prepare("SELECT entity_ref FROM memory_current").pluck().get(), "person-new");
+    } finally {
+      db.close();
+    }
   });
 });
 

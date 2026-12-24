@@ -69,6 +69,15 @@ function tryUpdates(dbPath: string, updates: Iterable<ProjectionRowUpdate>): boo
         }
       })
       .immediate();
+    try {
+      // Best-effort promotion of a legacy rollback-journal store (#3978). A busy
+      // flip is tried again by the next update. It must not delay or fail this
+      // one, which has already landed.
+      opened.pragma("busy_timeout = 0");
+      opened.pragma("journal_mode = WAL");
+    } catch {
+      // Another connection has the database open.
+    }
     return true;
   } catch (error) {
     // Projection updates must never block the canonical filesystem mutation.

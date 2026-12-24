@@ -1,4 +1,4 @@
-import { copyFileSync, linkSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -90,6 +90,9 @@ export async function settleProjectionJournal(dbPath: string): Promise<void> {
   }
 }
 
+/** A connection that is the only user of the live projection, or why there is none. */
+type LiveProjection = BetterSqlite3Database | "busy" | "unreadable" | "damaged";
+
 /**
  * Try to become the only user of the live projection. Synchronous, and never
  * waits for a lock.
@@ -98,8 +101,11 @@ export async function settleProjectionJournal(dbPath: string): Promise<void> {
  * when no other connection exists in any process. It folds the `-wal` into the
  * main file and deletes the side files. The exclusive transaction then keeps
  * everyone else out until the returned connection is closed.
+ *
+ * "damaged" is a file that is no usable database. "unreadable" is any other
+ * failure to open it, which can pass, such as too many open files.
  */
-function takeOverLiveProjection(dbPath: string): BetterSqlite3Database | "busy" | "unreadable" {
+function takeOverLiveProjection(dbPath: string): LiveProjection {
   let db: BetterSqlite3Database | undefined;
   try {
     db = openBetterSqlite3(dbPath, { fileMustExist: true, timeout: 0 });
@@ -112,9 +118,11 @@ function takeOverLiveProjection(dbPath: string): BetterSqlite3Database | "busy" 
     return "busy";
   } catch (err) {
     db?.close();
-    if (err instanceof Error && "code" in err && String(err.code).startsWith("SQLITE_BUSY")) return "busy";
-    log.warn(`memory projection: could not open the live file before the swap: ${displayErrorDetail(err)}`);
-    return "unreadable";
+    const code = err instanceof Error && "code" in err ? String(err.code) : "";
+    if (code.startsWith("SQLITE_BUSY")) return "busy";
+    if (code !== "SQLITE_NOTADB" && !code.startsWith("SQLITE_CORRUPT")) return "unreadable";
+    log.warn(`memory projection: the live file is damaged and is replaced: ${displayErrorDetail(err)}`);
+    return "damaged";
   }
 }
 
@@ -131,6 +139,9 @@ function returnToWal(dbPath: string): void {
   }
 }
 
+/** What Windows answers when a file that some process has open is to be replaced or removed. */
+const OPEN_ELSEWHERE_CODES = ["EPERM", "EACCES", "EBUSY"] as const;
+
 /** Keep the replaced file under a second name. Opening it to copy would drop this process's SQLite locks. */
 function keepAsBackup(outputPath: string, backupPath: string): void {
   mkdirSync(path.dirname(backupPath), { recursive: true });
@@ -140,6 +151,22 @@ function keepAsBackup(outputPath: string, backupPath: string): void {
   } catch (err) {
     log.debug(`memory projection: copying the backup, a hard link failed: ${displayErrorDetail(err)}`);
     copyFileSync(outputPath, backupPath);
+  }
+}
+
+/**
+ * Put the rebuilt file at a path that was free a moment ago. False when another process has used it since:
+ * a hard link fails then, while a rename would replace that file and leave its open connections behind.
+ */
+function installAtFreePath(tempPath: string, outputPath: string): boolean {
+  try {
+    linkSync(tempPath, outputPath);
+    return true;
+  } catch (err) {
+    if (isErrnoCode(err, "EEXIST")) return false;
+    log.debug(`memory projection: renaming into place, a hard link failed: ${displayErrorDetail(err)}`);
+    renameSync(tempPath, outputPath);
+    return true;
   }
 }
 
@@ -156,6 +183,15 @@ function keepAsBackup(outputPath: string, backupPath: string): void {
  *
  * With `start`, rows that changed in the live file since the rebuild began are
  * copied over first, and the result of a newer rebuild is not replaced.
+ *
+ * A damaged file is replaced at once. A file that cannot be opened for another
+ * reason may still be in use, so the swap tries again first and replaces it
+ * only at the end of the wait: a file nobody can open must not stay forever.
+ *
+ * Windows does not replace a file that is open, not even for the process that
+ * has it open. There the swap closes its own connection first. Another
+ * connection that opens the file in between makes Windows refuse the rename,
+ * and the swap waits for it like for any other.
  */
 export async function publishPreparedProjection(
   tempPath: string,
@@ -168,15 +204,20 @@ export async function publishPreparedProjection(
   let keptBackupPath: string | undefined;
   try {
     for (;;) {
+      // From here to the rename nothing else runs in this process, so a cancellation cannot be missed.
       await beforeSwap?.();
-      const exists = await stat(outputPath).then(
-        () => true,
-        (err) => {
-          if (isErrnoCode(err, "ENOENT")) return false;
-          throw err;
-        },
-      );
-      const live = exists ? takeOverLiveProjection(outputPath) : undefined;
+      const sideFiles = PROJECTION_SIDECARS.map((suffix) => `${outputPath}${suffix}`).filter((file) => existsSync(file));
+      let live: LiveProjection;
+      // `lstat`, because a symlink that leads nowhere takes up the path too.
+      if (lstatSync(outputPath, { throwIfNoEntry: false }) === undefined) {
+        // These were there before the look at the main file, so they belong to none. A file that another
+        // process puts here from now on keeps its own.
+        for (const file of sideFiles) rmSync(file, { force: true });
+        if (installAtFreePath(tempPath, outputPath)) break;
+        live = "busy"; // Another process was faster.
+      } else {
+        live = takeOverLiveProjection(outputPath);
+      }
       if (live === "busy") {
         if (Date.now() >= giveUpAt) {
           throw new Error("the live memory projection stayed in use, so the rebuilt one was not put in place");
@@ -184,31 +225,48 @@ export async function publishPreparedProjection(
         await sleep(SWAP_POLL_MS);
         continue;
       }
-      const liveDb = live === "unreadable" ? undefined : live;
+      if (live === "unreadable" && Date.now() < giveUpAt) {
+        await sleep(SWAP_POLL_MS);
+        continue;
+      }
+      const connection = live === "damaged" || live === "unreadable" ? undefined : live;
+      let connected = connection !== undefined;
       let swapped = false;
       try {
-        if (liveDb && start) keepProjectionRowChanges(liveDb, tempPath, start);
-        if (exists && backupPath) {
+        if (connection && start) keepProjectionRowChanges(connection, tempPath, start);
+        if (backupPath) {
           keepAsBackup(outputPath, backupPath);
           keptBackupPath = backupPath;
         }
-        // With a live connection these are gone already. An unreadable or missing file can leave some.
+        if (process.platform === "win32" && connected) {
+          connection?.close();
+          connected = false;
+        }
+        // With a live connection these are gone already. An unreadable file can leave some.
         for (const suffix of PROJECTION_SIDECARS) rmSync(`${outputPath}${suffix}`, { force: true });
         renameSync(tempPath, outputPath);
         swapped = true;
+      } catch (err) {
+        const openElsewhere = process.platform === "win32" && OPEN_ELSEWHERE_CODES.some((code) => isErrnoCode(err, code));
+        if (!openElsewhere || Date.now() >= giveUpAt) throw err;
+        await sleep(SWAP_POLL_MS);
+        continue;
       } finally {
-        liveDb?.close();
+        if (connected) connection?.close();
         if (!swapped) {
           // The live file stays in use: no second name may share its pages, and it needs WAL again.
           if (keptBackupPath) rmSync(keptBackupPath, { force: true });
-          if (liveDb) returnToWal(outputPath);
+          if (connection) returnToWal(outputPath);
         }
       }
       break;
     }
   } catch (err) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
+    // The live file stays in use, and a hard link to it is no backup.
+    if (keptBackupPath) await rm(keptBackupPath, { force: true }).catch(() => undefined);
     throw err;
+  } finally {
+    await rm(tempPath, { force: true }).catch(() => undefined);
   }
   await syncDirectory(path.dirname(outputPath));
   return keptBackupPath;
