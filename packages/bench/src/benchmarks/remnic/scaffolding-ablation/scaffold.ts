@@ -149,13 +149,26 @@ export async function collectScaffolds(fixture: AblationFixture): Promise<Map<st
     for (const task of fixture.tasks) scaffolds.set(task.id, await collect(task));
     return scaffolds;
   } finally {
+    // Each teardown step runs even when an earlier one failed; the first
+    // failure is reported after every step has had its chance.
+    const failures: unknown[] = [];
+    const attempt = async (step: () => Promise<void>) => {
+      try {
+        await step();
+      } catch (err) {
+        failures.push(err);
+      }
+    };
     try {
-      await server.stop();
+      await attempt(() => server.stop());
       // Closes the graph database, which core keeps open for the life of the process.
-      await service.codegraphTool({ tool: "delete_project", project: PROJECT, confirm: true });
-      await orchestrator.destroy();
+      await attempt(() =>
+        service.codegraphTool({ tool: "delete_project", project: PROJECT, confirm: true }),
+      );
+      await attempt(() => orchestrator.destroy());
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+    if (failures.length > 0) throw failures[0];
   }
 }

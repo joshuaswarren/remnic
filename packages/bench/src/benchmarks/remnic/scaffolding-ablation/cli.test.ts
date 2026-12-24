@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { Orchestrator } from "@remnic/core";
+import { EngramAccessHttpServer, Orchestrator } from "@remnic/core";
 import { parseCliArgs } from "./args.js";
 import { ARMS } from "./arms.js";
 import type { AblationReport } from "./report.js";
@@ -89,6 +89,32 @@ test("the temporary store is removed even when another cleanup step fails", asyn
   process.env.TMPDIR = dir;
   try {
     await assert.rejects(collectScaffolds(buildFixture(1, 1)), /destroy failed/);
+    assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith("remnic-ablation-")), []);
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failing early teardown step does not skip orchestrator.destroy", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "remnic-ablation-cleanup-"));
+  const previous = process.env.TMPDIR;
+  const stop = EngramAccessHttpServer.prototype.stop;
+  const destroy = Orchestrator.prototype.destroy;
+  let destroyCalls = 0;
+  t.mock.method(EngramAccessHttpServer.prototype, "stop", async function (this: EngramAccessHttpServer) {
+    await stop.call(this);
+    throw new Error("stop failed");
+  });
+  t.mock.method(Orchestrator.prototype, "destroy", async function (this: Orchestrator) {
+    destroyCalls += 1;
+    await destroy.call(this);
+  });
+  process.env.TMPDIR = dir;
+  try {
+    await assert.rejects(collectScaffolds(buildFixture(1, 1)), /stop failed/);
+    assert.equal(destroyCalls, 1, "destroy still ran after stop failed");
     assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith("remnic-ablation-")), []);
   } finally {
     if (previous === undefined) delete process.env.TMPDIR;
