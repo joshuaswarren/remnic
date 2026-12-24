@@ -10,13 +10,16 @@ import { createSeededRandom, randomInt, shuffled } from "../../../seeded-random.
 export const SUITES = ["memory", "code-unseen", "code-in-prompt", "self-contained"] as const;
 export type SuiteId = (typeof SUITES)[number];
 
-export const MAX_TASKS_PER_SUITE = 40;
+/** Two suites name a symbol, so the largest run gives each symbol tool the 100 different calls a p99 needs. */
+export const MAX_TASKS_PER_SUITE = 50;
 
 export interface AblationTask {
   id: string;
   suite: SuiteId;
   question: string;
   gold: string;
+  /** The stored fact that answers the question, if one does. */
+  fact?: string;
   /** Function the question names. Codegraph symbol tools are only called when it is set. */
   symbol?: string;
   /** Source shown to every arm, including the zero arm. */
@@ -33,7 +36,7 @@ const COLORS = ["Amber", "Cobalt", "Crimson", "Ivory", "Jade", "Slate", "Umber",
 const BIRDS = ["Heron", "Falcon", "Osprey", "Plover", "Curlew", "Kestrel", "Linnet", "Dunlin"];
 const VERBS = [
   "adjust", "balance", "clamp", "derive", "encode", "filter", "gather", "hoist", "index", "join",
-  "limit", "merge", "narrow", "offset", "pack", "queue", "reduce", "scale",
+  "limit", "merge", "narrow", "offset", "pack", "queue", "reduce", "scale", "trim", "unwrap",
 ];
 const NOUNS = [
   "Anchor", "Beacon", "Cursor", "Digest", "Envelope", "Frame", "Gutter", "Header", "Interval", "Journal",
@@ -54,12 +57,14 @@ export function buildFixture(tasksPerSuite: number, seed: number): AblationFixtu
   const files = new Map<string, string>();
 
   for (let i = 0; i < tasksPerSuite; i += 1) {
-    facts.push(`The ${services[i]} service release code is ${codes[i]}.`);
+    const fact = `The ${services[i]} service release code is ${codes[i]}.`;
+    facts.push(fact);
     tasks.push({
       id: `memory-${i}`,
       suite: "memory",
       question: `What is the ${services[i]} service release code?`,
       gold: codes[i],
+      fact,
     });
   }
 

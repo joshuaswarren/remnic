@@ -16,8 +16,13 @@ export interface Arm {
 export const ZERO_ARM = "zero";
 export const FULL_ARM = "full";
 
-export function withoutArm(component: ComponentId): string {
-  return `full-minus-${component}`;
+export function withoutArm(...removed: readonly ComponentId[]): string {
+  return [FULL_ARM, ...removed].join("-minus-");
+}
+
+/** The full stack with some components taken out. */
+export function stackWithout(removed: readonly ComponentId[]): Arm {
+  return { id: withoutArm(...removed), components: COMPONENTS.filter((id) => !removed.includes(id)) };
 }
 
 /** `zero` is the control. Each `full-minus-X` arm isolates what X adds on top of everything else. */
@@ -25,9 +30,6 @@ export const ARMS: readonly Arm[] = [
   { id: ZERO_ARM, components: [] },
   { id: "memory", components: ["memory_recall"] },
   { id: "codegraph", components: COMPONENTS.filter((id) => id !== "memory_recall") },
-  { id: FULL_ARM, components: COMPONENTS },
-  ...COMPONENTS.map((component) => ({
-    id: withoutArm(component),
-    components: COMPONENTS.filter((id) => id !== component),
-  })),
+  stackWithout([]),
+  ...COMPONENTS.map((component) => stackWithout([component])),
 ];

@@ -155,11 +155,14 @@ test("latency covers every call a component received, also those that returned n
   const { report } = await buildReport({ ...run, provider: null, model: null, margin: 0.1 });
   // 8 recalls found something in 7 ms and 24 found nothing in 400 ms.
   assert.deepEqual(report.components.memory_recall, {
-    calls: 32, callsWithOutput: 8, latencyMs: { p50: 400, p95: 400, max: 400 },
+    calls: 32, callsWithOutput: 8, latencyMs: { p50: 400, p95: 400, p99: null, max: 400 },
   });
   // Symbol tools are not called for the 16 tasks without a symbol.
   assert.deepEqual(report.components.codegraph_trace_path, {
-    calls: 16, callsWithOutput: 16, latencyMs: { p50: 1, p95: 1, max: 1 },
+    calls: 16, callsWithOutput: 16, latencyMs: { p50: 1, p95: 1, p99: null, max: 1 },
   });
+  // An arm waits for all of its tools: 400 ms of recall, and 1 ms for each of the four codegraph tools.
+  const full = report.armLatency.find(({ arm }) => arm === "full");
+  assert.deepEqual(full, { arm: "full", scaffoldMs: { p50: 401, p95: 404, p99: null, max: 404 }, modelMs: null });
   assert.equal(report.modelCalls, 0);
 });

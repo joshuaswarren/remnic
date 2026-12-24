@@ -38,6 +38,14 @@ test("dry run delivers the answers through real recall and codegraph without a m
   assert.equal(report.components.codegraph_trace_path.calls, 4);
   assert.equal(report.vsZero, null);
   assert.equal(report.recommendations, null);
+  assert.equal(report.autoPrune, null);
+  // The store holds two facts, so real recall has to rank the right one first.
+  assert.deepEqual(report.retrieval, {
+    tasks: 2,
+    recallAtK: [{ k: 1, recall: 1 }, { k: 2, recall: 1 }, { k: 4, recall: 1 }],
+    missed: [],
+  });
+  assert.deepEqual(report.drag.suspects, ["codegraph_search_graph", "codegraph_get_snippet", "codegraph_get_architecture"]);
 
   const delivered = (arm: string, suite: string) =>
     report.delivery.find((row) => row.arm === arm && row.suite === suite)?.answerInContext;
@@ -153,7 +161,8 @@ test("arguments are rejected rather than defaulted", () => {
     [["--dry-run", "--call-timeout-s", "0"], /--call-timeout-s must be an integer/],
     [["--dry-run", "--trials", "0"], /--trials must be an integer/],
     [["--dry-run", "--tasks-per-suite", "2.5"], /--tasks-per-suite must be an integer/],
-    [["--dry-run", "--tasks-per-suite", "41"], /--tasks-per-suite must be an integer/],
+    [["--dry-run", "--tasks-per-suite", "51"], /--tasks-per-suite must be an integer/],
+    [["--dry-run", "--auto-prune"], /--auto-prune judges accuracy, so it needs a model/],
     [["--dry-run", "--seed", ""], /--seed must be an integer/],
     [["--dry-run", "--margin", "1"], /--margin must be a number/],
     [["--dry-run", "--out", " "], /--out needs a file path/],
@@ -166,17 +175,17 @@ test("arguments are rejected rather than defaulted", () => {
 test("a live run takes its key from the provider's own environment variable", () => {
   const env = { OPENAI_API_KEY: "openai-key", ANTHROPIC_API_KEY: "anthropic-key" };
   assert.deepEqual(parseCliArgs(["--provider", "anthropic", "--model", "m", "--trials", "3"], env), {
-    tasksPerSuite: 8, trials: 3, seed: 1, margin: 0.1, callTimeoutMs: 600_000, out: undefined,
+    tasksPerSuite: 8, trials: 3, seed: 1, margin: 0.1, callTimeoutMs: 600_000, autoPrune: false, out: undefined,
     provider: { provider: "anthropic", model: "m", baseUrl: undefined, apiKey: "anthropic-key" },
   });
   assert.equal(parseCliArgs(["--help"], {}), null);
 });
 
 test("the fixture is reproducible and every answer is unambiguous", () => {
-  assert.deepEqual(buildFixture(40, 7), buildFixture(40, 7));
+  assert.deepEqual(buildFixture(50, 7), buildFixture(50, 7));
   assert.notDeepEqual(buildFixture(4, 7).tasks, buildFixture(4, 8).tasks);
-  const { tasks, files } = buildFixture(40, 7);
-  assert.equal(new Set(tasks.map(({ question }) => question)).size, 160);
+  const { tasks, files } = buildFixture(50, 7);
+  assert.equal(new Set(tasks.map(({ question }) => question)).size, 200);
   for (const { symbol, gold } of tasks.filter((task) => task.symbol)) {
     const callers = [...files.values()].filter((body) => body.includes(`return ${symbol}(`));
     assert.equal(callers.length, 1);

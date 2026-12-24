@@ -29,6 +29,9 @@ paired tasks, then recommends which components to keep, gate or prune.
   --seed <n>             Fixture and run-order seed, default 1
   --margin <x>           Largest accuracy gain worth giving up when pruning, default 0.1
   --call-timeout-s <n>   Give up on a model call after this long, retries included, default 600
+  --auto-prune           Remove one component at a time and check each removal on new model calls,
+                         until no more can go. Adds up to 20 calls per task and trial to the usual 9.
+                         Changes only the benchmark's own stack, never your Remnic configuration
   --out <file>           Also write the full report, with every sample, to a new file
   --help                 Show this text
 
@@ -42,6 +45,7 @@ export interface CliOptions {
   seed: number;
   margin: number;
   callTimeoutMs: number;
+  autoPrune: boolean;
   out?: string;
 }
 
@@ -69,6 +73,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv): C
       seed: { type: "string", default: "1" },
       margin: { type: "string", default: "0.1" },
       "call-timeout-s": { type: "string", default: "600" },
+      "auto-prune": { type: "boolean", default: false },
       out: { type: "string" },
       help: { type: "boolean", default: false },
     },
@@ -86,6 +91,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv): C
     seed: integer("seed", values.seed, 0, 0xffffffff),
     margin,
     callTimeoutMs: integer("call-timeout-s", values["call-timeout-s"], 1, 86_400) * 1000,
+    autoPrune: values["auto-prune"],
     out: values.out,
   };
 
@@ -94,6 +100,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv): C
     if ([values.provider, model, baseUrl].some((value) => value !== undefined)) {
       throw new Error("--dry-run calls no model, so it cannot be combined with --provider, --model or --base-url");
     }
+    if (values["auto-prune"]) throw new Error("--auto-prune judges accuracy, so it needs a model and cannot be combined with --dry-run");
     return { ...options, provider: null };
   }
   const provider = PROVIDERS.find((id) => id === values.provider);

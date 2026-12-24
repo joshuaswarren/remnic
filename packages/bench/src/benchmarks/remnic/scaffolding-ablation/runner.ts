@@ -40,6 +40,11 @@ export function scaffoldText(arm: Arm, scaffold: TaskScaffold): string {
     .join("\n\n");
 }
 
+/** How long an agent waits for an arm's tools when it calls them one after the other. */
+export function scaffoldLatency(arm: Arm, scaffold: TaskScaffold): number {
+  return arm.components.reduce((sum, id) => sum + (scaffold[id].latencyMs ?? 0), 0);
+}
+
 export function buildPrompt(task: AblationTask, arm: Arm, scaffold: TaskScaffold): string {
   const context = scaffoldText(arm, scaffold);
   return [
@@ -57,11 +62,12 @@ export async function runArms(options: {
   provider: Pick<LlmProvider, "complete">;
   tasks: readonly AblationTask[];
   scaffolds: ReadonlyMap<string, TaskScaffold>;
+  arms?: readonly Arm[];
   trials: number;
   seed: number;
   callTimeoutMs: number;
 }): Promise<{ samples: Sample[]; excluded: ExcludedBlock[]; attempts: number }> {
-  const { provider, tasks, scaffolds, trials, seed, callTimeoutMs } = options;
+  const { provider, tasks, scaffolds, arms = ARMS, trials, seed, callTimeoutMs } = options;
   const rng = createSeededRandom(seed);
   const samples: Sample[] = [];
   const excluded: ExcludedBlock[] = [];
@@ -71,7 +77,7 @@ export async function runArms(options: {
       const scaffold = scaffolds.get(task.id);
       if (!scaffold) throw new Error(`No scaffold was collected for task ${task.id}`);
       const block: Sample[] = [];
-      for (const arm of shuffled(rng, ARMS)) {
+      for (const arm of shuffled(rng, arms)) {
         try {
           attempts += 1;
           // HTTP providers stop their own timer when the headers arrive, so a reply that never ends needs this one.
@@ -95,7 +101,7 @@ export async function runArms(options: {
             correct: isCorrect(completion.text, task.gold) ? 1 : 0,
             inputTokens: completion.tokens.input,
             outputTokens: completion.tokens.output,
-            scaffoldMs: arm.components.reduce((sum, id) => sum + (scaffold[id].latencyMs ?? 0), 0),
+            scaffoldMs: scaffoldLatency(arm, scaffold),
             modelMs: completion.latencyMs,
           });
         } catch (error) {
@@ -108,7 +114,7 @@ export async function runArms(options: {
           break;
         }
       }
-      if (block.length === ARMS.length) samples.push(...block);
+      if (block.length === arms.length) samples.push(...block);
     }
   }
   return { samples, excluded, attempts };

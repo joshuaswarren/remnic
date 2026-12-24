@@ -16,13 +16,13 @@ try {
 if (options === null) {
   console.log(USAGE);
 } else {
-  const { provider, tasksPerSuite, trials, seed, margin, callTimeoutMs, out } = options;
+  const { provider, tasksPerSuite, trials, seed, margin, callTimeoutMs, autoPrune, out } = options;
   // Opened before the run, so an existing or unwritable file fails before any model call is paid for.
   const outFile = out ? await open(out, "wx") : null;
   let written = false;
   try {
     const fixture = buildFixture(tasksPerSuite, seed);
-    const { report, samples } = await buildReport({
+    const { report, samples, autoPruneSamples } = await buildReport({
       tasks: fixture.tasks,
       scaffolds: await collectScaffolds(fixture),
       provider: provider && createProvider(provider),
@@ -31,12 +31,14 @@ if (options === null) {
       seed,
       margin,
       callTimeoutMs,
+      pruneRounds: autoPrune,
     });
     console.log(JSON.stringify(report, null, 2));
-    await outFile?.writeFile(`${JSON.stringify({ ...report, samples }, null, 2)}\n`);
+    await outFile?.writeFile(`${JSON.stringify({ ...report, samples, autoPruneSamples }, null, 2)}\n`);
     written = true;
-    if (report.excluded.length > 0) {
-      console.error(`${report.excluded.length} task blocks were excluded because an arm failed; see "excluded".`);
+    const excluded = [report, ...(report.autoPrune?.rounds ?? [])].flatMap((run) => run.excluded);
+    if (excluded.length > 0) {
+      console.error(`${excluded.length} task blocks were excluded because an arm failed; see "excluded".`);
       process.exitCode = 1;
     }
   } finally {

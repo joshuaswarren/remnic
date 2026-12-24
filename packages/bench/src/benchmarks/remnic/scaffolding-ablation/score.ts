@@ -1,6 +1,6 @@
 import { createSeededRandom } from "../../../seeded-random.js";
 import { bootstrapMeanConfidenceInterval } from "../../../stats/bootstrap.js";
-import { COMPONENTS, type ComponentId, FULL_ARM, withoutArm } from "./arms.js";
+import { COMPONENTS, type ComponentId, withoutArm } from "./arms.js";
 import type { Sample } from "./runner.js";
 import { SUITES, type SuiteId } from "./tasks.js";
 
@@ -105,14 +105,17 @@ export function compareArms(
 
 export type Verdict = "keep" | "gate" | "prune" | "inconclusive";
 
-export interface Recommendation {
-  component: ComponentId;
+export interface Judgement {
   verdict: Verdict;
   reason: string;
   /** Suites to load the component for. Set only for `gate`. */
   onlyFor?: SuiteId[];
   overall: Comparison;
   suites: Partial<Record<SuiteId, Comparison>>;
+}
+
+export interface Recommendation extends Judgement {
+  component: ComponentId;
 }
 
 export interface PruningAdvice {
@@ -132,7 +135,7 @@ function judge(
   overall: Comparison,
   suites: Partial<Record<SuiteId, Comparison>>,
   margin: number,
-): Pick<Recommendation, "verdict" | "reason" | "onlyFor"> {
+): Pick<Judgement, "verdict" | "reason" | "onlyFor"> {
   const entries = SUITES.flatMap((suite) => {
     const result = suites[suite];
     return result ? [{ suite, result }] : [];
@@ -161,22 +164,44 @@ function judge(
   return { verdict: "inconclusive", reason: "these tasks cannot rule a useful gain in or out; run more tasks" };
 }
 
+/** Judges whatever separates two arms by what `stack` loses without it. Null when no complete block survived. */
+export function judgeRemoval(
+  samples: readonly Sample[],
+  stack: string,
+  without: string,
+  options: { margin: number; seed: number },
+): Judgement | null {
+  const overall = compareArms(samples, stack, without, options.seed);
+  if (!overall) return null;
+  const suites: Partial<Record<SuiteId, Comparison>> = {};
+  for (const suite of SUITES) {
+    const result = compareArms(samples.filter((sample) => sample.suite === suite), stack, without, options.seed);
+    if (result) suites[suite] = result;
+  }
+  return { ...judge(overall, suites, options.margin), overall, suites };
+}
+
+/** Tasks that `stack` answers worse than `without` does. */
+export function harmedTasks(samples: readonly Sample[], stack: string, without: string): Set<string> {
+  const other = taskMeans(samples, without, "correct");
+  return new Set([...taskMeans(samples, stack, "correct")]
+    .filter(([taskId, value]) => value < (other.get(taskId) ?? value))
+    .map(([taskId]) => taskId));
+}
+
 /**
- * Judges each component by what the full stack loses without it. Two components that
- * cover for each other can both look removable, so only `pruneFirst` is safe to act on
- * before running again.
+ * Judges each component by what the stack loses without it. The stack is the full one minus
+ * `removed`. Two components that cover for each other can both look removable, so only
+ * `pruneFirst` is safe to act on before running again.
  */
-export function recommend(samples: readonly Sample[], options: { margin: number; seed: number }): PruningAdvice {
-  const recommendations = COMPONENTS.flatMap((component): Recommendation[] => {
-    const compare = (rows: readonly Sample[]) => compareArms(rows, FULL_ARM, withoutArm(component), options.seed);
-    const overall = compare(samples);
-    if (!overall) return [];
-    const suites: Partial<Record<SuiteId, Comparison>> = {};
-    for (const suite of SUITES) {
-      const result = compare(samples.filter((sample) => sample.suite === suite));
-      if (result) suites[suite] = result;
-    }
-    return [{ component, ...judge(overall, suites, options.margin), overall, suites }];
+export function recommend(
+  samples: readonly Sample[],
+  options: { margin: number; seed: number },
+  removed: readonly ComponentId[] = [],
+): PruningAdvice {
+  const recommendations = COMPONENTS.filter((id) => !removed.includes(id)).flatMap((component): Recommendation[] => {
+    const judgement = judgeRemoval(samples, withoutArm(...removed), withoutArm(...removed, component), options);
+    return judgement ? [{ component, ...judgement }] : [];
   });
   const [first] = recommendations
     .filter(({ verdict }) => verdict === "prune")
