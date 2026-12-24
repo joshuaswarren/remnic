@@ -6,6 +6,7 @@ import {
   judgeContradictionPairs,
   type ContradictionJudgeClient,
   type ContradictionJudgeInput,
+  type ContradictionJudgeResult,
 } from "./contradiction-judge.js";
 import { FallbackLlmClient } from "../fallback-llm.js";
 import type { PluginConfig } from "../types.js";
@@ -134,6 +135,38 @@ test("a call with no reply ends the calls, and every pair left needs the user", 
     assert.equal(unanswered?.confidence, 0, `pair ${index}`);
     assert.equal(unanswered?.rationale, "LLM call failed; requires manual review", `pair ${index}`);
   }
+});
+
+test("a stand-in is not remembered, so a pair the reply left out is asked again", async () => {
+  const shared = new Map<string, ContradictionJudgeResult>();
+  // Distinct texts: the cache is keyed by content, so texts shared across
+  // pairs would serve one pair's verdict to the other.
+  const two: ContradictionJudgeInput[] = [
+    { memoryIdA: "left-0", memoryIdB: "right-0", textA: "alpha one", textB: "beta one" },
+    { memoryIdA: "left-1", memoryIdB: "right-1", textA: "alpha two", textB: "beta two" },
+  ];
+  const omittingSecond: ContradictionJudgeClient = {
+    async chatCompletion(messages) {
+      const keys = [...(messages[1]?.content ?? "").matchAll(/pairKey: "([^"]+)"/g)].map((match) => match[1]);
+      return {
+        content: JSON.stringify(
+          keys
+            .slice(0, 1)
+            .map((pairKey) => ({ pairKey, verdict: "independent", rationale: "answered", confidence: 0.9 })),
+        ),
+      };
+    },
+  };
+
+  const first = await judgeContradictionPairs(two, config, omittingSecond, null, shared);
+  assert.equal(first.results.get("left-1:right-1")?.rationale, "LLM response omitted this pair");
+  assert.equal(shared.size, 1, "only a verdict a model reached is remembered");
+
+  const calls: JudgeCall[] = [];
+  const second = await judgeContradictionPairs(two, config, recordingClient(calls), null, shared);
+  assert.equal(second.cached, 1, "the answered pair is served from the cache");
+  assert.equal(second.judged, 1, "the pair the reply left out is asked again");
+  assert.equal(second.results.get("left-1:right-1")?.verdict, "independent");
 });
 
 test("a call the local model does not answer goes to the fallback before the calls end", async () => {

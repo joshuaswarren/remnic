@@ -18,7 +18,7 @@
 
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { abortError } from "../abort-error.js";
+import { abortError, raceAbort } from "../abort-error.js";
 import { type CapabilitySet, type GraphConstructionCapabilitySet, resolveCapabilities, resolveConversationContextCapabilities, resolveGraphConstructionCapabilities, resolveIndexingCapabilities, resolveMemoryLifecycleCapabilities, resolveNamespaceCapabilities, resolvePipelineProcessingCapabilities, resolveQmdCapabilities, resolveRecallEnhancementCapabilities } from "../capabilities.js";
 import { EmbeddingFallback } from "../embedding-fallback.js";
 import { StorageManager } from "../index.js";
@@ -632,39 +632,28 @@ export class RecallSearchPipelineCoordinator {
         ? AbortSignal.any([options.abortSignal, stepController.signal])
         : stepController.signal;
       const abandonToDeadline = () => {
-        stepController.abort(abortError(`cold-tier recall ${label} deadline exceeded`));
         try {
           onDeadline?.();
         } catch {
           // Observers must never break recall.
         }
+        // Close observers before synchronous abort listeners can emit a late report.
+        stepController.abort(abortError(`cold-tier recall ${label} deadline exceeded`));
         log.debug(`cold-tier recall ${label} skipped: shared assembly deadline expired`);
       };
       if (remainingMs === 0) {
         abandonToDeadline();
         return fallback;
       }
-      if (remainingMs === null) return task(stepSignal);
-      let timeoutHandle: NodeJS.Timeout | undefined;
-      let timedOut = false;
-      const taskPromise = task(stepSignal).catch((err) => {
-        if (timedOut) {
-          log.debug(`cold-tier recall ${label} failed after deadline: ${err}`);
-          return fallback;
-        }
-        throw err;
-      });
+      // The signal is passed down as a courtesy; not all backends and filesystem reads observe it.
+      if (remainingMs === null) return raceAbort(task(stepSignal), options.abortSignal);
+      const deadline = Promise.withResolvers<T>();
+      const timeoutHandle = setTimeout(() => {
+        deadline.resolve(fallback);
+        abandonToDeadline();
+      }, remainingMs);
       try {
-        return await Promise.race<T>([
-          taskPromise,
-          new Promise<T>((resolve) => {
-            timeoutHandle = setTimeout(() => {
-              timedOut = true;
-              abandonToDeadline();
-              resolve(fallback);
-            }, remainingMs);
-          }),
-        ]);
+        return await raceAbort(Promise.race([task(stepSignal), deadline.promise]), options.abortSignal);
       } finally {
         clearTimeout(timeoutHandle);
       }
@@ -723,7 +712,7 @@ export class RecallSearchPipelineCoordinator {
                 searchOptions: this.deps.buildConfiguredQmdSearchOptions(options.prompt, options.searchOptions),
                 abortSignal: stepSignal,
                 onDegradation: (degradation) => {
-                  if (coldQmdObserverActive) {
+                  if (coldQmdObserverActive && !options.abortSignal?.aborted) {
                     options.onDegradation?.(degradation);
                   }
                 },
@@ -763,19 +752,19 @@ export class RecallSearchPipelineCoordinator {
       const recallRoots: string[] = [];
       const seenRecallRoots = new Set<string>();
       for (const namespace of options.recallNamespaces) {
+        if (deadlineRemainingMs() === 0) break;
         try {
-          const storage = await this.deps.storageRouter.storageFor(namespace);
-          const storageDir =
-            typeof (storage as { dir?: unknown }).dir === "string" &&
-            (storage as { dir?: string }).dir
-              ? (storage as { dir: string }).dir
-              : null;
+          const storage = await runColdStepWithinDeadline(
+            "namespace root lookup", null, () => this.deps.storageRouter.storageFor(namespace),
+          );
+          const storageDir = storage?.dir;
           if (!storageDir) continue;
           const recallRoot = path.resolve(storageDir);
           if (seenRecallRoots.has(recallRoot)) continue;
           seenRecallRoots.add(recallRoot);
           recallRoots.push(recallRoot);
         } catch (err) {
+          throwIfRecallAborted(options.abortSignal);
           log.debug("cold-tier recall namespace root lookup skipped", {
             namespace,
             error: (err as Error).message,
@@ -784,13 +773,14 @@ export class RecallSearchPipelineCoordinator {
       }
       const scopedResults: QmdSearchResult[] = [];
       for (const result of results) {
-        if (options.abortSignal?.aborted || deadlineRemainingMs() === 0) break;
+        throwIfRecallAborted(options.abortSignal);
+        if (deadlineRemainingMs() === 0) break;
         const parts = qmdCollectionPathParts(result.path);
         if (parts?.collection === coldCollection) {
-          const resolvedCold = await this.deps.resolveColdQmdResultForRecall(
-            result,
-            this.deps.storage,
-            options.recallNamespaces,
+          const resolvedCold = await runColdStepWithinDeadline(
+            "cold result resolution", null, () => this.deps.resolveColdQmdResultForRecall(
+              result, this.deps.storage, options.recallNamespaces,
+            ),
           );
           if (resolvedCold) scopedResults.push(resolvedCold.result);
           continue;

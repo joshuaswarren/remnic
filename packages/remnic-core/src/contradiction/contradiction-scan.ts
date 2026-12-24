@@ -386,7 +386,10 @@ export async function generatePairs(
         );
         for (const hit of hits) {
           if (!hasCapacity()) break embeddingPairs;
-          if (hit.score < scanConfig.similarityFloor) continue;
+          // A score that is not a finite number never reaches the floor: the
+          // lookup promises a cosine in [0, 1], so a NaN or infinite score is
+          // a backend speaking nonsense, and no comparison can read it.
+          if (!Number.isFinite(hit.score) || hit.score < scanConfig.similarityFloor) continue;
           if (hit.id === id) continue;
           const peer = memoryById.get(hit.id);
           if (!peer) continue;

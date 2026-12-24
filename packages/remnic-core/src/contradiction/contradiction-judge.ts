@@ -280,9 +280,11 @@ export async function judgeContradictionPairs(
         const key = pairKey(result.memoryIdA, result.memoryIdB);
         results.set(key, result);
 
-        // Update cache
+        // Update cache. A stand-in for a pair no model classified is not
+        // remembered: like a call with no reply, it is asked again, and a
+        // cached one would hold the pair for the whole life of the cache.
         const input = callByKey.get(key);
-        if (input) {
+        if (input && !isJudgeStandIn(result)) {
           const hash = contentHash(input);
           if (activeCache.size >= CACHE_MAX) {
             const firstKey = activeCache.keys().next().value;

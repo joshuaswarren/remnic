@@ -5,6 +5,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate as nextEventLoopTurn } from "node:timers/promises";
 
 import { RecallSearchPipelineCoordinator, type RecallSearchPipelineDeps } from "./orchestration/recall-search-pipeline.js";
 import { Orchestrator } from "./orchestrator.js";
@@ -21,7 +22,13 @@ type ColdDeps = Pick<RecallSearchPipelineDeps, "config" | "qmd" | "namespaceFrom
 const LATE_HIT: QmdSearchResult = { docid: "late", path: "/facts/late.md", snippet: "late", score: 1 };
 
 /** A pipeline whose cold QMD lookup is `lookup`. It counts the query-aware searches that follow. */
-function coldPipeline(lookup: (options: ColdLookupOptions) => Promise<QmdSearchResult[]>) {
+function coldPipeline(
+  lookup: (options: ColdLookupOptions) => Promise<QmdSearchResult[]>,
+  overrides: {
+    config?: RecallSearchPipelineDeps["config"];
+    storageRouter?: Pick<RecallSearchPipelineDeps["storageRouter"], "storageFor">;
+  } = {},
+) {
   const calls = { queryAware: 0 };
   const fetchQmdMemoryResultsWithArtifactTopUp: ColdLookup = (_prompt, _limit, _hybridLimit, options) => lookup(options);
   const deps: ColdDeps = {
@@ -38,7 +45,7 @@ function coldPipeline(lookup: (options: ColdLookupOptions) => Promise<QmdSearchR
   };
   // SAFETY: applyColdFallbackPipeline reads only the deps fields stubbed above; the rest of
   // RecallSearchPipelineDeps is not touched by these tests.
-  const coordinator = new RecallSearchPipelineCoordinator(deps as RecallSearchPipelineDeps);
+  const coordinator = new RecallSearchPipelineCoordinator({ ...deps, ...overrides } as RecallSearchPipelineDeps);
   const run = (options: {
     deadlineAtMs?: number;
     abortSignal?: AbortSignal;
@@ -59,6 +66,9 @@ test("a cold QMD lookup that outlives the deadline is cancelled and reported onc
   let lookup: ColdLookupOptions | undefined;
   const { calls, run } = coldPipeline((options) => {
     lookup = options;
+    options.abortSignal?.addEventListener("abort", () => {
+      options.onDegradation?.({ backend: "qmd", code: "backend_unavailable", detail: "during abort" });
+    }, { once: true });
     return stalled.promise;
   });
   const request = new AbortController();
@@ -120,6 +130,64 @@ test("a caller that disconnects during the cold QMD lookup stops the recall ther
   await assert.rejects(recall, { name: "AbortError" });
   assert.equal(calls.queryAware, 0, "nobody waits for a second search");
   assert.deepEqual(reported, [], "a disconnect is not a backend problem");
+});
+
+test("disconnect abandons a cold backend that ignores its abort signal, even without a deadline", async () => {
+  const started = Promise.withResolvers<ColdLookupOptions>();
+  const stalled = Promise.withResolvers<QmdSearchResult[]>();
+  const request = new AbortController();
+  const reported: SearchDegradation[] = [];
+  const { calls, run } = coldPipeline((options) => {
+    started.resolve(options);
+    return stalled.promise;
+  });
+  const recall = run({ abortSignal: request.signal, onDegradation: (event) => reported.push(event) });
+  const backend = await started.promise;
+  request.abort();
+  try {
+    // A turn of the event loop is enough to observe cancellation without a wall-clock race.
+    const outcome = await Promise.race([
+      recall.then(() => "resolved", (error: Error) => error.name),
+      nextEventLoopTurn("still waiting"),
+    ]);
+    assert.equal(outcome, "AbortError");
+    backend.onDegradation?.({ backend: "qmd", code: "backend_unavailable", detail: "late" });
+    assert.deepEqual(reported, []);
+    assert.equal(calls.queryAware, 0);
+  } finally {
+    stalled.resolve([]);
+  }
+});
+
+test("opening a namespace for a cold hit cannot outlive the assembly budget", { timeout: 5_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  const started = Promise.withResolvers<void>();
+  const stalled = Promise.withResolvers<never>();
+  const storageRouter = {
+    storageFor: () => {
+      started.resolve();
+      return stalled.promise;
+    },
+  };
+  const { run } = coldPipeline(async () => [LATE_HIT], {
+    config: makeLifecycleConfig("/nonexistent/remnic-cold-fallback", {
+      qmdEnabled: true,
+      qmdColdTierEnabled: true,
+      namespacesEnabled: true,
+    }),
+    storageRouter,
+  });
+  const recall = run({ deadlineAtMs: 150 });
+  await started.promise;
+  t.mock.timers.tick(150);
+  try {
+    assert.deepEqual(await Promise.race([
+      recall,
+      nextEventLoopTurn("still waiting"),
+    ]), []);
+  } finally {
+    stalled.reject(new Error("late namespace failure"));
+  }
 });
 
 test("a namespace that cannot be opened does not hide the others", async () => {
