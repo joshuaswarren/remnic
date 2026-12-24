@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  GROUNDED_WRITE_ABSTENTION,
+  type JsonValue,
+  GROUNDED_WRITE_FIELD_NAMES,
+  groundedWriteToMemoryWriteInput,
+  parseGroundedWriteResponse,
+  validateGroundedWrite,
+  validateGroundedWriteFields,
+} from "./grounded-write-contract.js";
+import {
+  buildCurrentTurnWritePrompt,
+  renderCurrentTurnWriteInput,
+} from "./grounded-write-prompt.js";
+
+const TURN = "User: I prefer dark mode in every editor. Assistant: Noted, dark mode it is.";
+
+function rawWrite(overrides: Record<string, JsonValue> = {}) {
+  return {
+    category: "preference",
+    content: "User prefers dark mode in editors",
+    entityRef: "",
+    confidence: 0.9,
+    quote: "I prefer dark mode in every editor",
+    ...overrides,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Schema validation
+// ---------------------------------------------------------------------------
+
+test("a conforming 5-field write validates", () => {
+  const result = validateGroundedWrite(rawWrite(), TURN);
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.equal(result.write.category, "preference");
+    assert.equal(result.write.entityRef, "");
+    assert.equal(result.write.confidence, 0.9);
+  }
+});
+
+test("exactly five fields are required — missing or extra keys fail", () => {
+  assert.equal(GROUNDED_WRITE_FIELD_NAMES.length, 5);
+  const missingResult = validateGroundedWrite(rawWrite({ quote: null }), TURN);
+  assert.equal(missingResult.ok, false);
+  const extra = validateGroundedWrite(rawWrite({ tags: ["x"] }), TURN);
+  assert.equal(extra.ok, false);
+  if (!extra.ok) assert.ok(extra.reasons.some((r) => r.includes("tags")));
+});
+
+test("non-canonical category, non-finite and out-of-range confidence fail", () => {
+  assert.equal(validateGroundedWrite(rawWrite({ category: "vibes" }), TURN).ok, false);
+  assert.equal(validateGroundedWrite(rawWrite({ confidence: Number.NaN }), TURN).ok, false);
+  assert.equal(validateGroundedWrite(rawWrite({ confidence: 1.5 }), TURN).ok, false);
+  assert.equal(validateGroundedWrite(rawWrite({ confidence: -0.1 }), TURN).ok, false);
+});
+
+test("shape validation ignores the quote-vs-source check", () => {
+  const fieldsOnly = validateGroundedWriteFields(rawWrite({ quote: "invented quote" }));
+  assert.equal(fieldsOnly.ok, true);
+  const full = validateGroundedWrite(rawWrite({ quote: "invented quote" }), TURN);
+  assert.equal(full.ok, false);
+});
+
+// ---------------------------------------------------------------------------
+// Quote grounding
+// ---------------------------------------------------------------------------
+
+test("a quote not verbatim in the current turn is rejected", () => {
+  const result = validateGroundedWrite(
+    rawWrite({ quote: "I prefer dark mode in most editors" }),
+    TURN,
+  );
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.ok(result.reasons.some((r) => r.includes("verbatim")));
+});
+
+test("a quote from prior turns is NOT admissible — current turn only", () => {
+  const priorOnly = "I mentioned last week that I like dark mode";
+  const result = validateGroundedWrite(rawWrite({ quote: priorOnly }), TURN);
+  assert.equal(result.ok, false);
+});
+
+// ---------------------------------------------------------------------------
+// Response parsing + abstention
+// ---------------------------------------------------------------------------
+
+test("explicit [] parses as a first-class abstention, not an error", () => {
+  const result = parseGroundedWriteResponse(GROUNDED_WRITE_ABSTENTION, TURN);
+  assert.equal(result.kind, "abstain");
+});
+
+test("non-JSON and wrong-top-level responses are invalid", () => {
+  assert.equal(parseGroundedWriteResponse("not json", TURN).kind, "invalid");
+  assert.equal(parseGroundedWriteResponse("[1,2]", TURN).kind, "invalid");
+  assert.equal(
+    parseGroundedWriteResponse('{"memories": "none"}', TURN).kind,
+    "invalid",
+  );
+});
+
+test("mixed responses keep valid writes and report per-index rejections", () => {
+  const response = JSON.stringify({
+    memories: [rawWrite(), rawWrite({ quote: "not in turn" })],
+  });
+  const result = parseGroundedWriteResponse(response, TURN);
+  assert.equal(result.kind, "writes");
+  if (result.kind === "writes") {
+    assert.equal(result.writes.length, 1);
+    assert.equal(result.rejections.length, 1);
+    assert.equal(result.rejections[0].index, 1);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Downstream adapter + prompt
+// ---------------------------------------------------------------------------
+
+test("groundedWriteToMemoryWriteInput maps to the sealed-envelope input", () => {
+  const parsed = parseGroundedWriteResponse(
+    JSON.stringify({ memories: [rawWrite({ entityRef: "user" })] }),
+    TURN,
+  );
+  assert.equal(parsed.kind, "writes");
+  if (parsed.kind === "writes") {
+    const input = groundedWriteToMemoryWriteInput(parsed.writes[0]);
+    assert.equal(input.category, "preference");
+    assert.equal(input.entityRef, "user");
+    assert.equal(input.confidence, 0.9);
+    assert.deepEqual(input.structuredAttributes, {
+      quote: "I prefer dark mode in every editor",
+    });
+  }
+});
+
+test("the prompt embeds the contract shape and the abstention rule", () => {
+  const prompt = buildCurrentTurnWritePrompt({
+    categories: ["preference", "fact"],
+    maxWrites: 2,
+  });
+  assert.ok(prompt.includes('"memories"'));
+  assert.ok(prompt.includes('{"memories": []}'));
+  assert.ok(prompt.includes("CURRENT TURN"));
+  assert.ok(prompt.includes("preference, fact"));
+  assert.ok(prompt.includes("at most 2"));
+});
+
+test("rendered input fences prior turns as context and current turn as evidence", () => {
+  const rendered = renderCurrentTurnWriteInput({
+    currentTurn: "User: hi",
+    priorTurns: ["earlier context"],
+  });
+  assert.ok(rendered.includes("<PRIOR_TURNS>\nearlier context\n</PRIOR_TURNS>"));
+  assert.ok(rendered.includes("<CURRENT_TURN>\nUser: hi\n</CURRENT_TURN>"));
+  const noPrior = renderCurrentTurnWriteInput({ currentTurn: "User: hi" });
+  assert.ok(noPrior.includes("(none)"));
+});

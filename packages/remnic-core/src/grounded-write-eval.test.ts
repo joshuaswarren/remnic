@@ -1,0 +1,164 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  type JsonValue,
+} from "./grounded-write-contract.js";
+import {
+  dominates,
+  runGroundedWriteEval,
+  type CrossFamilyJudge,
+  type WriteEvalAxes,
+  type WriteEvalCase,
+  type WriterCandidate,
+} from "./grounded-write-eval.js";
+
+const TURN = "User: I prefer dark mode in every editor. Assistant: Noted.";
+
+const CASES: WriteEvalCase[] = [
+  { id: "emit-1", currentTurn: TURN, gold: "emit" },
+  { id: "abstain-1", currentTurn: "User: lol nice. Assistant: :)", gold: "abstain" },
+];
+
+const judge: CrossFamilyJudge = {
+  name: "judge-glm",
+  family: "glm",
+  score: (req) => ({ quality: req.write.content.includes("dark mode") ? 0.9 : 0.4 }),
+};
+
+function goodWrite(overrides: Record<string, JsonValue> = {}): string {
+  return JSON.stringify({
+    memories: [
+      {
+        category: "preference",
+        content: "User prefers dark mode",
+        entityRef: "",
+        confidence: 0.9,
+        quote: "I prefer dark mode in every editor",
+        ...overrides,
+      },
+    ],
+  });
+}
+
+const goodWriter: WriterCandidate = {
+  name: "writer-4b",
+  family: "qwen",
+  write: (input) =>
+    input.currentTurn.includes("dark mode") ? goodWrite() : '{"memories": []}',
+};
+
+// ---------------------------------------------------------------------------
+// Axes
+// ---------------------------------------------------------------------------
+
+test("a conforming writer scores 1.0 on contract axes and gets judged", async () => {
+  const report = await runGroundedWriteEval({
+    cases: CASES,
+    candidates: [goodWriter],
+    judge,
+    now: (() => { let t = 0; return () => (t += 5); })(),
+  });
+  const r = report.candidates[0];
+  assert.equal(r.axes.conformance, 1);
+  assert.equal(r.axes.groundedness, 1);
+  assert.equal(r.axes.abstentionCalibration, 1);
+  assert.equal(r.axes.judgedQuality, 0.9);
+  assert.equal(r.axes.meanLatencyMs, 5);
+  assert.equal(r.crossFamily, true);
+  assert.equal(report.judge.family, "glm");
+});
+
+test("ungrounded quotes and bad schema drop their axes independently", async () => {
+  const sloppy: WriterCandidate = {
+    name: "writer-sloppy",
+    family: "qwen",
+    write: () =>
+      JSON.stringify({
+        memories: [
+          { category: "preference", content: "x", entityRef: "", confidence: 0.9, quote: "invented" },
+          { category: "preference", content: "y", entityRef: "", confidence: 0.9 },
+        ],
+      }),
+  };
+  const report = await runGroundedWriteEval({ cases: [CASES[0]], candidates: [sloppy], judge });
+  const r = report.candidates[0];
+  assert.equal(r.attemptedWrites, 2);
+  assert.equal(r.axes.conformance, 0.5); // one write missing a field
+  assert.equal(r.axes.groundedness, 0); // neither quote is verbatim in the turn
+  assert.equal(r.acceptedWrites, 0);
+  assert.equal(r.axes.abstentionCalibration, 0); // gold was emit, nothing accepted
+});
+
+test("an always-abstaining writer is perfectly calibrated on abstain golds but unjudged", async () => {
+  const abstainer: WriterCandidate = {
+    name: "writer-abstains",
+    write: () => '{"memories": []}',
+  };
+  const report = await runGroundedWriteEval({
+    cases: [CASES[1]],
+    candidates: [abstainer],
+    judge,
+  });
+  const r = report.candidates[0];
+  assert.equal(r.abstained, 1);
+  assert.equal(r.axes.abstentionCalibration, 1);
+  assert.equal(r.axes.judgedQuality, 0);
+  assert.equal(r.crossFamily, false); // no family declared
+});
+
+test("throwing writers count as invalid responses without crashing the eval", async () => {
+  const thrower: WriterCandidate = {
+    name: "writer-throws",
+    write: () => { throw new Error("boom"); },
+  };
+  const report = await runGroundedWriteEval({ cases: CASES, candidates: [thrower], judge });
+  const r = report.candidates[0];
+  assert.equal(r.invalidResponses, 2);
+  assert.equal(r.axes.conformance, 0);
+  assert.equal(r.axes.abstentionCalibration, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Pareto
+// ---------------------------------------------------------------------------
+
+test("dominates requires no-worse on every axis and strictly better on one", () => {
+  const base: WriteEvalAxes = {
+    conformance: 0.9, groundedness: 0.9, abstentionCalibration: 0.9,
+    judgedQuality: 0.8, meanLatencyMs: 100,
+  };
+  assert.equal(dominates(base, { ...base }), false); // equal is not dominant
+  assert.equal(dominates({ ...base, judgedQuality: 0.9 }, base), true);
+  assert.equal(dominates({ ...base, meanLatencyMs: 50 }, base), true); // latency minimized
+  assert.equal(dominates({ ...base, judgedQuality: 0.9, conformance: 0.8 }, base), false);
+});
+
+test("the frontier keeps non-dominated candidates and drops dominated ones", async () => {
+  const fastButSloppy: WriterCandidate = {
+    name: "writer-0.8b",
+    family: "qwen",
+    write: (input) =>
+      input.currentTurn.includes("dark mode")
+        ? goodWrite({ quote: "not verbatim" })
+        : '{"memories": []}',
+  };
+  const report = await runGroundedWriteEval({
+    cases: CASES,
+    candidates: [goodWriter, fastButSloppy],
+    judge,
+    now: (() => { let t = 0; return () => (t += 5); })(),
+  });
+  // goodWriter dominates on every quality axis at equal latency.
+  assert.deepEqual(report.frontier, ["writer-4b"]);
+});
+
+test("same-family judge and writer are flagged, not silently trusted", async () => {
+  const sameFamilyJudge: CrossFamilyJudge = { ...judge, family: "qwen" };
+  const report = await runGroundedWriteEval({
+    cases: CASES,
+    candidates: [goodWriter],
+    judge: sameFamilyJudge,
+  });
+  assert.equal(report.candidates[0].crossFamily, false);
+});
