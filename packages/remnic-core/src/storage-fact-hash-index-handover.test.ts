@@ -17,10 +17,29 @@ class TestStorage extends StorageManager {
   invalidateFactHashes(): void {
     this.markFactHashIndexNotAuthoritative();
   }
+
+  /** Load the index file without the rebuild that the first use needs, as `lookupContentHash` does first. */
+  async loadFactHashes(): Promise<void> {
+    await this["getFactHashIndex"]();
+  }
+}
+
+/** Run `change` when the index of `storage` has been compared with the file, before the caller goes on. */
+function duringNextFileCheck(storage: TestStorage, change: () => void): void {
+  const index = storage["factHashIndex"];
+  assert.ok(index);
+  const check = index.isDiskFingerprintCurrent.bind(index);
+  index.isDiskFingerprintCurrent = async () => {
+    index.isDiskFingerprintCurrent = check;
+    const current = await check();
+    change();
+    return current;
+  };
 }
 
 /** A store with a fact and a decision, whose index `first` has rebuilt, and a second storage object that has not used it yet. */
 interface RebuiltStore {
+  t: TestContext;
   seed: StorageManager;
   factId: string;
   first: TestStorage;
@@ -42,6 +61,7 @@ async function makeRebuiltStore(t: TestContext): Promise<RebuiltStore> {
   assert.equal(await first.isFactContentHashAuthoritative(), true);
   assert.equal(rebuilds.mock.callCount(), 1);
   return {
+    t,
     seed,
     factId,
     first,
@@ -127,6 +147,31 @@ const changes: Array<[name: string, change: (store: RebuiltStore) => Promise<voi
   ["the first one no longer trusts its index", ({ first }) => first.invalidateFactHashes()],
   ["the second one reads with another key", ({ second }) => {
     second.hotCacheKeyId = () => "secure-store:key:1";
+  }],
+  ["the key of the second one changes while the index file is checked", ({ first, second }) => {
+    duringNextFileCheck(first, () => {
+      second.hotCacheKeyId = () => "secure-store:key:1";
+    });
+  }],
+  ["the offer is withdrawn while the index file is checked", ({ first }) => {
+    duringNextFileCheck(first, () => first.invalidateFactHashes());
+  }],
+  ["the second one has already loaded the index file", async ({ second }) => {
+    await second.loadFactHashes();
+  }],
+  ["the second one starts to load the index file while it is checked", ({ first, second }) => {
+    duringNextFileCheck(first, () => void second.loadFactHashes());
+  }],
+  ["a memory file was deleted by hand and the hot read has expired", async ({ seed, factId, t }) => {
+    const fact = await seed.getMemoryById(factId);
+    assert.ok(fact);
+    await rm(fact.path);
+    // Shorter than the time limit of the cold read, which would end the offer too.
+    StorageManager.setHotMemoriesCacheDefault(seed.dir, true, 5_000);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 6_000 });
+  }],
+  ["the cold read has expired", ({ t }) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() + StorageManager.COLD_SCAN_CACHE_TTL_MS });
   }],
   ["the second one strips another citation format", ({ second }) => {
     second.citationTemplate = "[[{sessionId}]]";

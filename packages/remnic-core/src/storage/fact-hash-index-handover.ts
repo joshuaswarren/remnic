@@ -12,30 +12,35 @@
  * first one ended with. Every memory write and removal, by any process, moves the
  * version that is part of the `basis`. A hash can also be registered without a
  * write to a memory, and a rebuild would not find that one, so the index itself
- * must not have changed either.
+ * must not have changed either. And a memory file that was edited by hand moves no
+ * version: a rebuild sees the edit once the time limit of a corpus cache has
+ * passed, so the offer ends when a rebuild would read the disk again.
  *
  * The offers are a layer of `ALL_CACHE_LAYERS`, so whatever empties the memory
  * caches of a store also ends its offer.
  */
 import type { ContentHashIndex } from "./content-hash-index.js";
 
-/** What a rebuild started from. Taken before it reads the corpus, so a change during the rebuild counts too. */
-export interface RebuildStart {
-  /** Names everything in the store and its settings that the result depends on; null when a change would go unnoticed. */
+/** What a rebuild works from. Two rebuilds with the same input end with the same index. */
+export interface RebuildInput {
+  /** Names the state of the store and the settings that matter. Null when a change of the store would go unnoticed. */
   basis: string | null;
+  /** Names the reads of the store that the caches serve. Null when a rebuild would have to read the disk. */
+  corpusReads: string | null;
+}
+
+export interface FactHashIndexOffer {
+  /** Weak, so that an offer does not keep the index of a closed store in memory. */
+  index: WeakRef<ContentHashIndex>;
+  input: RebuildInput;
+  /** The `changeCount` of the index when its rebuild began, so a change during the rebuild counts too. */
   changeCount: number;
 }
 
-interface Offer {
-  /** Weak, so that an offer does not keep the index of a closed store in memory. */
-  index: WeakRef<ContentHashIndex>;
-  start: RebuildStart;
-}
+const offers = new Map<string, FactHashIndexOffer>();
 
-const offers = new Map<string, Offer>();
-
-export function offerFactHashIndex(baseDir: string, index: ContentHashIndex, start: RebuildStart): void {
-  offers.set(baseDir, { index: new WeakRef(index), start });
+export function offerFactHashIndex(baseDir: string, offer: FactHashIndexOffer): void {
+  offers.set(baseDir, offer);
 }
 
 export function withdrawFactHashIndex(baseDir: string): void {
@@ -50,22 +55,26 @@ export function isFactHashIndexOffered(baseDir: string): boolean {
   return offers.has(baseDir);
 }
 
-/**
- * Fills `createIndex()` with the offered index, or returns null when the caller has to rebuild its own:
- * nothing is offered, or the basis, the offered index or the index file changed since that rebuild began.
- */
-export async function takeFactHashIndex(
-  baseDir: string,
-  currentBasis: () => string | null,
-  createIndex: () => ContentHashIndex,
-): Promise<ContentHashIndex | null> {
+/** The offer for this store, or null when there is none or another process has changed the index file since. */
+export async function findFactHashIndexOffer(baseDir: string): Promise<FactHashIndexOffer | null> {
   const offer = offers.get(baseDir);
-  const offered = offer?.index.deref();
-  if (!offer || !offered || !(await offered.isDiskFingerprintCurrent())) return null;
-  // Only now, and with no pause until the copy is made: a write can land while the file is checked.
-  const { basis, changeCount } = offer.start;
-  if (offers.get(baseDir) !== offer || offered.changeCount !== changeCount) return null;
-  if (basis === null || basis !== currentBasis()) return null;
-  const index = createIndex();
-  return index.copyFrom(offered) ? index : null;
+  return offer && (await offer.index.deref()?.isDiskFingerprintCurrent()) ? offer : null;
+}
+
+/**
+ * Fill the new `index` with the offered one. False, and the caller has to rebuild, when a rebuild from `current`
+ * could end differently. This does not pause, so a caller that puts the index to use in the same turn cannot be
+ * overtaken by a write or a key change.
+ */
+export function fillFromOffer(
+  baseDir: string,
+  { index: offeredRef, input, changeCount }: FactHashIndexOffer,
+  current: RebuildInput,
+  index: ContentHashIndex,
+): boolean {
+  const offered = offeredRef.deref();
+  if (!offered || offers.get(baseDir)?.index !== offeredRef || offered.changeCount !== changeCount) return false;
+  if (input.basis === null || input.basis !== current.basis) return false;
+  if (input.corpusReads === null || input.corpusReads !== current.corpusReads) return false;
+  return index.copyFrom(offered);
 }

@@ -106,7 +106,11 @@ function seedAllLayers(dir: string): void {
     "reusable-reads": (baseDir: string) =>
       void reusableReadsFor(baseDir, "").set(`${baseDir}/rules/r1.md`, { stamp: "1", readAtMs: 0, memory: makeMemory("r1", `${baseDir}/rules/r1.md`) }),
     "fact-hash-index-offer": (baseDir: string) =>
-      offerFactHashIndex(baseDir, new ContentHashIndex(`${baseDir}/state`), { basis: "1", changeCount: 0 }),
+      offerFactHashIndex(baseDir, {
+        index: new WeakRef(new ContentHashIndex(`${baseDir}/state`)),
+        input: { basis: "1", corpusReads: "1:1" },
+        changeCount: 0,
+      }),
     "qmd-search": (baseDir: string) => setCachedQmdSearch(`qmd-search:${baseDir}`, [{ path: `${baseDir}/facts/h1.md` }]),
     "qmd-recall": (baseDir: string) => setCachedQmdRecall(`qmd-recall:${baseDir}`, { bundle: baseDir }, { maxEntries: 16 }),
   };

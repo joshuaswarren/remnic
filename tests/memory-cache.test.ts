@@ -302,7 +302,11 @@ const layerSeeders = {
   "reusable-reads": (dir: string) =>
     void reusableReadsFor(dir, "").set(`${dir}/rules/r1.md`, { stamp: "1", readAtMs: 0, memory: makeMemory("r1", `${dir}/rules/r1.md`) }),
   "fact-hash-index-offer": (dir: string) =>
-    offerFactHashIndex(dir, new ContentHashIndex(`${dir}/state`), { basis: "1", changeCount: 0 }),
+    offerFactHashIndex(dir, {
+      index: new WeakRef(new ContentHashIndex(`${dir}/state`)),
+      input: { basis: "1", corpusReads: "1:1" },
+      changeCount: 0,
+    }),
   "qmd-search": (dir: string) => setCachedQmdSearch(`qmd-search:${dir}`, [{ path: `${dir}/facts/h1.md` }]),
   "qmd-recall": (dir: string) => setCachedQmdRecall(`qmd-recall:${dir}`, { bundle: dir }, { maxEntries: 16 }),
 };
