@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import type { PluginConfig } from "../types.js";
+import type { MemoryFile } from "../types.js";
+import { generatePairs } from "./contradiction-scan.js";
+import { computePairId } from "./contradiction-review.js";
+import type { ContradictionPair } from "./contradiction-review.js";
+
+function memory(id: string, entityRef: string): MemoryFile {
+  return {
+    path: `/memories/${id}.md`,
+    content: `content for ${id}`,
+    frontmatter: {
+      id,
+      category: "fact",
+      created: "2026-05-17T00:00:00.000Z",
+      updated: "2026-05-17T00:00:00.000Z",
+      source: "test",
+      confidence: 0.9,
+      confidenceTier: "explicit",
+      tags: [],
+      entityRef,
+    },
+  };
+}
+
+const scanConfig = {
+  enabled: true,
+  cooldownDays: 30,
+  maxPairsPerRun: 2,
+  topicOverlapFloor: 0,
+  similarityFloor: 0,
+} as PluginConfig["contradictionScan"];
+
+function judgedPair(idA: string, idB: string, hashes: Map<string, string>, extra: Partial<ContradictionPair> = {}): ContradictionPair {
+  return {
+    pairId: `${idA}:${idB}`,
+    memoryIds: [idA, idB],
+    verdict: "contradicts",
+    rationale: "test",
+    confidence: 0.9,
+    detectedAt: "2026-12-25T00:00:00.000Z",
+    memoryContentHashes: Object.fromEntries([idA, idB].map((id) => [id, hashes.get(id) ?? ""])),
+    ...extra,
+  };
+}
+
+test("generatePairs spends its cap on unseen pairs while judged pairs wait for review (#4084)", async () => {
+  const memories = ["m1", "m2", "m3", "m4"].map((id) => memory(id, "entity:shared"));
+  const hashes = new Map(memories.map((m) => [m.frontmatter.id ?? "", `hash-${m.frontmatter.id}`]));
+  const stored = new Map<string, ContradictionPair>();
+  const getExistingPair = (pairId: string): ContradictionPair | undefined => stored.get(pairId);
+
+  const judged: string[] = [];
+  for (let run = 1; run <= 4; run++) {
+    const { pairs } = await generatePairs(memories, getExistingPair, scanConfig, undefined, hashes);
+    for (const pair of pairs) {
+      const [a, b] = [pair.idA, pair.idB].sort();
+      stored.set(computePairId(a, b), judgedPair(a, b, hashes));
+      judged.push(`${a}:${b}`);
+    }
+    if (run === 1) assert.deepEqual(judged, ["m1:m2", "m1:m3"]);
+    if (run === 2) assert.deepEqual(judged, ["m1:m2", "m1:m3", "m1:m4", "m2:m3"]);
+    if (run === 3) assert.deepEqual(judged, ["m1:m2", "m1:m3", "m1:m4", "m2:m3", "m2:m4", "m3:m4"]);
+    if (run === 4) {
+      assert.equal(pairs.length, 0);
+      assert.equal(judged.length, 6);
+    }
+  }
+  // Every pair of the four memories was judged exactly once: the cap made progress instead
+  // of re-judging the same queue-bound pairs every run.
+  assert.equal(new Set(judged).size, 6);
+});
+
+test("a finally resolved pair is not re-judged until its memories change (#4084)", async () => {
+  const memories = ["m1", "m2"].map((id) => memory(id, "entity:shared"));
+  const hashes = new Map(memories.map((m) => [m.frontmatter.id ?? "", `hash-${m.frontmatter.id}`]));
+  const stored = new Map<string, ContradictionPair>();
+  stored.set(computePairId("m1", "m2"), judgedPair("m1", "m2", hashes, { resolution: "keep-a" }));
+  const getExistingPair = (pairId: string): ContradictionPair | undefined => stored.get(pairId);
+
+  const unchanged = await generatePairs(memories, getExistingPair, scanConfig, undefined, hashes);
+  assert.equal(unchanged.pairs.length, 0);
+
+  // The memory changed after the resolution: the pair is worth a fresh look again.
+  hashes.set("m1", "hash-after-edit");
+  const reopened = await generatePairs(memories, getExistingPair, scanConfig, undefined, hashes);
+  assert.deepEqual([reopened.pairs[0]!.idA, reopened.pairs[0]!.idB].sort(), ["m1", "m2"]);
+});
+
+test("an independent verdict still cools down through lastReviewedAt, unchanged (#4084)", async () => {
+  const memories = ["m1", "m2"].map((id) => memory(id, "entity:shared"));
+  const hashes = new Map(memories.map((m) => [m.frontmatter.id ?? "", `hash-${m.frontmatter.id}`]));
+  const stored = new Map<string, ContradictionPair>();
+  stored.set(computePairId("m1", "m2"), judgedPair("m1", "m2", hashes, { verdict: "contradicts", lastReviewedAt: new Date().toISOString() }));
+  const getExistingPair = (pairId: string): ContradictionPair | undefined => stored.get(pairId);
+
+  const result = await generatePairs(memories, getExistingPair, scanConfig, undefined, hashes);
+  // A pair the user just reviewed keeps its cooldown even though the verdict is actionable.
+  assert.equal(result.pairs.length, 0);
+});

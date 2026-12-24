@@ -896,7 +896,10 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       created: fm.created ?? new Date().toISOString(),
       language: fm.language || undefined,
       type: parseFrontmatterStringValue(fm.type),
-      updated: fm.updated ?? new Date().toISOString(),
+      // #4080: fall back to `created` before the current time, so a memory file written without an
+      // `updated` line keeps its real age for recall ordering and age-based clean-up instead of
+      // counting as just-written on every read.
+      updated: fm.updated ?? fm.created ?? new Date().toISOString(),
       source: fm.source ?? "unknown",
       confidence: conf,
       confidenceTier: (fm.confidenceTier as ConfidenceTier) || confidenceTier(conf),
