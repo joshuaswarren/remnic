@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { applyRecallRerankProvider } from "./rerank-provider.js";
+import { applyRecallRerankProvider, type RecallRerankProviderOptions } from "./rerank-provider.js";
+import type { QmdSearchResult } from "./types.js";
 
 const SIGNAL = new AbortController().signal;
 
-function result(namespace: string, path: string, snippet: string, score = 1): never {
-  return { namespace, path, snippet, score } as never;
+function result(namespace: string, path: string, snippet: string, score = 1): QmdSearchResult {
+  return { docid: path, namespace, path, snippet, score };
 }
 
-function opts(over: Record<string, unknown> = {}): Record<string, unknown> {
+function opts(over: Partial<RecallRerankProviderOptions> = {}): RecallRerankProviderOptions {
   return {
+    provider: "local",
     query: "q",
     results: [],
     local: { chatCompletion: async () => null },
@@ -26,8 +28,9 @@ test("an unknown provider returns the results array untouched and never calls a 
   let calls = 0;
   const results = [result("ns", "a.md", "text")];
   const got = await applyRecallRerankProvider(
+    // SAFETY: "hybrid" is deliberately not a valid provider; the gate must fail open.
     opts({
-      provider: "hybrid",
+      provider: "hybrid" as RecallRerankProviderOptions["provider"],
       results,
       local: {
         chatCompletion: async () => {
@@ -35,7 +38,7 @@ test("an unknown provider returns the results array untouched and never calls a 
           return null;
         },
       },
-    }) as never
+    })
   );
   assert.equal(got, results); // same reference
   assert.equal(calls, 0);
@@ -46,7 +49,7 @@ test("the lexical provider reorders in process and writes rank-normalized effect
     result("ns", "unrelated.md", "nothing to do with the query"),
     result("ns", "on-topic.md", "pnpm lockfile strategy for installs"),
   ];
-  const got = await applyRecallRerankProvider(opts({ provider: "lexical", query: "pnpm lockfile", results }) as never);
+  const got = await applyRecallRerankProvider(opts({ provider: "lexical", query: "pnpm lockfile", results }));
   assert.equal(got[0].path, "on-topic.md");
   assert.equal(got[0].effectiveScore, 1);
   assert.equal(got[1].effectiveScore, 0.5);
@@ -59,7 +62,7 @@ test("effective scores are (n-i)/n over the whole returned list", async () => {
     result("ns", "y.md", "pnpm lockfile two"),
     result("ns", "x.md", "pnpm lockfile three"),
   ];
-  const got = await applyRecallRerankProvider(opts({ provider: "lexical", query: "pnpm lockfile", results }) as never);
+  const got = await applyRecallRerankProvider(opts({ provider: "lexical", query: "pnpm lockfile", results }));
   assert.deepEqual(
     got.map((r) => r.effectiveScore),
     [1, 2 / 3, 1 / 3]
@@ -70,7 +73,7 @@ test("the local provider reorders by the client's numbered order (ids never reac
   const results = [result("ns-a", "a.md", "first text"), result("ns-a", "b.md", "second text")];
   // the protocol numbers candidates 1..n and the reply order is those numbers best-first
   const local = { chatCompletion: async () => ({ content: '{"order": [2, 1]}' }) };
-  const got = await applyRecallRerankProvider(opts({ provider: "local", results, local, signal: SIGNAL }) as never);
+  const got = await applyRecallRerankProvider(opts({ provider: "local", results, local, signal: SIGNAL }));
   assert.deepEqual(
     got.map((r) => r.path),
     ["b.md", "a.md"]
@@ -79,7 +82,11 @@ test("the local provider reorders by the client's numbered order (ids never reac
 });
 
 test("the local client gets a system+user prompt and a forwarded abort signal", async () => {
-  let seen: { messages?: Array<{ role: string }>; signal?: unknown } = {};
+  interface SeenLocalCall {
+  messages?: Array<{ role: string }>;
+  signal?: AbortSignal;
+}
+let seen: SeenCall = {};
   const results = [result("ns", "a.md", "snip one"), result("ns", "b.md", "snip two")];
   await applyRecallRerankProvider(
     opts({
@@ -92,7 +99,7 @@ test("the local client gets a system+user prompt and a forwarded abort signal", 
           return null;
         },
       },
-    }) as never
+    })
   );
   assert.deepEqual(
     (seen.messages ?? []).map((m) => m.role),
@@ -104,7 +111,7 @@ test("the local client gets a system+user prompt and a forwarded abort signal", 
 test("a local client answering null is fail-open: results untouched, scores unchanged", async () => {
   const results = [result("ns", "a.md", "s", 7), result("ns", "b.md", "s", 3)];
   const got = await applyRecallRerankProvider(
-    opts({ provider: "local", results, local: { chatCompletion: async () => null } }) as never
+    opts({ provider: "local", results, local: { chatCompletion: async () => null } })
   );
   assert.equal(got, results);
   assert.deepEqual(
@@ -119,14 +126,14 @@ test("a local client answering null is fail-open: results untouched, scores unch
 
 test("the cloud provider without a url is a noop", async () => {
   const results = [result("ns", "a.md", "s")];
-  const got = await applyRecallRerankProvider(opts({ provider: "cloud", results }) as never);
+  const got = await applyRecallRerankProvider(opts({ provider: "cloud", results }));
   assert.equal(got, results);
 });
 
 test("the cap applies before ranking: over-cap candidates are never scored or promoted", async () => {
   const results = [result("ns", "a.md", "nothing relevant here"), result("ns", "b.md", "pnpm lockfile winner")];
   const got = await applyRecallRerankProvider(
-    opts({ provider: "lexical", query: "pnpm lockfile", results, maxCandidates: 1 }) as never
+    opts({ provider: "lexical", query: "pnpm lockfile", results, maxCandidates: 1 })
   );
   // only the capped a.md was scored, so b.md (the real lexical winner) cannot be
   // promoted; a.md keeps pole position by original order, and scores are still
@@ -143,7 +150,7 @@ test("the cap applies before ranking: over-cap candidates are never scored or pr
 
 test("cross-namespace same-path candidates keep distinct ids and both survive", async () => {
   const results = [result("work", "setup.md", "no match text"), result("home", "setup.md", "pnpm lockfile note")];
-  const got = await applyRecallRerankProvider(opts({ provider: "lexical", query: "pnpm lockfile", results }) as never);
+  const got = await applyRecallRerankProvider(opts({ provider: "lexical", query: "pnpm lockfile", results }));
   assert.deepEqual(
     got.map((r) => r.namespace),
     ["home", "work"]
@@ -152,6 +159,6 @@ test("cross-namespace same-path candidates keep distinct ids and both survive", 
 
 test("empty snippet falls back to the path as the candidate text", async () => {
   const results = [result("ns", "plain.md", ""), result("ns", "pnpm-lockfile.md", "")];
-  const got = await applyRecallRerankProvider(opts({ provider: "lexical", query: "pnpm lockfile", results }) as never);
+  const got = await applyRecallRerankProvider(opts({ provider: "lexical", query: "pnpm lockfile", results }));
   assert.equal(got[0].path, "pnpm-lockfile.md");
 });
