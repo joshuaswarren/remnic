@@ -1110,12 +1110,6 @@ export async function rebuildMemoryProjection(
         snapshot.sourceLifecycleLedgerEventCount,
         !hasScopedProjectionFilter(snapshot.scope),
       );
-    } catch (err) {
-      // A mid-write failure must not leave the staging db + SQLite sidecars.
-      await removeProjectionTemp(tempPath);
-      throw err;
-    }
-    try {
       await throwIfProjectionRebuildAborted(options.signal);
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
       await throwIfProjectionRebuildAborted(options.signal);
@@ -1126,7 +1120,7 @@ export async function rebuildMemoryProjection(
         () => throwIfProjectionRebuildAborted(options.signal),
       );
     } catch (err) {
-      if (options.signal?.aborted) await removeProjectionTemp(tempPath);
+      await removeProjectionTemp(tempPath).catch(() => undefined);
       throw err;
     }
     await pruneProjectionBackups(options.memoryDir, backupPath);

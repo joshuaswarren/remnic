@@ -114,6 +114,31 @@ test("a publish that fails at the rename keeps the live projection and leaves no
   });
 });
 
+test("a failed backup probe discards the staged projection and leaves the live database readable", async (t) => {
+  await withProjection(async (memoryDir, dbPath) => {
+    await writeFact(memoryDir, "fact-d");
+    const statBeforeFault = fs.stat;
+    t.mock.method(fs, "stat", async (file: PathLike) => {
+      if (file === dbPath && (await readdir(path.dirname(dbPath))).some((name) => name.includes(".tmp-"))) {
+        throw Object.assign(new Error("EIO: i/o error, stat"), { code: "EIO" });
+      }
+      return statBeforeFault(file);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(rebuildMemoryProjection({ memoryDir, dryRun: false }), { code: "EIO" });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    assert.deepEqual(rows(dbPath, "memory_id"), { values: IDS, integrity: "ok" });
+    assert.deepEqual((await readdir(path.dirname(dbPath))).filter((name) => name.includes(".tmp-")), []);
+    await rebuildMemoryProjection({ memoryDir, dryRun: false });
+    assert.deepEqual(rows(dbPath, "memory_id"), { values: [...IDS, "fact-d"], integrity: "ok" });
+  });
+});
+
 test("a writer killed inside a transaction never shows its rows, and the next write recovers the file", async () => {
   await withProjection(async (memoryDir, dbPath) => {
     // The small cache makes the transaction write pages into the file before it commits.
