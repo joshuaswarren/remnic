@@ -732,18 +732,17 @@ def _acquire_target(pool_file, targets, downstream, deadline, queue_label, prior
                     if still_up:
                         return target, sem
                     sem.release()
-            if _caller_eof(downstream, CANCEL_POLL):
-                raise CallerDisconnected(f"downstream caller disconnected while queued for {queue_label}")
-            # Bound the retry wait by the cancel cadence and the earliest wake
-            # (cooldown end or deadline); a readable-but-not-EOF caller socket
-            # makes the poll return instantly and would otherwise spin the CPU.
-            wake = deadline
+            wake = min(deadline, time.monotonic() + CANCEL_POLL)
             with _lock:
                 for t in targets:
                     until = _target_down_until.get((pool_file, t["base"]), 0.0)
                     if until > now:
                         wake = min(wake, until)
-            time.sleep(min(CANCEL_POLL, max(0.0, wake - now)))
+            if _caller_eof(downstream, max(0.0, wake - time.monotonic())):
+                raise CallerDisconnected(f"downstream caller disconnected while queued for {queue_label}")
+            # Queued bytes can make select return early without a disconnect.
+            if (remaining := wake - time.monotonic()) > 0:
+                time.sleep(remaining)
     finally:
         if priority:
             with _lock:
@@ -831,8 +830,7 @@ def merge_embed_answers(answers):
     for answer in parsed:
         start = len(rows)
         for position, row in enumerate(answer["data"]):
-            index = row.get("index")
-            rows.append({**row, "index": start + (index if type(index) is int else position)})
+            rows.append({**row, "index": start + row.get("index", position)})
         counts = answer.get("usage")
         for name, count in (counts if isinstance(counts, dict) else {}).items():
             if type(count) is int:
@@ -878,7 +876,7 @@ def _decode_vector(text):
 
 def _embed_rows_ok(data, expected_dims, expected_count, allow_base64=False):
     """True only for a well-formed embedding batch: an object with a `data`
-    list of exactly one vector per input, each matching the expected dims.
+    list of exactly one nonempty vector per input, with matching dimensions.
     A vector may be base64 text only when the caller asked for that."""
     try:
         parsed = json.loads(data)
@@ -889,13 +887,21 @@ def _embed_rows_ok(data, expected_dims, expected_count, allow_base64=False):
     rows = parsed.get("data")
     if not isinstance(rows, list) or len(rows) != expected_count:
         return False
-    for row in rows:
-        vector = row.get("embedding") if isinstance(row, dict) else None
+    seen_indices = set()
+    for position, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return False
+        index = row.get("index", position)
+        if type(index) is not int or not 0 <= index < expected_count or index in seen_indices:
+            return False
+        seen_indices.add(index)
+        vector = row.get("embedding")
         if allow_base64 and isinstance(vector, str):
             vector = _decode_vector(vector)
-        if not isinstance(vector, list):
+        if not isinstance(vector, list) or not vector:
             return False
-        if expected_dims and len(vector) != expected_dims:
+        expected_dims = expected_dims or len(vector)
+        if len(vector) != expected_dims:
             return False
         try:
             components_ok = all(
@@ -1036,7 +1042,7 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     _health[busy_waits_field] += 1
                     _health[last_busy_field] = time.time()
-                if _caller_eof(self.connection, CANCEL_POLL):
+                if _caller_eof(self.connection):
                     raise CallerDisconnected(disconnect_label)
         finally:
             with _lock:
@@ -1164,7 +1170,7 @@ class Handler(BaseHTTPRequestHandler):
                     with _lock:
                         _health["embed_last_503_unix"] = time.time()
                     return 503, json.dumps({"error": "embed pool members unavailable; no fallback"}).encode()
-                if _caller_eof(self.connection, CANCEL_POLL):
+                if _caller_eof(self.connection):
                     raise CallerDisconnected("downstream caller disconnected while waiting for embed pool")
         finally:
             with _lock:
