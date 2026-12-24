@@ -31,6 +31,7 @@ test("projection rebuild tolerates non-finite confidence values", async () => {
       ["fact-1767225600000-bbbb", "confidence: NaN\n"],
       ["fact-1767225600000-cccc", "confidence: not-a-number\n"],
       ["fact-1767225600000-dddd", ""],
+      ["fact-1767225600000-eeee", "confidence: NaN\nconfidenceTier: speculative\n"],
     ];
     for (const [id, line] of cases) {
       await writeFile(path.join(dir, `${id}.md`), fact(id, line));
@@ -57,7 +58,12 @@ test("projection rebuild tolerates non-finite confidence values", async () => {
         confidence: 0.5,
         confidence_tier: "inferred",
       });
-      for (const id of ["fact-1767225600000-bbbb", "fact-1767225600000-cccc", "fact-1767225600000-dddd"]) {
+      for (const id of [
+        "fact-1767225600000-bbbb",
+        "fact-1767225600000-cccc",
+        "fact-1767225600000-dddd",
+        "fact-1767225600000-eeee",
+      ]) {
         assert.deepEqual(byId.get(id), { memory_id: id, confidence: 0.8, confidence_tier: "implied" });
       }
     } finally {

@@ -16,8 +16,9 @@ export interface ProjectedConfidence {
 export function toProjectedConfidence(memory: MemoryFile): ProjectedConfidence {
   const raw = memory.frontmatter.confidence;
   const confidence = Number.isFinite(raw) ? raw : PROJECTION_DEFAULT_CONFIDENCE;
+  const explicitTier = Number.isFinite(raw) ? memory.frontmatter.confidenceTier : undefined;
   return {
     confidence,
-    confidenceTier: memory.frontmatter.confidenceTier || confidenceTier(confidence),
+    confidenceTier: explicitTier || confidenceTier(confidence),
   };
 }
