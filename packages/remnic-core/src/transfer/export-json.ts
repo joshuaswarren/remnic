@@ -4,6 +4,7 @@ import { EXPORT_FORMAT, EXPORT_SCHEMA_VERSION } from "./constants.js";
 import { listFilesRecursive, readUtf8FileStrict, sha256String, toPosixRelPath, writeJsonFile } from "./fs-utils.js";
 import type { ExportBundleV1, ExportManifestV1, ExportMemoryRecordV1 } from "./types.js";
 import { computeTransferOutputRel, isTransferPathExcluded } from "./exclusions.js";
+import { isNodeLocalStatePath } from "./node-local-state.js";
 
 export interface ExportCommonOptions {
   memoryDir: string;
@@ -29,6 +30,7 @@ export async function exportJsonBundle(opts: ExportCommonOptions): Promise<void>
   for (const abs of filesAbs) {
     const relPosix = toPosixRelPath(abs, memoryDirAbs);
     if (isTransferPathExcluded(relPosix, { includeTranscripts, outputRelPosix })) continue;
+    if (isNodeLocalStatePath(relPosix)) continue;
 
     const { content, sha256, bytes } = await readUtf8FileStrict(abs);
     records.push({ path: relPosix, content });

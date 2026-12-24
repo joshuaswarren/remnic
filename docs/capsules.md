@@ -100,9 +100,13 @@ Options:
 - `<name>.manifest.json` — sidecar manifest for inspection without decompression
 
 **What an export leaves out:** runtime state that belongs to one node — the
-SQLite databases under `state/` with their `-wal` / `-shm` files, lock files
-and staging directories — never enters a capsule. It is the same list offline
-sync keeps local; each node rebuilds that state from its records.
+SQLite databases under `state/` with their `-wal` / `-shm` files, lock files,
+staging directories and the version logs (`state/.*-version.log`,
+`state/.*-epoch.log`) — never enters a capsule. Each node keeps its own.
+
+Capsules written by earlier versions can carry some of these files. Import,
+merge and fork do not write them, in any mode, and list them as skipped with
+the reason `node-local`.
 
 **Text records only:** a capsule carries each remaining file as UTF-8 text. If
 the export reaches a file that is not valid UTF-8, such as an image, it stops,

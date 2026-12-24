@@ -24,6 +24,11 @@ Formats:
 - `md`: directory copy of the memory directory (plus `manifest.json`).
 - `sqlite`: single file export for analysis/import.
 
+`json` and `sqlite` carry text records. They leave out runtime state that
+belongs to one node: the SQLite databases under `state/`, lock files, staging
+directories and version logs. `md` and an unencrypted `backup` copy files as
+they are, so they do include the SQLite databases.
+
 ## Import
 
 ```bash
@@ -36,6 +41,10 @@ Options:
 - `--conflict skip|overwrite|dedupe` (default: `skip`)
 - `--dry-run` validates without writing
 - `--namespace <ns>` imports into a namespace root when namespaces are enabled (v3.0+)
+
+An import never replaces the version logs under `state/` (`.*-version.log`,
+`.*-epoch.log`), also with `--conflict overwrite`. Running processes use them
+to notice new memories.
 
 ## Backup
 
