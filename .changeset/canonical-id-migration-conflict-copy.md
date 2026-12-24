@@ -4,4 +4,4 @@
 
 Stability: stable
 
-Entity canonical-id migration no longer re-keys a sync/replication conflict copy (a dotted entity id such as `person-x.sync-conflict-...` or `person-x.from-host`) to a different entity's id based on the name stored in the copy. When the original entity still exists and the copy's name would map elsewhere, the pair is parked in `blocked` for an operator instead of being renamed, which previously split one entity into two and rewrote every reference to the wrong id.
+Entity canonical-id migration no longer re-keys a sync/replication conflict copy (an entity id such as `person-x.sync-conflict-20260101-000000-ABCDEFG` or `person-x.from-host`) to a different entity's id based on the name stored in the copy. That split one entity into two and rewrote every reference to the wrong id. While the original entity exists, the copy is now left in place and reported for an operator, and once the operator deletes the copy its references move to the original.

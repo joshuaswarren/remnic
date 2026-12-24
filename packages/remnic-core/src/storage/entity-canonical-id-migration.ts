@@ -382,6 +382,35 @@ interface EntityScanNotes {
   malformed: Set<string>;
 }
 
+/**
+ * What replication appends to the id of a file it could not merge: Syncthing's
+ * `.sync-conflict-<date>-<time>-<device>`, or `.from-<host>`. A dot alone is
+ * not enough, because a custom entity type may contain one.
+ */
+const CONFLICT_COPY_SUFFIX = /\.(?:sync-conflict-\d{8}-\d{6}|from-[^.])/u;
+
+/**
+ * The entity a replication conflict copy was made from, under the id it has
+ * now: `mappings` covers an original that was itself renamed. Null when `id`
+ * is not a conflict copy, or when its original no longer exists.
+ */
+async function findConflictCopyOriginal(
+  deps: EntityCanonicalIdMigrationDependencies,
+  id: string,
+  mappings: Readonly<Record<string, string>>,
+): Promise<string | null> {
+  const suffixStart = id.search(CONFLICT_COPY_SUFFIX);
+  if (suffixStart <= 0) return null;
+  let originalId = id.slice(0, suffixStart);
+  const seen = new Set<string>();
+  while (Object.hasOwn(mappings, originalId) && !seen.has(originalId)) {
+    seen.add(originalId);
+    originalId = mappings[originalId]!;
+  }
+  const originalPath = deps.resolveEntityFilePath(originalId);
+  return originalPath !== null && (await fileExists(originalPath)) ? originalId : null;
+}
+
 async function discoverMappings(
   deps: EntityCanonicalIdMigrationDependencies,
   knownMappings: Readonly<Record<string, string>> = {},
@@ -425,19 +454,15 @@ async function discoverMappings(
     const canonicalId = deps.normalizeEntityName(entity.name, entity.type);
     assertSafeEntityId(canonicalId);
     if (legacyId === canonicalId) continue;
-    // A dotted id (`person-x.sync-conflict-...`, `person-x.from-host`) is a
-    // sync/replication copy of the entity named before the first dot, not an
-    // independent identity. If its stored name would re-key it to a DIFFERENT
-    // canonical id while the original still exists, trusting that name splits
-    // one entity into two and rewrites every reference to the wrong id. Park
-    // the pair in `blocked` for an operator instead of renaming it.
-    const copyOfBaseId = legacyId.includes(".") ? legacyId.slice(0, legacyId.indexOf(".")) : null;
-    if (copyOfBaseId && copyOfBaseId !== canonicalId) {
-      const basePath = deps.resolveEntityFilePath(copyOfBaseId);
-      if (basePath !== null && await fileExists(basePath)) {
-        blocked.set(legacyId, canonicalId);
-        continue;
-      }
+    // A conflict copy is not an independent identity. If its stored name would
+    // re-key it to a DIFFERENT id while the original still exists, trusting
+    // that name splits one entity into two and rewrites every reference to the
+    // wrong id. Park it against the original instead: once an operator deletes
+    // the copy, pruneBlocked sends its references to the parked target.
+    const originalId = await findConflictCopyOriginal(deps, legacyId, knownMappings);
+    if (originalId !== null && originalId !== canonicalId) {
+      blocked.set(legacyId, originalId);
+      continue;
     }
     const canonicalPath = deps.resolveEntityFilePath(canonicalId);
     if (canonicalPath === null) continue;
@@ -993,7 +1018,9 @@ export async function migrateLegacyEntityCanonicalIds(
           // its file is gone: a parked A -> B beside an active B -> C must
           // promote to A -> C and rewrite, not drop because B was moved
           // out-of-band. Only a target with no surviving file may drop.
-          let target = canonicalId;
+          // An older build parked a conflict copy against the name stored in
+          // it, so for a copy the original overrides the parked target.
+          let target = (await findConflictCopyOriginal(deps, legacyId, active)) ?? canonicalId;
           const seenTargets = new Set<string>();
           while (active[target] !== undefined && !seenTargets.has(target)) {
             seenTargets.add(target);
