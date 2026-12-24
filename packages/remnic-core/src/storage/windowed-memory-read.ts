@@ -12,6 +12,8 @@ export interface WindowedMemoryReadOptions {
   maxMemories?: number;
   batchSize?: number;
   updatedAfter?: Date;
+  /** Take a file that has not changed from the hot-memories cache instead of reading it. */
+  reuseUnchanged?: boolean;
   /** Require candidate paths so malformed files can be reported by governance. */
   includeMalformedPaths?: boolean;
   /**
