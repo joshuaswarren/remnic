@@ -15,6 +15,13 @@ Remnic's `localLlmUrl` and `localLlmFastUrl` point here. One proxy, three rules:
    cooled down like a failing one — wrong dims would corrupt the index.
    An unset or unusable pool file answers 503 with the reason; /health lists
    it under "pool_problems" and startup logs it to stderr.
+   Two optional limits in a pool file keep one large request from holding a
+   pool back (unset or 0: no limit). Both count tokens by estimate, 3
+   characters each, which is high.
+   "max_prompt_tokens" (chat): a prompt over it gets a 413 before it takes a
+   slot. Priority calls (extraction, below) are exempt.
+   "max_batch_tokens" (embeddings): a batch over it is sent in several parts,
+   one after the other, and answered as one.
    When RECALL_POOL_FILE is set and the caller sends `X-Remnic-Operation`
    matching recall-side ops (see `should_use_recall_pool`), the same request
    goes to the recall pool instead (e.g. jarvis-ml qwen 4-slot on :8091).
@@ -97,6 +104,7 @@ _priority_waiters = {}
 _target_in_flight = {}
 _target_down_until = {}
 _health = {
+    "prompt_too_large_total": 0,
     "extraction_in_flight": 0,
     "pool_active": 0,
     "recall_in_flight": 0,
@@ -417,6 +425,10 @@ def pool_targets(pool, default_slots):
     """
     if not pool:
         return None, "pool missing or disabled"
+    for name in ("max_prompt_tokens", "max_batch_tokens"):
+        limit = pool.get(name)
+        if limit is not None and not (_is_whole_number(limit) and limit >= 0):
+            return None, f"a pool's {name} must be a whole number, 0 or more"
     required = pool.get("model")
     raw = pool.get("targets") or pool.get("members")
     if not raw:
@@ -593,6 +605,38 @@ def embed_request_problem(payload):
     return None
 
 
+def embed_pieces(inputs, max_tokens):
+    """The batch cut into consecutive parts of at most max_tokens. A longer input goes alone."""
+    pieces, room = [], 0.0
+    for item in inputs:
+        if isinstance(item, str):
+            tokens = len(item) / CHARS_PER_TOKEN
+        else:
+            tokens = len(item) if isinstance(item, list) else 0
+        if not pieces or tokens > room:
+            pieces.append([])
+            room = max_tokens
+        pieces[-1].append(item)
+        room -= tokens
+    return pieces
+
+
+def merge_embed_answers(answers):
+    """One embeddings answer from the checked answers to a batch's consecutive parts."""
+    parsed = [json.loads(data) for data in answers]
+    rows, usage = [], {}
+    for answer in parsed:
+        start = len(rows)
+        for position, row in enumerate(answer["data"]):
+            index = row.get("index")
+            rows.append({**row, "index": start + (index if type(index) is int else position)})
+        counts = answer.get("usage")
+        for name, count in (counts if isinstance(counts, dict) else {}).items():
+            if type(count) is int:
+                usage[name] = usage.get(name, 0) + count
+    return json.dumps({**parsed[0], "data": rows, "usage": usage}).encode()
+
+
 def pool_problems():
     """Why each pool cannot serve, or None when it can. Same checks a request runs."""
     problems = {}
@@ -663,11 +707,15 @@ def _embed_rows_ok(data, expected_dims, expected_count, allow_base64=False):
     return True
 
 
+def prompt_tokens(payload):
+    """Estimated prompt size, on the high side (CHARS_PER_TOKEN)."""
+    return sum(len(str(m.get("content", ""))) for m in payload.get("messages", [])) / CHARS_PER_TOKEN
+
+
 def request_timeout_s(payload):
     """Upstream time budget: prompt tokens / prefill rate + max_tokens / decode rate, plus margin."""
-    chars = sum(len(str(m.get("content", ""))) for m in payload.get("messages", []))
     max_tokens = payload.get("max_tokens") or payload.get("max_completion_tokens") or DEFAULT_MAX_TOKENS
-    raw = chars / CHARS_PER_TOKEN / PREFILL_TOK_S + max_tokens / DECODE_TOK_S
+    raw = prompt_tokens(payload) / PREFILL_TOK_S + max_tokens / DECODE_TOK_S
     return min(CHAT_TIMEOUT_S, QUEUE_BUDGET_S + raw * TIMEOUT_MARGIN + TIMEOUT_FLOOR_S)
 
 
@@ -727,6 +775,15 @@ class Handler(BaseHTTPRequestHandler):
                 _health[last_503_field] = time.time()
             # `pool_problem` is why the file gave no pool; without it the file loaded and its targets were refused.
             return 503, json.dumps({"error": f"{missing_error} ({pool_problem or refuse_reason})"}).encode()
+        limit = pool.get("max_prompt_tokens")
+        # Not for extraction: Remnic sizes those prompts itself, and it drops
+        # a chunk whose prompt keeps getting a 413.
+        if limit and not priority and (tokens := prompt_tokens(payload)) > limit:
+            with _lock:
+                _health["prompt_too_large_total"] += 1
+            return 413, json.dumps({
+                "error": f"the prompt is too large for this pool: about {tokens:.0f} tokens, limit {limit:.0f}",
+            }).encode()
         deadline = time.monotonic() + CHAT_TIMEOUT_S
         with _lock:
             _health[in_flight_field] += 1
@@ -781,12 +838,11 @@ class Handler(BaseHTTPRequestHandler):
                 _health[in_flight_field] -= 1
 
     def _embed_via_pool(self, payload):
-        """POST /v1/embeddings: one member per request, short-timeout failover.
+        """POST /v1/embeddings: check the request, then send it to the pool.
 
         The whole input batch goes to one member (qmd batches both legs in one
-        call). A member that errors, times out (EMBED_TIMEOUT_S), or returns
-        vectors with the wrong dimension count is cooled down and the call
-        moves to the next member — a wrong-dims answer would corrupt the index.
+        call), unless it is over the pool's max_batch_tokens: then each part
+        goes to one member, in order, inside the same EMBED_DEADLINE_S.
         """
         pool, refuse_reason = read_pool_file("EMBED_POOL_FILE", EMBED_POOL_FILE)
         targets = None
@@ -808,8 +864,30 @@ class Handler(BaseHTTPRequestHandler):
         # A flat list of ints is one token-array input, not a batch.
         is_batch = (isinstance(inputs, list) and bool(inputs)
                     and not all(isinstance(item, int) for item in inputs))
-        expected_count = len(inputs) if is_batch else 1
         deadline = time.monotonic() + EMBED_DEADLINE_S
+        limit = pool.get("max_batch_tokens")
+        pieces = embed_pieces(inputs, limit) if is_batch and limit else [inputs]
+        answers = []
+        for piece in pieces:
+            status, data = self._embed_piece(
+                {**payload, "input": piece}, targets, expected_dims, len(piece) if is_batch else 1, deadline)
+            if status != 200:
+                return status, data
+            answers.append(data)
+        return 200, answers[0] if len(answers) == 1 else merge_embed_answers(answers)
+
+    def _embed_piece(self, payload, targets, expected_dims, expected_count, deadline):
+        """One embeddings call to one member, with short-timeout failover.
+
+        A member that errors, times out (EMBED_TIMEOUT_S), or returns vectors
+        with the wrong dimension count is cooled down and the call moves to
+        the next member — a wrong-dims answer would corrupt the index.
+
+        When the same input runs out of time on every member, the input is too
+        slow, not the members. They go back into rotation and the call ends
+        with a 504, so one large input cannot stop everyone's embeddings.
+        """
+        ran_out = {}  # member -> the cooldown this call set when it ran out of time there
         with _lock:
             _health["embed_in_flight"] += 1
         try:
@@ -832,11 +910,14 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         # Per-attempt timeout is capped by the pool deadline so
                         # a late attempt cannot hold the slot past the budget.
+                        left = max(0.0, deadline - time.monotonic())
                         status, data = post(target["base"], self.path, body, auth, self.connection,
-                                            min(EMBED_TIMEOUT_S, max(0.0, deadline - time.monotonic())))
+                                            min(EMBED_TIMEOUT_S, left))
                         ok200 = status == 200 and _embed_rows_ok(
                             data, expected_dims, expected_count, payload.get("encoding_format") == "base64")
-                        mark_down = (status in BUSY_STATUSES or status == TIMEOUT_STATUS
+                        # A timeout the call's own deadline cut short says nothing about the member.
+                        mark_down = (status in BUSY_STATUSES
+                                     or (status == TIMEOUT_STATUS and left >= EMBED_TIMEOUT_S)
                                      or (status == 200 and not ok200))
                     finally:
                         with _lock:
@@ -844,11 +925,21 @@ class Handler(BaseHTTPRequestHandler):
                             # Publish cooldown before the slot is released so a
                             # queued waiter cannot claim a known-bad target.
                             if mark_down:
-                                _target_down_until[target_key] = time.monotonic() + FAIL_COOLDOWN_S
+                                until = time.monotonic() + FAIL_COOLDOWN_S
+                                _target_down_until[target_key] = until
+                                if status == TIMEOUT_STATUS:
+                                    ran_out[target_key] = until
+                            too_slow = len(ran_out) == len({t["base"] for t in targets})
+                            if too_slow:
+                                for key, until in ran_out.items():
+                                    if _target_down_until.get(key) == until:
+                                        del _target_down_until[key]
                 finally:
                     sem.release()
                 if ok200:
                     return status, data
+                if too_slow or (status == TIMEOUT_STATUS and not mark_down):
+                    return TIMEOUT_STATUS, json.dumps({"error": "no embed member finished this input in time"}).encode()
                 if not mark_down:
                     return status, data  # client errors (4xx) pass through unretried
                 if time.monotonic() >= deadline:
