@@ -425,6 +425,20 @@ async function discoverMappings(
     const canonicalId = deps.normalizeEntityName(entity.name, entity.type);
     assertSafeEntityId(canonicalId);
     if (legacyId === canonicalId) continue;
+    // A dotted id (`person-x.sync-conflict-...`, `person-x.from-host`) is a
+    // sync/replication copy of the entity named before the first dot, not an
+    // independent identity. If its stored name would re-key it to a DIFFERENT
+    // canonical id while the original still exists, trusting that name splits
+    // one entity into two and rewrites every reference to the wrong id. Park
+    // the pair in `blocked` for an operator instead of renaming it.
+    const copyOfBaseId = legacyId.includes(".") ? legacyId.slice(0, legacyId.indexOf(".")) : null;
+    if (copyOfBaseId && copyOfBaseId !== canonicalId) {
+      const basePath = deps.resolveEntityFilePath(copyOfBaseId);
+      if (basePath !== null && await fileExists(basePath)) {
+        blocked.set(legacyId, canonicalId);
+        continue;
+      }
+    }
     const canonicalPath = deps.resolveEntityFilePath(canonicalId);
     if (canonicalPath === null) continue;
     const canonicalExists = await fileExists(canonicalPath);
