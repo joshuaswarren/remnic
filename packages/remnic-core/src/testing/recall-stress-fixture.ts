@@ -230,6 +230,8 @@ export interface StressLegReport {
   /** The longest completed cycle per actor, in ms. */
   actorLongestMs: Partial<Record<StressActor, number>>;
   actorFailures: Partial<Record<StressActor, number>>;
+  /** The error message of each actor's first failed cycle in the leg. */
+  actorFailureReasons: Partial<Record<StressActor, string>>;
   /** Recalls whose window overlapped at least one actor cycle. */
   recallsUnderLoad: number;
   spikes: StressSpike[];
@@ -508,6 +510,7 @@ interface Harness {
   sched: ThreadSchedReader;
   events: ActorEvent[];
   failures: Map<StressActor, number>;
+  failureReasons: Map<StressActor, string>;
   nextSubject: () => number;
   /** Makes the next extraction run report an entity the store has not seen. */
   introduceEntity: () => void;
@@ -540,8 +543,11 @@ function startInProcessActor(
       try {
         await cycle(count);
         harness.events.push({ actor, startMs, endMs: performance.now() });
-      } catch {
+      } catch (error) {
         harness.failures.set(actor, (harness.failures.get(actor) ?? 0) + 1);
+        if (!harness.failureReasons.has(actor)) {
+          harness.failureReasons.set(actor, error instanceof Error ? error.message : String(error));
+        }
       }
       await sleep(pauseMs);
     }
@@ -661,6 +667,7 @@ async function runLeg(
   await recallOnce(harness, mode, performance.now());
   harness.events.length = 0;
   harness.failures.clear();
+  harness.failureReasons.clear();
   harness.legPlanMet = false;
 
   const stops = plan.actors.map((actor) => startActor(harness, actor, `${mode}-${scenario}`));
@@ -787,6 +794,7 @@ async function runLeg(
     actorCycles,
     actorLongestMs,
     actorFailures: Object.fromEntries(harness.failures),
+    actorFailureReasons: Object.fromEntries(harness.failureReasons),
     recallsUnderLoad: samples.filter((sample) => overlapping(sample).length > 0).length,
     spikes,
     spikeCauses,
@@ -896,10 +904,12 @@ export async function runRecallStressFixture(options: RecallStressOptions = {}):
 
     const events: ActorEvent[] = [];
     const failures = new Map<StressActor, number>();
+    const failureReasons = new Map<StressActor, string>();
     foreign = await ForeignProcess.start((message) => {
       const actor: StressActor = message.actor === "store_writer" ? "foreign_writer" : "projection_writer";
       if (message.failed !== undefined) {
         failures.set(actor, (failures.get(actor) ?? 0) + 1);
+        if (!failureReasons.has(actor)) failureReasons.set(actor, message.failed);
         return;
       }
       // The child reports wall-clock times; this process measures from its own time origin.
@@ -920,6 +930,7 @@ export async function runRecallStressFixture(options: RecallStressOptions = {}):
       sched,
       events,
       failures,
+      failureReasons,
       nextSubject: () => subjectCursor++,
       introduceEntity: () => {
         introduceEntity = true;
