@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -23,6 +25,42 @@ test("check-test-types.mjs spawns pnpm through scripts/pnpm.mjs wrapper", () => 
     "scripts/check-test-types.mjs must not spawn bare `pnpm` (ENOENT on hosts without a global install)",
   );
   assert.match(source, /pnpm\.mjs/, "expected the tsc spawn to route through scripts/pnpm.mjs");
+});
+
+test(
+  "the test runner's package build works on a host with no global pnpm",
+  { skip: process.platform === "win32" },
+  () => {
+    const bin = mkdtempSync(path.join(tmpdir(), "no-pnpm-"));
+    try {
+      // PATH holds only bash and a stand-in npm that records its arguments.
+      const bash = spawnSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).stdout.trim();
+      symlinkSync(bash, path.join(bin, "bash"));
+      const calls = path.join(bin, "calls");
+      writeFileSync(path.join(bin, "npm"), `#!/bin/sh\necho "$@" > "${calls}"\n`, { mode: 0o755 });
+
+      const helper = JSON.stringify(path.join(repoRoot, "scripts", "build-staleness.mjs"));
+      const script = `import { runPnpm } from ${helper}; runPnpm(process.cwd(), ["--filter", "@remnic/bench", "build"]);`;
+      const result = spawnSync(process.execPath, ["--input-type=module", "--eval", script], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, PATH: bin },
+      });
+
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(readFileSync(calls, "utf8"), /^exec --yes pnpm@[\d.]+ -- --filter @remnic\/bench build\n$/);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  },
+);
+
+test("no root test launches a bare pnpm", () => {
+  const bareLaunch = /spawnSync\(\s*(process\.platform === "win32" \? "pnpm\.cmd" : )?"pnpm"/;
+  const offenders = readdirSync(path.join(repoRoot, "tests"))
+    .filter((name) => /\.test\.(ts|mjs)$/.test(name))
+    .filter((name) => bareLaunch.test(read(path.join("tests", name))));
+  assert.deepEqual(offenders, []);
 });
 
 test("connector-weclone cli.test.ts builds through scripts/pnpm.mjs wrapper", () => {
