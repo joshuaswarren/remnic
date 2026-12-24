@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
@@ -14,8 +14,9 @@ import type { RecallInternalDeps } from "./recall-internal-deps.js";
 import { recordCausalTrajectory } from "../causal-trajectory.js";
 import type { CompoundingEngine } from "../compounding/engine.js";
 import { parseConfig } from "../config.js";
-import { createRecallSectionMetricRecorder, type RecallSectionMetric } from "../recall-qos.js";
-import type { StorageManager } from "../storage.js";
+import { asRunningRecall } from "../recall-priority.js";
+import { createRecallSectionMetricRecorder, type RecallSectionMetric, yieldToEventLoop } from "../recall-qos.js";
+import { StorageManager } from "../storage.js";
 import type { MemoryFile, PluginConfig, RecallSectionConfig } from "../types.js";
 
 function memory(content: string): MemoryFile {
@@ -45,6 +46,7 @@ interface FakeStore {
   isHotCacheEnabled(): boolean;
   getMemoryLifecycleVersion(): number;
   readAllMemories(): Promise<MemoryFile[]>;
+  readMemoryByPath(filePath: string): Promise<MemoryFile | null>;
 }
 
 function fakeStore(dir: string, corpus: MemoryFile[], keyId = ""): FakeStore {
@@ -70,6 +72,9 @@ function fakeStore(dir: string, corpus: MemoryFile[], keyId = ""): FakeStore {
       const corpusAtCall = this.corpus;
       if (this.gate) await this.gate;
       return corpusAtCall;
+    },
+    async readMemoryByPath(filePath) {
+      return this.corpus.find((candidate) => candidate.path === filePath) ?? null;
     },
   };
 }
@@ -134,13 +139,49 @@ test("a failed background rebuild keeps the previous preferences and retries on 
   assert.equal(store.reads, 3, "the second stale read retries the rebuild");
 });
 
-test("a deletion or status change rebuilds before answering, so a removed preference never comes back", async () => {
-  const store = fakeStore("/prefs-status", [memory("The user likes React for dashboards.")]);
-  assert.equal((await readConsolidatedPreferences([store], {}, Date.now())).length, 1);
+test("a status change elsewhere in the store never makes recall read the corpus again", async () => {
+  const store = fakeStore("/prefs-unrelated", [memory("The user likes React for dashboards.")]);
+  const before = await readConsolidatedPreferences([store], {}, Date.now());
+  for (let i = 0; i < 5; i++) {
+    store.statusVersion += 1;
+    assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), before);
+  }
+  assert.equal(store.reads, 1);
+});
+
+test("a removed preference is left out at once, and the rebuild that fills its place is not waited for", async () => {
+  const react = memory("The user likes React for dashboards.");
+  const docker = memory("The user never uses Docker for deployments.");
+  const store = fakeStore("/prefs-status", [react, docker]);
+  assert.equal((await readConsolidatedPreferences([store], {}, Date.now())).length, 2);
+  const gate = Promise.withResolvers<void>();
+  store.gate = gate.promise;
+  store.corpus = [{ ...react, frontmatter: { ...react.frontmatter, status: "superseded" } }, docker, memory("The user likes Svelte for dashboards.")];
+  store.statusVersion += 1;
+
+  const dockerOnly = ["The user would not prefer Docker for deployments"];
+  assert.deepEqual(statements(await readConsolidatedPreferences([store], {}, Date.now())), dockerOnly);
+  assert.deepEqual(statements(await readConsolidatedPreferences([store], {}, Date.now())), dockerOnly);
+  assert.equal(store.reads, 2, "one rebuild runs in the background");
+
+  gate.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await readConsolidatedPreferences([store], {}, Date.now())).length, 2, "the replacement is picked up");
+  assert.equal(store.reads, 2);
+});
+
+test("a rebuild that began before a deletion does not bring the preference back", async () => {
+  const store = fakeStore("/prefs-overtaken", [memory("The user likes React for dashboards.")]);
+  await readConsolidatedPreferences([store], {}, Date.now());
+  const gate = Promise.withResolvers<void>();
+  store.gate = gate.promise;
+  await readConsolidatedPreferences([store], {}, Date.now() + PREFERENCE_REFRESH_MS + 1);
+  assert.equal(store.reads, 2, "the rebuild has read the preference");
   store.corpus = [];
   store.statusVersion += 1;
+  gate.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
-  assert.equal(store.reads, 2);
 });
 
 test("a deletion that lands during the rebuild read is reflected in the answer and the cache", async () => {
@@ -155,9 +196,105 @@ test("a deletion that lands during the rebuild read is reflected in the answer a
     return corpusAtStart;
   };
   assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
-  assert.equal(store.reads, 2, "the rebuild reads again after the mid-read change");
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
-  assert.equal(store.reads, 2, "the cached answer is keyed to the new version");
+  assert.equal(store.reads, 2, "one background rebuild, then the cached answer is current");
+});
+
+/** Every look at the clock takes 1 ms, so a slice holds as many memories on a busy host as on an idle one. */
+function tickingClock(t: TestContext): void {
+  let nowMs = 0;
+  t.mock.method(performance, "now", () => (nowMs += 1));
+}
+
+/** Memories that count how often their text is read, in total and at most within one event-loop turn. */
+function countedCorpus(size: number, text: (index: number) => string) {
+  const reads = { total: 0, inTurn: 0, mostInTurn: 0 };
+  const corpus = Array.from({ length: size }, (_, index) => {
+    const entry = memory(text(index));
+    const { content } = entry;
+    return Object.defineProperty(entry, "content", {
+      get() {
+        if (reads.inTurn === 0) setImmediate(() => { reads.inTurn = 0; });
+        reads.total += 1;
+        reads.inTurn += 1;
+        reads.mostInTurn = Math.max(reads.mostInTurn, reads.inTurn);
+        return content;
+      },
+    });
+  });
+  return { corpus, reads };
+}
+
+async function turns(count: number): Promise<void> {
+  for (let turn = 0; turn < count; turn += 1) await yieldToEventLoop();
+}
+
+const plainFact = (index: number) => `Build ${index} finished in the usual time.`;
+
+test("a corpus scan lets other work in after a few memories, however large the store is", async (t) => {
+  tickingClock(t);
+  for (const size of [200, 2_000]) {
+    const { corpus, reads } = countedCorpus(size, plainFact);
+    assert.deepEqual(await readConsolidatedPreferences([fakeStore(`/prefs-sliced-${size}`, corpus)], {}, Date.now()), []);
+    assert.ok(reads.total >= size, "every memory was read");
+    assert.ok(reads.mostInTurn <= 20, `${reads.mostInTurn} reads in one turn of a store of ${size}`);
+  }
+});
+
+test("a warmup scan stands still while a recall runs that does not need it", async (t) => {
+  tickingClock(t);
+  const { corpus, reads } = countedCorpus(500, plainFact);
+  const answer = Promise.withResolvers<void>();
+  const recall = asRunningRecall(() => answer.promise);
+  const warmup = readConsolidatedPreferences([fakeStore("/prefs-gives-way", corpus)], {}, Date.now(), "warmup");
+  await turns(5);
+  const before = reads.total;
+  await turns(100);
+  assert.equal(reads.total, before, "the scan went on during the recall");
+  assert.ok(before <= 20, `${before} reads before the scan gave way`);
+  answer.resolve();
+  await recall;
+  await warmup;
+  assert.ok(reads.total >= 500);
+});
+
+test("a recall that needs a warmup scan is not held up by it standing still", async (t) => {
+  tickingClock(t);
+  // Standing still ends by a timer or with the recall. No timer fires here, so waiting for each other would hang.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { corpus } = countedCorpus(500, (index) => (index === 400 ? "The user likes React for dashboards." : plainFact(index)));
+  const store = fakeStore("/prefs-joined", corpus);
+  const other = Promise.withResolvers<void>();
+  const otherRecall = asRunningRecall(() => other.promise);
+  const warmup = readConsolidatedPreferences([store], {}, Date.now(), "warmup");
+  await turns(20);
+  let answered: string[] | undefined;
+  const recall = asRunningRecall(async () => {
+    answered = statements(await readConsolidatedPreferences([store], {}, Date.now()));
+  });
+  await turns(1_000);
+  assert.equal(answered?.length, 1, "the recall got its preferences while both recalls were running");
+  assert.equal(store.reads, 1, "it joined the warmup scan");
+  other.resolve();
+  await Promise.all([otherRecall, recall, warmup]);
+});
+
+test("a write during a paused scan makes it neither skip a memory nor keep a deleted one", async (t) => {
+  tickingClock(t);
+  const kept = memory("The user likes React for dashboards.");
+  const deleted = memory("The user likes Vim for quick edits.");
+  const corpus = Array.from({ length: 200 }, (_, index) => memory(plainFact(index)));
+  corpus[40] = kept;
+  corpus[41] = deleted;
+  const store = fakeStore("/prefs-write-while-paused", corpus);
+  const scan = readConsolidatedPreferences([store], {}, Date.now());
+  await turns(3);
+  // The cache changes its list in place, so everything behind the removed memories moves up.
+  corpus.splice(41, 1);
+  corpus.splice(0, 40);
+  store.statusVersion += 1;
+  assert.deepEqual((await scan).flatMap((preference) => preference.sourceIds), [kept.frontmatter.id]);
 });
 
 test("a different secure-store key identity never receives another key's preferences", async () => {
@@ -205,38 +342,58 @@ test("a failed shared corpus read rejects every waiter and the next recall start
   assert.equal(store.reads, 2);
 });
 
-test("a recall that sees a newer memory lifecycle version does not reuse an older in-flight read", async () => {
+test("recalls that wait for a first read a deletion overtook all see the deletion", async () => {
   const store = fakeStore("/prefs-singleflight-status", [memory("The user likes React for dashboards.")]);
   const gate = Promise.withResolvers<void>();
   store.gate = gate.promise;
   const older = readConsolidatedPreferences([store], {}, Date.now());
   await new Promise((resolve) => setImmediate(resolve));
-  store.statusVersion = 1; // a deletion landed: a build started under version 0 may not reflect it
+  store.statusVersion = 1; // a deletion landed: the read in flight does not reflect it
   store.corpus = [];
   const newer = readConsolidatedPreferences([store], {}, Date.now());
   await new Promise((resolve) => setImmediate(resolve));
-  assert.ok(store.reads >= 2, "the newer-version recall starts its own read");
+  assert.equal(store.reads, 1, "the second recall waits for the same read");
   gate.resolve();
-  const [, fresh] = await Promise.all([older, newer]);
-  assert.deepEqual(fresh, [], "the newer-version recall sees the deletion");
+  assert.deepEqual(await Promise.all([older, newer]), [[], []]);
 });
 
-test("a slow older read that finishes after a newer one reuses the newer entry instead of re-reading", async () => {
-  const store = fakeStore("/prefs-singleflight-late", [memory("The user likes React for dashboards.")]);
-  const slow = Promise.withResolvers<void>();
-  store.gate = slow.promise;
-  const older = readConsolidatedPreferences([store], {}, Date.now()); // starts under status 0, blocked on `slow`
-  await new Promise((resolve) => setImmediate(resolve));
-  store.statusVersion = 1; // a deletion lands
-  store.corpus = [];
-  store.gate = null;
-  assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), [], "the newer read sees the deletion");
-  assert.equal(store.reads, 2);
-  slow.resolve();
-  assert.deepEqual(await older, [], "the older caller gets the answer the newer read already built");
-  assert.equal(store.reads, 2, "the finishing older read must not run a third corpus read");
-  assert.deepEqual(await readConsolidatedPreferences([store], {}, Date.now()), []);
-  assert.equal(store.reads, 2, "and the cache still holds the newer entry");
+test("on a real store, only a change to a preference's own file changes the answer", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "prefs-real-store-"));
+  try {
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const react = await storage.writeMemory("preference", "The user likes React for dashboards.", { source: "conversation" });
+    const older = await storage.writeMemory("fact", "The launch port is 8312.", { source: "conversation" });
+    const newer = await storage.writeMemory("fact", "The launch port is 9000.", { source: "conversation" });
+    const before = await readConsolidatedPreferences([storage], {});
+    assert.deepEqual(before.map((preference) => preference.sourceIds), [[react.id]]);
+
+    let corpusReads = 0;
+    const readAllMemories = storage.readAllMemories.bind(storage);
+    storage.readAllMemories = (options) => {
+      corpusReads += 1;
+      return readAllMemories(options);
+    };
+    const reactFile = await storage.getMemoryById(react.id);
+    assert.ok(reactFile);
+    assert.equal(
+      await storage.flushAccessTracking([
+        { memoryId: react.id, memoryPath: reactFile.path, newCount: 3, lastAccessed: "2026-01-02T00:00:00.000Z" },
+      ]),
+      1,
+    );
+    assert.ok(await storage.supersedeMemory(older.id, newer.id, "the port changed"));
+    corpusReads = 0;
+    assert.deepEqual(await readConsolidatedPreferences([storage], {}), before);
+    assert.equal(corpusReads, 0, "neither an access count nor another memory's status concerns the preference");
+
+    const svelte = await storage.writeMemory("preference", "The user likes Svelte for dashboards.", { source: "conversation" });
+    assert.ok(await storage.supersedeMemory(react.id, svelte.id, "the preference changed"));
+    const after = await readConsolidatedPreferences([storage], {});
+    assert.ok(!after.some((preference) => preference.sourceIds.includes(react.id)));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 // ─── buildCompoundingRecallSection / buildIrcPreferencesRecallSection ────────
@@ -306,9 +463,9 @@ function preferenceMemory(content: string, category: "preference" | "correction"
 function profileStorages(store: FakeStore): StorageManager[] {
   const view: Pick<
     StorageManager,
-    "dir" | "hotCacheKeyId" | "isHotCacheEnabled" | "getMemoryLifecycleVersion" | "readAllMemories"
+    "dir" | "hotCacheKeyId" | "isHotCacheEnabled" | "getMemoryLifecycleVersion" | "readAllMemories" | "readMemoryByPath"
   > = store;
-  // SAFETY: readConsolidatedPreferences uses only these five members.
+  // SAFETY: readConsolidatedPreferences uses only these six members.
   return [view as StorageManager];
 }
 

@@ -10,6 +10,7 @@ import { isAbortedAsrTurn } from "../buffer-turn-helpers.js";
 import { resolveRecallAuxiliaryCapabilities } from "../capabilities.js";
 import { log } from "../logger.js";
 import { canWriteNamespace, defaultNamespaceForPrincipal, resolvePrincipal } from "../namespaces/principal.js";
+import { humanAuthoredText } from "../source-tier.js";
 import type { StorageManager } from "../storage.js";
 import type { BufferTurn, PluginConfig } from "../types.js";
 import {
@@ -94,7 +95,7 @@ export async function tryPromoteInstantRuleFromSignal(
   params: SignalInstantRuleParams,
 ): Promise<string | undefined> {
   if (!params.correctionEnabled) return undefined;
-  const cleaned = params.text?.trim() ?? "";
+  const cleaned = humanAuthoredText(params.text ?? "").trim();
   if (cleaned.length === 0) return undefined;
   try {
     const candidate = extractBehavioralRuleCandidate({

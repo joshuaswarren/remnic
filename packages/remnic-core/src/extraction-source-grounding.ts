@@ -49,6 +49,7 @@ export function applyExtractionSourceGrounding(
 export function attachExtractionProvenance(
   result: ExtractionResult,
   turns: ReadonlyArray<{
+    role?: BufferTurn["role"];
     content: string;
     sessionKey?: string;
     logicalSessionKey?: string;
@@ -71,6 +72,7 @@ export function attachExtractionProvenance(
   }
   if (result.facts.length === 0) return result;
   const provenanceTurns: ProvenanceTurnInput[] = turns.map((turn) => ({
+    role: turn.role,
     content: turn.content,
     sessionKey: turn.sessionKey,
     logicalSessionKey: turn.logicalSessionKey,

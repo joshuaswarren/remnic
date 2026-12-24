@@ -2,8 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-const pnpmCmd = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
+const pnpmWrapper = fileURLToPath(new URL("./pnpm.mjs", import.meta.url));
 
 const FINGERPRINT_VERSION = 1;
 const LOCK_POLL_INTERVAL_MS = 50;
@@ -28,11 +29,12 @@ export function spawnExitCode(result) {
 }
 
 export function runPnpm(repoRoot, args) {
-  const result = spawnSync(pnpmCmd, args, {
+  // `npm test` and `npm run bench:*` build through here. A bare `pnpm` spawn
+  // dies with ENOENT on a host without a global install (issue #2781).
+  const result = spawnSync(process.execPath, [pnpmWrapper, ...args], {
     cwd: repoRoot,
     stdio: "inherit",
     env: process.env,
-    shell: process.platform === "win32",
   });
 
   if (result.error) {

@@ -778,3 +778,45 @@ test("a failed rule view build is not reused by the next recall", async (t) => {
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("a rule view built while memories are being written is still cached", async (t) => {
+  const { memoryDir, storage } = await createSemanticRuleHarness();
+  try {
+    const { sourceMemoryId } = await seedPromotedRule(memoryDir, storage);
+    await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+    clearMemoryCache();
+    StorageManager.clearAllStaticCaches();
+
+    const read = StorageManager.prototype.readMemoryByPath;
+    let reads = 0;
+    let duringBuild: (() => Promise<void>) | null = async () => {
+      await storage.writeMemory("fact", "The Oslo office handles billing exports.", { source: "test" });
+      await storage.writeMemory("rule", "IF the Cursor deploy fails THEN roll back before retrying.", {
+        source: "semantic-rule-promotion",
+        sourceMemoryId,
+        confidence: 0.9,
+      });
+    };
+    t.mock.method(StorageManager.prototype, "readMemoryByPath", async function (this: StorageManager, filePath: string) {
+      reads += 1;
+      const memory = await read.call(this, filePath);
+      const write = duringBuild;
+      duringBuild = null;
+      await write?.();
+      return memory;
+    });
+
+    const query = "What rule says to wait for Cursor before merging?";
+    await searchVerifiedSemanticRules({ memoryDir, query, maxResults: 5 });
+    assert.equal(duringBuild, null, "the writes landed while the view was being built");
+    const readsForBuild = reads;
+    const results = await searchVerifiedSemanticRules({ memoryDir, query, maxResults: 5 });
+
+    assert.equal(reads, readsForBuild, "the next recall must use the view that was just built");
+    assert.equal(results.length, 2, "and that view includes the rule written during the build");
+  } finally {
+    clearMemoryCache();
+    StorageManager.clearAllStaticCaches();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});

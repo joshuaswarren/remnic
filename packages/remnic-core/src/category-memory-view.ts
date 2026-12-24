@@ -9,18 +9,19 @@ import path from "node:path";
 import { readProjectedMemoryIdsByCategoryStatus } from "./memory-projection-category-status.js";
 import { type DirScannedCategory, type RuleMemoryFastStorage, readCategoryMemoriesFast } from "./rule-memories-fast.js";
 import type { MemoryFile } from "./types.js";
+import { type UnchangedReadStorage, readMemoryUnlessUnchanged } from "./unchanged-memory-reads.js";
 
 const READ_CONCURRENCY = 32;
 
-/** Read `paths` with bounded parallelism. The result lines up with `paths`; an unreadable file is null. */
+/** Read the `paths` that changed, with bounded parallelism. The result lines up with `paths`; an unreadable file is null. */
 export async function readMemoriesByPath(
-  storage: Pick<RuleMemoryFastStorage, "readMemoryByPath">,
+  storage: UnchangedReadStorage,
   paths: readonly string[],
 ): Promise<Array<MemoryFile | null>> {
   const loaded: Array<MemoryFile | null> = [];
   for (let start = 0; start < paths.length; start += READ_CONCURRENCY) {
     const batch = paths.slice(start, start + READ_CONCURRENCY);
-    loaded.push(...(await Promise.all(batch.map((filePath) => storage.readMemoryByPath(filePath)))));
+    loaded.push(...(await Promise.all(batch.map((filePath) => readMemoryUnlessUnchanged(storage, filePath)))));
   }
   return loaded;
 }

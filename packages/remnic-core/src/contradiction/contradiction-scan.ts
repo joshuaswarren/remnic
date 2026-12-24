@@ -11,7 +11,9 @@
  *   2. Restrict to pairs sharing at least one entityRef OR overlapping
  *      topic tokens >= topicOverlapFloor.
  *   3. Skip pairs already judged independent/both-valid within cooldown.
- *   4. Cap per-run work at maxPairsPerRun.
+ *   4. Skip pairs the user settled, and pairs whose verdict waits for the
+ *      user while the stored hashes match both memories.
+ *   5. Cap per-run work at maxPairsPerRun.
  */
 
 import { resolveNamespaceCapabilities } from "../capabilities.js";
@@ -30,9 +32,12 @@ import {
   migrateUnscopedPairsToNamespace,
   type ContradictionPair,
 } from "./contradiction-review.js";
+import { isLeftToUser } from "./contradiction-review-state.js";
 import type { LocalLlmClient } from "../local-llm.js";
 import type { FallbackLlmClient } from "../fallback-llm.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
+import { buildJaccardCandidateIndex } from "../utils/jaccard-candidate-index.js";
+import { TimeSlice } from "../time-slice.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -142,9 +147,22 @@ export async function runContradictionScan(deps: ScanDependencies): Promise<Scan
   };
 
   // 3. Generate candidate pairs
-  const candidates = await generatePairs(memories, getExistingPair, scanConfig, namespace, scopedEmbeddingLookup);
+  const currentMemoryHashes = memoryContentHashMap(memories);
+  const candidates = await generatePairs(
+    memories,
+    getExistingPair,
+    scanConfig,
+    namespace,
+    currentMemoryHashes,
+    scopedEmbeddingLookup,
+  );
   const cooledDown = candidates.skipped;
-  log.info("[contradiction-scan] generated %d candidates (%d cooled down)", candidates.pairs.length, cooledDown);
+  log.info(
+    "[contradiction-scan] generated %d candidates (%d cooled down, %d settled or waiting for review)",
+    candidates.pairs.length,
+    cooledDown,
+    candidates.leftToUser,
+  );
 
   if (candidates.pairs.length === 0) {
     return {
@@ -175,7 +193,6 @@ export async function runContradictionScan(deps: ScanDependencies): Promise<Scan
 
   // 7. Write to review queue
   const queueEntries: Array<Omit<ContradictionPair, "pairId"> & { memoryIds: [string, string] }> = [];
-  const currentMemoryHashes = memoryContentHashMap(memories);
   for (const [key, result] of judgeResult.results) {
     queueEntries.push({
       memoryIds: [result.memoryIdA, result.memoryIdB],
@@ -218,6 +235,8 @@ interface CandidatePair {
 interface PairGenResult {
   pairs: CandidatePair[];
   skipped: number;
+  /** Pairs not judged again: the user settled them, or their verdict waits for the user. */
+  leftToUser: number;
 }
 
 async function generatePairs(
@@ -225,26 +244,49 @@ async function generatePairs(
   getExistingPair: (pairId: string) => ContradictionPair | undefined,
   scanConfig: PluginConfig["contradictionScan"],
   namespace: string | undefined,
+  currentMemoryHashes: Map<string, string>,
   embeddingLookup?: SemanticDedupLookup,
 ): Promise<PairGenResult> {
   const pairs: CandidatePair[] = [];
   let skipped = 0;
+  let leftToUser = 0;
   const seen = new Set<string>();
   const maxPairs = Math.max(0, Math.floor(scanConfig.maxPairsPerRun));
-  if (maxPairs === 0) return { pairs, skipped };
+  if (maxPairs === 0) return { pairs, skipped, leftToUser };
 
   const orderedMemories = [...memories].sort(compareMemoryId);
-  const currentMemoryHashes = memoryContentHashMap(orderedMemories);
 
   const pushCandidate = (pair: CandidatePair): void => {
     if (pairs.length < maxPairs) pairs.push(pair);
   };
 
   const hasCapacity = (): boolean => pairs.length < maxPairs;
+  const currentHash = (memoryId: string): string | null => currentMemoryHashes.get(memoryId) ?? null;
   const isSkippedByCooldown = (existing: ContradictionPair | undefined): boolean => {
     if (!existing || !isCoolingDown(existing, scanConfig.cooldownDays)) return false;
-    return !memoryHashesChanged("", existing, (memoryId) => currentMemoryHashes.get(memoryId) ?? null);
+    return !memoryHashesChanged("", existing, currentHash);
   };
+  /** Whether the pair's queue entry keeps it out of this run. */
+  const isHeldBack = (pairId: string): boolean => {
+    const existing = getExistingPair(pairId);
+    if (isSkippedByCooldown(existing)) {
+      skipped++;
+      return true;
+    }
+    // A pair that is judged again on every run and never changes its queue
+    // entry holds a place under the cap for good. Enough of them fill the
+    // cap, and the scan then never reaches a pair it has not judged.
+    if (existing && isLeftToUser(existing, currentHash)) {
+      leftToUser++;
+      return true;
+    }
+    return false;
+  };
+
+  // The walk reads the queue file of each pair it passes, and it can pass
+  // many thousands before it finds a pair to judge. It pauses every few
+  // milliseconds so a recall in the same process is answered meanwhile.
+  const slice = new TimeSlice();
 
   // Build index by entityRef for fast lookup
   const byEntity = new Map<string, MemoryFile[]>();
@@ -265,6 +307,7 @@ async function generatePairs(
     for (let i = 0; i < group.length; i++) {
       for (let j = i + 1; j < group.length; j++) {
         if (!hasCapacity()) break entityPairs;
+        if (slice.due()) await slice.pause();
         const a = group[i];
         const b = group[j];
         const pairId = computePairId(a.frontmatter.id!, b.frontmatter.id!, namespace);
@@ -272,12 +315,7 @@ async function generatePairs(
         if (seen.has(pairId)) continue;
         seen.add(pairId);
 
-        // Check cooldown
-        const existing = getExistingPair(pairId);
-        if (isSkippedByCooldown(existing)) {
-          skipped++;
-          continue;
-        }
+        if (isHeldBack(pairId)) continue;
 
         pushCandidate({
           idA: a.frontmatter.id!,
@@ -292,38 +330,46 @@ async function generatePairs(
   }
 
   // Strategy 2: Tag/topic overlap for memories without a shared entityRef
-  topicPairs:
-  for (let i = 0; i < orderedMemories.length; i++) {
-    for (let j = i + 1; j < orderedMemories.length; j++) {
-      if (!hasCapacity()) break topicPairs;
-      const a = orderedMemories[i];
-      const b = orderedMemories[j];
-      if (shareEntityRef(a, b)) continue;
-      const overlap = jaccardOverlap(
-        (a.frontmatter.tags as string[]) ?? [],
-        (b.frontmatter.tags as string[]) ?? [],
-      );
+  if (hasCapacity()) {
+    const tagSets = orderedMemories.map(
+      (memory) => new Set((memory.frontmatter.tags ?? []).map((tag) => tag.toLowerCase())),
+    );
+    // Above a zero floor only memories that share a tag can pass, so each
+    // memory is scored against those alone. At a zero floor every pair
+    // passes and every pair is walked, as before.
+    const tagPeers = scanConfig.topicOverlapFloor > 0
+      ? buildJaccardCandidateIndex(tagSets, scanConfig.topicOverlapFloor)
+      : undefined;
+    topicPairs:
+    for (let i = 0; i < orderedMemories.length; i++) {
+      const peers = tagPeers?.after(i);
+      const peerCount = peers ? peers.length : orderedMemories.length - i - 1;
+      for (let peer = 0; peer < peerCount; peer++) {
+        if (!hasCapacity()) break topicPairs;
+        if (slice.due()) await slice.pause();
+        const j = peers ? peers[peer] : i + 1 + peer;
+        const a = orderedMemories[i];
+        const b = orderedMemories[j];
+        if (shareEntityRef(a, b)) continue;
+        const overlap = jaccardOverlap(tagSets[i], tagSets[j]);
 
-      if (overlap < scanConfig.topicOverlapFloor) continue;
+        if (overlap < scanConfig.topicOverlapFloor) continue;
 
-      const pairId = computePairId(a.frontmatter.id!, b.frontmatter.id!, namespace);
-      if (seen.has(pairId)) continue;
-      seen.add(pairId);
+        const pairId = computePairId(a.frontmatter.id!, b.frontmatter.id!, namespace);
+        if (seen.has(pairId)) continue;
+        seen.add(pairId);
 
-      const existing = getExistingPair(pairId);
-      if (isSkippedByCooldown(existing)) {
-        skipped++;
-        continue;
+        if (isHeldBack(pairId)) continue;
+
+        pushCandidate({
+          idA: a.frontmatter.id!,
+          idB: b.frontmatter.id!,
+          textA: a.content,
+          textB: b.content,
+          categoryA: a.frontmatter.category,
+          categoryB: b.frontmatter.category,
+        });
       }
-
-      pushCandidate({
-        idA: a.frontmatter.id!,
-        idB: b.frontmatter.id!,
-        textA: a.content,
-        textB: b.content,
-        categoryA: a.frontmatter.category as string | undefined,
-        categoryB: b.frontmatter.category as string | undefined,
-      });
     }
   }
 
@@ -349,11 +395,7 @@ async function generatePairs(
           if (seen.has(pairId)) continue;
           seen.add(pairId);
 
-          const existing = getExistingPair(pairId);
-          if (isSkippedByCooldown(existing)) {
-            skipped++;
-            continue;
-          }
+          if (isHeldBack(pairId)) continue;
 
           pushCandidate({
             idA: id,
@@ -370,7 +412,7 @@ async function generatePairs(
     }
   }
 
-  return { pairs, skipped };
+  return { pairs, skipped, leftToUser };
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
@@ -481,10 +523,7 @@ async function loadEligibleMemories(storage: StorageManager): Promise<MemoryFile
   });
 }
 
-function jaccardOverlap(a: string[], b: string[]): number {
-  if (a.length === 0 && b.length === 0) return 0;
-  const setA = new Set(a.map((t) => t.toLowerCase()));
-  const setB = new Set(b.map((t) => t.toLowerCase()));
+function jaccardOverlap(setA: ReadonlySet<string>, setB: ReadonlySet<string>): number {
   let intersection = 0;
   for (const item of setA) {
     if (setB.has(item)) intersection++;

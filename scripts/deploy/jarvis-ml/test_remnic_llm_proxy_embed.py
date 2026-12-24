@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Embed-pool routing tests for remnic-llm-proxy (no external network)."""
+import base64
 import importlib.util
 import json
 import os
+import struct
 import tempfile
 import threading
 import time
@@ -257,6 +259,93 @@ class EmbedPoolTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(req, timeout=10)
         self.assertEqual(caught.exception.code, 400)
+        self.assertEqual(_Embedder.hits, [])
+
+    def _status(self, path, payload):
+        req = urllib.request.Request(self.embed_url.replace("/v1/embeddings", path), data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status
+        except urllib.error.HTTPError as err:
+            return err.code
+
+    def test_request_no_member_can_answer_leaves_the_pool_up(self):
+        self._write_pool({
+            "enabled": True, "model": "embeddinggemma-300m", "dimensions": 768,
+            "members": [{"name": "a", "url": self.base_a}, {"name": "b", "url": self.base_b}],
+        })
+        for payload in (
+            {}, {"input": []}, {"input": None}, {"input": 7}, {"input": {"text": "x"}},
+            {"input": [1, "x"]}, {"input": [1, 2.5]}, {"input": [True, "x"]},
+            {"input": "x", "encoding_format": "int8"},
+            {"input": "x", "dimensions": -1}, {"input": "x", "dimensions": "768"}, {"input": "x", "dimensions": 768.5}, {"input": "x", "dimensions": True},
+        ):
+            with self.subTest(payload):
+                _Embedder.hits.clear()
+                self.assertEqual(self._status("/v1/embeddings", payload), 400)
+                self.assertEqual(_Embedder.hits, [])
+                self.assertEqual(self._status("/v1/embeddings", {"input": "good", "encoding_format": "float"}), 200)
+
+    def test_whole_number_dimensions_written_as_a_float_still_work(self):
+        self._write_pool({
+            "enabled": True, "model": "embeddinggemma-300m", "dimensions": 768.0,
+            "members": [{"name": "a", "url": self.base_a}],
+        })
+        self.assertEqual(self._status("/v1/embeddings", {"input": "x"}), 200)
+        self.assertEqual(self._status("/v1/embeddings", {"input": "x", "dimensions": 768.0}), 200)
+
+    def test_requests_that_worked_before_still_work(self):
+        self._write_pool({
+            "enabled": True, "model": "embeddinggemma-300m", "dimensions": 768,
+            "members": [{"name": "a", "url": self.base_a}],
+        })
+        for payload in (
+            {"input": "x", "dimensions": 0}, {"input": "x", "dimensions": None}, {"input": "x", "encoding_format": None},
+            {"input": [1, 2]}, {"input": [[1, 2], [3]]}, {"input": [[1, 2], "x"]},
+            # The stock OpenAI client asks for base64; this member answers with plain numbers.
+            {"input": "x", "encoding_format": "base64"},
+        ):
+            with self.subTest(payload):
+                self.assertEqual(self._status("/v1/embeddings", payload), 200)
+
+    def test_base64_vectors_pass_only_when_asked_for_and_the_right_size(self):
+        def body(vector):
+            return json.dumps({"data": [{"embedding": base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode()}]}).encode()
+        ok = self.mod._embed_rows_ok
+        self.assertTrue(ok(body([0.5] * 768), 768, 1, allow_base64=True))
+        self.assertFalse(ok(body([0.5] * 768), 768, 1))  # the caller asked for plain numbers
+        self.assertFalse(ok(body([0.5] * 384), 768, 1, allow_base64=True))
+        self.assertFalse(ok(body([float("nan")] * 768), 768, 1, allow_base64=True))
+        for text in ("not base64!", "AAA=", "é"):
+            self.assertFalse(ok(json.dumps({"data": [{"embedding": text}]}).encode(), None, 1, allow_base64=True), text)
+
+    def test_trailing_slash_and_query_stay_on_the_pool(self):
+        cloud, cloud_base = _serve("cloud")
+        self.addCleanup(cloud.shutdown)
+        saved_cloud = self.mod.MINIMAX
+        self.mod.MINIMAX = cloud_base
+        self.addCleanup(lambda: setattr(self.mod, "MINIMAX", saved_cloud))
+        self._write_pool({
+            "enabled": True, "model": "embeddinggemma-300m", "dimensions": 768,
+            "members": [{"name": "a", "url": self.base_a}],
+        })
+        for path in ("/v1/embeddings/", "/v1/embeddings//", "/v1/embeddings/?trace=1"):
+            with self.subTest(path):
+                _Embedder.hits.clear()
+                self.assertEqual(self._status(path, {"input": "private"}), 200)
+                self.assertEqual([kind for kind, _ in _Embedder.hits], ["a"])
+        for path in ("/v1/Embeddings", "/v1/embeddings%2f", "/v1%2fembeddings", "/v1/embeddings/.", "/v1/Chat/Completions", "/"):
+            with self.subTest(path):
+                _Embedder.hits.clear()
+                self.assertEqual(self._status(path, {"input": "private"}), 404)
+                self.assertEqual(_Embedder.hits, [])
+        # No chat pool is set here: a pool route answers 503 and must not reach the cloud.
+        _Embedder.hits.clear()
+        saved_pool = self.mod.POOL_FILE
+        self.mod.POOL_FILE = ""
+        self.addCleanup(lambda: setattr(self.mod, "POOL_FILE", saved_pool))
+        self.assertEqual(self._status("/v1/chat/completions/", {"messages": []}), 503)
         self.assertEqual(_Embedder.hits, [])
 
     def test_requested_dimensions_validated_against_response(self):

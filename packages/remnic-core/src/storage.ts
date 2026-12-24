@@ -71,25 +71,30 @@ import { assertSafeEntityId } from "./storage/entity-id-safety.js";
 export { normalizeEntityName } from "./entity-id-normalization.js";
 import { isErrnoCode } from "./utils/errno.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
+import { findActiveMemoryById } from "./storage/memory-by-id.js";
 import { getCategoryDir, categoryDirName } from "./utils/category-dir.js";
 import { decodeYamlScalar } from "./utils/yaml-scalar.js";
 import { qmdCollectionPathParts, qmdResultPathCandidates } from "./orchestration/qmd-result-resolver.js";
+import { beginScanSnapshot, resetHotReuse, setHotReuseAllowed } from "./hot-cache-retention.js";
 import {
   clearMemoryCache,
+  forgetAllForDir,
   getCachedMemories,
   getHotCacheEntry,
   invalidateAllForDir,
   invalidateDerivedAndGlobalForDir,
   layersKeptAfterAccessFlush,
   withFlushedAccess,
+  invalidateForChangedFile,
   invalidateForScope,
   invalidateForScopeExceptHot,
   setCachedMemories,
+  unvouchHotPath,
   updateCacheOnDelete,
   updateCacheOnWrite,
   type HotCacheStatsSnapshot,
 } from "./memory-cache.js";
-import { patchRuleCacheAfterSingleFileWrite, ruleCacheEntryWarm } from "./storage/rule-cache-on-write.js";
+import { announceRuleCacheWrite, patchRuleCacheAfterSingleFileWrite } from "./storage/rule-cache-on-write.js";
 import {
   publishCorpusAfterScan,
   readWithStableStat,
@@ -97,6 +102,8 @@ import {
   serveHotMemoriesValidated,
   type HotCacheReuseSource,
 } from "./storage/hot-cache-validation.js";
+import { TimeSlice } from "./time-slice.js";
+import { unchangedMemory } from "./unchanged-memory-reads.js";
 import {
   attachInFlightReader,
   beginCoalescedScan,
@@ -208,16 +215,14 @@ import type {
   ProvenanceSource,
 } from "./types.js";
 import { confidenceTier, SPECULATIVE_TTL_DAYS } from "./types.js";
+import { listStaleEntitySynthesisNames } from "./storage/entity-synthesis-queue.js";
 import {
   collectStructuredSectionFacts,
-  compareEntityTimestamps,
   compileEntityFacts,
   ENTITY_TIMELINE_METADATA_MARKER,
   escapeEntityTimelineMetadataValue,
   escapeEntityTimelineText,
-  isEntitySynthesisStale,
   isEntitySynthesisTimelinePromotionBullet,
-  latestEntityTimelineTimestamp,
   normalizeEntitySectionFact,
   normalizeStructuredSectionFacts,
   normalizeStructuredSectionFactsWithOrigins,
@@ -232,6 +237,11 @@ import {
   type ContentHashIndexLockOptions,
   type ContentHashLookup,
 } from "./storage/content-hash-index.js";
+import {
+  addCorpusHashesToIndex,
+  corpusHasActiveFactHash,
+  removeFactHashesNoActiveFactHolds,
+} from "./storage/fact-hash-corpus-scan.js";
 import {
   TombstoneBlockedCaptureIndexHost,
   buildExplicitCaptureDedupKey,
@@ -268,6 +278,8 @@ import { inferMemoryStatus, isArchivedMemoryPath, toMemoryPathRel } from "./memo
 import { normalizeProjectionPreview, normalizeProjectionTags } from "./memory-projection-format.js";
 import { isSupportPassportPrivateMemory } from "./support-passport/card-projection.js";
 import { parseFlexibleIsoTimestamp } from "./utils/iso-timestamp.js";
+import { fillFromOffer, findFactHashIndexOffer, offerFactHashIndex, withdrawFactHashIndex } from "./storage/fact-hash-index-handover.js";
+import { type CorpusIdentity, readIdentifiedCorpus, type ServedCorpus, servedHotRead } from "./storage/served-corpus.js";
 import { parseOriginClass } from "./security/origin-authority.js";
 import { detectLanguageHint } from "./cross-lingual-recall.js";
 import {
@@ -887,7 +899,13 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       updated: fm.updated ?? new Date().toISOString(),
       source: fm.source ?? "unknown",
       confidence: conf,
-      confidenceTier: (fm.confidenceTier as ConfidenceTier) || confidenceTier(conf),
+      // A non-finite confidence (NaN, unparseable) derives the default tier, as an absent one does:
+      // confidenceTier(NaN) is "speculative" since every threshold comparison fails.
+      // SAFETY: an explicit frontmatter tier is a self-declared label stored verbatim; a stray value
+      // only mislabels its own row, and an absent key falls through to derivation.
+      confidenceTier:
+        (fm.confidenceTier as ConfidenceTier) ||
+        confidenceTier(Number.isFinite(conf) ? conf : 0.8),
       tags,
       entityRef: fm.entityRef || undefined,
       origin: fm.origin !== undefined ? parseOriginClass(decodeYamlScalar(fm.origin)) : undefined,
@@ -1894,6 +1912,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   private factHashIndexLoadPromise: Promise<ContentHashIndex> | null = null;
   private factHashIndexAuthoritative: boolean | null = null;
   private factHashIndexAuthoritativePromise: Promise<boolean> | null = null;
+  /** Counts `markFactHashIndexNotAuthoritative()` calls, so a rebuild that one of them overtook is not trusted. */
+  private factHashIndexInvalidations = 0;
   /**
    * Fact-ONLY hash membership (PR #2016 / issue #2474) lives on the shared
    * `ContentHashIndex` fact-only partition (`addFact*` / `hasFact*` /
@@ -2054,7 +2074,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
     this._secureStoreKey = key;
     this._secureStoreEncryptOnWrite = encryptOnWrite;
-    invalidateAllForDir(this.baseDir);
+    forgetAllForDir(this.baseDir);
     this.invalidateKnowledgeIndexCache();
     this.secureFileEncryptionSniffCache.clear();
     this.behaviorSignalsKeyCache = null;
@@ -2304,6 +2324,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    *  instances. Only an explicit `false` disables; `undefined` leaves it on. */
   static setScopedCacheInvalidationDefault(memoryDir: string, enabled: boolean | undefined): void {
     StorageManager.scopedCacheInvalidationByDir.set(memoryDir, enabled !== false);
+    setHotReuseAllowed(memoryDir, enabled !== false);
   }
 
   /** OKF `type` emission gate registrations per memory dir (issue #1946). */
@@ -2402,16 +2423,15 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
   }
 
-  protected bumpMemoryStatusVersion(): void {
+  protected bumpMemoryStatusVersion(changedPath?: string): void {
     this.bumpSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir);
-    // Corpus sentinel too: peer processes rescan the hot-memories cache
-    // after status/lifecycle/bulk mutations (#1902); invalidateAllForDir
-    // below drops the hot layer locally.
+    // Corpus sentinel too: peers rescan after status/lifecycle/bulk mutations
+    // (#1902); invalidateAllForDir below stops serving the hot layer locally.
     this.bumpSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir);
     // Invalidation chokepoint (#1535): several status mutations (supersede,
     // archiveMemories, commitment cleanup) never call invalidateAllMemoriesCache;
     // the TTL-based QMD caches need this eager clear.
-    invalidateAllForDir(this.baseDir);
+    invalidateForChangedFile(this.baseDir, changedPath, invalidateAllForDir);
   }
 
   /** An entity file changed. Memory-status moves for the entity views keyed on it, but no memory file did. */
@@ -2625,8 +2645,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     attributeUpdates: Record<string, string>,
     confidence?: number
   ): Promise<boolean> {
-    const memories = await this.readAllMemories();
-    const memory = memories.find((entry) => entry.frontmatter.id === id);
+    const memory = await this.getMemoryById(id);
     if (!memory) return false;
     if (memory.frontmatter.status !== "pending_review") return false;
     if (memory.frontmatter.verificationState === "disputed") return false;
@@ -2653,8 +2672,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * supersession own active-row retirement).
    */
   async demoteWearableMemory(id: string, attributeUpdates: Record<string, string>): Promise<boolean> {
-    const memories = await this.readAllMemories();
-    const memory = memories.find((entry) => entry.frontmatter.id === id);
+    const memory = await this.getMemoryById(id);
     if (!memory) return false;
     if (memory.frontmatter.status !== "pending_review") return false;
     return this.writeMemoryFrontmatter(memory, {
@@ -3243,6 +3261,33 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
   protected markFactHashIndexNotAuthoritative(): void {
     this.factHashIndexAuthoritative = false;
+    this.factHashIndexInvalidations += 1;
+    withdrawFactHashIndex(this.baseDir);
+  }
+  /** The state of the store and the settings a rebuild of the fact-hash index depends on; null without a version to go by. */
+  private factHashIndexBasis(): string | null {
+    if (this.getMemoryCorpusVersion() === 0) return null;
+    return JSON.stringify([this.getCorpusScanVersion(), this.hotCacheKeyId(), this.citationTemplate, this.citationTemplateHistory]);
+  }
+  /** What `readAllColdMemories` would serve from its cache now. */
+  private servedColdRead(): ServedCorpus["cold"] {
+    const cold = StorageManager.coldMemoriesCache.get(this.resolveTierRootDir("cold"));
+    if (cold?.keyId !== this.hotCacheKeyId() || cold.coldVersion !== this.readColdWriteVersion()) return null;
+    return Date.now() - cold.loadedAt < StorageManager.COLD_SCAN_CACHE_TTL_MS ? cold.memories : null;
+  }
+  /** On the first use: take the index another storage object of this store has rebuilt, if a rebuild would end with the same. */
+  private async takeOverFactHashIndex(): Promise<boolean> {
+    if (this.factHashIndex || this.factHashIndexLoadPromise) return false;
+    const offer = await findFactHashIndexOffer(this.baseDir);
+    // No pause from here on: what is checked now still holds when the index is in use.
+    // Meanwhile a lookup may have started to load an index of its own, which others then hold.
+    if (!offer || this.factHashIndex || this.factHashIndexLoadPromise) return false;
+    const index = this.createContentHashIndex();
+    const served = { hot: servedHotRead(this), cold: this.servedColdRead() };
+    if (!fillFromOffer(this.baseDir, offer, this.factHashIndexBasis(), served, index)) return false;
+    this.factHashIndex = index;
+    this.factHashIndexAuthoritative = true;
+    return true;
   }
   protected tombstoneBlockedCaptureIndexOptions(): TombstoneBlockedCaptureIndexOptions {
     return {
@@ -3362,22 +3407,34 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       // non-authoritative: getAuthoritativeFactHashIndex() fails explicitly and
       // hasFactContentHash()/isFactContentHashAuthoritative() fall back to the
       // durable corpus so a stale loaded snapshot never answers as current.
+      if (await this.takeOverFactHashIndex()) return true;
       const factHashIndex = await this.getFactHashIndex();
       const maxAttempts = this.factHashIndexLockOptions.retryMaxAttempts ?? FACT_HASH_INDEX_REBUILD_MAX_ATTEMPTS;
       const baseMs = this.factHashIndexLockOptions.retryBaseMs ?? FACT_HASH_INDEX_REBUILD_RETRY_BASE_MS;
       let published = false;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-        published = await factHashIndex.rebuildUnderLock(() =>
-          this.rebuildFactHashIndexFromCorpus(factHashIndex)
-        );
+        const invalidations = this.factHashIndexInvalidations;
+        const [basis, changeCount] = [this.factHashIndexBasis(), factHashIndex.changeCount];
+        let corpus: CorpusIdentity | null = null;
+        const rebuilt = await factHashIndex.rebuildUnderLock(async () => {
+          corpus = await this.rebuildFactHashIndexFromCorpus(factHashIndex);
+        });
+        // The memory behind an invalidation that ran during the rebuild may be
+        // missing from the list the rebuild read, so that rebuild is not trusted.
+        published = rebuilt && invalidations === this.factHashIndexInvalidations;
+        if (published && basis !== null && corpus !== null) {
+          offerFactHashIndex(this.baseDir, { index: new WeakRef(factHashIndex), basis, corpus, changeCount });
+        }
         if (published || attempt === maxAttempts - 1) break;
+        if (rebuilt) continue;
         const wait = Math.min(baseMs * 2 ** attempt, CONTENT_HASH_INDEX_RETRY_MAX_DELAY_MS);
         await new Promise<void>((resolve) => setTimeout(resolve, wait));
       }
       this.factHashIndexAuthoritative = published;
       if (!published) {
         log.warn(
-          `ensureFactHashIndexAuthoritative: fact-hash index lock unavailable after ${maxAttempts} attempt(s); ` +
+          `ensureFactHashIndexAuthoritative: no trusted rebuild of the fact-hash index in ${maxAttempts} attempt(s), ` +
+            `the lock was unavailable or the index was invalidated during the rebuild; ` +
             `index left non-authoritative (reads verify against the durable corpus; next use retries the locked rebuild)`
         );
       }
@@ -3391,9 +3448,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * Repopulate `factHashIndex` in memory from the durable HOT+COLD corpus. Runs
    * WHILE the per-index cross-process lock is held (see
    * ContentHashIndex.rebuildUnderLock, which publishes the rebuilt set); this
-   * method itself never writes to disk.
+   * method itself never writes to disk. Returns which records it has indexed.
    */
-  private async rebuildFactHashIndexFromCorpus(factHashIndex: ContentHashIndex): Promise<void> {
+  private async rebuildFactHashIndexFromCorpus(factHashIndex: ContentHashIndex): Promise<CorpusIdentity | null> {
     factHashIndex.clear();
     // Fact-ONLY membership is rebuilt in lockstep (PR #2016 / issue #2474):
     // hasFactContentHash reads the index's fact-only partition, never the
@@ -3408,47 +3465,16 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // survive the corpus rebuild, or a restart would drop the hash and let the
     // next extraction re-create the demoted memory. Matches the hot+cold union
     // that removeFactContentHashesForMemories already reconciles against.
-    const existing = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
-    let legacyRecovered = 0;
-    for (const memory of existing) {
-      // #1909 review round 15 (PR #2016): the content-hash dedup index is
-      // SHARED across EVERY registered write category. persistExtraction calls
-      // addContentHashDedup for every writeCategory it persists — fact,
-      // procedure, preference, decision, commitment, correction, and any other
-      // extracted category — into THIS one index. A rebuild restricted to
-      // fact+procedure dropped every other category's hash on restart, so the
-      // next extraction re-created identical active preference/decision/
-      // commitment memories (the retired fact-hashes.txt load used to preserve
-      // them). Index every active memory regardless of category so the corpus
-      // rebuild covers the full registration surface. Over-inclusion is safe:
-      // the dedup consumers (hasContentHashDedup in persistExtraction, the
-      // explicit-capture negative pre-filter) confirm a hash hit with a
-      // same-category corpus scan before dropping anything, so a surplus hash
-      // only costs a scan — it can never wrongly suppress a write. Procedures
-      // keep their round-13 behaviour: they carry no frontmatter contentHash
-      // (writeMemory sets it only for facts), so they fall through to the
-      // citation-strip reconstruction below, hashing the stored persist body
-      // (title + steps) exactly as buildProcedurePersistBody registered it.
-      if (inferMemoryStatus(memory.frontmatter, memory.path) !== "active") continue;
-      const hashes = this.corpusRegisteredHashes(memory);
-      if (hashes.length === 0) {
-        // Skip bodies whose configured citation cannot be stripped safely.
-        legacyRecovered++;
-        continue;
-      }
-      for (const hash of hashes) {
-        if (memory.frontmatter.category === "fact") {
-          factHashIndex.addFactByHash(hash);
-        } else {
-          factHashIndex.addByHash(hash);
-        }
-      }
-    }
+    const { memories: existing, identity } = await readIdentifiedCorpus(this, () => this.servedColdRead());
+    const legacyRecovered = await addCorpusHashesToIndex(factHashIndex, existing, (memory) =>
+      this.corpusRegisteredHashes(memory)
+    );
     if (legacyRecovered > 0) {
       log.info(
         `ensureFactHashIndexAuthoritative: skipped ${legacyRecovered} legacy memory(ies) with no contentHash in frontmatter`
       );
     }
+    return identity;
   }
   private storedContentIdentityCandidates(content: string): string[] {
     return storedContentIdentityCandidates(content, (value) =>
@@ -4053,12 +4079,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
   private async factContentHashPresentInCorpus(targetHash: string): Promise<boolean> {
     const existing = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
-    for (const memory of existing) {
-      if (memory.frontmatter.category !== "fact") continue;
-      if (inferMemoryStatus(memory.frontmatter, memory.path) !== "active") continue;
-      if (this.corpusRegisteredHashes(memory).includes(targetHash)) return true;
-    }
-    return false;
+    return await corpusHasActiveFactHash(existing, targetHash, (memory) => this.corpusRegisteredHashes(memory));
   }
 
   private factContentHashesForRemoval(memory: MemoryFile): string[] {
@@ -4146,23 +4167,16 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
     if (removedHashes.size === 0) return;
 
-    const remainingActiveHashes = new Set<string>();
-    const remainingMemories = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
-    for (const memory of remainingMemories) {
-      if (memory.frontmatter.category !== "fact") continue;
-      if (removedIds.has(memory.frontmatter.id)) continue;
-      if (inferMemoryStatus(memory.frontmatter, memory.path) !== "active") continue;
-      for (const hash of this.factContentHashesForRemoval(memory)) {
-        remainingActiveHashes.add(hash);
-      }
-    }
-
-    for (const hash of removedHashes) {
-      if (!remainingActiveHashes.has(hash)) {
-        factHashIndex.removeByHash(hash);
-        factHashIndex.removeFactByHash(hash);
-      }
-    }
+    const settled = await removeFactHashesNoActiveFactHolds({
+      factHashIndex,
+      readCorpus: async () => [...(await this.readAllMemories()), ...(await this.readAllColdMemories())],
+      rebuildEnded: () => this.ensureFactHashIndexAuthoritative(),
+      removedIds,
+      removedHashes,
+      registeredHashes: (memory) => this.corpusRegisteredHashes(memory),
+    });
+    // A rebuild overtook every scan: let the next use rebuild from the store.
+    if (!settled) this.markFactHashIndexNotAuthoritative();
     // PR #2016 thread SDzOP: serialize the removal with the per-index lock via
     // the removal-aware reconcile, never the unlocked whole-file save(). The
     // unlocked overwrite republished this instance's stale in-memory set,
@@ -4390,15 +4404,18 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return memories;
   }
 
+  private cachedActiveMemories(): MemoryFile[] | null {
+    if (!this.hotMemoriesCacheEnabled) return null;
+    return getCachedMemories(this.baseDir, this.getMemoryCorpusVersion(), this.hotCacheKeyId(), this.hotCacheTtlMs());
+  }
+
   async readAllMemories(options?: CorpusReadOptions): Promise<MemoryFile[]> {
     checkCorpusReadAbort(options);
     // A raw-free read must not join or publish the shared cache: those entries
     // keep the file text, and publishing the raw-free objects would strip it
     // for every later caller.
     if (options?.retainRaw === false) return this._readAllMemoriesFromDisk(options);
-    const cached = this.hotMemoriesCacheEnabled
-      ? getCachedMemories(this.baseDir, this.getMemoryCorpusVersion(), this.hotCacheKeyId(), this.hotCacheTtlMs())
-      : null;
+    const cached = this.cachedActiveMemories();
     if (cached !== null) return this.rememberMemorySnapshots(cached);
     // Snapshot the secure-store key identity ONCE (issue #1902, Codex Medium):
     // hotCacheKeyId() can change mid-scan if setSecureStoreKey(null/other) runs
@@ -4421,7 +4438,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const scan = beginCoalescedScan(this.baseDir, keyId, options?.abortSignal);
     const readPromise = (async (): Promise<MemoryFile[]> => {
       const version = this.getMemoryCorpusVersion();
-      const snapshot: HotCacheStatsSnapshot | undefined = this.isHotCacheEnabled() ? new Map() : undefined;
+      const snapshot: HotCacheStatsSnapshot | undefined = this.isHotCacheEnabled() ? beginScanSnapshot(this.baseDir) : undefined;
       // COS-825 follow-up: seed the scan with the previous stamped entry so
       // unchanged files reuse their already-parsed records instead of a second
       // full copy. Only entries with a stat snapshot can vouch a record — and
@@ -4529,6 +4546,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     StorageManager.hotMemoriesCacheTtlMs = 60_000;
     StorageManager.hotMemoriesCacheProcessDefaultSeeded = false;
     StorageManager.scopedCacheInvalidationByDir.clear();
+    resetHotReuse();
   }
 
   /** Cancel any in-flight concurrent read so the next readAllMemories()
@@ -4543,24 +4561,19 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    *  exclusively by invalidateColdMemoriesCache(), which is called only when
    *  cold content actually changes (hot→cold demotions, writeMemoryFileAtomic
    *  inside cold/, archiveMemory, etc.). */
-  protected invalidateAllMemoriesCache(opts?: { indexedText?: boolean }): void {
+  protected invalidateAllMemoriesCache(opts?: { indexedText?: boolean; changedPath?: string }): void {
     deleteInFlightReadsForDir(this.baseDir);
-    // Bulk/ambiguous mutations drop the hot layer wholesale (below); bump the
-    // corpus sentinel too so PEER processes rescan instead of serving a warm
-    // pre-mutation corpus entry (issue #1902 cross-process coherence).
+    // The hot layer is no longer served (below); the corpus sentinel makes PEER
+    // processes rescan as well (#1902).
     this.bumpMemoryCorpusVersion(opts);
-    // Invalidation chokepoint (issue #1535 / #1904): evict the layers a
-    // memory-mutate can affect — hot, archive, derived episode/rule views, and
-    // both QMD result caches (qmdSearchCache and qmdRecallCache). Before the QMD
-    // caches were invalidated on mutations, recall served pre-edit bundles for
-    // the remainder of its fresh/stale TTL window. The `entities` layer is NOT
-    // in memory-mutate scope: these funnel callers (update/frontmatter/move/
-    // archive/invalidate/bulk/offline-sync) never rewrite entity files, and the
-    // ones that touch entity-derived state additionally bump the status version
-    // (which does the full clear). scopedCacheInvalidationEnabled=false restores
-    // the pre-#1904 full clear of every layer (rollback lever).
+    // Invalidation chokepoint (#1535 / #1904): evict the layers a memory-mutate
+    // can affect: hot, archive, derived episode/rule views, both QMD result
+    // caches. NOT `entities`: these callers (update/frontmatter/move/archive/
+    // invalidate/bulk/offline-sync) never rewrite entity files, and the ones that
+    // touch entity-derived state also bump the status version.
+    // scopedCacheInvalidationEnabled=false clears every layer (rollback lever).
     if (StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true) {
-      invalidateForScope(this.baseDir, "memory-mutate");
+      invalidateForChangedFile(this.baseDir, opts?.changedPath, (dir) => invalidateForScope(dir, "memory-mutate"));
     } else {
       invalidateAllForDir(this.baseDir);
     }
@@ -4613,15 +4626,18 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // readAllMemories() during the re-parse window miss the still-old hot entry
     // and start a FRESH scan of disk truth (which includes the write) instead of
     // serving the pre-write corpus or joining a pre-write in-flight scan.
-    // memory-status is deliberately NOT bumped here so plain creates/content
-    // edits don't invalidate the entity cache (issue #1902).
+    // memory-status is NOT bumped, so plain creates/content edits keep the entity cache (#1902).
     const { produced, exclusive } = this.bumpMemoryCorpusVersionExclusive();
+    const write = { prevVersion, produced, exclusive, keyId };
+    const scopedInvalidation = StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true;
+    const ruleViewWaits = scopedInvalidation && announceRuleCacheWrite(this.baseDir, write);
     if (scope === "memory-create" || opts.removedPath !== undefined) bumpCorpusMembershipVersion(this.baseDir);
     deleteInFlightReadsForDir(this.baseDir);
+    for (const changed of [opts.addedPath, opts.removedPath]) unvouchHotPath(this.baseDir, changed);
     let patchedOk = warm;
     let parsedWrite: MemoryFile | undefined;
-    // Also re-parse when only the derived rule view is warm: it is patched in place below (#15477).
-    if ((warm || ruleCacheEntryWarm(this.baseDir, prevVersion, keyId, this.hotCacheTtlMs())) && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
+    // Also re-parse when only the derived rule view needs the write: it is patched below (#15477).
+    if ((warm || ruleViewWaits) && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
       // Re-read + parse the ONE just-written file so the cached object is exactly
       // what a fresh disk scan would yield (serialize→parse normalizes fields);
       // one page-cache-hot read, NOT the O(corpus) scan the cache exists to avoid.
@@ -4660,10 +4676,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       // leave it version-rejected so the next read rescans.
       const patched = getCachedMemories(this.baseDir, prevVersion, keyId);
       if (patched) {
-        // COS-825: carry the stat snapshot through the re-key. The written
-        // path's stamp is gone (updateCacheOnWrite unvouches it), so validation
-        // never falsely promotes the patched file — but every other stamp
-        // survives, so the next full scan reuses unchanged records.
+        // COS-825: the stat snapshot survives the re-key without the written
+        // path's stamp, so the next full scan reuses the unchanged records.
         const stats = getHotCacheEntry(this.baseDir, keyId)?.stats;
         setCachedMemories(this.baseDir, patched, produced, keyId, this.hotCacheTtlMs(), stats);
       }
@@ -4672,10 +4686,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // derived views (global QMD + entity stay warm); a mutate/rollback also
     // clears the QMD views so a superseded memory cannot resurface (#1535).
     // `keepLayers` names layers this write patched + re-keyed itself (#15477).
-    const scopedInvalidation = StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true;
-    const keepLayers = scopedInvalidation
-      ? patchRuleCacheAfterSingleFileWrite(this.baseDir, this, prevVersion, { produced, exclusive, keyId, added: parsedWrite, removedPath: opts.removedPath })
-      : undefined;
+    const keptByRuleView = patchRuleCacheAfterSingleFileWrite(this.baseDir, this, { ...write, added: parsedWrite, removedPath: opts.removedPath });
+    const keepLayers = scopedInvalidation ? keptByRuleView : undefined;
     if (scope === "memory-create" && scopedInvalidation) {
       invalidateForScopeExceptHot(this.baseDir, "memory-create", keepLayers);
     } else {
@@ -4738,7 +4750,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * corpus, unlike readAllMemories().
    */
   async collectActiveMemoryPaths(
-    options?: { propagateReadErrors?: boolean } & CorpusReadOptions,
+    options?: Parameters<MemoryReadStore["collectActiveMemoryPaths"]>[0],
   ): Promise<string[]> {
     return this.memoryReadStore.collectActiveMemoryPaths(options);
   }
@@ -4785,6 +4797,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
             if (reuse && snapshot) {
               const reused = await reuseUnchangedMemory(fullPath, reuse, snapshot);
               if (reused) return reused;
+            }
+            if (options?.reuseUnchanged) {
+              const unchanged = await unchangedMemory(this, fullPath);
+              if (unchanged) return unchanged;
             }
             const read = await readWithStableStat(fullPath, snapshot, () =>
               readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir));
@@ -5249,7 +5265,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   ): Promise<boolean> {
     const memory = expectedSnapshot?.path
       ? await this.readMemoryByPath(expectedSnapshot.path)
-      : (await this.readAllMemories()).find((candidate) => candidate.frontmatter.id === id) ?? null;
+      : await this.getMemoryById(id);
     if (!memory || memory.frontmatter.id !== id) return false;
 
     return await this.runTombstoneBlockedInvalidation(memory, async (current, rebuildMarker, markDurable) => {
@@ -5337,7 +5353,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     newContent: string,
     options?: { supersedes?: string; lineage?: string[]; actor?: string; sourceConnector?: string }
   ): Promise<boolean> {
-    const memory = (await this.readAllMemories()).find((candidate) => candidate.frontmatter.id === id);
+    const memory = await this.getMemoryById(id);
     if (!memory) return false;
     await this.updateMemoryFromCurrent(memory, newContent, options);
     return true;
@@ -5446,7 +5462,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     );
     if (beforeStatus !== afterStatus) {
       // Status change bumps memory-status; a corpus bump does not cover it (#1902).
-      this.bumpMemoryStatusVersion();
+      this.bumpMemoryStatusVersion(memory.path);
     }
     return true;
   }
@@ -5466,15 +5482,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     });
   }
 
-  /**
-   * Update frontmatter by memory ID.
-   * Prefer writeMemoryFrontmatter(memory, patch) in batch loops to avoid full-corpus rescans.
-   */
+  /** Update frontmatter by memory ID. */
   async updateMemoryFrontmatter(id: string, patch: Partial<MemoryFrontmatter>): Promise<boolean> {
-    const memories = await this.readAllMemories();
-    const memory = memories.find((m) => m.frontmatter.id === id);
-    if (!memory) return false;
-    return this.writeMemoryFrontmatter(memory, patch);
+    const memory = await this.getMemoryById(id);
+    return memory ? this.writeMemoryFrontmatter(memory, patch) : false;
   }
 
   /** Remove memories past their TTL expiresAt date */
@@ -6354,26 +6365,13 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
 
   async refreshEntitySynthesisQueue(): Promise<string[]> {
-    const entityNames = await this.listEntityNames();
-    const entityQueueEntries = await Promise.all(
-      entityNames.map(async (entityName) => {
+    const staleEntityNames = await listStaleEntitySynthesisNames(
+      await this.listEntityNames(),
+      async (entityName) => {
         const raw = await this.readEntity(entityName);
-        if (!raw) return null;
-        return {
-          entityName,
-          entity: parseEntityFile(raw, this.entitySchemas),
-        };
-      })
+        return raw ? parseEntityFile(raw, this.entitySchemas) : null;
+      },
     );
-    const staleEntityNames = entityQueueEntries
-      .filter((entry): entry is { entityName: string; entity: EntityFile } => entry !== null)
-      .filter(({ entity }) => isEntitySynthesisStale(entity))
-      .sort((left, right) => {
-        const leftTs = latestEntityTimelineTimestamp(left.entity) ?? "";
-        const rightTs = latestEntityTimelineTimestamp(right.entity) ?? "";
-        return compareEntityTimestamps(rightTs, leftTs);
-      })
-      .map(({ entityName }) => entityName);
 
     await mkdir(this.stateDir, { recursive: true });
     await this.writeStorageSecureFile(
@@ -6535,9 +6533,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   async flushAccessTracking(entries: AccessTrackingEntry[]): Promise<number> {
     if (entries.length === 0) return 0;
 
-    const paths = entries.flatMap((entry) => entry.memoryPath ?? []);
-    const memories = paths.length < entries.length ? await this.readAllMemories()
-      : (await Promise.all(paths.map((p) => this.isColdOrArchiveTierPath(p) ? null : this.readMemoryByPath(p)))).filter((m) => m !== null);
+    // With a path for every entry nothing is read up front: the write reads each file under its lock (#4031).
+    const everyPath = entries.every((entry) => entry.memoryPath !== undefined);
+    const memories = everyPath ? [] : await this.readAllMemories();
     const memoryMap = new Map(memories.map((m) => [m.frontmatter.id, m]));
     const memoryPathMap = new Map(memories.map((m) => [path.resolve(m.path), m]));
     let updated = 0;
@@ -6558,13 +6556,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const appliedPatches = new Map<string, { accessCount: number; lastAccessed: string }>();
 
     for (const entry of entries) {
-      const memory = entry.memoryPath
-        ? memoryPathMap.get(path.resolve(entry.memoryPath))
-        : memoryMap.get(entry.memoryId);
-      if (!memory) continue;
+      const known = entry.memoryPath ? memoryPathMap.get(path.resolve(entry.memoryPath)) : memoryMap.get(entry.memoryId);
+      const memoryPath = everyPath ? entry.memoryPath : known?.path;
+      if (!memoryPath || (everyPath && this.isColdOrArchiveTierPath(memoryPath))) continue;
 
       try {
-        const applied = await this.withTombstoneBlockedMemoryPathLock(memory.path, async (current) => {
+        const applied = await this.withTombstoneBlockedMemoryPathLock(memoryPath, async (current) => {
           if (current?.frontmatter.id !== entry.memoryId) return null;
           const rowIds = this.currentHistoricalIds();
           const newFm: MemoryFrontmatter = entityRefs.canonicalizeEntityRefOption(
@@ -6590,7 +6587,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         if (warm) {
           updateCacheOnWrite(this.baseDir, { ...applied.current, frontmatter: applied.newFm }, keyId);
         }
-        appliedPatches.set(path.resolve(memory.path), {
+        appliedPatches.set(path.resolve(memoryPath), {
           accessCount: entry.newCount,
           lastAccessed: entry.lastAccessed,
         });
@@ -6640,8 +6637,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
 
   async getMemoryById(id: string): Promise<MemoryFile | null> {
-    const memories = await this.readAllMemories();
-    return memories.find((m) => m.frontmatter.id === id) ?? null;
+    const cached = this.cachedActiveMemories();
+    if (cached === null) return findActiveMemoryById(this, id);
+    return this.rememberMemorySnapshot(cached.find((m) => m.frontmatter.id === id) ?? null);
   }
 
   async getMemoryByIdIncludingArchived(id: string): Promise<MemoryFile | null> {
@@ -6660,7 +6658,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const filePaths = await this.collectActiveMemoryPaths();
     const pathsById = new Map<string, string[]>();
     const filePathsById = new Map<string, string[]>();
+    // 150,000 paths held the event loop for about 70 ms, and a recall waited.
+    const slice = new TimeSlice();
     for (const filePath of filePaths) {
+      if (slice.due()) await slice.pause();
       const memoryId = path.basename(filePath, ".md");
       if (!wantedIds.has(memoryId)) continue;
       const paths = filePathsById.get(memoryId) ?? [];
@@ -6933,6 +6934,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
           memory.frontmatter.invalidatedBy === supersessionMetadata.invalidatedBy));
     const isExactReplay = (memory: MemoryFile): boolean =>
       options.acceptExactReplay === true && matchesSupersession(memory);
+    const isActive = (memory: MemoryFile): boolean =>
+      inferMemoryStatus(memory.frontmatter, toMemoryPathRel(this.baseDir, memory.path)) === "active";
     let oldMemory: MemoryFile | undefined;
     if (options.expectedSnapshot?.path) {
       const selected = await this.readMemoryByPath(options.expectedSnapshot.path);
@@ -6947,19 +6950,19 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       }
       oldMemory = selected;
     } else {
-      const memories = [
-        ...(await this.readAllMemories()),
-        ...(await this.readAllColdMemories()),
-        ...(await this.readArchivedMemories()),
-      ];
-      const candidates = memories.filter((memory) => memory.frontmatter.id === oldMemoryId);
-      oldMemory =
-        candidates.find(
-          (memory) =>
-            inferMemoryStatus(memory.frontmatter, toMemoryPathRel(this.baseDir, memory.path)) === "active",
-        ) ??
-        candidates.find(isExactReplay) ??
-        candidates[0];
+      const found = await this.getMemoryById(oldMemoryId);
+      if (found && isActive(found)) {
+        oldMemory = found;
+      } else {
+        // Another copy may be the active one, also in the cold or archive tier.
+        const memories = [
+          ...(await this.readAllMemories()),
+          ...(await this.readAllColdMemories()),
+          ...(await this.readArchivedMemories()),
+        ];
+        const candidates = memories.filter((memory) => memory.frontmatter.id === oldMemoryId);
+        oldMemory = candidates.find(isActive) ?? candidates.find(isExactReplay) ?? candidates[0];
+      }
       if (
         oldMemory &&
         options.expectedSnapshot &&
@@ -6970,9 +6973,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       }
     }
     if (!oldMemory) return false;
-    const requireActiveAtWrite =
-      options.requireActive === true ||
-      inferMemoryStatus(oldMemory.frontmatter, toMemoryPathRel(this.baseDir, oldMemory.path)) === "active";
+    const requireActiveAtWrite = options.requireActive === true || isActive(oldMemory);
 
     const operationId = createHash("sha256")
       .update(
@@ -7073,7 +7074,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         readMemoryByPath: (filePath) => this.readMemoryByPath(filePath),
         isColdOrArchiveTierPath: (memoryPath) => this.isColdOrArchiveTierPath(memoryPath),
         invalidateColdMemoriesCache: () => this.invalidateColdMemoriesCache(),
-        invalidateAllMemoriesCache: () => this.invalidateAllMemoriesCache({ indexedText: mentionUnchanged ? false : undefined }),
+        invalidateAllMemoriesCache: () => this.invalidateAllMemoriesCache({ indexedText: mentionUnchanged ? false : undefined, changedPath: currentBefore.path }),
         bumpMemoryCorpusVersion: () => this.bumpMemoryCorpusVersion({ indexedText: mentionUnchanged ? false : undefined }),
         appendLifecycleEvent: async () => {
           let lifecycleEvents: MemoryLifecycleEvent[] = [];
@@ -7108,7 +7109,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
             correlationId: operationId,
           });
         },
-        bumpMemoryStatusVersion: () => this.bumpMemoryStatusVersion(),
+        bumpMemoryStatusVersion: () => this.bumpMemoryStatusVersion(currentBefore.path),
         hasExactTombstone: (input) => this.hasExactTombstone(input),
         appendTombstone: (input) => this.appendTombstone(input),
         writeSealedMemory: (envelope, extras) => this.writeSealedMemory(envelope, extras),
@@ -7237,8 +7238,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     links: MemoryLink[],
     lifecycle?: MemoryLifecycleEventWriteOptions
   ): Promise<boolean> {
-    const memories = await this.readAllMemories();
-    const memory = memories.find((m) => m.frontmatter.id === memoryId);
+    const memory = await this.getMemoryById(memoryId);
     if (!memory) return false;
 
     const existingLinks = memory.frontmatter.links ?? [];

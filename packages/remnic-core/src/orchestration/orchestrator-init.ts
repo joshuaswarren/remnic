@@ -47,6 +47,8 @@ import { TranscriptManager } from "../transcript.js";
 import type { PluginConfig } from "../types.js";
 import { type UtilityRuntimeValues, loadUtilityRuntimeValues } from "../utility-runtime.js";
 import { WearablesService } from "../wearables/service.js";
+import { warmRecallCaches } from "./recall-cache-warmup.js";
+import type { RecallInternalDeps } from "./recall-internal-deps.js";
 import { startupDiscoveryWithTimeout } from "./startup-collection-checks.js";
 import type { SearchCollectionState } from "./orchestrator-helpers.js";
 import type { MeetingsService } from "../meetings/service.js";
@@ -58,7 +60,8 @@ import {
   rewarmUnknownQmdCollections,
 } from "../orchestrator.js";
 
-export interface OrchestratorInitDeps {
+export interface OrchestratorInitDeps
+  extends Pick<RecallInternalDeps, "isRecallSectionEnabled" | "getRecallSectionNumber"> {
   readonly buffer: SmartBuffer;
   readonly compounding?: CompoundingEngine;
   readonly config: PluginConfig;
@@ -143,6 +146,12 @@ export class OrchestratorInitCoordinator {
     } finally {
       this.startupStorageWrites.delete(write);
     }
+  }
+
+  /** Keep a background warm-up visible to destroy(), so it never touches state/ after teardown. */
+  private trackStartupWarmup(warmup: Promise<void>): void {
+    this.startupWarmups.add(warmup);
+    void warmup.finally(() => this.startupWarmups.delete(warmup));
   }
 
   /** Wait for background startup warm-ups; destroy() only, never the deferredReady gate. */
@@ -741,9 +750,7 @@ export class OrchestratorInitCoordinator {
           || this.deps.deferredSyncSucceeded) return;
       try {
         const sync = this.startupSearchSync(signal);
-        const tracked = sync.then(() => undefined, () => undefined);
-        this.startupWarmups.add(tracked);
-        void tracked.then(() => this.startupWarmups.delete(tracked));
+        this.trackStartupWarmup(sync.then(() => undefined, () => undefined));
         // deferredSyncSucceeded is published by the shared run itself when it
         // completes for a current epoch — including a run this fire joined —
         // so no duplicate `qmd update` can be queued behind a success.
@@ -771,8 +778,7 @@ export class OrchestratorInitCoordinator {
     // Tracked apart from startupStorageWrites: destroy() waits for it so the
     // rebuild never touches state/ after teardown, but the deferredReady gate
     // (which drains startupStorageWrites) must not.
-    this.startupWarmups.add(factHashWarm);
-    void factHashWarm.finally(() => this.startupWarmups.delete(factHashWarm));
+    this.trackStartupWarmup(factHashWarm);
 
     // Warmup: run cheap searches to pre-load QMD embedding models and the
     // embedding-fallback JSON index so the first real recall is fast.
@@ -835,6 +841,19 @@ export class OrchestratorInitCoordinator {
     cacheWarmups.push(this.deps.storage.readAllEntityFiles().then(() => {}).catch(() => {}));
     await Promise.all(cacheWarmups);
     if (signal.aborted || !this.isCurrentStartupEpoch(epoch)) return;
+
+    // Load the rest of what a first recall needs, now that the corpus is cached.
+    // Not awaited, like the fact-hash build: the ready gate must not wait on a
+    // corpus read, and a recall that arrives meanwhile joins the load in flight.
+    // Recall reads through the router's storage, not the primary one above.
+    this.trackStartupWarmup(
+      (async () => {
+        const recallStorage = await this.deps.storageRouter.storageFor(this.deps.config.defaultNamespace);
+        await warmRecallCaches(this.deps, recallStorage, signal);
+      })().catch((err) => {
+        log.debug(`recall cache warmup failed (non-fatal): ${err}`);
+      }),
+    );
 
     if (resolveIndexingCapabilities(this.deps.config).conversationIndex && this.deps.conversationIndexBackend) {
       try {

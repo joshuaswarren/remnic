@@ -13,6 +13,15 @@ Remnic's `localLlmUrl` and `localLlmFastUrl` point here. One proxy, three rules:
    target machinery): one member per request, EMBED_TIMEOUT_S per attempt,
    and a member returning vectors with the wrong `dimensions` count is
    cooled down like a failing one — wrong dims would corrupt the index.
+   An unset or unusable pool file answers 503 with the reason; /health lists
+   it under "pool_problems" and startup logs it to stderr.
+   Two optional limits in a pool file keep one large request from holding a
+   pool back (unset or 0: no limit). Both count tokens by estimate, 3
+   characters each, which is high.
+   "max_prompt_tokens" (chat): a prompt over it gets a 413 before it takes a
+   slot. Priority calls (extraction, below) are exempt.
+   "max_batch_tokens" (embeddings): a batch over it is sent in several parts,
+   one after the other, and answered as one.
    When RECALL_POOL_FILE is set and the caller sends `X-Remnic-Operation`
    matching recall-side ops (see `should_use_recall_pool`), the same request
    goes to the recall pool instead (e.g. jarvis-ml qwen 4-slot on :8091).
@@ -26,12 +35,15 @@ Remnic's `localLlmUrl` and `localLlmFastUrl` point here. One proxy, three rules:
    If RECALL_POOL_FILE is unset/disabled, recall ops get 503 immediately (no
    fallback to the extraction pool — that path recreates 30–70 s recall stalls).
    remnic-server is the only client of this proxy. NO MiniMax or other
-   fallback: pool missing/disabled fails 503 immediately; engine busy
-   (429/5xx/transport error) waits 10 s per retry until CHAT_TIMEOUT_S,
-   then 503. Caller deadlines are respected structurally: the disconnect
+   fallback: pool missing/disabled fails 503 immediately; a target that is
+   busy or failing (429/5xx/transport error) is skipped for a while (see
+   `cooldown_s`: a full one only as long as it asks) and tried again until
+   CHAT_TIMEOUT_S, then 503. The 503 comes sooner when no target can be back
+   by then. Caller deadlines are respected structurally: the disconnect
    watcher aborts any wait the moment the caller gives up (fast ops cap at
    localLlmFastTimeoutMs=150 s, task ops at localLlmTimeoutMs=600 s).
-2. Everything else (GET /v1/models, backend detection) passes to MiniMax.
+2. Every other GET (/v1/models, backend detection) passes to MiniMax. Any
+   other POST gets a 404 here, so no request text leaves through this route.
 3. GET /health reports queue depth (in-flight + busy-wait counters)
    without touching any upstream.
 
@@ -41,6 +53,7 @@ shortcut: non-streaming only; Remnic does not stream these calls.
 Cancellation: when the downstream caller disconnects, the pending upstream
 request is torn down promptly (see _cancellable_open); no fallback is sent.
 """
+import base64
 import contextlib
 import errno
 import functools
@@ -49,9 +62,11 @@ import json
 import math
 import os
 import random
+import re
 import select
 import socket
 import ssl
+import struct
 import sys
 import urllib.parse
 import threading
@@ -68,7 +83,8 @@ EMBED_POOL_FILE = os.environ.get("EMBED_POOL_FILE", "")
 
 CANCEL_POLL = 0.1  # downstream liveness poll cadence; bounds cancel latency and watcher join
 BUSY_STATUSES = {429, 500, 502, 503}  # engine busy/unavailable: wait and retry, never fall back
-BUSY_WAIT_S = 10.0      # pause between retries while the engine is busy
+BUSY_WAIT_S = 10.0      # a target that answers 429 without naming a wait is skipped this long
+MIN_BUSY_WAIT_S = 1.0   # shortest skip, whatever wait the target names
 CHAT_TIMEOUT_S = 600.0  # total budget per chat request including busy waits (caller caps: 150 s fast / 600 s task; abort ends waits)
 TIMEOUT_STATUS = 504    # computed upstream timeout expired; the call is not retried
 MAX_POOL_INFLIGHT = int(os.environ.get("POOL_MAX_INFLIGHT", "2"))  # Studio chat requests in flight at once
@@ -92,6 +108,7 @@ _priority_waiters = {}
 _target_in_flight = {}
 _target_down_until = {}
 _health = {
+    "prompt_too_large_total": 0,
     "extraction_in_flight": 0,
     "pool_active": 0,
     "recall_in_flight": 0,
@@ -333,19 +350,43 @@ def _cancellable_open(req, timeout, downstream):
                 conn.close()
 
 
-def _pool_file_ok(pool):
-    return bool(pool.get("enabled") and (pool.get("base") or pool.get("targets") or pool.get("members")))
+def read_pool_file(env_name, path):
+    """Load one pool file: (pool, None), or (None, what the operator must fix).
+
+    Unset, missing, malformed and disabled used to look the same, so a pool
+    that was never configured answered 503 for weeks unnoticed. The reason
+    names the variable only; it never quotes the path or the file's contents.
+    """
+    if not path:
+        return None, f"{env_name} is not set"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            pool = json.load(fh)
+    except FileNotFoundError:
+        return None, f"the file {env_name} names does not exist"
+    except OSError as err:
+        return None, f"the file {env_name} names cannot be read: {err.strerror}"
+    except (ValueError, RecursionError):
+        return None, f"the file {env_name} names is not valid JSON"
+    if not isinstance(pool, dict):
+        return None, f"the file {env_name} names must hold a JSON object"
+    if not pool.get("enabled"):
+        return None, f"the pool {env_name} names is not enabled"
+    if not (pool.get("base") or pool.get("targets") or pool.get("members")):
+        return None, f"the pool {env_name} names lists no base, targets or members"
+    return pool, None
 
 
 def load_pool():
-    if not POOL_FILE:
-        return None
+    return read_pool_file("POOL_FILE", POOL_FILE)[0]
+
+
+def _host_of(url):
+    """Hostname to show in /health; None for anything that is not a usable URL."""
     try:
-        with open(POOL_FILE) as fh:
-            pool = json.load(fh)
-    except (OSError, ValueError):
+        return urllib.parse.urlparse(url).hostname if isinstance(url, str) else None
+    except ValueError:
         return None
-    return pool if _pool_file_ok(pool) else None
 
 
 def pool_health_public(pool, pool_file=""):
@@ -354,25 +395,25 @@ def pool_health_public(pool, pool_file=""):
         return None
     out = {
         "enabled": bool(pool.get("enabled")),
-        "base_host": urllib.parse.urlparse(pool.get("base", "")).hostname,
+        "base_host": _host_of(pool.get("base")),
         "model": pool.get("model"),
         "has_key": bool(pool.get("key")),
     }
     members = pool.get("targets") or pool.get("members")
-    if members:
+    if isinstance(members, list):
         now = time.monotonic()
         out["targets"] = [
             {
                 "name": t.get("name"),
-                "base_host": urllib.parse.urlparse(t.get("base") or t.get("url") or "").hostname,
+                "base_host": _host_of(base),
                 "model": t.get("model", pool.get("model")),
                 "slots": t.get("slots"),
-                "in_flight": _target_in_flight.get((pool_file, t.get("base") or t.get("url")), 0),
-                "down_for_s": round(max(0.0, _target_down_until.get((pool_file, t.get("base") or t.get("url")), 0.0) - now), 1),
+                "in_flight": _target_in_flight.get((pool_file, base), 0),
+                "down_for_s": round(max(0.0, _target_down_until.get((pool_file, base), 0.0) - now), 1),
                 "has_key": bool(t.get("key") or pool.get("key")),
             }
             for t in members
-            if isinstance(t, dict)
+            if isinstance(t, dict) and isinstance(base := t.get("base") or t.get("url") or "", str)
         ]
     return out
 
@@ -388,6 +429,10 @@ def pool_targets(pool, default_slots):
     """
     if not pool:
         return None, "pool missing or disabled"
+    for name in ("max_prompt_tokens", "max_batch_tokens"):
+        limit = pool.get(name)
+        if limit is not None and not (_is_whole_number(limit) and limit >= 0):
+            return None, f"a pool's {name} must be a whole number, 0 or more"
     required = pool.get("model")
     raw = pool.get("targets") or pool.get("members")
     if not raw:
@@ -397,11 +442,25 @@ def pool_targets(pool, default_slots):
             "base": pool["base"], "key": pool.get("key"), "model": required,
             "slots": pool.get("slots"), "extra": pool.get("extra"),
         }]
+    if not isinstance(raw, list):
+        return None, "a pool's targets or members must be a list"
     targets = []
     for entry in raw:
         base = (entry.get("base") or entry.get("url")) if isinstance(entry, dict) else None
         if not base:
             return None, "a pool target has no base"
+        if not isinstance(base, str):
+            return None, "a pool target's base must be a string"
+        model = entry.get("model") or required
+        if model is not None and not isinstance(model, str):
+            return None, "a pool target's model must be a string"
+        try:
+            slots = int(entry.get("slots") or default_slots)
+            weight = int(entry.get("weight") or 1)
+        except (TypeError, ValueError, OverflowError):
+            return None, "a pool target's slots and weight must be whole numbers"
+        if slots < 1:
+            return None, "a pool target's slots must be at least 1"
         extra = entry.get("extra") or pool.get("extra") or {}
         if not isinstance(extra, dict):
             return None, "a pool target's extra must be an object"
@@ -412,9 +471,9 @@ def pool_targets(pool, default_slots):
             "base": base,
             "name": entry.get("name"),
             "key": key,
-            "model": entry.get("model") or required,
-            "slots": int(entry.get("slots") or default_slots),
-            "weight": int(entry.get("weight") or 1),
+            "model": model,
+            "slots": slots,
+            "weight": weight,
             "extra": extra,
         })
     declared = {t["model"] for t in targets if t["model"]}
@@ -437,12 +496,45 @@ def _target_semaphore(pool_file, target):
         return sem
 
 
+def cooldown_s(status, retry_after, data):
+    """How long to skip a target that just failed.
+
+    A 429 or 503 may say when to come back: Retry-After in seconds, or
+    LiteLLM's "Try again in N seconds" in the text. That wait counts, up to
+    FAIL_COOLDOWN_S. A 429 without one comes from a server that works but is
+    full, so it gets BUSY_WAIT_S. The full FAIL_COOLDOWN_S is as long as a whole
+    embed call may take: one 429 used to fail every embedding for that long.
+    """
+    if status not in (429, 503):
+        return FAIL_COOLDOWN_S
+    named = (re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*", retry_after or "")
+             or re.search(r"try again in (\d+(?:\.\d+)?) ?s(?:ec(?:ond)?s?)?\b",
+                          data.decode("utf-8", "replace"), re.IGNORECASE))
+    if named:
+        wait = max(MIN_BUSY_WAIT_S, float(named[1]))
+    else:
+        wait = BUSY_WAIT_S if status == 429 else FAIL_COOLDOWN_S
+    return min(FAIL_COOLDOWN_S, wait)
+
+
+def _skip_target(target_key, seconds):
+    """Skip a target for a while and return when that ends. The caller holds _lock.
+
+    Calls overlap: a short wait must not end the longer cooldown another call set.
+    """
+    until = max(_target_down_until.get(target_key, 0.0), time.monotonic() + seconds)
+    _target_down_until[target_key] = until
+    return until
+
+
 def _acquire_target(pool_file, targets, downstream, deadline, queue_label, priority=False):
     """First target with a free slot; None once the deadline passes.
 
     A target inside its failure cooldown is skipped. When every target is
     busy or down the caller waits (cancel-aware) — for a down-only pool it
-    wakes no later than the earliest cooldown end. A priority caller gets
+    wakes no later than the earliest cooldown end. When every target is down
+    until the deadline or later, the answer is None at once: waiting cannot
+    help, and the caller can use its own fallback now. A priority caller gets
     first claim on the next freed slot: ordinary callers hold back while
     any priority caller is queued, so queued extraction drains ahead of
     summary work.
@@ -456,6 +548,8 @@ def _acquire_target(pool_file, targets, downstream, deadline, queue_label, prior
             if now >= deadline:
                 return None
             with _lock:
+                if all(_target_down_until.get((pool_file, t["base"]), 0.0) >= deadline for t in targets):
+                    return None
                 hold_back = not priority and _priority_waiters.get(pool_file, 0) > 0
                 # Available targets tried in weighted-random order (weight: more
                 # free capacity on a stronger box pulls proportionally more calls).
@@ -506,30 +600,122 @@ def _acquire_target(pool_file, targets, downstream, deadline, queue_label, prior
 
 
 def load_recall_pool():
-    if not RECALL_POOL_FILE:
-        return None
-    try:
-        with open(RECALL_POOL_FILE) as fh:
-            pool = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    return pool if _pool_file_ok(pool) else None
+    return read_pool_file("RECALL_POOL_FILE", RECALL_POOL_FILE)[0]
 
 
 def load_embed_pool():
-    if not EMBED_POOL_FILE:
-        return None
+    return read_pool_file("EMBED_POOL_FILE", EMBED_POOL_FILE)[0]
+
+
+def _is_whole_number(value):
+    # JSON has one number type, so 768.0 counts. True is an int in Python, and does not.
+    return type(value) is int or (type(value) is float and value.is_integer())
+
+
+def embed_targets(pool):
+    """pool_targets for an embed pool, which also fixes the vector size every answer must have."""
+    dims = pool.get("dimensions")
+    # Text or a fraction never equals a vector's length: every good answer would
+    # look wrong and mark its member down.
+    if dims is not None and not (_is_whole_number(dims) and dims >= 0):
+        return None, "an embed pool's dimensions must be a whole number"
+    return pool_targets(pool, EMBED_MEMBER_SLOTS)
+
+
+def embed_request_problem(payload):
+    """Why no member could answer this request, or None.
+
+    A member whose answer has the wrong shape is marked down. For these requests
+    no answer has the right shape, so sending them on would mark down every member.
+    """
+    inputs = payload.get("input")
+    if not isinstance(inputs, (str, list)) or inputs == []:
+        return "input must be text or a non-empty list"
+    # A list mixing numbers with text could be one input or several, so there is
+    # no row count to check an answer against.
+    if isinstance(inputs, list) and any(isinstance(item, (int, float)) for item in inputs) \
+            and not all(type(item) is int for item in inputs):
+        return "a token list must hold whole numbers only"
+    if payload.get("encoding_format") not in (None, "float", "base64"):
+        return "encoding_format must be float or base64"
+    dims = payload.get("dimensions")
+    if dims is not None and not (_is_whole_number(dims) and dims >= 0):
+        return "dimensions must be a whole number"
+    return None
+
+
+def embed_pieces(inputs, max_tokens):
+    """The batch cut into consecutive parts of at most max_tokens. A longer input goes alone."""
+    pieces, room = [], 0.0
+    for item in inputs:
+        if isinstance(item, str):
+            tokens = len(item) / CHARS_PER_TOKEN
+        else:
+            tokens = len(item) if isinstance(item, list) else 0
+        if not pieces or tokens > room:
+            pieces.append([])
+            room = max_tokens
+        pieces[-1].append(item)
+        room -= tokens
+    return pieces
+
+
+def merge_embed_answers(answers):
+    """One embeddings answer from the checked answers to a batch's consecutive parts."""
+    parsed = [json.loads(data) for data in answers]
+    rows, usage = [], {}
+    for answer in parsed:
+        start = len(rows)
+        for position, row in enumerate(answer["data"]):
+            index = row.get("index")
+            rows.append({**row, "index": start + (index if type(index) is int else position)})
+        counts = answer.get("usage")
+        for name, count in (counts if isinstance(counts, dict) else {}).items():
+            if type(count) is int:
+                usage[name] = usage.get(name, 0) + count
+    return json.dumps({**parsed[0], "data": rows, "usage": usage}).encode()
+
+
+def pool_problems():
+    """Why each pool cannot serve, or None when it can. Same checks a request runs."""
+    problems = {}
+    for field, env_name, path, slots in (
+        ("pool", "POOL_FILE", POOL_FILE, MAX_POOL_INFLIGHT),
+        ("recall_pool", "RECALL_POOL_FILE", RECALL_POOL_FILE, MAX_RECALL_POOL_INFLIGHT),
+        ("embed_pool", "EMBED_POOL_FILE", EMBED_POOL_FILE, EMBED_MEMBER_SLOTS),
+    ):
+        pool, problem = read_pool_file(env_name, path)
+        if pool:
+            _targets, problem = embed_targets(pool) if field == "embed_pool" else pool_targets(pool, slots)
+        problems[field] = problem
+    return problems
+
+
+def warn_unusable_pools():
+    """Say at startup which routes will answer 503, instead of on the first failed call."""
+    routes = {
+        "pool": "chat completions",
+        "recall_pool": "recall-marked chat completions",
+        "embed_pool": "POST /v1/embeddings",
+    }
+    for field, problem in pool_problems().items():
+        if problem:
+            print(f"remnic-llm-proxy: {routes[field]} will answer 503: {problem}", file=sys.stderr, flush=True)
+
+
+def _decode_vector(text):
+    """Numbers in a base64 embedding (little-endian float32), or None when it is not one."""
     try:
-        with open(EMBED_POOL_FILE) as fh:
-            pool = json.load(fh)
-    except (OSError, ValueError):
+        raw = base64.b64decode(text, validate=True)
+        return list(struct.unpack(f"<{len(raw) // 4}f", raw))
+    except (ValueError, struct.error):
         return None
-    return pool if _pool_file_ok(pool) else None
 
 
-def _embed_rows_ok(data, expected_dims, expected_count):
+def _embed_rows_ok(data, expected_dims, expected_count, allow_base64=False):
     """True only for a well-formed embedding batch: an object with a `data`
-    list of exactly one vector per input, each matching the expected dims."""
+    list of exactly one vector per input, each matching the expected dims.
+    A vector may be base64 text only when the caller asked for that."""
     try:
         parsed = json.loads(data)
     except (ValueError, TypeError):
@@ -540,14 +726,17 @@ def _embed_rows_ok(data, expected_dims, expected_count):
     if not isinstance(rows, list) or len(rows) != expected_count:
         return False
     for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("embedding"), list):
+        vector = row.get("embedding") if isinstance(row, dict) else None
+        if allow_base64 and isinstance(vector, str):
+            vector = _decode_vector(vector)
+        if not isinstance(vector, list):
             return False
-        if expected_dims and len(row["embedding"]) != expected_dims:
+        if expected_dims and len(vector) != expected_dims:
             return False
         try:
             components_ok = all(
                 isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-                for v in row["embedding"]
+                for v in vector
             )
         except OverflowError:
             # An oversized JSON int overflows the int->float conversion.
@@ -557,11 +746,15 @@ def _embed_rows_ok(data, expected_dims, expected_count):
     return True
 
 
+def prompt_tokens(payload):
+    """Estimated prompt size, on the high side (CHARS_PER_TOKEN)."""
+    return sum(len(str(m.get("content", ""))) for m in payload.get("messages", [])) / CHARS_PER_TOKEN
+
+
 def request_timeout_s(payload):
     """Upstream time budget: prompt tokens / prefill rate + max_tokens / decode rate, plus margin."""
-    chars = sum(len(str(m.get("content", ""))) for m in payload.get("messages", []))
     max_tokens = payload.get("max_tokens") or payload.get("max_completion_tokens") or DEFAULT_MAX_TOKENS
-    raw = chars / CHARS_PER_TOKEN / PREFILL_TOK_S + max_tokens / DECODE_TOK_S
+    raw = prompt_tokens(payload) / PREFILL_TOK_S + max_tokens / DECODE_TOK_S
     return min(CHAT_TIMEOUT_S, QUEUE_BUDGET_S + raw * TIMEOUT_MARGIN + TIMEOUT_FLOOR_S)
 
 
@@ -570,20 +763,21 @@ def _timed_out(err):
 
 
 def post(base, path, payload, auth, downstream, timeout=CHAT_TIMEOUT_S):
+    """One upstream call: (status, body, the Retry-After header of a refusal or None)."""
     headers = {"Content-Type": "application/json"}
     if auth:
         headers["Authorization"] = auth
     req = urllib.request.Request(base + path, data=json.dumps(payload).encode(), headers=headers, method="POST")
     try:
         with _cancellable_open(req, timeout, downstream) as resp:
-            return resp.status, resp.read()
+            return resp.status, resp.read(), None
     except urllib.error.HTTPError as err:
-        return err.code, getattr(err, "drained_body", b"")
+        return err.code, getattr(err, "drained_body", b""), err.headers.get("Retry-After")
     except CallerDisconnected:
         raise
     except (OSError, http.client.HTTPException) as err:
         status = TIMEOUT_STATUS if _timed_out(err) else 502
-        return status, json.dumps({"error": str(err)}).encode()
+        return status, json.dumps({"error": str(err)}).encode(), None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -613,12 +807,23 @@ class Handler(BaseHTTPRequestHandler):
         busy_error,
         disconnect_label,
         priority=False,
+        pool_problem=None,
     ):
         targets, refuse_reason = pool_targets(pool, default_slots)
         if targets is None:
             with _lock:
                 _health[last_503_field] = time.time()
-            return 503, json.dumps({"error": f"{missing_error} ({refuse_reason})"}).encode()
+            # `pool_problem` is why the file gave no pool; without it the file loaded and its targets were refused.
+            return 503, json.dumps({"error": f"{missing_error} ({pool_problem or refuse_reason})"}).encode()
+        limit = pool.get("max_prompt_tokens")
+        # Not for extraction: Remnic sizes those prompts itself, and it drops
+        # a chunk whose prompt keeps getting a 413.
+        if limit and not priority and (tokens := prompt_tokens(payload)) > limit:
+            with _lock:
+                _health["prompt_too_large_total"] += 1
+            return 413, json.dumps({
+                "error": f"the prompt is too large for this pool: about {tokens:.0f} tokens, limit {limit:.0f}",
+            }).encode()
         deadline = time.monotonic() + CHAT_TIMEOUT_S
         with _lock:
             _health[in_flight_field] += 1
@@ -643,8 +848,9 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         # Cap the attempt by the pool deadline so a late attempt
                         # cannot hold the slot past the aggregate budget.
-                        status, data = post(target["base"], self.path, body, auth, self.connection,
-                                            min(request_timeout_s(payload), max(0.0, deadline - time.monotonic())))
+                        status, data, retry_after = post(
+                            target["base"], self.path, body, auth, self.connection,
+                            min(request_timeout_s(payload), max(0.0, deadline - time.monotonic())))
                         mark_down = status in BUSY_STATUSES
                     finally:
                         with _lock:
@@ -653,7 +859,7 @@ class Handler(BaseHTTPRequestHandler):
                             # Publish the cooldown before the slot is released
                             # so a queued waiter cannot claim a known-bad target.
                             if mark_down:
-                                _target_down_until[target_key] = time.monotonic() + FAIL_COOLDOWN_S
+                                _skip_target(target_key, cooldown_s(status, retry_after, data))
                 finally:
                     sem.release()
                 if not mark_down:
@@ -673,19 +879,23 @@ class Handler(BaseHTTPRequestHandler):
                 _health[in_flight_field] -= 1
 
     def _embed_via_pool(self, payload):
-        """POST /v1/embeddings: one member per request, short-timeout failover.
+        """POST /v1/embeddings: check the request, then send it to the pool.
 
         The whole input batch goes to one member (qmd batches both legs in one
-        call). A member that errors, times out (EMBED_TIMEOUT_S), or returns
-        vectors with the wrong dimension count is cooled down and the call
-        moves to the next member — a wrong-dims answer would corrupt the index.
+        call), unless it is over the pool's max_batch_tokens: then each part
+        goes to one member, in order, inside the same EMBED_DEADLINE_S.
         """
-        pool = load_embed_pool()
-        targets, refuse_reason = pool_targets(pool, EMBED_MEMBER_SLOTS)
+        pool, refuse_reason = read_pool_file("EMBED_POOL_FILE", EMBED_POOL_FILE)
+        targets = None
+        if pool:
+            targets, refuse_reason = embed_targets(pool)
         if targets is None:
             with _lock:
                 _health["embed_last_503_unix"] = time.time()
             return 503, json.dumps({"error": f"embed pool missing or disabled ({refuse_reason})"}).encode()
+        problem = embed_request_problem(payload)
+        if problem:
+            return 400, json.dumps({"error": problem}).encode()
         pool_dims = pool.get("dimensions")
         req_dims = payload.get("dimensions")
         if pool_dims and req_dims and req_dims != pool_dims:
@@ -695,8 +905,30 @@ class Handler(BaseHTTPRequestHandler):
         # A flat list of ints is one token-array input, not a batch.
         is_batch = (isinstance(inputs, list) and bool(inputs)
                     and not all(isinstance(item, int) for item in inputs))
-        expected_count = len(inputs) if is_batch else 1
         deadline = time.monotonic() + EMBED_DEADLINE_S
+        limit = pool.get("max_batch_tokens")
+        pieces = embed_pieces(inputs, limit) if is_batch and limit else [inputs]
+        answers = []
+        for piece in pieces:
+            status, data = self._embed_piece(
+                {**payload, "input": piece}, targets, expected_dims, len(piece) if is_batch else 1, deadline)
+            if status != 200:
+                return status, data
+            answers.append(data)
+        return 200, answers[0] if len(answers) == 1 else merge_embed_answers(answers)
+
+    def _embed_piece(self, payload, targets, expected_dims, expected_count, deadline):
+        """One embeddings call to one member, with short-timeout failover.
+
+        A member that errors, times out (EMBED_TIMEOUT_S), or returns vectors
+        with the wrong dimension count is cooled down and the call moves to
+        the next member — a wrong-dims answer would corrupt the index.
+
+        When the same input runs out of time on every member, the input is too
+        slow, not the members. They go back into rotation and the call ends
+        with a 504, so one large input cannot stop everyone's embeddings.
+        """
+        ran_out = {}  # member -> the cooldown this call set when it ran out of time there
         with _lock:
             _health["embed_in_flight"] += 1
         try:
@@ -719,10 +951,14 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         # Per-attempt timeout is capped by the pool deadline so
                         # a late attempt cannot hold the slot past the budget.
-                        status, data = post(target["base"], self.path, body, auth, self.connection,
-                                            min(EMBED_TIMEOUT_S, max(0.0, deadline - time.monotonic())))
-                        ok200 = status == 200 and _embed_rows_ok(data, expected_dims, expected_count)
-                        mark_down = (status in BUSY_STATUSES or status == TIMEOUT_STATUS
+                        left = max(0.0, deadline - time.monotonic())
+                        status, data, retry_after = post(
+                            target["base"], self.path, body, auth, self.connection, min(EMBED_TIMEOUT_S, left))
+                        ok200 = status == 200 and _embed_rows_ok(
+                            data, expected_dims, expected_count, payload.get("encoding_format") == "base64")
+                        # A timeout the call's own deadline cut short says nothing about the member.
+                        mark_down = (status in BUSY_STATUSES
+                                     or (status == TIMEOUT_STATUS and left >= EMBED_TIMEOUT_S)
                                      or (status == 200 and not ok200))
                     finally:
                         with _lock:
@@ -730,11 +966,20 @@ class Handler(BaseHTTPRequestHandler):
                             # Publish cooldown before the slot is released so a
                             # queued waiter cannot claim a known-bad target.
                             if mark_down:
-                                _target_down_until[target_key] = time.monotonic() + FAIL_COOLDOWN_S
+                                until = _skip_target(target_key, cooldown_s(status, retry_after, data))
+                                if status == TIMEOUT_STATUS:
+                                    ran_out[target_key] = until
+                            too_slow = len(ran_out) == len({t["base"] for t in targets})
+                            if too_slow:
+                                for key, until in ran_out.items():
+                                    if _target_down_until.get(key) == until:
+                                        del _target_down_until[key]
                 finally:
                     sem.release()
                 if ok200:
                     return status, data
+                if too_slow or (status == TIMEOUT_STATUS and not mark_down):
+                    return TIMEOUT_STATUS, json.dumps({"error": "no embed member finished this input in time"}).encode()
                 if not mark_down:
                     return status, data  # client errors (4xx) pass through unretried
                 if time.monotonic() >= deadline:
@@ -749,7 +994,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route_chat(self, payload):
         recall_op = should_use_recall_pool(self.headers)
-        recall_pool = load_recall_pool() if recall_op else None
+        recall_pool, recall_problem = (
+            read_pool_file("RECALL_POOL_FILE", RECALL_POOL_FILE) if recall_op else (None, None)
+        )
         if recall_op and not recall_pool:
             # Fail fast: a recall op on the shared extraction pool re-creates the
             # Spark queue stall this split removes (30–70 s recall waits measured).
@@ -758,7 +1005,7 @@ class Handler(BaseHTTPRequestHandler):
             return 503, json.dumps({
                 "error": (
                     "recall pool missing or disabled; recall ops must not use "
-                    "the trained extraction pool (no fallback)"
+                    f"the trained extraction pool (no fallback): {recall_problem}"
                 ),
             }).encode()
         if recall_pool:
@@ -777,9 +1024,11 @@ class Handler(BaseHTTPRequestHandler):
                 busy_error="recall pool busy beyond deadline; no fallback",
                 disconnect_label="downstream caller disconnected while waiting for recall pool",
             )
+        pool, pool_problem = read_pool_file("POOL_FILE", POOL_FILE)
         return self._chat_via_pool(
             payload,
-            load_pool(),
+            pool,
+            pool_problem=pool_problem,
             pool_file=POOL_FILE,
             default_slots=MAX_POOL_INFLIGHT,
             in_flight_field="extraction_in_flight",
@@ -801,10 +1050,13 @@ class Handler(BaseHTTPRequestHandler):
             # Match pool endpoints on the parsed path: a query string or an
             # empty/invalid body must not fall through to the MiniMax
             # passthrough, which would forward the caller's Authorization.
-            route_path = urllib.parse.urlparse(self.path).path
+            # The same goes for a trailing slash, which is dropped here.
+            url = urllib.parse.urlparse(self.path)
+            route_path = url.path.rstrip("/")
             chat_op = method == "POST" and route_path.endswith("/chat/completions")
             embed_op = method == "POST" and route_path.endswith("/embeddings")
             if chat_op or embed_op:
+                self.path = url._replace(path=route_path).geturl()
                 try:
                     payload = json.loads(body) if body else None
                 except ValueError:
@@ -815,6 +1067,10 @@ class Handler(BaseHTTPRequestHandler):
                     status, data = self._route_chat(payload)
                 else:
                     status, data = self._embed_via_pool(payload)
+            elif method == "POST":
+                # Only GETs may leave: a pool path spelled another way (/v1/Embeddings,
+                # an encoded slash) would send the caller's text and key to the cloud.
+                status, data = 404, json.dumps({"error": "unknown route; POST is served for pool endpoints only"}).encode()
             else:
                 status, data = self._passthrough(method, body)
         except CallerDisconnected:
@@ -842,6 +1098,7 @@ class Handler(BaseHTTPRequestHandler):
                     "pool": pool_health_public(load_pool(), POOL_FILE),
                     "recall_pool": pool_health_public(load_recall_pool(), RECALL_POOL_FILE),
                     "embed_pool": pool_health_public(load_embed_pool(), EMBED_POOL_FILE),
+                    "pool_problems": pool_problems(),
                 }
             return self._send(200, json.dumps(snapshot).encode())
         self._forward("GET")
@@ -854,4 +1111,5 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    warn_unusable_pools()
     ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 4399), Handler).serve_forever()

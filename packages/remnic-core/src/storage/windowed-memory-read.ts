@@ -1,6 +1,7 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { throwIfAborted } from "../abort-error.js";
+import { newestMemories } from "../corpus-scan.js";
 import { readMaybeEncryptedFile } from "../secure-store/secure-fs.js";
 import { getCachedMemories } from "../memory-cache.js";
 import { readRawMemoryDocument } from "./memory-frontmatter-metadata.js";
@@ -11,6 +12,8 @@ export interface WindowedMemoryReadOptions {
   maxMemories?: number;
   batchSize?: number;
   updatedAfter?: Date;
+  /** Take a file that has not changed from the hot-memories cache instead of reading it. */
+  reuseUnchanged?: boolean;
   /** Require candidate paths so malformed files can be reported by governance. */
   includeMalformedPaths?: boolean;
   /**
@@ -99,22 +102,11 @@ async function readWindowTimestamp(memory: MemoryFile): Promise<number | null> {
   }
 }
 
+/** Cached memories in the order in which a read from disk returns them. */
 function orderWindowMemories(memories: MemoryFile[], baseDir: string): MemoryFile[] {
-  const correctionsRoot = path.join(baseDir, "corrections");
-  const corrections = memories
-    .filter((memory) => memory.path === correctionsRoot || memory.path.startsWith(`${correctionsRoot}${path.sep}`))
-    .sort((left, right) => right.path.localeCompare(left.path));
-  const facts = memories
-    .filter((memory) => memory.path !== correctionsRoot && !memory.path.startsWith(`${correctionsRoot}${path.sep}`))
-    .sort((left, right) => right.path.localeCompare(left.path));
-  const ordered: MemoryFile[] = [];
-  for (let index = 0; index < Math.max(corrections.length, facts.length); index += 1) {
-    const correction = corrections[index];
-    if (correction) ordered.push(correction);
-    const fact = facts[index];
-    if (fact) ordered.push(fact);
-  }
-  return ordered;
+  const byPath = new Map(memories.map((memory) => [memory.path, memory]));
+  return orderWindowPaths([...byPath.keys()], path.join(baseDir, "corrections"))
+    .flatMap((filePath) => byPath.get(filePath) ?? []);
 }
 
 // ---------------------------------------------------------------------------
@@ -192,21 +184,29 @@ export async function filterWindowPathsByUpdatedAfter(
   return results.filter((filePath): filePath is string => filePath !== null);
 }
 
-/** Interleave corrections-sorted and fact paths newest-first, corrections winning ties (window scan order). */
-export function orderWindowPaths(filePaths: string[], correctionsDir: string): string[] {
-  const correctionPaths: string[] = [];
-  const factPaths: string[] = [];
+/**
+ * Newest memories first, with corrections and other memories taking turns, corrections first. With `limit`,
+ * only the first `limit` entries are certain to be present; they match the full order.
+ */
+export function orderWindowPaths(
+  filePaths: string[],
+  correctionsDir: string,
+  limit = Number.POSITIVE_INFINITY,
+): string[] {
+  const corrections: string[] = [];
+  const facts: string[] = [];
 
   for (const filePath of filePaths) {
     if (filePath === correctionsDir || filePath.startsWith(`${correctionsDir}${path.sep}`)) {
-      correctionPaths.push(filePath);
+      corrections.push(filePath);
     } else {
-      factPaths.push(filePath);
+      facts.push(filePath);
     }
   }
 
-  correctionPaths.sort((left, right) => right.localeCompare(left));
-  factPaths.sort((left, right) => right.localeCompare(left));
+  const storeDir = path.dirname(correctionsDir);
+  const correctionPaths = newestMemories(corrections, storeDir, limit);
+  const factPaths = newestMemories(facts, storeDir, limit);
 
   if (correctionPaths.length === 0) return factPaths;
   if (factPaths.length === 0) return correctionPaths;

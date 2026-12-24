@@ -1055,6 +1055,7 @@ export class ExtractionEngine {
   private finalizeExtractionResult(
     result: ExtractionResult,
     turns: ReadonlyArray<{
+      role?: BufferTurn["role"];
       content: string;
       sessionKey?: string;
       logicalSessionKey?: string;

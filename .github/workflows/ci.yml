@@ -208,21 +208,16 @@ jobs:
       - name: Navigation link vocabularies agree
         run: node scripts/check-nav-link-vocabularies.mjs
 
-  # The root/misc suite runs on a hosted runner. Package tests use two
-  # deterministic file shards on the self-hosted pool when it is safe.
-  # selectTestShard is an exact partition (enforced by test), so the package
-  # pair's union is exactly its unsharded suite.
+  # Package tests use two deterministic file shards. selectTestShard is an
+  # exact partition (enforced by test), so the package pair's union is exactly
+  # its unsharded suite.
   #
-  # Runner selection (public repo, self-hosted safety): the `remnic` pool only
-  # serves package tests on pushes to main and manual runs from main. Every pull
-  # request runs on GitHub-hosted runners. Pool down? Temporarily replace the
-  # expression with 'ubuntu-latest'.
+  # Every shard runs on a GitHub-hosted runner. The self-hosted `remnic` pool
+  # ran the same tests 3 to 17 times slower and never finished in the limit.
   tests:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    # Root and pull request jobs stay hosted. Trusted main runs may use the
-    # self-hosted pool for package tests.
-    runs-on: ${{ (matrix.shard != 'root' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') && 'remnic' || 'ubuntu-latest' }}
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -473,9 +468,7 @@ jobs:
   # unmetered for public repositories, while "larger runner" labels are BILLED
   # even on public repos. Never swap this label for a larger runner.
   #
-  # A separate job, not a `tests` matrix row: that job's runs-on expression
-  # selects the self-hosted Linux pool on trusted main pushes, and entangling
-  # Windows with it would break that selection.
+  # A separate job, not a `tests` matrix row, because those rows run on Linux.
   #
   # Deliberately NOT in the `quality` aggregator's `needs`: this job stays
   # non-required until a green streak is observed (issue #3034 decision 3).

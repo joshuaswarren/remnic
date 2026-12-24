@@ -16,6 +16,7 @@ import type {
   MemoryProjectionCurrentState,
   MemoryStatus,
 } from "../types.js";
+import { toProjectedConfidence } from "./projection-confidence.js";
 import {
   inferMemoryStatus,
   MEMORY_LIFECYCLE_EVENT_SORT_ORDER,
@@ -192,6 +193,7 @@ function inferProjectedStatus(pathRel: string, memory: MemoryFile): MemoryStatus
   return inferMemoryStatus(memory.frontmatter, pathRel);
 }
 
+
 function toCurrentStateRow(memoryDir: string, memory: MemoryFile): MemoryProjectionCurrentState {
   const pathRel = toMemoryPathRel(memoryDir, memory.path);
   return {
@@ -207,8 +209,7 @@ function toCurrentStateRow(memoryDir: string, memory: MemoryFile): MemoryProject
     supersededAt: memory.frontmatter.supersededAt,
     entityRef: memory.frontmatter.entityRef,
     source: memory.frontmatter.source,
-    confidence: memory.frontmatter.confidence,
-    confidenceTier: memory.frontmatter.confidenceTier,
+    ...toProjectedConfidence(memory),
     memoryKind: memory.frontmatter.memoryKind,
     accessCount: memory.frontmatter.accessCount,
     lastAccessed: memory.frontmatter.lastAccessed,

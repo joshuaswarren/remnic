@@ -41,6 +41,7 @@ import { withoutUntrustedSourceQuarantineTag } from "./security/untrusted-source
 import { UNATTRIBUTED_ACCESS_WRITE_ORIGIN } from "./shared-context/envelope-io.js";
 import { isSharedContextWriteInputError } from "./shared-context/write-output-controls.js";
 import { daySummaryAutoOptions, type LocationContextRequestOptions } from "./location/tagging.js";
+import { asRunningRecall } from "./recall-priority.js";
 import { resolveClientDeadlineAtMs } from "./recall-qos.js";
 export type { EngramAccessHealthResponse, EngramAccessQmdCollectionState, EngramAccessQmdHealthResponse };
 import { AccessAuditAdapter, type AccessAuditConfig, type AccessAuditResult } from "./access-audit.js";
@@ -2598,14 +2599,14 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     // Single-flight gate resolved through the shared access-setup capability
     // projection so the config flag is read only in capabilities.ts (#1523).
     const singleFlight = resolveAccessSetupCapabilities(this.orchestrator.config).recallSingleFlight;
-    return coordinateRecall(
+    return asRunningRecall(() => coordinateRecall(
       this as unknown as RecallCoordinatorHost,
       request,
       normalizedRequest,
       requestFingerprint,
       principalKey,
       singleFlight
-    );
+    ));
   }
 
   private async executeRecall(request: EngramAccessRecallRequest): Promise<RecallExecResult> {
