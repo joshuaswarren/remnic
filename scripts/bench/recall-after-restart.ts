@@ -3,7 +3,7 @@
  *
  * Run from the repo root:
  *   npm run bench:recall-after-restart -- [--scale smoke|standard|deployment] [--restarts N] \
- *     [--recalls N] [--load none|writes|foreign_writer]... [--budget-ms N] [--json FILE]
+ *     [--recalls N] [--load no_index|none|writes|foreign_writer]... [--budget-ms N] [--json FILE]
  *
  * Every restart is a new process of the standalone server, bundled as plain
  * JavaScript, on one prepared store. The first recall is sent as soon as the
@@ -12,6 +12,10 @@
  * for the wait.
  *
  * Loads:
+ * - `no_index`: only the server's own start-up work, on a store that has lost its
+ *   projection before each restart. Until the server has rebuilt it, recall reads the
+ *   newest memories one by one. That takes many short turns, so background work that
+ *   merely pauses often can starve it.
  * - `none`: only the server's own start-up work.
  * - `writes`: a client stores memories through the same server.
  * - `foreign_writer`: a second process writes memories and rules to the store,
@@ -27,7 +31,8 @@
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, rmSync } from "node:fs";
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -40,6 +45,7 @@ import { build } from "esbuild";
 import { z } from "zod";
 
 import { parseConfig } from "../../packages/remnic-core/src/config.js";
+import { getMemoryProjectionPath } from "../../packages/remnic-core/src/memory-projection-store.js";
 import { Orchestrator } from "../../packages/remnic-core/src/orchestrator.js";
 import { percentile } from "../../packages/remnic-core/src/testing/recall-stress-probes.js";
 import {
@@ -49,6 +55,7 @@ import {
   recallQuery,
   type SubjectMemory,
 } from "../../packages/remnic-core/src/testing/recall-stress-fixture.js";
+import { composeMemoryEnvelope } from "../../packages/remnic-core/src/write-envelope.js";
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const TOKEN = "recall-after-restart";
@@ -59,13 +66,16 @@ const FOREIGN_RULE_EVERY = 5;
 const LISTEN_TIMEOUT_MS = 180_000;
 const STOP_TIMEOUT_MS = 15_000;
 
+/** Memories written last, for recalls that see only the newest ones. Recall looks at 48. */
+const FRESH_MEMORIES = 30;
+
 const SCALES = {
   smoke: { corpusSize: 300, ruleCount: 20, restarts: 1, recalls: 4 },
   standard: { corpusSize: 20_000, ruleCount: 200, restarts: 10, recalls: 20 },
   deployment: { corpusSize: 150_000, ruleCount: 400, restarts: 10, recalls: 20 },
 } as const;
 
-export const LOADS = ["none", "writes", "foreign_writer"] as const;
+export const LOADS = ["no_index", "none", "writes", "foreign_writer"] as const;
 export type Load = (typeof LOADS)[number];
 
 export interface RestartSample {
@@ -74,6 +84,8 @@ export interface RestartSample {
   hostWaitMs: number | null;
   /** True when the answer holds the memory that was asked for. */
   answered: boolean;
+  /** True when the server found the memories through the projection's text index; null when the recall threw and nothing is known. */
+  indexed: boolean | null;
   /** For a wrong answer: what came back instead. */
   problem?: string;
 }
@@ -108,6 +120,12 @@ export interface LoadReport {
   listenP50Ms: number;
 }
 
+/** Whether a restart met what its load promises: something was written, or a recall had no index. */
+function hadItsLoad({ load, writes, first, following }: Restart): boolean {
+  if (load === "no_index") return [first, ...following].some((sample) => sample.indexed === false);
+  return load === "none" || writes > 0;
+}
+
 function phase(samples: readonly RestartSample[]): PhaseReport {
   const ms = samples.map((sample) => sample.ms);
   const at = (rank: number) => Math.round(percentile(ms, rank));
@@ -128,7 +146,10 @@ function decidingP95(report: PhaseReport): number {
   return report.adjustedP95 ?? report.p95;
 }
 
-/** One report per load. A wrong answer outranks a slow one: it may be fast because it is wrong. */
+/**
+ * One report per load. A wrong answer outranks a slow one: it may be fast because it is wrong. A load that
+ * was not there in one of its restarts is a failure too: those times say nothing about recall under it.
+ */
 export function summarize(restarts: readonly Restart[], budgetMs: number): LoadReport[] {
   return LOADS.flatMap((load) => {
     const runs = restarts.filter((restart) => restart.load === load);
@@ -136,9 +157,10 @@ export function summarize(restarts: readonly Restart[], budgetMs: number): LoadR
     const first = phase(runs.map((run) => run.first));
     const following = phase(runs.flatMap((run) => run.following));
     const slow = decidingP95(first) >= budgetMs || (following.samples > 0 && decidingP95(following) >= budgetMs);
+    const idle = runs.some((run) => !hadItsLoad(run));
     return [{
       load,
-      verdict: first.wrong + following.wrong > 0 ? "BAD" : slow ? "OVER" : "ok",
+      verdict: idle || first.wrong + following.wrong > 0 ? "BAD" : slow ? "OVER" : "ok",
       first,
       following,
       writes: runs.reduce((sum, run) => sum + run.writes, 0),
@@ -150,7 +172,7 @@ export function summarize(restarts: readonly Restart[], budgetMs: number): LoadR
 /** The parts of a server response the benchmark reads. A body that is not a recall answer holds no memories. */
 export const AnswerSchema = z.object({
   memoryIds: z.array(z.string()).catch([]),
-  sourcesUsed: z.unknown(),
+  sourcesUsed: z.array(z.string()).catch([]),
   timings: z.unknown(),
   error: z.unknown(),
 }).partial({ sourcesUsed: true, timings: true, error: true }).catch({ memoryIds: [] });
@@ -174,10 +196,15 @@ export function runQueueMsOf(schedstat: string): number | null {
   return fields ? Number(fields[1]) / 1e6 : null;
 }
 
+/** The pid-named directory the server bundle is built into; removed on every exit path. */
+function bundleDir(): string {
+  return path.join(REPO, "node_modules", ".cache", "recall-after-restart", String(process.pid));
+}
+
 /** The standalone server as plain JavaScript, so a restart does not time a TypeScript loader. */
 async function bundleServer(): Promise<string> {
   // Inside the repo, so that the native modules left out of the bundle resolve.
-  const dir = path.join(REPO, "node_modules", ".cache", "recall-after-restart", String(process.pid));
+  const dir = bundleDir();
   await mkdir(dir, { recursive: true });
   const outfile = path.join(dir, "server.mjs");
   await build({
@@ -216,6 +243,9 @@ async function freePort(): Promise<number> {
   return port;
 }
 
+/** The server process that runs now, for a run that is interrupted. */
+let runningServer: ChildProcess | undefined;
+
 class Server {
   private constructor(
     private readonly child: ChildProcess,
@@ -252,6 +282,7 @@ class Server {
       env: { PATH, HOME: home, REMNIC_RECALL_QMD_MS, REMNIC_RECALL_LOCAL_READ_MS },
       stdio: ["ignore", "pipe", "pipe"],
     });
+    runningServer = child;
     let log = "";
     for (const stream of [child.stdout, child.stderr]) {
       stream?.on("data", (chunk: Buffer) => {
@@ -312,6 +343,9 @@ export interface RestartBenchOptions {
 export async function runRecallAfterRestart(options: RestartBenchOptions): Promise<Restart[]> {
   const { corpusSize, ruleCount, restarts, recalls, loads, onProgress = () => undefined } = options;
   // Each recall asks for a memory of its own. One restart per load is not counted.
+  if (loads.includes("no_index") && recalls + 1 > FRESH_MEMORIES) {
+    throw new Error(`no_index can ask for ${FRESH_MEMORIES} memories in one restart, not for ${recalls + 1}`);
+  }
   const mostRecalls = loads.length * (restarts + 1) * (recalls + 1);
   if (corpusSize < mostRecalls) throw new Error(`a store of ${corpusSize} memories is too small for ${mostRecalls} recalls`);
 
@@ -321,10 +355,26 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
   let entry: string | undefined;
   let foreign: ForeignProcess | undefined;
   let foreignWrites = 0;
+  const interrupted = (): void => {
+    runningServer?.kill("SIGKILL");
+    foreign?.dispose();
+    // The bundle dir exists from the start of bundleServer, before entry is set, and a removal can
+    // race a writer and throw ENOTEMPTY — the exit must still run.
+    for (const gone of [bundleDir(), dir]) {
+      try {
+        rmSync(gone, { recursive: true, force: true });
+      } catch (error) {
+        console.error(`could not remove ${gone}: ${error}`);
+      }
+    }
+    process.exit(130);
+  };
+  process.once("SIGINT", interrupted);
+  process.once("SIGTERM", interrupted);
   try {
     await mkdir(home, { recursive: true });
     entry = await bundleServer();
-    const subjects = await seedStore(memoryDir, corpusSize, ruleCount);
+    const { subjects, fresh } = await seedStore(memoryDir, corpusSize, ruleCount);
     onProgress(`store of ${corpusSize} memories and ${ruleCount} rules is ready`);
     foreign = await ForeignProcess.start((event) => {
       if (event.failed === undefined) foreignWrites += 1;
@@ -334,9 +384,11 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
 
     let cursor = 0;
     let written = 0;
-    const recall = async (server: Server, scheduledAt: number): Promise<RestartSample> => {
+    /** `asked` counts the recalls of one restart. A new process remembers none of them, so `no_index` can ask again. */
+    const recall = async (server: Server, load: Load, asked: number, scheduledAt: number): Promise<RestartSample> => {
       const subject = cursor;
       cursor += 1;
+      const wanted = load === "no_index" ? fresh[asked] : { query: recallQuery(subject), id: subjects[subject]?.id };
       const waitedBefore = await server.runQueueMs();
       const timed = async () => {
         const ms = performance.now() - scheduledAt;
@@ -344,12 +396,12 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
         return { ms, hostWaitMs: waited === null || waitedBefore === null ? null : waited - waitedBefore };
       };
       try {
-        const { ok, status, answer } = await server.post("/recall", { query: recallQuery(subject), sessionKey: `restart-${subject}` });
-        const time = await timed();
-        if (ok && answer.memoryIds.includes(subjects[subject]?.id ?? "")) return { ...time, answered: true };
+        const { ok, status, answer } = await server.post("/recall", { query: wanted?.query ?? "", sessionKey: `restart-${subject}` });
+        const time = { ...(await timed()), indexed: ok ? (answer.sourcesUsed?.includes("local_fts5") ?? false) : null };
+        if (ok && answer.memoryIds.includes(wanted?.id ?? "")) return { ...time, answered: true };
         return { ...time, answered: false, problem: describeAnswer(status, answer) };
       } catch (error) {
-        return { ...(await timed()), answered: false, problem: String(error) };
+        return { ...(await timed()), indexed: null, answered: false, problem: String(error) };
       }
     };
 
@@ -358,6 +410,8 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
       if (load === "foreign_writer") {
         second.command({ type: "start", actor: "store_writer", memoryDir, intervalMs: WRITE_PAUSE_MS, ruleEvery: FOREIGN_RULE_EVERY });
       }
+      // The server rebuilds the index in the background, so it is there again after each restart.
+      if (load === "no_index") await removeIndex(memoryDir);
       const server = await Server.start(serverEntry, memoryDir, home);
       try {
         let writing = load === "writes";
@@ -374,12 +428,12 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
         })();
         const foreignBefore = foreignWrites;
         const listeningAt = performance.now();
-        const first = recall(server, listeningAt);
+        const first = recall(server, load, 0, listeningAt);
         const following: Array<Promise<RestartSample>> = [];
         for (let index = 1; index <= recalls; index += 1) {
           const scheduledAt = listeningAt + index * RECALL_INTERVAL_MS;
           await sleep(Math.max(0, scheduledAt - performance.now()));
-          following.push(recall(server, scheduledAt));
+          following.push(recall(server, load, index, scheduledAt));
         }
         const result = { first: await first, following: await Promise.all(following) };
         writing = false;
@@ -391,30 +445,70 @@ export async function runRecallAfterRestart(options: RestartBenchOptions): Promi
       }
     };
 
-    // The first start on a new store also builds indexes that later starts find saved.
-    for (const load of loads) await restartOnce(load);
     const results: Restart[] = [];
+    const measure = async (load: Load): Promise<void> => {
+      const result = await restartOnce(load);
+      results.push(result);
+      onProgress(
+        `${load}: listening after ${Math.round(result.listenMs)}ms, first recall ${Math.round(result.first.ms)}ms` +
+          `${result.first.answered ? "" : " WITHOUT the memory"}`,
+      );
+    };
+
+    // Before the loads that write: their memories would push the fresh ones out of recall's sight.
+    if (loads.includes("no_index")) {
+      const restoreIndex = await putIndexAside(memoryDir, dir);
+      await restartOnce("no_index");
+      for (let round = 0; round < restarts; round += 1) await measure("no_index");
+      await restoreIndex();
+    }
+    const indexed = loads.filter((load) => load !== "no_index");
+    // The first start on a new store also builds indexes that later starts find saved.
+    for (const load of indexed) await restartOnce(load);
     for (let round = 0; round < restarts; round += 1) {
-      for (let index = 0; index < loads.length; index += 1) {
-        const load = loads[(round + index) % loads.length];
-        if (load === undefined) continue;
-        const result = await restartOnce(load);
-        results.push(result);
-        onProgress(
-          `${load}: listening after ${Math.round(result.listenMs)}ms, first recall ${Math.round(result.first.ms)}ms` +
-            `${result.first.answered ? "" : " WITHOUT the memory"}`,
-        );
+      for (let index = 0; index < indexed.length; index += 1) {
+        const load = indexed[(round + index) % indexed.length];
+        if (load !== undefined) await measure(load);
       }
     }
     return results;
   } finally {
+    process.off("SIGINT", interrupted);
+    process.off("SIGTERM", interrupted);
     foreign?.dispose();
-    if (entry !== undefined) await rm(path.dirname(entry), { recursive: true, force: true });
+    // bundleDir() exists before entry is assigned, so a build that fails leaves it behind either way.
+    await rm(bundleDir(), { recursive: true, force: true });
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
-async function seedStore(memoryDir: string, corpusSize: number, ruleCount: number): Promise<SubjectMemory[]> {
+const INDEX_FILES = ["", "-wal", "-shm", "-journal"];
+
+async function removeIndex(memoryDir: string): Promise<void> {
+  for (const suffix of INDEX_FILES) await rm(getMemoryProjectionPath(memoryDir) + suffix, { force: true });
+}
+
+/** Move the projection out of the store. Returns the way back, which drops one that was built meanwhile. */
+async function putIndexAside(memoryDir: string, dir: string): Promise<() => Promise<void>> {
+  const live = getMemoryProjectionPath(memoryDir);
+  const aside = path.join(dir, "projection-aside");
+  for (const suffix of INDEX_FILES) if (existsSync(live + suffix)) await rename(live + suffix, aside + suffix);
+  return async () => {
+    await removeIndex(memoryDir);
+    for (const suffix of INDEX_FILES) if (existsSync(aside + suffix)) await rename(aside + suffix, live + suffix);
+  };
+}
+
+interface AskedMemory {
+  query: string;
+  id: string;
+}
+
+async function seedStore(
+  memoryDir: string,
+  corpusSize: number,
+  ruleCount: number,
+): Promise<{ subjects: SubjectMemory[]; fresh: AskedMemory[] }> {
   const orchestrator = new Orchestrator(parseConfig({
     openaiApiKey: false,
     memoryDir,
@@ -426,7 +520,19 @@ async function seedStore(memoryDir: string, corpusSize: number, ruleCount: numbe
   }));
   try {
     await orchestrator.initialize();
-    return (await buildStressStore(orchestrator, memoryDir, corpusSize, ruleCount)).subjects;
+    const { subjects } = await buildStressStore(orchestrator, memoryDir, corpusSize, ruleCount);
+    const fresh: AskedMemory[] = [];
+    for (let index = 0; index < FRESH_MEMORIES; index += 1) {
+      const query = `Fresh${index} arrival bulletin`;
+      const { id } = await orchestrator.storage.writeSealedMemory(
+        composeMemoryEnvelope(
+          { category: "fact", content: `${query}: dock ${index * 7 + 3} opens for berth ${index * 13 + 5}.` },
+          { source: "recall-after-restart" },
+        ),
+      );
+      fresh.push({ query, id });
+    }
+    return { subjects, fresh };
   } finally {
     await orchestrator.destroy();
   }
@@ -490,6 +596,11 @@ async function main(): Promise<void> {
       "wrong = failed, or answered without the memory that was asked for",
   );
   for (const load of loads) {
+    const idle = restarts.filter((restart) => restart.load === load && !hadItsLoad(restart)).length;
+    if (idle > 0) {
+      const missing = load === "no_index" ? "every recall had an index" : "nothing was written";
+      console.log(`no load, ${load}: ${missing} in ${idle} restart(s)`);
+    }
     const wrong = restarts
       .filter((restart) => restart.load === load)
       .flatMap((restart) => [restart.first, ...restart.following])

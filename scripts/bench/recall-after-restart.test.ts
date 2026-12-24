@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { AnswerSchema, LOADS, type Restart, type RestartSample, runQueueMsOf, summarize } from "./recall-after-restart.js";
 
-const good = (ms: number, hostWaitMs: number | null = null): RestartSample => ({ ms, hostWaitMs, answered: true });
+const good = (ms: number, hostWaitMs: number | null = null): RestartSample => ({ ms, hostWaitMs, answered: true, indexed: true });
 const restart = (first: RestartSample, following: RestartSample[] = [good(50)]): Restart => ({
   load: "none",
   listenMs: 1_000,
@@ -23,6 +23,19 @@ test("a fast answer without the asked memory is a failure, not a good time", () 
   assert.equal(empty?.first.wrong, 1);
   assert.equal(summarize([restart(good(50), [good(50), { ...good(5), answered: false }])], 200)[0]?.verdict, "BAD");
   assert.equal(summarize([restart({ ...good(900), answered: false })], 200)[0]?.verdict, "BAD", "wrong outranks slow");
+});
+
+test("a load that was not there is a failure, in any one of its restarts", () => {
+  const under = (writes: number): Restart => ({ ...restart(good(50)), load: "writes", writes });
+  assert.equal(summarize([under(3), under(5)], 200)[0]?.verdict, "ok");
+  assert.equal(summarize([under(3), under(0)], 200)[0]?.verdict, "BAD");
+  assert.equal(summarize([restart(good(50))], 200)[0]?.verdict, "ok", "no load at all needs no writes");
+  const lookup = (indexed: boolean | null): RestartSample => ({ ...good(50), indexed });
+  const without = (...samples: RestartSample[]): Restart => ({ ...restart(lookup(true), samples), load: "no_index" });
+  assert.equal(summarize([without(lookup(false)), without(lookup(true), lookup(false))], 200)[0]?.verdict, "ok");
+  assert.equal(summarize([without(lookup(false)), without(lookup(true))], 200)[0]?.verdict, "BAD", "an index all the time");
+  assert.equal(summarize([without(lookup(null))], 200)[0]?.verdict, "BAD", "unknown is not a confirmed unindexed recall");
+  assert.equal(summarize([without(lookup(null), lookup(false))], 200)[0]?.verdict, "ok", "a confirmed unindexed recall counts even when others are unknown");
 });
 
 test("the budget applies to the first recall and to the following ones, and is exclusive", () => {
@@ -66,7 +79,8 @@ test("real server restarts answer every recall under each load", async () => {
       // By default the server answers without a memory after 650 ms, which a busy host can need.
       env: { ...process.env, REMNIC_RECALL_QMD_MS: "30000", REMNIC_RECALL_LOCAL_READ_MS: "30000" },
     });
-    assert.equal(child.status, 0, child.stderr || child.stdout);
+    // Progress goes to stderr. What a wrong answer was goes to stdout.
+    assert.equal(child.status, 0, `${child.stderr}\n${child.stdout}`);
     const { report } = JSON.parse(await readFile(json, "utf8"));
     assert.deepEqual(report.map((row: { load: string }) => row.load), [...LOADS]);
     for (const row of report) {
@@ -74,7 +88,7 @@ test("real server restarts answer every recall under each load", async () => {
       assert.equal(row.following.samples, 4);
       assert.equal(row.first.wrong + row.following.wrong, 0);
       if (process.platform === "linux") assert.notEqual(row.first.adjustedP95, null, "the wait for a core was not measured");
-      if (row.load !== "none") assert.ok(row.writes > 0, `${row.load} wrote nothing`);
+      if (row.load === "writes" || row.load === "foreign_writer") assert.ok(row.writes > 0, `${row.load} wrote nothing`);
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
