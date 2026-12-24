@@ -8,6 +8,7 @@ import type { StorageManager } from "../storage.js";
 import { listReliablePairs } from "./reliable-pairs.js";
 
 function storage(overrides: Partial<StorageManager> = {}): StorageManager {
+  // SAFETY: the tests only call the memory-read paths stubbed above.
   return {
     dir: mkdtempSync(join(tmpdir(), "reliable-pairs-")),
     getMemoryCorpusVersion: () => "v1",

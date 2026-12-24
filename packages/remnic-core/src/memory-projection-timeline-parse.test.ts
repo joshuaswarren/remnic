@@ -7,21 +7,24 @@ import { test } from "node:test";
 import { formatProjectionAge, readProjectionRebuiltAt } from "./maintenance/projection-support.js";
 import { parseTimelineRows } from "./memory-projection-store.js";
 
-function row(over: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    event_id: "evt-1",
-    memory_id: "m-1",
-    event_type: "created",
-    timestamp: "2026-12-24T00:00:00Z",
-    actor: "ingest",
-    reason_code: "ingested",
-    rule_version: "1",
-    related_memory_ids_json: '["m-2","m-3"]',
-    before_json: '{"status":"active"}',
-    after_json: '{"status":"archived"}',
-    correlation_id: "corr-9",
-    ...over,
-  };
+const BASE_ROW = {
+  event_id: "evt-1",
+  memory_id: "m-1",
+  event_type: "created",
+  timestamp: "2026-12-24T00:00:00Z",
+  actor: "ingest",
+  reason_code: "ingested",
+  rule_version: "1",
+  related_memory_ids_json: '["m-2","m-3"]',
+  before_json: '{"status":"active"}',
+  after_json: '{"status":"archived"}',
+  correlation_id: "corr-9",
+};
+
+type RowField = string | number | boolean | null | undefined;
+
+function row(over: Partial<{ [K in keyof typeof BASE_ROW]: RowField }> = {}) {
+  return { ...BASE_ROW, ...over };
 }
 
 test("a timeline row parses into an event with its json columns decoded", () => {
