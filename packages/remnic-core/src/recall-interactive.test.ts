@@ -107,6 +107,29 @@ test("HTTP recall can serve a cached hybrid hit with no lexical overlap when QMD
   assert.ok(stale.elapsed < 1000, `cached hybrid fallback took ${stale.elapsed} ms`);
 });
 
+test("interactive recall does not admit stale hybrid rows after the retrieval ceiling", async (t) => {
+  const { id, orchestrator } = await fixture(t);
+  orchestrator.config.qmdSearchStrategy = "lex-vec";
+  orchestrator.config.qmdRecallCacheTtlMs = 0;
+  const memory = await orchestrator.storage.getMemoryById(id);
+  assert.ok(memory);
+  const query = "deployment socket";
+  const options = { interactiveRecall: true, mode: "full" as const, topK: 1, ensureMinimumRetrieval: true };
+  orchestrator.qmd.search = async () => [{ path: memory.path, docid: id, score: 1, snippet: memory.content }];
+  assert.match(await orchestrator.recall(query, "stale-ceiling", options), /8312/);
+
+  const realNow = Date.now;
+  let elapsedOffset = 1;
+  t.mock.method(Date, "now", () => realNow() + elapsedOffset);
+  orchestrator.qmd.search = async () => {
+    // The cache lookup happens first, so it can see the stale entry. Model
+    // QMD returning with the retrieval window already exhausted.
+    elapsedOffset = 10_000;
+    return [];
+  };
+  assert.doesNotMatch(await orchestrator.recall(query, "stale-ceiling", options), /8312/);
+});
+
 test("a stale hybrid entry cannot hide a current local match when QMD stalls", async (t) => {
   const { id, orchestrator, recall } = await fixture(t);
   orchestrator.config.qmdRecallCacheTtlMs = 0;

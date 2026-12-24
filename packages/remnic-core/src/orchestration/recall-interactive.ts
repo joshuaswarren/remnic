@@ -342,12 +342,21 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   // Partial hot-QMD results beat a stale snapshot and beat nothing.
   if (partialAdmitted.length) return { rows: partialAdmitted, source: "hot_qmd" };
   if (!cached) return current;
-  // `local` may already be disposed or past its deadline — stale-cache
-  // admission runs on the request signal (a bounded fresh handle when the
-  // caller gave none), not the spent local handle.
-  const admitted = await admitInteractiveRows(deps, plan, cached.value,
-    options.abortSignal ?? AbortSignal.timeout(LOCAL_READ_MS));
-  return { rows: admitted, source: "qmd_cache" };
+  // Stale hits still need admission from storage; they do not start a new
+  // retrieval window after the live searches have spent it.
+  const remainingMs = resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs);
+  if (remainingMs <= 0) return current;
+  const stale = createEnrichmentAbortHandle(options.abortSignal, Math.min(LOCAL_READ_MS, remainingMs));
+  try {
+    const admitted = await raceAbort(admitInteractiveRows(deps, plan, cached.value, stale.signal), stale.signal);
+    return { rows: admitted, source: "qmd_cache" };
+  } catch (error) {
+    throwIfAborted(options.abortSignal);
+    if (!stale.timedOut) throw error;
+    return current;
+  } finally {
+    stale.dispose();
+  }
 }
 
 /** Only search and memory admission run on the interactive path. All candidate sources use the same policy. */

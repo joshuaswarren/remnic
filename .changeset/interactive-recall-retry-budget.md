@@ -2,6 +2,6 @@
 "@remnic/core": patch
 ---
 
-Limit the second local read in interactive recall to the remaining retrieval budget. When that budget has expired, skip the retry rather than starting another full local read.
+Keep the second local read and stale-cache admission in interactive recall within the remaining retrieval budget. Skip both when that budget has expired instead of starting a new wait.
 
 Stability: stable
