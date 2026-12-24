@@ -530,11 +530,12 @@ def pool_targets(pool, default_slots):
         model = entry.get("model") or required
         if model is not None and not isinstance(model, str):
             return None, "a pool target's model must be a string"
-        try:
-            slots = int(entry.get("slots") or default_slots)
-            weight = int(entry.get("weight") or 1)
-        except (TypeError, ValueError, OverflowError):
+        slots, weight = entry.get("slots"), entry.get("weight")
+        slots = default_slots if slots is None else slots
+        weight = 1 if weight is None else weight
+        if not (_is_whole_number(slots) and _is_whole_number(weight)):
             return None, "a pool target's slots and weight must be whole numbers"
+        slots, weight = int(slots), int(weight)
         if slots < 1:
             return None, "a pool target's slots must be at least 1"
         extra = entry.get("extra") or pool.get("extra") or {}

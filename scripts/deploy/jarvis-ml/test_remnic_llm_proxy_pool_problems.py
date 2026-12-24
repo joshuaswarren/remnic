@@ -36,6 +36,11 @@ WRONG_TYPES = {
     "slots-text": ({"members": [{"url": "http://h", "slots": "x"}]}, "slots and weight"),
     "slots-list": ({"members": [{"url": "http://h", "slots": [1]}]}, "slots and weight"),
     "slots-negative": ({"members": [{"url": "http://h", "slots": -1}]}, "at least 1"),
+    "slots-zero": ({"base": "http://h", "slots": 0}, "at least 1"),
+    "slots-fraction": ({"members": [{"url": "http://h", "slots": 1.5}]}, "slots and weight"),
+    "slots-bool": ({"members": [{"url": "http://h", "slots": True}]}, "slots and weight"),
+    "weight-fraction": ({"members": [{"url": "http://h", "weight": 1.5}]}, "slots and weight"),
+    "weight-bool": ({"members": [{"url": "http://h", "weight": False}]}, "slots and weight"),
     "weight-infinite": ({"members": [{"url": "http://h", "weight": float("inf")}]}, "slots and weight"),
     "base-number": ({"base": 123}, "base must be a string"),
     "url-list": ({"members": [{"url": ["http://h"]}]}, "base must be a string"),
@@ -121,8 +126,8 @@ class PoolProblemsTest(unittest.TestCase):
         for name, (pool, expected) in WRONG_TYPES.items():
             with self.subTest(name):
                 self.mod.EMBED_POOL_FILE = self._write(name, json.dumps({"enabled": True, **pool}))
+                self.assertIn(expected, self._health()["pool_problems"]["embed_pool"] or "")
                 self.assertIn(expected, self._embed_error())
-                self.assertIn(expected, self._health()["pool_problems"]["embed_pool"])
                 # Startup runs the same check: one bad pool must not stop the others being served.
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr):
