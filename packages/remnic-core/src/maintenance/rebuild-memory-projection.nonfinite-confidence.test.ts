@@ -14,7 +14,11 @@ import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 const FIXED_NOW = "2026-06-01T00:00:00.000Z";
 
 function fact(id: string, confidenceLine: string): string {
-  return `---\nid: ${id}\ncategory: fact\n${confidenceLine}created: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-01T00:00:00.000Z\nstatus: active\nsource: synthetic\n---\n\nbody of ${id}\n`;
+  return (
+    `---\nid: ${id}\ncategory: fact\n${confidenceLine}` +
+    `created: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-01T00:00:00.000Z\n` +
+    `status: active\nsource: synthetic\n---\n\nbody of ${id}\n`
+  );
 }
 
 test("projection rebuild tolerates non-finite confidence values", async () => {
@@ -45,11 +49,9 @@ test("projection rebuild tolerates non-finite confidence values", async () => {
     try {
       // SAFETY: memory_current is written by this rebuild with NOT NULL confidence
       // and confidence_tier columns; the SELECT reads back those columns plus memory_id.
-      const rows = db.prepare("SELECT memory_id, confidence, confidence_tier FROM memory_current").all() as Array<{
-        memory_id: string;
-        confidence: number;
-        confidence_tier: string;
-      }>;
+      const rows = db
+        .prepare("SELECT memory_id, confidence, confidence_tier FROM memory_current")
+        .all() as Array<{ memory_id: string; confidence: number; confidence_tier: string }>;
       const byId = new Map(rows.map((row) => [row.memory_id, row]));
       assert.deepEqual(byId.get("fact-1767225600000-aaaa"), {
         memory_id: "fact-1767225600000-aaaa",
