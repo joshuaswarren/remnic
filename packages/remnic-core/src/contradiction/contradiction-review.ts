@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { ContradictionVerdict } from "./contradiction-judge.js";
+import { isDeferred, isTerminalResolution, replacesUnfoundedEntry } from "./contradiction-review-state.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -119,22 +120,6 @@ export function isDefaultReviewNamespace(
   return !requested || requested === defaultNamespace || resolvedNamespace === defaultNamespace;
 }
 
-const TERMINAL_RESOLUTIONS: Partial<Record<ResolutionVerb, true>> = {
-  "keep-a": true,
-  "keep-b": true,
-  merge: true,
-  // Every preference-drift verb is terminal: the user has answered the "is
-  // this preference still true?" question, so the item must leave the
-  // unresolved queue and never be re-proposed by a later scan (issue #2371).
-  keep: true,
-  supersede: true,
-  archive: true,
-};
-
-function isTerminalResolution(resolution: ResolutionVerb | undefined): boolean {
-  return resolution !== undefined && TERMINAL_RESOLUTIONS[resolution] === true;
-}
-
 function preservesDirectResolution(resolution: ResolutionVerb | undefined): boolean {
   return isTerminalResolution(resolution) || resolution === "both-valid";
 }
@@ -158,10 +143,6 @@ function parseIsoMillis(value: string | undefined): number | null {
   if (!value) return null;
   const millis = new Date(value).getTime();
   return Number.isFinite(millis) ? millis : null;
-}
-
-function isDeferred(pair: Pick<ContradictionPair, "resolution" | "deferredUntil">): boolean {
-  return pair.resolution === "needs-more-context" || Boolean(pair.deferredUntil);
 }
 
 function deferralUntilMillis(pair: ContradictionPair): number | null {
@@ -355,7 +336,11 @@ function writePairIntoPreparedQueue(
   if (isTerminalResolution(existing?.resolution)) {
     return existing!;
   }
-  const contentChanged = Boolean(existing && suppliedMemoryHashesChanged(existing, pair));
+  // An entry with nothing to weigh against the new verdict is replaced on the
+  // same path as one whose memory changed.
+  const contentChanged = Boolean(
+    existing && (suppliedMemoryHashesChanged(existing, pair) || replacesUnfoundedEntry(existing, pair)),
+  );
   if (existing?.resolution === "both-valid" && options.cooldownDays === undefined && !contentChanged) {
     return existing;
   }
@@ -1043,27 +1028,6 @@ export function migrateUnscopedPairsToNamespace(memoryDir: string, namespace: st
 
   if (migrated > 0) bumpContradictionQueueGeneration(reviewDir(memoryDir));
   return migrated;
-}
-
-// ── Scan eligibility ───────────────────────────────────────────────────────────
-
-/**
- * Whether a scan leaves the pair to the user instead of judging it again.
- *
- * It does when the user gave a final answer: `writePair` keeps that entry
- * whatever a later verdict says. It also does when a verdict the judge
- * reached waits for the user (not answered, not deferred, not a dormant
- * "independent") and both memories read as they did when it was judged.
- *
- * A verdict with no confidence is the judge's stand-in for a call that
- * failed or left the pair out. That pair does not wait on the user; it is
- * judged again.
- */
-export function isLeftToUser(pair: ContradictionPair, contentChanged: boolean): boolean {
-  if (isTerminalResolution(pair.resolution)) return true;
-  if (contentChanged || pair.resolution !== undefined || isDeferred(pair)) return false;
-  if (pair.verdict === "independent") return false;
-  return !(pair.verdict === "needs-user" && pair.confidence === 0);
 }
 
 // ── Cooldown ───────────────────────────────────────────────────────────────────

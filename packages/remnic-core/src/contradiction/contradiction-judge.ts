@@ -108,10 +108,22 @@ const JUDGE_CALL_MAX_PAIRS = 20;
 /**
  * Memory text one judge call carries, in characters. It keeps the prompt of a
  * call near 4,000 tokens, so a scan never puts one request of hundreds of
- * thousands of tokens on a model server that extraction and recall share. A
- * pair longer than this goes in a call of its own.
+ * thousands of tokens on a model server that extraction and recall share.
  */
 const JUDGE_CALL_MAX_CHARS = 16_000;
+/**
+ * Text of one memory the judge reads, in characters: half a call, so that
+ * any pair fits in one. The judge reads the start of a longer memory. Sent
+ * whole, one long memory would make the request the bound exists to prevent,
+ * and a model that cannot take it would end the run's calls at that pair.
+ */
+const JUDGE_MEMORY_MAX_CHARS = JUDGE_CALL_MAX_CHARS / 2;
+const CUT_MARK = " [cut here: the memory is longer]";
+
+/** The text of one memory as the judge reads it. */
+function judgeText(text: string): string {
+  return text.length <= JUDGE_MEMORY_MAX_CHARS ? text : `${text.slice(0, JUDGE_MEMORY_MAX_CHARS)}${CUT_MARK}`;
+}
 
 /** Split the pairs into calls, in order, each within the two bounds above. */
 function splitIntoJudgeCalls(pairs: readonly ContradictionJudgeInput[]): ContradictionJudgeInput[][] {
@@ -119,10 +131,9 @@ function splitIntoJudgeCalls(pairs: readonly ContradictionJudgeInput[]): Contrad
   let current: ContradictionJudgeInput[] = [];
   let currentChars = 0;
   for (const pair of pairs) {
-    const pairChars = pair.textA.length + pair.textB.length;
-    const full =
-      current.length >= JUDGE_CALL_MAX_PAIRS ||
-      (current.length > 0 && currentChars + pairChars > JUDGE_CALL_MAX_CHARS);
+    const pairChars =
+      Math.min(pair.textA.length, JUDGE_MEMORY_MAX_CHARS) + Math.min(pair.textB.length, JUDGE_MEMORY_MAX_CHARS);
+    const full = current.length >= JUDGE_CALL_MAX_PAIRS || currentChars + pairChars > JUDGE_CALL_MAX_CHARS;
     if (full) {
       calls.push(current);
       current = [];
@@ -133,6 +144,28 @@ function splitIntoJudgeCalls(pairs: readonly ContradictionJudgeInput[]): Contrad
   }
   if (current.length > 0) calls.push(current);
   return calls;
+}
+
+// ── Stand-in verdicts ──────────────────────────────────────────────────────────
+
+/** The rationale of each verdict the judge writes for a pair no model classified. */
+const STAND_IN_RATIONALE = {
+  noReply: "LLM call failed; requires manual review",
+  omitted: "LLM response omitted this pair",
+  unparsed: "Failed to parse judge response",
+} as const;
+const STAND_IN_RATIONALES: ReadonlySet<string> = new Set(Object.values(STAND_IN_RATIONALE));
+
+/**
+ * Whether a verdict is the judge's stand-in for a pair no model classified:
+ * the call got no reply, the reply left the pair out, or the reply did not
+ * parse. A model may answer "needs-user" with no confidence itself. That is a
+ * verdict, and it carries the model's rationale, not one of these.
+ */
+export function isJudgeStandIn(
+  verdict: Pick<ContradictionJudgeResult, "verdict" | "confidence" | "rationale">,
+): boolean {
+  return verdict.verdict === "needs-user" && verdict.confidence === 0 && STAND_IN_RATIONALES.has(verdict.rationale);
 }
 
 // ── Cache ──────────────────────────────────────────────────────────────────────
@@ -268,7 +301,7 @@ export async function judgeContradictionPairs(
           memoryIdA: pair.memoryIdA,
           memoryIdB: pair.memoryIdB,
           verdict: "needs-user",
-          rationale: "LLM call failed; requires manual review",
+          rationale: STAND_IN_RATIONALE.noReply,
           confidence: 0,
         };
         results.set(key, result);
@@ -293,7 +326,7 @@ async function askJudge(
     const pk = pairKey(p.memoryIdA, p.memoryIdB);
     const catA = p.categoryA ? ` [${p.categoryA}]` : "";
     const catB = p.categoryB ? ` [${p.categoryB}]` : "";
-    return `Pair ${i + 1} (pairKey: "${pk}"):${catA} "${p.textA}"${catB} "${p.textB}"`;
+    return `Pair ${i + 1} (pairKey: "${pk}"):${catA} "${judgeText(p.textA)}"${catB} "${judgeText(p.textB)}"`;
   });
 
   const userMessage = `Classify these ${call.length} memory pair(s):\n\n${pairDescriptions.join("\n\n")}`;
@@ -396,7 +429,7 @@ function parseJudgeResponse(
             memoryIdA: inp.memoryIdA,
             memoryIdB: inp.memoryIdB,
             verdict: "needs-user",
-            rationale: "LLM response omitted this pair",
+            rationale: STAND_IN_RATIONALE.omitted,
             confidence: 0,
           });
         }
@@ -418,7 +451,7 @@ function parseJudgeResponse(
     memoryIdA: p.memoryIdA,
     memoryIdB: p.memoryIdB,
     verdict: "needs-user" as ContradictionVerdict,
-    rationale: "Failed to parse judge response",
+    rationale: STAND_IN_RATIONALE.unparsed,
     confidence: 0,
   }));
 }

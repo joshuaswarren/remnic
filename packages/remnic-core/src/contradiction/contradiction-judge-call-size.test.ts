@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  isJudgeStandIn,
   judgeContradictionPairs,
   type ContradictionJudgeClient,
   type ContradictionJudgeInput,
@@ -66,7 +67,7 @@ test("one judge call carries at most 16,000 characters of memory text", async ()
   assert.equal(result.judged, 5);
 });
 
-test("a pair longer than a whole call goes in a call of its own", async () => {
+test("the judge reads the start of a memory longer than half a call, so no request is over the bound", async () => {
   const calls: JudgeCall[] = [];
   const inputs = [...pairs(1), ...pairs(1, 20_000), ...pairs(1)].map((pair, index) => ({
     ...pair,
@@ -76,8 +77,33 @@ test("a pair longer than a whole call goes in a call of its own", async () => {
 
   const result = await judgeContradictionPairs(inputs, config, recordingClient(calls), null, new Map());
 
+  // The long pair fills a call by itself: 8,000 characters of each memory, not 20,000.
   assert.deepEqual(calls.map((call) => call.keys), [["left-0:right-0"], ["left-1:right-1"], ["left-2:right-2"]]);
+  assert.ok(calls[1].promptChars > 16_000 && calls[1].promptChars < 16_300, `a prompt of ${calls[1].promptChars} characters`);
   assert.equal(result.judged, 3);
+});
+
+test("a stand-in for a pair no model classified is told apart from a model's own needs-user verdict", async () => {
+  const two = pairs(2);
+  const answering = (content: string | null): ContradictionJudgeClient => ({
+    async chatCompletion() {
+      return content === null ? null : { content };
+    },
+  });
+  const ownVerdict = { pairKey: "left-0:right-0", verdict: "needs-user", rationale: "Not enough to decide.", confidence: 0 };
+
+  const noReply = await judgeContradictionPairs(two, config, answering(null), null, new Map());
+  const unparsed = await judgeContradictionPairs(two, config, answering("not JSON"), null, new Map());
+  const oneAnswered = await judgeContradictionPairs(two, config, answering(JSON.stringify([ownVerdict])), null, new Map());
+
+  for (const result of [...noReply.results.values(), ...unparsed.results.values()]) {
+    assert.equal(isJudgeStandIn(result), true, result.rationale);
+  }
+  const own = oneAnswered.results.get("left-0:right-0");
+  const omitted = oneAnswered.results.get("left-1:right-1");
+  assert.ok(own && omitted);
+  assert.deepEqual([own.verdict, own.confidence, isJudgeStandIn(own)], ["needs-user", 0, false]);
+  assert.equal(isJudgeStandIn(omitted), true, omitted.rationale);
 });
 
 test("two inputs for one pair are judged once, however far apart they are in the list", async () => {

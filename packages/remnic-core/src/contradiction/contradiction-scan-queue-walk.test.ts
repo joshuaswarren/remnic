@@ -129,6 +129,51 @@ test("a pair the judge could not reach is judged again on the next run", async (
   assert.equal(readPair(dir, computePairId("m1", "m2"))?.verdict, "contradicts");
 });
 
+test("a model's own needs-user verdict with no confidence waits for the user like any other verdict", async () => {
+  const { dir, judgeCalls, judge, scan } = await scanHarness(1);
+  const corpus = ["m1", "m2", "m3"].map((id) => memory(id));
+
+  for (let run = 0; run < 3; run += 1) await scan(corpus, judge("needs-user", 0));
+
+  // Read as a failed call, the first pair would be judged on every run and hold the cap of one.
+  assert.deepEqual(judgeCalls, [["m1:m2"], ["m1:m3"], ["m2:m3"]]);
+  assert.equal(listPairs(dir, { filter: "unresolved" }).total, 3);
+});
+
+test("a stand-in gives way to a model's verdict, even one with no confidence", async () => {
+  const { dir, judgeCalls, judge, scan } = await scanHarness(10);
+  const corpus = [memory("m1"), memory("m2")];
+
+  await scan(corpus, null);
+  await scan(corpus, judge("needs-user", 0));
+  // Kept, the stand-in would send the pair to the judge on every run.
+  await scan(corpus, judge("needs-user", 0));
+
+  assert.deepEqual(judgeCalls, [["m1:m2"]]);
+  assert.equal(readPair(dir, computePairId("m1", "m2"))?.rationale, "From the test judge.");
+});
+
+test("a waiting verdict stored without content hashes is judged once more, and the new verdict takes its place", async () => {
+  const { dir, judgeCalls, judge, scan, storePair } = await scanHarness(10);
+  const corpus = [memory("m1"), memory("m2")];
+  // An entry from before the queue stored hashes: nothing shows which text the verdict was reached on.
+  storePair({
+    memoryIds: ["m1", "m2"],
+    verdict: "contradicts",
+    rationale: "stored",
+    confidence: 0.9,
+    detectedAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  await scan(corpus, judge("duplicates", 0.5));
+  await scan(corpus, judge("duplicates", 0.5));
+
+  assert.deepEqual(judgeCalls, [["m1:m2"]]);
+  const refreshed = readPair(dir, computePairId("m1", "m2"));
+  assert.equal(refreshed?.verdict, "duplicates");
+  assert.deepEqual(Object.keys(refreshed?.memoryContentHashes ?? {}).sort(), ["m1", "m2"]);
+});
+
 test("a scan that walks past thousands of queued pairs lets other work run meanwhile", async () => {
   const { judgeCalls, judge, scan, storePair } = await scanHarness(1);
   const ids = Array.from({ length: 100 }, (_, index) => `m${String(index).padStart(3, "0")}`);

@@ -12,7 +12,7 @@
  *      topic tokens >= topicOverlapFloor.
  *   3. Skip pairs already judged independent/both-valid within cooldown.
  *   4. Skip pairs the user settled, and pairs whose verdict waits for the
- *      user while both memories read as they did.
+ *      user while the stored hashes match both memories.
  *   5. Cap per-run work at maxPairsPerRun.
  */
 
@@ -26,13 +26,13 @@ import {
   writePairs,
   readPair,
   isCoolingDown,
-  isLeftToUser,
   memoryHashesChanged,
   computeMemoryContentHash,
   computePairId,
   migrateUnscopedPairsToNamespace,
   type ContradictionPair,
 } from "./contradiction-review.js";
+import { isLeftToUser } from "./contradiction-review-state.js";
 import type { LocalLlmClient } from "../local-llm.js";
 import type { FallbackLlmClient } from "../fallback-llm.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
@@ -261,11 +261,10 @@ async function generatePairs(
   };
 
   const hasCapacity = (): boolean => pairs.length < maxPairs;
-  const contentChanged = (existing: ContradictionPair): boolean =>
-    memoryHashesChanged("", existing, (memoryId) => currentMemoryHashes.get(memoryId) ?? null);
+  const currentHash = (memoryId: string): string | null => currentMemoryHashes.get(memoryId) ?? null;
   const isSkippedByCooldown = (existing: ContradictionPair | undefined): boolean => {
     if (!existing || !isCoolingDown(existing, scanConfig.cooldownDays)) return false;
-    return !contentChanged(existing);
+    return !memoryHashesChanged("", existing, currentHash);
   };
   /** Whether the pair's queue entry keeps it out of this run. */
   const isHeldBack = (pairId: string): boolean => {
@@ -277,7 +276,7 @@ async function generatePairs(
     // A pair that is judged again on every run and never changes its queue
     // entry holds a place under the cap for good. Enough of them fill the
     // cap, and the scan then never reaches a pair it has not judged.
-    if (existing && isLeftToUser(existing, contentChanged(existing))) {
+    if (existing && isLeftToUser(existing, currentHash)) {
       leftToUser++;
       return true;
     }
