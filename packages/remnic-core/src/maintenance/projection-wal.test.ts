@@ -13,8 +13,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import fsSync, { existsSync, type PathLike } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -280,6 +281,54 @@ test("the swap waits for an open connection and keeps what that connection commi
     assert.equal(kept, backupPath);
     assert.equal(readMeta(dbPath, "source"), "rebuilt");
     assert.deepEqual([readMeta(backupPath, "source"), readMeta(backupPath, "late")], ["live", "commit"]);
+  });
+});
+
+test("on Windows the swap closes its own connection first, and waits while the rename is refused", async (t) => {
+  await withMemoryDir(async (memoryDir) => {
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const staged = `${dbPath}.tmp-windows`;
+    await createProjection(dbPath, "live");
+    await createProjection(staged, "rebuilt");
+
+    // Windows refuses to replace a file that is open. An open swap connection holds the exclusive lock,
+    // so a write lock that cannot be taken shows it. The first two renames meet another program's handle.
+    const rename: (from: PathLike, to: PathLike) => void = fsSync.renameSync;
+    let otherHandles = 2;
+    let refusedForOwnConnection = 0;
+    t.mock.method(fsSync, "renameSync", (from: PathLike, to: PathLike) => {
+      if (to !== dbPath) return rename(from, to);
+      const probe = openBetterSqlite3(dbPath, { fileMustExist: true, timeout: 0 });
+      try {
+        probe.exec("BEGIN IMMEDIATE; ROLLBACK");
+      } catch {
+        refusedForOwnConnection += 1;
+        throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
+      } finally {
+        probe.close();
+      }
+      if (otherHandles > 0) {
+        otherHandles -= 1;
+        throw Object.assign(new Error("EBUSY: resource busy or locked, rename"), { code: "EBUSY" });
+      }
+      rename(from, to);
+    });
+    syncBuiltinESMExports();
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    assert.ok(platform);
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      await publishPreparedProjection(staged, dbPath, undefined);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(refusedForOwnConnection, 0, "the swap had closed its own connection");
+    assert.equal(otherHandles, 0, "both refusals were waited out");
+    assert.equal(readMeta(dbPath, "source"), "rebuilt");
+    assert.equal(existsSync(staged), false);
   });
 });
 

@@ -117,6 +117,11 @@ function takeOverLiveProjection(dbPath: string): BetterSqlite3Database | "busy" 
   }
 }
 
+/** What Windows answers when a file that some process has open is to be replaced or removed. */
+function isOpenElsewhere(err: unknown): boolean {
+  return ["EPERM", "EACCES", "EBUSY"].some((code) => isErrnoCode(err, code));
+}
+
 /** Keep the replaced file under a second name. Opening it to copy would drop this process's SQLite locks. */
 function keepAsBackup(outputPath: string, backupPath: string): void {
   mkdirSync(path.dirname(backupPath), { recursive: true });
@@ -139,6 +144,11 @@ function keepAsBackup(outputPath: string, backupPath: string): void {
  * is the only user, and then does the backup, the rename and the release in one
  * synchronous step. If another connection stays open, it gives up and leaves
  * the live file as it is; the caller retries later.
+ *
+ * Windows does not replace a file that is open, not even for the process that
+ * has it open. There the swap closes its own connection first. Another
+ * connection that opens the file in between makes Windows refuse the rename,
+ * and the swap waits for it like for any other.
  */
 export async function publishPreparedProjection(
   tempPath: string,
@@ -158,7 +168,7 @@ export async function publishPreparedProjection(
           throw err;
         },
       );
-      const live = exists ? takeOverLiveProjection(outputPath) : undefined;
+      let live = exists ? takeOverLiveProjection(outputPath) : undefined;
       if (live === "busy") {
         if (Date.now() >= giveUpAt) {
           throw new Error("the live memory projection stayed in use, so the rebuilt one was not put in place");
@@ -171,9 +181,17 @@ export async function publishPreparedProjection(
           keepAsBackup(outputPath, backupPath);
           keptBackupPath = backupPath;
         }
+        if (process.platform === "win32" && live !== undefined && live !== "unreadable") {
+          live.close();
+          live = undefined;
+        }
         // With a live connection these are gone already. An unreadable or missing file can leave some.
         for (const suffix of PROJECTION_SIDECARS) rmSync(`${outputPath}${suffix}`, { force: true });
         renameSync(tempPath, outputPath);
+      } catch (err) {
+        if (process.platform !== "win32" || !isOpenElsewhere(err) || Date.now() >= giveUpAt) throw err;
+        await sleep(SWAP_POLL_MS);
+        continue;
       } finally {
         if (live !== undefined && live !== "unreadable") live.close();
       }
