@@ -14,11 +14,7 @@ import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 const FIXED_NOW = "2026-06-01T00:00:00.000Z";
 
 function fact(id: string, confidenceLine: string): string {
-  return (
-    `---\nid: ${id}\ncategory: fact\n${confidenceLine}` +
-    `created: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-01T00:00:00.000Z\n` +
-    `status: active\nsource: synthetic\n---\n\nbody of ${id}\n`
-  );
+  return `---\nid: ${id}\ncategory: fact\n${confidenceLine}created: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-01T00:00:00.000Z\nstatus: active\nsource: synthetic\n---\n\nbody of ${id}\n`;
 }
 
 test("projection rebuild tolerates non-finite confidence values", async () => {
