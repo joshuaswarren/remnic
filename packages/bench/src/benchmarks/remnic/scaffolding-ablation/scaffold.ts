@@ -162,9 +162,9 @@ export async function collectScaffolds(fixture: AblationFixture): Promise<Map<st
     try {
       await attempt(() => server.stop());
       // Closes the graph database, which core keeps open for the life of the process.
-      await attempt(() =>
-        service.codegraphTool({ tool: "delete_project", project: PROJECT, confirm: true }),
-      );
+      await attempt(async () => {
+        await service.codegraphTool({ tool: "delete_project", project: PROJECT, confirm: true });
+      });
       await attempt(() => orchestrator.destroy());
     } finally {
       await rm(root, { recursive: true, force: true });
