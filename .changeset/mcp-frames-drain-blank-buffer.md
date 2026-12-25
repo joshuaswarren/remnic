@@ -1,4 +1,5 @@
-@remnic/core
+---
+"@remnic/core": patch
 ---
 
 fix: MCP stdio framer drains a buffer of only blank bytes instead of holding a phantom byte
