@@ -17,16 +17,19 @@ function fakeCommandTree() {
 	const chain = (name: string): CliCommand => {
 		const node = {
 			description: () => node,
+			// the registrar nests subcommands (meetings -> list/build); key the
+			// recording by the leaf name, which is what the tests read back
+			command: (sub: string) => chain(sub),
 			option: () => node,
 			action: (fn: Action) => {
 				actions.set(name, fn);
 				return undefined;
 			},
 		};
-		// SAFETY: the recording fake implements only description/option/action;
-		// this double assertion is the single deliberate seam at the factory
-		// boundary, and the actions map is the state under test - the tests
-		// never invoke another CliCommand member on it.
+		// SAFETY: the recording fake implements only description/command/
+		// option/action; this double assertion is the single deliberate seam
+		// at the factory boundary, and the actions map is the state under
+		// test - the tests never invoke another CliCommand member on it.
 		return node as unknown as CliCommand;
 	};
 	// SAFETY: same recording-fake contract as the node cast above; the tests
