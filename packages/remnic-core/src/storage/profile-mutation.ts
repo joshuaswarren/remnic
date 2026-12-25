@@ -17,10 +17,11 @@ export interface ProfileMutationPorts {
 
 export type ProfileCommitOutcome = "committed" | "conflict";
 
+/** Keeps the letters of every script: without them, all bullets written in Russian or Japanese compare equal. */
 function normalizeForDedup(s: string): string {
   return s
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
