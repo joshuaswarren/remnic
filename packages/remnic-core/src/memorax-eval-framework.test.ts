@@ -13,6 +13,7 @@ import {
 } from "./memorax-eval-framework.js";
 
 // Discoverable by the package's node:test script and by targeted Vitest with --globals.
+// SAFETY: a harness may inject node:test as globalThis.test; the direct import is the fallback when absent.
 const test = (globalThis as typeof globalThis & { test?: typeof nodeTest }).test ?? nodeTest;
 
 type AnswerCase = Extract<MemoraXCase, { expected: "answer" }>;
@@ -253,5 +254,6 @@ test("only preferences take the Compact route", () => {
   for (const domain of ["technical", "temporal", "multi-hop"] as const) {
     assert.equal(routeMemoraXDomain(domain), "Quality");
   }
+  // SAFETY: deliberately invalid domain literal; the route under test must refuse it.
   assert.throws(() => routeMemoraXDomain("unknown" as MemoraXDomain), /Unknown MemoraX domain/);
 });

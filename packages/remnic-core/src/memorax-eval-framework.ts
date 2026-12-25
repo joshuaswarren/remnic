@@ -82,7 +82,7 @@ function compareText(a: string, b: string): number {
 }
 
 function nonblank(value: string, label: string): void {
-  if (typeof value !== "string" || !value.trim()) throw new TypeError(`${label} must be nonblank`);
+  if (!value.trim()) throw new TypeError(`${label} must be nonblank`);
 }
 
 function familyKey(value: string): string {
@@ -160,7 +160,6 @@ type Outcome = { kind: "abstain" } | { kind: "answer"; answer: string };
 type Serialized = { kind: "abstain" | "writes"; text: string } | { kind: "invalid" };
 
 function serializeWrite(raw: string, currentTurn: string): Serialized {
-  if (typeof raw !== "string") return { kind: "invalid" };
   // Bare [] is a supported abstention; an empty string or an array of unvalidated writes isn't.
   if (EXPLICIT_ABSTENTION.test(raw)) return { kind: "abstain", text: EMPTY_MEMORY };
   const parsed = parseGroundedWriteResponse(raw, currentTurn);
@@ -308,7 +307,7 @@ export async function runMemoraXEval(options: MemoraXEvalOptions): Promise<Memor
     if (!MEMORAX_WAVES.includes(task.wave)) throw new RangeError(`Unknown MemoraX wave: ${task.wave}`);
     routeMemoraXDomain(task.domain);
     if (task.expected === "answer") nonblank(task.reference, "Reference answer");
-    else if (task.expected !== "abstain") throw new Error(`Invalid expected outcome for ${task.id}`);
+    else throw new Error(`Invalid expected outcome for a MemoraX case (want "answer" or "abstain")`);
     ids.add(task.id);
   }
   const qa = cases.filter((task): task is Extract<MemoraXCase, { expected: "answer" }> => task.expected === "answer");
@@ -334,6 +333,7 @@ export async function runMemoraXEval(options: MemoraXEvalOptions): Promise<Memor
     const overall = summarize(outcomes, leaked.length);
     const byWave = Object.fromEntries(MEMORAX_WAVES.map(wave => [wave,
       summarize(outcomes.filter(r => r.wave === wave), leaked.filter(c => c.wave === wave).length),
+    // SAFETY: the keys come from MEMORAX_WAVES, whose union is exactly MemoraXWave.
     ])) as Record<MemoraXWave, MemoraXEvalSlice>;
     results.push({ name: writer.name, family: writer.family, overall, byWave, cases: outcomes });
     if (overall.qaScore !== null && overall.meanQaSerializedTokens !== null) {
