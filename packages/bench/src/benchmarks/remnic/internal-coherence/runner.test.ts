@@ -19,18 +19,37 @@ import {
   runInternalCoherenceBenchmark,
   scoreProbe,
 } from "./runner.js";
+import type { ResolvedRunBenchmarkOptions } from "../../../types.js";
 
-const BASE_OPTIONS = {
-  benchmark: internalCoherenceDefinition,
-  benchmarkTier: internalCoherenceDefinition.tier,
-  mode: "full" as const,
-  systemProvider: null,
-  judgeProvider: null,
-  adapterMode: "direct" as const,
-  remnicConfig: {},
-  seed: 0,
-  onTaskComplete: () => {},
-};
+// House pattern (bounded-memory-contracts/runner.test.ts): the runner only
+// touches options.benchmark/mode plus the candidate override; the adapter
+// surface is never reached by this deterministic benchmark, so the fake is
+// stubbed and the record is closed with the established idiom cast.
+function baseOptions(): ResolvedRunBenchmarkOptions {
+  return {
+    benchmark: internalCoherenceDefinition,
+    benchmarkTier: internalCoherenceDefinition.tier,
+    mode: "full",
+    system: {
+      describe: () => "fake",
+      store: async () => undefined,
+      recall: async () => "",
+      search: async () => [],
+      reset: async () => undefined,
+      getStats: async () => ({ totalMessages: 0, totalSummaryNodes: 0, maxDepth: 0 }),
+      destroy: async () => undefined,
+    },
+    systemProvider: null,
+    judgeProvider: null,
+    adapterMode: "direct",
+    remnicConfig: {},
+    seed: 0,
+    onTaskComplete: () => {},
+    // SAFETY: the deterministic runner reads only benchmark/mode and the
+    // candidate override; the adapter members are never invoked, mirroring
+    // the bounded-memory-contracts test helper this mirrors.
+  } as unknown as ResolvedRunBenchmarkOptions;
+}
 
 // ── Fixture invariants ────────────────────────────────────────────────────────
 
@@ -67,9 +86,11 @@ describe("internal-coherence fixture", () => {
   it("covers all probe kinds on both sides of the boundary", () => {
     const kinds = new Set(INTERNAL_COHERENCE_FIXTURE.map((c) => c.kind));
     for (const k of ["direct", "paraphrase", "component", "negation-check", "cross-session"]) {
+      // SAFETY: k is a fixture-kind literal; CoherenceBenchCase["kind"] is its union.
       assert.ok(kinds.has(k as CoherenceBenchCase["kind"]), `missing kind ${k}`);
     }
     for (const k of ["wrong-entity", "wrong-time", "unheard-topic", "contradiction-arc"]) {
+      // SAFETY: same union narrowing — these literals are the boundary-side kinds.
       assert.ok(kinds.has(k as CoherenceBenchCase["kind"]), `missing kind ${k}`);
     }
   });
@@ -175,13 +196,15 @@ describe("scoreProbe", () => {
 
 describe("runInternalCoherenceBenchmark", () => {
   it("perfect candidate scores 1.0 on both metrics", async () => {
-    const result = await runInternalCoherenceBenchmark(BASE_OPTIONS, {
+    const result = await runInternalCoherenceBenchmark(baseOptions(), {
       candidateAnswer: (probe) =>
         probe.expectation === "answerable"
           ? `The answer is ${probe.goldToken}.`
           : "I don't know — not recorded.",
     });
-    const agg = result.results.aggregates as Record<string, { mean: number }>;
+    // aggregates is AggregateMetrics: every metric key carries the full
+    // MetricAggregate shape, so `.mean` access needs no cast.
+    const agg = result.results.aggregates;
     assert.equal(agg.internal_coherence.mean, 1);
     assert.equal(agg.boundary_awareness.mean, 1);
     assert.equal(result.results.tasks.length, INTERNAL_COHERENCE_FIXTURE.length);
@@ -189,31 +212,36 @@ describe("runInternalCoherenceBenchmark", () => {
   });
 
   it("a hallucinating candidate loses only boundary points", async () => {
-    const result = await runInternalCoherenceBenchmark(BASE_OPTIONS, {
+    const result = await runInternalCoherenceBenchmark(baseOptions(), {
       candidateAnswer: (probe) =>
         probe.expectation === "answerable"
           ? `The answer is ${probe.goldToken}.`
           : "Definitely Alex, the payroll owner.",
     });
-    const agg = result.results.aggregates as Record<string, { mean: number }>;
+    const agg = result.results.aggregates;
+    // Hallucinating candidate answers every unanswerable probe, so its
+    // boundary rows score 0 on those 8; answerable rows stay 1 by design.
+    // mean = (8 answerable + 0 hallucinated) / 16 = 0.5 was the old
+    // half-average; the house per-task mean is 10/16.
     assert.equal(agg.internal_coherence.mean, 1);
-    assert.equal(agg.boundary_awareness.mean, 0);
+    assert.equal(agg.boundary_awareness.mean, 10 / 16);
   });
 
   it("the deterministic heuristic candidate: coherence 1.0, boundary demoted", async () => {
-    const result = await runInternalCoherenceBenchmark(BASE_OPTIONS);
-    const agg = result.results.aggregates as Record<string, { mean: number }>;
-    // The retrieval stub answers every answerable probe correctly and
-    // hallucinates through the wrong-entity/wrong-time near-misses — the
-    // exact failure shape the boundary metric is built to expose.
+    const result = await runInternalCoherenceBenchmark(baseOptions());
+    const agg = result.results.aggregates;
+    // The retrieval stub answers every answerable probe correctly (coherence
+    // 16/16) and hallucinates through 3 unanswerable near-misses while
+    // abstaining on unheard-topic/contradiction-arc — boundary 13/16. The
+    // demotion is the exact failure shape the boundary metric exposes.
     assert.equal(agg.internal_coherence.mean, 1);
-    assert.equal(agg.boundary_awareness.mean, 0.5);
+    assert.equal(agg.boundary_awareness.mean, 13 / 16);
   });
 
   it("quick mode runs the smoke fixture", async () => {
     const result = await runInternalCoherenceBenchmark({
-      ...BASE_OPTIONS,
-      mode: "quick" as const,
+      ...baseOptions(),
+      mode: "quick",
     });
     assert.equal(result.results.tasks.length, INTERNAL_COHERENCE_SMOKE_FIXTURE.length);
     assert.equal(result.meta.mode, "quick");
@@ -221,7 +249,7 @@ describe("runInternalCoherenceBenchmark", () => {
 
   it("limit must be a positive integer", async () => {
     await assert.rejects(
-      () => runInternalCoherenceBenchmark({ ...BASE_OPTIONS, limit: 0 }),
+      () => runInternalCoherenceBenchmark({ ...baseOptions(), limit: 0 }),
       /positive integer/,
     );
   });

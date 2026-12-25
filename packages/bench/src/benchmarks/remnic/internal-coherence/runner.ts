@@ -210,7 +210,10 @@ export async function runInternalCoherenceBenchmark(
       question: probe.title,
       expected: probe.expectation,
       actual: isAbstention(answer) ? "abstained" : "answered",
-      scores: { coherence: s.coherence, boundary: s.boundary },
+      // Canonical metric names so aggregateTaskScores yields the house
+      // MetricAggregate shape (mean/median/stdDev/min/max) without a
+      // hand-rolled summary record.
+      scores: { internal_coherence: s.coherence, boundary_awareness: s.boundary },
       latencyMs,
       tokens: { input: 0, output: 0 },
       details: {
@@ -218,18 +221,17 @@ export async function runInternalCoherenceBenchmark(
         question: probe.question,
         answer: answer.slice(0, 200),
         factSessions: probe.facts.map((f) => f.session),
+        coherence_probes: probe.expectation === "answerable" ? 1 : 0,
+        boundary_probes: probe.expectation === "answerable" ? 0 : 1,
       },
     });
     options.onTaskComplete?.(tasks[tasks.length - 1]!, tasks.length, cases.length);
   }
 
-  const summary: Record<string, number> = {
-    internal_coherence: coherenceCount > 0 ? coherenceSum / coherenceCount : 0,
-    boundary_awareness: boundaryCount > 0 ? boundarySum / boundaryCount : 0,
+  const probeCounts = {
     coherence_probes: coherenceCount,
     boundary_probes: boundaryCount,
   };
-
   const remnicVersion = await getRemnicVersion();
   const totalLatencyMs = tasks.reduce((sum, task) => sum + task.latencyMs, 0);
   const meanQueryLatencyMs = tasks.length > 0 ? totalLatencyMs / tasks.length : 0;
@@ -263,9 +265,11 @@ export async function runInternalCoherenceBenchmark(
     },
     results: {
       tasks,
-      aggregates: {
-        ...aggregateTaskScores(tasks.map((task) => task.scores)),
-        ...aggregateTaskScores([summary]),
+      aggregates: aggregateTaskScores(tasks.map((task) => task.scores)),
+      categoryAggregates: {
+        // Probe-kind counts are bookkeeping, not scored metrics — kept in
+        // the typed category map rather than merged into MetricAggregate.
+        probes: aggregateTaskScores([probeCounts]),
       },
     },
     environment: {
