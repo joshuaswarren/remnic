@@ -10,36 +10,7 @@ import {
   assembleCompressedHistory,
   assembleCompressedHistoryWithTrace,
 } from "./lcm/recall.js";
-import { applyLcmSchema, ensureLcmStateDir, openLcmDatabase } from "./lcm/schema.js";
-import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
-
-/** A session of `turns` messages whose summaries cover the given turn ranges. */
-function sessionWithSummaries(
-  turns: number,
-  summaries: Array<{ start: number; end: number; depth?: number; chars: number }>,
-) {
-  const db = openBetterSqlite3(":memory:");
-  applyLcmSchema(db);
-  const archive = new LcmArchive(db);
-  const dag = new LcmDag(db);
-  for (let turn = 0; turn < turns; turn += 1) archive.appendMessage("s1", turn, "user", `turn ${turn}`);
-  for (const { start, end, depth = 0, chars } of summaries) {
-    const id = `${start}-${end}`;
-    dag.insertNode({
-      id,
-      session_id: "s1",
-      depth,
-      parent_id: null,
-      summary_text: `summary ${id} `.padEnd(chars, "x"),
-      token_count: 1,
-      msg_start: start,
-      msg_end: end,
-      escalation: 0,
-      fallback_reason: null,
-    });
-  }
-  return { archive, dag };
-}
+import { ensureLcmStateDir, openLcmDatabase } from "./lcm/schema.js";
 
 test("assembleCompressedHistory excludes old summaries that straddle the fresh tail", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-lcm-recall-"));
@@ -130,52 +101,20 @@ test("assembleCompressedHistory excludes old summaries that straddle the fresh t
       assert.equal("sessionId" in receipt, false);
     }
 
-    const newest = traced.selectedSummaries.at(-1)!;
-    const newestEntryBudget = newest.entryEnd - newest.entryStart;
+    const first = traced.selectedSummaries[0]!;
+    const firstEntryBudget = first.entryEnd - first.entryStart;
     const limited = assembleCompressedHistoryWithTrace(
       dag,
       archive,
       sessionId,
-      { freshTailTurns: 16, budgetChars: newestEntryBudget },
+      { freshTailTurns: 16, budgetChars: firstEntryBudget },
     );
     assert.deepEqual(
       limited.selectedSummaries.map((receipt) => receipt.id),
-      ["leaf-24-31"],
+      ["leaf-0-7"],
     );
   } finally {
     db.close();
     await rm(memoryDir, { recursive: true, force: true });
   }
-});
-
-test("a tight budget keeps the newest summaries, in chronological order", () => {
-  const { archive, dag } = sessionWithSummaries(64, [
-    { start: 0, end: 31, depth: 1, chars: 400 },
-    ...[0, 8, 16, 24, 32, 40, 48, 56].map((start) => ({ start, end: start + 7, chars: 400 })),
-  ]);
-
-  // Room for three entries. The session has five: 0-31, 32-39, 40-47, 48-55 and 56-63.
-  const { text, selectedSummaries } = assembleCompressedHistoryWithTrace(dag, archive, "s1", {
-    freshTailTurns: 16,
-    budgetChars: 1_400,
-  });
-
-  assert.deepEqual(selectedSummaries.map(({ id }) => id), ["40-47", "48-55", "56-63"]);
-  for (const { id, entryStart, entryEnd } of selectedSummaries) {
-    assert.ok(text.slice(entryStart, entryEnd).includes(`summary ${id} `));
-  }
-});
-
-test("a summary longer than the budget is skipped, so an older one can still be used", () => {
-  const { archive, dag } = sessionWithSummaries(16, [
-    { start: 0, end: 7, chars: 100 },
-    { start: 8, end: 15, chars: 2_000 },
-  ]);
-
-  const { selectedSummaries } = assembleCompressedHistoryWithTrace(dag, archive, "s1", {
-    freshTailTurns: 8,
-    budgetChars: 1_000,
-  });
-
-  assert.deepEqual(selectedSummaries.map(({ id }) => id), ["0-7"]);
 });

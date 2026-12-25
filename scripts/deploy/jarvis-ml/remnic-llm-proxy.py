@@ -902,23 +902,18 @@ def embed_pieces(inputs, max_tokens):
 
 
 def merge_embed_answers(answers):
-    """Merge checked batch parts, or return None if their vector widths disagree."""
+    """One embeddings answer from the checked answers to a batch's consecutive parts."""
     parsed = [json.loads(data) for data in answers]
     rows, usage = [], {}
-    widths = set()
     for answer in parsed:
         start = len(rows)
         for position, row in enumerate(answer["data"]):
-            vector = row["embedding"]
-            widths.add(len(base64.b64decode(vector)) // 4 if isinstance(vector, str) else len(vector))
             index = row.get("index")
             rows.append({**row, "index": start + (index if type(index) is int else position)})
         counts = answer.get("usage")
         for name, count in (counts if isinstance(counts, dict) else {}).items():
             if type(count) is int:
                 usage[name] = usage.get(name, 0) + count
-    if len(widths) != 1:
-        return None
     return json.dumps({**parsed[0], "data": rows, "usage": usage}).encode()
 
 
@@ -1165,10 +1160,7 @@ class Handler(BaseHTTPRequestHandler):
             if status != 200:
                 return status, data
             answers.append(data)
-        merged = answers[0] if len(answers) == 1 else merge_embed_answers(answers)
-        if merged is None:
-            return 502, json.dumps({"error": "embed batch parts returned inconsistent dimensions"}).encode()
-        return 200, merged
+        return 200, answers[0] if len(answers) == 1 else merge_embed_answers(answers)
 
     def _embed_piece(self, payload, targets, expected_dims, expected_count, deadline):
         """One embeddings call to one member, with short-timeout failover.

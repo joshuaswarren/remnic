@@ -432,25 +432,6 @@ test("ACCEPT: *2 exactly two hops (excludes depth 1)", async () => {
   }
 });
 
-test("ACCEPT: *0 returns the start node itself", async () => {
-  const { store, dir } = await tempStoreWithFixture();
-  try {
-    // A zero-length bound matches the trivial path — the bound node alone.
-    // The executor converts `*0` to min 0 / max 0 and must not hand
-    // traversePaths an explicit contradictory 1..0.
-    const { rows } = await run(
-      store,
-      'MATCH (a:Function {name: "bootstrap"})-[:CALLS*0]->(b) RETURN b.qualifiedName',
-    );
-    assert.deepEqual(
-      rows.map((r) => r["b.qualifiedName"]),
-      ["app.bootstrap"],
-    );
-  } finally {
-    await dispose(store, dir);
-  }
-});
-
 test("ACCEPT: *..3 defaults min to 1, includes 1..3 hops", async () => {
   const { store, dir } = await tempStoreWithFixture();
   try {

@@ -1,4 +1,4 @@
-import { stat } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 import { isErrnoCode } from "../utils/errno.js";
 import { log } from "../logger.js";
 import {
@@ -10,20 +10,22 @@ import {
 const SETTLE_BUSY_TIMEOUT_MS = 5000;
 
 /**
- * Settle what a crashed writer left beside the live projection, before the
- * rebuild reads it.
+ * Settle the live projection's rollback journal before a rebuilt file is
+ * renamed over it.
  *
- * A writer that dies in the middle of a commit leaves a hot `-journal`, or a
- * `-wal` that nobody has recovered. The rebuild reads the old rows and copies
- * the backup over readonly connections, and those cannot repair the file. A
- * read on a read-write connection does. Side files whose database is gone need
- * nothing here: SQLite removes them when the next database is created.
+ * In-place projection writers use a rollback journal, so a crash mid-commit
+ * leaves a hot `-journal` beside the database. A rename does not move that
+ * journal, and the next read-write open would replay the old file's pages
+ * into the new one. A read on a read-write connection rolls the journal back
+ * into the file it belongs to and deletes it, which also makes the backup copy
+ * of the old file consistent. A journal whose database is gone has no owner.
  */
 export async function settleProjectionJournal(dbPath: string): Promise<void> {
   try {
     await stat(dbPath);
   } catch (err) {
     if (!isErrnoCode(err, "ENOENT")) throw err;
+    await rm(`${dbPath}-journal`, { force: true });
     return;
   }
   let db: BetterSqlite3Database | undefined;
@@ -32,8 +34,8 @@ export async function settleProjectionJournal(dbPath: string): Promise<void> {
     db.pragma(`busy_timeout = ${SETTLE_BUSY_TIMEOUT_MS}`);
     db.prepare("SELECT count(*) FROM sqlite_master").get();
   } catch (err) {
-    // The publish waits for a lock itself, and it empties a file that nobody can read.
-    log.warn(`memory projection: could not settle the live journal before the rebuild: ${displayErrorDetail(err)}`);
+    // The rebuild replaces this file either way; a locked or unreadable file must not block it.
+    log.warn(`memory projection: could not settle the live journal before the swap: ${displayErrorDetail(err)}`);
   } finally {
     db?.close();
   }

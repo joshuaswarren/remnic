@@ -16,7 +16,6 @@ import { bumpMemoryCorpusVersionForDir } from "./memory-corpus-version.js";
 import { utcDayRange } from "./transcript.js";
 import { padEndDisplay, truncateGraphemeSafe } from "./whitespace.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
-import { parseBindPort, parseDashboardPort, parsePositiveIntFlag } from "./cli/serve-flags.js";
 import { runWearablesCliCommand } from "./wearables/cli.js";
 import { registerMeetingsCommands } from "./cli/meetings-commands.js"; import { registerDeepRecallCommands } from "./cli/deep-recall-commands.js"; import { registerRecallNavigationCommands } from "./cli/recall-navigation-commands.js"; import { registerMemoryBrowseCommands } from "./cli/memory-browse-commands.js"; import { registerQuestionsCommands } from "./cli/questions-commands.js";
 import { registerExportOkfCommand, registerOkfCommands } from "./cli/okf-commands.js";
@@ -825,7 +824,17 @@ let dashboardOperationChain: Promise<void> = Promise.resolve();
 let activeAccessHttpServer: AccessHttpServerLike | null = null;
 let accessHttpOperationChain: Promise<void> = Promise.resolve();
 
-export { parseBindPort, parsePositiveIntFlag };
+function parseDashboardPort(value: unknown, fallback = 4319): number {
+  if (value === undefined || value === null || String(value).trim().length === 0) {
+    return fallback;
+  }
+  const port = Number(String(value).trim());
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("dashboard port must be an integer from 0 to 65535");
+  }
+  return port;
+}
+
 async function withWebDavLock<T>(operation: () => Promise<T>): Promise<T> {
   const run = webDavOperationChain.then(operation, operation);
   webDavOperationChain = run.then(
@@ -6679,11 +6688,11 @@ export function registerCli(
           if (allowlistDirs.length === 0) {
             throw new Error("missing --allowlist");
           }
-          const port = parseBindPort(options.port, 8080, "--port");
+          const portRaw = parseInt(String(options.port ?? "8080"), 10);
           const status = await runWebDavServeCliCommand({
             allowlistDirs,
             host: typeof options.host === "string" ? options.host : "127.0.0.1",
-            port,
+            port: Number.isFinite(portRaw) ? portRaw : 8080,
             authUsername: typeof options.username === "string" ? options.username : undefined,
             authPassword: typeof options.password === "string" ? options.password : undefined,
           });
@@ -6761,8 +6770,8 @@ export function registerCli(
         .option("--trust-principal-header", "Trust the X-Engram-Principal header for per-request principal resolution. Only enable when the server is behind a trusted proxy or when the auth token provides sufficient trust.")
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
-          const port = parseBindPort(options.port, 4318, "--port");
-          const maxBodyBytes = parsePositiveIntFlag(options.maxBodyBytes, 131072, "--max-body-bytes");
+          const portRaw = parseInt(String(options.port ?? "4318"), 10);
+          const maxBodyBytesRaw = parseInt(String(options.maxBodyBytes ?? "131072"), 10);
           // Start the HTTP server FIRST so the port is available immediately,
           // then initialize the orchestrator in the background.  Recall requests
           // that arrive during warmup still work — orchestrator.recall() awaits
@@ -6785,10 +6794,10 @@ export function registerCli(
             service: accessService,
             enabled: true,
             host: typeof options.host === "string" ? options.host : "127.0.0.1",
-            port,
+            port: Number.isFinite(portRaw) ? portRaw : 4318,
             authToken: cliTokenOverride ?? resolvedConfigAuthToken,
             principal: resolveAccessPrincipalOverride(options.principal, orchestrator.config.agentAccessHttp.principal),
-            maxBodyBytes,
+            maxBodyBytes: Number.isFinite(maxBodyBytesRaw) ? maxBodyBytesRaw : 131072,
             writeRateLimitMaxRequests: orchestrator.config.agentAccessHttp.writeRateLimitMaxRequests,
             writeRateLimitWindowMs: orchestrator.config.agentAccessHttp.writeRateLimitWindowMs,
             trustPrincipalHeader: options.trustPrincipalHeader === true || orchestrator.config.agentAccessHttp.trustPrincipalHeader === true,
@@ -8965,7 +8974,7 @@ export function registerCli(
             process.exit(1);
           }
           const peersShow = await import("./peers/index.js");
-          const validateIdShow: (id: string) => void = peersShow.assertValidPeerId;
+          const validateIdShow: (id: unknown) => void = peersShow.assertValidPeerId;
           try {
             validateIdShow(id);
           } catch (err) {
@@ -9131,7 +9140,7 @@ export function registerCli(
             process.exit(1);
           }
           const peersProfile = await import("./peers/index.js");
-          const validateIdProfile: (id: string) => void = peersProfile.assertValidPeerId;
+          const validateIdProfile: (id: unknown) => void = peersProfile.assertValidPeerId;
           try {
             validateIdProfile(id);
           } catch (err) {

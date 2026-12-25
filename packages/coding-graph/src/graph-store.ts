@@ -2411,13 +2411,19 @@ export class GraphStore {
     if (query.maxHops > MAX_TRAVERSE_PATHS_HOPS) {
       return { ok: false, code: "invalid_query" };
     }
-    const direction: TraverseDirection = query.direction === undefined ? "outgoing" : query.direction;
-    if (!["outgoing", "incoming", "both"].includes(direction)) {
+    const direction: TraverseDirection =
+      query.direction === undefined ? "outgoing" : query.direction;
+    if (
+      direction !== "outgoing" &&
+      direction !== "incoming" &&
+      direction !== "both"
+    ) {
       return { ok: false, code: "invalid_query" };
     }
     if (
       query.edgeTypes !== undefined &&
-      (!Array.isArray(query.edgeTypes) || !query.edgeTypes.every((e) => e === String(e)))
+      (!Array.isArray(query.edgeTypes) ||
+        !query.edgeTypes.every((e) => typeof e === "string"))
     ) {
       return { ok: false, code: "invalid_query" };
     }
@@ -2432,12 +2438,6 @@ export class GraphStore {
       !Number.isInteger(minHops) ||
       minHops < 1
     ) {
-      return { ok: false, code: "invalid_query" };
-    }
-    // An explicit minHops above maxHops is contradictory — the same refusal
-    // the Cypher parser gives `*4..3`. An omitted minHops stays implicit so
-    // `maxHops: 0` keeps its ok-with-no-hits contract.
-    if (query.minHops !== undefined && minHops > query.maxHops) {
       return { ok: false, code: "invalid_query" };
     }
     // maxPaths: reject a malformed EXPLICIT value rather than silently

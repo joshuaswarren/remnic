@@ -5,10 +5,12 @@ import path from "node:path";
  * Stale-projection-temp housekeeping.
  *
  * Rebuilds stage the new projection at `${outputPath}.tmp-<unique>` and only
- * then copy it into the live one (publishProjection). A crash mid-write leaves the
+ * publish it via commitPreparedFileAtomically. A crash mid-write leaves the
  * staging file and its SQLite sidecars behind; nothing else ever removes
- * them. A staging database and its sidecars age as one set:
- * a WAL can receive new writes without touching the database file.
+ * them. Files are only deleted once they are older than
+ * PROJECTION_TEMP_MAX_AGE_MS, and an in-flight rebuild refreshes its staging
+ * file's mtime on every chunk write, so a legitimately running rebuild is
+ * never swept.
  */
 export const PROJECTION_TEMP_MAX_AGE_MS = 15 * 60 * 1000;
 
@@ -25,7 +27,7 @@ export async function removeProjectionTemp(tempPath: string): Promise<void> {
   );
 }
 
-/** Delete staged files only when every file in their SQLite set is older than the max age. */
+/** Delete every `${outputPath}.tmp-*` staging file older than the max age. */
 export async function sweepStaleProjectionTemps(
   outputPath: string,
   maxAgeMs: number = PROJECTION_TEMP_MAX_AGE_MS,
@@ -39,26 +41,17 @@ export async function sweepStaleProjectionTemps(
   } catch {
     return; // directory may not exist yet on first build
   }
-  const staged = new Map<string, string[]>();
-  for (const name of names) {
-    if (!name.startsWith(prefix)) continue;
-    const suffix = SQLITE_SIDECAR_SUFFIXES.find((entry) => name.endsWith(entry));
-    const database = suffix ? name.slice(0, -suffix.length) : name;
-    const files = staged.get(database) ?? [];
-    files.push(path.join(dir, name));
-    staged.set(database, files);
-  }
-
   await Promise.all(
-    [...staged.values()].map(async (files) => {
-      try {
-        const stats = await Promise.all(files.map((file) => stat(file)));
-        if (stats.every(({ mtimeMs }) => mtimeMs < cutoff)) {
-          await Promise.all(files.map((file) => rm(file, { force: true })));
+    names
+      .filter((name) => name.startsWith(prefix))
+      .map(async (name) => {
+        const filePath = path.join(dir, name);
+        try {
+          const { mtimeMs } = await stat(filePath);
+          if (mtimeMs < cutoff) await rm(filePath, { force: true });
+        } catch {
+          /* raced writer — leave it */
         }
-      } catch {
-        /* raced writer — leave the remaining files */
-      }
-    }),
+      }),
   );
 }

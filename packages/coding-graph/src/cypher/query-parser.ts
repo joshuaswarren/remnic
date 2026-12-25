@@ -1489,9 +1489,9 @@ export function executeAst(store: GraphStore, ast: CypherAst): CypherResult {
           direction: rel.direction,
           ...(rel.types.length > 0 ? { edgeTypes: rel.types } : {}),
           // Push minHops into the store so its maxPaths cap counts only
-          // in-range paths ('Path cap ignores hop minimum'); a `*0` bound
-          // stays implicit — explicit 1 against maxHops 0 is contradictory.
-          minHops: rel.maxHops === 0 ? undefined : Math.max(1, rel.minHops),
+          // in-range paths, not the shorter prefixes an exact *N must walk
+          // (cursor Bugbot: 'Path cap ignores hop minimum').
+          minHops: Math.max(1, rel.minHops),
           maxHops: rel.maxHops,
         });
         if (!tp.ok) {

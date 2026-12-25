@@ -197,7 +197,12 @@ export function isPreferenceEvidence(
   const isStated = category === "preference" || (category === "correction" && (opts?.includeCorrections ?? true));
   if (!isFact && !isStated) return false;
   if (status && status !== "active") return false;
-  if ((confidence ?? 0) < (opts?.minConfidence ?? 0.3)) return false;
+  // (confidence ?? 0) does not catch NaN - ?? only traps null/undefined - so a
+  // NaN-confidence entry passed this gate and then degraded every confidence
+  // comparison it reached (NaN is falsy, so confDiff fell through to recency
+  // and the strongest-source ordering silently became recency-only).
+  if (confidence === undefined || !Number.isFinite(confidence)) return false;
+  if (confidence < (opts?.minConfidence ?? 0.3)) return false;
   if (isFact) return FACT_PREFERENCE_LANGUAGE_PATTERN.test(content) || FACT_USE_CONTEXT_PATTERN.test(content);
   return Boolean(content) && content.trim().length >= 10;
 }

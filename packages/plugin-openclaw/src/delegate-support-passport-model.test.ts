@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import test, { type TestContext } from "node:test";
+import test from "node:test";
 
 import type { SupportPassportModelJob, SupportPassportModelRoute } from "@remnic/core";
 import { initLogger, resetLogger } from "@remnic/core/logger";
@@ -750,26 +750,13 @@ test("delegate shutdown stops transient completion retries", async () => {
   }
 });
 
-/** The shutdown report, or a failure once the worker has stopped without one.
- * Waiting for the report alone would never end. */
-function reportOrFail<T>(report: Promise<T>, stopped: Promise<void>): Promise<T> {
-  return Promise.race([report, stopped.then(() => assert.fail("the worker stopped without a shutdown report"))]);
-}
-
-/** The worker drops a shutdown report after 250 ms. A stalled host can use that
- * up before the report is sent, so these tests run without request timeouts. */
-function keepShutdownReport(t: TestContext): void {
-  t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
-}
-
-test("delegate shutdown settles a claimed job before the worker stops", async (t) => {
-  keepShutdownReport(t);
+test("delegate shutdown settles a claimed job before the worker stops", async () => {
   const job: SupportPassportModelJob = {
     id: "c871fab2-2f1c-478c-af4c-8c4a755d8074",
     messages: [{ role: "user", content: "What helps?" }],
     temperature: 0,
     maxTokens: 100,
-    timeoutMs: 60_000,
+    timeoutMs: 5_000,
     operation: "support-passport-answer",
     jsonSchema: { name: "answer", schema: { type: "object" } },
   };
@@ -823,7 +810,7 @@ test("delegate shutdown settles a claimed job before the worker stops", async (t
     await service.start();
     await claimed.promise;
     const stopped = service.stop();
-    assert.deepEqual(await reportOrFail(completion.promise, stopped), { id: job.id, result: null });
+    assert.deepEqual(await completion.promise, { id: job.id, result: null });
     await stopped;
   } finally {
     await service.stop();
@@ -831,15 +818,14 @@ test("delegate shutdown settles a claimed job before the worker stops", async (t
   }
 });
 
-test("delegate shutdown replaces an aborted result post with a bounded null completion", async (t) => {
-  keepShutdownReport(t);
+test("delegate shutdown replaces an aborted result post with a bounded null completion", async () => {
   const job: SupportPassportModelJob = {
     id: "b871fab2-2f1c-478c-af4c-8c4a755d8073",
     claimId: "c871fab2-2f1c-478c-af4c-8c4a755d8074",
     messages: [{ role: "user", content: "What helps?" }],
     temperature: 0,
     maxTokens: 100,
-    timeoutMs: 60_000,
+    timeoutMs: 5_000,
     operation: "support-passport-answer",
     jsonSchema: { name: "answer", schema: { type: "object" } },
   };
@@ -900,7 +886,7 @@ test("delegate shutdown replaces an aborted result post with a bounded null comp
     await service.start();
     await firstCompletion.promise;
     const stopped = service.stop();
-    assert.deepEqual(await reportOrFail(shutdownCompletion.promise, stopped), {
+    assert.deepEqual(await shutdownCompletion.promise, {
       id: job.id,
       claimId: job.claimId,
       result: null,
@@ -913,15 +899,14 @@ test("delegate shutdown replaces an aborted result post with a bounded null comp
   }
 });
 
-test("delegate shutdown settles a claim whose acknowledgement response was interrupted", async (t) => {
-  keepShutdownReport(t);
+test("delegate shutdown settles a claim whose acknowledgement response was interrupted", async () => {
   const job: SupportPassportModelJob = {
     id: "b871fab2-2f1c-478c-af4c-8c4a755d8085",
     claimId: "c871fab2-2f1c-478c-af4c-8c4a755d8086",
     messages: [{ role: "user", content: "What helps?" }],
     temperature: 0,
     maxTokens: 100,
-    timeoutMs: 60_000,
+    timeoutMs: 5_000,
     operation: "support-passport-answer",
     jsonSchema: { name: "answer", schema: { type: "object" } },
   };
@@ -972,7 +957,7 @@ test("delegate shutdown settles a claim whose acknowledgement response was inter
     await service.start();
     await acknowledgementProcessed.promise;
     const stopped = service.stop();
-    assert.deepEqual(await reportOrFail(shutdownCompletion.promise, stopped), {
+    assert.deepEqual(await shutdownCompletion.promise, {
       id: job.id,
       claimId: job.claimId,
       result: null,

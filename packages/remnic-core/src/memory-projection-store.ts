@@ -376,28 +376,11 @@ export function openProjectionReadonly(memoryDir: string): BetterSqlite3Database
   // full-corpus scans on every memory list.
   if (!fs.existsSync(dbPath)) return null;
   try {
-    const db = projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
-    // One transaction for the whole read, so that a rebuild published in between cannot mix into it.
-    // This takes no lock yet. Closing the connection ends it.
-    db.exec("BEGIN");
-    return db;
+    return projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
   } catch (error) {
     logProjectionOpenFailure(memoryDir, error);
     return null;
   }
-}
-
-/**
- * Let writers in while a long read pauses. Outside WAL mode an open read makes
- * every writer wait, so it ends here and starts again. True when it did: the
- * rows after the pause can then be from a newer build. In WAL mode nobody
- * waits for a reader, and the read goes on with the content it started with.
- * Call it after the first statement, when the mode is known without a wait.
- */
-export function releaseProjectionRead(db: BetterSqlite3Database): boolean {
-  if (db.pragma("journal_mode", { simple: true }) === "wal") return false;
-  db.exec("COMMIT; BEGIN");
-  return true;
 }
 
 export type ProjectionHealthState = "absent" | "openable" | "present-but-invalid" | "unopenable";

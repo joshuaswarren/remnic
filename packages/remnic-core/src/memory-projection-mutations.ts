@@ -4,10 +4,8 @@ import { assertPathInsideRoot } from "./utils/path-containment.js";
 import { getMemoryProjectionPath, initializeMemoryProjectionDb } from "./memory-projection-store.js";
 import { type BetterSqlite3Database, openBetterSqlite3 } from "./runtime/better-sqlite.js";
 
-/** The longest one try may hold the event loop while the database is locked. */
-const PROJECTION_WRITE_BUSY_TIMEOUT_MS = 20;
-/** Together about 5 s: a rebuild holds the write lock while it copies its pages in. */
-const PROJECTION_WRITE_RETRY_COUNT = 40;
+const PROJECTION_WRITE_BUSY_TIMEOUT_MS = 100;
+const PROJECTION_WRITE_RETRY_COUNT = 4;
 const PROJECTION_WRITE_RETRY_DELAY_MS = 100;
 
 function isSqliteBusyError(error: unknown): boolean {
