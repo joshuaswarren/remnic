@@ -38,6 +38,13 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+// Home/adjacent repo keys are derived with the server's own rule
+// (watercooler-recall.ts): deployed namespaces can carry a principal or
+// team prefix (`<principal>-project-<id>`, `team-<id>-project-<hash>`)
+// before the `-branch-` suffix, and stripping only the suffix let a member
+// in `team-b-project-x` read as adjacent to a home of `team-a-project-x` —
+// the adjacency check passed without ever leaving the home project.
+import { watercoolerProjectKey } from "../packages/remnic-core/src/watercooler-recall.js";
 
 import {
   EngramAccessHttpServer,
@@ -127,15 +134,6 @@ function parseArgs(argv: readonly string[]): Options {
     );
   }
   return options;
-}
-
-/**
- * Watercooler pattern projects are project keys, so a configured home
- * namespace that carries a branch suffix must be stripped before comparison.
- */
-function projectKeyFromNamespace(namespace: string): string {
-  const branch = namespace.indexOf("-branch-");
-  return branch < 0 ? namespace : namespace.slice(0, branch);
 }
 
 function requireValue(flag: string, value: string | undefined): string {
@@ -602,9 +600,11 @@ async function main(): Promise<number> {
         staging = await provisionStagingServer(stagingRoot, repos);
       } catch (error) {
         // Config/spawn failures can echo env-derived values (CodeQL flags
-        // clear-text logging of them), so the console gets a static line.
-        console.error("staging provisioning failed");
-        throw new Error("staging provisioning failed");
+        // clear-text logging of them), so the console gets a static line
+        // plus the error class name, which carries no values.
+        const kind = error instanceof Error ? error.name : "unknown";
+        console.error(`staging provisioning failed (${kind})`);
+        throw new Error(`staging provisioning failed (${kind})`);
       }
       baseUrl = staging.baseUrl;
       token = staging.token;
@@ -699,28 +699,37 @@ async function main(): Promise<number> {
       log.record(
         "latency-under-budget",
         latencyMs < options.latencyBudgetMs,
-        `round trip ${latencyMs.toFixed(0)} ms < ${options.latencyBudgetMs} ms budget (server latencyMs ${cooled.data?.latencyMs !== undefined ? String(cooled.data.latencyMs) : "?"})`
+        `round trip ${latencyMs.toFixed(0)} ms against ${options.latencyBudgetMs} ms budget (server latencyMs ${cooled.data?.latencyMs !== undefined ? String(cooled.data.latencyMs) : "?"})`
       );
 
-      // Pattern projects are project keys, and member namespaces can carry a
-      // branch suffix, so both sides are normalized to project keys before
-      // the home-repo comparison (homeNamespace is guaranteed set: local
-      // mode derives it, deployed mode requires it).
-      const homeProjectKey = projectKeyFromNamespace(homeNamespace ?? "");
-      const adjacent = discovery.patterns.filter(
-        (pattern) =>
-          pattern.projects.length > 0 &&
-          pattern.members.length > 0 &&
-          pattern.projects.some((project) => project !== homeProjectKey) &&
-          pattern.members.every((member) => projectKeyFromNamespace(member.namespace) !== homeProjectKey)
-      );
-      log.record(
-        "adjacent-repo-discovery",
-        adjacent.length > 0,
-        adjacent.length > 0
-          ? `${adjacent.length} pattern(s) span repos other than the home repo (${adjacent[0].projects.join(", ")})`
-          : `no pattern crossed the home repo boundary; projects seen: ${discovery.patterns.map((pattern) => pattern.projects.join("+")).join("; ") || "none"}`
-      );
+      // Pattern projects are project keys, and member namespaces are keyed
+      // with the server's own watercoolerProjectKey rule (principal/team
+      // prefixes and the -branch- suffix both strip). A home namespace that
+      // maps to no project key cannot anchor the exclusion, so the check
+      // refuses instead of comparing against nothing.
+      const homeProjectKey = watercoolerProjectKey(homeNamespace ?? "");
+      if (!homeProjectKey) {
+        log.record(
+          "adjacent-repo-discovery",
+          false,
+          "the home namespace does not map to a project key under the server's rule; cannot tell home from adjacent"
+        );
+      } else {
+        const adjacent = discovery.patterns.filter(
+          (pattern) =>
+            pattern.projects.length > 0 &&
+            pattern.members.length > 0 &&
+            pattern.projects.some((project) => project !== homeProjectKey) &&
+            pattern.members.every((member) => watercoolerProjectKey(member.namespace) !== homeProjectKey)
+        );
+        log.record(
+          "adjacent-repo-discovery",
+          adjacent.length > 0,
+          adjacent.length > 0
+            ? `${adjacent.length} pattern(s) span repos other than the home repo (${adjacent[0].projects.join(", ")})`
+            : `no pattern crossed the home repo boundary; projects seen: ${discovery.patterns.map((pattern) => pattern.projects.join("+")).join("; ") || "none"}`
+        );
+      }
 
       if (discovery.unavailable === undefined) {
         log.record(
@@ -766,7 +775,7 @@ async function main(): Promise<number> {
 
     if (options.report) {
       const report = {
-        goal: "G19 fuzzy watercooler staging verification",
+        goal: "G27 fuzzy watercooler staging verification",
         mode: external ? "external-staging" : "local-staging",
         target: baseUrl,
         latencyBudgetMs: options.latencyBudgetMs,
