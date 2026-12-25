@@ -33,7 +33,9 @@ export function parseCountOption(raw: unknown, fallback: number, flag: string): 
 export function parseFiniteNonNegativeOption(raw: unknown, fallback: number, flag: string): number {
   if (raw === undefined) return fallback;
   // oxlint-disable-next-line anti-slop/no-runtime-typeof
-  const value = typeof raw === "string" ? Number.parseFloat(raw) : Number.NaN;
+  const text = typeof raw === "string" ? raw.trim() : "";
+  // parseFloat truncates ("0.2x" -> 0.2); the whole token must be a float
+  const value = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text) ? Number(text) : Number.NaN;
   if (!Number.isFinite(value) || value < 0) {
     throw new Error(`${flag} must be a finite non-negative number, got ${String(raw)}`);
   }
