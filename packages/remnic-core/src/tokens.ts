@@ -83,7 +83,7 @@ function oauthTokenPrefix(connector: string): string | undefined {
   return undefined;
 }
 
-function defaultTokensPath(): string {
+export function defaultTokensPath(): string {
   return path.join(resolveHomeDir(), ".remnic", "tokens.json");
 }
 

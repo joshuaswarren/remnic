@@ -16,6 +16,7 @@ import {
 } from "@remnic/core";
 import {
   buildOAuthRequestHandler,
+  DynamicClientRegistry,
   oauthConnectorIdForRedirect,
   OAuthState,
   parseOAuthConfig,
@@ -266,10 +267,12 @@ test("OAuth discovery documents are served unauthenticated and truthful", async 
     assert.equal(asBody.authorization_endpoint, `${h.issuer}/authorize`);
     assert.equal(asBody.token_endpoint, `${h.issuer}/token`);
     assert.deepEqual(asBody.code_challenge_methods_supported, ["S256"]);
-    // Truthfully narrowed: only the single configured method + grant.
-    assert.deepEqual(asBody.token_endpoint_auth_methods_supported, ["client_secret_post"]);
+    // Truthful: the static client's configured method plus the public
+    // method dynamic clients use; DCR is advertised now that registerClient
+    // exists and POST /register is mounted.
+    assert.deepEqual(asBody.token_endpoint_auth_methods_supported, ["client_secret_post", "none"]);
     assert.deepEqual(asBody.grant_types_supported, ["authorization_code"]);
-    assert.equal(asBody.registration_endpoint, undefined, "DCR must not be advertised");
+    assert.equal(asBody.registration_endpoint, `${h.issuer}/register`);
 
     // 401 challenge advertises the resource metadata URL (RFC 9728).
     const unauth = await fetch(`${h.issuer}/mcp`, { method: "POST" });
@@ -1122,5 +1125,128 @@ test("approved transactions survive the pending TTL while the authorization code
     assert.equal(afterCode?.status, "expired");
   } finally {
     t.mock.timers.reset();
+  }
+});
+
+test("dynamic client registration: metadata advertises /register, public client adds with no secret", async () => {
+  const h = await startHarness();
+  try {
+    const discovery = await fetch(`${h.issuer}/.well-known/oauth-authorization-server`);
+    assert.equal(discovery.status, 200);
+    const meta = (await discovery.json()) as { registration_endpoint?: string; token_endpoint_auth_methods_supported?: string[] };
+    assert.equal(meta.registration_endpoint, `${h.issuer}/register`, "metadata must advertise /register once dynamic registration exists");
+    assert.ok(meta.token_endpoint_auth_methods_supported?.includes("none"), "metadata must advertise the public-client auth method");
+
+    // Claude-shaped registration: https callback, public client, PKCE only.
+    const regResp = await fetch(`${h.issuer}/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        redirect_uris: [CLAUDE_REDIRECT_URI],
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
+        client_name: "claude-app-test",
+      }),
+    });
+    assert.equal(regResp.status, 201, `registration must succeed: ${await regResp.clone().text()}`);
+    const registered = (await regResp.json()) as {
+      client_id: string;
+      client_id_issued_at: number;
+      token_endpoint_auth_method: string;
+      redirect_uris: string[];
+      client_secret?: string;
+    };
+    assert.match(registered.client_id, /^dyn-/);
+    assert.equal(registered.token_endpoint_auth_method, "none");
+    assert.deepEqual(registered.redirect_uris, [CLAUDE_REDIRECT_URI]);
+    assert.equal(registered.client_secret, undefined, "public clients must not be minted a secret");
+
+    // Full authorize -> approve -> exchange WITHOUT any client secret.
+    const verifier = randomBytes(48).toString("base64url");
+    const challenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
+    const authorizeUrl = new URL("/authorize", h.issuer);
+    authorizeUrl.searchParams.set("response_type", "code");
+    authorizeUrl.searchParams.set("client_id", registered.client_id);
+    authorizeUrl.searchParams.set("redirect_uri", CLAUDE_REDIRECT_URI);
+    authorizeUrl.searchParams.set("state", "dcr-e2e");
+    authorizeUrl.searchParams.set("code_challenge", challenge);
+    authorizeUrl.searchParams.set("code_challenge_method", "S256");
+    const page = await fetch(authorizeUrl);
+    assert.equal(page.status, 200);
+
+    const pendingResp = await fetch(`${h.issuer}/oauth/pending`, {
+      headers: { authorization: `Bearer ${OPERATOR_TOKEN}` },
+    });
+    const pendingBody = (await pendingResp.json()) as {
+      pending: Array<{ ref: string; clientId: string }>;
+    };
+    const txn = pendingBody.pending[0];
+    assert.equal(txn.clientId, registered.client_id);
+    const approveResp = await fetch(`${h.issuer}/oauth/pending/${txn.ref}/approve`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${OPERATOR_TOKEN}` },
+    });
+    assert.equal(approveResp.status, 200);
+    const approveBody = (await approveResp.json()) as { redirect: string };
+    const code = new URL(approveBody.redirect).searchParams.get("code") ?? "";
+
+    const tokenResp = await fetch(`${h.issuer}/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        code_verifier: verifier,
+        redirect_uri: CLAUDE_REDIRECT_URI,
+        client_id: registered.client_id,
+      }),
+    });
+    assert.equal(tokenResp.status, 200, `secret-less exchange must succeed: ${await tokenResp.clone().text()}`);
+    const tokens = (await tokenResp.json()) as { access_token: string };
+    assert.match(tokens.access_token, /^remnic_ca_/);
+
+    const init = await mcpInitialize(h, tokens.access_token);
+    assert.equal(init.status, 200, "dynamic-client token must be accepted on /mcp");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("dynamic client registration validation: https-only, single grant, persisted across instances", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-dcr-"));
+  const regPath = path.join(dir, "oauth-clients.json");
+  try {
+    const r1 = new DynamicClientRegistry(regPath);
+    const client = r1.register({
+      redirect_uris: [CLAUDE_REDIRECT_URI],
+      grant_types: ["authorization_code"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+      client_name: "persist-me",
+    });
+    assert.ok(r1.getClient(client.client_id), "registered client must resolve immediately");
+
+    const r2 = new DynamicClientRegistry(regPath);
+    assert.equal(r2.getClient(client.client_id)?.client_name, "persist-me", "registration must survive a registry restart");
+    assert.equal(r2.getClient("dyn-does-not-exist"), undefined);
+
+    const { chmodSync, statSync } = await import("node:fs");
+    const mode = statSync(regPath).mode & 0o777;
+    assert.equal(mode, 0o600, "registrations file must be owner-only");
+
+    assert.throws(() => r1.register({ redirect_uris: ["http://claude.ai/api/mcp/auth_callback"] }), /https/);
+    assert.throws(() => r1.register({ redirect_uris: [] }), /between 1 and 5/);
+    assert.throws(
+      () => r1.register({ redirect_uris: [CLAUDE_REDIRECT_URI], grant_types: ["refresh_token"] }),
+      /authorization_code/,
+    );
+    assert.throws(
+      () => r1.register({ redirect_uris: [CLAUDE_REDIRECT_URI], token_endpoint_auth_method: "client_secret_post" }),
+      /none/,
+    );
+    assert.throws(() => r1.register({ redirect_uris: ["not a url"] }), /valid URL/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
