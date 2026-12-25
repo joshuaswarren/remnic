@@ -82,3 +82,13 @@ export function raceAbort<T>(
     if (onAbort) signal.removeEventListener("abort", onAbort);
   });
 }
+
+export function raceTimeout<T, F>(
+  promise: Promise<T>,
+  ms: number,
+  fallback: F,
+): Promise<T | F> {
+  const deadline = Promise.withResolvers<F>();
+  const timer = setTimeout(deadline.resolve, ms, fallback);
+  return Promise.race([promise, deadline.promise]).finally(() => clearTimeout(timer));
+}

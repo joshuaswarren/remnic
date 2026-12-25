@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { abortError, isAbortError, isDeadlineAbort, raceAbort, throwIfAborted } from "./abort-error.js";
+import { abortError, isAbortError, isDeadlineAbort, raceAbort, raceTimeout, throwIfAborted } from "./abort-error.js";
 import { log } from "./logger.js";
 import { clearQmdResultCaches, getCachedQmdSearch, setCachedQmdSearch } from "./memory-cache.js";
 import { QmdDaemonSession } from "./qmd-daemon-session.js";
@@ -1064,8 +1064,8 @@ export class QmdClient
         // Only stop waiting. Other callers still need the shared daemon to warm up.
         await raceAbort(this.probeDaemon(), signal, "QMD daemon probe aborted");
       } catch (error) {
-        if (signal?.aborted && isAbortError(error)) return false;
-        throw error;
+        if (!(signal?.aborted && isAbortError(error))) throw error;
+        return false;
       }
     }
     return cliOk || this.daemonAvailable;
@@ -1103,18 +1103,12 @@ export class QmdClient
       );
       this.daemonSessionPath = daemonSessionPath;
     }
-    // Race start() against a short window: fail fast if still loading; the
-    // underlying promise continues so the process is NOT killed.
-    const PROBE_QUICK_TIMEOUT_MS = 3_000;
-    const deadline = Promise.withResolvers<false>();
-    const timer = setTimeout(deadline.resolve, PROBE_QUICK_TIMEOUT_MS, false);
     try {
-      const ok = await Promise.race([this.daemonSession.start(), deadline.promise]);
+      // Race start() against a short window: fail fast if still loading; the
+      // underlying promise continues so the process is NOT killed.
+      const ok = await raceTimeout(this.daemonSession.start(), 3_000, false);
       if (!ok) {
-        const loading = this.daemonSession.isLoading();
-        log.debug(
-          `QMD daemon: stdio session not ready within ${PROBE_QUICK_TIMEOUT_MS}ms probe window${loading ? " (still loading)" : ""}`
-        );
+        log.debug(`QMD daemon: stdio session not ready within 3000ms probe window${this.daemonSession.isLoading() ? " (still loading)" : ""}`);
         this.daemonAvailable = false;
         return false;
       }
@@ -1126,8 +1120,6 @@ export class QmdClient
       log.debug(`QMD daemon: probe failed: ${err}`);
       this.daemonAvailable = false;
       return false;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
