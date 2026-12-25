@@ -2445,7 +2445,11 @@ export class GraphStore {
     // not an empty result (rule 51: surface what's wrong). The Cypher
     // parser rejects the same `*4..3` in query-parser.ts; direct callers
     // of the store get the same refusal instead of a silent empty page.
-    if (minHops > query.maxHops) {
+    // Only an EXPLICIT minHops counts as contradictory: the implicit
+    // default 1 must keep `maxHops: 0` answering ok with no hits (a
+    // path cannot have fewer edges than one), as the `*N` form's
+    // degree-bound check does — it too requires both bounds provided.
+    if (query.minHops !== undefined && minHops > query.maxHops) {
       return { ok: false, code: "invalid_query" };
     }
     // maxPaths: reject a malformed EXPLICIT value rather than silently

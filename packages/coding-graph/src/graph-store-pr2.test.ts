@@ -839,6 +839,18 @@ test("traversePaths: minHops above maxHops is rejected, not an empty result", as
     // The boundary itself stays valid: equal bounds mean an exact hop count.
     const exact = store.traversePaths({ start: "mp.a", minHops: 2, maxHops: 2 });
     assert.equal(exact.ok, true, "minHops === maxHops is the *N form");
+    // Only an EXPLICIT minHops contradicts: the implicit default 1 keeps
+    // `maxHops: 0` on its documented ok-with-no-hits contract.
+    const zeroImplicit = store.traversePaths({ start: "mp.a", maxHops: 0 });
+    assert.equal(zeroImplicit.ok, true, "implicit min 1 vs maxHops 0 is not contradictory");
+    if (!zeroImplicit.ok) throw new Error("expected ok");
+    assert.deepEqual(zeroImplicit.hits, []);
+    const zeroExplicit = store.traversePaths({
+      start: "mp.a", minHops: 1, maxHops: 0,
+    });
+    assert.equal(zeroExplicit.ok, false, "explicit 1..0 is contradictory");
+    if (zeroExplicit.ok) throw new Error("expected failure");
+    assert.equal(zeroExplicit.code, "invalid_query");
   } finally {
     await dispose(store, dir);
   }
