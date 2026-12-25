@@ -48,8 +48,9 @@ import {
   normalizeProjectionTags,
 } from "../memory-projection-format.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
-import { commitPreparedFileAtomically } from "./atomic-file.js";
 import { settleProjectionJournal } from "./projection-journal.js";
+import { backupLiveProjection, publishProjection } from "./projection-publish.js";
+import { stampProjectionBuild } from "../memory-projection-stamp.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 
@@ -836,8 +837,8 @@ async function writeProjectionDb(
     `);
 
     // Chunked per-1000 transactions + yield: this staged file only becomes
-    // live at commitPreparedFileAtomically, so consistency lives at the
-    // atomic install, not at one giant transaction (checks 133-135 stall).
+    // live at publishProjection, so consistency lives at that one
+    // transaction, not at a giant one here (checks 133-135 stall).
     const insertChunked = async <T>(rows: readonly T[], insert: (row: T) => void): Promise<void> => {
       for (let i = 0; i < rows.length; i += 1000) {
         if (i === projectionWriteFaultForTests.chunkIndex * 1000 && projectionWriteFaultForTests.chunkIndex >= 0) {
@@ -982,6 +983,7 @@ async function writeProjectionDb(
           governance.report,
         );
       }
+      stampProjectionBuild(db);
     })();
   } finally {
     db.close();
@@ -1116,18 +1118,15 @@ export async function rebuildMemoryProjection(
       throw err;
     }
     try {
-      await throwIfProjectionRebuildAborted(options.signal);
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
-      await throwIfProjectionRebuildAborted(options.signal);
-      backupPath = await commitPreparedFileAtomically(
-        tempPath,
-        outputPath,
-        backupPath,
-        () => throwIfProjectionRebuildAborted(options.signal),
-      );
+      if (backupPath && !(await backupLiveProjection(outputPath, backupPath, options.signal))) backupPath = undefined;
+      await publishProjection(tempPath, outputPath, options.signal);
     } catch (err) {
-      if (options.signal?.aborted) await removeProjectionTemp(tempPath);
+      // The old projection is still in use, so a backup of it would only push out a real one.
+      if (backupPath) await rm(path.dirname(path.dirname(backupPath)), { recursive: true, force: true });
       throw err;
+    } finally {
+      await removeProjectionTemp(tempPath);
     }
     await pruneProjectionBackups(options.memoryDir, backupPath);
   }

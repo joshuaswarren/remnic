@@ -136,7 +136,9 @@ test("partial QMD rows are kept when local search finds no token overlap", async
   assert.ok(result.sourcesUsed.includes("hot_qmd"));
 });
 
-test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock without waiting", async (t) => {
+// A lock that keeps readers out exists only outside WAL mode. In WAL mode the index answers while a writer holds it.
+for (const [mode, source] of [["wal", "local_fts5"], ["delete", "local_lexical"]] as const) {
+test(`HTTP recall uses the FTS5 projection and does not wait for an exclusive lock (journal_mode ${mode})`, async (t) => {
   const { id, memoryDir, orchestrator, recall } = await fixture(t);
   await orchestrator.storage.writeMemory("preference", "Magnolia headset preference.", {
     source: "conversation", tags: ["support-passport-card"],
@@ -148,12 +150,13 @@ test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock 
   assert.ok(indexed.result.sourcesUsed.includes("local_fts5"));
   const writer = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
   try {
+    assert.equal(writer.pragma(`journal_mode = ${mode}`, { simple: true }), mode);
     writer.exec("BEGIN EXCLUSIVE");
     orchestrator.qmd.isAvailable = () => false;
     orchestrator.qmd.probe = async () => new Promise<never>(() => {});
     const locked = await recall("Citrine port");
     assert.deepEqual(locked.result.memoryIds, [id]);
-    assert.ok(locked.result.sourcesUsed.includes("local_lexical"));
+    assert.ok(locked.result.sourcesUsed.includes(source));
     // The bound proves the busy projection lock did not block the recall: a
     // regression that waited on the lock would blow the 1000 ms client
     // timeout. Healthy hosts land under 150 ms; loaded hosts run slower.
@@ -165,6 +168,7 @@ test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock 
     writer.close();
   }
 });
+}
 
 // The whole point is a search slower than the old 30 ms abort: a real clock is
 // the system under test here, so a genuine 120 ms delay is deliberate (rule

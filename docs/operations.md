@@ -622,6 +622,10 @@ Operational guarantees:
 - scoped projection rebuilds only replace rows inside the selected window; out-of-scope rows stay untouched
 - timeline reads fail open to the lifecycle ledger when projection data is unavailable
 - projection writes use a separate derived SQLite store under `state/memory-projection.sqlite`
+- the store runs in SQLite's WAL mode, so reads do not wait for a writer. Two side files, `-wal` and `-shm`, can sit beside it while it is in use. They belong to the database: copy or remove all three together, and only while no Remnic process runs. On a file system without shared memory the store stays in the older mode, and a write can hold up reads
+- a process that can only read the `state` folder, such as one with a read-only mount, cannot open the store while no other process has it open. It then reads the memory files instead, which is slower
+- a rebuild is written into the existing store in one transaction. It waits up to 30 seconds for a lock; after that it fails and the old projection stays in use
+- restart every Remnic process after an update from a version without WAL mode. An older process that rebuilds the projection replaces the file, which is not safe while newer processes have it open
 
 ## Memory Governance Maintenance
 
