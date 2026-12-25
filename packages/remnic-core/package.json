@@ -1,6 +1,6 @@
 {
   "name": "@remnic/core",
-  "version": "10.0.261",
+  "version": "10.0.263",
   "description": "Framework-agnostic Remnic memory engine — orchestrator, storage, extraction, search, trust zones",
   "type": "module",
   "main": "dist/index.js",
@@ -954,6 +954,26 @@
       "types": "./dist/embedding-fallback.d.ts",
       "remnic-source": "./src/embedding-fallback.ts",
       "import": "./dist/embedding-fallback.js"
+    },
+    "./embedding-procrustes": {
+      "types": "./dist/embedding-procrustes.d.ts",
+      "remnic-source": "./src/embedding-procrustes.ts",
+      "import": "./dist/embedding-procrustes.js"
+    },
+    "./embedding-procrustes.js": {
+      "types": "./dist/embedding-procrustes.d.ts",
+      "remnic-source": "./src/embedding-procrustes.ts",
+      "import": "./dist/embedding-procrustes.js"
+    },
+    "./observation-hysteresis": {
+      "types": "./dist/observation-hysteresis.d.ts",
+      "remnic-source": "./src/observation-hysteresis.ts",
+      "import": "./dist/observation-hysteresis.js"
+    },
+    "./observation-hysteresis.js": {
+      "types": "./dist/observation-hysteresis.d.ts",
+      "remnic-source": "./src/observation-hysteresis.ts",
+      "import": "./dist/observation-hysteresis.js"
     },
     "./host-embedding-provider": {
       "types": "./dist/host-embedding-provider.d.ts",
@@ -3500,7 +3520,7 @@
     "core"
   ],
   "peerDependencies": {
-    "@remnic/coding-graph": "^10.0.261"
+    "@remnic/coding-graph": "^10.0.263"
   },
   "peerDependenciesMeta": {
     "@remnic/coding-graph": {
