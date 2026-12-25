@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 
 import {
@@ -39,6 +42,15 @@ test("non-active and superseded candidates are skipped, so a linked supersession
   const linked = { ...NEVER, supersededBy: "always-note" };
   const got = detectInBatchRecallContradictions(pair({ ...ALWAYS, id: "always-note" }, linked));
   assert.deepEqual(got, []); // the supersession link disqualifies the pair outright
+
+  // two active candidates with distinct ids and no supersededBy, joined only by a supersedes link
+  const a = { ...ALWAYS, id: "always-note", supersedes: "never-note" };
+  const b = { ...NEVER, id: "never-note" };
+  assert.deepEqual(detectInBatchRecallContradictions(pair(a, b)), []); // linked: no alert
+  assert.equal(
+    detectInBatchRecallContradictions(pair({ ...ALWAYS, id: "always-note" }, b)).length,
+    1
+  ); // unlinked: the same pair conflicts
 });
 
 test("two positives, two neutrals, or one neutral one positive are not conflicts", () => {
@@ -115,13 +127,21 @@ test("a queue pair also matches when the query alone names its conflict", () => 
 });
 
 test("a broken review queue read never fails recall", () => {
-  const got = collectRecallContradictionAlerts({
-    memoryDir: "/nonexistent/no-such-memory-dir-here",
-    recalledResults: pair(ALWAYS, NEVER),
-    query: "",
-  });
-  assert.equal(got.length, 1); // the live-conflict detection still ran
-  assert.equal(got[0].source, "live-conflict");
+  // a regular file where the queue directory belongs: existsSync passes, so listPairs reaches a failing readdirSync
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remnic-broken-queue-"));
+  try {
+    fs.mkdirSync(path.join(dir, ".review"));
+    fs.writeFileSync(path.join(dir, ".review", "contradictions"), "not a directory");
+    const got = collectRecallContradictionAlerts({
+      memoryDir: dir,
+      recalledResults: pair(ALWAYS, NEVER),
+      query: "",
+    });
+    assert.equal(got.length, 1); // the live-conflict detection still ran
+    assert.equal(got[0].source, "live-conflict");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("queue alerts fill the cap first and the same pair never appears twice", () => {
