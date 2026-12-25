@@ -95,7 +95,7 @@ function registeredCommand(...segments: string[]): RecCmd {
   // SAFETY: registration reads only orchestrator.config; the serve actions
   // under test throw on the flag parse before they touch storage.
   registerCli(api, orchestrator as Orchestrator);
-  let node: RecCmd | undefined = program.root.children.get(path[0]!);
+  let node: RecCmd | undefined = program.root.children.get(segments[0]!);
   for (const segment of segments.slice(1)) {
     node = node?.children.get(segment);
   }
