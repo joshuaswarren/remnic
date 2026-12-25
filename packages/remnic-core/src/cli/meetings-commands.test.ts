@@ -37,9 +37,7 @@ function fakeCommandTree() {
 	// only read the captured actions and never touch real command behavior.
 	const cli = {
 		command: (sub: string) => chain(sub),
-		// SAFETY: this closing cast is the same single recording-fake seam.
-		// oxlint-disable-next-line anti-slop/no-chained-type-assertions
-	} as unknown as CliCommand;
+	} as unknown as CliCommand; // oxlint-disable-line anti-slop/no-chained-type-assertions
 	return { actions, cli };
 }
 
