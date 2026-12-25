@@ -104,5 +104,28 @@ test("LCM releases its write reservation and rolls back indexed rows on a failed
 
     await engine.enqueueObserveMessages(session, [message("after rollback")]);
     assert.deepEqual(indexedMessages(peer), [[0, "seed"], [1, "after rollback"]]);
+
+    // Catch an inner batch failure and commit the outer transaction. Only
+    // the batch should roll back; its first message and FTS row must not leak.
+    peerDb.transaction(() => {
+      const batch = [
+        { ...message("savepointmarker"), turnIndex: 2 },
+        { ...message("refused"), turnIndex: 3 },
+      ];
+      assert.throws(
+        () => peer.appendMessages(session, batch, { messagePartsEnabled: false }),
+        /fixture rejected message/,
+      );
+      peer.appendMessages(
+        session,
+        [{ ...message("after savepoint"), turnIndex: 2 }],
+        { messagePartsEnabled: false },
+      );
+    }).immediate();
+    assert.deepEqual(indexedMessages(peer), [
+      [0, "seed"], [1, "after rollback"], [2, "after savepoint"],
+    ]);
+    assert.deepEqual(peerDb.prepare("SELECT rowid FROM lcm_messages_fts WHERE lcm_messages_fts MATCH ?")
+      .all("savepointmarker"), []);
   });
 });
