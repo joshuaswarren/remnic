@@ -446,6 +446,7 @@ test("each demotion appends a structured retirement log row (timestamp, skill_id
     const storage = fakeStorage({
       "fact-regress": { category: "fact", lifecycleState: "active" },
       "fact-good": { category: "fact", lifecycleState: "active" },
+      "fact-ns": { category: "fact", lifecycleState: "active" },
     });
     const n = RECALL_HOLDOUT_MIN_SAMPLES_PER_ARM;
 
@@ -466,13 +467,30 @@ test("each demotion appends a structured retirement log row (timestamp, skill_id
       outcome: "success",
       sessions: n,
     });
+    // The same regression recorded under the outcome call's namespace.
+    await runSessions({
+      ledger,
+      storage,
+      memory: fact("fact-ns", "default"),
+      arm: "injected",
+      outcome: "failure",
+      sessions: n,
+    });
+    await runSessions({
+      ledger,
+      storage,
+      memory: fact("fact-ns", "default"),
+      arm: "withheld",
+      outcome: "success",
+      sessions: n,
+    });
     // A fact the gate must keep: it helps injected and hurts withheld.
     await runSessions({ ledger, storage, memory: fact("fact-good"), arm: "injected", outcome: "success", sessions: n });
     await runSessions({ ledger, storage, memory: fact("fact-good"), arm: "withheld", outcome: "failure", sessions: n });
     assert.deepEqual(
-      storage.writes.map((write) => write.id),
-      ["fact-regress"],
-      "only the regressed fact is retired"
+      storage.writes.map((write) => write.id).sort(),
+      ["fact-ns", "fact-regress"],
+      "only the regressed facts are retired"
     );
 
     const logPath = path.join(dir, "state", "recall_holdout_retirements.jsonl");
@@ -480,15 +498,19 @@ test("each demotion appends a structured retirement log row (timestamp, skill_id
       .trim()
       .split("\n")
       .map((line) => retirementRowSchema.parse(JSON.parse(line)));
-    assert.equal(rows.length, 1, "one log row per retirement, and none for the fact that helps");
-    const row = rows[0];
-    assert.ok(row, "the retirement log row exists");
+    assert.equal(rows.length, 2, "one log row per retirement, and none for the fact that helps");
+    const row = rows.find((entry) => entry.skill_id === "fact-regress");
+    const namespaced = rows.find((entry) => entry.skill_id === "fact-ns");
+    assert.ok(row, "the retirement log row for the plain fact exists");
+    assert.ok(namespaced, "the retirement log row for the namespaced fact exists");
     assert.equal(row.action, "retire");
-    assert.equal(row.skill_id, "fact-regress");
     assert.equal(row.timestamp, "2026-12-24T12:00:00.000Z");
     assert.equal(row.threshold, RECALL_HOLDOUT_RETIRE_THRESHOLD);
-    assert.equal(row.namespace, undefined, "the fixture has no namespace");
+    assert.equal(row.namespace, undefined, "the plain fixture has no namespace");
     assert.ok(row.eval_score <= row.threshold, "the logged score is the one that failed the gate");
+    assert.equal(namespaced.action, "retire");
+    assert.equal(namespaced.namespace, "default", "the row carries the memory's namespace");
+    assert.ok(namespaced.eval_score <= namespaced.threshold);
   });
 });
 

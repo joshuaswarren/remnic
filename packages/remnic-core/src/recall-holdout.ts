@@ -31,6 +31,7 @@ import path from "node:path";
 
 import { z } from "zod";
 
+import { log } from "./logger.js";
 import { writeFileAtomically } from "./maintenance/atomic-file.js";
 
 export const RECALL_HOLDOUT_MIN_RATE = 0.1;
@@ -591,7 +592,11 @@ export async function settleRecallHoldoutOutcome(options: {
       action: "retire",
     };
     if (stats.namespace !== undefined) retirement.namespace = stats.namespace;
-    await options.ledger.recordRetirementLog(retirement);
+    // The log is audit-only: a failed append must not reject a settlement
+    // whose demotion already committed, or skip later memories in the loop.
+    await options.ledger.recordRetirementLog(retirement).catch((err) => {
+      log.debug(`recall holdout retirement log append failed for ${stats.memoryId}: ${err}`);
+    });
   }
   return settlement;
 }
