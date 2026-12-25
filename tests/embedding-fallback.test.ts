@@ -655,3 +655,93 @@ test("indexFile preserves all entries when concurrent index writes overlap", asy
   assert.equal(parsed.entries["mem-b"]?.path, "facts/b.md");
   assert.equal(parsed.entries["mem-c"]?.path, "facts/c.md");
 });
+
+/** A store whose index on disk was built by `identity`, with a server that answers and counts every request. */
+async function storeWithIndex(identity: { provider: string; model: string }) {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-embed-index-first-"));
+  const indexPath = path.join(memoryDir, "state", "embeddings.json");
+  await mkdir(path.dirname(indexPath), { recursive: true });
+  const bytes = JSON.stringify({
+    version: 1,
+    ...identity,
+    entries: { old: { vector: [1, 0, 0], path: "facts/old.md" } },
+  });
+  await writeFile(indexPath, bytes, "utf-8");
+  const originalFetch = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = async (input) => {
+    requests.push(String(input));
+    return Response.json({ data: [{ embedding: [1, 0, 0] }] });
+  };
+  const fallback = new EmbeddingFallback(
+    stubConfig({
+      memoryDir,
+      embeddingFallbackProvider: "local",
+      embeddingFallbackModel: "new-model",
+      localLlmEnabled: true,
+      localLlmUrl: "http://127.0.0.1:9/v1",
+    }),
+  );
+  return {
+    fallback,
+    requests,
+    bytes,
+    readIndex: () => readFile(indexPath, "utf-8"),
+    restore: () => {
+      globalThis.fetch = originalFetch;
+    },
+  };
+}
+
+test("a search does not call the server when the index was built with another model", async () => {
+  const store = await storeWithIndex({ provider: "local", model: "old-model" });
+  try {
+    assert.deepEqual(await store.fallback.search("launch planning", 5), []);
+    assert.deepEqual(await store.fallback.search("launch planning", 5, { throwOnTimeout: true }), []);
+    assert.deepEqual(store.requests, []);
+  } finally {
+    store.restore();
+  }
+});
+
+test("indexing a memory does not call the server when the index was built with another model", async () => {
+  const store = await storeWithIndex({ provider: "local", model: "old-model" });
+  try {
+    await store.fallback.indexFile("new", "launch planning", "facts/new.md");
+    assert.deepEqual(store.requests, []);
+    assert.equal(await store.readIndex(), store.bytes);
+  } finally {
+    store.restore();
+  }
+});
+
+test("a search still calls the server and finds entries when the index matches", async () => {
+  const store = await storeWithIndex({ provider: "local", model: "new-model" });
+  try {
+    const hits = await store.fallback.search("launch planning", 5);
+    assert.deepEqual(hits.map((hit) => hit.id), ["old"]);
+    assert.equal(store.requests.length, 1);
+    assert.equal(await store.fallback.indexMismatch(), null);
+  } finally {
+    store.restore();
+  }
+});
+
+test("indexMismatch names both models, and accepts a host index that the next write replaces", async () => {
+  const other = await storeWithIndex({ provider: "local", model: "old-model" });
+  other.restore();
+  assert.equal(
+    await other.fallback.indexMismatch(),
+    "the index was built with local/old-model, the configured model is local/new-model",
+  );
+  const host = await storeWithIndex({ provider: "host", model: "host-model" });
+  try {
+    assert.equal(await host.fallback.indexMismatch(), null);
+    await host.fallback.indexFile("new", "launch planning", "facts/new.md");
+    assert.equal(host.requests.length, 1);
+    const hits = await host.fallback.search("launch planning", 5);
+    assert.deepEqual(hits.map((hit) => hit.id), ["new"]);
+  } finally {
+    host.restore();
+  }
+});

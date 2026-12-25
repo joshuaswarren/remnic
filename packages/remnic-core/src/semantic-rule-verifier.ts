@@ -1,8 +1,13 @@
-import { getCachedRuleMemories, setCachedRuleMemories, setCachedRuleMemoriesView } from "./memory-cache.js";
-import { readProjectedMemoryIdsByCategoryStatus } from "./memory-projection-category-status.js";
+import { beginScanSnapshot, isScanForgotten } from "./hot-cache-retention.js";
+import { log } from "./logger.js";
+import { currentRuleView, publishRuleView, setCachedRuleMemories } from "./memory-cache.js";
+import { readCategoryMemories, readMemoriesByPath } from "./category-memory-view.js";
 import { readProjectedMemoryStates } from "./memory-projection-batch.js";
 import { readRuleMemoriesFast } from "./rule-memories-fast.js";
+import { readUnprojectedRuleSources } from "./rule-source-lookup.js";
 import { StorageManager } from "./storage.js";
+import { duringRuleViewBuild } from "./storage/rule-view-changes.js";
+import { humanAuthoredText } from "./source-tier.js";
 import type { MemoryFile } from "./types.js";
 import { countRecallTokenOverlap, normalizeRecallTokens } from "./recall-tokenization.js";
 import { INSTANT_RULE_SOURCE } from "./correction/instant-rule-promoter.js";
@@ -22,6 +27,8 @@ export interface VerifiedSemanticRuleResult {
   effectiveConfidence: number;
   matchedFields: string[];
 }
+
+type RuleView = { all: MemoryFile[]; byId: Map<string, MemoryFile> };
 
 const DEFAULT_MIN_EFFECTIVE_CONFIDENCE = 0.45;
 
@@ -45,69 +52,105 @@ function isRuleViewMemory(memory: MemoryFile): boolean {
  * bump dropped the rule cache, so the next recall scanned the whole corpus to
  * rebuild a view of a few hundred rule memories.
  *
- * - Rule rows come from the projection's (category, status) index, unioned with
- *   the rules-directory scan (the projection can lag a rule written since its
- *   last rebuild; the scan reads only `<memoryDir>/rules/`).
+ * - Rules come from the rules directory plus the projection's (category, status)
+ *   index (see {@link readCategoryMemories}).
  * - Only the source memories those rules reference are read, located through
- *   the projection's id index, with a path-only walk for ids the projection
- *   does not know yet.
+ *   the projection's id index. {@link readUnprojectedRuleSources} finds the
+ *   ones the projection does not list.
  *
  * Returns null when the projection cannot be read, so the caller keeps the
  * full-scan fallback.
  */
-async function buildRuleViewFromIndex(
-  storage: StorageManager,
-): Promise<{ all: MemoryFile[]; byId: Map<string, MemoryFile> } | null> {
-  const projected = readProjectedMemoryIdsByCategoryStatus(storage.dir, "rule", RULE_VIEW_STATUSES);
-  if (projected === null) return null;
+async function buildRuleViewFromIndex(storage: StorageManager): Promise<RuleView | null> {
+  const candidates = await readCategoryMemories(storage, "rule", RULE_VIEW_STATUSES);
+  if (candidates === null) return null;
 
-  const rules = new Map<string, MemoryFile>();
-  for (const row of projected) {
-    const memory = await storage.readMemoryByPath(row.path);
-    if (memory && isRuleViewMemory(memory)) rules.set(memory.frontmatter.id, memory);
-  }
-  for (const memory of await readRuleMemoriesFast(storage)) {
-    if (isRuleViewMemory(memory)) rules.set(memory.frontmatter.id, memory);
-  }
-
-  const byId = new Map<string, MemoryFile>();
-  for (const memory of rules.values()) byId.set(memory.frontmatter.id, memory);
+  const rules = [...candidates.values()].filter(isRuleViewMemory);
+  const byId = new Map(rules.map((memory) => [memory.frontmatter.id, memory]));
 
   const sourceIds = [
     ...new Set(
-      [...rules.values()]
+      rules
         .map((memory) => memory.frontmatter.sourceMemoryId)
         .filter((id): id is string => id !== undefined && id.length > 0 && !byId.has(id)),
     ),
   ];
   if (sourceIds.length > 0) {
-    const batch = readProjectedMemoryStates(storage.dir, sourceIds);
-    const unresolved: string[] = [];
-    for (const id of sourceIds) {
-      const state = batch?.states.get(id);
-      if (!state) {
-        unresolved.push(id);
-        continue;
-      }
-      const memory = await storage.readMemoryByPath(state.path);
+    const states = readProjectedMemoryStates(storage.dir, sourceIds)?.states;
+    const located = sourceIds.flatMap((id) => {
+      const state = states?.get(id);
+      return state ? [{ id, path: state.path }] : [];
+    });
+    const sources = await readMemoriesByPath(storage, located.map((source) => source.path));
+    for (const [index, { id }] of located.entries()) {
+      const memory = sources[index];
       if (memory?.frontmatter.id === id) byId.set(id, memory);
-      else unresolved.push(id);
     }
-    if (unresolved.length > 0) {
-      // Path-only walk (no file parse) for ids the projection does not know yet.
-      const pathsById = await storage.findExistingMemoryPaths(unresolved);
-      for (const [id, candidates] of pathsById) {
-        for (const candidate of candidates) {
-          const memory = await storage.readMemoryByPath(candidate);
-          if (memory?.frontmatter.id === id) {
-            byId.set(id, memory);
-            break;
-          }
-        }
+    const unresolved = sourceIds.filter((id) => !byId.has(id));
+    for (const [id, memory] of await readUnprojectedRuleSources(storage, unresolved)) byId.set(id, memory);
+  }
+  return { all: rules, byId };
+}
+
+/** How long past its time limit a view is still served while it is refreshed in the background. */
+const RULE_VIEW_GRACE_MS = 10 * 60_000;
+
+/** Rule views being built, by store and secure-store key, with the corpus version each build started at. */
+const ruleViewBuilds = new Map<string, { version: number; view: Promise<RuleView> }>();
+
+async function readRuleView(storage: StorageManager): Promise<RuleView> {
+  return (
+    (await buildRuleViewFromIndex(storage)) ??
+    setCachedRuleMemories(storage.dir, await storage.readAllMemories(), 0, false)
+  );
+}
+
+function startRuleViewBuild(storage: StorageManager, keyId: string): Promise<RuleView> {
+  const key = JSON.stringify([storage.dir, keyId]);
+  const builtAt = { version: storage.getMemoryCorpusVersion(), loadedAt: Date.now(), keyId };
+  const start = beginScanSnapshot(storage.dir);
+  const view = duringRuleViewBuild(storage.dir, async () => {
+    const data = await readRuleView(storage);
+    // After a purge or a key change meanwhile, what was read before it must not be cached.
+    if (storage.hotCacheKeyId() === keyId && !isScanForgotten(storage.dir, start)) {
+      publishRuleView(storage.dir, data, builtAt, storage.getMemoryCorpusVersion());
+    }
+    return data;
+  }).finally(() => ruleViewBuilds.delete(key));
+  ruleViewBuilds.set(key, { version: builtAt.version, view });
+  return view;
+}
+
+/**
+ * The rule view for a recall. Recalls that need a rebuild share one build. A recall never uses a build
+ * that started before the version it saw, unless the writes made since then were applied to the result.
+ */
+async function loadRuleView(storage: StorageManager): Promise<RuleView> {
+  if (!storage.isHotCacheEnabled()) return readRuleView(storage);
+  const keyId = storage.hotCacheKeyId();
+  const key = JSON.stringify([storage.dir, keyId]);
+  const seenVersion = storage.getMemoryCorpusVersion();
+  while (true) {
+    const cached = await currentRuleView(storage.dir, () => storage.getMemoryCorpusVersion(), keyId);
+    const now = Date.now();
+    const ttlMs = storage.hotCacheTtlMs();
+    const running = ruleViewBuilds.get(key);
+    if (cached && (ttlMs <= 0 || now - cached.loadedAt <= ttlMs + RULE_VIEW_GRACE_MS)) {
+      // Counted from the end of the build, so that a slow one does not start the next at once.
+      if (ttlMs > 0 && now - (cached.finishedAt ?? cached.loadedAt) > ttlMs && !running) {
+        startRuleViewBuild(storage, keyId).catch((error) => log.debug(`rule view refresh failed: ${error}`));
       }
+      return cached.data;
+    }
+    if (!running) return startRuleViewBuild(storage, keyId);
+    try {
+      const view = await running.view;
+      if (running.version >= seenVersion) return view;
+    } catch (error) {
+      // An older build may have failed on something that is repaired by now: try again.
+      if (running.version >= seenVersion) throw error;
     }
   }
-  return { all: [...rules.values()], byId };
 }
 
 function verificationConfidenceMultiplier(status: SemanticRuleVerificationStatus): number {
@@ -201,6 +244,21 @@ export function compareVerifiedSemanticRuleResults(
 }
 
 
+/**
+ * The rules one recall scores, from cache when it is current. `instantOnly`
+ * reads just the rules directory and resolves no source memories.
+ *
+ * Key the derived rule cache on the CORPUS version, not memory-status (Codex
+ * P1, #1902): rule memories are derived from the full corpus, and plain
+ * creates/writeChunk bump only the corpus sentinel. Keying on memory-status
+ * would let a peer process serve a stale rule set that omits newly created
+ * rule memories.
+ */
+export async function readRecallRules(storage: StorageManager, instantOnly: boolean): Promise<RuleView> {
+  if (instantOnly) return { all: await readRuleMemoriesFast(storage), byId: new Map() };
+  return loadRuleView(storage);
+}
+
 export async function searchVerifiedSemanticRules(options: {
   memoryDir: string;
   query: string;
@@ -218,31 +276,8 @@ export async function searchVerifiedSemanticRules(options: {
   if (queryTokens.size === 0 || options.maxResults <= 0) return [];
 
   const storage = new StorageManager(options.memoryDir, undefined, options.hotMemoriesCacheEnabled);
-  // Key the derived rule cache on the CORPUS version, not memory-status (Codex
-  // P1, #1902): rule memories are derived from the full corpus, and plain
-  // creates/writeChunk bump only the corpus sentinel. Keying on memory-status
-  // would let a peer process serve a stale rule set that omits newly created
-  // rule memories.
   const instantOnly = options.instantOnly === true;
-  let ruleMemories: readonly MemoryFile[];
-  let memoryById: ReadonlyMap<string, MemoryFile>;
-  if (instantOnly) {
-    ruleMemories = await readRuleMemoriesFast(storage);
-    memoryById = new Map();
-  } else {
-    const version = storage.getMemoryCorpusVersion();
-    const cacheEnabled = storage.isHotCacheEnabled();
-    const keyId = storage.hotCacheKeyId();
-    let cachedRules = cacheEnabled ? getCachedRuleMemories(storage.dir, version, keyId, storage.hotCacheTtlMs()) : null;
-    if (!cachedRules) {
-      const indexed = await buildRuleViewFromIndex(storage);
-      cachedRules = indexed
-        ? setCachedRuleMemoriesView(storage.dir, indexed, version, cacheEnabled, keyId)
-        : setCachedRuleMemories(storage.dir, await storage.readAllMemories(), version, cacheEnabled, keyId);
-    }
-    ruleMemories = cachedRules.all;
-    memoryById = cachedRules.byId;
-  }
+  const { all: ruleMemories, byId: memoryById } = await readRecallRules(storage, instantOnly);
   const minEffectiveConfidence = options.minEffectiveConfidence ?? DEFAULT_MIN_EFFECTIVE_CONFIDENCE;
 
   const candidates: VerifiedSemanticRuleResult[] = [];
@@ -255,6 +290,8 @@ export async function searchVerifiedSemanticRules(options: {
     if (!isInstantRule && memory.frontmatter.source !== "semantic-rule-promotion") continue;
 
     if (isInstantRule) {
+      // Older builds stored relayed agent messages as rules. The file stays; recall skips it.
+      if (!humanAuthoredText(memory.content).trim()) continue;
       const effectiveConfidence = Number.isFinite(memory.frontmatter.confidence)
         ? Math.max(0, Math.min(1, memory.frontmatter.confidence))
         : 0.9;

@@ -1,5 +1,5 @@
 import path from "node:path";
-import { mkdir, rm, stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { StorageManager } from "../storage.js";
 import { log } from "../logger.js";
 import {
@@ -7,6 +7,7 @@ import {
   readMemoryGovernanceRunArtifact,
 } from "./memory-governance.js";
 import { loadPersistedNativeKnowledgeChunks } from "../native-knowledge.js";
+import { projectionBackupRoot, pruneProjectionBackups } from "./backup-retention.js";
 import { toBackupStamp } from "./backup-stamp.js";
 import { yieldToEventLoop } from "../recall-qos.js";
 import type {
@@ -15,6 +16,7 @@ import type {
   MemoryProjectionCurrentState,
   MemoryStatus,
 } from "../types.js";
+import { toProjectedConfidence } from "./projection-confidence.js";
 import {
   inferMemoryStatus,
   MEMORY_LIFECYCLE_EVENT_SORT_ORDER,
@@ -46,8 +48,9 @@ import {
   normalizeProjectionTags,
 } from "../memory-projection-format.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
-import { commitPreparedFileAtomically } from "./atomic-file.js";
 import { settleProjectionJournal } from "./projection-journal.js";
+import { backUpAndPublishProjection } from "./projection-publish.js";
+import { stampProjectionBuild } from "../memory-projection-stamp.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 
@@ -179,9 +182,7 @@ export async function backupExistingProjection(
   }
 
   const backupPath = path.join(
-    memoryDir,
-    "archive",
-    "memory-projection",
+    projectionBackupRoot(memoryDir),
     toBackupStamp(now),
     "state",
     "memory-projection.sqlite",
@@ -192,6 +193,7 @@ export async function backupExistingProjection(
 function inferProjectedStatus(pathRel: string, memory: MemoryFile): MemoryStatus {
   return inferMemoryStatus(memory.frontmatter, pathRel);
 }
+
 
 function toCurrentStateRow(memoryDir: string, memory: MemoryFile): MemoryProjectionCurrentState {
   const pathRel = toMemoryPathRel(memoryDir, memory.path);
@@ -208,8 +210,7 @@ function toCurrentStateRow(memoryDir: string, memory: MemoryFile): MemoryProject
     supersededAt: memory.frontmatter.supersededAt,
     entityRef: memory.frontmatter.entityRef,
     source: memory.frontmatter.source,
-    confidence: memory.frontmatter.confidence,
-    confidenceTier: memory.frontmatter.confidenceTier,
+    ...toProjectedConfidence(memory),
     memoryKind: memory.frontmatter.memoryKind,
     accessCount: memory.frontmatter.accessCount,
     lastAccessed: memory.frontmatter.lastAccessed,
@@ -836,8 +837,8 @@ async function writeProjectionDb(
     `);
 
     // Chunked per-1000 transactions + yield: this staged file only becomes
-    // live at commitPreparedFileAtomically, so consistency lives at the
-    // atomic install, not at one giant transaction (checks 133-135 stall).
+    // live at publishProjection, so consistency lives at that one
+    // transaction, not at a giant one here (checks 133-135 stall).
     const insertChunked = async <T>(rows: readonly T[], insert: (row: T) => void): Promise<void> => {
       for (let i = 0; i < rows.length; i += 1000) {
         if (i === projectionWriteFaultForTests.chunkIndex * 1000 && projectionWriteFaultForTests.chunkIndex >= 0) {
@@ -982,6 +983,7 @@ async function writeProjectionDb(
           governance.report,
         );
       }
+      stampProjectionBuild(db);
     })();
   } finally {
     db.close();
@@ -1110,25 +1112,13 @@ export async function rebuildMemoryProjection(
         snapshot.sourceLifecycleLedgerEventCount,
         !hasScopedProjectionFilter(snapshot.scope),
       );
-    } catch (err) {
-      // A mid-write failure must not leave the staging db + SQLite sidecars.
-      await removeProjectionTemp(tempPath);
-      throw err;
-    }
-    try {
-      await throwIfProjectionRebuildAborted(options.signal);
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
-      await throwIfProjectionRebuildAborted(options.signal);
-      backupPath = await commitPreparedFileAtomically(
-        tempPath,
-        outputPath,
-        backupPath,
-        () => throwIfProjectionRebuildAborted(options.signal),
-      );
-    } catch (err) {
-      if (options.signal?.aborted) await removeProjectionTemp(tempPath);
-      throw err;
+      backupPath = await backUpAndPublishProjection(tempPath, outputPath, backupPath, options.signal);
+    } finally {
+      // Also after a publish, which copies the staged file and does not move it. The first error is the one to report.
+      await removeProjectionTemp(tempPath).catch(() => undefined);
     }
+    await pruneProjectionBackups(options.memoryDir, backupPath);
   }
 
   return {

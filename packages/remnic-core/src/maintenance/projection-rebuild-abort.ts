@@ -3,8 +3,8 @@
  *
  * A non-detached fork is reparented, not killed, when the daemon exits. The
  * IPC channel closes first. The child must observe that and refuse to publish,
- * or it can rename `memory-projection.sqlite.tmp` over a projection the
- * replacement daemon has already started serving.
+ * or it can put an older build into the projection that the replacement daemon
+ * has already started serving.
  */
 
 export function projectionRebuildParentDisconnected(): Error {

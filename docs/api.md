@@ -184,6 +184,22 @@ Recall request fields:
 - `includeDebug`
 - `cwd` (string, optional) — absolute path to the working directory. When provided and no coding context exists for the session, the server resolves git context automatically (see [Coding agent mode](coding-agent.md#project-detection)).
 - `projectTag` (string, optional) — project name (e.g. `"acme-webshop"`). Creates a `tag:<name>` coding context. Takes precedence over `cwd` when both are provided.
+- `holdoutRate` (number, optional, `0.10` to `0.15`) — opt in to the counterfactual holdout for this recall. Needs a `sessionKey`. See [Recall holdout](#recall-holdout).
+- `watercooler` (boolean, optional) — opt in to cross-project pattern discovery for this recall. See [Watercooler](#watercooler).
+
+#### Recall holdout
+
+Off unless the recall sends `holdoutRate`. With it, that share of the `fact` memories the recall was about to inject is left out of `context`, `results` and `memoryIds` for the session. Which memories are left out depends only on the session and the memory, so a session has a memory for all of its recalls or for none. Corrections, preferences, procedures, decisions, principles and commitments are never left out.
+
+The first `memory_outcome` reported with that `sessionKey` is credited to every memory the session had and every memory it was denied. Once a memory has 8 outcomes on each side, it is demoted when its sessions succeeded no more often with it than without it: its `lifecycleState` becomes `stale`. Nothing is deleted, `memory_promote` restores it, and a protected or user-confirmed memory is never demoted. The counts and each demotion are kept in `state/recall_holdout.json` under the memory directory. Each demotion also appends a structured row to `state/recall_holdout_retirements.jsonl`: `timestamp`, `skill_id` (the memory id), `eval_score` (the lift that failed the gate), `threshold` (the score a memory must beat), `action: "retire"`, and `namespace` (present only when the memory was recorded under one). The append is best-effort: a failed log write never undoes the demotion or skips the rest of the settlement.
+
+Limits: the holdout applies to `POST /engram/v1/recall` and `remnic_recall`, not to the in-process OpenClaw prompt hook. A memory left out still counts as recalled in the last-recall snapshot and in access tracking. A recall that sends `holdoutRate` is never served from the HTTP recall response cache.
+
+#### Watercooler
+
+Off unless the recall sends `watercooler: true`. With it, the response also has a `watercooler` field listing patterns that recur across projects: memories of other projects that say nearly the same thing as each other, or as a memory this recall returned. `context`, `results` and `memoryIds` are the same as without the flag.
+
+The other projects are read with the caller's own `memory_search` at `scope: "all"`, so it returns only what the caller could already search, and a token that may not call `memory_search` gets none. The patterns are computed for each request under that request's own token: they are not part of the recall that concurrent identical callers share, not stored for idempotent replay, and not served from the HTTP recall response cache. If the search cannot run or takes longer than 3 seconds, `watercooler.unavailable` says why and the recall is returned as usual.
 
 Recall response fields:
 
@@ -196,6 +212,7 @@ Recall response fields:
 - `sourcesUsed`
 - `budgetsApplied`
 - `latencyMs`
+- `watercooler` — only when requested: `patterns` (each with `sharedTerms`, `projects`, `touchesThisRecall` and up to 4 `members`), `projectsSeen`, `inventoryComplete`, and `unavailable` when the search could not run.
 
 Write request envelope:
 
@@ -576,6 +593,28 @@ Manually store a memory without going through the extraction pipeline.
 - `category` (string, required) — One of: `fact`, `preference`, `correction`, `entity`, `decision`, `relationship`, `principle`, `commitment`, `moment`, `skill`.
 - `confidence` (number, optional, default: 0.9) — Confidence score 0–1.
 - `tags` (string[], optional) — Tags to attach.
+- `knowledge` (string, optional): `know_fact` for a claim you confirmed, `know_fail` for a claim you ruled out. Requires `evidence`.
+- `evidence` (string, required with `knowledge`): how the claim was confirmed or ruled out, for example the command and its output.
+
+A knowledge record keeps what an agent checked apart from what it was told:
+
+```json
+{ "content": "The importer accepts gzip input.", "knowledge": "know_fail", "evidence": "import a.gz -> bad magic number" }
+```
+
+is stored and recalled as
+
+```text
+Ruled out: The importer accepts gzip input.
+Evidence this is ruled out: import a.gz -> bad magic number
+```
+
+- `know_fact` reads `Verified fact: ...`. "Verified" is the writer's word: Remnic stores the evidence and does not check it.
+- Leave `knowledge` out for a guess. Without evidence the write is refused.
+- The kind is also a reserved tag (`know_fact`, `know_fail`), which cannot be set without a matching `knowledge` value.
+- `suggestion_submit` and `POST /engram/v1/suggestions` take the same two parameters.
+- Other facts are never merged into a knowledge record. When a dead end is overturned, store the new record; both stay until one is forgotten or resolved as a contradiction.
+- Automatic extraction does not create knowledge records, because a conversation is not evidence.
 
 `memory_store` shares the same explicit-capture validation, sanitization, duplicate handling, lifecycle logging, and review-queue fallback used by `memory_capture`.
 

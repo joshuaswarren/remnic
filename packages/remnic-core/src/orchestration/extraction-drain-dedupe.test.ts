@@ -384,6 +384,35 @@ test("a duplicate after the last representative is cleared with the last chunk",
   );
 });
 
+test("a committed turn promoted over an aborted one still chunks in input order", async () => {
+  const a = makeTurn(tenChars("aaaa"));
+  const bPartial = makeTurn(tenChars("bbbb"), { asrPartial: true, timestamp: "2026-11-16T12:00:01.000Z" });
+  const c = makeTurn(tenChars("cccc"), { timestamp: "2026-11-16T12:00:02.000Z" });
+  const bFinal = makeTurn(tenChars("bbbb"), { timestamp: "2026-11-16T12:00:03.000Z" });
+  const { spy, buffer } = await withDrain(
+    { turns: [a, bPartial, c, bFinal], results: [DONE, DONE], budgetChars: 20 },
+    async (drain, _spy, window) => {
+      return await drain.run(window, SINGLE_RUN());
+    },
+  );
+  assert.equal(spy.calls.length, 2, "two chunks");
+  assert.deepEqual(
+    spy.modelRoleContent(),
+    [`user\u0000${tenChars("aaaa")}`, `user\u0000${tenChars("cccc")}`, `user\u0000${tenChars("bbbb")}`],
+    "A, C and the committed B each reach the model once, in input order",
+  );
+  assert.equal(spy.modelDuplicates(), 0, "no chunk repeats a turn");
+  // The promoted group's aborted copy sits BEFORE its representative, so it rides in the
+  // earlier chunk while the committed turn is cleared by the next one — pinned here so a
+  // change to that placement is visible in review.
+  assert.equal(spy.uncoveredShadows(), 1, "the aborted copy rides in the chunk before its representative");
+  for (const call of spy.calls) {
+    const rendered = modelTurnsOf(call).reduce((total, seen) => total + seen.content.length, 0);
+    assert.ok(rendered <= 20, `model-visible chunk stays within the budget (saw ${rendered})`);
+  }
+  assert.deepEqual(buffer.getTurns("s1"), [], "every raw identity is cleared exactly once");
+});
+
 /** Seeded PRNG so the property run is reproducible. */
 function mulberry32(seed: number): () => number {
   let state = seed;

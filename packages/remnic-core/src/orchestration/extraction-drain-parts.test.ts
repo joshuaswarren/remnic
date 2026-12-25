@@ -7,7 +7,7 @@ import { SmartBuffer } from "../buffer.js";
 import { parseConfig } from "../config.js";
 import { StorageManager } from "../storage.js";
 import type { BufferTurn } from "../types.js";
-import { ExtractionDrain, type DrainRunOptions } from "./extraction-drain.js";
+import { ExtractionDrain, type DrainRunOptions, type StuckChunkPolicy } from "./extraction-drain.js";
 import type { ExtractionRunResult } from "./extraction-run.js";
 
 function makeTurn(content: string, overrides: Partial<BufferTurn> = {}): BufferTurn {
@@ -48,6 +48,10 @@ interface DrainOptions {
   maxTurnChars?: number;
   dropAfter?: number;
   saveCopies?: { reason: string; contents: string }[];
+  /** Drain like a claim: failed chunks are kept, and the pass goes on behind them. */
+  stuckChunks?: StuckChunkPolicy;
+  /** Hold the turns as deferred retention, as a claim can. */
+  retained?: boolean;
 }
 
 /** A real buffer on real storage, drained with a stub runExtraction that
@@ -63,7 +67,8 @@ async function withDrain(opts: DrainOptions): Promise<{
     new StorageManager(root),
   );
   try {
-    for (const entry of opts.turns) await buffer.addTurn("s1", entry);
+    if (opts.retained === true) await buffer.retainDeferredTurns("s1", opts.turns, opts.turns.length);
+    else for (const entry of opts.turns) await buffer.addTurn("s1", entry);
     await buffer.flushPendingSave();
     const drain = new ExtractionDrain({
       config: {
@@ -83,6 +88,8 @@ async function withDrain(opts: DrainOptions): Promise<{
             turns,
             options?.clearMatchingTurns === true ? { allowNonPrefix: true } : undefined,
           );
+          // The run layer replaces retention after a run with no deferred fact.
+          await buffer.retainDeferredTurns("s1", [], 0, options?.retentionWindow ?? turns);
         }
         return result;
       },
@@ -96,7 +103,7 @@ async function withDrain(opts: DrainOptions): Promise<{
         dropExtractionChunk: (bufferKey, turns, dropOptions) =>
           buffer.dropExtractionChunk(bufferKey, turns, dropOptions),
       },
-    });
+    }, opts.stuckChunks === undefined ? undefined : { dropFailedChunks: false, stuckChunks: opts.stuckChunks });
     const options: DrainRunOptions = {
       bufferKey: "s1",
       clearBufferAfterExtraction: true,
@@ -290,4 +297,112 @@ test("output_truncated never counts toward chunk drops: the run layer already lo
     "three truncated runs keep the chunk buffered",
   );
   assert.equal(saveCopies.length, 0, "no recovery copy — nothing was dropped");
+});
+
+// ── Claim drains step past a chunk that cannot be extracted ─────────────────
+
+const STUCK_POLICY: StuckChunkPolicy = { maxFailuresInRow: 3, sliceEndMs: 60_000, finishedParts: new Set(), now: () => 0 };
+const DEAD_LETTER: ExtractionRunResult = {
+  status: "skipped",
+  reason: "extraction_dead_letter",
+  retainedBuffer: true,
+  persistedCount: 0,
+  durableOutputCount: 0,
+};
+
+/** One chunk per turn: two of these do not fit the 100-char budget. */
+function oneChunkTurns(count: number): BufferTurn[] {
+  return Array.from({ length: count }, (_, index) => makeTurn(String.fromCharCode(97 + index).repeat(60)));
+}
+
+test("a claim drain extracts the chunks behind a dead-lettered one and keeps the stuck chunk", async () => {
+  const turns = oneChunkTurns(4);
+  const { calls, buffer } = await withDrain({ turns, results: [DEAD_LETTER], stuckChunks: STUCK_POLICY });
+  assert.equal(calls.length, 4);
+  assert.deepEqual(buffer.getTurns("s1").map((seen) => seen.content), [turns[0]!.content]);
+});
+
+test("a split turn stays buffered when an earlier part is stuck and its last part drains", async () => {
+  const parent = makeTurn(`${"a".repeat(50)}. ${"b".repeat(50)}. ${"c".repeat(45)}`);
+  const { calls, buffer } = await withDrain({ turns: [parent], results: [FAILED, DONE], stuckChunks: STUCK_POLICY });
+  assert.equal(calls.length, 2, "part 1 alone, then parts 2 and 3 together");
+  assert.deepEqual(buffer.getTurns("s1").map((seen) => seen.content), [parent.content], "part 1 was never extracted");
+});
+
+test("a claim drain ends its pass after three failed attempts in a row, and skips do not count", async () => {
+  const turns = oneChunkTurns(8);
+  const { calls, buffer } = await withDrain({
+    turns,
+    results: [FAILED, FAILED, DONE, FAILED, DEAD_LETTER, FAILED, FAILED],
+    stuckChunks: STUCK_POLICY,
+  });
+  assert.equal(calls.length, 7, "the eighth chunk is not tried");
+  assert.equal(buffer.getTurns("s1").length, 7, "only the extracted chunk left the buffer");
+});
+
+test("a provider failure still ends a claim pass at once", async () => {
+  const turns = oneChunkTurns(3);
+  const { calls, buffer } = await withDrain({ turns, results: [DEFERRED], stuckChunks: STUCK_POLICY });
+  assert.equal(calls.length, 1);
+  assert.equal(buffer.getTurns("s1").length, 3);
+});
+
+test("a claim pass ends at a chunk boundary when its time slice is over", async () => {
+  const turns = oneChunkTurns(4);
+  let nowMs = 0;
+  const { calls, buffer } = await withDrain({
+    turns,
+    results: [],
+    // The clock moves 20 s per reading: one before each later chunk.
+    stuckChunks: { maxFailuresInRow: 3, sliceEndMs: 40_000, finishedParts: new Set(), now: () => (nowMs += 20_000) },
+  });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(buffer.getTurns("s1").map((seen) => seen.content), turns.slice(2).map((seen) => seen.content));
+});
+
+test("retained turns of a skipped chunk survive the chunks that drain behind it", async () => {
+  const turns = oneChunkTurns(3);
+  const { calls, buffer } = await withDrain({
+    turns,
+    results: [FAILED, DONE, DONE],
+    retained: true,
+    stuckChunks: { ...STUCK_POLICY, finishedParts: new Set() },
+  });
+  assert.equal(calls.length, 3);
+  assert.deepEqual(
+    buffer.getRetainedDeferredTurns("s1").map((seen) => seen.content),
+    [turns[0]!.content],
+    "only the turn that was not extracted is left",
+  );
+});
+
+/** Six parts, one per chunk. */
+const SIX_PARTS = makeTurn(Array.from({ length: 6 }, (_, index) => `${index}${"x".repeat(57)}.`).join(" "));
+
+test("a split turn that outlasts the time slice goes on with its open parts", async () => {
+  let nowMs = 0;
+  const { calls, buffer } = await withDrain({
+    turns: [SIX_PARTS],
+    results: [],
+    budgetChars: 80,
+    runs: 3,
+    // Each pass is over after its first chunk or later: the clock is always past the end.
+    stuckChunks: { maxFailuresInRow: 3, sliceEndMs: 0, finishedParts: new Set(), now: () => (nowMs += 1) },
+  });
+  assert.deepEqual(calls.flat().map((part) => part.extractionPartOf?.part), [1, 2, 3], "no part is extracted twice");
+  assert.deepEqual(buffer.getTurns("s1").map((seen) => seen.content), [SIX_PARTS.content], "the turn stays until all parts are done");
+});
+
+test("a pass retries only the failed part, and the turn clears when that part drains", async () => {
+  const finishedParts = new Set<string>();
+  const { calls, buffer } = await withDrain({
+    turns: [SIX_PARTS],
+    results: [DONE, FAILED, DONE, DONE, DONE, DONE, DONE],
+    budgetChars: 80,
+    runs: 2,
+    stuckChunks: { ...STUCK_POLICY, finishedParts },
+  });
+  assert.deepEqual(calls.flat().map((part) => part.extractionPartOf?.part), [1, 2, 3, 4, 5, 6, 2]);
+  assert.deepEqual(buffer.getTurns("s1"), []);
+  assert.equal(finishedParts.size, 0, "a cleared turn leaves no record");
 });

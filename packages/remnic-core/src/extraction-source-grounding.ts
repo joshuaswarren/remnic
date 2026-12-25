@@ -1,4 +1,4 @@
-import type { ExtractionResult, ProvenanceConfig } from "./types.js";
+import type { BufferTurn, ExtractionResult, ProvenanceConfig } from "./types.js";
 import { buildFactProvenance, type ProvenanceTurnInput } from "./provenance.js";
 import { delinearize } from "./delinearize.js";
 import {
@@ -49,11 +49,13 @@ export function applyExtractionSourceGrounding(
 export function attachExtractionProvenance(
   result: ExtractionResult,
   turns: ReadonlyArray<{
+    role?: BufferTurn["role"];
     content: string;
     sessionKey?: string;
     logicalSessionKey?: string;
     timestamp: string;
     turnFingerprint?: string;
+    capturedFrom?: BufferTurn["capturedFrom"];
   }>,
   provenanceConfig: ProvenanceConfig,
 ): ExtractionResult {
@@ -70,11 +72,13 @@ export function attachExtractionProvenance(
   }
   if (result.facts.length === 0) return result;
   const provenanceTurns: ProvenanceTurnInput[] = turns.map((turn) => ({
+    role: turn.role,
     content: turn.content,
     sessionKey: turn.sessionKey,
     logicalSessionKey: turn.logicalSessionKey,
     timestamp: turn.timestamp,
     turnId: turn.turnFingerprint,
+    capturedFrom: turn.capturedFrom,
   }));
   const facts = result.facts.map((fact) => {
     const built = buildFactProvenance(

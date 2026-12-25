@@ -1624,6 +1624,8 @@ test("daemon start builds the fact-hash index once in the background and a save 
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-warm-fact-hash-"));
   const orchestrator = new Orchestrator(
     parseConfig({
+      // The preference warm-up also reads the corpus; this test counts only the fact-hash build.
+      ircEnabled: false,
       memoryDir,
       workspaceDir: path.join(memoryDir, "workspace"),
       qmdEnabled: false,
@@ -1643,6 +1645,8 @@ test("daemon start builds the fact-hash index once in the background and a save 
   let releaseCorpus: (() => void) | undefined;
   try {
     const storage = await orchestrator.getStorage("default");
+    // Storage objects that strip citations differently cannot share an index, so this one has to build its own.
+    storage.citationTemplateHistory = ["[[{sessionId}]]"];
     const realRead = storage.readAllMemories.bind(storage);
     let corpusReads = 0;
     let signalStarted!: () => void;

@@ -4,12 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v10.0.262] — 2026-12-25
+
 ### Added
 
+- Opt-in counterfactual recall holdout (per-call `holdoutRate`, 0.10 to 0.15, on `recall` over MCP or HTTP): that share of a session's injectable `fact` memories is left out, the first `memory_outcome` of the session is credited to the memories it had and the ones it was denied, and a memory that does no better injected than withheld after 8 outcomes on each side is demoted to `stale`. Off unless the caller asks.
+- Opt-in watercooler recall discovery (per-call `watercooler: true` on `recall` over MCP or HTTP): the response also lists patterns that recur in other projects the caller may already search. The recalled context and results are unchanged, and project isolation is unchanged without the flag.
+
+## [v10.0.243] — 2026-12-23
+
+### Added
+
+- A recall-latency regression suite and benchmark fixture now gate the sessionless QMD index-health probe and the standing-TOC freeze: sessionless vs sessioned recall (cold and warm), default vs `generalist` namespace recall, and a standing-block budget-overflow turn are each measured and fail CI when a leg crosses the 1 s recall budget. `node --conditions=remnic-source --import tsx scripts/bench/recall-latency.ts` prints the same legs.
+- A recall-latency regression suite and benchmark fixture now gate the three recall search paths — the local FTS5 projection, QMD, and the hybrid top-up — which no existing latency leg exercised. Each path is measured end to end against a deterministic seeded corpus with no network, no LLM and no `qmd` binary, and fails CI when a leg crosses the 1 s recall budget. The suite also refuses a leg that stopped measuring its path (FTS5 legs must report `local_fts5`, QMD legs must report `hot_qmd` with no top-up, and the hybrid leg must run one top-up per cold sample), so a leg cannot quietly degrade into measuring a cache. `node --conditions=remnic-source --import tsx scripts/bench/recall-search-latency.ts` prints the same legs.
 - With `recallStandingBlock` enabled, the rendered standing memory block now freezes per session for at most 24h: the upper recall payload stays byte-identical across turns, dynamic per-turn recall appends strictly to the volatile tail, and the warm KV prefix survives mid-session memory writes. A frozen hit also skips the per-turn corpus scan the block used to pay for.
+- A live speech-to-text bridge can mark a turn partial or interrupted, and extraction drops those turns so an aborted voice turn cannot pollute long-term memory; an all-aborted buffer skips extraction instead of calling the model.
+- Opt-in QCQ recall framing (per-call `qcq: true` on `recall` over MCP or HTTP, and on `deep_recall` over MCP): the query is stated before and after the recalled context, on top of the recall budget. Off unless the caller asks; default output is unchanged.
 
 ### Fixed
 
+- The capture buffer keeps a turn's text and source and drops its raw payload, for new turns and for turns loaded from an older version. Extraction never read the payload, but it counted toward the buffer's size limit, so a server could refuse every new turn while most of the limit held unused data. The model or tool named in the payload now stays with the turn (`capturedFrom`) and with the source of each memory made from it.
 - HTTP recall checks local memories when QMD stalls and skips a locked search index. Each result includes its source and scope.
 - A buffer drain counts the turns it has left from the claim's `.count` sidecar instead of re-parsing the whole claim after every session; a claim body can be hundreds of MB, and each full load put all of it in the heap.
 - Concurrent recalls on a cold or just-invalidated consolidated-preferences cache share one corpus read instead of each re-reading the whole store; a recall that sees a newer memory-status version never joins an older read.

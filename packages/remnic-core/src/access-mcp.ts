@@ -84,6 +84,7 @@ import { STANDUP_MCP_TOOLS } from "./standup/mcp-tools.js";
 import { RECALL_WHY_MCP_TOOLS } from "./access-recall-diagnostics.js";
 import { PROMOTION_CANDIDATES_MCP_TOOLS } from "./memory-subject.js";
 import { EXTERNAL_WIKI_MCP_TOOLS } from "./external-wiki-mcp-tools.js";
+import { MEMORY_WRITE_MCP_KEYS, MEMORY_WRITE_MCP_PROPS } from "./memory-write-mcp-props.js";
 import { abortError, isAbortError } from "./abort-error.js";
 import { SUPPORT_PASSPORT_MCP_MIGRATED_OPERATIONS, SUPPORT_PASSPORT_MCP_TOOLS } from "./support-passport/mcp-tools.js";
 type JsonRpcId = string | number | null;
@@ -331,54 +332,14 @@ function resolveChatGptInspectorRecallSessionKey(
   if (!authenticatedPrincipal) return undefined;
   return `remnic:chatgpt-memory-inspector:${randomUUID()}`;
 }
-const STRICT_MCP_SCHEMA_KEYS: Partial<Record<SchemaName, readonly string[]>> = {
-  daySummary: ["memories", "includeLocation", "sessionKey", "namespace", "timeZone", "cwd", "projectTag"],
-  memoryStore: [
-    "schemaVersion",
-    "idempotencyKey",
-    "dryRun",
-    "sessionKey",
-    "content",
-    "category",
-    "confidence",
-    "namespace",
-    "tags",
-    "entityRef",
-    "ttl",
-    "sourceReason",
-    "cwd",
-    "projectTag",
-  ],
-  suggestionSubmit: [
-    "schemaVersion",
-    "idempotencyKey",
-    "dryRun",
-    "sessionKey",
-    "content",
-    "category",
-    "confidence",
-    "namespace",
-    "tags",
-    "entityRef",
-    "ttl",
-    "sourceReason",
-    "cwd",
-    "projectTag",
-  ],
-  capsuleExport: [
-    "name",
-    "namespace",
-    "since",
-    "includeKinds",
-    "peerIds",
-    "includeTranscripts",
-    "encrypt",
-    "cwd",
-    "projectTag",
-  ],
-  capsuleImport: ["archivePath", "namespace", "mode", "passphrase", "cwd", "projectTag"],
-  capsuleList: ["namespace", "sessionKey", "cwd", "projectTag"],
-};
+const STRICT_MCP_SCHEMA_KEYS = new Map<SchemaName, readonly string[]>([
+  ["daySummary", ["memories", "includeLocation", "sessionKey", "namespace", "timeZone", "cwd", "projectTag"]],
+  ["memoryStore", MEMORY_WRITE_MCP_KEYS],
+  ["suggestionSubmit", MEMORY_WRITE_MCP_KEYS],
+  ["capsuleExport", ["name", "namespace", "since", "includeKinds", "peerIds", "includeTranscripts", "encrypt", "sessionKey", "cwd", "projectTag"]],
+  ["capsuleImport", ["archivePath", "namespace", "mode", "passphrase", "sessionKey", "cwd", "projectTag"]],
+  ["capsuleList", ["namespace", "sessionKey", "cwd", "projectTag"]],
+]);
 // Tools whose envelope parses through the canonical zod wire schema (issue
 // #2482) — the SAME validation the HTTP transport runs. Every other migrated
 // tool passes raw args; its boundary op schema validates them.
@@ -414,7 +375,7 @@ const MCP_GIT_CONTEXT_SCHEMA_PROPS_SCOPED: Record<string, unknown> = {
   },
 };
 function parseMcpRequest<N extends SchemaName>(schemaName: N, args: Record<string, unknown>): SchemaTypeFor<N> {
-  const allowedKeys = STRICT_MCP_SCHEMA_KEYS[schemaName];
+  const allowedKeys = STRICT_MCP_SCHEMA_KEYS.get(schemaName);
   if (allowedKeys) {
     const allowed = new Set(allowedKeys);
     const unexpected = Object.keys(args).filter((key) => !allowed.has(key));
@@ -550,7 +511,6 @@ export class EngramMcpServer {
    * byte-identical to pre-feature (rule 39).
    */
   private readonly chatVisible: boolean;
-
   constructor(
     private readonly service: EngramAccessService,
     options: {
@@ -643,6 +603,9 @@ export class EngramMcpServer {
               type: "boolean",
               description: "Opt in to state-aware recall views (issue #1952); ORs with the recallStateViews config flag.",
             },
+            qcq: { type: "boolean", description: "Opt in to QCQ framing: the query is stated before and after the recalled context (Workbooks #273)." },
+            holdoutRate: { type: "number", minimum: 0.1, maximum: 0.15, description: "Opt in to the PAWL holdout (Workbook #363): withhold this share of the session's injectable facts and record both arms; needs sessionKey." },
+            watercooler: { type: "boolean", description: "Opt in to the watercooler (G27): also report patterns that recur in other projects you may already search; context and results are unchanged." },
             searchOptions: engramRecallSearchOptionsMcpProperty,
             deadlineMs: {
               type: "number", minimum: 0,
@@ -759,11 +722,11 @@ export class EngramMcpServer {
               description: "Optional disclosure depth for X-ray telemetry (issue #677); populates the per-disclosure token-spend summary on each result.",
             },
             attribution: {
-              type: "string", enum: ["counterfactual-logprob"],
-              description: "Opt-in counterfactual attribution diagnostic (issue #15827): leave-one-out score drop + share per result; diagnostic only, never on the hot path.",
+              type: "string", enum: ["counterfactual-logprob", "counterfactual-answer"],
+              description: "Opt-in diagnostic, never on the hot path. counterfactual-logprob: leave-one-out score drop + share per result, no model. counterfactual-answer: also asks the fast model again without each suspect memory, reports which memory the answer hangs on, and flags one that a newer recalled memory contradicts.",
             },
             attributionAnswer: {
-              type: "string", description: "Optional candidate answer for the attribution scorer; absent → measured against the query. Requires attribution.",
+              type: "string", description: "Optional answer to explain. Absent: counterfactual-logprob measures against the query, counterfactual-answer explains the model's own answer. Requires attribution.",
             },
           },
           required: ["query"],
@@ -991,18 +954,7 @@ export class EngramMcpServer {
         inputSchema: {
           type: "object",
           properties: {
-            schemaVersion: { type: "number" },
-            idempotencyKey: { type: "string" },
-            dryRun: { type: "boolean" },
-            sessionKey: { type: "string" },
-            content: { type: "string" },
-            category: { type: "string" },
-            confidence: { type: "number" },
-            namespace: { type: "string" },
-            tags: { type: "array", items: { type: "string" } },
-            entityRef: { type: "string" },
-            ttl: { type: "string" },
-            sourceReason: { type: "string" },
+            ...MEMORY_WRITE_MCP_PROPS,
             ...MCP_GIT_CONTEXT_SCHEMA_PROPS_SCOPED,
           },
           required: ["content"],
@@ -1015,18 +967,7 @@ export class EngramMcpServer {
         inputSchema: {
           type: "object",
           properties: {
-            schemaVersion: { type: "number" },
-            idempotencyKey: { type: "string" },
-            dryRun: { type: "boolean" },
-            sessionKey: { type: "string" },
-            content: { type: "string" },
-            category: { type: "string" },
-            confidence: { type: "number" },
-            namespace: { type: "string" },
-            tags: { type: "array", items: { type: "string" } },
-            entityRef: { type: "string" },
-            ttl: { type: "string" },
-            sourceReason: { type: "string" },
+            ...MEMORY_WRITE_MCP_PROPS,
             ...MCP_GIT_CONTEXT_SCHEMA_PROPS_SCOPED,
           },
           required: ["content"],

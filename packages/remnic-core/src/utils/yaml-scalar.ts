@@ -18,3 +18,18 @@ export function decodeYamlScalar(value: string): string {
   }
   return trimmed;
 }
+
+/**
+ * Decode a YAML-quoted timestamp scalar: double-quoted via decodeYamlScalar
+ * (JSON escapes), single-quoted by stripping the pair and `''` escapes.
+ * External emitters may quote `created`/`updated`; a quoted value fed to
+ * Date.parse yields NaN, so timestamp fallbacks must decode first.
+ */
+export function decodeTimestampScalar(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const decoded = decodeYamlScalar(value);
+  if (decoded.length >= 2 && decoded.startsWith("'") && decoded.endsWith("'")) {
+    return decoded.slice(1, -1).replace(/''/g, "'");
+  }
+  return decoded;
+}

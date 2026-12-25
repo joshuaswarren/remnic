@@ -20,6 +20,10 @@ const PATCHED_LLM_JS = [
   'log.warn("qmd rerank aborted");',
 ].join("\n");
 const STOCK_LLM_JS = "export async function getLlama() { return null; }\n";
+const PATCHED_STORE_JS = "WHERE model GLOB 'remote-openai:*' LIMIT 1\n";
+const PATCHED_DB_JS = "db.exec(`PRAGMA mmap_size = ${mmapBytes()}`);\n";
+const STOCK_DB_JS = "enableWal(db, busyTimeoutMs);\n";
+const STOCK_STORE_JS = "JOIN documents d ON d.id = fm.rowid\n";
 const CLI_JS_PATCHED = "// QMD_VRAM_PADDING_MB documented\n";
 const CLI_JS_STOCK = "// cli bundle\n";
 
@@ -27,6 +31,8 @@ async function makeQmdPackage(options: {
   versionOutput?: string;
   llmJs?: string;
   cliJs?: string;
+  storeJs?: string;
+  dbJs?: string;
   includeDist?: boolean;
 }): Promise<{ root: string; bin: string }> {
   const root = await mkdtemp(path.join(os.tmpdir(), "qmd-pkg-"));
@@ -42,6 +48,8 @@ async function makeQmdPackage(options: {
     await mkdir(path.join(distDir, "cli"), { recursive: true });
     await writeFile(path.join(distDir, "llm.js"), options.llmJs ?? PATCHED_LLM_JS);
     await writeFile(path.join(distDir, "cli", "qmd.js"), options.cliJs ?? CLI_JS_PATCHED);
+    await writeFile(path.join(distDir, "store.js"), options.storeJs ?? PATCHED_STORE_JS);
+    await writeFile(path.join(distDir, "db.js"), options.dbJs ?? PATCHED_DB_JS);
   }
   return { root, bin };
 }
@@ -62,7 +70,7 @@ function probeWith(overrides: Partial<QmdInstallProbe>): QmdInstallProbe {
     versionTuple: parseQmdVersion("2.9.0"),
     binaryPath: "/usr/local/bin/qmd",
     packageDir: "/usr/local/lib/node_modules/@tobilu/qmd",
-    markers: { vramPadding: true, stdoutJsonRpc: true, cancelCursor: true },
+    markers: { vramPadding: true, stdoutJsonRpc: true, cancelCursor: true, searchPlan: true, memoryMap: true },
     patched: true,
     ...overrides,
   };
@@ -89,11 +97,13 @@ test("probeQmdInstall reports patched markers for a patched package", async () =
     vramPadding: true,
     stdoutJsonRpc: true,
     cancelCursor: true,
+    searchPlan: true,
+    memoryMap: true,
   });
 });
 
 test("probeQmdInstall reports patched=false for a stock package", async () => {
-  const { bin } = await makeQmdPackage({ llmJs: STOCK_LLM_JS, cliJs: CLI_JS_STOCK });
+  const { bin } = await makeQmdPackage({ storeJs: STOCK_STORE_JS, llmJs: STOCK_LLM_JS, cliJs: CLI_JS_STOCK });
   const probe = await probeQmdInstall({
     qmdPath: bin,
     run: versionRunner("qmd 2.9.0\n"),
@@ -102,6 +112,7 @@ test("probeQmdInstall reports patched=false for a stock package", async () => {
   assert.equal(probe.markers?.vramPadding, false);
   assert.equal(probe.markers?.stdoutJsonRpc, false);
   assert.equal(probe.markers?.cancelCursor, false);
+  assert.equal(probe.markers?.searchPlan, false);
 });
 
 test("probeQmdInstall treats a half-applied tree as unpatched", async () => {
@@ -115,6 +126,24 @@ test("probeQmdInstall treats a half-applied tree as unpatched", async () => {
   });
   assert.equal(probe.markers?.vramPadding, false);
   assert.equal(probe.patched, false);
+});
+
+test("a build with only the three older patches is rebuilt to gain the search-plan patch", async () => {
+  const { bin } = await makeQmdPackage({ storeJs: STOCK_STORE_JS });
+  const probe = await probeQmdInstall({ qmdPath: bin, run: versionRunner("qmd 2.9.0") });
+  assert.equal(probe.markers?.cancelCursor, true);
+  assert.equal(probe.markers?.searchPlan, false);
+  assert.equal(probe.patched, false);
+  assert.equal(planQmdPatch(probe).action, "build");
+});
+
+test("a build with only the four older patches is rebuilt to gain the memory map", async () => {
+  const { bin } = await makeQmdPackage({ dbJs: STOCK_DB_JS });
+  const probe = await probeQmdInstall({ qmdPath: bin, run: versionRunner("qmd 2.9.0") });
+  assert.equal(probe.markers?.searchPlan, true);
+  assert.equal(probe.markers?.memoryMap, false);
+  assert.equal(probe.patched, false);
+  assert.equal(planQmdPatch(probe).action, "build");
 });
 
 test("probeQmdInstall resolves the package dir through a wrapper script", async () => {
@@ -157,7 +186,7 @@ test("planQmdPatch noops on a patched build at the supported version", () => {
 test("planQmdPatch builds for a stock build at the supported version", () => {
   const plan = planQmdPatch(
     probeWith({
-      markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+      markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
       patched: false,
     }),
     "2.9.0",
@@ -165,7 +194,7 @@ test("planQmdPatch builds for a stock build at the supported version", () => {
   assert.equal(plan.action, "build");
   if (plan.action === "build") {
     assert.equal(plan.release.commit, "aa247d0ee2e5dc3b83e1270714c0f06ca94e2514");
-    assert.equal(plan.release.patches.length, 3);
+    assert.equal(plan.release.patches.length, 5);
   }
 });
 
@@ -207,7 +236,7 @@ test("planQmdPatch needs-manual for a newer unpatched build instead of downgradi
     probeWith({
       version: "2.9.1",
       versionTuple: parseQmdVersion("2.9.1"),
-      markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+      markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
       patched: false,
     }),
     "2.9.0",
@@ -235,7 +264,7 @@ test("ensureQmdPatchedBuild runs the pinned build sequence and re-probes", async
   const calls: string[] = [];
   const patchedProbe = probeWith({});
   const stockProbe = probeWith({
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   let probeCalls = 0;
@@ -267,13 +296,13 @@ test("ensureQmdPatchedBuild runs the pinned build sequence and re-probes", async
   const joined = calls.join("\n");
   assert.match(joined, /git init/);
   assert.match(joined, /fetch --depth 1 origin aa247d0ee2e5dc3b83e1270714c0f06ca94e2514/);
-  assert.equal((joined.match(/ apply \S*qmd-2\.9\.0/g) ?? []).length, 3);
+  assert.equal((joined.match(/ apply \S*qmd-2\.9\.0/g) ?? []).length, 5);
   assert.match(joined, /npm install -g .*qmd-2\.9\.0\.tgz/);
 });
 
 test("ensureQmdPatchedBuild fails cleanly when a build step exits nonzero", async () => {
   const stockProbe = probeWith({
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   const run: QmdPatchRunner = async (command, args) => {
@@ -306,7 +335,7 @@ test("ensureQmdPatchedBuild reports needs-manual when the probe has no version",
 
 test("ensureQmdPatchedBuild reports needs-manual when a patch file is missing", async () => {
   const stockProbe = probeWith({
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   const emptyDir = await mkdtemp(path.join(os.tmpdir(), "qmd-patches-"));
@@ -324,12 +353,12 @@ test("ensureQmdPatchedBuild reports needs-manual when a patch file is missing", 
 test("ensureQmdPatchedBuild verifies the PATH binary when npm installs to a different prefix", async () => {
   const stockProbe = probeWith({
     qmdPath: "/old/bin/qmd",
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   const staleProbe = probeWith({
     qmdPath: "/old/bin/qmd",
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   const pathProbe = probeWith({ qmdPath: "qmd" });
@@ -360,7 +389,7 @@ test("ensureQmdPatchedBuild verifies the PATH binary when npm installs to a diff
 
 test("ensureQmdPatchedBuild refuses to run build steps on an aborted signal", async () => {
   const stockProbe = probeWith({
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   let ran = false;
@@ -384,7 +413,7 @@ test("ensureQmdPatchedBuild refuses to run build steps on an aborted signal", as
 test("ensureQmdPatchedBuild dry-run reports the plan and runs nothing", async () => {
   let ran = false;
   const stockProbe = probeWith({
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   const result = await ensureQmdPatchedBuild({
@@ -401,7 +430,7 @@ test("ensureQmdPatchedBuild dry-run reports the plan and runs nothing", async ()
   assert.equal(result.ok, true);
   assert.equal(result.action, "planned");
   assert.match(result.message, /dry-run/);
-  assert.match(result.message, /3 patch\(es\)/);
+  assert.match(result.message, /5 patch\(es\)/);
   assert.equal(result.workDir, undefined);
   assert.equal(ran, false);
 });
@@ -420,7 +449,7 @@ test("ensureQmdPatchedBuild dry-run still reports needs-manual and noop", async 
 test("ensureQmdPatchedBuild rolls back applied patches on a patch mismatch", async () => {
   const calls: string[] = [];
   const stockProbe = probeWith({
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   const run: QmdPatchRunner = async (command, args) => {
@@ -452,7 +481,7 @@ test("ensureQmdPatchedBuild rolls back applied patches on a patch mismatch", asy
 
 test("ensureQmdPatchedBuild reports a first-patch mismatch with nothing to revert", async () => {
   const stockProbe = probeWith({
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   const run: QmdPatchRunner = async (command, args) => {
@@ -476,7 +505,7 @@ test("ensureQmdPatchedBuild reports a first-patch mismatch with nothing to rever
 test("ensureQmdPatchedBuild restores the previous version when the post-install probe fails", async () => {
   const calls: string[] = [];
   const stockProbe = probeWith({
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   const run: QmdPatchRunner = async (command, args) => {
@@ -506,7 +535,7 @@ test("ensureQmdPatchedBuild restores the previous version when the post-install 
 
 test("ensureQmdPatchedBuild reports a failed rollback honestly", async () => {
   const stockProbe = probeWith({
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   const run: QmdPatchRunner = async (command, args) => {
@@ -537,13 +566,13 @@ test("ensureQmdPatchedBuild rolls back from the parsed version, not the version 
   const before = probeWith({
     version: "@tobilu/qmd 2.9.0",
     versionTuple: parseQmdVersion("2.9.0"),
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   const failed = probeWith({
     version: "2.9.0",
     patched: false,
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
   });
   const restored = probeWith({ version: "2.8.3", versionTuple: parseQmdVersion("2.8.3"), patched: false });
   let probes = 0;
@@ -577,7 +606,7 @@ test("ensureQmdPatchedBuild rolls back from the parsed version, not the version 
 
 test("ensureQmdPatchedBuild records a failed patch reversal", async () => {
   const stockProbe = probeWith({
-    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, searchPlan: false, memoryMap: false },
     patched: false,
   });
   const run: QmdPatchRunner = async (command, args) => {
@@ -602,7 +631,7 @@ test("ensureQmdPatchedBuild records a failed patch reversal", async () => {
   assert.match(result.message, /patch failed: llm\.ts:120/);
 });
 
-test("defaultQmdPatchDir ships the three 2.9.0 patch files", async () => {
+test("defaultQmdPatchDir ships the five 2.9.0 patch files", async () => {
   const dir = defaultQmdPatchDir();
   const { readdir } = await import("node:fs/promises");
   const files = await readdir(dir);
@@ -610,6 +639,8 @@ test("defaultQmdPatchDir ships the three 2.9.0 patch files", async () => {
     "qmd-2.9.0-stdio-stdout.patch",
     "qmd-2.9.0-vram-padding.patch",
     "qmd-2.9.0-mcp-cancel.patch",
+    "qmd-2.9.0-search-plan.patch",
+    "qmd-2.9.0-mmap.patch",
   ]) {
     assert.ok(files.includes(name), `missing ${name} in ${dir}`);
   }

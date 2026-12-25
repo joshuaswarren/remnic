@@ -9,6 +9,11 @@ import { assertPathInsideRoot } from "../utils/path-containment.js";
 import { isMacOsReplicationJunkBasename } from "../utils/macos-replication-junk.js";
 import { requestEntityCanonicalIdReconcile } from "../storage/entity-canonical-id-references.js";
 import { excludeSupportPassportPrivateMemories } from "../support-passport/card-projection.js";
+import {
+  compareCanonicalPreference,
+  findSemanticDuplicatePairs,
+  normalizeContent,
+} from "./semantic-duplicate-candidates.js";
 
 export type MemoryGovernanceMode = "shadow" | "apply";
 export type MemoryGovernanceReasonCode =
@@ -146,8 +151,6 @@ export interface RestoreMemoryGovernanceRunOptions {
 }
 
 export const RULE_VERSION = "memory-governance.v2";
-const SEMANTIC_DUPLICATE_MIN_TOKENS = 6;
-const SEMANTIC_DUPLICATE_MIN_JACCARD = 0.66;
 const QUALITY_SCORE_WEIGHTS: Record<MemoryGovernanceReasonCode, number> = {
   exact_duplicate: 6,
   semantic_duplicate_candidate: 4,
@@ -183,10 +186,6 @@ function plannedArchivePath(memoryDir: string, originalPath: string, now: Date):
   );
 }
 
-function normalizeContent(content: string): string {
-  return content.trim().replace(/\s+/g, " ").toLowerCase();
-}
-
 function statusOf(memory: MemoryFile): MemoryStatus {
   return memory.frontmatter.status ?? "active";
 }
@@ -201,13 +200,6 @@ function daysSince(value: string | undefined, now: Date): number {
   const ts = parseIsoMs(value);
   if (ts === null) return 365;
   return Math.max(0, (now.getTime() - ts) / 86_400_000);
-}
-
-function compareCanonicalPreference(left: MemoryFile, right: MemoryFile): number {
-  if (left.frontmatter.confidence !== right.frontmatter.confidence) {
-    return (right.frontmatter.confidence ?? 0) - (left.frontmatter.confidence ?? 0);
-  }
-  return left.frontmatter.created.localeCompare(right.frontmatter.created);
 }
 
 function proposedStatusPriority(status: MemoryStatus): number {
@@ -232,81 +224,17 @@ function proposedActionPriority(action: MemoryGovernanceAppliedAction): number {
   return proposedStatusPriority(action.afterStatus ?? "active");
 }
 
-function tokenizeSemanticContent(content: string): string[] {
-  return Array.from(
-    new Set(
-      normalizeContent(content)
-        .replaceAll(/[^\p{L}\p{N}]+/gu, " ")
-        .split(" ")
-        .filter((token) => token.length >= 4),
-    ),
-  );
-}
-
-function jaccardSimilarity(left: string[], right: string[]): number {
-  if (left.length === 0 || right.length === 0) return 0;
-  const leftSet = new Set(left);
-  const rightSet = new Set(right);
-  let intersection = 0;
-  for (const token of leftSet) {
-    if (rightSet.has(token)) intersection += 1;
-  }
-  const union = new Set([...leftSet, ...rightSet]).size;
-  return union > 0 ? intersection / union : 0;
-}
-
-function sameSemanticDuplicateScope(left: MemoryFile, right: MemoryFile): boolean {
-  if (left.frontmatter.category !== right.frontmatter.category) return false;
-  const leftEntityRef = left.frontmatter.entityRef?.trim();
-  const rightEntityRef = right.frontmatter.entityRef?.trim();
-  if (leftEntityRef && rightEntityRef && leftEntityRef !== rightEntityRef) return false;
-  return true;
-}
-
 function buildSemanticDuplicateEntries(activeMemories: MemoryFile[]): MemoryGovernanceReviewQueueEntry[] {
-  const reviewQueue: MemoryGovernanceReviewQueueEntry[] = [];
-  const ordered = [...activeMemories].sort(compareCanonicalPreference);
-  const tokensByMemoryId = new Map(
-    ordered.map((memory) => [memory.frontmatter.id, tokenizeSemanticContent(memory.content)] as const),
-  );
-  const claimed = new Set<string>();
-
-  for (let candidateIndex = 1; candidateIndex < ordered.length; candidateIndex += 1) {
-    const candidate = ordered[candidateIndex];
-    if (claimed.has(candidate.frontmatter.id)) continue;
-    const candidateTokens = tokensByMemoryId.get(candidate.frontmatter.id) ?? [];
-    if (candidateTokens.length < SEMANTIC_DUPLICATE_MIN_TOKENS) continue;
-    const candidateNormalized = normalizeContent(candidate.content);
-
-    for (let canonicalIndex = 0; canonicalIndex < candidateIndex; canonicalIndex += 1) {
-      const canonical = ordered[canonicalIndex];
-      if (!sameSemanticDuplicateScope(canonical, candidate)) continue;
-      const canonicalNormalized = normalizeContent(canonical.content);
-      if (canonicalNormalized === candidateNormalized) continue;
-      const canonicalTokens = tokensByMemoryId.get(canonical.frontmatter.id) ?? [];
-      if (canonicalTokens.length < SEMANTIC_DUPLICATE_MIN_TOKENS) continue;
-
-      const shorter = Math.min(candidateTokens.length, canonicalTokens.length);
-      const longer = Math.max(candidateTokens.length, canonicalTokens.length);
-      if (shorter / longer < 0.6) continue;
-      if (jaccardSimilarity(candidateTokens, canonicalTokens) < SEMANTIC_DUPLICATE_MIN_JACCARD) continue;
-
-      reviewQueue.push({
-        entryId: `review:${candidate.frontmatter.id}:semantic_duplicate_candidate`,
-        memoryId: candidate.frontmatter.id,
-        path: candidate.path,
-        reasonCode: "semantic_duplicate_candidate",
-        severity: "medium",
-        suggestedAction: "set_status",
-        suggestedStatus: "pending_review",
-        relatedMemoryIds: [canonical.frontmatter.id],
-      });
-      claimed.add(candidate.frontmatter.id);
-      break;
-    }
-  }
-
-  return reviewQueue;
+  return findSemanticDuplicatePairs(activeMemories).map(({ candidate, canonical }) => ({
+    entryId: `review:${candidate.frontmatter.id}:semantic_duplicate_candidate`,
+    memoryId: candidate.frontmatter.id,
+    path: candidate.path,
+    reasonCode: "semantic_duplicate_candidate",
+    severity: "medium",
+    suggestedAction: "set_status",
+    suggestedStatus: "pending_review",
+    relatedMemoryIds: [canonical.frontmatter.id],
+  }));
 }
 
 function buildExplicitCaptureReviewEntries(

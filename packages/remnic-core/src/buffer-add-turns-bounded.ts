@@ -10,7 +10,7 @@ import type { PendingCharBudget } from "./buffer-pending-budget.js";
 import type { BufferSessionPersistence } from "./buffer-persistence.js";
 import type { BufferIngressCounters } from "./buffer-ingress-counters.js";
 import type { AddTurnMutationResult, AddTurnOutcome } from "./buffer-types.js";
-import { EVICTION_HOOKS } from "./buffer-turn-helpers.js";
+import { EVICTION_HOOKS, withoutRawPayload } from "./buffer-turn-helpers.js";
 import type { BufferEntryState, BufferState, BufferTurn, PluginConfig } from "./types.js";
 
 export type AddTurnsBoundedOutcome =
@@ -58,7 +58,7 @@ export async function addTurnsBoundedWithAdmissionKey(
     const additions: Array<{ bufferKey: string; turn: BufferTurn }> = [];
     for (const batch of batches) {
       for (const turn of batch.turns) {
-        additions.push({ bufferKey: batch.bufferKey, turn });
+        additions.push({ bufferKey: batch.bufferKey, turn: withoutRawPayload(turn) });
       }
     }
 

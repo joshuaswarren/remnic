@@ -4,22 +4,26 @@ export interface NormalizeRecallTokenOptions {
 
 const DEFAULT_RECALL_STOP_WORDS = ["the", "and", "for", "with", "from", "into", "that", "this", "why", "did"];
 
-export function isUnsegmentableRecallChar(char: string): boolean {
-  if (char === "ー" || char === "ｰ") return true;
-  return /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Khmer}\p{Script=Lao}\p{Script=Myanmar}]/u.test(
-    char,
-  );
+const UNSEGMENTABLE_RECALL_CHAR =
+  /[ーｰ\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Khmer}\p{Script=Lao}\p{Script=Myanmar}]/u;
+
+/** True when `text` holds at least one character of a script written without spaces. */
+export function isUnsegmentableRecallChar(text: string): boolean {
+  return UNSEGMENTABLE_RECALL_CHAR.test(text);
 }
 
 function isRecallCombiningMark(char: string): boolean {
   return /\p{M}/u.test(char);
 }
 
-function buildRecallStopWords(extraStopWords: string[]): Set<string> {
+const DEFAULT_RECALL_STOP_WORD_SET: ReadonlySet<string> = new Set(DEFAULT_RECALL_STOP_WORDS);
+
+function buildRecallStopWords(extraStopWords: string[]): ReadonlySet<string> {
+  if (extraStopWords.length === 0) return DEFAULT_RECALL_STOP_WORD_SET;
   return new Set([...DEFAULT_RECALL_STOP_WORDS, ...extraStopWords.map((word) => word.toLowerCase())]);
 }
 
-function shouldKeepRecallToken(token: string, minTokenLength: number, stopWords: Set<string>): boolean {
+function shouldKeepRecallToken(token: string, minTokenLength: number, stopWords: ReadonlySet<string>): boolean {
   if (stopWords.has(token)) return false;
   if (token.length >= minTokenLength) return true;
   const hasNonAsciiCodepoint = [...token].some((ch) => (ch.codePointAt(0) ?? 0) > 0x7f);
@@ -44,7 +48,7 @@ export function expandUnsegmentableRecallNGrams(segment: string): string[] {
   return tokens;
 }
 
-function addUnsegmentableRecallSegment(tokens: Set<string>, segment: string, stopWords: Set<string>): void {
+function addUnsegmentableRecallSegment(tokens: Set<string>, segment: string, stopWords: ReadonlySet<string>): void {
   for (const token of expandUnsegmentableRecallNGrams(segment)) {
     if (!stopWords.has(token)) tokens.add(token);
   }
@@ -59,7 +63,7 @@ function isUnsegmentableRecallToken(token: string): boolean {
   );
 }
 
-function addBridgedUnsegmentableRecallSegments(tokens: Set<string>, cleaned: string, stopWords: Set<string>): void {
+function addBridgedUnsegmentableRecallSegments(tokens: Set<string>, cleaned: string, stopWords: ReadonlySet<string>): void {
   let segment = "";
   const flushSegment = () => {
     addUnsegmentableRecallSegment(tokens, segment, stopWords);
@@ -91,6 +95,12 @@ export function normalizeRecallTokenSet(
   if (cleaned.length === 0) return new Set();
 
   const tokens = new Set<string>();
+  if (!isUnsegmentableRecallChar(cleaned)) {
+    for (const token of cleaned.split(/\s+/)) {
+      if (shouldKeepRecallToken(token, minTokenLength, stopWords)) tokens.add(token);
+    }
+    return tokens;
+  }
   addBridgedUnsegmentableRecallSegments(tokens, cleaned, stopWords);
   for (const token of cleaned.split(/\s+/)) {
     if (!token) continue;

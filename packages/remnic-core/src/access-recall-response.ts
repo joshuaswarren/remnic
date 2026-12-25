@@ -27,6 +27,8 @@ import {
   composeRecallContext,
   type RecallContextComposition,
 } from "./recall-context-composition.js";
+import { applyRecallFraming, resolveRecallFraming } from "./recall-framing.js";
+import { parseRecallHoldoutRate, planRecallHoldout, recallHoldoutLedgerFor } from "./recall-holdout.js";
 
 /**
  * Build the recall response from the completed pipeline (issue #1906 review
@@ -209,6 +211,16 @@ export async function assembleRecallResponse(
       err instanceof Error ? err.message : String(err),
     );
   }
+  // Opt-in PAWL holdout (Workbook #363). An out-of-range rate is an input
+  // error for an in-process caller too, never a silent default.
+  let holdoutRate: number | undefined;
+  try {
+    holdoutRate = parseRecallHoldoutRate(request.holdoutRate);
+  } catch (err) {
+    throw new EngramAccessInputError(
+      err instanceof Error ? err.message : String(err),
+    );
+  }
   let effectiveComposition: RecallContextComposition = contextComposition ?? { context };
   let tagsDroppedResults = false;
   if (filterTags && filterTags.length > 0) {
@@ -285,9 +297,50 @@ export async function assembleRecallResponse(
       const included = includedByResult.get(result);
       return included ? [recallMemoryKey(included)] : [];
     }));
-    effectiveComposition = filterRenderedRecallMemories(
+    const reconciled = filterRenderedRecallMemories(
       effectiveComposition, renderedMemories, admitted, tagsDroppedResults,
     );
+    if (holdoutRate !== undefined && trimmedSessionKey) {
+      // Only a result with a row in the injected context can be withheld or
+      // counted: the rest was not going to reach the model either way.
+      const renderedKeys = new Set(renderedMemories.rows.flatMap(({ reference }) =>
+        reference ? [recallMemoryKey(reference)] : []));
+      const holdout = planRecallHoldout(results, {
+        sessionKey: trimmedSessionKey,
+        rate: holdoutRate,
+        isInjectable: (result) => {
+          const included = includedByResult.get(result);
+          return included !== undefined && renderedKeys.has(recallMemoryKey(included));
+        },
+      });
+      const held = holdout.withheld.length > 0
+        ? filterRenderedRecallMemories(
+            effectiveComposition,
+            renderedMemories,
+            new Set(holdout.kept.flatMap((result) => {
+              const included = includedByResult.get(result);
+              return included ? [recallMemoryKey(included)] : [];
+            })),
+            tagsDroppedResults,
+          )
+        : effectiveComposition;
+      // The filter hands back the same composition when it could not cut the
+      // rows out. Then nothing was withheld: the results stay whole and the
+      // memories are recorded as injected, which is what the model saw.
+      const applied = held !== effectiveComposition;
+      if (applied) results = holdout.kept;
+      effectiveComposition = applied ? held : reconciled;
+      // Bookkeeping must never fail or delay the recall.
+      void recallHoldoutLedgerFor(deps.orchestrator.config.memoryDir)
+        .recordAssignment({
+          sessionKey: trimmedSessionKey,
+          injected: applied ? holdout.injected : [...holdout.injected, ...holdout.withheld],
+          withheld: applied ? holdout.withheld : [],
+        })
+        .catch(() => undefined);
+    } else {
+      effectiveComposition = reconciled;
+    }
     // A tag filter that empties the rendered context on a degraded backend
     // must still surface the missing-memory recovery instead of returning a
     // silent empty context (mirrors the rebuild path above).
@@ -301,7 +354,12 @@ export async function assembleRecallResponse(
       });
     }
   }
-  const effectiveContext = composeRecallContext(effectiveComposition);
+  // Opt-in QCQ framing (Workbooks #273): query before and after the context.
+  const effectiveContext = applyRecallFraming(
+    composeRecallContext(effectiveComposition),
+    resolveRecallFraming(request.qcq),
+    query,
+  );
   const filteredMemoryIds = results.map((result) => result.id);
   const debug = await deps.buildRecallDebug(
     snapshot,

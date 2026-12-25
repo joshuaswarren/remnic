@@ -428,6 +428,8 @@ export class GraphIndex {
     // construction, and an equal-length atomic rewrite (e.g. confidence
     // 0.9->0.8) that preserves byte length. Any divergence forces a full reload.
     meta: Partial<Record<GraphType, GraphFileMeta>>;
+    /** False when a non-empty graph file gave no edges: its read may have failed open. */
+    complete: boolean;
   } | null = null;
   private static readonly EDGE_CACHE_TTL_MS = 300_000; // 5 minutes
 
@@ -443,8 +445,12 @@ export class GraphIndex {
   }
 
   private async loadEdgesCached(): Promise<GraphEdge[]> {
-    if (this.edgeCache && Date.now() - this.edgeCache.loadedAt < GraphIndex.EDGE_CACHE_TTL_MS) {
-      return this.edgeCache.allEdges;
+    const cached = this.edgeCache;
+    if (cached && Date.now() - cached.loadedAt < GraphIndex.EDGE_CACHE_TTL_MS) return cached.allEdges;
+    // Past the TTL, graph files that have not changed need no second read and parse.
+    if (cached?.complete && this.graphFileMetaEqual(cached.meta, await this.readEnabledGraphFileMeta())) {
+      cached.loadedAt = Date.now();
+      return cached.allEdges;
     }
     // Consistent snapshot (issue #1904, Codex): capture file identity BEFORE and
     // AFTER reading edges and retry if it changed, so `allEdges` and the recorded
@@ -471,7 +477,10 @@ export class GraphIndex {
       // baseline for the next attempt's before-snapshot.
     }
     if (stable) {
-      this.edgeCache = { allEdges, loadedAt: Date.now(), meta };
+      const complete = (["entity", "time", "causal"] as const).every(
+        (type) => !meta[type]?.size || allEdges.some((edge) => edge.type === type),
+      );
+      this.edgeCache = { allEdges, loadedAt: Date.now(), meta, complete };
     } else {
       // Contended: a peer kept writing across every attempt, so the final
       // allEdges/meta pair is not guaranteed consistent. Serve THIS read's edges
@@ -669,8 +678,8 @@ export class GraphIndex {
     } finally {
       // Edge-cache coherence (issue #1904). Legacy behavior nulled the cache on
       // every write, paying a 2-4 s full re-read + parse on the next traversal.
-      if (!this.edgeCache || Date.now() - this.edgeCache.loadedAt >= GraphIndex.EDGE_CACHE_TTL_MS) {
-        // Nothing warm, or the entry is past its 5-min TTL backstop — reload.
+      if (!this.edgeCache?.complete) {
+        // Nothing warm, or a file whose read may have failed — reload.
         this.edgeCache = null;
       } else if (this.cfg.graphEdgeCacheIncrementalEnabled === false) {
         // Rollback lever: restore the pre-#1904 null-on-every-write behavior.
@@ -1080,9 +1089,9 @@ export function applyPageRankRefinement(
   const deadlineExpired = (): boolean =>
     typeof deadlineAtMs === "number" && Date.now() >= deadlineAtMs;
 
-  // Pre-compute confidence-weighted out-edge totals for normalization.
-  // Done once per refinement, not per iteration, since adjacency is
-  // immutable inside the loop.
+  // Pre-compute where each node's score flows: every eligible neighbor, its
+  // confidence-weighted strength, and their total for normalization. Done once
+  // per refinement, not per iteration, since adjacency is immutable inside the loop.
   //
   // Codex P1 (#735): the denominator MUST be computed over the same
   // eligible-neighbor set the iteration redistributes into — i.e.
@@ -1090,21 +1099,21 @@ export function applyPageRankRefinement(
   // edges-to-unseen-nodes) in the denominator while dropping their
   // flow during iteration leaks `safeDamping × score` every pass and
   // collapses leaf candidates' scores instead of just re-ranking them.
-  const eligible = (edge: GraphEdge, fromNode: string): boolean => {
-    if (readEdgeConfidence(edge) < floor) return false;
-    const neighbor = edge.to === fromNode ? edge.from : edge.to;
-    return scores.has(neighbor);
-  };
-  const outboundTotal = new Map<string, number>();
-  for (const [node, edges] of adj.entries()) {
+  const outflow = new Map<string, { total: number; flows: Array<{ neighbor: string; strength: number }> }>();
+  // Only candidate nodes redistribute, so the rest of the graph is not visited.
+  for (const node of scores.keys()) {
     if (deadlineExpired()) return;
-    if (!scores.has(node)) continue; // only candidate nodes redistribute
-    let sum = 0;
-    for (const edge of edges) {
-      if (!eligible(edge, node)) continue;
-      sum += readEdgeConfidence(edge) * edge.weight;
+    const flows: Array<{ neighbor: string; strength: number }> = [];
+    let total = 0;
+    for (const [index, edge] of (adj.get(node) ?? []).entries()) {
+      if ((index & 1023) === 1023 && deadlineExpired()) return;
+      const confidence = readEdgeConfidence(edge);
+      const neighbor = edge.to === node ? edge.from : edge.to;
+      if (confidence < floor || !scores.has(neighbor)) continue;
+      flows.push({ neighbor, strength: confidence * edge.weight });
+      total += confidence * edge.weight;
     }
-    if (sum > 0) outboundTotal.set(node, sum);
+    if (total > 0) outflow.set(node, { total, flows });
   }
 
   for (let i = 0; i < iterations; i += 1) {
@@ -1116,25 +1125,20 @@ export function applyPageRankRefinement(
       next.set(node, (1 - safeDamping) * score);
     }
     for (const [node, score] of scores) {
-      const outEdges = adj.get(node);
-      const total = outboundTotal.get(node);
+      if (deadlineExpired()) return;
+      const outbound = outflow.get(node);
       // Dangling-node fallback: when a candidate has zero eligible
       // outflow (no in-scores neighbors above the floor), the
       // `safeDamping × score` portion would otherwise evaporate. Keep
       // it on `node` so total mass is conserved and the score reflects
       // the candidate's standing rather than its in-degree topology.
-      if (!outEdges || outEdges.length === 0 || !total || total <= 0) {
+      if (!outbound) {
         next.set(node, (next.get(node) ?? 0) + safeDamping * score);
         continue;
       }
-      for (let edgeIndex = 0; edgeIndex < outEdges.length; edgeIndex += 1) {
-        if ((edgeIndex & 1023) === 0 && deadlineExpired()) return;
-        const edge = outEdges[edgeIndex];
-        if (!eligible(edge, node)) continue;
-        const conf = readEdgeConfidence(edge);
-        const neighbor = edge.to === node ? edge.from : edge.to;
-        const flow = safeDamping * score * ((conf * edge.weight) / total);
-        next.set(neighbor, (next.get(neighbor) ?? 0) + flow);
+      for (const [index, { neighbor, strength }] of outbound.flows.entries()) {
+        if ((index & 1023) === 1023 && deadlineExpired()) return;
+        next.set(neighbor, (next.get(neighbor) ?? 0) + safeDamping * score * (strength / outbound.total));
       }
     }
     for (const [node, score] of next) {

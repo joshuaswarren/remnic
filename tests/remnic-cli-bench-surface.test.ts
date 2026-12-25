@@ -1226,8 +1226,9 @@ test("bench run exits non-zero after a mixed success/failure run", async () => {
 
   try {
     const result = spawnSync(
-      "pnpm",
+      process.execPath,
       [
+        join(repoRoot, "scripts", "pnpm.mjs"),
         "exec",
         "tsx",
         "packages/remnic-cli/src/index.ts",
@@ -1243,7 +1244,8 @@ test("bench run exits non-zero after a mixed success/failure run", async () => {
       {
         cwd: repoRoot,
         encoding: "utf8",
-        timeout: 30_000,
+        // Hang guard only. Starting the CLI from source can take 30 s on a slow host.
+        timeout: 120_000,
       }
     );
 
@@ -2010,7 +2012,7 @@ test("legacy benchmark check/report reuse the normalized action args instead of 
 
 test(
   "offline CLI runs quick MemCorrect through the packaged MCP demo and writes scored MCP results",
-  { timeout: 30_000 },
+  { timeout: 130_000 },
   () => {
     const resultsDir = mkdtempSync(join(tmpdir(), "remnic-cli-mcp-demo-"));
     const cliEntry = join(process.cwd(), "packages/remnic-cli/src/index.ts");
@@ -2039,7 +2041,7 @@ test(
           "--results-dir",
           resultsDir,
         ],
-        { cwd: process.cwd(), env, encoding: "utf8", timeout: 25_000 }
+        { cwd: process.cwd(), env, encoding: "utf8", timeout: 120_000 }
       );
       assert.equal(run.status, 0, `stdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
       const resultFiles = readdirSync(resultsDir)

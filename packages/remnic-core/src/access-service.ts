@@ -41,6 +41,7 @@ import { withoutUntrustedSourceQuarantineTag } from "./security/untrusted-source
 import { UNATTRIBUTED_ACCESS_WRITE_ORIGIN } from "./shared-context/envelope-io.js";
 import { isSharedContextWriteInputError } from "./shared-context/write-output-controls.js";
 import { daySummaryAutoOptions, type LocationContextRequestOptions } from "./location/tagging.js";
+import { asRunningRecall } from "./recall-priority.js";
 import { resolveClientDeadlineAtMs } from "./recall-qos.js";
 export type { EngramAccessHealthResponse, EngramAccessQmdCollectionState, EngramAccessQmdHealthResponse };
 import { AccessAuditAdapter, type AccessAuditConfig, type AccessAuditResult } from "./access-audit.js";
@@ -288,6 +289,7 @@ import {
   createOfflineSyncManifestStream,
 } from "./access-offline-manifest.js";
 import { AccessRecallSurface, type RecallSerializationContext } from "./access-recall-surface.js";
+import type { RecallXrayAttributionMode } from "./access-recall-xray-attribution.js";
 import {
   type ActionConfidenceInput,
   type ActionConfidenceResult,
@@ -309,6 +311,7 @@ import {
   type RecordMemoryOutcomeResult,
   recordMemoryOutcome,
 } from "./memory-worth-outcomes.js"; import { tryPromoteInstantRuleFromSignal } from "./correction/instant-rule-access.js";
+import { recallHoldoutLedgerFor, settleRecallHoldoutOutcome } from "./recall-holdout.js";
 import type { LcmMessagePartInput, MessagePartSourceFormat } from "./message-parts/index.js";
 import type { CategoryAliasCoercion, ObserveRequest, RecallRequest } from "./access-schema.js";
 import type { WatchdogRuleUpsertResult, WatchdogScanResult } from "./types-watchdog.js";
@@ -2597,14 +2600,14 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     // Single-flight gate resolved through the shared access-setup capability
     // projection so the config flag is read only in capabilities.ts (#1523).
     const singleFlight = resolveAccessSetupCapabilities(this.orchestrator.config).recallSingleFlight;
-    return coordinateRecall(
+    return asRunningRecall(() => coordinateRecall(
       this as unknown as RecallCoordinatorHost,
       request,
       normalizedRequest,
       requestFingerprint,
       principalKey,
       singleFlight
-    );
+    ));
   }
 
   private async executeRecall(request: EngramAccessRecallRequest): Promise<RecallExecResult> {
@@ -2845,8 +2848,8 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     currentContextScopes?: readonly unknown[];
     /** Internal inspector affordance: include a recall-shaped response derived from the same X-ray snapshot; off by default so the other surfaces keep their payload shape. */
     includeRecall?: boolean;
-    /** Opt-in counterfactual attribution diagnostic (issue #15827): `"counterfactual-logprob"` attaches each result's leave-one-out support-score drop + share. Diagnostic only; never on the hot path. */
-    attribution?: "counterfactual-logprob";
+    /** Opt-in counterfactual attribution diagnostic (issue #15827): `"counterfactual-logprob"` attaches each result's leave-one-out support-score drop + share; `"counterfactual-answer"` also asks the fast model again without each suspect memory and flags one that a newer memory contradicts. Diagnostic only; never on the hot path. */
+    attribution?: RecallXrayAttributionMode;
     /** Optional candidate answer the counterfactual scorer grades; absent → relevance is attributed against the query. Requires `attribution`. */
     attributionAnswer?: string;
     /** Cancel the capture before it starts and propagate cancellation to recall. */
@@ -4918,8 +4921,13 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   async memoryOutcome(request: { memoryId: string; outcome: MemoryOutcomeKind; reason?: string; lesson?: string; namespace?: string; principal?: string; sessionKey?: string; timestamp?: string }): Promise<(RecordMemoryOutcomeResult & { promotedRuleId?: string }) | { ok: true; recorded: false; promotedRuleId: string }> {
     const memoryId = request.memoryId.trim();
     if (memoryId.includes("/") || memoryId.includes("\\")) throw new EngramAccessInputError("memoryId must not contain path separators");
-    const storage = await this.orchestrator.getStorage(this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal));
+    const namespace = this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal);
+    const storage = await this.orchestrator.getStorage(namespace);
     const promotedRuleId = request.outcome === "failure" ? await tryPromoteInstantRuleFromSignal({ correctionEnabled: resolveRecallAuxiliaryCapabilities(this.orchestrator.config).correction, text: request.lesson ?? request.reason, kind: "outcome", tag: "outcome-failure", origin: "task-outcome", sourceMemoryId: memoryId, sessionKey: request.sessionKey, resolveStorage: async () => storage }) : undefined;
+    // PAWL holdout (Workbook #363): the first outcome of a session that opted in on recall settles both arms and
+    // may demote a fact to `stale`. A session with no holdout record is untouched; a failure here never fails the outcome.
+    await settleRecallHoldoutOutcome({ ledger: recallHoldoutLedgerFor(this.orchestrator.config.memoryDir), sessionKey: request.sessionKey, outcome: request.outcome, namespace, storage })
+      .then((settled) => { if (settled.demoted.length > 0) log.info(`recall holdout demoted to stale: ${settled.demoted.join(", ")}`); }, (err) => log.debug(`recall holdout settle failed: ${err}`));
     if (!memoryId) return promotedRuleId ? { ok: true, recorded: false, promotedRuleId } : { ok: false, reason: "invalid_path", message: "memoryId is required unless a failure lesson is provided" };
     const base = await recordMemoryOutcome(storage, { memoryPath: `${memoryId}.md`, outcome: request.outcome, timestamp: request.timestamp });
     return promotedRuleId ? { ...base, promotedRuleId } : base;

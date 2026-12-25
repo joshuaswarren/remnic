@@ -5,6 +5,7 @@ import path from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
 import { Orchestrator } from "@remnic/core/orchestrator";
 import { StorageManager } from "@remnic/core/storage";
+import { rebuildMemoryProjection } from "@remnic/core/maintenance/rebuild-memory-projection";
 import { parseConfig } from "../packages/remnic-core/src/config.ts";
 import { buildProcedureRecallSection } from "../packages/remnic-core/src/procedural/procedure-recall.ts";
 import { buildProcedureMarkdownBody } from "../packages/remnic-core/src/procedural/procedure-types.ts";
@@ -75,6 +76,50 @@ test("buildProcedureRecallSection partitions tool-scoped procedures by connector
     assert.match(section, new RegExp(matching.id));
     assert.match(section, new RegExp(portable.id));
     assert.doesNotMatch(section, new RegExp(foreign.id));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildProcedureRecallSection reads only procedures when the projection exists", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-procedure-indexed-"));
+  try {
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const write = async (steps: string): Promise<string> =>
+      (await storage.writeMemory("procedure", `When you deploy the gateway\n\n${steps}`, { source: "test" })).id;
+    const indexed = await write("Run the production deploy checks today");
+    const archived = await write("Deploy the gateway to production by hand today");
+    await storage.writeMemory("fact", "The gateway deploy to production is owned by the platform team today", {
+      source: "test",
+    });
+    await rebuildMemoryProjection({ memoryDir: dir, storage, dryRun: false });
+    const newer = await write("Push the production release tag today");
+    const target = (await storage.readAllMemories()).find((memory) => memory.frontmatter.id === archived);
+    assert.ok(target);
+    await storage.archiveMemory(target);
+
+    const spy = t.mock.method(StorageManager.prototype, "readAllMemories", async () => {
+      throw new Error("a recall must not read the whole corpus to find procedures");
+    });
+    const config = parseConfig({
+      memoryDir: dir,
+      workspaceDir: path.join(dir, "ws"),
+      openaiApiKey: "test-key",
+      procedural: { enabled: true, recallMaxProcedures: 5 },
+    });
+    const injectedMemories: Array<{ id: string; path: string }> = [];
+    const section = await buildProcedureRecallSection(storage, "Let's deploy the gateway to production today", config, {
+      injectedMemories,
+    });
+
+    assert.ok(section);
+    assert.equal(spy.mock.callCount(), 0);
+    assert.deepEqual(
+      injectedMemories.map((memory) => memory.id).sort(),
+      [indexed, newer].sort(),
+      "the indexed procedure and the one written since, not the archived one or the fact",
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

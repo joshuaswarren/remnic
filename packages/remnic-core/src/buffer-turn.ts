@@ -1,13 +1,25 @@
-import type { AmbientCaptureProvenance, BufferTurnOwner } from "./buffer-turn-helpers.js";
+import type { AmbientCaptureProvenance, AsrTurnProvenance, BufferTurnOwner } from "./buffer-turn-helpers.js";
 /**
  * BufferTurn — the durable extraction-buffer turn shape (#3251). Extracted to
  * a sibling module per the size-ratchet rule (AGENTS rule 7); `types.ts`
  * re-exports it so existing `import type { BufferTurn } from "./types.js"`
  * callers are unchanged.
  */
+import type { SourceTier } from "./source-tier.js";
 import type { SourceConnectorProvenance } from "./types.js";
 
-export interface BufferTurn extends SourceConnectorProvenance, BufferTurnOwner, AmbientCaptureProvenance {
+/** What produced a turn's text, as the client reported it: the model that wrote it, or the tool that printed it. */
+export interface CapturedFrom {
+  model?: string;
+  tool?: string;
+}
+
+/** What a stored source says about where its quote came from. */
+export interface SourceLabels extends CapturedFrom {
+  tier?: SourceTier;
+}
+
+export interface BufferTurn extends SourceConnectorProvenance, BufferTurnOwner, AmbientCaptureProvenance, AsrTurnProvenance {
   role: "user" | "assistant";
   content: string;
   timestamp: string;
@@ -22,6 +34,8 @@ export interface BufferTurn extends SourceConnectorProvenance, BufferTurnOwner, 
   rawContent?: unknown;
   sourceFormat?: import("./message-parts/index.js").MessagePartSourceFormat;
   importProvenance?: import("./bulk-import/types.js").ImportTurnProvenance;
+  /** Not part of turn identity. */
+  capturedFrom?: CapturedFrom;
   /**
    * Scope pins stamped by the access `observe` capture path (#3251) so a
    * durably pending turn can be drained under EXACTLY the scope it was

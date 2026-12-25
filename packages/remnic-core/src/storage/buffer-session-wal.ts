@@ -52,6 +52,7 @@ import {
 } from "../secure-store/secure-fs.js";
 import type { BufferEntryState, BufferState, BufferTurn } from "../types.js";
 import { subtractBufferTurnsByMarkers, type BufferEntryCounts } from "../buffer-turn-helpers.js";
+import { ADMISSION_KEYS_DDL, WalAdmissionRing } from "./buffer-session-wal-admission.js";
 import {
   appendedTurns,
   hasSessionState,
@@ -77,7 +78,6 @@ export interface BufferSessionWalCrypto {
 }
 
 export const WAL_DB_NAME = "sessions.sqlite";
-const ADMISSION_META_KEY = "_admission-idempotency";
 
 /** Row-body wire shape: the same document `serializeSessionEntryChunks`
  *  emits — the turns themselves are opaque to this boundary (the module's
@@ -90,13 +90,6 @@ const walEntryBodySchema = z.object({
   extractionCount: z.number().optional(),
 });
 
-/** Meta-table payload for admission idempotency: a record of finite turn
- *  counts plus the optional admission order. */
-const walAdmissionMetaSchema = z.object({
-  keys: z.record(z.string(), z.number()).optional(),
-  order: z.array(z.string()).optional(),
-});
-
 interface SessionRow {
   key: string;
   updated_ms: number;
@@ -106,16 +99,23 @@ interface SessionRow {
   extraction_count: number | null;
 }
 
-interface MetaRow {
-  value: Buffer;
-}
-
 interface CountRow {
   key: string;
+  /** Effective write revision; NULL on a db from before the column existed. */
+  rev: number | null;
   updated_ms: number;
   turn_count: number | null;
   retained_turn_count: number | null;
 }
+
+/** Counts of one row body, valid while the row keeps this revision. */
+interface RevisionCounts {
+  rev: number;
+  counts: BufferEntryCounts;
+}
+
+/** Counts of rows without count columns, by database path. Module-level because every peek opens its own store. */
+const uncountedRows = new Map<string, Map<string, RevisionCounts>>();
 
 function isMissing(err: NodeJS.ErrnoException | null): boolean {
   return err?.code === "ENOENT";
@@ -223,11 +223,14 @@ export class BufferSessionWal {
     }
   >();
 
+  private readonly admissionRing: WalAdmissionRing;
+
   private constructor(
     private readonly stateDir: string,
     private readonly io: BufferFileIo,
     private readonly crypto: BufferSessionWalCrypto,
   ) {
+    this.admissionRing = new WalAdmissionRing(crypto, (name) => this.rowAadPath(name));
     this.claimsStore = new WalBufferDrainClaims(stateDir, io, {
       readEntry: (key) => this.readEntryStamp(key),
       deleteEntry: async (key, expectedRev) => {
@@ -380,7 +383,8 @@ export class BufferSessionWal {
        );
        CREATE TABLE IF NOT EXISTS wal_seq (
          seq INTEGER NOT NULL
-       );`,
+       );
+       ${ADMISSION_KEYS_DDL}`,
     );
     // Pre-rev dbs: add the column and give existing rows their rowid as a
     // starting revision — only distinctness matters for staged CAS, and the
@@ -746,12 +750,15 @@ export class BufferSessionWal {
    *  tombstone filter needs only key + updated_ms. A pre-migration row
    *  (NULL counts, from before the columns existed) is the one exception —
    *  its body is fetched and decrypted just for the count; the next save
-   *  populates the columns and the row leaves the fallback forever. */
+   *  populates the columns and the row leaves the fallback forever. An idle
+   *  session never saves again, so its count is remembered by revision:
+   *  a poller would otherwise parse every such body on every poll. */
   private async readRowCounts(db: BetterSqlite3Database): Promise<Map<string, BufferEntryCounts>> {
     // SAFETY: pragma("table_info") returns row objects whose `name` is the
     // column name string; only `name` is read here.
     const cols = db.pragma("table_info(sessions)") as { name: string }[];
     const hasCounts = cols.some((c) => c.name === "turn_count");
+    const revColumn = cols.some((c) => c.name === "rev") ? "rev" : "NULL AS rev";
     // Append-shaped rows leave sessions.turn_count and sessions.updated_ms
     // stale (the append path updates only session_state) — read the
     // effective values through the same LEFT JOIN readAllRows uses.
@@ -763,17 +770,19 @@ export class BufferSessionWal {
     const rows = db
       .prepare(
         joinState
-          ? `SELECT s.key AS key, COALESCE(ss.updated_ms, s.updated_ms) AS updated_ms,
+          ? `SELECT s.key AS key, COALESCE(ss.rev, s.rev) AS rev, COALESCE(ss.updated_ms, s.updated_ms) AS updated_ms,
                     COALESCE(ss.turn_count, s.turn_count) AS turn_count, s.retained_turn_count AS retained_turn_count
              FROM sessions s LEFT JOIN session_state ss ON ss.key = s.key`
           : hasCounts
-            ? "SELECT key, updated_ms, turn_count, retained_turn_count FROM sessions"
-            : "SELECT key, updated_ms, NULL AS turn_count, NULL AS retained_turn_count FROM sessions",
+            ? `SELECT key, ${revColumn}, updated_ms, turn_count, retained_turn_count FROM sessions`
+            : `SELECT key, ${revColumn}, updated_ms, NULL AS turn_count, NULL AS retained_turn_count FROM sessions`,
       )
       .all() as CountRow[];
     const { claimedKeys, claimedAt } = await this.claimedRowFreshness(rows);
     const bodyProbe = db.prepare("SELECT body FROM sessions WHERE key = ?");
     const counts = new Map<string, BufferEntryCounts>();
+    const remembered = uncountedRows.get(this.dbPath);
+    const seen = new Map<string, RevisionCounts>();
     for (const row of rows) {
       if (claimedKeys.has(row.key) && !(row.updated_ms > (claimedAt.get(row.key) ?? 0))) continue;
       if (row.turn_count !== null) {
@@ -783,6 +792,12 @@ export class BufferSessionWal {
         });
         continue;
       }
+      const known = remembered?.get(row.key);
+      if (known !== undefined && row.rev !== null && known.rev === row.rev) {
+        counts.set(row.key, known.counts);
+        seen.set(row.key, known);
+        continue;
+      }
       // SAFETY: better-sqlite3 returns `unknown` for .get; the prepared
       // statement selects only `body`, so the row is { body } or undefined.
       const blob = (bodyProbe.get(row.key) as { body: Buffer } | undefined)?.body;
@@ -790,10 +805,12 @@ export class BufferSessionWal {
       try {
         const parsed = this.entryFromBlob(db, row.key, blob);
         if (!parsed) throw new Error("invalid buffer session row shape");
-        counts.set(row.key, {
+        const parsedCounts = {
           turns: parsed.entry.turns.length,
           retainedTurns: parsed.entry.retainedTurns?.length ?? 0,
-        });
+        };
+        counts.set(row.key, parsedCounts);
+        if (row.rev !== null) seen.set(row.key, { rev: row.rev, counts: parsedCounts });
       } catch (err) {
         if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError) throw err;
         log.warn(
@@ -801,67 +818,14 @@ export class BufferSessionWal {
         );
       }
     }
+    // Replaced, not merged: a removed or since-counted row leaves the memo.
+    uncountedRows.set(this.dbPath, seen);
     return counts;
-  }
-
-  private readAdmissionMeta(db: BetterSqlite3Database): z.infer<typeof walAdmissionMetaSchema> | null {
-    // SAFETY: better-sqlite3 returns `unknown` for .get; the prepared
-    // statement selects only `value`, so the row is exactly { value }.
-    const row = db
-      .prepare("SELECT value FROM meta WHERE key = ?")
-      .get(ADMISSION_META_KEY) as MetaRow | undefined;
-    if (!row) return null;
-    try {
-      const plain = this.crypto.open(row.value, this.rowAadPath(`meta-${ADMISSION_META_KEY}.json`));
-      const parsed = walAdmissionMetaSchema.safeParse(
-        JSON.parse(plain.toString("utf8")));
-      if (parsed.success) return parsed.data;
-      log.warn("buffer: WAL admission meta row failed schema; treating as absent");
-    } catch (err) {
-      if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError) throw err;
-      log.warn(`buffer: unreadable WAL admission meta row; treating as absent (${err instanceof Error ? err.message : String(err)})`);
-    }
-    return null;
-  }
-
-  private writeAdmissionMeta(keys: Record<string, number>, order: string[]): void {
-    if (Object.keys(keys).length === 0) {
-      this.database().prepare("DELETE FROM meta WHERE key = ?").run(ADMISSION_META_KEY);
-      return;
-    }
-    const sealed = this.crypto.seal(
-      Buffer.from(JSON.stringify({ keys, order }), "utf8"),
-      this.rowAadPath(`meta-${ADMISSION_META_KEY}.json`),
-    );
-    this.database()
-      .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
-      .run(ADMISSION_META_KEY, sealed);
-  }
-
-  private readAdmissionIdempotency(
-    db: BetterSqlite3Database,
-  ): Pick<BufferState, "admissionIdempotency" | "admissionIdempotencyOrder"> {
-    const body = this.readAdmissionMeta(db);
-    const rawKeys = body?.keys;
-    if (rawKeys == null || Object.keys(rawKeys).length === 0) return {};
-    // SAFETY: freshly created null-prototype map; only schema-validated
-    // finite counts are inserted.
-    const map = Object.create(null) as Record<string, number>;
-    for (const [key, count] of Object.entries(rawKeys)) {
-      if (Number.isFinite(count)) map[key] = count;
-    }
-    let loaded: Pick<BufferState, "admissionIdempotency" | "admissionIdempotencyOrder"> = {
-      admissionIdempotency: map,
-    };
-    const slots = (body?.order ?? []).filter((slot) => Object.hasOwn(map, slot));
-    if (slots.length > 0) loaded.admissionIdempotencyOrder = slots;
-    return loaded;
   }
 
   async saveAdmissionIdempotency(state: BufferState): Promise<void> {
     await this.assertDirSafe();
-    const keys: Record<string, number> = state.admissionIdempotency ?? {};
-    this.writeAdmissionMeta(keys, state.admissionIdempotencyOrder ?? Object.keys(keys));
+    this.admissionRing.save(this.database(), state);
   }
 
   /** Persist ONE session atomically. A drain-claimed session is handed over
@@ -911,7 +875,7 @@ export class BufferSessionWal {
     const db = this.database();
     const { entries, updatedMs: rowUpdatedMs } = await this.readAllRows(db);
     const preexistingRows = new Set(entries.keys());
-    const admission = this.readAdmissionIdempotency(db);
+    const admission = this.admissionRing.read(db);
     // One-shot import: BufferSessionFiles.load() performs the legacy
     // buffer.json -> session-file fold for us; whatever it surfaces as
     // still-live state becomes rows, then the .json files are retired.
@@ -941,17 +905,14 @@ export class BufferSessionWal {
     let mergedAdmission = admission;
     if (legacy.admissionIdempotency && Object.keys(legacy.admissionIdempotency).length > 0) {
       if (!admission.admissionIdempotency || Object.keys(admission.admissionIdempotency).length === 0) {
-        this.writeAdmissionMeta(
-          legacy.admissionIdempotency,
-          legacy.admissionIdempotencyOrder ?? Object.keys(legacy.admissionIdempotency),
-        );
+        this.admissionRing.save(db, legacy);
         mergedAdmission = {
           admissionIdempotency: legacy.admissionIdempotency,
           admissionIdempotencyOrder: legacy.admissionIdempotencyOrder,
         };
-        // Retire the legacy file once the meta row holds the same keys:
+        // Retire the legacy file once the ring rows hold the same keys:
         // otherwise a later saveAdmissionIdempotency() clearing the WAL
-        // meta would resurrect these keys from the retained file.
+        // ring would resurrect these keys from the retained file.
         try {
           await unlink(path.join(this.dir, "_admission-idempotency.json"));
         } catch (err) {
@@ -1007,7 +968,7 @@ export class BufferSessionWal {
       try {
         const rows = await this.readAllRows(insp);
         for (const [key, entry] of rows.entries) entries.set(key, entry);
-        admission = this.readAdmissionIdempotency(insp);
+        admission = this.admissionRing.read(insp);
       } finally {
         insp.close();
       }

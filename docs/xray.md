@@ -338,6 +338,44 @@ observability they consume the MCP tool or HTTP endpoint and stream snapshots
 into their own analytics pipeline — the JSON shape is stable under
 `schemaVersion: "1"`.
 
+## Which memory does an answer hang on?
+
+Two opt-in diagnostics on `remnic_recall_xray` leave one recalled memory out at a time. They run after
+the recall and never slow it down. Set `attributionAnswer` to explain an answer your agent already gave.
+
+| `attribution` | Model calls | Reports |
+|---|---|---|
+| `counterfactual-logprob` | none | how much word-level support each memory gives the answer (or the query) |
+| `counterfactual-answer` | 1, plus up to 2 for each of 3 memories | the same, plus a verdict for each memory the answer hangs on |
+
+`counterfactual-answer` asks the fast model the question with every recalled memory, then again without
+each memory that carries at least half of the answer's support. A verdict is one of:
+
+| Outcome | Meaning | Flagged |
+|---|---|---|
+| `source` | the answer hangs on this memory, and nothing recalled contradicts it | no |
+| `conflict` | another recalled memory contradicts it, but is not newer | no |
+| `outdated` | a **newer** recalled memory gives a different answer, and the contradiction judge says both cannot be true | **yes** |
+
+Losing the answer does not make a memory wrong: a correct note, left out, changes the answer too. So a
+flag needs all four checks, and a missing date, a model that does not reply, or an answer the model does
+not reproduce (`answerCheck.status`) never produces one. Nothing is changed or deleted. To act on a
+flag, correct or forget the memory.
+
+Measured with Qwen3-1.7B (Q8) on 46 hand-written cases, 30 of them held out:
+
+| | Development (16) | Held out (30) |
+|---|---|---|
+| Answers that came from an outdated memory | 5 | 4 |
+| ... flagged | 5 | 4 |
+| Correct memories flagged | 0 | 0 |
+| Correct memories that changed the answer when left out | 10 | 23 |
+
+These are short, direct questions. No false flag in 46 cases still allows a real rate of a few percent.
+It misses more than it should on purpose: yes/no answers, answers in other words than the memory, and
+answers joined from several memories get no verdict. "Newer" is evidence, not proof: a wrong memory that
+is newer than the right one is not caught, and the right one can be flagged if the model answered from it.
+
 ## Related reading
 
 - [Retrieval explain](./retrieval-explain.md) — the standalone tier-explain

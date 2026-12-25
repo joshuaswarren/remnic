@@ -118,21 +118,9 @@ export function applyMmrToCandidates<C extends MmrCandidate>(
   // normalized into [0, 1] across the pool.
   const relevance = computeRelevanceScores(pool, opts.queryEmbedding);
 
-  // Pre-compute pairwise candidate-candidate similarity lazily as needed.
-  const pairSim = new Map<string, number>();
-  const pairKey = (i: number, j: number): string =>
-    i < j ? `${i}:${j}` : `${j}:${i}`;
-  const sim = (i: number, j: number): number => {
-    if (i === j) return 1;
-    const key = pairKey(i, j);
-    const cached = pairSim.get(key);
-    if (cached !== undefined) return cached;
-    const a = pool[i]!;
-    const b = pool[j]!;
-    const s = similarity(a, b);
-    pairSim.set(key, s);
-    return s;
-  };
+  const similarity = createSimilarity();
+  // Highest similarity of each candidate to anything selected so far.
+  const maxSimToSelected = new Array<number>(pool.length).fill(0);
 
   const selectedIdx: number[] = [];
   const remaining = new Set<number>();
@@ -143,14 +131,7 @@ export function applyMmrToCandidates<C extends MmrCandidate>(
     let bestMmr = Number.NEGATIVE_INFINITY;
     for (const idx of remaining) {
       const rel = relevance[idx] ?? 0;
-      let maxSimToSelected = 0;
-      if (selectedIdx.length > 0) {
-        for (const s of selectedIdx) {
-          const pairwise = sim(idx, s);
-          if (pairwise > maxSimToSelected) maxSimToSelected = pairwise;
-        }
-      }
-      const mmr = lambda * rel - (1 - lambda) * maxSimToSelected;
+      const mmr = lambda * rel - (1 - lambda) * maxSimToSelected[idx]!;
       if (
         mmr > bestMmr ||
         // Stable tie-breaker: prefer the earlier original position.
@@ -163,6 +144,10 @@ export function applyMmrToCandidates<C extends MmrCandidate>(
     if (bestIdx < 0) break;
     selectedIdx.push(bestIdx);
     remaining.delete(bestIdx);
+    for (const idx of remaining) {
+      const pairwise = similarity(pool[idx]!, pool[bestIdx]!);
+      if (pairwise > maxSimToSelected[idx]!) maxSimToSelected[idx] = pairwise;
+    }
   }
 
   const selected: C[] = selectedIdx.map((i) => pool[i]!);
@@ -213,12 +198,13 @@ export function summarizeMmrDiversity<C extends MmrCandidate>(
   for (let i = 0; i < compareLength; i += 1) {
     if (beforeSlice[i]!.id !== afterSlice[i]!.id) headReorderCount += 1;
   }
+  const similarity = createSimilarity();
   return {
     considered: before.length,
     kept: after.length,
     headReorderCount,
-    avgPairwiseSimBefore: averagePairwiseSimilarity(beforeSlice),
-    avgPairwiseSimAfter: averagePairwiseSimilarity(afterSlice),
+    avgPairwiseSimBefore: averagePairwiseSimilarity(beforeSlice, similarity),
+    avgPairwiseSimAfter: averagePairwiseSimilarity(afterSlice, similarity),
   };
 }
 
@@ -269,17 +255,31 @@ function computeRelevanceScores<C extends MmrCandidate>(
   return normalizeVector(raw);
 }
 
-function similarity<C extends MmrCandidate>(a: C, b: C): number {
-  if (
-    Array.isArray(a.embedding) &&
-    a.embedding.length > 0 &&
-    Array.isArray(b.embedding) &&
-    b.embedding.length > 0 &&
-    a.embedding.length === b.embedding.length
-  ) {
-    return cosineSimilarity(a.embedding, b.embedding);
-  }
-  return jaccardSimilarity(a.content ?? "", b.content ?? "");
+type Similarity = (a: MmrCandidate, b: MmrCandidate) => number;
+
+/** Candidate similarity for one MMR pass. Each candidate's text is tokenized once, not once per pair. */
+function createSimilarity(): Similarity {
+  const tokensByCandidate = new Map<MmrCandidate, Set<string>>();
+  const tokensOf = (candidate: MmrCandidate): Set<string> => {
+    let tokens = tokensByCandidate.get(candidate);
+    if (!tokens) {
+      tokens = normalizeTokens(candidate.content ?? "");
+      tokensByCandidate.set(candidate, tokens);
+    }
+    return tokens;
+  };
+  return (a, b) => {
+    if (
+      Array.isArray(a.embedding) &&
+      a.embedding.length > 0 &&
+      Array.isArray(b.embedding) &&
+      b.embedding.length > 0 &&
+      a.embedding.length === b.embedding.length
+    ) {
+      return cosineSimilarity(a.embedding, b.embedding);
+    }
+    return jaccardSimilarity(tokensOf(a), tokensOf(b));
+  };
 }
 
 function cosineSimilarity(
@@ -361,9 +361,7 @@ function hasUnsegmentableScript(token: string): boolean {
   );
 }
 
-function jaccardSimilarity(a: string, b: string): number {
-  const ta = normalizeTokens(a);
-  const tb = normalizeTokens(b);
+function jaccardSimilarity(ta: ReadonlySet<string>, tb: ReadonlySet<string>): number {
   if (ta.size === 0 && tb.size === 0) return 0;
   let intersection = 0;
   for (const t of ta) if (tb.has(t)) intersection += 1;
@@ -430,8 +428,9 @@ function normalizeVector(values: number[]): number[] {
   });
 }
 
-function averagePairwiseSimilarity<C extends MmrCandidate>(
-  candidates: readonly C[],
+function averagePairwiseSimilarity(
+  candidates: readonly MmrCandidate[],
+  similarity: Similarity,
 ): number {
   if (candidates.length < 2) return 0;
   let sum = 0;

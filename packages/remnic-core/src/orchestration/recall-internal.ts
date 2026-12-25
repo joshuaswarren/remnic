@@ -96,6 +96,7 @@ import {
 } from "../orchestrator.js";
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import { filterRecentScanMemories } from "../recall-state-view-anchors.js";
+import { recentScanCandidates } from "./recall-recent-scan.js";
 import { indexStateViewAnnotatedResults, resolveRecallStateViewActive } from "../recall-state-view-admission.js";
 import { maybeBuildProactiveSignalsSection } from "../proactive-surfacing.js";
 import { maybeBuildContradictionAlertsSection } from "../recall-contradiction-alerts.js";
@@ -109,6 +110,7 @@ import {
 import type { RecallInternalDeps } from "./recall-internal-deps.js";
 import { appendEpisodicContextSection } from "./episodic-context-section.js";
 import { resolveCompositeProfileStorage } from "./recall-profile-storage.js";
+import { resolveVerifiedRulesPlan } from "./verified-rules-plan.js";
 import { fetchQmdMemoryResultsWithRecognitionSwap } from "./recall-recognition-search.js";
 import { createQmdPhaseWaits, logSlowQmdPhaseWaits, timedQmdPhaseWait, type QmdPhaseWaits } from "./recall-qmd-phase-waits.js";
 
@@ -1647,15 +1649,8 @@ export class RecallInternalCoordinator {
 
     const verifiedRulesPromise = (async (): Promise<string | null> => {
       const t0 = Date.now();
-      const semanticRuleVerificationOn =
-        resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification === true;
-      const instantRulesAllowed =
-        resolveRecallAuxiliaryCapabilities(this.deps.config).correction === true &&
-        this.deps.isRecallSectionEnabled("instant-rules", true);
-      const sectionEnabled = semanticRuleVerificationOn
-        ? this.deps.isRecallSectionEnabled("verified-rules", true) || instantRulesAllowed
-        : instantRulesAllowed;
-      if (!sectionEnabled) {
+      const { enabled, maxResults, instantOnly, includeInstantRules } = resolveVerifiedRulesPlan(this.deps);
+      if (!enabled) {
         recordRecallSectionMetric({
           section: "verifiedRules",
           priority: "core",
@@ -1667,8 +1662,6 @@ export class RecallInternalCoordinator {
         });
         return null;
       }
-      const maxResults =
-        this.deps.getRecallSectionNumber("verified-rules", "maxResults") ?? 3;
       if (maxResults <= 0) {
         recordRecallSectionMetric({
           section: "verifiedRules",
@@ -1692,7 +1685,8 @@ export class RecallInternalCoordinator {
               query: retrievalQuery,
               maxResults,
               hotMemoriesCacheEnabled: this.deps.config.hotMemoriesCacheEnabled,
-              instantOnly: !semanticRuleVerificationOn || !this.deps.isRecallSectionEnabled("verified-rules", true), includeInstantRules: instantRulesAllowed,
+              instantOnly,
+              includeInstantRules,
             }).catch((err) => {
               log.debug(`verified rules directory scan failed: ${err}`);
               return [] as VerifiedSemanticRuleResult[];
@@ -4448,35 +4442,18 @@ export class RecallInternalCoordinator {
               xrayRecalledResults = longTerm;
             }
           } else {
+            let recentByPath = new Map<string, MemoryFile>();
             let recent = await awaitAssemblyStep(
               "recent-memory-scan",
               async () => {
-                const recentSorted = queryAwareScopedMemories.sort(
-                  (a, b) =>
-                    new Date(b.frontmatter.updated).getTime() -
-                    new Date(a.frontmatter.updated).getTime(),
-                );
-                const preloadedMap = new Map<string, MemoryFile>(
-                  queryAwareScopedMemories
-                    .filter((m) => m.path)
-                    .map((m) => [m.path, m]),
-                );
-                const recentAsResults: QmdSearchResult[] = recentSorted.map(
-                  (m, i) => ({
-                    docid: m.frontmatter.id,
-                    path: m.path,
-                    namespace: this.deps.namespaceFromPath(m.path),
-                    snippet: m.content,
-                    score: 1.0 - i / Math.max(recentSorted.length, 1),
-                    origin: m.frontmatter.origin,
-                  }),
-                );
+                const scan = recentScanCandidates(queryAwareScopedMemories, (p) => this.deps.namespaceFromPath(p));
+                recentByPath = scan.memoryByPath;
                 const boostedRecent = (
                   await this.deps.boostSearchResults(
-                    recentAsResults,
+                    scan.results,
                     recallNamespaces,
                     retrievalQuery,
-                    preloadedMap,
+                    scan.memoryByPath,
                     { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector },
                   )
                 ).sort((a, b) => b.score - a.score);
@@ -4498,9 +4475,6 @@ export class RecallInternalCoordinator {
               // so hand that frontmatter to the stage as the preloaded map —
               // the trust/memory-worth lookup then does zero corpus scans.
               const trustT0 = Date.now();
-              const recentPreloaded = new Map<string, MemoryFile>(
-                queryAwareScopedMemories.filter((m) => m.path).map((m) => [m.path, m]),
-              );
               const trustFallback = { results: recent, trustByPath: recallTrustByPath };
               const trustOutcome = await awaitAssemblyStep(
                 "trustStage",
@@ -4510,7 +4484,7 @@ export class RecallInternalCoordinator {
                     recallNamespaces,
                     caps,
                     "recent-scan",
-                    recentPreloaded,
+                    recentByPath,
                     stepSignal,
                   ),
                 trustFallback,

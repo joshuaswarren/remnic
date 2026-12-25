@@ -8,6 +8,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { isAbortedAsrTurn } from "../buffer-turn-helpers.js";
 import type { StorageManager } from "../index.js";
 import { NamespaceStorageRouter } from "../namespaces/storage.js";
 import type { ExtractionEngine } from "../extraction.js";
@@ -25,7 +26,6 @@ import {
   type GraphConstructionCapabilitySet,
   type MemoryLifecycleCapabilitySet,
 } from "../capabilities.js";
-import { parseFlexibleIsoTimestamp } from "../utils/iso-timestamp.js";
 import { tagPersistedMemories } from "../location/tagging.js";
 import { isAbortError } from "../abort-error.js";
 import { log } from "../logger.js";
@@ -139,6 +139,7 @@ import {
   deriveTopicsFromExtraction, emptyExtractionResult, extractChunkedExtraction,
   extractionFailureLongParks, maybeDeadLetterPermanentExtractionFailure,
   clearExtractionRetryEntry, persistRetryStateToMeta, nextExtractionRetryState,
+  latestSourceValidAtFromTurns,
   runPassiveCaptureForWindow,
   runExtractionPostPersist,
   runExtractionPostPersistBestEffort,
@@ -182,31 +183,13 @@ export class ExtractionRunCoordinator {
   }
 
   // -------------------------------------------------------------------------
-  // Source-valid-at helpers (moved from orchestrator.ts module scope)
-  // -------------------------------------------------------------------------
-
-  private latestSourceValidAtFromTurns(turns: readonly BufferTurn[]): string | undefined {
-    let latestMs: number | null = null;
-    for (const turn of turns) {
-      if (turn.extractionContextOnly === true) continue;
-      if (typeof turn.sourceValidAt !== "string") continue;
-      const parsed = parseFlexibleIsoTimestamp(turn.sourceValidAt.trim());
-      if (parsed === null) continue;
-      if (latestMs === null || parsed > latestMs) {
-        latestMs = parsed;
-      }
-    }
-    return latestMs === null ? undefined : new Date(latestMs).toISOString();
-  }
-
-  // -------------------------------------------------------------------------
   // Extraction dedupe fingerprint helpers
   // -------------------------------------------------------------------------
 
   normalizeExtractionFingerprintTurns(turns: BufferTurn[]): string[] {
     if (!Array.isArray(turns) || turns.length === 0) return [];
     return turns
-      .filter((turn) => turn.role === "user" || turn.role === "assistant")
+      .filter((turn) => (turn.role === "user" || turn.role === "assistant") && !isAbortedAsrTurn(turn))
       .map((turn) => {
         if (typeof turn.turnFingerprint === "string" && turn.turnFingerprint.length > 0) {
           return `fp:${turn.turnFingerprint}`;
@@ -229,7 +212,8 @@ export class ExtractionRunCoordinator {
 
     const bufferKey = options.bufferKey ?? turns[0]?.sessionKey ?? "default";
     const fingerprint = this.buildExtractionFingerprint(turns, bufferKey);
-    if (!fingerprint) return false;
+    // A window of only aborted speech has no fingerprint; queue it so the run clears it unextracted.
+    if (!fingerprint) return turns.some((turn) => isAbortedAsrTurn(turn));
     const now = Date.now();
     const seenAt = this.recentExtractionFingerprints.get(fingerprint);
     if (seenAt && now - seenAt < this.config.extractionDedupeWindowMs) {
@@ -509,6 +493,10 @@ export class ExtractionRunCoordinator {
     const normalizedTurns = turns
       // #3443: marked duplicate copies ride along for clearing/drop identity only; the representative is already here.
       .filter((t) => t.extractionDuplicateOf !== true)
+      // Aborted ASR turns are not committed speech: extraction, temporal metadata and
+      // faithfulness evidence derive from committed turns only. Clearing accounts for
+      // the raw window by identity, so dropping them here never leaves a stuck turn.
+      .filter((t) => !isAbortedAsrTurn(t))
       .filter((t) => (t.role === "user" || t.role === "assistant") && typeof t.content === "string")
       .map((t) => ({
         ...t,
@@ -542,7 +530,7 @@ export class ExtractionRunCoordinator {
       await clearBuffer();
       return { status: "skipped", reason: "empty_normalized_turns", persistedCount: 0, durableOutputCount: 0 };
     }
-    const sourceValidAt = this.latestSourceValidAtFromTurns(targetTurns);
+    const sourceValidAt = latestSourceValidAtFromTurns(targetTurns);
     throwIfDeadlineExceeded("before_extract");
     throwIfAborted("before_extract");
 
@@ -1132,7 +1120,7 @@ export class ExtractionRunCoordinator {
     if (resolvePresentationCapabilities(this.config).memoryBoxes && persistedIds.length > 0) {
       const extractionTopics = deriveTopicsFromExtraction(result);
       // Derive episodic metadata from buffer turns (REMem-inspired)
-      const firstUserTurn = turns.find((t) => t.role === "user");
+      const firstUserTurn = turns.find((t) => t.role === "user" && !isAbortedAsrTurn(t));
       const boxGoal = firstUserTurn?.content?.slice(0, 100)?.trim() || undefined;
       await runPostPersistBestEffort("during_memory_box", () =>
         this.deps.boxBuilderFor(storage).onExtraction({
@@ -1154,7 +1142,7 @@ export class ExtractionRunCoordinator {
 
     // Thread title update for the already-established thread context.
     if (resolvePresentationCapabilities(this.config).threading && threadIdForExtraction) {
-      const conversationContent = turns.map((t) => t.content).join(" ");
+      const conversationContent = turns.filter((t) => !isAbortedAsrTurn(t)).map((t) => t.content).join(" ");
       await runPostPersistBestEffort("during_thread_title_update", () =>
         this.deps.getThreading().updateThreadTitle(threadIdForExtraction, conversationContent),
       );

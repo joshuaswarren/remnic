@@ -5,6 +5,7 @@
 
 import type { MemoryFile, PluginConfig } from "../types.js";
 import type { StorageManager } from "../storage.js";
+import { readCategoryMemories } from "../category-memory-view.js";
 import { inferIntentFromText, intentCompatibilityScore, isTaskInitiationIntent } from "../intent.js";
 import { isActiveMemoryStatus } from "../memory-lifecycle-ledger-utils.js";
 import { canRecallToolScopedMemory } from "../tool-scoped-memory.js";
@@ -94,7 +95,8 @@ export async function buildProcedureRecallSection(
     ),
   );
 
-  const all = await storage.readAllMemories();
+  const procedures = await readCategoryMemories(storage, "procedure");
+  const all = procedures ? [...procedures.values()] : await storage.readAllMemories();
   const experienceEnabled = config.sessionExperience?.enabled === true;
   const scored = all
     .filter(

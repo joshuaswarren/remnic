@@ -30,6 +30,7 @@ import { abortError } from "./abort-error.js";
 import { log } from "./logger.js";
 import {
   collectContainedMarkdownPaths,
+  type CorpusScanWindow,
   fingerprintEntityEntries,
   statMtimes,
 } from "./corpus-scan.js";
@@ -39,7 +40,7 @@ export type CorpusScanJobKind = "walk" | "entity-entries-fingerprint" | "stat-mt
 
 /** Job payloads, one per kind. */
 export type CorpusScanPayload =
-  | { kind: "walk"; baseDir: string; startDirs: string[]; propagateReadErrors: boolean }
+  | { kind: "walk"; baseDir: string; startDirs: string[]; propagateReadErrors: boolean; window?: CorpusScanWindow }
   | { kind: "entity-entries-fingerprint"; entitiesDir: string }
   | { kind: "stat-mtimes"; paths: string[] };
 
@@ -119,6 +120,7 @@ async function runInline(payload: CorpusScanPayload, checkCancelled?: () => void
         baseDir: payload.baseDir,
         startDirs: payload.startDirs,
         propagateReadErrors: payload.propagateReadErrors,
+        window: payload.window,
         checkCancelled,
       });
     case "entity-entries-fingerprint":

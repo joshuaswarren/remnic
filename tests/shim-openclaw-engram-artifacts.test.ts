@@ -9,7 +9,8 @@ const ROOT = path.resolve(import.meta.dirname, "..");
 const SHIM_DIR = path.join(ROOT, "packages", "shim-openclaw-engram");
 
 test("shim package build emits declarations for package exports", async () => {
-  const result = spawnSync("pnpm", ["--filter", "@joshuaswarren/openclaw-engram", "run", "build"], {
+  const wrapper = path.join(ROOT, "scripts", "pnpm.mjs");
+  const result = spawnSync(process.execPath, [wrapper, "--filter", "@joshuaswarren/openclaw-engram", "run", "build"], {
     cwd: ROOT,
     encoding: "utf-8",
   });

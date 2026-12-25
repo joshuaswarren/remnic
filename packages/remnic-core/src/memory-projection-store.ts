@@ -1,3 +1,4 @@
+import { resolveProjectedMemoryPath } from "./projected-memory-path.js";
 import path from "node:path";
 import fs from "node:fs";
 import type {
@@ -13,6 +14,7 @@ import type {
   MemoryStatus,
 } from "./types.js";
 import { log } from "./logger.js";
+import { applyProjectionRowUpdate } from "./memory-projection-row-updates.js";
 import { ensureMemoryCurrentCategoryStatusIndex } from "./memory-projection-indexes.js";
 import {
   displayErrorDetail,
@@ -374,11 +376,28 @@ export function openProjectionReadonly(memoryDir: string): BetterSqlite3Database
   // full-corpus scans on every memory list.
   if (!fs.existsSync(dbPath)) return null;
   try {
-    return projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
+    const db = projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
+    // One transaction for the whole read, so that a rebuild published in between cannot mix into it.
+    // This takes no lock yet. Closing the connection ends it.
+    db.exec("BEGIN");
+    return db;
   } catch (error) {
     logProjectionOpenFailure(memoryDir, error);
     return null;
   }
+}
+
+/**
+ * Let writers in while a long read pauses. Outside WAL mode an open read makes
+ * every writer wait, so it ends here and starts again. True when it did: the
+ * rows after the pause can then be from a newer build. In WAL mode nobody
+ * waits for a reader, and the read goes on with the content it started with.
+ * Call it after the first statement, when the mode is known without a wait.
+ */
+export function releaseProjectionRead(db: BetterSqlite3Database): boolean {
+  if (db.pragma("journal_mode", { simple: true }) === "wal") return false;
+  db.exec("COMMIT; BEGIN");
+  return true;
 }
 
 export type ProjectionHealthState = "absent" | "openable" | "present-but-invalid" | "unopenable";
@@ -499,28 +518,11 @@ export function probeProjectionHealth(memoryDir: string): ProjectionHealthProbe 
     db?.close();
   }
 }
-function updateProjectionBestEffort(
-  memoryDir: string,
-  sql: string,
-  params: unknown[],
-): void {
-  let db: BetterSqlite3Database | null = null;
-  try {
-    db = openBetterSqlite3(getMemoryProjectionPath(memoryDir), { fileMustExist: true });
-    db.prepare(sql).run(...params);
-  } catch {
-    // Projection updates must never block the canonical filesystem mutation.
-  } finally {
-    db?.close();
-  }
-}
-
 export function markProjectedMemoryPathInvalid(memoryDir: string, memoryId: string): void {
-  updateProjectionBestEffort(
-    memoryDir,
-    "UPDATE memory_current SET path_valid = 0 WHERE memory_id = ?",
-    [memoryId],
-  );
+  applyProjectionRowUpdate(getMemoryProjectionPath(memoryDir), memoryId, {
+    sql: "UPDATE memory_current SET path_valid = 0 WHERE memory_id = ?",
+    params: () => [memoryId],
+  });
 }
 
 export function updateProjectedMemoryPath(
@@ -528,12 +530,10 @@ export function updateProjectedMemoryPath(
   memoryId: string,
   pathRel: string,
 ): void {
-  const pathValid = isProjectedMemoryPathValid(memoryDir, pathRel) ? 1 : 0;
-  updateProjectionBestEffort(
-    memoryDir,
-    "UPDATE memory_current SET path_rel = ?, path_valid = ? WHERE memory_id = ?",
-    [pathRel, pathValid, memoryId],
-  );
+  applyProjectionRowUpdate(getMemoryProjectionPath(memoryDir), memoryId, {
+    sql: "UPDATE memory_current SET path_rel = ?, path_valid = ? WHERE memory_id = ?",
+    params: () => [pathRel, isProjectedMemoryPathValid(memoryDir, pathRel) ? 1 : 0, memoryId],
+  });
 }
 
 function withProjectionReadonly<T>(
@@ -576,37 +576,7 @@ function parseJsonObject<T>(value: unknown): T | undefined {
   }
 }
 
-function resolveMemoryDirRoot(memoryDir: string): string {
-  try {
-    return fs.realpathSync(memoryDir);
-  } catch {
-    return path.resolve(memoryDir);
-  }
-}
-
-function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
-  const relative = path.relative(rootPath, candidatePath);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
-export function resolveProjectedMemoryPath(
-  memoryDir: string,
-  pathRel: string,
-  requireExisting = false,
-): string | null {
-  if (path.isAbsolute(pathRel)) return null;
-  const root = resolveMemoryDirRoot(memoryDir);
-  const candidate = path.resolve(root, pathRel);
-  if (!isPathInsideRoot(candidate, root)) return null;
-  try {
-    const realCandidate = fs.realpathSync(candidate);
-    if (!isPathInsideRoot(realCandidate, root)) return null;
-  } catch {
-    if (requireExisting) return null;
-    // Missing files are handled by callers. Still keep the lexical guard above.
-  }
-  return candidate;
-}
+export { resolveProjectedMemoryPath };
 
 export function isProjectedMemoryPathValid(memoryDir: string, pathRel: string): boolean {
   return resolveProjectedMemoryPath(memoryDir, pathRel) !== null;
@@ -654,6 +624,7 @@ function projectedBrowsePathSqlClauses(): string[] {
 export function parseCurrentRow(
   memoryDir: string,
   row: Record<string, unknown> | undefined,
+  resolvePath: (pathRel: string) => string | null = (pathRel) => resolveProjectedMemoryPath(memoryDir, pathRel),
 ): MemoryProjectionCurrentState | null {
   if (!row) return null;
   if (
@@ -669,7 +640,7 @@ export function parseCurrentRow(
   ) {
     return null;
   }
-  const filePath = resolveProjectedMemoryPath(memoryDir, row.path_rel);
+  const filePath = resolvePath(row.path_rel);
   if (!filePath) return null;
 
   return {
