@@ -871,6 +871,7 @@ export function parseConfig(
         ? rawDreaming.journalPath.trim()
         : "DREAMS.md",
     maxEntries:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreaming.maxEntries === "number" && Number.isFinite(rawDreaming.maxEntries)
         ? rawDreaming.maxEntries === 0
           ? 0
@@ -881,10 +882,12 @@ export function parseConfig(
             : Math.min(10000, Math.floor(rawDreaming.maxEntries))
         : 500,
     injectRecentCount:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreaming.injectRecentCount === "number" && Number.isFinite(rawDreaming.injectRecentCount)
         ? Math.min(20, Math.max(0, Math.floor(rawDreaming.injectRecentCount)))
         : 3,
     minIntervalMinutes:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreaming.minIntervalMinutes === "number" && Number.isFinite(rawDreaming.minIntervalMinutes)
         ? Math.max(1, Math.floor(rawDreaming.minIntervalMinutes))
         : 120,
@@ -940,36 +943,45 @@ export function parseConfig(
   // without duplicating the clamping logic.
   const legacyLifecyclePolicyEnabled = coerceBooleanLike(cfg.lifecyclePolicyEnabled) ?? true;
   const legacyLifecyclePromoteHeatThreshold =
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
     typeof cfg.lifecyclePromoteHeatThreshold === "number" && Number.isFinite(cfg.lifecyclePromoteHeatThreshold)
       ? Math.min(1, Math.max(0, cfg.lifecyclePromoteHeatThreshold))
       : 0.55;
   const legacyLifecycleStaleDecayThreshold =
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
     typeof cfg.lifecycleStaleDecayThreshold === "number" && Number.isFinite(cfg.lifecycleStaleDecayThreshold)
       ? Math.min(1, Math.max(0, cfg.lifecycleStaleDecayThreshold))
       : 0.65;
   const legacyLifecycleArchiveDecayThreshold =
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
     typeof cfg.lifecycleArchiveDecayThreshold === "number" && Number.isFinite(cfg.lifecycleArchiveDecayThreshold)
       ? Math.min(1, Math.max(0, cfg.lifecycleArchiveDecayThreshold))
       : 0.85;
   const legacySemanticConsolidationEnabled = cfg.semanticConsolidationEnabled === true;
   const legacySemanticConsolidationIntervalHours =
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
     typeof cfg.semanticConsolidationIntervalHours === "number" && Number.isFinite(cfg.semanticConsolidationIntervalHours)
       ? Math.max(1, Math.floor(cfg.semanticConsolidationIntervalHours))
       : 168;
   const legacySemanticConsolidationThreshold =
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
     typeof cfg.semanticConsolidationThreshold === "number" && Number.isFinite(cfg.semanticConsolidationThreshold) ? cfg.semanticConsolidationThreshold : 0.8;
   const legacySemanticConsolidationMinClusterSize =
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
     typeof cfg.semanticConsolidationMinClusterSize === "number" && Number.isFinite(cfg.semanticConsolidationMinClusterSize)
       ? Math.max(2, Math.floor(cfg.semanticConsolidationMinClusterSize))
       : 3;
   const legacySemanticConsolidationMaxPerRun =
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
     typeof cfg.semanticConsolidationMaxPerRun === "number" && Number.isFinite(cfg.semanticConsolidationMaxPerRun)
       ? Math.max(0, Math.floor(cfg.semanticConsolidationMaxPerRun))
       : 100;
   const legacyConsolidationMinIntervalMs =
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
     typeof cfg.consolidationMinIntervalMs === "number" && Number.isFinite(cfg.consolidationMinIntervalMs) ? cfg.consolidationMinIntervalMs : 10 * 60_000;
   const legacyVersioningEnabled = cfg.versioningEnabled === true;
   const legacyVersioningMaxPerPage =
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
     typeof cfg.versioningMaxPerPage === "number" && Number.isFinite(cfg.versioningMaxPerPage)
       ? Math.max(0, Math.floor(cfg.versioningMaxPerPage))
       : 50;
@@ -984,18 +996,22 @@ export function parseConfig(
     // new key wins; fall back to resolved legacy default
     enabled: dreamsLightSleepEnabledRaw !== undefined ? dreamsLightSleepEnabledRaw : legacyLifecyclePolicyEnabled,
     cadenceMs:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreamsLightSleep.cadenceMs === "number" && Number.isFinite(rawDreamsLightSleep.cadenceMs)
         ? Math.max(0, Math.floor(rawDreamsLightSleep.cadenceMs))
         : 0, // 0 = no override; orchestrator uses its own internal cadence
     promoteHeatThreshold:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreamsLightSleep.promoteHeatThreshold === "number" && Number.isFinite(rawDreamsLightSleep.promoteHeatThreshold)
         ? Math.min(1, Math.max(0, rawDreamsLightSleep.promoteHeatThreshold))
         : legacyLifecyclePromoteHeatThreshold,
     staleDecayThreshold:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreamsLightSleep.staleDecayThreshold === "number" && Number.isFinite(rawDreamsLightSleep.staleDecayThreshold)
         ? Math.min(1, Math.max(0, rawDreamsLightSleep.staleDecayThreshold))
         : legacyLifecycleStaleDecayThreshold,
     archiveDecayThreshold:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreamsLightSleep.archiveDecayThreshold === "number" && Number.isFinite(rawDreamsLightSleep.archiveDecayThreshold)
         ? Math.min(1, Math.max(0, rawDreamsLightSleep.archiveDecayThreshold))
         : legacyLifecycleArchiveDecayThreshold,
@@ -1010,22 +1026,27 @@ export function parseConfig(
   const dreamsRem: DreamsRemConfig = {
     enabled: dreamsRemEnabledRaw !== undefined ? dreamsRemEnabledRaw : legacySemanticConsolidationEnabled,
     cadenceMs:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreamsRem.cadenceMs === "number" && Number.isFinite(rawDreamsRem.cadenceMs)
         ? Math.max(0, Math.floor(rawDreamsRem.cadenceMs))
         : legacySemanticConsolidationIntervalHours * 3_600_000,
     similarityThreshold:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreamsRem.similarityThreshold === "number" && Number.isFinite(rawDreamsRem.similarityThreshold)
         ? Math.min(1, Math.max(0, rawDreamsRem.similarityThreshold))
         : legacySemanticConsolidationThreshold,
     minClusterSize:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreamsRem.minClusterSize === "number" && Number.isFinite(rawDreamsRem.minClusterSize)
         ? Math.max(2, Math.floor(rawDreamsRem.minClusterSize))
         : legacySemanticConsolidationMinClusterSize,
     maxPerRun:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreamsRem.maxPerRun === "number" && Number.isFinite(rawDreamsRem.maxPerRun)
         ? Math.max(0, Math.floor(rawDreamsRem.maxPerRun))
         : legacySemanticConsolidationMaxPerRun,
     minIntervalMs:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreamsRem.minIntervalMs === "number" && Number.isFinite(rawDreamsRem.minIntervalMs)
         ? Math.max(0, Math.floor(rawDreamsRem.minIntervalMs))
         : legacyConsolidationMinIntervalMs,
@@ -1040,6 +1061,7 @@ export function parseConfig(
         : legacyDeepSleepEnabled,
     enabledExplicitlySet: dreamsDeepSleepEnabledRaw !== undefined,
     cadenceMs:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreamsDeepSleep.cadenceMs === "number" && Number.isFinite(rawDreamsDeepSleep.cadenceMs)
         ? Math.max(0, Math.floor(rawDreamsDeepSleep.cadenceMs))
         : 24 * 3_600_000, // default: 24 h (mirrors nightly governance cron)
@@ -1048,6 +1070,7 @@ export function parseConfig(
         ? coerceBooleanLike(rawDreamsDeepSleep.versioningEnabled) === true
         : legacyVersioningEnabled,
     versioningMaxPerPage:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawDreamsDeepSleep.versioningMaxPerPage === "number" && Number.isFinite(rawDreamsDeepSleep.versioningMaxPerPage)
         ? Math.max(0, Math.floor(rawDreamsDeepSleep.versioningMaxPerPage))
         : legacyVersioningMaxPerPage,
@@ -1071,6 +1094,7 @@ export function parseConfig(
         ? rawHeartbeat.journalPath.trim()
         : "HEARTBEAT.md",
     maxPreviousRuns:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary parse of untyped config JSON
       typeof rawHeartbeat.maxPreviousRuns === "number" && Number.isFinite(rawHeartbeat.maxPreviousRuns)
         ? Math.min(20, Math.max(0, Math.floor(rawHeartbeat.maxPreviousRuns)))
         : 5,
