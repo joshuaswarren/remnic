@@ -140,14 +140,16 @@ defineOperation({
     // recall: that one is coalesced between callers and replayed from the
     // idempotency store, and what this caller's token may search must never
     // ride in another caller's response.
+    // A service may answer without `results` (stubs, older builds).
+    const recalled = result.results ?? [];
     const watercooler = await runWatercoolerDiscovery({
       requested: input.watercooler,
       query: result.query,
       authenticatedPrincipal: ctx.authenticatedPrincipal,
       searchAllowed: capabilityAllowsOp(tokenCapabilityStore.getStore(), "memory_search"),
-      homeNamespaces: [result.namespace, ...result.results.map((memory) => memory.namespace)],
-      homePaths: result.results.map((memory) => memory.path),
-      homeTexts: result.results.map((memory) => memory.content || memory.preview),
+      homeNamespaces: [result.namespace, ...recalled.map((memory) => memory.namespace)],
+      homePaths: recalled.map((memory) => memory.path),
+      homeTexts: recalled.map((memory) => memory.content || memory.preview),
       search: (request) => ctx.service.memorySearch(request),
     });
     return { result: watercooler ? { ...result, watercooler } : result };
