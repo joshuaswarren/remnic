@@ -15,7 +15,7 @@
  */
 
 const INTEGER_OPTION_RE = /^[+-]?\d+$/;
-const FLOAT_OPTION_RE = /^[+-]?(?:(?:\d+\.?\d*)|(?:\.\d+))(?:e[+-]?\d+)?$/i;
+const FLOAT_OPTION_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 
 export function parseIntegerOption(
   // the commander option bag is untyped; this parser IS the boundary decoder
