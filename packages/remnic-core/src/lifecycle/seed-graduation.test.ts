@@ -462,6 +462,10 @@ test("a same-session negation is a draft correction, not a contradiction", () =>
     content: RESTATE_TEXT,
     created: "2026-08-02T10:00:00.000Z",
     source: "wearable:limitless",
+    // Anchored to a different session: under the one-sided-anchor
+    // fail-closed rule an unanchored row cannot prove independence from
+    // the session that wrote the seed.
+    structuredAttributes: { sessionKey: "session-b" },
   });
   const decision = evaluateSeedGraduation(seed, [retraction, corroborator], {
     config: ENABLED,
