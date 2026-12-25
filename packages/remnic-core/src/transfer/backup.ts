@@ -1,11 +1,20 @@
 import path from "node:path";
-import { mkdir, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, rmdir } from "node:fs/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { BACKUP_BUNDLE_FORMAT, type BackupRecord, decodeBackupBundle, encodeBackupRecord } from "./backup-bundle.js";
 import { exportMarkdownBundle } from "./export-md.js";
 import { decryptCapsuleFileInMemory, writeEncryptedCapsule } from "./capsule-crypto.js";
 import { computeTransferOutputRel, isTransferPathExcluded } from "./exclusions.js";
-import { listFilesRecursive, prepareSafeArchiveRoot, toPosixRelPath, writeSafeArchiveTarget } from "./fs-utils.js";
+import {
+  assertIsDirectoryNotSymlink,
+  fileExists,
+  fromPosixRelPath,
+  listFilesRecursive,
+  prepareSafeArchiveRoot,
+  toPosixRelPath,
+  writeSafeArchiveTarget,
+} from "./fs-utils.js";
+import { isSqliteDatabase, snapshotSqliteDatabase, SQLITE_SIDECAR_SUFFIXES } from "./sqlite-snapshot.js";
 
 export interface BackupOptions {
   memoryDir: string;
@@ -20,8 +29,9 @@ export interface BackupOptions {
    * An encrypted backup is a single `.backup.json.gz.enc` file instead of a
    * timestamped directory. It contains a gzip-compressed JSON bundle
    * (`backup-bundle.ts`) sealed with AES-256-GCM. Files that are not UTF-8 text
-   * are carried as base64, so every file restores to the bytes it had. Read it
-   * back with {@link restoreEncryptedBackup}.
+   * are carried as base64, so every file restores to the bytes it had. SQLite
+   * databases are captured as a consistent snapshot without their sidecar files.
+   * Read it back with {@link restoreEncryptedBackup}.
    *
    * Default: `false`.
    */
@@ -47,11 +57,20 @@ export async function backupMemoryDir(opts: BackupOptions): Promise<string> {
     const includeTranscripts = opts.includeTranscripts === true;
 
     const records: BackupRecord[] = [];
+    // A snapshot already holds what the sidecar files hold. The list is sorted,
+    // so a database always comes before its sidecar files.
+    const sqliteSidecars = new Set<string>();
     for (const abs of filesAbs) {
+      if (sqliteSidecars.has(abs)) continue;
       const relPosix = toPosixRelPath(abs, memoryDirAbs);
       if (isTransferPathExcluded(relPosix, { includeTranscripts, outputRelPosix })) continue;
       try {
-        records.push(encodeBackupRecord(relPosix, await readFile(abs)));
+        let raw: Buffer = await readFile(abs);
+        if (isSqliteDatabase(raw)) {
+          raw = await snapshotSqliteDatabase(abs, raw);
+          for (const suffix of SQLITE_SIDECAR_SUFFIXES) sqliteSidecars.add(`${abs}${suffix}`);
+        }
+        records.push(encodeBackupRecord(relPosix, raw));
       } catch (cause) {
         const reason = cause instanceof Error ? cause.message : String(cause);
         throw new Error(`backupMemoryDir: cannot back up '${relPosix}': ${reason}`, { cause });
@@ -111,8 +130,9 @@ export interface RestoreEncryptedBackupResult {
 
 /**
  * Restore an archive made by {@link backupMemoryDir} with `encrypt: true`.
- * The whole archive is decrypted and verified before the first file is written,
- * and a write that fails part-way removes what this restore wrote.
+ * The whole archive is decrypted and verified first. The files are then written
+ * to a private directory beside the target, which takes the target's place only
+ * when it is complete, so a failed restore leaves the target as it was.
  */
 export async function restoreEncryptedBackup(
   opts: RestoreEncryptedBackupOptions,
@@ -124,21 +144,32 @@ export async function restoreEncryptedBackup(
   const { files, possiblyDamaged } = decodeBackupBundle(gunzipSync(gz).toString("utf-8"), errorPrefix);
 
   const targetDir = path.resolve(opts.targetDir);
-  await mkdir(targetDir, { recursive: true });
-  const root = await prepareSafeArchiveRoot(targetDir, errorPrefix, "targetDir");
-  if ((await readdir(root.abs)).length > 0) {
-    throw new Error(`${errorPrefix}: 'targetDir' must be empty: ${root.abs}`);
+  const targetExists = await fileExists(targetDir);
+  if (targetExists) {
+    await assertIsDirectoryNotSymlink(targetDir, errorPrefix, "targetDir");
+    if ((await readdir(targetDir)).length > 0) {
+      throw new Error(`${errorPrefix}: 'targetDir' must be empty: ${targetDir}`);
+    }
   }
 
+  await mkdir(path.dirname(targetDir), { recursive: true });
+  const stagingDir = await mkdtemp(`${targetDir}.restore-`);
   try {
+    const root = await prepareSafeArchiveRoot(stagingDir, errorPrefix, "targetDir");
     for (const file of files) {
+      // Paths are unique in the archive, but a case-insensitive file system can
+      // still map two of them to one file.
+      if (await fileExists(path.join(root.abs, fromPosixRelPath(file.path)))) {
+        throw new Error(`${errorPrefix}: '${file.path}' names a file that is already restored on this file system`);
+      }
       await writeSafeArchiveTarget(root, file.path, file.content);
     }
+    // rmdir and rename both refuse a directory that holds files, so a target
+    // that something else filled in the meantime is never replaced.
+    if (targetExists) await rmdir(targetDir);
+    await rename(stagingDir, targetDir);
   } catch (error) {
-    // The directory was empty, so every top-level entry named by the archive is ours.
-    for (const entry of new Set(files.map((file) => file.path.split("/")[0]))) {
-      await rm(path.join(root.abs, entry), { recursive: true, force: true }).catch(() => undefined);
-    }
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
   return { targetDir, restored: files.map((file) => file.path), possiblyDamaged };

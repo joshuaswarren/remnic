@@ -8,7 +8,7 @@ import type { CliCommand } from "../cli.js";
 import { registerBackupCommands } from "../cli/backup-commands.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { generateSalt } from "../secure-store/cipher.js";
-import { buildHeaderFromPassphrase, secureStoreDir, writeHeader } from "../secure-store/header.js";
+import { buildHeaderFromPassphrase, headerPath, secureStoreDir, writeHeader } from "../secure-store/header.js";
 import * as keyring from "../secure-store/keyring.js";
 import { makeTempDir } from "../testing/tmp-dir.js";
 import { backupMemoryDir, restoreEncryptedBackup } from "./backup.js";
@@ -116,7 +116,71 @@ test("restore writes nothing when a record is damaged, unsafe or repeated", asyn
   });
 });
 
-test("a restore that fails while writing leaves no files behind", async () => {
+test("encrypted backup captures a SQLite database that is in use, with its write-ahead log", async () => {
+  await withUnlockedStore(async (memDir, workDir) => {
+    await mkdir(path.join(memDir, "state"), { recursive: true });
+    const live = openBetterSqlite3(path.join(memDir, "state", "lcm.sqlite"));
+    try {
+      live.pragma("journal_mode = WAL");
+      live.pragma("wal_autocheckpoint = 0");
+      live.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+      for (let i = 0; i < 50; i++) live.exec("INSERT INTO t DEFAULT VALUES");
+      assert.ok((await stat(path.join(memDir, "state", "lcm.sqlite-wal"))).size > 0);
+
+      const archivePath = await backupMemoryDir({
+        memoryDir: memDir,
+        outDir: path.join(workDir, "out"),
+        pluginVersion: "0.0.0-test",
+        encrypt: true,
+      });
+      const { restored, targetDir } = await restoreEncryptedBackup({
+        archivePath,
+        targetDir: path.join(workDir, "restored"),
+        memoryDir: memDir,
+      });
+      assert.deepEqual(restored, ["state/lcm.sqlite"]);
+      const copy = openBetterSqlite3(path.join(targetDir, "state", "lcm.sqlite"));
+      assert.deepEqual(copy.prepare("SELECT count(*) AS n FROM t").get(), { n: 50 });
+      assert.equal(copy.pragma("integrity_check", { simple: true }), "ok");
+      copy.close();
+    } finally {
+      live.close();
+    }
+  });
+});
+
+test("encrypted backup fails instead of making an archive that cannot be restored", async (t) => {
+  await withUnlockedStore(async (memDir, workDir) => {
+    const outDir = path.join(workDir, "out");
+    const backup = () => backupMemoryDir({ memoryDir: memDir, outDir, pluginVersion: "0.0.0-test", encrypt: true });
+
+    await t.test("path that restore refuses", { skip: process.platform === "win32" }, async () => {
+      await mkdir(path.join(memDir, "facts"), { recursive: true });
+      const odd = path.join(memDir, "facts", "a\\b.md");
+      await writeFile(odd, "a");
+      await assert.rejects(backup(), /cannot back up 'facts\/a\\b\.md'/);
+      await rm(odd);
+    });
+    await t.test("header of another key", async () => {
+      const { header } = buildHeaderFromPassphrase({
+        passphrase: "another-synthetic-passphrase",
+        salt: generateSalt(),
+        algorithm: "scrypt",
+        params: { N: 1 << 10, r: 8, p: 1, keyLength: 32, maxmem: 64 * 1024 * 1024 },
+      });
+      await rm(headerPath(memDir));
+      await writeHeader(memDir, header);
+      await assert.rejects(backup(), /does not match the unlocked key/);
+    });
+    await t.test("missing header", async () => {
+      await rm(headerPath(memDir));
+      await assert.rejects(backup(), /header is missing/);
+    });
+    assert.deepEqual(await readdir(outDir), []);
+  });
+});
+
+test("a restore that fails while writing leaves the target and its parent as they were", async () => {
   await withUnlockedStore(async (memDir, workDir) => {
     // "facts/a" cannot be both a file and a directory, so the second write fails.
     const file = { encoding: "utf8", content: "a", ...sha256String("a") };
@@ -128,8 +192,11 @@ test("a restore that fails while writing leaves no files behind", async () => {
       ],
     });
     const targetDir = path.join(workDir, "restored");
+    await mkdir(targetDir);
+    const before = await readdir(workDir);
     await assert.rejects(restoreEncryptedBackup({ archivePath, targetDir, memoryDir: memDir }));
     assert.deepEqual(await readdir(targetDir), []);
+    assert.deepEqual(await readdir(workDir), before);
   });
 });
 

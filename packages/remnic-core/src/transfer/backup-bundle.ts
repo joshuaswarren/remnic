@@ -35,7 +35,9 @@ export interface DecodedBackupBundle {
   possiblyDamaged: string[];
 }
 
+/** Encode one file. Throws for a path that {@link decodeBackupBundle} would refuse. */
 export function encodeBackupRecord(relPath: string, raw: Buffer): BackupRecord {
+  validateArchiveRelativePath(relPath, "encodeBackupRecord");
   const text = decodeUtf8Strict(raw);
   return {
     path: relPath,

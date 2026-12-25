@@ -60,7 +60,7 @@ import path from "node:path";
 
 import { open, seal } from "../secure-store/cipher.js";
 import * as keyring from "../secure-store/keyring.js";
-import { readHeader, secureStoreDir } from "../secure-store/header.js";
+import { readHeader, secureStoreDir, verifyKey } from "../secure-store/header.js";
 import {
   deriveKey,
   KDF_SALT_LENGTH,
@@ -68,6 +68,7 @@ import {
   type KdfAlgorithm,
   type ScryptParams,
 } from "../secure-store/kdf.js";
+import { decodeMetadataSalt } from "../secure-store/metadata.js";
 
 // ---------------------------------------------------------------------------
 // On-disk magic
@@ -209,6 +210,8 @@ export async function encryptCapsuleFile(
   opts: EncryptCapsuleOptions,
 ): Promise<EncryptCapsuleResult> {
   const encPath = opts.outPath ?? `${opts.sourceGzPath}.enc`;
+  // Refuse a locked store before reading a source file that can be large.
+  getKeyOrThrow(opts.memoryDir, "encrypt capsule");
   await writeEncryptedCapsule(await readFile(opts.sourceGzPath), encPath, opts.memoryDir);
   return { encPath };
 }
@@ -231,7 +234,7 @@ export async function writeEncryptedCapsule(plaintext: Buffer, encPath: string, 
   // is self-contained for cross-machine restore: the recipient re-derives
   // the same key from their passphrase + the embedded params without
   // needing access to the source machine's keyring. (Codex P1 / #690)
-  const kdfSection = await loadKdfSection(memoryDir);
+  const kdfSection = await loadKdfSection(memoryDir, key);
 
   const envelope = seal(key, kdfSection.salt, plaintext, { aad });
 
@@ -416,41 +419,29 @@ interface ParsedKdfSection {
  * return both a compact JSON representation (for embedding in the archive)
  * and the salt buffer (for passing to `seal`).
  *
- * Falls back to a freshly generated random salt if the header cannot be
- * read (e.g. in tests that skip header init). In that case the archive is
- * still valid but cross-machine re-derivation won't work without knowing
- * the embedded params.
+ * Throws when the header is missing, unreadable, or does not belong to `key`:
+ * the passphrase could then never open the archive on another machine.
  *
  * This function is only called on the encrypt path — decryption reads the
  * KDF section from the archive itself.
  */
-async function loadKdfSection(memoryDir: string): Promise<KdfSection> {
-  try {
-    const header = await readHeader(memoryDir);
-    if (header !== null) {
-      const { decodeMetadataSalt } = await import("../secure-store/metadata.js");
-      const salt = decodeMetadataSalt(header.metadata);
-      const kdf = header.metadata.kdf;
-      const json = JSON.stringify({
-        algorithm: kdf.algorithm,
-        params: kdf.params,
-        salt: salt.toString("hex"),
-      });
-      return { json, salt };
-    }
-  } catch {
-    // Fall through to randomBytes fallback.
+async function loadKdfSection(memoryDir: string, key: Buffer): Promise<KdfSection> {
+  const header = await readHeader(memoryDir);
+  if (header === null) {
+    throw new Error(
+      `Secure-store header is missing in ${secureStoreDir(memoryDir)} — an archive made without it ` +
+        "could not be opened with the passphrase. Restore the header, then try again."
+    );
   }
-  const { generateSalt } = await import("../secure-store/cipher.js");
-  const salt = generateSalt();
-  // Use the current secure-store default when a header is unavailable.
-  const { DEFAULT_ARGON2ID_PARAMS } = await import("../secure-store/kdf.js");
-  const json = JSON.stringify({
-    algorithm: "argon2id",
-    params: DEFAULT_ARGON2ID_PARAMS,
-    salt: salt.toString("hex"),
-  });
-  return { json, salt };
+  if (!verifyKey(header, key)) {
+    throw new Error(
+      `Secure-store header in ${secureStoreDir(memoryDir)} does not match the unlocked key. ` +
+        "Run `remnic secure-store lock`, then `remnic secure-store unlock`, and try again."
+    );
+  }
+  const salt = decodeMetadataSalt(header.metadata);
+  const { algorithm, params } = header.metadata.kdf;
+  return { json: JSON.stringify({ algorithm, params, salt: salt.toString("hex") }), salt };
 }
 
 /**

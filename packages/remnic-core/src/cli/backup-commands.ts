@@ -74,7 +74,7 @@ export function registerBackupCommands(cmd: CliCommand, deps: BackupCommandDeps)
       if (result.possiblyDamaged.length > 0) {
         console.error(
           "This backup was made by an older version that damaged files that are not UTF-8 text. " +
-            "These files are probably not usable:"
+            "These files are possibly damaged:"
         );
         for (const file of result.possiblyDamaged) console.error(`  ${file}`);
         process.exitCode = 1;

@@ -26,8 +26,10 @@ Formats:
 
 `json` and `sqlite` carry text records. They leave out runtime state that
 belongs to one node: the SQLite databases under `state/`, lock files, staging
-directories and version logs. `md` and `backup` (with or without `--encrypt`)
-copy files as they are, so they do include the SQLite databases.
+directories and version logs. `md` and `backup` do include the SQLite databases.
+`backup --encrypt` takes a consistent snapshot of each one. `md` and an
+unencrypted `backup` copy the files as they are, so stop the gateway first if you
+need a dependable copy of the databases.
 
 ## Import
 
