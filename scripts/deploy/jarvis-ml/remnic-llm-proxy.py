@@ -436,7 +436,10 @@ def read_pool_file(env_name, path):
         return None, f"the file {env_name} names is not valid JSON"
     if not isinstance(pool, dict):
         return None, f"the file {env_name} names must hold a JSON object"
-    if not pool.get("enabled"):
+    enabled = pool.get("enabled", False)
+    if not isinstance(enabled, bool):
+        return None, f"the pool {env_name} names: enabled must be a boolean"
+    if not enabled:
         return None, f"the pool {env_name} names is not enabled"
     if not (pool.get("base") or pool.get("targets") or pool.get("members")):
         return None, f"the pool {env_name} names lists no base, targets or members"
@@ -1117,6 +1120,7 @@ class Handler(BaseHTTPRequestHandler):
                     auth = "Bearer " + target["key"] if target.get("key") else None
                     body = {**payload,
                             **target["extra"],
+                            "input": payload["input"],
                             "model": target["model"] or payload.get("model")}
                     with _lock:
                         _target_in_flight[target_key] = _target_in_flight.get(target_key, 0) + 1

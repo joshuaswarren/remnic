@@ -30,7 +30,7 @@ test("a caller that already aborted leaves no pairs and an error, and nothing is
   assert.ok(got.error !== undefined);
 });
 
-test("an empty queue never reads memories", async () => {
+test("the queue directory is scanned under the storage dir the caller gave", async () => {
   let seen: string | undefined;
   const probe = storage({
     // listPairsAsync reads the review dir under storage.dir; the fake keeps the read on disk
