@@ -25,11 +25,16 @@ export type FtsRankedHit = FtsRankedHitKey & {
   rank: number;
 };
 
+/**
+ * Everything that cannot be part of a search word, in any script. `\w` is ASCII-only: it cuts
+ * "caféine" into "caf"+"ine", words the index does not hold, and leaves nothing of a Russian or
+ * Hindi query. Combining marks stay, because FTS5 splits a quoted word the way it split the text.
+ */
+export const FTS_NON_WORD = /[^\p{L}\p{M}\p{N}_\s]/gu;
+
 function tokenizeExpansionTerms(text: string): string[] {
-  // \w is ASCII-only and would split "caféine" into "caf"+"ine" — terms that
-  // never match the indexed word. Letters/numbers from every script count.
   return text
-    .replace(/[^\p{L}\p{N}_\s]/gu, " ")
+    .replace(FTS_NON_WORD, " ")
     .split(/\s+/)
     .map((w) => w.toLowerCase())
     .filter((w) => w.length >= MIN_EXPANSION_TERM_LENGTH);
