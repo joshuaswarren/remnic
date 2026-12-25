@@ -83,10 +83,10 @@ test("the local provider reorders by the client's numbered order (ids never reac
 
 test("the local client gets a system+user prompt and a forwarded abort signal", async () => {
   interface SeenLocalCall {
-  messages?: Array<{ role: string }>;
-  signal?: AbortSignal;
-}
-let seen: SeenCall = {};
+    messages?: Array<{ role: string }>;
+    signal?: AbortSignal;
+  }
+  let seen: SeenLocalCall = {};
   const results = [result("ns", "a.md", "snip one"), result("ns", "b.md", "snip two")];
   await applyRecallRerankProvider(
     opts({
