@@ -62,7 +62,6 @@ import { z } from "zod";
 
 interface Options {
   url?: string;
-  token?: string;
   repos: number;
   latencyBudgetMs: number;
   query: string;
@@ -78,8 +77,9 @@ const SHARED_QUERY = "ingest pipeline webhook retry exponential backoff schedule
 const STAGING_PRINCIPAL = "staging-seeder";
 const NAMED_REPO_SLUGS = ["forge-api", "forge-web", "forge-docs"];
 
-function parseArgs(argv: readonly string[]): Options {
+function parseArgs(argv: readonly string[]): { options: Options; token?: string } {
   const options: Options = { repos: MIN_SEED_REPOS, latencyBudgetMs: 1000, query: SHARED_QUERY, keep: false };
+  let token: string | undefined;
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const value = argv[i + 1];
@@ -89,7 +89,7 @@ function parseArgs(argv: readonly string[]): Options {
         i += 1;
         break;
       case "--token":
-        options.token = requireValue(flag, value);
+        token = requireValue(flag, value);
         i += 1;
         break;
       case "--home-namespace":
@@ -124,7 +124,7 @@ function parseArgs(argv: readonly string[]): Options {
       `--repos must be at least ${MIN_SEED_REPOS} (the goal verifies discovery from ${MIN_SEED_REPOS}+ seeded repos)`
     );
   }
-  if (options.url !== undefined && options.token === undefined) {
+  if (options.url !== undefined && token === undefined) {
     throw new Error("--token is required when --url points at a deployed staging server");
   }
   if (options.url !== undefined && options.homeNamespace === undefined) {
@@ -133,7 +133,7 @@ function parseArgs(argv: readonly string[]): Options {
         "(the home repo's namespace; a -branch- suffix is stripped before project comparison)"
     );
   }
-  return options;
+  return { options, token };
 }
 
 function requireValue(flag: string, value: string | undefined): string {
@@ -577,7 +577,7 @@ class CheckLog {
 }
 
 async function main(): Promise<number> {
-  const options = parseArgs(process.argv.slice(2));
+  const { options, token: cliToken } = parseArgs(process.argv.slice(2));
   const log = new CheckLog();
   const externalUrl = options.url;
   const external = externalUrl !== undefined;
@@ -591,7 +591,7 @@ async function main(): Promise<number> {
 
     if (external) {
       baseUrl = externalUrl;
-      token = options.token ?? "";
+      token = cliToken ?? "";
       log.record("external-staging-target", true, `verifying the deployed staging at ${baseUrl} (seeding skipped)`);
     } else {
       try {
@@ -602,7 +602,8 @@ async function main(): Promise<number> {
         // Config/spawn failures can echo env-derived values (CodeQL flags
         // clear-text logging of them), so the console gets a static line
         // plus the error class name, which carries no values.
-        const kind = error instanceof Error ? error.name : "unknown";
+        const kind = error instanceof TypeError ? "TypeError"
+          : error instanceof Error ? "Error" : "unknown";
         console.error(`staging provisioning failed (${kind})`);
         throw new Error(`staging provisioning failed (${kind})`);
       }
@@ -814,6 +815,8 @@ main()
   .catch((error) => {
     // Errors that can embed env-derived values arrive pre-wrapped with a
     // static message, so printing the message here stays clear of secrets.
-    console.error(`staging verification crashed: ${error instanceof Error ? error.message : "unknown error"}`);
+    const kind = error instanceof TypeError ? "TypeError"
+      : error instanceof Error ? "Error" : "unknown error";
+    console.error(`staging verification crashed (${kind})`);
     process.exitCode = 1;
   });
