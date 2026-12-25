@@ -139,6 +139,10 @@ export function coerceBooleanLike(value: unknown, label?: string): boolean | und
  * `Number.isFinite` rejects non-numbers and non-finite values alike, so no
  * runtime `typeof` is needed here.
  */
-export function isFiniteNumber(value: unknown): value is number {
+export function isFiniteNumber(
+  // config JSON arrives untyped; this guard IS the boundary decoder
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters
+  value: unknown,
+): value is number {
   return Number.isFinite(value);
 }
