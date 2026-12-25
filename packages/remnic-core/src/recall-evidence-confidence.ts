@@ -58,8 +58,12 @@ export const C_EVD_BAND_GUARDED = 0.45;
 
 const SIGNAL_KEYS = ["cGnd", "cCov", "cRank", "cSt"] as const;
 
-function isUnitInterval(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+// Number.isFinite coerces nothing (a smuggled "0.5" string fails it), and
+// the two comparisons reject NaN, so the three checks together refuse
+// every non-real input without a typeof probe.
+function isUnitInterval(value: number | undefined): boolean {
+  if (value === undefined) return false;
+  return Number.isFinite(value) && value >= 0 && value <= 1;
 }
 
 export function evidenceConfidenceBand(score: number): EvidenceConfidenceBand {
@@ -102,7 +106,7 @@ export function computeEvidenceConfidence(signals: EvidenceConfidenceSignals): E
 }
 
 interface EvidenceConfidenceResult {
-  scoreDecomposition?: { final?: unknown } | null;
+  scoreDecomposition?: { final?: number } | null;
 }
 
 /**
@@ -118,12 +122,10 @@ export function evidenceConfidenceSignalsFromPacket(input: {
 }): EvidenceConfidenceSignals {
   const { results, appliedResultLimit, storageCorpusVersions } = input;
 
-  const grounded = results.filter(
-    (r) =>
-      typeof r.scoreDecomposition?.final === "number" &&
-      Number.isFinite(r.scoreDecomposition.final) &&
-      r.scoreDecomposition.final >= 0,
-  ).length;
+  const grounded = results.filter((r) => {
+    const f = r.scoreDecomposition?.final;
+    return f !== undefined && Number.isFinite(f) && f >= 0;
+  }).length;
   const cGnd = results.length > 0 ? grounded / results.length : 0;
 
   const cCov =
@@ -135,7 +137,7 @@ export function evidenceConfidenceSignalsFromPacket(input: {
 
   const finals = results
     .map((r) => r.scoreDecomposition?.final)
-    .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0);
+    .filter((v): v is number => v !== undefined && Number.isFinite(v) && v >= 0);
   const cRank =
     finals.length > 1 && Math.max(...finals) > 0
       ? Math.min(1, Math.max(0, 1 - Math.min(...finals) / Math.max(...finals)))

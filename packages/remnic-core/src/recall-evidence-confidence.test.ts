@@ -38,7 +38,7 @@ test("bands sit exactly on the 0.75 / 0.45 thresholds", () => {
 test("a signal out of bounds fails closed: score 0, band low, ok false", () => {
   for (const key of ["cGnd", "cCov", "cRank", "cSt"] as const) {
     const signals = { cGnd: 1, cCov: 1, cRank: 1, cSt: 1 };
-    (signals as Record<string, number>)[key] = Number.NaN;
+    signals[key] = Number.NaN;
     const c = computeEvidenceConfidence(signals);
     assert.equal(c.score, 0);
     assert.equal(c.band, "low");
