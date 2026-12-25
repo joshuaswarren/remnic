@@ -20,6 +20,7 @@ import { parseBindPort, parseDashboardPort, parsePositiveIntFlag } from "./cli/s
 import { runWearablesCliCommand } from "./wearables/cli.js";
 import { registerMeetingsCommands } from "./cli/meetings-commands.js"; import { registerDeepRecallCommands } from "./cli/deep-recall-commands.js"; import { registerRecallNavigationCommands } from "./cli/recall-navigation-commands.js"; import { registerMemoryBrowseCommands } from "./cli/memory-browse-commands.js"; import { registerQuestionsCommands } from "./cli/questions-commands.js";
 import { registerExportOkfCommand, registerOkfCommands } from "./cli/okf-commands.js";
+import { registerBackupCommands } from "./cli/backup-commands.js";
 import { registerSkillsCommands } from "./cli/skills-commands.js";
 import { registerResearchStatusCommands } from "./cli/research-status-commands.js";
 import { registerQmdMaintenanceCommands } from "./cli/qmd-maintenance-commands.js";
@@ -42,7 +43,6 @@ import { renderExtractionLivenessStats } from "./extraction-liveness.js";
 import { readAggregateExtractionWatermark } from "./orchestration/extraction-watermark.js";
 import { exportJsonBundle } from "./transfer/export-json.js";
 import { exportMarkdownBundle } from "./transfer/export-md.js";
-import { backupMemoryDir } from "./transfer/backup.js";
 import { exportSqlite } from "./transfer/export-sqlite.js";
 import { importJsonBundle } from "./transfer/import-json.js";
 import { importSqlite } from "./transfer/import-sqlite.js";
@@ -4423,44 +4423,11 @@ export function registerCli(
         });
       registerSkillsCommands(exportCmd, importCmd, orchestrator);
 
-      cmd
-        .command("backup")
-        .description("Create a timestamped backup of the Remnic memory directory")
-        .option("--out-dir <dir>", "Backup root directory")
-        .option("--retention-days <n>", "Delete backups older than N days", "0")
-        .option("--include-transcripts", "Include transcripts (default false)")
-        .option("--namespace <ns>", "Namespace to back up (v3.0+, default: config defaultNamespace)", "")
-        .option("--encrypt", "Encrypt the backup archive with the secure-store master key (must be unlocked)")
-        .action(async (...args: unknown[]) => {
-          const options = (args[0] ?? {}) as Record<string, unknown>;
-          const outDir = options.outDir ? String(options.outDir) : "";
-          const retentionDays = parseInt(String(options.retentionDays ?? "0"), 10);
-          const includeTranscripts = options.includeTranscripts === true;
-          const namespace = options.namespace ? String(options.namespace) : "";
-          const doEncrypt = options.encrypt === true;
-          if (!outDir) {
-            console.log("Missing --out-dir. Example: openclaw engram backup --out-dir /tmp/engram-backups");
-            return;
-          }
-          const pluginVersion = await getPluginVersion();
-          const memoryDir = await resolveMemoryDirForNamespace(orchestrator, namespace, {
-            rejectUnsupportedOverride: true,
-          });
-          const outPath = await backupMemoryDir({
-            memoryDir,
-            outDir,
-            retentionDays: Number.isFinite(retentionDays) ? retentionDays : undefined,
-            includeTranscripts,
-            pluginVersion,
-            encrypt: doEncrypt,
-          });
-          if (doEncrypt) {
-            console.log(`Encrypted backup: ${outPath}`);
-          } else {
-            console.log(`Backup: ${outPath}`);
-          }
-          console.log("OK");
-        });
+      registerBackupCommands(cmd, {
+        getPluginVersion,
+        resolveMemoryDir: (namespace) =>
+          resolveMemoryDirForNamespace(orchestrator, namespace, { rejectUnsupportedOverride: true }),
+      });
 
       // ── Capsule subcommand (issue #690 PR 4/4 + #676 PR 2-3/6) ─────────
       // `remnic capsule export` — produce a portable V2 capsule archive.

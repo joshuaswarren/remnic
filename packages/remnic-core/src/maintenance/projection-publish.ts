@@ -15,6 +15,13 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { log } from "../logger.js";
+import {
+  applyProjectionRowChanges,
+  isNewerProjectionLive,
+  type ProjectionRebuildStart,
+  type ProjectionRowChange,
+  readProjectionRowChanges,
+} from "../memory-projection-row-changes.js";
 import { readProjectionBuildId } from "../memory-projection-stamp.js";
 import { type BetterSqlite3Database, displayErrorDetail, openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { isErrnoCode } from "../utils/errno.js";
@@ -57,17 +64,55 @@ async function untilUnlocked(
  *
  * That it resolves does not mean that it did: `backup` also resolves when the
  * target is locked, with 0 pages copied, and when a reader refuses the commit.
+ *
+ * `beforeFirstPage` runs with the write lock on the target held, so nobody else
+ * can commit to it any more. It may write to `source`, which only this
+ * connection may use then.
  */
-async function copyDatabase(source: BetterSqlite3Database, targetPath: string, signal: AbortSignal | undefined): Promise<void> {
+async function copyDatabase(
+  source: BetterSqlite3Database,
+  targetPath: string,
+  signal: AbortSignal | undefined,
+  beforeFirstPage?: () => void,
+): Promise<void> {
   // Without an open read, SQLite starts the copy again each time somebody writes to the source.
   source.exec("BEGIN");
   source.prepare("SELECT count(*) FROM sqlite_master").get();
+  let prepare = beforeFirstPage;
   await source.backup(targetPath, {
+    // The first step of `backup` copies no page. It only takes the lock, and this is not called without it.
     progress: () => {
       signal?.throwIfAborted();
+      if (prepare) {
+        // A step fails while the source has an open transaction that wrote.
+        source.exec("COMMIT");
+        prepare();
+        prepare = undefined;
+      }
       return PAGES_PER_STEP;
     },
   });
+}
+
+/**
+ * Bring the rows that changed in the live file since the rebuild began into the
+ * staged one (#4026). Throws when a rebuild that started later is live already.
+ */
+function keepRowChanges(live: BetterSqlite3Database, staged: BetterSqlite3Database, start: ProjectionRebuildStart): void {
+  let newerIsLive = false;
+  let changes: ProjectionRowChange[] = [];
+  try {
+    newerIsLive = isNewerProjectionLive(live, start);
+    if (!newerIsLive) changes = readProjectionRowChanges(live, start);
+  } catch (err) {
+    if (lockedSchema.safeParse(err).success) throw err;
+    // The publish is also what repairs a live file that cannot be read, so it goes on.
+    log.warn(`memory projection: row changes made during the rebuild could not be read: ${displayErrorDetail(err)}`);
+  }
+  if (newerIsLive) {
+    throw new Error("a newer rebuild of the memory projection is already in place, so this one was dropped");
+  }
+  applyProjectionRowChanges(staged, changes);
 }
 
 /**
@@ -114,16 +159,24 @@ async function withPublishLock(livePath: string, signal: AbortSignal | undefined
 }
 
 /** One try, with the publish lock held. False when another connection was in the way and nothing was published. */
-async function tryPublish(stagedPath: string, livePath: string, signal: AbortSignal | undefined): Promise<boolean> {
+async function tryPublish(
+  stagedPath: string,
+  livePath: string,
+  signal: AbortSignal | undefined,
+  start: ProjectionRebuildStart | undefined,
+): Promise<boolean> {
   let live: BetterSqlite3Database | undefined;
   let staged: BetterSqlite3Database | undefined;
   try {
-    staged = openBetterSqlite3(stagedPath, { readonly: true, fileMustExist: true });
+    const source = openBetterSqlite3(stagedPath, { readonly: start === undefined, fileMustExist: true });
+    staged = source;
     // Creates the file when there is none. SQLite removes side files that a deleted database left behind.
-    live = openBetterSqlite3(livePath, { timeout: 0 });
+    const target = openBetterSqlite3(livePath, { timeout: 0 });
+    live = target;
+    let samePageSize: boolean;
     try {
       // In WAL mode readers and the publish do not wait for each other. SQLite cannot change the page size there.
-      const samePageSize = live.pragma("page_size", { simple: true }) === staged.pragma("page_size", { simple: true });
+      samePageSize = live.pragma("page_size", { simple: true }) === staged.pragma("page_size", { simple: true });
       live.pragma(`journal_mode = ${samePageSize ? "WAL" : "DELETE"}`);
     } catch (err) {
       if (!damagedSchema.safeParse(err).success) throw err;
@@ -133,7 +186,10 @@ async function tryPublish(stagedPath: string, livePath: string, signal: AbortSig
       truncateSync(livePath);
       return false;
     }
-    await copyDatabase(staged, livePath, signal);
+    const keep = start && (() => keepRowChanges(target, source, start));
+    // Out of WAL mode the lock of the copy keeps readers out too, so there the rows are read right before it.
+    if (!samePageSize) keep?.();
+    await copyDatabase(source, livePath, signal, samePageSize ? keep : undefined);
     if (readProjectionBuildId(live) !== readProjectionBuildId(staged)) return false;
     await foldWal(live);
     return true;
@@ -155,13 +211,21 @@ async function tryPublish(stagedPath: string, livePath: string, signal: AbortSig
  * One rebuild publishes at a time, across processes. Without that a rebuild
  * could take the build of another one for a sign that its own did not land, and
  * put its older rows back, or empty a damaged file that the other has repaired.
+ *
+ * With `start`, the rows that changed in the live projection since the rebuild
+ * began are kept, and the result of a rebuild that started later is not replaced.
  */
-export async function publishProjection(stagedPath: string, livePath: string, signal?: AbortSignal): Promise<void> {
+export async function publishProjection(
+  stagedPath: string,
+  livePath: string,
+  signal?: AbortSignal,
+  start?: ProjectionRebuildStart,
+): Promise<void> {
   await withPublishLock(livePath, signal, async () => {
     // Writing through a link would change a file outside the store. The link itself goes, as it did under a rename.
     if (lstatSync(livePath, { throwIfNoEntry: false })?.isSymbolicLink()) await rm(livePath);
     await untilUnlocked("could not publish the rebuilt one, the database stayed locked", signal, () =>
-      tryPublish(stagedPath, livePath, signal),
+      tryPublish(stagedPath, livePath, signal, start),
     );
   });
 }
@@ -229,9 +293,10 @@ export async function backUpAndPublishProjection(
   livePath: string,
   backupPath: string | undefined,
   signal?: AbortSignal,
+  start?: ProjectionRebuildStart,
 ): Promise<string | undefined> {
   if (backupPath === undefined) {
-    await publishProjection(stagedPath, livePath, signal);
+    await publishProjection(stagedPath, livePath, signal, start);
     return undefined;
   }
   const stampFolder = path.dirname(path.dirname(backupPath));
@@ -240,7 +305,7 @@ export async function backUpAndPublishProjection(
   let needed = false;
   try {
     const kept = await backupLiveProjection(livePath, ownPath, signal);
-    await publishProjection(stagedPath, livePath, signal);
+    await publishProjection(stagedPath, livePath, signal, start);
     needed = kept;
     return kept ? ownPath : undefined;
   } finally {

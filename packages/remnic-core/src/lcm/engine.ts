@@ -338,19 +338,24 @@ export class LcmEngine {
     sessionId: string,
     messages: LcmObserveMessage[],
   ): number {
-    const currentMax = this.archive!.getMaxTurnIndex(sessionId);
+    const archive = this.archive!;
     const { messagePartsEnabled } = this.config;
-    const rows = messages.map((m, i) => ({
-      turnIndex: currentMax + 1 + i,
-      role: m.role,
-      content: m.content,
-      parts: messagePartsEnabled ? m.parts : undefined,
-      rawContent: messagePartsEnabled ? m.rawContent : undefined,
-      sourceFormat: messagePartsEnabled ? m.sourceFormat : undefined,
-    }));
+    // Reserve the WAL write lock before reading the session's turn index.
+    // Another process must not append a batch between allocation and insert.
+    return this.db!.transaction(() => {
+      const currentMax = archive.getMaxTurnIndex(sessionId);
+      const rows = messages.map((m, i) => ({
+        turnIndex: currentMax + 1 + i,
+        role: m.role,
+        content: m.content,
+        parts: messagePartsEnabled ? m.parts : undefined,
+        rawContent: messagePartsEnabled ? m.rawContent : undefined,
+        sourceFormat: messagePartsEnabled ? m.sourceFormat : undefined,
+      }));
 
-    this.archive!.appendMessages(sessionId, rows, { messagePartsEnabled });
-    return rows.length;
+      archive.appendMessages(sessionId, rows, { messagePartsEnabled });
+      return rows.length;
+    }).immediate();
   }
 
   /**
