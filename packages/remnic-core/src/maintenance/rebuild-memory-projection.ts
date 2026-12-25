@@ -1,5 +1,5 @@
 import path from "node:path";
-import { mkdir, rm, stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { StorageManager } from "../storage.js";
 import { log } from "../logger.js";
 import {
@@ -48,8 +48,9 @@ import {
   normalizeProjectionTags,
 } from "../memory-projection-format.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
-import { commitPreparedFileAtomically } from "./atomic-file.js";
 import { settleProjectionJournal } from "./projection-journal.js";
+import { backUpAndPublishProjection } from "./projection-publish.js";
+import { stampProjectionBuild } from "../memory-projection-stamp.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 
@@ -836,8 +837,8 @@ async function writeProjectionDb(
     `);
 
     // Chunked per-1000 transactions + yield: this staged file only becomes
-    // live at commitPreparedFileAtomically, so consistency lives at the
-    // atomic install, not at one giant transaction (checks 133-135 stall).
+    // live at publishProjection, so consistency lives at that one
+    // transaction, not at a giant one here (checks 133-135 stall).
     const insertChunked = async <T>(rows: readonly T[], insert: (row: T) => void): Promise<void> => {
       for (let i = 0; i < rows.length; i += 1000) {
         if (i === projectionWriteFaultForTests.chunkIndex * 1000 && projectionWriteFaultForTests.chunkIndex >= 0) {
@@ -982,6 +983,7 @@ async function writeProjectionDb(
           governance.report,
         );
       }
+      stampProjectionBuild(db);
     })();
   } finally {
     db.close();
@@ -1110,18 +1112,11 @@ export async function rebuildMemoryProjection(
         snapshot.sourceLifecycleLedgerEventCount,
         !hasScopedProjectionFilter(snapshot.scope),
       );
-      await throwIfProjectionRebuildAborted(options.signal);
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
-      await throwIfProjectionRebuildAborted(options.signal);
-      backupPath = await commitPreparedFileAtomically(
-        tempPath,
-        outputPath,
-        backupPath,
-        () => throwIfProjectionRebuildAborted(options.signal),
-      );
-    } catch (err) {
+      backupPath = await backUpAndPublishProjection(tempPath, outputPath, backupPath, options.signal);
+    } finally {
+      // Also after a publish, which copies the staged file and does not move it. The first error is the one to report.
       await removeProjectionTemp(tempPath).catch(() => undefined);
-      throw err;
     }
     await pruneProjectionBackups(options.memoryDir, backupPath);
   }

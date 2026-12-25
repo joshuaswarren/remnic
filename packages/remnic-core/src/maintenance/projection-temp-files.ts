@@ -5,7 +5,7 @@ import path from "node:path";
  * Stale-projection-temp housekeeping.
  *
  * Rebuilds stage the new projection at `${outputPath}.tmp-<unique>` and only
- * publish it via commitPreparedFileAtomically. A crash mid-write leaves the
+ * then copy it into the live one (publishProjection). A crash mid-write leaves the
  * staging file and its SQLite sidecars behind; nothing else ever removes
  * them. A staging database and its sidecars age as one set:
  * a WAL can receive new writes without touching the database file.
