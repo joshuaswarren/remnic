@@ -38,11 +38,13 @@ export function registerMeetingsCommands(cmd: CliCommand, orchestrator: Orchestr
     .option("--json", "JSON output")
     .action(async (...args: unknown[]) => {
       const options = (args[0] ?? {}) as Record<string, unknown>;
+      // Forward --date whenever it was given, including the empty string: an
+      // explicit --date "" dropped here silently widened the listing to all
+      // days, while `meetings build --date ""` refuses loudly one branch
+      // over. The runner's date validator owns the decision for both.
       await forwardMeetings([
         "list",
-        ...(typeof options.date === "string" && options.date.length > 0
-          ? ["--date", options.date]
-          : []),
+        ...(typeof options.date === "string" ? ["--date", options.date] : []),
         ...(options.json === true ? ["--json"] : []),
       ]);
     });
