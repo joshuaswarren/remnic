@@ -1,9 +1,9 @@
 import path from "node:path";
-import { mkdir, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { BACKUP_BUNDLE_FORMAT, type BackupRecord, decodeBackupBundle, encodeBackupRecord } from "./backup-bundle.js";
 import { exportMarkdownBundle } from "./export-md.js";
-import { decryptCapsuleFileInMemory, encryptCapsuleFile } from "./capsule-crypto.js";
+import { decryptCapsuleFileInMemory, writeEncryptedCapsule } from "./capsule-crypto.js";
 import { computeTransferOutputRel, isTransferPathExcluded } from "./exclusions.js";
 import { listFilesRecursive, prepareSafeArchiveRoot, toPosixRelPath, writeSafeArchiveTarget } from "./fs-utils.js";
 
@@ -39,10 +39,8 @@ export async function backupMemoryDir(opts: BackupOptions): Promise<string> {
 
   if (opts.encrypt === true) {
     // Encrypted backup: produce a single <timestamp>.backup.json.gz.enc file.
-    // We collect the memory directory records manually, gzip them, write a
-    // temp plaintext archive, encrypt it, then remove the plaintext.
-    // Per gotcha #54: write the encrypted file before removing the plaintext
-    // so a crash mid-encrypt cannot destroy the only readable copy.
+    // The bundle is built, gzipped and sealed in memory, so a crash cannot
+    // leave a plaintext archive in the backup directory.
     const memoryDirAbs = path.resolve(opts.memoryDir);
     const outputRelPosix = computeTransferOutputRel(memoryDirAbs, outDirAbs);
     const filesAbs = await listFilesRecursive(memoryDirAbs);
@@ -68,26 +66,8 @@ export async function backupMemoryDir(opts: BackupOptions): Promise<string> {
       records,
     };
 
-    const tempGzPath = path.join(outDirAbs, `${ts}.backup.json.gz`);
-    const gz = gzipSync(Buffer.from(JSON.stringify(bundle), "utf-8"));
-    await writeFile(tempGzPath, gz);
-
-    // Encrypt and remove plaintext.
-    let encPath: string;
-    try {
-      ({ encPath } = await encryptCapsuleFile({
-        sourceGzPath: tempGzPath,
-        memoryDir: opts.memoryDir,
-      }));
-      await unlink(tempGzPath);
-    } catch (error) {
-      try {
-        await unlink(tempGzPath);
-      } catch {
-        // Best-effort cleanup: do not leave a plaintext backup after failed encryption.
-      }
-      throw error;
-    }
+    const encPath = path.join(outDirAbs, `${ts}.backup.json.gz.enc`);
+    await writeEncryptedCapsule(gzipSync(Buffer.from(JSON.stringify(bundle), "utf-8")), encPath, opts.memoryDir);
 
     if (opts.retentionDays && opts.retentionDays > 0) {
       await enforceRetention(outDirAbs, opts.retentionDays);
@@ -131,7 +111,8 @@ export interface RestoreEncryptedBackupResult {
 
 /**
  * Restore an archive made by {@link backupMemoryDir} with `encrypt: true`.
- * The whole archive is decrypted and verified before the first file is written.
+ * The whole archive is decrypted and verified before the first file is written,
+ * and a write that fails part-way removes what this restore wrote.
  */
 export async function restoreEncryptedBackup(
   opts: RestoreEncryptedBackupOptions,
@@ -149,8 +130,16 @@ export async function restoreEncryptedBackup(
     throw new Error(`${errorPrefix}: 'targetDir' must be empty: ${root.abs}`);
   }
 
-  for (const file of files) {
-    await writeSafeArchiveTarget(root, file.path, file.content);
+  try {
+    for (const file of files) {
+      await writeSafeArchiveTarget(root, file.path, file.content);
+    }
+  } catch (error) {
+    // The directory was empty, so every top-level entry named by the archive is ours.
+    for (const entry of new Set(files.map((file) => file.path.split("/")[0]))) {
+      await rm(path.join(root.abs, entry), { recursive: true, force: true }).catch(() => undefined);
+    }
+    throw error;
   }
   return { targetDir, restored: files.map((file) => file.path), possiblyDamaged };
 }

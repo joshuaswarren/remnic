@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
@@ -113,6 +113,23 @@ test("restore writes nothing when a record is damaged, unsafe or repeated", asyn
       await assert.rejects(restoreEncryptedBackup({ archivePath, targetDir, memoryDir: memDir }), expected);
       await assert.rejects(stat(targetDir), { code: "ENOENT" });
     }
+  });
+});
+
+test("a restore that fails while writing leaves no files behind", async () => {
+  await withUnlockedStore(async (memDir, workDir) => {
+    // "facts/a" cannot be both a file and a directory, so the second write fails.
+    const file = { encoding: "utf8", content: "a", ...sha256String("a") };
+    const archivePath = await sealBundle(memDir, workDir, {
+      format: "remnic.backup.v2",
+      records: [
+        { path: "facts/a", ...file },
+        { path: "facts/a/b", ...file },
+      ],
+    });
+    const targetDir = path.join(workDir, "restored");
+    await assert.rejects(restoreEncryptedBackup({ archivePath, targetDir, memoryDir: memDir }));
+    assert.deepEqual(await readdir(targetDir), []);
   });
 });
 

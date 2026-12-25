@@ -209,10 +209,17 @@ export async function encryptCapsuleFile(
   opts: EncryptCapsuleOptions,
 ): Promise<EncryptCapsuleResult> {
   const encPath = opts.outPath ?? `${opts.sourceGzPath}.enc`;
-  const key = getKeyOrThrow(opts.memoryDir, "encrypt capsule");
+  await writeEncryptedCapsule(await readFile(opts.sourceGzPath), encPath, opts.memoryDir);
+  return { encPath };
+}
 
-  // Read the source payload.
-  const plaintext = await readFile(opts.sourceGzPath);
+/**
+ * Seal gzip bytes that are already in memory and write only the encrypted
+ * archive, so the plaintext never touches disk. Format and key rules are those
+ * of {@link encryptCapsuleFile}.
+ */
+export async function writeEncryptedCapsule(plaintext: Buffer, encPath: string, memoryDir: string): Promise<void> {
+  const key = getKeyOrThrow(memoryDir, "encrypt capsule");
 
   // Bind the output filename (without .enc) as AAD so the envelope is
   // tied to its destination path (Codex P1: replay prevention).
@@ -224,7 +231,7 @@ export async function encryptCapsuleFile(
   // is self-contained for cross-machine restore: the recipient re-derives
   // the same key from their passphrase + the embedded params without
   // needing access to the source machine's keyring. (Codex P1 / #690)
-  const kdfSection = await loadKdfSection(opts.memoryDir);
+  const kdfSection = await loadKdfSection(memoryDir);
 
   const envelope = seal(key, kdfSection.salt, plaintext, { aad });
 
@@ -240,7 +247,6 @@ export async function encryptCapsuleFile(
   const output = Buffer.concat([MAGIC, versionBuf, kdfLenBuf, kdfJsonBuf, envelope]);
 
   await writeFile(encPath, output);
-  return { encPath };
 }
 
 /**
