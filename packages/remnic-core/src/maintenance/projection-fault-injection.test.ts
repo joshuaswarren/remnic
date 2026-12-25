@@ -164,6 +164,8 @@ test("a connection opened before a rebuild cannot damage the rebuilt projection"
     try {
       assert.deepEqual(rows(dbPath, "entity_ref"), expected);
     } catch (error) {
+      // SAFETY: caught values from better-sqlite3 are Error-shaped with an optional
+      // `code` field; the union type only reads those two members.
       assert.match(
         (error as { code?: string; message?: string }).code ?? String((error as Error).message),
         /SQLITE_CORRUPT|SQLITE_NOTADB|malformed/,
