@@ -464,6 +464,7 @@ class EnvFloatConfigTest(unittest.TestCase):
     KNOBS = {
         "POOL_MAX_INFLIGHT": ("MAX_POOL_INFLIGHT", 2, True),
         "RECALL_MAX_POOL_INFLIGHT": ("MAX_RECALL_POOL_INFLIGHT", 4, True),
+        "GENERAL_MAX_POOL_INFLIGHT": ("MAX_GENERAL_POOL_INFLIGHT", 2, True),
         "EMBED_MEMBER_SLOTS": ("EMBED_MEMBER_SLOTS", 8, True),
         "POOL_FAIL_COOLDOWN_S": ("FAIL_COOLDOWN_S", 30.0, True),
         "EMBED_TIMEOUT_S": ("EMBED_TIMEOUT_S", 3.0, False),

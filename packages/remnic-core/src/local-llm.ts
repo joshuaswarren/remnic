@@ -33,11 +33,8 @@ import {
   type LocalLlmChatCompletionResult,
 } from "./local-llm-helpers.js";
 import { NativeSchemaGate, type LocalLlmChatRequestBody } from "./local-llm-native-schema.js";
-import {
-  isObjectRecord,
-  orderedLocalServers,
-  type LocalLlmType,
-} from "./local-llm-servers.js";
+import { ExtractionLaneRoute } from "./local-llm-extraction-lane.js";
+import { isObjectRecord, orderedLocalServers, type LocalLlmType } from "./local-llm-servers.js";
 export type { LocalLlmType } from "./local-llm-servers.js";
 
 /** Trim trailing slash characters without backtracking regex. */
@@ -207,6 +204,8 @@ export class LocalLlmClient {
   /** Orchestrator-owned stop signal: aborts every in-flight and queued
    *  request (and their retry backoffs) the moment teardown begins. */
   private readonly shutdownSignal: AbortSignal | undefined;
+  /** Dedicated extraction lane: a client of its own for the extraction operation. */
+  private readonly extractionLane = new ExtractionLaneRoute((laneConfig) => new LocalLlmClient(laneConfig, this.modelRegistry, this.shutdownSignal));
 
   constructor(config: PluginConfig, modelRegistry?: ModelRegistry, shutdownSignal?: AbortSignal) {
     this.config = config;
@@ -252,7 +251,6 @@ export class LocalLlmClient {
     return headers;
   }
 
-
   /**
    * Set the ModelRegistry for caching detected capabilities
    */
@@ -281,7 +279,6 @@ export class LocalLlmClient {
       `local LLM backend unavailable for ${durationMs}ms: model=${this.config.localLlmModel} reason=${normalizeBackendTripReason(reason)} op=${operation}`,
     );
   }
-
 
   /**
    * Fetch with timeout for health checks. Body lives in the sibling helper so
@@ -1394,6 +1391,9 @@ export class LocalLlmClient {
       log.debug("local LLM: disabled, returning null");
       return null;
     }
+    // Before the cooldown check: this client's 400 cooldown is not the lane's.
+    const lane = this.extractionLane.clientFor(this.config, options.operation, this._disableThinking);
+    if (lane) return await lane.chatCompletion(messages, options);
 
     const remainingMs = this.remainingCooldownMs();
     if (remainingMs > 0) {
