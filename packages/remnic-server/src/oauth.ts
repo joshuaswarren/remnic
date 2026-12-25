@@ -756,6 +756,11 @@ export class DynamicClientRegistry {
       client_id: string;
       client_id_issued_at: number;
       redirect_uris: string[];
+      grant_types: string[];
+      response_types: string[];
+      token_endpoint_auth_method: "none" | "client_secret_post";
+      client_secret?: string;
+      client_secret_expires_at?: number;
       client_name?: string;
     }
   >();
@@ -787,6 +792,12 @@ export class DynamicClientRegistry {
           client_id: c.client_id,
           client_id_issued_at: typeof c.client_id_issued_at === "number" ? c.client_id_issued_at : 0,
           redirect_uris: c.redirect_uris as string[],
+          grant_types: Array.isArray(c.grant_types) ? (c.grant_types as string[]) : ["authorization_code"],
+          response_types: Array.isArray(c.response_types) ? (c.response_types as string[]) : ["code"],
+          token_endpoint_auth_method:
+            c.token_endpoint_auth_method === "client_secret_post" ? "client_secret_post" : "none",
+          ...(typeof c.client_secret === "string" ? { client_secret: c.client_secret } : {}),
+          ...(typeof c.client_secret_expires_at === "number" ? { client_secret_expires_at: c.client_secret_expires_at } : {}),
           ...(typeof c.client_name === "string" ? { client_name: c.client_name } : {}),
         });
       }
@@ -796,7 +807,12 @@ export class DynamicClientRegistry {
     }
   }
 
-  register(input: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at">): OAuthClientInformationFull {
+  register(
+    input: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at"> & {
+      client_id?: string;
+      client_id_issued_at?: number;
+    },
+  ): OAuthClientInformationFull {
     const uris = input.redirect_uris ?? [];
     if (uris.length === 0 || uris.length > 5) {
       throw new Error("redirect_uris must contain between 1 and 5 URIs");
@@ -812,22 +828,49 @@ export class DynamicClientRegistry {
         throw new Error("only https redirect URIs are accepted");
       }
     }
-    if (input.grant_types !== undefined && input.grant_types.join(",") !== "authorization_code") {
-      throw new Error("only the authorization_code grant is supported");
+    const grants = input.grant_types ?? ["authorization_code"];
+    // refresh_token is tolerated in the registration (Claude requests it)
+    // but is inert: the token endpoint does not implement it, no refresh
+    // token is ever minted, and access tokens do not expire — a refresh
+    // attempt gets unsupported_grant_type and the client re-authorizes.
+    if (!grants.includes("authorization_code")) {
+      throw new Error("grant_types must include authorization_code");
     }
-    if (input.response_types !== undefined && input.response_types.join(",") !== "code") {
-      throw new Error("only the code response type is supported");
+    const responses = input.response_types ?? ["code"];
+    if (!responses.includes("code")) {
+      throw new Error("response_types must include code");
     }
-    if (input.token_endpoint_auth_method !== undefined && input.token_endpoint_auth_method !== "none") {
-      throw new Error("only token_endpoint_auth_method=none (public client) is supported");
-    }
+    // The SDK passes token_endpoint_auth_method through verbatim; both
+    // shapes below are supported (public = no secret; confidential = the
+    // SDK generated and returned a secret, stored here for exchange-time
+    // validation).
+    const auth = ((): "none" | "client_secret_post" => {
+      const requested = input.token_endpoint_auth_method ?? "none";
+      if (requested !== "none" && requested !== "client_secret_post") {
+        throw new Error("only token_endpoint_auth_method none or client_secret_post is supported");
+      }
+      return requested;
+    })();
     if (this.clients.size >= MAX_DYNAMIC_CLIENTS) {
       throw new Error("dynamic client registration limit reached");
     }
+    // The SDK pre-generates client_id (+ secret for confidential clients)
+    // and passes them through; honor them, fall back to minting only when
+    // a non-SDK caller omits them.
+    const raw = input as Record<string, unknown>;
     const stored = {
-      client_id: `dyn-${randomHex(HIGH_ENTROPY_HEX_BYTES)}`,
-      client_id_issued_at: Math.floor(Date.now() / 1000),
+      client_id:
+        typeof raw.client_id === "string" && raw.client_id ? raw.client_id : `dyn-${randomHex(HIGH_ENTROPY_HEX_BYTES)}`,
+      client_id_issued_at:
+        typeof raw.client_id_issued_at === "number" ? raw.client_id_issued_at : Math.floor(Date.now() / 1000),
       redirect_uris: [...uris],
+      grant_types: [...grants],
+      response_types: [...responses],
+      token_endpoint_auth_method: auth,
+      ...(auth === "client_secret_post" && typeof input.client_secret === "string" && input.client_secret
+        ? { client_secret: input.client_secret }
+        : {}),
+      ...(typeof raw.client_secret_expires_at === "number" ? { client_secret_expires_at: raw.client_secret_expires_at } : {}),
       ...(typeof input.client_name === "string" && input.client_name ? { client_name: input.client_name } : {}),
     };
     this.clients.set(stored.client_id, stored);
@@ -840,17 +883,29 @@ export class DynamicClientRegistry {
     return stored ? this.toClientInformation(stored) : undefined;
   }
 
-  private toClientInformation(
-    c: { client_id: string; client_id_issued_at: number; redirect_uris: string[]; client_name?: string },
-  ): OAuthClientInformationFull {
+  private toClientInformation(stored: {
+    client_id: string;
+    client_id_issued_at: number;
+    redirect_uris: string[];
+    grant_types: string[];
+    response_types: string[];
+    token_endpoint_auth_method: "none" | "client_secret_post";
+    client_secret?: string;
+    client_secret_expires_at?: number;
+    client_name?: string;
+  }): OAuthClientInformationFull {
     return {
-      client_id: c.client_id,
-      client_id_issued_at: c.client_id_issued_at,
-      redirect_uris: c.redirect_uris,
-      grant_types: ["authorization_code"],
-      response_types: ["code"],
-      token_endpoint_auth_method: "none",
-      ...(c.client_name ? { client_name: c.client_name } : {}),
+      client_id: stored.client_id,
+      client_id_issued_at: stored.client_id_issued_at,
+      redirect_uris: stored.redirect_uris,
+      grant_types: stored.grant_types,
+      response_types: stored.response_types,
+      token_endpoint_auth_method: stored.token_endpoint_auth_method,
+      ...(stored.client_secret !== undefined ? { client_secret: stored.client_secret } : {}),
+      ...(stored.client_secret_expires_at !== undefined
+        ? { client_secret_expires_at: stored.client_secret_expires_at }
+        : {}),
+      ...(stored.client_name ? { client_name: stored.client_name } : {}),
     };
   }
 
@@ -1123,7 +1178,13 @@ export function buildOAuthApp(
   // ── Dynamic client registration (public; https-only via the registry) ─
   // app.use (not app.post): the SDK handler is a sub-router matching "/" —
   // use() strips the /register prefix so its routes see the right path.
-  app.use("/register", registerLimiter, clientRegistrationHandler({ clientsStore: provider.clientsStore }));
+  app.use(
+    "/register",
+    registerLimiter,
+    // clientSecretExpirySeconds: 0 — a confidential connector registration
+    // must not silently expire after the SDK default of 30 days.
+    clientRegistrationHandler({ clientsStore: provider.clientsStore, clientSecretExpirySeconds: 0 }),
+  );
 
   // ── Poll endpoint (public; gated by txn id + pollSecret) ──────────────
   app.post("/oauth/authorize/poll", pollLimiter, (req: Request, res: Response) => {

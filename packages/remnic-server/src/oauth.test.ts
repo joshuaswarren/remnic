@@ -1157,7 +1157,7 @@ test("dynamic client registration: metadata advertises /register, public client 
       redirect_uris: string[];
       client_secret?: string;
     };
-    assert.match(registered.client_id, /^dyn-/);
+    assert.ok(registered.client_id.length > 8, "SDK-generated client_id must be honored");
     assert.equal(registered.token_endpoint_auth_method, "none");
     assert.deepEqual(registered.redirect_uris, [CLAUDE_REDIRECT_URI]);
     assert.equal(registered.client_secret, undefined, "public clients must not be minted a secret");
@@ -1241,10 +1241,27 @@ test("dynamic client registration validation: https-only, single grant, persiste
       () => r1.register({ redirect_uris: [CLAUDE_REDIRECT_URI], grant_types: ["refresh_token"] }),
       /authorization_code/,
     );
-    assert.throws(
-      () => r1.register({ redirect_uris: [CLAUDE_REDIRECT_URI], token_endpoint_auth_method: "client_secret_post" }),
-      /none/,
-    );
+    // Claude-shaped confidential registration succeeds: SDK generates the
+    // secret, the registry stores and returns it verbatim.
+    const confidential = r1.register({
+      client_id: "confidential-test-id",
+      client_id_issued_at: 1798238785,
+      redirect_uris: [CLAUDE_REDIRECT_URI],
+      token_endpoint_auth_method: "client_secret_post",
+      client_secret: "generated-secret-value",
+      client_secret_expires_at: 0,
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      client_name: "Claude",
+      application_type: "web",
+    } as Parameters<DynamicClientRegistry["register"]>[0]);
+    assert.equal(confidential.client_id, "confidential-test-id", "SDK-generated client_id must be honored");
+    assert.equal(confidential.client_secret, "generated-secret-value");
+    assert.equal(confidential.client_secret_expires_at, 0, "secret must not expire");
+    assert.deepEqual(confidential.grant_types, ["authorization_code", "refresh_token"]);
+    assert.deepEqual(confidential.grant_types.includes("authorization_code") ? [] : [1], []);
+    const confidentialBack = r1.getClient("confidential-test-id");
+    assert.equal(confidentialBack?.client_secret, "generated-secret-value", "secret must survive persistence");
     assert.throws(() => r1.register({ redirect_uris: ["not a url"] }), /valid URL/);
   } finally {
     await rm(dir, { recursive: true, force: true });
