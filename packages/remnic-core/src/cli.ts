@@ -9413,8 +9413,8 @@ export function parseDuration(duration: string): number {
       `Invalid --recent '${duration}'. Expected a duration like "12h", "30m" or "2h30m".`,
     );
   }
-  const hours = match[1] === undefined ? 0 : Number.parseFloat(match[1]);
-  const minutes = match[2] === undefined ? 0 : Number.parseFloat(match[2]);
+  const hours = match[1] === undefined ? 0 : Number(match[1]);
+  const minutes = match[2] === undefined ? 0 : Number(match[2]);
   const total = hours + minutes / 60;
   if (!Number.isFinite(total)) {
     throw new Error(`Invalid --recent '${duration}'. Expected a finite duration.`);
