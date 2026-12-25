@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
@@ -8,7 +8,7 @@ import {
   listFilesRecursive,
   sha256Bytes,
   toPosixRelPath,
-  writeJsonFile,
+  existingFileMode,
 } from "./fs-utils.js";
 import {
   CAPSULE_ID_PATTERN,
@@ -262,17 +262,19 @@ export async function exportCapsule(
   // The sidecar manifest allows cheap inspection without decompressing the
   // archive. It is staged before the archive is replaced and only renamed
   // after, so a refused export or a failed write leaves an earlier capsule of
-  // the same name and its manifest untouched.
+  // the same name and its manifest untouched. Replaced files keep their
+  // permissions. Only a stop between the two renames can leave the new archive
+  // beside the old manifest (#4172).
   const encPath = encryptionMemoryDir === undefined ? null : `${archivePath}.enc`;
   const stagedManifestPath = `${manifestPath}.${randomUUID()}.tmp`;
   try {
-    await writeJsonFile(stagedManifestPath, manifest);
+    await writeFile(stagedManifestPath, `${JSON.stringify(manifest, null, 2)}\n`, {
+      mode: await existingFileMode(manifestPath),
+    });
     if (encPath !== null && encryptionMemoryDir !== undefined) {
       await writeEncryptedCapsule(gz, encPath, encryptionMemoryDir);
     } else {
-      // Keep the permissions of an archive that this export replaces.
-      const mode = (await stat(archivePath).catch(() => undefined))?.mode;
-      await writeFileAtomically(archivePath, gz, undefined, mode === undefined ? undefined : mode & 0o777);
+      await writeFileAtomically(archivePath, gz, undefined, await existingFileMode(archivePath));
     }
     await rename(stagedManifestPath, manifestPath);
   } catch (error) {

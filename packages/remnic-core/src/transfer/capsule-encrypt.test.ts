@@ -22,7 +22,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import fsPromises, { rm, writeFile, readFile, mkdir, stat, readdir } from "node:fs/promises";
+import fsPromises, { chmod, rm, writeFile, readFile, mkdir, stat, readdir } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
@@ -349,6 +349,26 @@ test("an export whose archive write fails keeps the earlier archive and manifest
       assert.deepEqual(await readFile(earlier.archivePath), archive);
       assert.deepEqual(await readFile(earlier.manifestPath), manifest);
       assert.deepEqual(await readdir(outDir), names);
+    }
+  } finally {
+    keyring.lockAll();
+    await rm(srcDir, { recursive: true, force: true });
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+test("an export that replaces private files keeps them private", { skip: process.platform === "win32" }, async () => {
+  const srcDir = await makeTempDir();
+  const outDir = await makeTempDir();
+  try {
+    await makeMemoryDir(srcDir);
+    await initAndUnlockStore(srcDir);
+    for (const encrypt of [true, false]) {
+      const options = { name: `private-${encrypt}`, root: srcDir, outDir, pluginVersion: "0.0.0-test", encrypt, memoryDir: srcDir };
+      const { archivePath, manifestPath } = await exportCapsule(options);
+      for (const file of [archivePath, manifestPath]) await chmod(file, 0o600);
+      await exportCapsule(options);
+      for (const file of [archivePath, manifestPath]) assert.equal((await stat(file)).mode & 0o777, 0o600, file);
     }
   } finally {
     keyring.lockAll();

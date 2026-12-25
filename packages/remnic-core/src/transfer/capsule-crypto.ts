@@ -57,6 +57,7 @@
 
 import { open as openFileHandle, readFile, writeFile } from "node:fs/promises";
 import { writeFileAtomically } from "../maintenance/atomic-file.js";
+import { existingFileMode } from "./fs-utils.js";
 import path from "node:path";
 
 import { open, seal } from "../secure-store/cipher.js";
@@ -251,7 +252,7 @@ export async function writeEncryptedCapsule(plaintext: Buffer, encPath: string, 
   const output = Buffer.concat([MAGIC, versionBuf, kdfLenBuf, kdfJsonBuf, envelope]);
 
   // A failed write must not damage an earlier archive at this path.
-  await writeFileAtomically(encPath, output);
+  await writeFileAtomically(encPath, output, undefined, await existingFileMode(encPath));
 }
 
 /**

@@ -328,6 +328,11 @@ openclaw engram backup-restore \
 - Encrypted backups from earlier versions damaged every file that was not UTF-8
   text. They restore too. If the command finds files that are possibly damaged,
   it lists them and exits with code 1. Make a new backup after you upgrade.
+- A restore stops, and writes nothing, when the archive has a file name that it
+  cannot create safely. An archive from an earlier version can hold such a name,
+  for example one with a backslash. An archive with two names that differ only in
+  case does not restore on a file system that ignores case. Test a restore on the
+  system where you would need it.
 
 ---
 
