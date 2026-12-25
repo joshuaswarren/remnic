@@ -17,31 +17,13 @@ export interface ProfileMutationPorts {
 
 export type ProfileCommitOutcome = "committed" | "conflict";
 
+/** Keeps the letters of every script: without them, all bullets written in Russian or Japanese compare equal. */
 function normalizeForDedup(s: string): string {
   return s
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-/**
- * Check if a new bullet is a fuzzy duplicate of any existing bullet.
- * Returns true if the new bullet should be skipped.
- */
-function isFuzzyDuplicate(newNorm: string, existingNorms: string[]): boolean {
-  for (const existing of existingNorms) {
-    // Exact normalized match
-    if (newNorm === existing) return true;
-
-    // Containment check: shorter must be >60% length of longer
-    const shorter = newNorm.length <= existing.length ? newNorm : existing;
-    const longer = newNorm.length > existing.length ? newNorm : existing;
-    if (shorter.length > 20 && shorter.length / longer.length > 0.6 && longer.includes(shorter)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 async function appendToProfileUnlocked(ports: ProfileMutationPorts, updates: string[]): Promise<void> {
@@ -50,13 +32,12 @@ async function appendToProfileUnlocked(ports: ProfileMutationPorts, updates: str
   if (updates.length === 0) return;
   const existing = await ports.readProfile();
 
-  const existingNorms = (existing ? existing.split("\n") : [])
-    .filter((l) => l.startsWith("- "))
-    .map((l) => normalizeForDedup(l.slice(2).trim()));
-  const newBullets = updates.filter((u) => {
-    const norm = normalizeForDedup(u);
-    return !isFuzzyDuplicate(norm, existingNorms);
-  });
+  const existingNorms = new Set(
+    (existing ? existing.split("\n") : []).filter((l) => l.startsWith("- ")).map((l) => normalizeForDedup(l.slice(2))),
+  );
+  // Only the same text is a duplicate: "No longer prefers X" contains "prefers X" and must be saved. Consolidation
+  // merges near-duplicates later.
+  const newBullets = updates.filter((u) => !existingNorms.has(normalizeForDedup(u)));
   if (newBullets.length === 0) return;
 
   await ports.writeProfile(

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """One large request must not hold a pool back from everyone else (no external network)."""
+import base64
 import importlib.util
 import json
 import os
+import struct
 import tempfile
 import threading
 import time
@@ -20,8 +22,16 @@ def load_proxy_module():
     return mod
 
 
+# What llama.cpp's server sent, with status 500, for an input over its physical batch size.
+TOO_LARGE = {"error": {"code": 500, "type": "server_error", "message": (
+    "input (2068 tokens) is too large to process. increase the physical batch size (current batch size: 2048)")}}
+
+
 class _Upstream(BaseHTTPRequestHandler):
-    """Answers at once, or never (until the test ends) when `hangs(payload)` is true."""
+    """Answers at once, or never (until the test ends) when `hangs(payload)` is true.
+
+    Refuses with a 500 and `refusal` when `refuses(payload)` is true.
+    """
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -29,17 +39,27 @@ class _Upstream(BaseHTTPRequestHandler):
         if self.server.hangs(payload):
             self.server.released.wait(30)
             return
-        if "input" in payload:
+        refused = self.server.refuses(payload)
+        if refused:
+            out = self.server.refusal
+        elif "input" in payload:
             # Each vector holds its own text's length, so a mixed-up order shows.
+            rows = []
+            for index, item in enumerate(payload["input"]):
+                width = self.server.embedding_width(item)
+                vector = [float(len(item))] * width
+                if payload.get("encoding_format") == "base64":
+                    vector = base64.b64encode(struct.pack(f"<{width}f", *vector)).decode()
+                rows.append({"index": index, "embedding": vector})
             out = {
                 "model": payload["model"],
-                "data": [{"index": i, "embedding": [float(len(item))] * 4} for i, item in enumerate(payload["input"])],
+                "data": rows,
                 "usage": {"prompt_tokens": len(payload["input"]), "total_tokens": len(payload["input"])},
             }
         else:
             out = {"choices": [{"message": {"content": "ok"}}]}
         data = json.dumps(out).encode()
-        self.send_response(self.server.status)
+        self.send_response(500 if refused else self.server.status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -72,7 +92,9 @@ class RequestSizeCase(unittest.TestCase):
     def upstream(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
         server.hits, server.status, server.released = [], 200, self.released
-        server.hangs = lambda _payload: False
+        server.hangs = server.refuses = lambda _payload: False
+        server.refusal = TOO_LARGE
+        server.embedding_width = lambda _item: 4
         server.url = self.serve(server)
         return server
 
@@ -129,6 +151,34 @@ class EmbedSizeTest(RequestSizeCase):
         self.assertEqual(self.embed(["x"])[0], 503)
         self.assertEqual(self.members_down(), {self.a.url, self.b.url})
 
+    def test_an_input_too_large_for_every_member_leaves_the_pool_up(self):
+        self.pool()
+        self.a.refuses = self.b.refuses = lambda payload: len(payload["input"][0]) > 5
+        self.assertEqual(self.embed(["x" * 6]), (413, {"error": "the input is too large for every embed member"}))
+        self.assertEqual((len(self.a.hits), len(self.b.hits)), (1, 1))  # tried once on each, not again
+        self.assertEqual(self.members_down(), set())
+        self.assertEqual(self.embed(["x"])[0], 200)
+
+    def test_an_input_too_large_for_one_member_is_answered_by_another(self):
+        self.pool(members=[{"url": self.a.url, "weight": 10**9}, {"url": self.b.url}])
+        self.a.refuses = lambda _payload: True
+        self.assertEqual(self.embed(["x"])[0], 200)
+        self.assertEqual((len(self.a.hits), len(self.b.hits)), (1, 1))
+        self.assertEqual(self.members_down(), set())
+
+    def test_an_input_too_large_for_one_member_and_too_slow_for_the_rest_leaves_the_pool_up(self):
+        for first, second in ((self.a, self.b), (self.b, self.a)):  # whichever answer comes first
+            self.pool(members=[{"url": first.url, "weight": 10**9}, {"url": second.url}])
+            self.a.refuses = self.b.hangs = lambda _payload: True
+            self.assertEqual(self.embed(["x"])[0], 504)
+            self.assertEqual(self.members_down(), set())
+
+    def test_any_other_500_still_marks_the_member_down(self):
+        self.pool(members=[{"url": self.a.url, "weight": 10**9}, {"url": self.b.url}])
+        self.a.refuses, self.a.refusal = lambda _payload: True, {"error": {"code": 500, "message": "out of memory"}}
+        self.assertEqual(self.embed(["x"])[0], 200)
+        self.assertEqual(self.members_down(), {self.a.url})
+
     def test_an_attempt_cut_short_by_the_calls_own_deadline_marks_nobody_down(self):
         self.mod.EMBED_DEADLINE_S = 0.5
         self.pool()
@@ -145,6 +195,18 @@ class EmbedSizeTest(RequestSizeCase):
         self.assertEqual([row["index"] for row in body["data"]], [0, 1, 2, 3, 4])
         self.assertEqual([row["embedding"][0] for row in body["data"]], [12.0, 15.0, 9.0, 90.0, 3.0])
         self.assertEqual(body["usage"], {"prompt_tokens": 5, "total_tokens": 5})
+
+    def test_a_split_batch_without_fixed_dimensions_rejects_different_widths(self):
+        self.pool(dimensions=None, max_batch_tokens=1, members=[{"url": self.a.url}])
+        self.a.embedding_width = lambda item: 4 if item == "one" else 3
+        for encoding in ("float", "base64"):
+            with self.subTest(encoding=encoding):
+                payload = {"model": "e", "input": ["one", "two"], "encoding_format": encoding}
+                status, body = self.call("/v1/embeddings", payload)
+                self.assertEqual(status, 502)
+                self.assertNotIn("data", body)
+                self.assertEqual(self.members_down(), set())
+                self.assertEqual(self.call("/v1/embeddings", {**payload, "input": ["one", "one"]})[0], 200)
 
     def test_a_batch_at_the_limit_or_without_one_stays_whole(self):
         texts = ["a" * 15, "b" * 15]

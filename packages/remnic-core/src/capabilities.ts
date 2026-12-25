@@ -598,21 +598,18 @@ export function resolveIdentityContinuityCapabilities(
 export interface LocalLlmCapabilitySet {
   /** `localLlmEnabled` — local (on-device) LLM master switch. */
   readonly localLlm: boolean;
+  /** `localLlmExtractionLaneEnabled` — dedicated lane for the extraction operation. */
+  readonly extractionLane: boolean;
 }
 
-/**
- * Config projection consumed by {@link resolveLocalLlmCapabilities}.
- */
-export type LocalLlmConfigProjection = Pick<PluginConfig, "localLlmEnabled">;
+/** Config projection consumed by {@link resolveLocalLlmCapabilities}. */
+export type LocalLlmConfigProjection = Pick<PluginConfig, "localLlmEnabled" | "localLlmExtractionLaneEnabled">;
 
-/**
- * Resolve the {@link LocalLlmCapabilitySet} from parsed config.
- */
-export function resolveLocalLlmCapabilities(
-  config: LocalLlmConfigProjection,
-): LocalLlmCapabilitySet {
+/** Resolve the {@link LocalLlmCapabilitySet} from parsed config. */
+export function resolveLocalLlmCapabilities(config: LocalLlmConfigProjection): LocalLlmCapabilitySet {
   return Object.freeze({
     localLlm: config.localLlmEnabled,
+    extractionLane: config.localLlmExtractionLaneEnabled === true,
   });
 }
 

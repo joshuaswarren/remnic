@@ -27,6 +27,9 @@ BROKEN_FILES = {
     "not-json": ("{oops", "not valid JSON"),
     "not-an-object": ('["http://upstream-secret"]', "must hold a JSON object"),
     "disabled": ('{"enabled": false, "base": "http://upstream-secret"}', "is not enabled"),
+    "unset-switch": ('{"base": "http://upstream-secret"}', "is not enabled"),
+    "quoted-disabled": ('{"enabled": "false", "base": "http://upstream-secret"}', "enabled must be a boolean"),
+    "numeric-enabled": ('{"enabled": 1, "base": "http://upstream-secret"}', "enabled must be a boolean"),
     "no-members": ('{"enabled": true, "key": "secret-key"}', "lists no base, targets or members"),
     "nested-too-deep": ("[" * 100_000 + "]" * 100_000, ("not valid JSON", "must hold a JSON object")),
 }
@@ -92,11 +95,13 @@ class PoolProblemsTest(unittest.TestCase):
             want = (expected,) if isinstance(expected, str) else expected
             with self.subTest(name):
                 self.mod.EMBED_POOL_FILE = self._write(name, content)
-                error = self._embed_error()
                 health = self._health()
-                self.assertTrue(any(e in error for e in want), (name, error))
-                self.assertTrue(any(e in health["pool_problems"]["embed_pool"] for e in want), (name, health))
+                problem = health["pool_problems"]["embed_pool"]
+                self.assertIsNotNone(problem)
+                self.assertTrue(any(e in problem for e in want), (name, health))
                 self.assertIsNone(health["embed_pool"])
+                error = self._embed_error()
+                self.assertTrue(any(e in error for e in want), (name, error))
                 for text in (error, json.dumps(health)):
                     self.assertNotIn("secret", text)
                     self.assertNotIn(self.tmp.name, text)

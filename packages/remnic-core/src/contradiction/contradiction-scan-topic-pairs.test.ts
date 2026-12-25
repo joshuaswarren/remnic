@@ -62,10 +62,11 @@ function everyPairReference(corpus: MemoryFile[], floor: number, maxPairs: numbe
   const ordered = [...corpus].sort((a, b) => a.frontmatter.id.localeCompare(b.frontmatter.id));
   const lowered = ordered.map((entry) => new Set(entry.frontmatter.tags.map((tag) => tag.toLowerCase())));
   const expected: string[] = [];
-  // Memories of one entity are paired first, whatever their tags.
-  const entities = [...new Set(ordered.flatMap((entry) => entry.frontmatter.entityRef ?? []))].sort();
+  // Memories of one entity are paired first, whatever their tags. The groups
+  // are trimmed refs, exactly what shareEntityRef() compares.
+  const entities = [...new Set(ordered.flatMap((entry) => entry.frontmatter.entityRef?.trim() ?? []))].sort();
   for (const entity of entities) {
-    const group = ordered.filter((entry) => entry.frontmatter.entityRef === entity);
+    const group = ordered.filter((entry) => entry.frontmatter.entityRef?.trim() === entity);
     for (let low = 0; low < group.length; low += 1) {
       for (let high = low + 1; high < group.length; high += 1) {
         if (expected.length < maxPairs) expected.push(`${group[low].frontmatter.id}|${group[high].frontmatter.id}`);
@@ -114,6 +115,29 @@ test("the tag-indexed scan queues the pairs the every-pair scan queued, under th
 test("a zero tag floor still pairs memories that share no tag", async () => {
   const corpus = [memory("a", ["alpha"]), memory("b", []), memory("c", ["gamma"])];
   assert.deepEqual(await scanPairs(corpus, 0, 10), ["a|b", "a|c", "b|c"]);
+});
+
+test("a padded entityRef pairs with the same ref written clean", async () => {
+  // Strategy 1 groups trimmed refs; shareEntityRef() compares trimmed refs.
+  // Before the groups were keyed on the raw string, so these two fell between
+  // the strategies: no shared entity group, and strategy 2 skipped them as
+  // same-entity. The pair was never scanned.
+  const corpus = [
+    memory("a", [], "Alice"),
+    memory("b", [], "Alice  "),
+    memory("c", [], "Bob"),
+  ];
+  assert.deepEqual(await scanPairs(corpus, 0.5, 10), ["a|b"]);
+});
+
+test("a whitespace-only entityRef is no ref", async () => {
+  // shareEntityRef() treats a ref that trims to empty as absent, so the scan
+  // must not group by it: the pair can only come from shared tags.
+  const corpus = [memory("a", ["only"], "   "), memory("b", ["only"], "\t")];
+  assert.deepEqual(await scanPairs(corpus, 1, 10), ["a|b"]);
+  // with no tags and no entity group the pair is only reachable at a zero floor,
+  // where every pair passes anyway
+  assert.deepEqual(await scanPairs([memory("a", [], "  "), memory("b", [], "\t\n")], 1, 10), []);
 });
 
 function unscopedPair(index: number): Omit<ContradictionPair, "pairId"> & { memoryIds: [string, string] } {

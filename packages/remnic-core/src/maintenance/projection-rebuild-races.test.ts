@@ -1,7 +1,6 @@
 /**
  * What happens to the memory projection when other work overlaps a rebuild:
- * storage writes in this and in a second process, another rebuild, a failed
- * swap, and a process that dies in the middle of one (#4026).
+ * storage writes in this and in a second process, and another rebuild (#4026).
  *
  * No test depends on timing. A rebuild is held at a fixed point after it has
  * read every memory, the overlapping work runs to its end, and the rebuild
@@ -10,17 +9,18 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
-import fs, { existsSync, statSync } from "node:fs";
 import fsp, { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { rewriteProjectedMemoryEntityReference } from "../memory-projection-mutations.js";
 import { getMemoryProjectionPath, markProjectedMemoryPathInvalid } from "../memory-projection-store.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { StorageManager } from "../storage.js";
+import { projectionPublishTiming } from "./projection-publish.js";
 import { rebuildMemoryProjection, type RebuildMemoryProjectionResult } from "./rebuild-memory-projection.js";
 
 const PACKAGE_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -249,55 +249,82 @@ test("a rebuild keeps changes that an older rebuild had already copied over", as
   });
 });
 
-test("a swap that fails at the rename leaves the live projection ready for use", async (t) => {
+test("a change that commits while the publish waits for the lock is kept", async (t) => {
   await withStore(["fact-a"], async (memoryDir, dbPath) => {
-    await writeFact(memoryDir, "fact-b");
-    const { renameSync } = fs;
-    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-      if (to === dbPath) throw Object.assign(new Error("injected I/O error"), { code: "EIO" });
-      renameSync(from, to);
-    });
-    syncBuiltinESMExports();
-    t.after(() => {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-    });
+    const hold = rebuildHolder(t, dbPath);
+    const rebuild = await hold();
+    const writer = openBetterSqlite3(dbPath, { fileMustExist: true });
+    try {
+      writer.exec("BEGIN IMMEDIATE");
+      writer.prepare("UPDATE memory_current SET path_rel = ? WHERE memory_id = 'fact-a'").run(COLD("fact-a"));
+      const finished = rebuild.finish();
+      // Long enough for a try that finds the file locked. The result is the same without one.
+      await sleep(projectionPublishTiming.retryMs * 3);
+      writer.exec("COMMIT");
+      await finished;
+    } finally {
+      writer.close();
+    }
 
-    await assert.rejects(rebuildMemoryProjection({ memoryDir, dryRun: false }), { code: "EIO" });
-
-    assert.deepEqual([...rowsOf(dbPath).keys()], ["fact-a"]);
-    assert.equal(statSync(dbPath).nlink, 1, "no backup shares the file that stays in use");
-    assert.deepEqual(await stagedFiles(dbPath), []);
-
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-    await rebuildMemoryProjection({ memoryDir, dryRun: false });
-    assert.deepEqual([...rowsOf(dbPath).keys()].sort(), ["fact-a", "fact-b"]);
+    assert.equal(rowsOf(dbPath).get("fact-a")?.path, COLD("fact-a"));
   });
 });
 
-test("after a process died right before the rename, writes land and the next rebuild finishes the job", async () => {
+test("a projection from an older version notes its changes from the start of its first rebuild", async (t) => {
   await withStore(["fact-a"], async (memoryDir, dbPath) => {
-    await writeFact(memoryDir, "fact-b");
-    const doomed = startSecondProcess(memoryDir, `
-      import fs from "node:fs";
-      import { syncBuiltinESMExports } from "node:module";
-      fs.renameSync = () => process.kill(process.pid, "SIGKILL");
-      syncBuiltinESMExports();
-      const { rebuildMemoryProjection } = await import("./src/maintenance/rebuild-memory-projection.ts");
-      await rebuildMemoryProjection({ memoryDir, dryRun: false });
+    const db = openBetterSqlite3(dbPath, { fileMustExist: true });
+    db.exec(`
+      DROP TRIGGER memory_current_path_noted;
+      DROP TRIGGER memory_current_entity_noted;
+      DROP TABLE row_changes;
+      DELETE FROM meta WHERE key = 'buildId';
     `);
-    const [, signal] = await once(doomed, "exit");
-    assert.equal(signal, "SIGKILL");
+    db.close();
+    const hold = rebuildHolder(t, dbPath);
+    const rebuild = await hold();
+    markProjectedMemoryPathInvalid(memoryDir, "fact-a");
 
-    // The restarted daemon goes on with the old projection.
-    await writeFact(memoryDir, "fact-a", "person-new");
-    await rewriteProjectedMemoryEntityReference(memoryDir, "fact-a", "person-old", "person-new");
-    assert.deepEqual([...rowsOf(dbPath)].map(([id, row]) => [id, row.entity]), [["fact-a", "person-new"]]);
+    await rebuild.finish();
+
+    assert.equal(rowsOf(dbPath).get("fact-a")?.valid, 0);
+  });
+});
+
+test("changes in a live file with another page size are kept", async (t) => {
+  await withStore(["fact-a"], async (memoryDir, dbPath) => {
+    const db = openBetterSqlite3(dbPath, { fileMustExist: true });
+    db.pragma("journal_mode = DELETE");
+    db.pragma("page_size = 8192");
+    db.exec("VACUUM");
+    assert.equal(db.pragma("page_size", { simple: true }), 8192);
+    db.close();
+    const hold = rebuildHolder(t, dbPath);
+    const rebuild = await hold();
+    markProjectedMemoryPathInvalid(memoryDir, "fact-a");
+
+    await rebuild.finish();
+
+    const after = openBetterSqlite3(dbPath, { readonly: true, fileMustExist: true });
+    try {
+      assert.equal(after.pragma("page_size", { simple: true }), 4096, "the rebuilt file is in place");
+      assert.equal(after.prepare("SELECT path_valid FROM memory_current WHERE memory_id = 'fact-a'").pluck().get(), 0);
+    } finally {
+      after.close();
+    }
+  });
+});
+
+test("notes that cannot be read do not stop the rebuild that repairs them", async () => {
+  await withStore(["fact-a"], async (memoryDir, dbPath) => {
+    const db = openBetterSqlite3(dbPath, { fileMustExist: true });
+    db.exec("DROP TABLE row_changes; CREATE TABLE row_changes (broken TEXT)");
+    db.close();
+    await writeFact(memoryDir, "fact-b");
 
     await rebuildMemoryProjection({ memoryDir, dryRun: false });
-    // Before any read: a read-only connection leaves side files of its own.
-    for (const suffix of ["-wal", "-shm", "-journal"]) assert.equal(existsSync(`${dbPath}${suffix}`), false, suffix);
+
     assert.deepEqual([...rowsOf(dbPath).keys()].sort(), ["fact-a", "fact-b"]);
+    markProjectedMemoryPathInvalid(memoryDir, "fact-a");
+    assert.equal(rowsOf(dbPath).get("fact-a")?.valid, 0, "the rebuilt file notes changes again");
   });
 });

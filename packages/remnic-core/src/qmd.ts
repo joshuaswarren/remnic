@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { abortError, isAbortError, isDeadlineAbort, throwIfAborted } from "./abort-error.js";
+import { abortError, isAbortError, isDeadlineAbort, raceAbort, raceTimeout, stopWaitingOnAbort, throwIfAborted } from "./abort-error.js";
 import { log } from "./logger.js";
 import { clearQmdResultCaches, getCachedQmdSearch, setCachedQmdSearch } from "./memory-cache.js";
 import { QmdDaemonSession } from "./qmd-daemon-session.js";
@@ -1055,11 +1055,14 @@ export class QmdClient
   }
 
   async probe(execution?: SearchExecutionOptions): Promise<boolean> {
-    if (execution?.signal?.aborted) return false;
-    const cliOk = await this.probeCli({ signal: execution?.signal });
-    if (execution?.signal?.aborted) return false;
+    const signal = execution?.signal;
+    if (signal?.aborted) return false;
+    const cliOk = await this.probeCli({ signal });
+    if (signal?.aborted) return false;
     if (this.daemonEnabled) {
-      await this.probeDaemon();
+      // Only stop waiting. Other callers still need the shared daemon to warm up.
+      const probed = await stopWaitingOnAbort(this.probeDaemon(), signal, "QMD daemon probe aborted");
+      if (!probed && signal?.aborted) return false;
     }
     return cliOk || this.daemonAvailable;
   }
@@ -1100,15 +1103,9 @@ export class QmdClient
       // Race start() against a short window: fail fast if still loading; the
       // underlying promise continues so the process is NOT killed.
       const PROBE_QUICK_TIMEOUT_MS = 3_000;
-      const ok = await Promise.race([
-        this.daemonSession.start(),
-        new Promise<false>((resolve) => setTimeout(() => resolve(false), PROBE_QUICK_TIMEOUT_MS)),
-      ]);
+      const ok = await raceTimeout(this.daemonSession.start(), PROBE_QUICK_TIMEOUT_MS, false);
       if (!ok) {
-        const loading = this.daemonSession.isLoading();
-        log.debug(
-          `QMD daemon: stdio session not ready within ${PROBE_QUICK_TIMEOUT_MS}ms probe window${loading ? " (still loading)" : ""}`
-        );
+        log.debug(`QMD daemon: stdio session not ready within ${PROBE_QUICK_TIMEOUT_MS}ms probe window${this.daemonSession.isLoading() ? " (still loading)" : ""}`);
         this.daemonAvailable = false;
         return false;
       }
@@ -1420,7 +1417,8 @@ export class QmdClient
   }
 
   /** Re-probe daemon if it was down and recheck interval has elapsed. */
-  private async maybeProbeDaemon(): Promise<void> {
+  private async maybeProbeDaemon(signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal, "QMD daemon probe aborted");
     if (!this.daemonEnabled) return;
     // If daemon is marked healthy and session is active, nothing to do.
     if (this.daemonAvailable && this.daemonSession?.isActive()) return;
@@ -1430,7 +1428,7 @@ export class QmdClient
       if (elapsed < this.daemonRecheckIntervalMs) return;
     }
     this.daemonAvailable = false;
-    await this.probeDaemon();
+    await raceAbort(this.probeDaemon(), signal, "QMD daemon probe aborted");
   }
 
   isAvailable(): boolean {
@@ -1829,7 +1827,7 @@ export class QmdClient
   ): Promise<QmdSearchResult[]> {
     const trimmed = query.trim();
     if (!trimmed) return [];
-    await this.maybeProbeDaemon();
+    await this.maybeProbeDaemon(execution?.signal);
     if (!this.isAvailable()) {
       this.notifyDegradation(execution?.onDegradation, "backend_unavailable");
       return [];
@@ -1932,7 +1930,7 @@ export class QmdClient
   ): Promise<QmdSearchResult[]> {
     const trimmed = query.trim();
     if (!trimmed) return [];
-    await this.maybeProbeDaemon();
+    await this.maybeProbeDaemon(execution?.signal);
     if (!this.isAvailable()) {
       this.notifyDegradation(execution?.onDegradation, "backend_unavailable");
       return [];
@@ -1987,7 +1985,7 @@ export class QmdClient
   ): Promise<QmdSearchResult[]> {
     const trimmed = query.trim();
     if (!trimmed) return [];
-    await this.maybeProbeDaemon();
+    await this.maybeProbeDaemon(execution?.signal);
     if (!this.isAvailable()) {
       this.notifyDegradation(execution?.onDegradation, "backend_unavailable");
       return [];
@@ -2037,7 +2035,7 @@ export class QmdClient
   ): Promise<QmdSearchResult[]> {
     const trimmed = query.trim();
     if (!trimmed) return [];
-    await this.maybeProbeDaemon();
+    await this.maybeProbeDaemon(execution?.signal);
     if (!this.isAvailable()) {
       this.notifyDegradation(execution?.onDegradation, "backend_unavailable");
       return [];

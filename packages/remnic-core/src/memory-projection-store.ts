@@ -14,9 +14,9 @@ import type {
   MemoryStatus,
 } from "./types.js";
 import { log } from "./logger.js";
+import { PROJECTION_ROW_CHANGES_SQL } from "./memory-projection-row-changes.js";
 import { applyProjectionRowUpdate } from "./memory-projection-row-updates.js";
 import { ensureMemoryCurrentCategoryStatusIndex } from "./memory-projection-indexes.js";
-import { PROJECTION_ROW_CHANGES_SQL } from "./memory-projection-row-changes.js";
 import {
   displayErrorDetail,
   isLikelyBetterSqlite3NativeBindingError,
@@ -170,10 +170,6 @@ export function memoryCurrentSelectExpressions(db: BetterSqlite3Database): {
 }
 
 export function initializeMemoryProjectionDb(db: BetterSqlite3Database): void {
-  // WAL mode persists in the database header, so the first initialized writer
-  // promotes the file: readers then see a snapshot instead of waiting out a
-  // writer's commit on the daemon's main thread.
-  db.pragma("journal_mode = WAL");
   db.exec(`
     CREATE TABLE IF NOT EXISTS meta (
       key TEXT PRIMARY KEY,
@@ -382,11 +378,28 @@ export function openProjectionReadonly(memoryDir: string): BetterSqlite3Database
   // full-corpus scans on every memory list.
   if (!fs.existsSync(dbPath)) return null;
   try {
-    return projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
+    const db = projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
+    // One transaction for the whole read, so that a rebuild published in between cannot mix into it.
+    // This takes no lock yet. Closing the connection ends it.
+    db.exec("BEGIN");
+    return db;
   } catch (error) {
     logProjectionOpenFailure(memoryDir, error);
     return null;
   }
+}
+
+/**
+ * Let writers in while a long read pauses. Outside WAL mode an open read makes
+ * every writer wait, so it ends here and starts again. True when it did: the
+ * rows after the pause can then be from a newer build. In WAL mode nobody
+ * waits for a reader, and the read goes on with the content it started with.
+ * Call it after the first statement, when the mode is known without a wait.
+ */
+export function releaseProjectionRead(db: BetterSqlite3Database): boolean {
+  if (db.pragma("journal_mode", { simple: true }) === "wal") return false;
+  db.exec("COMMIT; BEGIN");
+  return true;
 }
 
 export type ProjectionHealthState = "absent" | "openable" | "present-but-invalid" | "unopenable";
@@ -507,7 +520,6 @@ export function probeProjectionHealth(memoryDir: string): ProjectionHealthProbe 
     db?.close();
   }
 }
-
 export function markProjectedMemoryPathInvalid(memoryDir: string, memoryId: string): void {
   applyProjectionRowUpdate(getMemoryProjectionPath(memoryDir), memoryId, {
     sql: "UPDATE memory_current SET path_valid = 0 WHERE memory_id = ?",

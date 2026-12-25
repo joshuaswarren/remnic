@@ -1,7 +1,7 @@
 import path from "node:path";
 import { copyFile, mkdir, open, rename, rm, stat } from "node:fs/promises";
 
-export async function syncDirectory(dir: string): Promise<void> {
+async function syncDirectory(dir: string): Promise<void> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(dir, "r");
@@ -69,12 +69,6 @@ export async function writeFileAtomically(
   }
 }
 
-/**
- * Put a prepared file in place of another one.
- *
- * @deprecated Kept for callers outside this repository. Use `writeFileAtomically`. Not for a SQLite database:
- * this ignores its open connections and its journal files.
- */
 export async function commitPreparedFileAtomically(
   tempPath: string,
   outputPath: string,

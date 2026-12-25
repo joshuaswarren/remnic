@@ -4,8 +4,10 @@ import { assertPathInsideRoot } from "./utils/path-containment.js";
 import { getMemoryProjectionPath, initializeMemoryProjectionDb } from "./memory-projection-store.js";
 import { type BetterSqlite3Database, openBetterSqlite3 } from "./runtime/better-sqlite.js";
 
-const PROJECTION_WRITE_BUSY_TIMEOUT_MS = 100;
-const PROJECTION_WRITE_RETRY_COUNT = 4;
+/** The longest one try may hold the event loop while the database is locked. */
+const PROJECTION_WRITE_BUSY_TIMEOUT_MS = 20;
+/** Together about 5 s: a rebuild holds the write lock while it copies its pages in. */
+const PROJECTION_WRITE_RETRY_COUNT = 40;
 const PROJECTION_WRITE_RETRY_DELAY_MS = 100;
 
 function isSqliteBusyError(error: unknown): boolean {
@@ -101,9 +103,7 @@ async function rewriteProjectedEntityReferenceRows(
       return;
     } catch (error) {
       lastError = error;
-      // A rebuild replaced the file after this connection opened it. The next attempt opens the new one.
-      const fileReplaced = error instanceof Error && "code" in error && error.code === "SQLITE_READONLY_DBMOVED";
-      if ((!fileReplaced && !isSqliteBusyError(error)) || attempt === PROJECTION_WRITE_RETRY_COUNT - 1) {
+      if (!isSqliteBusyError(error) || attempt === PROJECTION_WRITE_RETRY_COUNT - 1) {
         throw error;
       }
       const { promise, resolve } = Promise.withResolvers<void>();

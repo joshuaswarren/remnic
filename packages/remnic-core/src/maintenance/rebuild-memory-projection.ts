@@ -1,5 +1,5 @@
 import path from "node:path";
-import { mkdir, rm, stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { StorageManager } from "../storage.js";
 import { log } from "../logger.js";
 import {
@@ -48,8 +48,10 @@ import {
   normalizeProjectionTags,
 } from "../memory-projection-format.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
+import { settleProjectionJournal } from "./projection-journal.js";
 import { noteProjectionRebuildStart } from "../memory-projection-row-changes.js";
-import { publishPreparedProjection, settleProjectionJournal } from "./projection-journal.js";
+import { backUpAndPublishProjection } from "./projection-publish.js";
+import { stampProjectionBuild } from "../memory-projection-stamp.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 
@@ -836,8 +838,8 @@ async function writeProjectionDb(
     `);
 
     // Chunked per-1000 transactions + yield: this staged file only becomes
-    // live at publishPreparedProjection, so consistency lives at the
-    // atomic install, not at one giant transaction (checks 133-135 stall).
+    // live at publishProjection, so consistency lives at that one
+    // transaction, not at a giant one here (checks 133-135 stall).
     const insertChunked = async <T>(rows: readonly T[], insert: (row: T) => void): Promise<void> => {
       for (let i = 0; i < rows.length; i += 1000) {
         if (i === projectionWriteFaultForTests.chunkIndex * 1000 && projectionWriteFaultForTests.chunkIndex >= 0) {
@@ -982,11 +984,8 @@ async function writeProjectionDb(
           governance.report,
         );
       }
+      stampProjectionBuild(db);
     })();
-
-    // The staged file is WAL-mode: fold the writes back into the main file so the
-    // rename publishes a single self-contained database.
-    db.pragma("wal_checkpoint(TRUNCATE)");
   } finally {
     db.close();
   }
@@ -1039,7 +1038,7 @@ export async function rebuildMemoryProjection(
 
   let backupPath: string | undefined;
   if (!dryRun) {
-    // Before the scoped reads below: readonly connections cannot settle a hot journal or WAL.
+    // Before the scoped reads below: they are readonly and cannot roll a hot journal back.
     await settleProjectionJournal(outputPath);
     let nextCurrentRows = snapshot.currentRows;
     let nextTimelineRows = snapshot.timelineRows;
@@ -1115,20 +1114,11 @@ export async function rebuildMemoryProjection(
         snapshot.sourceLifecycleLedgerEventCount,
         !hasScopedProjectionFilter(snapshot.scope),
       );
-    } catch (err) {
-      // A mid-write failure must not leave the staging db + SQLite sidecars.
-      await removeProjectionTemp(tempPath);
-      throw err;
-    }
-    try {
-      await throwIfProjectionRebuildAborted(options.signal);
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
-      backupPath = await publishPreparedProjection(
-        tempPath, outputPath, backupPath, () => throwIfProjectionRebuildAborted(options.signal), start,
-      );
-    } catch (err) {
-      if (options.signal?.aborted) await removeProjectionTemp(tempPath);
-      throw err;
+      backupPath = await backUpAndPublishProjection(tempPath, outputPath, backupPath, options.signal, start);
+    } finally {
+      // Also after a publish, which copies the staged file and does not move it. The first error is the one to report.
+      await removeProjectionTemp(tempPath).catch(() => undefined);
     }
     await pruneProjectionBackups(options.memoryDir, backupPath);
   }

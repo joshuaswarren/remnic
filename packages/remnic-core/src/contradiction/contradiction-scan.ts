@@ -239,7 +239,7 @@ interface PairGenResult {
   leftToUser: number;
 }
 
-async function generatePairs(
+export async function generatePairs(
   memories: MemoryFile[],
   getExistingPair: (pairId: string) => ContradictionPair | undefined,
   scanConfig: PluginConfig["contradictionScan"],
@@ -288,10 +288,12 @@ async function generatePairs(
   // milliseconds so a recall in the same process is answered meanwhile.
   const slice = new TimeSlice();
 
-  // Build index by entityRef for fast lookup
+  // Build index by entityRef for fast lookup. The keys are trimmed, exactly
+  // what shareEntityRef() compares: a memory whose ref carries padding groups
+  // with the same ref written clean, and a whitespace-only ref is no ref.
   const byEntity = new Map<string, MemoryFile[]>();
   for (const mem of orderedMemories) {
-    const entity = mem.frontmatter.entityRef;
+    const entity = mem.frontmatter.entityRef?.trim();
     if (entity) {
       const existing = byEntity.get(entity) ?? [];
       existing.push(mem);
@@ -381,12 +383,11 @@ async function generatePairs(
       if (!hasCapacity()) break;
       const id = mem.frontmatter.id!;
       try {
-        const hits = (await embeddingLookup(mem.content, 20)).sort((a, b) =>
-          b.score - a.score || a.id.localeCompare(b.id),
-        );
+        const hits = (await embeddingLookup(mem.content, 20))
+          .filter(({ score }) => Number.isFinite(score) && score >= scanConfig.similarityFloor)
+          .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
         for (const hit of hits) {
           if (!hasCapacity()) break embeddingPairs;
-          if (hit.score < scanConfig.similarityFloor) continue;
           if (hit.id === id) continue;
           const peer = memoryById.get(hit.id);
           if (!peer) continue;

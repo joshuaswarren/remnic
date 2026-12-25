@@ -311,6 +311,7 @@ import {
   type RecordMemoryOutcomeResult,
   recordMemoryOutcome,
 } from "./memory-worth-outcomes.js"; import { tryPromoteInstantRuleFromSignal } from "./correction/instant-rule-access.js";
+import { recallHoldoutLedgerFor, settleRecallHoldoutOutcome } from "./recall-holdout.js";
 import type { LcmMessagePartInput, MessagePartSourceFormat } from "./message-parts/index.js";
 import type { CategoryAliasCoercion, ObserveRequest, RecallRequest } from "./access-schema.js";
 import type { WatchdogRuleUpsertResult, WatchdogScanResult } from "./types-watchdog.js";
@@ -4920,8 +4921,13 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   async memoryOutcome(request: { memoryId: string; outcome: MemoryOutcomeKind; reason?: string; lesson?: string; namespace?: string; principal?: string; sessionKey?: string; timestamp?: string }): Promise<(RecordMemoryOutcomeResult & { promotedRuleId?: string }) | { ok: true; recorded: false; promotedRuleId: string }> {
     const memoryId = request.memoryId.trim();
     if (memoryId.includes("/") || memoryId.includes("\\")) throw new EngramAccessInputError("memoryId must not contain path separators");
-    const storage = await this.orchestrator.getStorage(this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal));
+    const namespace = this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal);
+    const storage = await this.orchestrator.getStorage(namespace);
     const promotedRuleId = request.outcome === "failure" ? await tryPromoteInstantRuleFromSignal({ correctionEnabled: resolveRecallAuxiliaryCapabilities(this.orchestrator.config).correction, text: request.lesson ?? request.reason, kind: "outcome", tag: "outcome-failure", origin: "task-outcome", sourceMemoryId: memoryId, sessionKey: request.sessionKey, resolveStorage: async () => storage }) : undefined;
+    // PAWL holdout (Workbook #363): the first outcome of a session that opted in on recall settles both arms and
+    // may demote a fact to `stale`. A session with no holdout record is untouched; a failure here never fails the outcome.
+    await settleRecallHoldoutOutcome({ ledger: recallHoldoutLedgerFor(this.orchestrator.config.memoryDir), sessionKey: request.sessionKey, outcome: request.outcome, namespace, storage })
+      .then((settled) => { if (settled.demoted.length > 0) log.info(`recall holdout demoted to stale: ${settled.demoted.join(", ")}`); }, (err) => log.debug(`recall holdout settle failed: ${err}`));
     if (!memoryId) return promotedRuleId ? { ok: true, recorded: false, promotedRuleId } : { ok: false, reason: "invalid_path", message: "memoryId is required unless a failure lesson is provided" };
     const base = await recordMemoryOutcome(storage, { memoryPath: `${memoryId}.md`, outcome: request.outcome, timestamp: request.timestamp });
     return promotedRuleId ? { ...base, promotedRuleId } : base;
