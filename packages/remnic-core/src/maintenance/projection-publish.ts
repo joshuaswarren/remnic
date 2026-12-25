@@ -10,7 +10,7 @@
  * its next transaction.
  */
 import { existsSync, lstatSync, statSync, truncateSync } from "node:fs";
-import { copyFile, mkdir, rm } from "node:fs/promises";
+import { copyFile, mkdir, rmdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
@@ -204,7 +204,13 @@ export async function backUpAndPublishProjection(
     return kept ? backupPath : undefined;
   } catch (err) {
     // The old projection is still in use, so a backup of it would only push out a real one.
-    if (!shared) await rm(stampFolder, { recursive: true, force: true });
+    // It is also another rebuild's possible backup folder, so nothing recursive goes:
+    // only this rebuild's own failed backup file, then the emptied dirs, dir by dir.
+    if (!shared) {
+      await rm(backupPath, { force: true });
+      await rmdir(path.dirname(backupPath)).catch(() => {});
+      await rmdir(stampFolder).catch(() => {});
+    }
     throw err;
   }
 }
