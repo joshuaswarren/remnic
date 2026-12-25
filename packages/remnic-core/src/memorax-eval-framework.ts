@@ -1,5 +1,6 @@
 import {
   groundedWriteToMemoryWriteInput,
+  neutralizeFences,
   parseGroundedWriteResponse,
 } from "./grounded-write-contract.js";
 
@@ -19,6 +20,7 @@ export function routeMemoraXDomain(domain: MemoraXDomain): MemoraXMode {
   }
 }
 
+/** Turns are fence-neutralized just as they are in the production writer prompt. */
 export interface MemoraXWriterInput {
   readonly currentTurn: string;
   readonly priorTurns: readonly string[];
@@ -256,8 +258,10 @@ async function evaluateWrite(
   judge: MemoraXJudge | undefined,
 ): Promise<MemoraXCaseResult> {
   const common = { caseId: task.id, wave: task.wave, domain: task.domain, expected: task.expected };
-  const raw = await writer.write({ currentTurn: task.currentTurn, priorTurns: [...(task.priorTurns ?? [])] });
-  const memory = serializeWrite(raw, task.currentTurn);
+  const currentTurn = neutralizeFences(task.currentTurn);
+  const priorTurns = (task.priorTurns ?? []).map(neutralizeFences);
+  const raw = await writer.write({ currentTurn, priorTurns });
+  const memory = serializeWrite(raw, currentTurn);
   if (memory.kind === "invalid") {
     return { ...common, write: "invalid", serializedTokens: null, qaScore: null, downstreamAbstained: null };
   }
