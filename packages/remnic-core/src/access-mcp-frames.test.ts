@@ -100,3 +100,14 @@ test("a blank line in the same read as a header block does not swallow the reque
   assert.deepEqual(reader.next(), { kind: "body", text: "{}", form: "header" });
   assert.equal(reader.next(), null);
 });
+
+test("a buffer of only blank bytes drains to empty instead of holding a phantom byte", () => {
+  const reader = new McpFrameReader();
+  reader.push(Buffer.from("\n\r\n  \n", "utf-8"));
+  assert.equal(reader.next(), null);
+  assert.equal(reader.hasUnread(), false);
+
+  // A real frame after the blank run must still parse from a clean buffer.
+  reader.push(frame('{"id":2}'));
+  assert.deepEqual(reader.next(), { kind: "body", text: '{"id":2}', form: "header" });
+});
