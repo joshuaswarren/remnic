@@ -8,8 +8,17 @@ function mem(id: string, created: string): MemoryFile {
   return {
     path: `${id}.md`,
     content: `memory ${id}`,
-    frontmatter: { id, created },
-  } as unknown as MemoryFile;
+    frontmatter: {
+      id,
+      created,
+      updated: created,
+      category: "fact",
+      source: "test",
+      confidence: 1,
+      confidenceTier: "explicit",
+      tags: [],
+    },
+  };
 }
 
 test("splitConsolidationWindows: recent and existing are disjoint", () => {
