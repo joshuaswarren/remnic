@@ -3,4 +3,4 @@
 Stability: stable
 ---
 
-Threading's gap check no longer trusts a malformed or epoch (`0`) timestamp: a message whose `created_at` fails to parse — or parses to the Unix epoch — previously sorted as oldest and silently defeated the within-gap merge, so a thread could split or attach out of order. Non-finite and non-positive timestamps now fall back instead of skewing the gap comparison.
+Threading's gap check now fails closed on an unparseable timestamp (`new Date(...).getTime()` → NaN starts a fresh thread instead of gluing an unrelated turn onto the current one) and compares `lastTurnTimestamp` against `null` explicitly, so a turn exactly at the epoch (`0`, falsy) can no longer silently disable gap detection for the next turn. A NaN timestamp also no longer seeds `lastTurnTimestamp`, which would have suppressed gap detection for the following turn.
