@@ -186,6 +186,18 @@ export const recallRequestSchema = z.object({
   stateView: z.boolean().optional(),
   /** Per-call QCQ framing opt-in (Workbooks #273): query before and after the recalled context. */
   qcq: z.boolean().optional(),
+  /**
+   * Per-call PAWL holdout opt-in (Workbook #363): the share of injectable
+   * `fact` memories withheld from this session, 0.10 to 0.15. Needs a
+   * `sessionKey`; see `recall-holdout.ts`.
+   */
+  holdoutRate: z.number().min(0.1).max(0.15).optional(),
+  /**
+   * Per-call watercooler opt-in (G27): also report patterns that recur in
+   * other projects the caller may already search. The recalled context and
+   * results are unchanged; see `watercooler-recall.ts`.
+   */
+  watercooler: z.boolean().optional(),
   /** QMD search options for this recall only (`query` tool path). */
   searchOptions: recallQmdSearchOptionsSchema.optional(),
   /**
