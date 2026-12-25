@@ -2432,6 +2432,9 @@ export function parseConfig(
       typeof cfg.conversationRecallTimeoutMs === "number" ? cfg.conversationRecallTimeoutMs : 800,
     evalHarnessEnabled: cfg.evalHarnessEnabled === true,
     evalShadowModeEnabled: cfg.evalShadowModeEnabled === true,
+    // WB #377 internal-coherence/boundary benchmark family: opt-in only, the
+    // registry (scripts/flag-graduation.json) gates graduation. Default-off.
+    internalCoherenceBenchEnabled: cfg.internalCoherenceBenchEnabled === true,
     benchmarkBaselineSnapshotsEnabled: cfg.benchmarkBaselineSnapshotsEnabled === true,
     benchmarkDeltaReporterEnabled: cfg.benchmarkDeltaReporterEnabled === true,
     benchmarkStoredBaselineEnabled: cfg.benchmarkStoredBaselineEnabled === true,
