@@ -591,15 +591,16 @@ test("traverse: node lookup is compiled once however many nodes a trace finds (i
     assert.equal(r.ok, true);
 
     nodeLookups = 0;
-    Database.prototype.prepare = function (
-      this: BetterSqlite3.Database,
-      sql: string,
-    ): BetterSqlite3.Statement {
+    // SAFETY: prepare is generic over bind parameters and result, which the
+    // non-generic counting wrapper cannot name; the assertion restores the
+    // documented signature the wrapper already honors — no narrowing.
+    const countingPrepare = function (this: BetterSqlite3.Database, sql: string) {
       if (sql.includes("JOIN files")) {
         nodeLookups += 1;
       }
       return originalPrepare.call(this, sql);
-    };
+    } as typeof originalPrepare;
+    Database.prototype.prepare = countingPrepare;
     try {
       const out = store.traverse({ start: "fan.root", maxDepth: 3 });
       assert.equal(out.ok, true);
