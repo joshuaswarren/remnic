@@ -336,8 +336,8 @@ const STRICT_MCP_SCHEMA_KEYS = new Map<SchemaName, readonly string[]>([
   ["daySummary", ["memories", "includeLocation", "sessionKey", "namespace", "timeZone", "cwd", "projectTag"]],
   ["memoryStore", MEMORY_WRITE_MCP_KEYS],
   ["suggestionSubmit", MEMORY_WRITE_MCP_KEYS],
-  ["capsuleExport", ["name", "namespace", "since", "includeKinds", "peerIds", "includeTranscripts", "encrypt", "cwd", "projectTag"]],
-  ["capsuleImport", ["archivePath", "namespace", "mode", "passphrase", "cwd", "projectTag"]],
+  ["capsuleExport", ["name", "namespace", "since", "includeKinds", "peerIds", "includeTranscripts", "encrypt", "sessionKey", "cwd", "projectTag"]],
+  ["capsuleImport", ["archivePath", "namespace", "mode", "passphrase", "sessionKey", "cwd", "projectTag"]],
   ["capsuleList", ["namespace", "sessionKey", "cwd", "projectTag"]],
 ]);
 // Tools whose envelope parses through the canonical zod wire schema (issue
