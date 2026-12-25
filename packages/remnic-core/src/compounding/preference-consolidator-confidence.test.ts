@@ -5,10 +5,12 @@ import { isPreferenceEvidence } from "./preference-consolidator.js";
 import type { MemoryFile } from "../types.js";
 
 // The fixture's frontmatter, parsed at its boundary: the gate under test
-// reads category/created/updated/confidence off this shape, and the refusal
-// probes need confidence to arrive as every kind of raw value the parser
-// could emit (NaN from a bad YAML float, absent from a missing field,
-// finite numbers below and above the floor).
+// reads category/created/updated/confidence off this shape, and the probes
+// need confidence as every kind of raw value the storage parser can deliver
+// (NaN from a stored `confidence: high`, undefined from a missing field,
+// finite numbers below and above the floor). Note Number.isFinite is what
+// separates NaN from a real number here - typeof NaN is "number", so the
+// NaN case genuinely reaches the gate as a number.
 function frontmatterWith(confidence: number | undefined): MemoryFile["frontmatter"] {
   // SAFETY: MemoryFrontmatter requires id/created/updated/source strings and
   // a numeric confidence; this fixture fills exactly the members
@@ -33,12 +35,16 @@ function memory(confidence: number | undefined): MemoryFile {
   };
 }
 
-test("a NaN-confidence preference is refused instead of passing the gate", () => {
-  assert.equal(isPreferenceEvidence(memory(Number.NaN)), false);
+test("a stored `confidence: high` arrives as NaN and takes the 0.8 default", () => {
+  // storage.ts derives confidence as parseFloat(fm.confidence ?? "0.8"):
+  // the stored form "high" parses to NaN, and per that file's rule a
+  // non-finite confidence behaves as an absent one (0.8), so the memory
+  // stays in recall at the default instead of being dropped.
+  assert.equal(isPreferenceEvidence(memory(Number.NaN)), true);
 });
 
-test("a missing confidence is still refused (existing contract)", () => {
-  assert.equal(isPreferenceEvidence(memory(undefined)), false);
+test("a missing confidence defaults to 0.8 and passes the gate", () => {
+  assert.equal(isPreferenceEvidence(memory(undefined)), true);
 });
 
 test("a finite confidence below the floor is refused", () => {
