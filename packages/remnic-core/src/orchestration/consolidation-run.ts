@@ -160,6 +160,30 @@ function sameMemorySnapshot(a: MemoryFile, b: MemoryFile): boolean {
   );
 }
 
+/**
+ * Split the corpus into the consolidation prompt's two windows. `recent` is
+ * the newest `recentCount` memories — the "new" side of the prompt.
+ * `existing` is every OTHER memory oldest-first — the "existing" side.
+ * The two sets must be disjoint: the consolidation contract is "compare new
+ * memories against existing ones", so a memory on both sides is its own exact
+ * duplicate and can draw a self-MERGE (update + invalidate the same record)
+ * or a spurious SKIP/INVALIDATE.
+ */
+export function splitConsolidationWindows(
+  memories: readonly MemoryFile[],
+  recentCount = 20,
+): { recent: MemoryFile[]; existing: MemoryFile[] } {
+  const byNewest = [...memories].sort(
+    (a, b) =>
+      new Date(b.frontmatter.created).getTime() -
+      new Date(a.frontmatter.created).getTime(),
+  );
+  const recent = byNewest.slice(0, Math.max(0, recentCount));
+  const recentSet = new Set(recent);
+  const existing = byNewest.reverse().filter((m) => !recentSet.has(m));
+  return { recent, existing };
+}
+
 async function prepareCurrentDependencyPropagation(
   storage: StorageManager,
   getDelivery: () => DependencyPropagationDeliveryPort,
@@ -456,19 +480,7 @@ export class ConsolidationRunCoordinator {
       return { memoriesProcessed: allMemories.length, merged, invalidated };
     }
 
-    const recent = allMemories
-      .sort(
-        (a, b) =>
-          new Date(b.frontmatter.created).getTime() -
-          new Date(a.frontmatter.created).getTime(),
-      )
-      .slice(0, 20);
-
-    const older = allMemories.sort(
-      (a, b) =>
-        new Date(a.frontmatter.created).getTime() -
-        new Date(b.frontmatter.created).getTime(),
-    );
+    const { recent, existing: older } = splitConsolidationWindows(allMemories);
 
     const profile = await storage.readProfile();
     const result = await this.deps.getExtraction().consolidate(recent, older, profile);
@@ -561,7 +573,9 @@ export class ConsolidationRunCoordinator {
             }
             break;
           case "MERGE":
-            if (item.updatedContent && item.mergeWith) {
+            // mergeWith === existingId would update a memory then invalidate
+            // the same record — a silent self-delete; refuse self-merges.
+            if (item.updatedContent && item.mergeWith && item.mergeWith !== item.existingId) {
               const updatedContent = item.updatedContent;
               const mergeWith = item.mergeWith;
               const propagationEnabled =
