@@ -116,16 +116,26 @@ export async function publishPreparedProjection(
   backupPath: string | undefined,
   beforeSwap?: () => void | Promise<void>,
 ): Promise<string | undefined> {
+  // Settle before the commit copies the live file as its backup, or a commit
+  // still sitting in `-wal` would be missing from the backup copy.
+  await settleProjectionJournal(outputPath);
   return commitPreparedFileAtomically(tempPath, outputPath, backupPath, async () => {
     await beforeSwap?.();
+    // Settle again: frames committed since the backup copy was taken must not
+    // leave a `-wal` behind that the rename discards.
     await settleProjectionJournal(outputPath);
     // Re-check after settling: an abort landing during settlement must not
-    // publish, and checking before the sidecar removal means an abort can
-    // never leave the live file stripped of its journal files.
+    // publish.
     await beforeSwap?.();
     // Retire the path's WAL census connection first: a live reader would
     // otherwise keep holding the sidecars the rename discards.
     retireProjectedPathCensus(outputPath);
     await removeProjectionSidecars(outputPath, true);
+    // Final check immediately before the rename: an abort landing during the
+    // retire/removal awaits must not publish either. This can leave the live
+    // file stripped of sidecars an abort would have protected, but the swap
+    // is the very next await and the file was just checkpointed — the
+    // no-publication-after-abort contract outranks that tail window.
+    await beforeSwap?.();
   });
 }

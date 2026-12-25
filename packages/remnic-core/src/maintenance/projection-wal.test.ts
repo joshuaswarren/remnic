@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -277,6 +277,64 @@ test("publish refuses the swap when a stale sidecar cannot be removed", async ()
       /could not remove stale journal sidecars/,
     );
     assert.equal(await readFile(out, "utf8"), "live", "the live file is untouched");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the publish backup is checkpoint-consistent with WAL frames", async () => {
+  // commitPreparedFileAtomically copies the live file as the backup before the
+  // journal settles; a commit still sitting in -wal must not be missing from it.
+  const dir = await mkdtemp(path.join(os.tmpdir(), "proj-publish-backup-"));
+  let live: BetterSqlite3Database | undefined;
+  try {
+    const out = path.join(dir, "memory-projection.db");
+    const backup = path.join(dir, "backup.db");
+    const staged = `${out}.staged.tmp`;
+    live = openBetterSqlite3(out);
+    live.pragma("journal_mode = WAL");
+    live.exec("CREATE TABLE kept (v TEXT)");
+    live.prepare("INSERT INTO kept VALUES (?)").run("staged-commit");
+    await writeFile(staged, "staged");
+
+    await publishPreparedProjection(staged, out, backup);
+
+    live.close();
+    live = undefined;
+    const restored = openBetterSqlite3(backup, { readonly: true });
+    try {
+      // SAFETY: `kept` has one TEXT column `v` created three statements above.
+      const rows = restored.prepare("SELECT v FROM kept").all() as { v: string }[];
+      assert.deepEqual(rows, [{ v: "staged-commit" }]);
+    } finally {
+      restored.close();
+    }
+  } finally {
+    live?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an abort during sidecar removal still refuses the swap", async () => {
+  // The abort callback is re-run immediately before the rename, so a disconnect
+  // landing inside the retire/removal awaits cannot publish. Three checks run:
+  // pre-settle, post-settle, and post-removal; abort on the last one.
+  const dir = await mkdtemp(path.join(os.tmpdir(), "proj-publish-abort-"));
+  try {
+    const out = path.join(dir, "memory-projection.db");
+    const staged = `${out}.staged.tmp`;
+    await writeFile(out, "live");
+    await writeFile(staged, "staged");
+
+    let checks = 0;
+    await assert.rejects(
+      publishPreparedProjection(staged, out, undefined, () => {
+        if (++checks === 3) throw new Error("parent disconnected");
+      }),
+      /parent disconnected/,
+    );
+    assert.equal(await readFile(out, "utf8"), "live", "the live file is untouched");
+    await assert.rejects(stat(staged), { code: "ENOENT" });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
