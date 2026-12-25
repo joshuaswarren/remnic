@@ -77,7 +77,7 @@ const SHARED_QUERY = "ingest pipeline webhook retry exponential backoff schedule
 const STAGING_PRINCIPAL = "staging-seeder";
 const NAMED_REPO_SLUGS = ["forge-api", "forge-web", "forge-docs"];
 
-function parseArgs(argv: readonly string[]): { options: Options; token?: string } {
+function parseArgs(argv: readonly string[]) {
   const options: Options = { repos: MIN_SEED_REPOS, latencyBudgetMs: 1000, query: SHARED_QUERY, keep: false };
   let token: string | undefined;
   for (let i = 0; i < argv.length; i += 1) {
