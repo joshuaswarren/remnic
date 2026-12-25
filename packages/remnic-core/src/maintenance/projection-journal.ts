@@ -141,8 +141,9 @@ function keepAsBackup(outputPath: string, backupPath: string): void {
 
 /**
  * Put the rebuilt file at a path that was free a moment ago. False when another process has used it since:
- * a hard link fails then, and so does an exclusive copy, while a rename would replace that file and leave
- * its open connections behind.
+ * a hard link fails then, and so does the staged copy's link, while a rename would replace that file and
+ * leave its open connections behind. Copying straight to `outputPath` is not the fallback: a reader could
+ * open the half-written database, and a dead publisher would leave it there.
  */
 function installAtFreePath(tempPath: string, outputPath: string): boolean {
   try {
@@ -150,13 +151,17 @@ function installAtFreePath(tempPath: string, outputPath: string): boolean {
     return true;
   } catch (err) {
     if (isErrnoCode(err, "EEXIST")) return false;
-    log.debug(`memory projection: copying into place, a hard link failed: ${displayErrorDetail(err)}`);
+    log.debug(`memory projection: staging a copy, a hard link failed: ${displayErrorDetail(err)}`);
+    const stagedPath = `${outputPath}.tmp-copy-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
     try {
-      copyFileSync(tempPath, outputPath, constants.COPYFILE_EXCL);
+      copyFileSync(tempPath, stagedPath, constants.COPYFILE_EXCL);
+      linkSync(stagedPath, outputPath);
       return true;
     } catch (copyErr) {
       if (isErrnoCode(copyErr, "EEXIST")) return false;
       throw copyErr;
+    } finally {
+      rmSync(stagedPath, { force: true });
     }
   }
 }
