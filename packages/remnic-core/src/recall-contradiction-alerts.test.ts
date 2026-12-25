@@ -44,11 +44,11 @@ test("non-active and superseded candidates are skipped, so a linked supersession
   assert.deepEqual(got, []); // the supersession link disqualifies the pair outright
 
   // two active candidates with distinct ids and no supersededBy, joined only by a supersedes link
-  const a = { ...ALWAYS, id: "always-note" };
-  const linkedActive = { ...NEVER, id: "never-note", supersedes: "always-note" };
-  assert.deepEqual(detectInBatchRecallContradictions(pair(a, linkedActive)), []); // linked: no alert
+  const a = { ...ALWAYS, id: "always-note", supersedes: "never-note" };
+  const b = { ...NEVER, id: "never-note" };
+  assert.deepEqual(detectInBatchRecallContradictions(pair(a, b)), []); // linked: no alert
   assert.equal(
-    detectInBatchRecallContradictions(pair(a, { ...NEVER, id: "never-note" })).length,
+    detectInBatchRecallContradictions(pair({ ...ALWAYS, id: "always-note" }, b)).length,
     1
   ); // unlinked: the same pair conflicts
 });

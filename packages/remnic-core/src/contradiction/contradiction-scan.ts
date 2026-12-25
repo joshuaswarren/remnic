@@ -288,10 +288,12 @@ export async function generatePairs(
   // milliseconds so a recall in the same process is answered meanwhile.
   const slice = new TimeSlice();
 
-  // Build index by entityRef for fast lookup
+  // Build index by entityRef for fast lookup. The keys are trimmed, exactly
+  // what shareEntityRef() compares: a memory whose ref carries padding groups
+  // with the same ref written clean, and a whitespace-only ref is no ref.
   const byEntity = new Map<string, MemoryFile[]>();
   for (const mem of orderedMemories) {
-    const entity = mem.frontmatter.entityRef;
+    const entity = mem.frontmatter.entityRef?.trim();
     if (entity) {
       const existing = byEntity.get(entity) ?? [];
       existing.push(mem);
