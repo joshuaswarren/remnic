@@ -69,8 +69,8 @@ export function noteProjectionRebuildStart(dbPath: string, startedAt: string): P
 /** True when a rebuild that started after this one has published already. */
 export function isNewerProjectionLive(live: BetterSqlite3Database, start: ProjectionRebuildStart): boolean {
   if (readProjectionBuildId(live) === start.liveBuildId) return false;
-  const liveRebuiltAt = live.prepare("SELECT value FROM meta WHERE key = 'rebuiltAt'").pluck().get();
-  return typeof liveRebuiltAt === "string" && liveRebuiltAt > start.startedAt;
+  const newer = live.prepare("SELECT 1 FROM meta WHERE key = 'rebuiltAt' AND value > ?").get(start.startedAt);
+  return newer !== undefined;
 }
 
 /** The rows that changed in the live file since `start`. */
