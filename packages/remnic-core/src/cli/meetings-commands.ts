@@ -31,25 +31,28 @@ export function registerMeetingsCommands(cmd: CliCommand, orchestrator: Orchestr
     if (code !== 0) process.exitCode = code;
   };
 
-  // The options bag commander hands the action, parsed at its boundary:
+  // The options bag commander hands the action, decoded at its boundary:
   // --date arrives as a string (or is absent), --json as a boolean.
   interface MeetingsDateOptions {
     date?: string;
     json?: boolean;
   }
-  const parseDateOptions = (value: unknown): MeetingsDateOptions => {
-    // SAFETY: commander constructs this bag for the flags declared above;
-    // a plain object with own string/boolean members is exactly its shape,
-    // and anything else parses to an empty bag whose "absent" branch the
-    // runner's date validator owns.
+  // The sanctioned decode shape: a type guard. no-runtime-typeof exempts
+  // predicates because the return type states the contract the check pairs with.
+  function isMeetingsDateOptions(value: unknown): value is MeetingsDateOptions {
     if (typeof value !== "object" || value === null) {
+      return false;
+    }
+    // SAFETY: the checks below this assertion ARE the predicate's contract -
+    // they verify the date/json members before the narrowed value is used.
+    const bag = value as MeetingsDateOptions;
+    return (bag.date === undefined || typeof bag.date === "string") && typeof bag.json === "boolean";
+  }
+  const parseDateOptions = (value: unknown): MeetingsDateOptions => {
+    if (!isMeetingsDateOptions(value)) {
       return {};
     }
-    const bag = value as MeetingsDateOptions; // oxlint-disable-line anti-slop/no-chained-type-assertions, anti-slop/no-unsafe-dictionary-type
-    return {
-      date: typeof bag.date === "string" ? bag.date : undefined, // oxlint-disable-line anti-slop/no-runtime-typeof
-      json: bag.json === true,
-    };
+    return { date: value.date, json: value.json === true };
   };
 
   meetingsCmd

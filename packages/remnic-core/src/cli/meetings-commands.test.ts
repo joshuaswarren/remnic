@@ -10,51 +10,59 @@ type Action = (...args: unknown[]) => Promise<void>;
 
 // A recording CliCommand fake: the registrar chains .description/.option and
 // ends each subcommand with .action, and we need the action per subcommand
-// name. The fake cannot structurally match the full CliCommand interface, so
-// the cast at the factory boundary is deliberate.
+// name. The fake implements the full CliCommand interface (chaining members
+// return the command; the rest are identity no-ops), so no cast chain exists.
 function fakeCommandTree() {
 	const actions = new Map<string, Action>();
+	// SAFETY: the recording fake implements the registrar's chain
+	// (description/command/option/action, each returning the command for
+	// further chaining) and the remaining CliCommand members as identity
+	// no-ops, so the object satisfies the interface directly and no
+	// assertion chain is needed. The actions map is the state under test -
+	// the tests never invoke another member for its behavior.
 	const chain = (name: string): CliCommand => {
-		const node = {
+		const node: CliCommand = {
 			description: () => node,
 			// the registrar nests subcommands (meetings -> list/build); key the
 			// recording by the leaf name, which is what the tests read back
 			command: (sub: string) => chain(sub),
 			option: () => node,
+			requiredOption: () => node,
+			argument: () => node,
 			action: (fn: Action) => {
 				actions.set(name, fn);
-				return undefined;
+				return node;
 			},
 		};
-		// SAFETY: the recording fake implements only description/command/
-		// option/action; this double assertion is the single deliberate seam
-		// at the factory boundary, and the actions map is the state under
-		// test - the tests never invoke another CliCommand member on it.
-		// oxlint-disable-next-line anti-slop/no-chained-type-assertions
-		return node as unknown as CliCommand;
+		return node;
 	};
-	// SAFETY: same recording-fake contract as the node cast above; the tests
-	// only read the captured actions and never touch real command behavior.
-	const cli = {
+	const cli: CliCommand = {
+		description: () => cli,
 		command: (sub: string) => chain(sub),
-	} as unknown as CliCommand; // oxlint-disable-line anti-slop/no-chained-type-assertions
+		option: () => cli,
+		requiredOption: () => cli,
+		argument: () => cli,
+		action: (fn: Action) => {
+			actions.set("meetings", fn);
+			return cli;
+		},
+	};
 	return { actions, cli };
 }
 
 // The registrar only touches the service; a stub service is enough because
 // both refusal paths validate the date before reading the store.
 function fakeOrchestrator(): Orchestrator {
-	const orchestrator = {
-		getMeetingsService: async () => ({
-			store: {},
-			builder: {},
-			config: DEFAULT_MEETINGS_CONFIG,
-		}),
-	};
 	// SAFETY: the registrar reads only getMeetingsService off the
-	// orchestrator; this stub is the test seam for exactly that one member.
-	// oxlint-disable-next-line anti-slop/no-chained-type-assertions
-	return orchestrator as unknown as Orchestrator; // stub service seam
+	// orchestrator; this stub implements exactly that member, and the single
+	// assertion narrows the stub to the interface the registrar consumes.
+	const getMeetingsService = async () => ({
+		store: {},
+		builder: {},
+		config: DEFAULT_MEETINGS_CONFIG,
+	});
+	const orchestrator = { getMeetingsService };
+	return orchestrator as Orchestrator;
 }
 
 async function withCapturedIo(run: () => Promise<void>): Promise<{ stderr: string[]; exitCodes: number[] }> {
