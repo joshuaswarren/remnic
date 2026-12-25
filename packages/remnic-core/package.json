@@ -955,6 +955,26 @@
       "remnic-source": "./src/embedding-fallback.ts",
       "import": "./dist/embedding-fallback.js"
     },
+    "./embedding-procrustes": {
+      "types": "./dist/embedding-procrustes.d.ts",
+      "remnic-source": "./src/embedding-procrustes.ts",
+      "import": "./dist/embedding-procrustes.js"
+    },
+    "./embedding-procrustes.js": {
+      "types": "./dist/embedding-procrustes.d.ts",
+      "remnic-source": "./src/embedding-procrustes.ts",
+      "import": "./dist/embedding-procrustes.js"
+    },
+    "./observation-hysteresis": {
+      "types": "./dist/observation-hysteresis.d.ts",
+      "remnic-source": "./src/observation-hysteresis.ts",
+      "import": "./dist/observation-hysteresis.js"
+    },
+    "./observation-hysteresis.js": {
+      "types": "./dist/observation-hysteresis.d.ts",
+      "remnic-source": "./src/observation-hysteresis.ts",
+      "import": "./dist/observation-hysteresis.js"
+    },
     "./host-embedding-provider": {
       "types": "./dist/host-embedding-provider.d.ts",
       "remnic-source": "./src/host-embedding-provider.ts",

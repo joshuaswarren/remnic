@@ -1,4 +1,5 @@
-@remnic/core
+---
+"@remnic/core": patch
 ---
 
 fix: preference consolidation refuses NaN confidence instead of ranking by recency alone
