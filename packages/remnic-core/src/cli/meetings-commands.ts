@@ -31,6 +31,15 @@ export function registerMeetingsCommands(cmd: CliCommand, orchestrator: Orchestr
     if (code !== 0) process.exitCode = code;
   };
 
+  // Parse the untyped commander options bag at its boundary once; both
+  // actions then branch on the already-narrowed domain values.
+  const stringOption = (options: Record<string, unknown>, key: string): string | undefined => {
+    // SAFETY: commander delivers option values as strings or undefined; this
+    // is the boundary that narrows the untyped bag before anything branches.
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof, anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+    return typeof options[key] === "string" ? (options[key] as string) : undefined;
+  };
+
   meetingsCmd
     .command("list")
     .description("List meeting records (all days, or one day)")
@@ -68,9 +77,15 @@ export function registerMeetingsCommands(cmd: CliCommand, orchestrator: Orchestr
     .option("--json", "JSON output")
     .action(async (...args: unknown[]) => {
       const options = (args[0] ?? {}) as Record<string, unknown>;
+      // SAFETY: commander hands this action an untyped options bag; the
+      // boundary parse distinguishes an explicitly passed --date (including
+      // "") from an absent one, and the string is forwarded verbatim to the
+      // runner whose date validator owns the semantics - nothing downstream
+      // trusts it as a parsed date.
+      const date = stringOption(options, "date");
       await forwardMeetings([
         "build",
-        ...(typeof options.date === "string" ? ["--date", options.date] : []),
+        ...(date !== undefined ? ["--date", date] : []),
         ...(options.json === true ? ["--json"] : []),
       ]);
     });

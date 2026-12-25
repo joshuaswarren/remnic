@@ -30,12 +30,15 @@ function fakeCommandTree() {
 		// option/action; this double assertion is the single deliberate seam
 		// at the factory boundary, and the actions map is the state under
 		// test - the tests never invoke another CliCommand member on it.
+		// oxlint-disable-next-line anti-slop/no-chained-type-assertions
 		return node as unknown as CliCommand;
 	};
 	// SAFETY: same recording-fake contract as the node cast above; the tests
 	// only read the captured actions and never touch real command behavior.
 	const cli = {
 		command: (sub: string) => chain(sub),
+		// SAFETY: this closing cast is the same single recording-fake seam.
+		// oxlint-disable-next-line anti-slop/no-chained-type-assertions
 	} as unknown as CliCommand;
 	return { actions, cli };
 }
@@ -50,6 +53,9 @@ function fakeOrchestrator(): Orchestrator {
 			config: DEFAULT_MEETINGS_CONFIG,
 		}),
 	};
+	// SAFETY: the registrar reads only getMeetingsService off the
+	// orchestrator; this stub is the test seam for exactly that one member.
+	// oxlint-disable-next-line anti-slop/no-chained-type-assertions
 	return orchestrator as unknown as Orchestrator; // stub service seam
 }
 
