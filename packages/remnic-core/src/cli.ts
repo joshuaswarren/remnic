@@ -829,6 +829,8 @@ let accessHttpOperationChain: Promise<void> = Promise.resolve();
  * the default (`--port abc` bound the default), either of which rewrites the
  * operator's flag into a different bind. Reject instead (checklist §1).
  */
+// the commander flag bag is untyped; this parser IS the boundary decoder
+// oxlint-disable-next-line anti-slop/no-unknown-parameters
 export function parseBindPort(value: unknown, fallback: number, label = "port"): number {
   if (value === undefined || value === null || String(value).trim().length === 0) {
     return fallback;
@@ -841,6 +843,7 @@ export function parseBindPort(value: unknown, fallback: number, label = "port"):
 }
 
 /** Strict positive-integer flag parse, same refusal contract as parseBindPort. */
+// oxlint-disable-next-line anti-slop/no-unknown-parameters
 export function parsePositiveIntFlag(value: unknown, fallback: number, label: string): number {
   if (value === undefined || value === null || String(value).trim().length === 0) {
     return fallback;
@@ -852,6 +855,7 @@ export function parsePositiveIntFlag(value: unknown, fallback: number, label: st
   return parsed;
 }
 
+// oxlint-disable-next-line anti-slop/no-unknown-parameters
 function parseDashboardPort(value: unknown, fallback = 4319): number {
   return parseBindPort(value, fallback, "dashboard port");
 }
@@ -9001,7 +9005,7 @@ export function registerCli(
             process.exit(1);
           }
           const peersShow = await import("./peers/index.js");
-          const validateIdShow: (id: unknown) => void = peersShow.assertValidPeerId;
+          const validateIdShow: (id: string) => void = peersShow.assertValidPeerId;
           try {
             validateIdShow(id);
           } catch (err) {
@@ -9167,7 +9171,7 @@ export function registerCli(
             process.exit(1);
           }
           const peersProfile = await import("./peers/index.js");
-          const validateIdProfile: (id: unknown) => void = peersProfile.assertValidPeerId;
+          const validateIdProfile: (id: string) => void = peersProfile.assertValidPeerId;
           try {
             validateIdProfile(id);
           } catch (err) {
