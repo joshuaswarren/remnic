@@ -6462,7 +6462,7 @@ export function registerCli(
         .option("--limit <n>", "Override migration move limit for this run")
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
-          const limitRaw = parseIntegerOption(options.limit, "--limit") ?? undefined;
+          const limitRaw = parseIntegerOption(options.limit, "--limit", { min: 0 }) ?? undefined;
           const explicitDryRun = options.dryRun === true;
           const summary = await runTierMigrateCliCommand(orchestrator, {
             dryRun: explicitDryRun || options.write !== true,
@@ -6516,7 +6516,7 @@ export function registerCli(
           const limitRaw = parseIntegerOption(options.limit, "--limit", { min: 1 }) ?? 200;
           const report = await runMigrateNormalizeFrontmatterCliCommand(orchestrator, {
             write: options.write === true,
-            limit: parseIntegerOption(limitRaw, "--limit", { min: 1 }) ?? 200,
+            limit: limitRaw,
           });
           console.log(JSON.stringify(report, null, 2));
           console.log("OK");
@@ -6532,7 +6532,7 @@ export function registerCli(
           const limitRaw = parseIntegerOption(options.limit, "--limit", { min: 1 }) ?? 200;
           const report = await runMigrateRescoreImportanceCliCommand(orchestrator, {
             write: options.write === true,
-            limit: parseIntegerOption(limitRaw, "--limit", { min: 1 }) ?? 200,
+            limit: limitRaw,
           });
           console.log(JSON.stringify(report, null, 2));
           console.log("OK");
@@ -6548,7 +6548,7 @@ export function registerCli(
           const limitRaw = parseIntegerOption(options.limit, "--limit", { min: 1 }) ?? 200;
           const report = await runMigrateRechunkCliCommand(orchestrator, {
             write: options.write === true,
-            limit: parseIntegerOption(limitRaw, "--limit", { min: 1 }) ?? 200,
+            limit: limitRaw,
           });
           console.log(JSON.stringify(report, null, 2));
           console.log("OK");
@@ -6580,7 +6580,7 @@ export function registerCli(
         .option("--limit <n>", "Max events to read per namespace", "200")
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
-          const limitRaw = parseIntegerOption(options.limit, "--limit", { min: 1 }) ?? 200;
+          const limitRaw = parseIntegerOption(options.limit, "--limit", { min: 0 }) ?? 200;
           const report = await runMemoryActionAuditCliCommand(orchestrator, {
             namespace:
               typeof options.namespace === "string" && options.namespace.trim().length > 0
