@@ -72,13 +72,24 @@ test("effective scores are (n-i)/n over the whole returned list", async () => {
 test("the local provider reorders by the client's numbered order (ids never reach the model)", async () => {
   const results = [result("ns-a", "a.md", "first text"), result("ns-a", "b.md", "second text")];
   // the protocol numbers candidates 1..n and the reply order is those numbers best-first
-  const local = { chatCompletion: async () => ({ content: '{"order": [2, 1]}' }) };
+  let userPrompt = "";
+  const local = {
+    chatCompletion: async (messages: Array<{ role: string; content: string }>) => {
+      userPrompt = messages.find((m) => m.role === "user")?.content ?? "";
+      return { content: '{"order": [2, 1]}' };
+    },
+  };
   const got = await applyRecallRerankProvider(opts({ provider: "local", results, local, signal: SIGNAL }));
   assert.deepEqual(
     got.map((r) => r.path),
     ["b.md", "a.md"]
   );
   assert.equal(got[0].effectiveScore, 1);
+  // the prompt carries numbered candidates; the ids stay local
+  assert.equal(userPrompt.includes('[1,"first text"]'), true);
+  assert.equal(userPrompt.includes('[2,"second text"]'), true);
+  assert.equal(userPrompt.includes("a.md"), false);
+  assert.equal(userPrompt.includes("b.md"), false);
 });
 
 test("the local client gets a system+user prompt and a forwarded abort signal", async () => {
@@ -106,6 +117,26 @@ test("the local client gets a system+user prompt and a forwarded abort signal", 
     ["system", "user"]
   );
   assert.ok(seen.signal instanceof AbortSignal); // a signal is forwarded (own timer combined), identity is not guaranteed
+
+  // a caller-owned abort must reach the client through the composed signal — the bare
+  // instanceof check above also holds for the client's own limit signal, so it proves nothing
+  const caller = new AbortController();
+  caller.abort();
+  seen = {};
+  await applyRecallRerankProvider(
+    opts({
+      provider: "local",
+      results,
+      signal: caller.signal,
+      local: {
+        chatCompletion: async (messages, options) => {
+          seen = { messages, signal: options?.signal };
+          return null;
+        },
+      },
+    })
+  );
+  assert.equal(seen.signal?.aborted, true); // only true if the caller's signal was composed in
 });
 
 test("a local client answering null is fail-open: results untouched, scores unchanged", async () => {
