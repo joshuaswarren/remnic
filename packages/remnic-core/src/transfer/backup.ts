@@ -1,9 +1,11 @@
 import path from "node:path";
-import { mkdir, readdir, rm, unlink, writeFile } from "node:fs/promises";
-import { gzipSync } from "node:zlib";
+import { mkdir, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { BACKUP_BUNDLE_FORMAT, type BackupRecord, decodeBackupBundle, encodeBackupRecord } from "./backup-bundle.js";
 import { exportMarkdownBundle } from "./export-md.js";
-import { encryptCapsuleFile } from "./capsule-crypto.js";
+import { decryptCapsuleFileInMemory, encryptCapsuleFile } from "./capsule-crypto.js";
 import { computeTransferOutputRel, isTransferPathExcluded } from "./exclusions.js";
+import { listFilesRecursive, prepareSafeArchiveRoot, toPosixRelPath, writeSafeArchiveTarget } from "./fs-utils.js";
 
 export interface BackupOptions {
   memoryDir: string;
@@ -15,9 +17,11 @@ export interface BackupOptions {
    * When `true`, produce an encrypted backup archive instead of a plaintext
    * directory. The secure-store keyring for `memoryDir` must be unlocked.
    *
-   * An encrypted backup is a single `.backup.tar.gz.enc` file instead of a
-   * timestamped directory. It contains a gzip-compressed JSON bundle (same
-   * shape as the json export) sealed with AES-256-GCM.
+   * An encrypted backup is a single `.backup.json.gz.enc` file instead of a
+   * timestamped directory. It contains a gzip-compressed JSON bundle
+   * (`backup-bundle.ts`) sealed with AES-256-GCM. Files that are not UTF-8 text
+   * are carried as base64, so every file restores to the bytes it had. Read it
+   * back with {@link restoreEncryptedBackup}.
    *
    * Default: `false`.
    */
@@ -39,25 +43,26 @@ export async function backupMemoryDir(opts: BackupOptions): Promise<string> {
     // temp plaintext archive, encrypt it, then remove the plaintext.
     // Per gotcha #54: write the encrypted file before removing the plaintext
     // so a crash mid-encrypt cannot destroy the only readable copy.
-    const { listFilesRecursive, toPosixRelPath } = await import("./fs-utils.js");
-    const { readFile } = await import("node:fs/promises");
-
     const memoryDirAbs = path.resolve(opts.memoryDir);
     const outputRelPosix = computeTransferOutputRel(memoryDirAbs, outDirAbs);
     const filesAbs = await listFilesRecursive(memoryDirAbs);
     const includeTranscripts = opts.includeTranscripts === true;
 
-    const records: Array<{ path: string; content: string }> = [];
+    const records: BackupRecord[] = [];
     for (const abs of filesAbs) {
       const relPosix = toPosixRelPath(abs, memoryDirAbs);
       if (isTransferPathExcluded(relPosix, { includeTranscripts, outputRelPosix })) continue;
-      const content = await readFile(abs, "utf-8");
-      records.push({ path: relPosix, content });
+      try {
+        records.push(encodeBackupRecord(relPosix, await readFile(abs)));
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause);
+        throw new Error(`backupMemoryDir: cannot back up '${relPosix}': ${reason}`, { cause });
+      }
     }
     records.sort((a, b) => a.path.localeCompare(b.path));
 
     const bundle = {
-      format: "remnic.backup.v1",
+      format: BACKUP_BUNDLE_FORMAT,
       createdAt: new Date().toISOString(),
       pluginVersion: opts.pluginVersion,
       records,
@@ -105,6 +110,49 @@ export async function backupMemoryDir(opts: BackupOptions): Promise<string> {
   }
 
   return backupDir;
+}
+
+export interface RestoreEncryptedBackupOptions {
+  /** The `.backup.json.gz.enc` file, under the name it was created with (the name is authenticated). */
+  archivePath: string;
+  /** Directory to restore into. It must be empty or not exist yet. */
+  targetDir: string;
+  /** Memory directory whose unlocked secure-store holds the key. Not needed with `passphrase`. */
+  memoryDir?: string;
+  passphrase?: string;
+}
+
+export interface RestoreEncryptedBackupResult {
+  targetDir: string;
+  restored: string[];
+  /** Files that the older, lossy backup format has probably damaged. Empty for current backups. */
+  possiblyDamaged: string[];
+}
+
+/**
+ * Restore an archive made by {@link backupMemoryDir} with `encrypt: true`.
+ * The whole archive is decrypted and verified before the first file is written.
+ */
+export async function restoreEncryptedBackup(
+  opts: RestoreEncryptedBackupOptions,
+): Promise<RestoreEncryptedBackupResult> {
+  const errorPrefix = "restoreEncryptedBackup";
+  const gz = await decryptCapsuleFileInMemory(path.resolve(opts.archivePath), opts.memoryDir, {
+    passphrase: opts.passphrase,
+  });
+  const { files, possiblyDamaged } = decodeBackupBundle(gunzipSync(gz).toString("utf-8"), errorPrefix);
+
+  const targetDir = path.resolve(opts.targetDir);
+  await mkdir(targetDir, { recursive: true });
+  const root = await prepareSafeArchiveRoot(targetDir, errorPrefix, "targetDir");
+  if ((await readdir(root.abs)).length > 0) {
+    throw new Error(`${errorPrefix}: 'targetDir' must be empty: ${root.abs}`);
+  }
+
+  for (const file of files) {
+    await writeSafeArchiveTarget(root, file.path, file.content);
+  }
+  return { targetDir, restored: files.map((file) => file.path), possiblyDamaged };
 }
 
 async function enforceRetention(outDirAbs: string, retentionDays: number): Promise<void> {

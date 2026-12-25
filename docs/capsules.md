@@ -296,6 +296,32 @@ The `--encrypt` flag produces a single encrypted `.backup.json.gz.enc` file
 instead of a plaintext timestamped directory. The secure-store must be
 unlocked before running the backup.
 
+Every file keeps its exact bytes, including the SQLite databases under `state/`,
+and the archive holds a checksum for each one. A file that cannot be read makes
+the backup fail with the name of that file.
+
+### Restore (`openclaw engram backup-restore`)
+
+```bash
+openclaw engram backup-restore \
+  --from /path/to/backups/<timestamp>.backup.json.gz.enc \
+  --target-dir /path/to/restored
+```
+
+- `--target-dir` must be empty or not exist yet, so a restore never writes over
+  a live memory directory. All checksums are checked before the first file is
+  written.
+- The key comes from the unlocked secure-store, or from `--passphrase` when you
+  restore on another machine. `--namespace` selects whose secure-store to use.
+- Keep the archive's original file name. The name is part of what the encryption
+  authenticates, so a renamed archive does not open.
+- A backup leaves out `.secure-store/`. If the memory files themselves are
+  encrypted at rest, they come back encrypted: keep a copy of
+  `.secure-store/header.json` and put it in the restored directory.
+- Encrypted backups from earlier versions damaged every file that was not UTF-8
+  text. They restore too, but the command lists the damaged files and exits with
+  code 1. Make a new backup after you upgrade.
+
 ---
 
 ## Encrypted archive format

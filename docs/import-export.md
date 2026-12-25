@@ -26,8 +26,8 @@ Formats:
 
 `json` and `sqlite` carry text records. They leave out runtime state that
 belongs to one node: the SQLite databases under `state/`, lock files, staging
-directories and version logs. `md` and an unencrypted `backup` copy files as
-they are, so they do include the SQLite databases.
+directories and version logs. `md` and `backup` (with or without `--encrypt`)
+copy files as they are, so they do include the SQLite databases.
 
 ## Import
 
@@ -57,6 +57,9 @@ openclaw engram backup --out-dir /tmp/engram-backups --retention-days 14
 Notes:
 - Backups are intended to be driven by your scheduler (OpenClaw cron, launchd, systemd, etc.).
 - Use `--include-transcripts` only if you are comfortable backing up full transcripts.
+- `--encrypt` writes one encrypted file instead of a directory. The
+  [capsules guide](capsules.md#backup-openclaw-engram-backup) shows how to make
+  and restore one.
 
 ## Bulk Import (issue #460)
 
