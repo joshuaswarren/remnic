@@ -26,7 +26,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { z } from "zod";
@@ -503,11 +503,31 @@ export class RecallHoldoutLedger {
   /**
    * Append one structured row to the retirement log. The log is append-only
    * JSONL, one row per demotion, and the gate never reads it back.
+   *
+   * A rejected append can leave a row half-written; the tail is never joined
+   * to the next row. Before appending, a last byte that is not a newline is
+   * pushed onto its own line so every complete row keeps parsing.
    */
   async recordRetirementLog(entry: RecallHoldoutRetirementLogEntry): Promise<void> {
     const run = this.writeChain.then(async () => {
       await mkdir(path.dirname(this.retirementLogPath), { recursive: true });
-      await appendFile(this.retirementLogPath, `${JSON.stringify(entry)}\n`, "utf-8");
+      let tornTail = false;
+      try {
+        const { size } = await stat(this.retirementLogPath);
+        if (size > 0) {
+          const handle = await open(this.retirementLogPath, "r");
+          try {
+            const last = Buffer.alloc(1);
+            await handle.read(last, 0, 1, size - 1);
+            tornTail = last[0] !== 0x0a;
+          } finally {
+            await handle.close();
+          }
+        }
+      } catch {
+        // No file yet, or an unreadable tail: appendFile re-raises real write errors.
+      }
+      await appendFile(this.retirementLogPath, `${tornTail ? "\n" : ""}${JSON.stringify(entry)}\n`, "utf-8");
     });
     this.writeChain = run.then(
       () => undefined,
@@ -573,6 +593,21 @@ export async function settleRecallHoldoutOutcome(options: {
   if (!options.sessionKey?.trim()) return settlement;
   const touched = await options.ledger.settleSession(options.sessionKey, options.outcome);
   settlement.settled = touched.length;
+  const appendRetirement = async (stats: RecallHoldoutMemoryStats, lift: number, at: string) => {
+    const retirement: RecallHoldoutRetirementLogEntry = {
+      timestamp: at,
+      skill_id: stats.memoryId,
+      eval_score: lift,
+      threshold: RECALL_HOLDOUT_RETIRE_THRESHOLD,
+      action: "retire",
+    };
+    if (stats.namespace !== undefined) retirement.namespace = stats.namespace;
+    // The log is audit-only: a failed append must not reject a settlement
+    // whose demotion already committed, or skip later memories in the loop.
+    await options.ledger.recordRetirementLog(retirement).catch((err) => {
+      log.debug(`recall holdout retirement log append failed for ${stats.memoryId}: ${err}`);
+    });
+  };
   for (const stats of touched) {
     const verdict = evaluateRecallHoldout(stats);
     if (verdict.status !== "non_positive" || verdict.lift === null) continue;
@@ -583,20 +618,15 @@ export async function settleRecallHoldoutOutcome(options: {
     if (!(await options.storage.updateMemoryFrontmatter(stats.memoryId, { lifecycleState: "stale", updated })))
       continue;
     settlement.demoted.push(stats.memoryId);
-    await options.ledger.recordDemotion(stats, verdict.lift);
-    const retirement: RecallHoldoutRetirementLogEntry = {
-      timestamp: updated,
-      skill_id: stats.memoryId,
-      eval_score: verdict.lift,
-      threshold: RECALL_HOLDOUT_RETIRE_THRESHOLD,
-      action: "retire",
-    };
-    if (stats.namespace !== undefined) retirement.namespace = stats.namespace;
-    // The log is audit-only: a failed append must not reject a settlement
-    // whose demotion already committed, or skip later memories in the loop.
-    await options.ledger.recordRetirementLog(retirement).catch((err) => {
-      log.debug(`recall holdout retirement log append failed for ${stats.memoryId}: ${err}`);
-    });
+    try {
+      await options.ledger.recordDemotion(stats, verdict.lift);
+    } catch (err) {
+      // The retirement committed; the audit row is still attempted before the
+      // pre-existing history-flush failure propagates.
+      await appendRetirement(stats, verdict.lift, updated);
+      throw err;
+    }
+    await appendRetirement(stats, verdict.lift, updated);
   }
   return settlement;
 }
