@@ -34,7 +34,7 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -120,7 +120,22 @@ function parseArgs(argv: readonly string[]): Options {
   if (options.url !== undefined && options.token === undefined) {
     throw new Error("--token is required when --url points at a deployed staging server");
   }
+  if (options.url !== undefined && options.homeNamespace === undefined) {
+    throw new Error(
+      "--home-namespace is required when --url points at a deployed staging server " +
+        "(the home repo's namespace; a -branch- suffix is stripped before project comparison)"
+    );
+  }
   return options;
+}
+
+/**
+ * Watercooler pattern projects are project keys, so a configured home
+ * namespace that carries a branch suffix must be stripped before comparison.
+ */
+function projectKeyFromNamespace(namespace: string): string {
+  const branch = namespace.indexOf("-branch-");
+  return branch < 0 ? namespace : namespace.slice(0, branch);
 }
 
 function requireValue(flag: string, value: string | undefined): string {
@@ -176,8 +191,35 @@ interface SeededRepo extends RepoPlan {
   memoryIds: string[];
 }
 
+/**
+ * Git routing config from the operator's environment (GIT_DIR and friends)
+ * would make the seed commands act on the operator's own repository, and the
+ * operator's signing/hook config could block the synthetic seed commits, so
+ * every seed invocation strips routing variables and pins the settings it
+ * depends on.
+ */
+const GIT_ROUTING_ENV_KEYS =
+  /^(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE|GIT_COMMON_DIR|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)$/;
+
+function stagingGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!GIT_ROUTING_ENV_KEYS.test(key)) env[key] = value;
+  }
+  return env;
+}
+
+const GIT_SEED_CONFIG_PINS = [
+  "-c",
+  "commit.gpgsign=false",
+  "-c",
+  "tag.gpgsign=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+];
+
 function runGit(args: readonly string[], cwd: string): void {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  const result = spawnSync("git", [...GIT_SEED_CONFIG_PINS, ...args], { cwd, encoding: "utf8", env: stagingGitEnv() });
   if (result.status !== 0 || result.error) {
     throw new Error(`git ${args.join(" ")} failed in ${redactHome(cwd)}: ${(result.stderr ?? "").trim()}`);
   }
@@ -212,7 +254,25 @@ async function seedRepos(stagingRoot: string, plans: readonly RepoPlan[]): Promi
     const dir = await createSeedRepo(stagingRoot, plan);
     // The same resolver the server uses for `cwd` auto-resolution, so the
     // namespace the script seeds is the namespace the recall resolves to.
-    const gitContext = await resolveGitContext(dir);
+    // Its invoker gets the same filtered env as the seed commands: GIT_DIR
+    // inherited here would resolve the operator's repository, not this one.
+    const gitContext = await resolveGitContext(dir, {
+      invoker: (invokerCwd, invokerArgs, invokeOptions) => {
+        if (invokeOptions?.abortSignal?.aborted) throw new Error("git context resolution aborted");
+        const result = spawnSync("git", invokerArgs, {
+          cwd: invokerCwd,
+          encoding: "utf8",
+          env: stagingGitEnv(),
+          timeout: 30_000,
+        });
+        if (result.error) return { stdout: "", stderr: "", exitCode: 1 };
+        return {
+          stdout: result.stdout ?? "",
+          stderr: result.stderr ?? "",
+          exitCode: result.status ?? 1,
+        };
+      },
+    });
     if (!gitContext) throw new Error(`no git context for ${redactHome(dir)}`);
     const namespace = projectNamespaceName(gitContext.projectId);
     seeded.push({ ...plan, dir, namespace, memoryIds: [] });
@@ -324,8 +384,10 @@ async function callEndpoint<T>(
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(30_000),
   });
-  const elapsedMs = performance.now() - started;
+  // The latency budget covers the promised complete round trip, so the clock
+  // stops only after the body has been fully read.
   const raw = await response.text();
+  const elapsedMs = performance.now() - started;
   let data: T | null = null;
   if (raw.length > 0) {
     try {
@@ -376,20 +438,12 @@ const memoryWriteResponseSchema = z.object({
   memoryId: z.string().optional(),
 });
 
-const memoryBrowseRowSchema = z.object({
-  memoryId: z.string().optional(),
-  path: z.string().optional(),
-  preview: z.string().optional(),
-  title: z.string().optional(),
-  summary: z.string().optional(),
+const memoryGetResponseSchema = z.object({
+  found: z.boolean(),
+  memory: z.object({ id: z.string(), content: z.string() }).optional(),
 });
 
-const memoryBrowseResponseSchema = z.object({ memories: z.array(memoryBrowseRowSchema) });
-
 type WatercoolerMember = z.infer<typeof watercoolerMemberSchema>;
-type WatercoolerPattern = z.infer<typeof watercoolerPatternSchema>;
-type WatercoolerDiscoveryView = z.infer<typeof watercoolerDiscoverySchema>;
-type MemoryBrowseRow = z.infer<typeof memoryBrowseRowSchema>;
 
 // ---------------------------------------------------------------------------
 // Independent verification helpers
@@ -437,103 +491,59 @@ function memberFileInStore(memoryDir: string, member: WatercoolerMember): string
   return resolved.startsWith(storeDir + path.sep) ? resolved : null;
 }
 
-async function browseRows(baseUrl: string, token: string, namespace: string): Promise<MemoryBrowseRow[]> {
-  const query = `/engram/v1/memories?limit=200&namespace=${encodeURIComponent(namespace)}`;
-  const response = await callEndpoint(memoryBrowseResponseSchema, baseUrl, token, "GET", query);
-  return response.data?.memories ?? [];
-}
-
-/** True when the browse row and the member path point at the same memory. */
-function rowMatchesMember(row: MemoryBrowseRow, memoryId: string, memberPath: string): boolean {
-  if (row.memoryId !== undefined && (row.memoryId === memoryId || memberPath.includes(row.memoryId))) return true;
-  const rowPath = row.path ?? "";
-  return rowPath === memberPath || memberPath.endsWith(`/${rowPath}`) || rowPath.includes(memoryId);
-}
-
-async function verifyMemberAgainstStore(
+/**
+ * Verify one discovery member where the discovery claimed it: the
+ * namespace-scoped memory GET answers 200 only when the id lives in THAT
+ * namespace's store, and returns the full content (browse previews and
+ * snippets truncate, which can hide terms).
+ */
+async function verifyMember(
   baseUrl: string,
   token: string,
-  memoryDir: string,
+  staging: StagingServer | null,
   member: WatercoolerMember,
   sharedTerms: readonly string[]
 ): Promise<MemberVerification> {
   const memoryId = memoryIdFromMemberPath(member.path);
-  const absolute = memberFileInStore(memoryDir, member);
-  let content = "";
-  let found = false;
-  if (absolute !== null && existsSync(absolute)) {
-    try {
-      content = await readFile(absolute, "utf8");
-      found = true;
-    } catch (error) {
-      return {
-        namespace: member.namespace,
-        path: member.path,
-        found: false,
-        termsVerified: [],
-        termsMissing: [...sharedTerms],
-        detail: `unreadable: ${error instanceof Error ? redactHome(error.message) : String(error)}`,
-      };
-    }
-  }
-  // Namespace placement proof: the browse of the reported namespace must list
-  // this memory id, not just the response that claimed the discovery.
-  let listed = false;
+  const query = `/engram/v1/memories/${encodeURIComponent(memoryId)}?namespace=${encodeURIComponent(member.namespace)}`;
+  let fetched: z.infer<typeof memoryGetResponseSchema> | null = null;
+  let fetchError = "";
   try {
-    const rows = await browseRows(baseUrl, token, member.namespace);
-    listed = rows.some((row) => rowMatchesMember(row, memoryId, member.path));
-  } catch {
-    listed = false;
+    const response = await callEndpoint(memoryGetResponseSchema, baseUrl, token, "GET", query);
+    fetched = response.data;
+    if (fetched === null) fetchError = "unexpected response shape";
+  } catch (error) {
+    fetchError = error instanceof Error ? redactHome(error.message) : String(error);
   }
+
+  // Local extra: the file containment check proves the memory really lives
+  // inside the staged memory dir instead of trusting the reported path.
+  let fileInStore = true;
+  let fileDetail = "";
+  if (staging !== null) {
+    const absolute = memberFileInStore(staging.memoryDir, member);
+    fileInStore = absolute !== null && existsSync(absolute);
+    fileDetail =
+      absolute === null ? "member path escaped the staging store" : "memory file not found in the staged store";
+  }
+
+  const content = fetched?.memory?.content ?? "";
   const termsVerified = sharedTerms.filter((term) => textContainsTerm(content, term));
   const termsMissing = sharedTerms.filter((term) => !termsVerified.includes(term));
-  const detail = !found
-    ? absolute === null
-      ? "member path escaped the staging store"
-      : "memory file not found in the staged store"
-    : !listed
-      ? "the reported namespace's browse does not list this memory"
-      : `terms ${termsVerified.length}/${sharedTerms.length} present in the stored memory`;
+  const found = fetched?.found === true && fileInStore;
+  const detail =
+    fetched?.found !== true
+      ? `the reported namespace has no such memory${fetchError.length > 0 ? ` (${fetchError})` : ""}`
+      : !fileInStore
+        ? fileDetail
+        : `terms ${termsVerified.length}/${sharedTerms.length} present in the full stored content`;
   return {
     namespace: member.namespace,
     path: member.path,
-    found: found && listed,
+    found,
     termsVerified,
     termsMissing,
     detail,
-  };
-}
-
-async function verifyMemberAgainstBrowse(
-  options: Options,
-  member: WatercoolerMember,
-  sharedTerms: readonly string[]
-): Promise<MemberVerification> {
-  const rows = await browseRows(options.url ?? "", options.token ?? "", member.namespace);
-  const row = rows.find((entry) => rowMatchesMember(entry, memoryIdFromMemberPath(member.path), member.path));
-  if (!row) {
-    return {
-      namespace: member.namespace,
-      path: member.path,
-      found: false,
-      termsVerified: [],
-      termsMissing: [...sharedTerms],
-      detail: "browse has no memory at the reported path in the reported namespace",
-    };
-  }
-  const haystack = [row.preview ?? "", row.title ?? "", row.summary ?? ""].join(" ");
-  const termsVerified = sharedTerms.filter((term) => textContainsTerm(haystack, term));
-  const termsMissing = sharedTerms.filter((term) => !termsVerified.includes(term));
-  return {
-    namespace: member.namespace,
-    path: member.path,
-    found: true,
-    termsVerified,
-    termsMissing,
-    detail:
-      termsMissing.length === 0
-        ? `terms ${termsVerified.length}/${sharedTerms.length} present in the browsed memory`
-        : `terms present ${termsVerified.length}/${sharedTerms.length} (browse preview may be truncated): missing ${termsMissing.join(", ")}`,
   };
 }
 
@@ -559,8 +569,11 @@ class CheckLog {
   readonly entries: Check[] = [];
 
   record(name: string, passed: boolean, detail: string): boolean {
-    this.entries.push({ name, passed, detail });
-    console.log(`${passed ? "PASS" : "FAIL"}  ${name} — ${redactHome(detail)}`);
+    // Redact once, at storage: the console line and the JSON report then
+    // carry the same home-path-free detail.
+    const safeDetail = redactHome(detail);
+    this.entries.push({ name, passed, detail: safeDetail });
+    console.log(`${passed ? "PASS" : "FAIL"}  ${name} — ${safeDetail}`);
     return passed;
   }
 }
@@ -568,7 +581,8 @@ class CheckLog {
 async function main(): Promise<number> {
   const options = parseArgs(process.argv.slice(2));
   const log = new CheckLog();
-  const external = options.url !== undefined;
+  const externalUrl = options.url;
+  const external = externalUrl !== undefined;
   let staging: StagingServer | null = null;
   let stagingRoot: string | null = null;
 
@@ -578,13 +592,20 @@ async function main(): Promise<number> {
     let token: string;
 
     if (external) {
-      baseUrl = options.url;
+      baseUrl = externalUrl;
       token = options.token ?? "";
       log.record("external-staging-target", true, `verifying the deployed staging at ${baseUrl} (seeding skipped)`);
     } else {
-      stagingRoot = await mkdtemp(path.join(tmpdir(), "remnic-watercooler-staging-"));
-      repos = await seedRepos(stagingRoot, repoPlan(options.repos));
-      staging = await provisionStagingServer(stagingRoot, repos);
+      try {
+        stagingRoot = await mkdtemp(path.join(tmpdir(), "remnic-watercooler-staging-"));
+        repos = await seedRepos(stagingRoot, repoPlan(options.repos));
+        staging = await provisionStagingServer(stagingRoot, repos);
+      } catch (error) {
+        // Config/spawn failures can echo env-derived values (CodeQL flags
+        // clear-text logging of them), so the console gets only the class.
+        console.error(`staging provisioning failed: ${error instanceof Error ? error.name : "unknown error"}`);
+        throw new Error("staging provisioning failed");
+      }
       baseUrl = staging.baseUrl;
       token = staging.token;
       log.record(
@@ -681,13 +702,17 @@ async function main(): Promise<number> {
         `round trip ${latencyMs.toFixed(0)} ms < ${options.latencyBudgetMs} ms budget (server latencyMs ${cooled.data?.latencyMs !== undefined ? String(cooled.data.latencyMs) : "?"})`
       );
 
-      const homeProject = homeNamespace;
+      // Pattern projects are project keys, and member namespaces can carry a
+      // branch suffix, so both sides are normalized to project keys before
+      // the home-repo comparison (homeNamespace is guaranteed set: local
+      // mode derives it, deployed mode requires it).
+      const homeProjectKey = projectKeyFromNamespace(homeNamespace ?? "");
       const adjacent = discovery.patterns.filter(
         (pattern) =>
           pattern.projects.length > 0 &&
           pattern.members.length > 0 &&
-          pattern.projects.some((project) => project !== homeProject) &&
-          pattern.members.every((member) => member.namespace !== homeNamespace)
+          pattern.projects.some((project) => project !== homeProjectKey) &&
+          pattern.members.every((member) => projectKeyFromNamespace(member.namespace) !== homeProjectKey)
       );
       log.record(
         "adjacent-repo-discovery",
@@ -705,30 +730,29 @@ async function main(): Promise<number> {
         );
       }
 
-      const target = adjacent[0];
-      if (target) {
-        const verifications: MemberVerification[] = [];
-        for (const member of target.members) {
-          const verdict = staging
-            ? await verifyMemberAgainstStore(baseUrl, token, staging.memoryDir, member, target.sharedTerms)
-            : await verifyMemberAgainstBrowse(options, member, target.sharedTerms);
+      // Every reported pattern's members are verified, each with its own
+      // pattern's sharedTerms — not only the best adjacent one.
+      const verifications: MemberVerification[] = [];
+      for (const pattern of discovery.patterns) {
+        for (const member of pattern.members) {
+          const verdict = await verifyMember(baseUrl, token, staging, member, pattern.sharedTerms);
           verifications.push(verdict);
           console.log(`      member ${verdict.namespace}/${redactHome(verdict.path)}: ${verdict.detail}`);
         }
-        // sharedTerms are group-wide, so a member need not hold every one of
-        // them; the watercooler's own bar is 3 shared terms per member.
-        const allVerified = verifications.length > 0 && verifications.every((verdict) => verdict.found);
-        const termsVerified =
-          verifications.length > 0 &&
-          verifications.every(
-            (verdict) => verdict.termsVerified.length >= MIN_SHARED_TERMS || verdict.termsMissing.length === 0
-          );
-        log.record(
-          "discovery-verified",
-          allVerified && termsVerified,
-          `${verifications.filter((verdict) => verdict.found).length}/${verifications.length} members verified where the discovery claimed them${staging ? " (staged store + namespace browse)" : " (memory browse API)"}; shared terms per member: ${verifications.map((verdict) => verdict.termsVerified.length).join(", ")}`
-        );
       }
+      // sharedTerms are group-wide, so a member need not hold every one of
+      // them; the watercooler's own bar is 3 shared terms per member.
+      const allVerified = verifications.length > 0 && verifications.every((verdict) => verdict.found);
+      const termsVerified =
+        verifications.length > 0 &&
+        verifications.every(
+          (verdict) => verdict.termsVerified.length >= MIN_SHARED_TERMS || verdict.termsMissing.length === 0
+        );
+      log.record(
+        "discovery-verified",
+        adjacent.length > 0 && allVerified && termsVerified,
+        `${verifications.filter((verdict) => verdict.found).length}/${verifications.length} members verified where the discovery claimed them (namespace-scoped memory GET${staging ? " + staged store" : ""}); shared terms per member: ${verifications.map((verdict) => verdict.termsVerified.length).join(", ")}`
+      );
     }
 
     const failed = log.entries.filter((entry) => !entry.passed);
@@ -779,8 +803,8 @@ main()
     process.exitCode = code;
   })
   .catch((error) => {
-    console.error(
-      `staging verification crashed: ${error instanceof Error ? redactHome(error.message) : String(error)}`
-    );
+    // Errors that can embed env-derived values arrive pre-wrapped with a
+    // static message, so printing the message here stays clear of secrets.
+    console.error(`staging verification crashed: ${error instanceof Error ? error.message : "unknown error"}`);
     process.exitCode = 1;
   });

@@ -214,7 +214,9 @@ Recall response fields:
 - `latencyMs`
 - `watercooler` — only when requested: `patterns` (each with `sharedTerms`, `projects`, `touchesThisRecall` and up to 4 `members`), `projectsSeen`, `inventoryComplete`, and `unavailable` when the search could not run.
 
-Verify the endpoint in staging with `npm run verify:watercooler-staging`. It provisions a fresh local staging server (or takes `--url`/`--token` for a deployed one), seeds three or more git repos that share one failure-retry pattern, recalls from the home repo with `watercooler: true`, and asserts the endpoint answers inside the latency budget (default 1000 ms) with an adjacent-repo pattern whose members it re-checks against the staged store. The recall reads other projects through the caller's own `memory_search`, so the search backend must be live: the script syncs its staging index after seeding, and a deployed staging must have finished its own startup sync before the check.
+Verify the endpoint in staging with `npm run verify:watercooler-staging`. Default mode provisions a fresh local staging server (isolated memory dir under the OS temp dir, ephemeral loopback port, embedded search index, namespaces on), seeds three or more git repos that share one failure-retry pattern, syncs the index the way the standalone server does at boot, recalls from the home repo with `watercooler: true`, and asserts the endpoint answers inside the latency budget (default 1000 ms) with an adjacent-repo pattern whose members it re-checks where they were claimed — the namespace-scoped memory GET (full content, no truncated preview) plus, locally, the staged store itself.
+
+Deployed mode (`--url`/`--token`) verifies an existing staging instead. Seeding is skipped there, so the deployment must already hold memories that answer `--query` with cross-repo patterns, its startup corpus sync must be complete, and the token needs `recall`, `memory_search`, and `memory_list` permission. `--home-namespace` (the home repo's namespace) is required in deployed mode: the adjacency check compares projects against it, with any branch suffix normalized away.
 
 Write request envelope:
 
