@@ -314,9 +314,10 @@ openclaw engram backup-restore \
   --target-dir /path/to/restored
 ```
 
-- `--target-dir` must be empty or not exist yet, so a restore never writes over
-  a live memory directory. All checksums are checked first, and the directory
-  appears only when the restore is complete.
+- `--target-dir` must be empty or not exist yet (on Windows, it must not exist
+  yet), so a restore never writes over a live memory directory. All checksums
+  are checked first, and the directory appears only when the restore is
+  complete.
 - The key comes from the unlocked secure-store, or from `--passphrase` when you
   restore on another machine. `--namespace` selects whose secure-store to use.
 - Keep the archive's original file name. The name is part of what the encryption

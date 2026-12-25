@@ -56,7 +56,7 @@ export function registerBackupCommands(cmd: CliCommand, deps: BackupCommandDeps)
     .command("backup-restore")
     .description("Restore an encrypted backup into an empty directory, after checking every file's checksum")
     .option("--from <file>", "Encrypted backup file (.backup.json.gz.enc), under its original name")
-    .option("--target-dir <dir>", "Directory to restore into; must be empty or not exist yet")
+    .option("--target-dir <dir>", "Directory to restore into; must be empty or not exist yet (Windows: must not exist)")
     .option("--namespace <ns>", "Namespace whose unlocked secure-store opens the backup", "")
     .option("--passphrase <passphrase>", "Original secure-store passphrase, when the secure-store is not unlocked")
     .action(async (...args) => {

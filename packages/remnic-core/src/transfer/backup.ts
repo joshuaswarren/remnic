@@ -1,5 +1,5 @@
 import path from "node:path";
-import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, rmdir } from "node:fs/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { BACKUP_BUNDLE_FORMAT, type BackupRecord, decodeBackupBundle, encodeBackupRecord } from "./backup-bundle.js";
 import { exportMarkdownBundle } from "./export-md.js";
@@ -11,7 +11,6 @@ import {
   fromPosixRelPath,
   listFilesRecursive,
   prepareSafeArchiveRoot,
-  publishDirectory,
   toPosixRelPath,
   writeSafeArchiveTarget,
 } from "./fs-utils.js";
@@ -150,11 +149,18 @@ export async function restoreEncryptedBackup(
     if ((await readdir(targetDir)).length > 0) {
       throw new Error(`${errorPrefix}: 'targetDir' must be empty: ${targetDir}`);
     }
+    // Windows cannot rename onto an existing directory, and removing it first
+    // could lose it when the rename then fails.
+    if (process.platform === "win32") {
+      throw new Error(`${errorPrefix}: on Windows, 'targetDir' must not exist yet: ${targetDir}`);
+    }
   }
 
-  await mkdir(path.dirname(targetDir), { recursive: true });
-  const stagingDir = await mkdtemp(`${targetDir}.restore-`);
+  const parentDir = path.dirname(targetDir);
+  const firstCreatedDir = await mkdir(parentDir, { recursive: true });
+  let stagingDir: string | undefined;
   try {
+    stagingDir = await mkdtemp(`${targetDir}.restore-`);
     const root = await prepareSafeArchiveRoot(stagingDir, errorPrefix, "targetDir");
     for (const file of files) {
       // Paths are unique in the archive, but a case-insensitive file system can
@@ -164,13 +170,21 @@ export async function restoreEncryptedBackup(
       }
       await writeSafeArchiveTarget(root, file.path, file.content);
     }
-    // Refuses a target that something else filled in the meantime.
-    await publishDirectory(stagingDir, targetDir);
+    // Replaces an empty target in one step, and refuses one that something else
+    // filled in the meantime.
+    await rename(stagingDir, targetDir);
   } catch (error) {
-    await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+    if (stagingDir) await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+    if (firstCreatedDir) await removeEmptyDirs(parentDir, firstCreatedDir).catch(() => undefined);
     throw error;
   }
   return { targetDir, restored: files.map((file) => file.path), possiblyDamaged };
+}
+
+/** Remove `dir` and its parents up to `topDir`. Rejects at the first one that is not empty. */
+async function removeEmptyDirs(dir: string, topDir: string): Promise<void> {
+  await rmdir(dir);
+  if (path.relative(topDir, dir) !== "") await removeEmptyDirs(path.dirname(dir), topDir);
 }
 
 async function enforceRetention(outDirAbs: string, retentionDays: number): Promise<void> {

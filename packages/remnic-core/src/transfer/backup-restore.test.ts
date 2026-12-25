@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import fsPromises, { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
@@ -13,7 +14,7 @@ import * as keyring from "../secure-store/keyring.js";
 import { makeTempDir } from "../testing/tmp-dir.js";
 import { backupMemoryDir, restoreEncryptedBackup } from "./backup.js";
 import { encryptCapsuleFile } from "./capsule-crypto.js";
-import { publishDirectory, sha256String } from "./fs-utils.js";
+import { sha256String } from "./fs-utils.js";
 import { snapshotSqliteDatabase } from "./sqlite-snapshot.js";
 
 const PASSPHRASE = "synthetic-test-passphrase";
@@ -173,22 +174,42 @@ test("a snapshot has the rows of a writer that closed after the first read", asy
   }
 });
 
-test("publishing a restore keeps the target when it fails", async () => {
-  const dir = await makeTempDir("publish-directory-");
-  try {
-    const staging = path.join(dir, "staging");
-    const target = path.join(dir, "target");
-    await mkdir(target);
-    await assert.rejects(publishDirectory(staging, target));
-    assert.deepEqual(await readdir(target), []);
+test("a restore whose last step fails keeps the target", { skip: process.platform === "win32" }, async (t) => {
+  await withUnlockedStore(async (memDir, workDir) => {
+    const file = { encoding: "utf8", content: "a", ...sha256String("a") };
+    const archivePath = await sealBundle(memDir, workDir, {
+      format: "remnic.backup.v2",
+      records: [{ path: "facts/a.md", ...file }],
+    });
+    const targetDir = path.join(workDir, "restored");
+    await mkdir(targetDir);
+    const before = await readdir(workDir);
 
-    await mkdir(staging);
-    await writeFile(path.join(target, "other.md"), "other");
-    await assert.rejects(publishDirectory(staging, target));
-    assert.equal(await readFile(path.join(target, "other.md"), "utf8"), "other");
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+    const realRename = fsPromises.rename;
+    let beforePublish = async (): Promise<void> => {
+      throw new Error("injected rename failure");
+    };
+    const mocked = t.mock.method(fsPromises, "rename", async (from: string, to: string) => {
+      if (to === targetDir) await beforePublish();
+      await realRename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      const restore = () => restoreEncryptedBackup({ archivePath, targetDir, memoryDir: memDir });
+      await assert.rejects(restore(), /injected rename failure/);
+      assert.deepEqual(await readdir(targetDir), []);
+      assert.deepEqual(await readdir(workDir), before);
+
+      // Something else fills the target just before the last step.
+      beforePublish = () => writeFile(path.join(targetDir, "other.md"), "other");
+      await assert.rejects(restore());
+      assert.deepEqual(await readdir(targetDir), ["other.md"]);
+      assert.deepEqual(await readdir(workDir), before);
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
 });
 
 test("encrypted backup fails instead of making an archive that cannot be restored", async (t) => {
@@ -238,6 +259,11 @@ test("a restore that fails while writing leaves the target and its parent as the
     const before = await readdir(workDir);
     await assert.rejects(restoreEncryptedBackup({ archivePath, targetDir, memoryDir: memDir }));
     assert.deepEqual(await readdir(targetDir), []);
+    assert.deepEqual(await readdir(workDir), before);
+
+    // Parent directories that the restore had to create go away too.
+    const nestedDir = path.join(workDir, "new", "parent", "restored");
+    await assert.rejects(restoreEncryptedBackup({ archivePath, targetDir: nestedDir, memoryDir: memDir }));
     assert.deepEqual(await readdir(workDir), before);
   });
 });
