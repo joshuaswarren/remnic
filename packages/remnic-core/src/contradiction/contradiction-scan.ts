@@ -239,7 +239,7 @@ interface PairGenResult {
   leftToUser: number;
 }
 
-async function generatePairs(
+export async function generatePairs(
   memories: MemoryFile[],
   getExistingPair: (pairId: string) => ContradictionPair | undefined,
   scanConfig: PluginConfig["contradictionScan"],
@@ -381,12 +381,11 @@ async function generatePairs(
       if (!hasCapacity()) break;
       const id = mem.frontmatter.id!;
       try {
-        const hits = (await embeddingLookup(mem.content, 20)).sort((a, b) =>
-          b.score - a.score || a.id.localeCompare(b.id),
-        );
+        const hits = (await embeddingLookup(mem.content, 20))
+          .filter(({ score }) => Number.isFinite(score) && score >= scanConfig.similarityFloor)
+          .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
         for (const hit of hits) {
           if (!hasCapacity()) break embeddingPairs;
-          if (hit.score < scanConfig.similarityFloor) continue;
           if (hit.id === id) continue;
           const peer = memoryById.get(hit.id);
           if (!peer) continue;
