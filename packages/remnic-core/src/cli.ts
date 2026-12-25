@@ -823,15 +823,37 @@ let dashboardOperationChain: Promise<void> = Promise.resolve();
 let activeAccessHttpServer: AccessHttpServerLike | null = null;
 let accessHttpOperationChain: Promise<void> = Promise.resolve();
 
-function parseDashboardPort(value: unknown, fallback = 4319): number {
+/**
+ * Strict `--port` parse for the serve commands: `parseInt` silently truncates
+ * (`--port 43x` bound port 43!) and the old NaN check silently fell back to
+ * the default (`--port abc` bound the default), either of which rewrites the
+ * operator's flag into a different bind. Reject instead (checklist §1).
+ */
+export function parseBindPort(value: unknown, fallback: number, label = "port"): number {
   if (value === undefined || value === null || String(value).trim().length === 0) {
     return fallback;
   }
   const port = Number(String(value).trim());
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new Error("dashboard port must be an integer from 0 to 65535");
+    throw new Error(`${label} must be an integer from 0 to 65535`);
   }
   return port;
+}
+
+/** Strict positive-integer flag parse, same refusal contract as parseBindPort. */
+export function parsePositiveIntFlag(value: unknown, fallback: number, label: string): number {
+  if (value === undefined || value === null || String(value).trim().length === 0) {
+    return fallback;
+  }
+  const parsed = Number(String(value).trim());
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new Error(`${label} must be a positive integer`);
+  }
+  return parsed;
+}
+
+function parseDashboardPort(value: unknown, fallback = 4319): number {
+  return parseBindPort(value, fallback, "dashboard port");
 }
 
 async function withWebDavLock<T>(operation: () => Promise<T>): Promise<T> {
@@ -6693,11 +6715,11 @@ export function registerCli(
           if (allowlistDirs.length === 0) {
             throw new Error("missing --allowlist");
           }
-          const portRaw = parseInt(String(options.port ?? "8080"), 10);
+          const port = parseBindPort(options.port, 8080, "--port");
           const status = await runWebDavServeCliCommand({
             allowlistDirs,
             host: typeof options.host === "string" ? options.host : "127.0.0.1",
-            port: Number.isFinite(portRaw) ? portRaw : 8080,
+            port,
             authUsername: typeof options.username === "string" ? options.username : undefined,
             authPassword: typeof options.password === "string" ? options.password : undefined,
           });
@@ -6775,8 +6797,8 @@ export function registerCli(
         .option("--trust-principal-header", "Trust the X-Engram-Principal header for per-request principal resolution. Only enable when the server is behind a trusted proxy or when the auth token provides sufficient trust.")
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
-          const portRaw = parseInt(String(options.port ?? "4318"), 10);
-          const maxBodyBytesRaw = parseInt(String(options.maxBodyBytes ?? "131072"), 10);
+          const port = parseBindPort(options.port, 4318, "--port");
+          const maxBodyBytes = parsePositiveIntFlag(options.maxBodyBytes, 131072, "--max-body-bytes");
           // Start the HTTP server FIRST so the port is available immediately,
           // then initialize the orchestrator in the background.  Recall requests
           // that arrive during warmup still work — orchestrator.recall() awaits
@@ -6799,10 +6821,10 @@ export function registerCli(
             service: accessService,
             enabled: true,
             host: typeof options.host === "string" ? options.host : "127.0.0.1",
-            port: Number.isFinite(portRaw) ? portRaw : 4318,
+            port,
             authToken: cliTokenOverride ?? resolvedConfigAuthToken,
             principal: resolveAccessPrincipalOverride(options.principal, orchestrator.config.agentAccessHttp.principal),
-            maxBodyBytes: Number.isFinite(maxBodyBytesRaw) ? maxBodyBytesRaw : 131072,
+            maxBodyBytes,
             writeRateLimitMaxRequests: orchestrator.config.agentAccessHttp.writeRateLimitMaxRequests,
             writeRateLimitWindowMs: orchestrator.config.agentAccessHttp.writeRateLimitWindowMs,
             trustPrincipalHeader: options.trustPrincipalHeader === true || orchestrator.config.agentAccessHttp.trustPrincipalHeader === true,
