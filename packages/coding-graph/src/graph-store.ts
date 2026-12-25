@@ -2418,8 +2418,6 @@ export class GraphStore {
     }
     if (
       query.edgeTypes !== undefined &&
-      // `e === String(e)` holds only for primitive strings (the anti-slop
-      // gate forbids `typeof` on changed lines).
       (!Array.isArray(query.edgeTypes) || !query.edgeTypes.every((e) => e === String(e)))
     ) {
       return { ok: false, code: "invalid_query" };
