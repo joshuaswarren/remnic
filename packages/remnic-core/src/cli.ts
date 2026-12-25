@@ -9402,12 +9402,22 @@ function formatTranscript(entries: TranscriptEntry[]): string {
     .join("\n");
 }
 
-function parseDuration(duration: string): number {
-  // Parse strings like "12h", "30m", "2h30m"
-  const hours = duration.match(/(\d+)h/);
-  const minutes = duration.match(/(\d+)m/);
-  let total = 0;
-  if (hours) total += parseInt(hours[1], 10);
-  if (minutes) total += parseInt(minutes[1], 10) / 60;
-  return total || 12; // Default to 12 hours
+export function parseDuration(duration: string): number {
+  // Parse strings like "12h", "30m", "2h30m". The WHOLE token must match:
+  // the old loose searches read the "5h" tail of "1.5h" as 5 hours, and the
+  // `|| 12` fallback silently rewrote "0h", "0m" and "90s" to 12 hours —
+  // the operator's flag became a different lookback window. Refuse instead.
+  const match = duration.trim().match(/^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?$/);
+  if (!match || (match[1] === undefined && match[2] === undefined)) {
+    throw new Error(
+      `Invalid --recent '${duration}'. Expected a duration like "12h", "30m" or "2h30m".`,
+    );
+  }
+  const hours = match[1] === undefined ? 0 : Number.parseFloat(match[1]);
+  const minutes = match[2] === undefined ? 0 : Number.parseFloat(match[2]);
+  const total = hours + minutes / 60;
+  if (!Number.isFinite(total)) {
+    throw new Error(`Invalid --recent '${duration}'. Expected a finite duration.`);
+  }
+  return total;
 }
