@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -24,6 +24,7 @@ import {
   openProjectionReadonly,
 } from "../memory-projection-store.js";
 import { openBetterSqlite3, type BetterSqlite3Database } from "../runtime/better-sqlite.js";
+import { publishPreparedProjection } from "./projection-journal.js";
 import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 
 const MEMORY_IDS_SQL = "SELECT memory_id FROM memory_current ORDER BY memory_id";
@@ -256,4 +257,27 @@ test("rebuild removes orphaned WAL sidecars when the projection file is gone", a
       reader.close();
     }
   });
+});
+
+test("publish refuses the swap when a stale sidecar cannot be removed", async () => {
+  // A surviving -wal beside the renamed file replays into the new database, so
+  // publication must fail rather than rename next to it. A non-empty directory
+  // at the -wal path makes the best-effort rm fail deterministically.
+  const dir = await mkdtemp(path.join(os.tmpdir(), "proj-publish-"));
+  try {
+    const out = path.join(dir, "memory-projection.db");
+    const staged = `${out}.staged.tmp`;
+    await writeFile(out, "live");
+    await writeFile(staged, "staged");
+    await mkdir(`${out}-wal`, { recursive: true });
+    await writeFile(path.join(`${out}-wal`, "held"), "x");
+
+    await assert.rejects(
+      publishPreparedProjection(staged, out, undefined),
+      /could not remove stale journal sidecars/,
+    );
+    assert.equal(await readFile(out, "utf8"), "live", "the live file is untouched");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

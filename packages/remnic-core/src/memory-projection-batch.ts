@@ -198,6 +198,15 @@ export function __closeProjectedPathCensusesForTest(): void {
   projectedPathCensuses.clear();
 }
 
+/**
+ * Retire a projection path's persistent WAL census connection before its file
+ * is replaced. Publication must call this before removing the file's `-wal`/`-shm`
+ * sidecars, or a live reader keeps holding sidecars the rename discards.
+ */
+export function retireProjectedPathCensus(dbPath: string): void {
+  dropWalPathCensus(dbPath);
+}
+
 /** A relative path that `path.resolve` would only append: no empty, `.` or `..` segment. */
 function isPlainRelativePath(relative: string): boolean {
   const bounded = `/${relative}/`;

@@ -6,6 +6,7 @@ import {
   openBetterSqlite3,
   type BetterSqlite3Database,
 } from "../runtime/better-sqlite.js";
+import { retireProjectedPathCensus } from "../memory-projection-batch.js";
 import { commitPreparedFileAtomically } from "./atomic-file.js";
 
 // Settlement runs on the daemon's event-loop thread, so it must never wait on
@@ -17,14 +18,30 @@ const PROJECTION_SIDECARS = ["-journal", "-wal", "-shm"] as const;
 /**
  * Remove every journal sidecar the file being replaced could leave behind.
  * A rename moves only the main file: a surviving `-journal` or `-wal` would be
- * replayed into the NEW database on its next read-write open.
+ * replayed into the NEW database on its next read-write open. At publish time
+ * removal is authoritative (`mustRemove`): a best-effort failure would install
+ * the new file beside a stale sidecar that replays into it, so the swap is
+ * refused instead.
  */
-async function removeProjectionSidecars(dbPath: string): Promise<void> {
-  await Promise.all(
-    PROJECTION_SIDECARS.map((suffix) =>
-      rm(`${dbPath}${suffix}`, { force: true }).catch(() => undefined),
-    ),
-  );
+async function removeProjectionSidecars(dbPath: string, mustRemove = false): Promise<void> {
+  const failed = (
+    await Promise.all(
+      PROJECTION_SIDECARS.map(async (suffix) => {
+        try {
+          await rm(`${dbPath}${suffix}`, { force: true });
+          return null;
+        } catch (err) {
+          return `${dbPath}${suffix}: ${displayErrorDetail(err)}`;
+        }
+      }),
+    )
+  ).filter((miss): miss is string => miss !== null);
+  if (mustRemove && failed.length > 0) {
+    throw new Error(
+      `memory projection: could not remove stale journal sidecars before the swap ` +
+        `(${failed.join("; ")}); refusing to publish beside a sidecar that would replay`,
+    );
+  }
 }
 
 /**
@@ -106,6 +123,9 @@ export async function publishPreparedProjection(
     // publish, and checking before the sidecar removal means an abort can
     // never leave the live file stripped of its journal files.
     await beforeSwap?.();
-    await removeProjectionSidecars(outputPath);
+    // Retire the path's WAL census connection first: a live reader would
+    // otherwise keep holding the sidecars the rename discards.
+    retireProjectedPathCensus(outputPath);
+    await removeProjectionSidecars(outputPath, true);
   });
 }
