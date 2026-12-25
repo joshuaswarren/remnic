@@ -709,6 +709,15 @@ async function main(): Promise<number> {
       // maps to no project key cannot anchor the exclusion, so the check
       // refuses instead of comparing against nothing.
       const homeProjectKey = watercoolerProjectKey(homeNamespace ?? "");
+      const adjacent = homeProjectKey
+        ? discovery.patterns.filter(
+            (pattern) =>
+              pattern.projects.length > 0 &&
+              pattern.members.length > 0 &&
+              pattern.projects.some((project) => project !== homeProjectKey) &&
+              pattern.members.every((member) => watercoolerProjectKey(member.namespace) !== homeProjectKey)
+          )
+        : [];
       if (!homeProjectKey) {
         log.record(
           "adjacent-repo-discovery",
@@ -716,13 +725,6 @@ async function main(): Promise<number> {
           "the home namespace does not map to a project key under the server's rule; cannot tell home from adjacent"
         );
       } else {
-        const adjacent = discovery.patterns.filter(
-          (pattern) =>
-            pattern.projects.length > 0 &&
-            pattern.members.length > 0 &&
-            pattern.projects.some((project) => project !== homeProjectKey) &&
-            pattern.members.every((member) => watercoolerProjectKey(member.namespace) !== homeProjectKey)
-        );
         log.record(
           "adjacent-repo-discovery",
           adjacent.length > 0,
