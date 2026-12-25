@@ -63,10 +63,13 @@ test("the policy is a passthrough too when the cron policy is disabled", () => {
 });
 
 test("a cron standard query collapses whitespace and truncates to the char floor", () => {
-  const long = "deploy notes ".repeat(30).trim(); // 390 chars
-  const got = buildRecallQueryPolicy(long, ":cron:nightly:", cfg({ cronRecallNormalizedQueryMaxChars: 50 }));
+  const unit = "deploy   notes\tacross\nmany   spaces "; // runs of spaces, a tab, a newline
+  const messy = unit.repeat(20);
+  const got = buildRecallQueryPolicy(messy, ":cron:nightly:", cfg({ cronRecallNormalizedQueryMaxChars: 50 }));
   assert.equal(got.promptShape, "standard");
   assert.equal(got.retrievalQuery.length, 120); // the 50-char config floors to 120
+  assert.equal(got.retrievalQuery, messy.replace(/\s+/g, " ").trim().slice(0, 120)); // collapsed, then truncated
+  assert.equal(/[\t\n]| {2}/.test(got.retrievalQuery), false);
   assert.equal(got.retrievalBudgetMode, "full");
 });
 
@@ -112,23 +115,40 @@ test("an instruction-heavy cron query is compacted: paths stripped, identifiers 
   ];
   while (lines.length < 24) lines.push(`filler line ${lines.length}`);
   const prompt = lines.join("\n");
-  const got = buildRecallQueryPolicy(prompt, ":cron:n:", cfg({ cronRecallInstructionHeavyTokenCap: 24 })); // cap high enough that the identifiers survive the slice
+  // maxChars far past the token count so only the token cap can do the cutting; the fixture yields 30 unique tokens
+  const got = buildRecallQueryPolicy(
+    prompt,
+    ":cron:n:",
+    cfg({ cronRecallInstructionHeavyTokenCap: 24, cronRecallNormalizedQueryMaxChars: 4000 })
+  );
   assert.equal(got.promptShape, "instruction_heavy");
   assert.equal(got.retrievalBudgetMode, "minimal");
+  assert.equal(got.retrievalQuery.split(" ").length, 24); // the token cap binds
+  assert.equal(got.retrievalQuery.includes("noise"), false); // token 25 fell off the end
   assert.equal(got.retrievalQuery.includes("~/services"), false); // filesystem paths stripped
   assert.equal(got.retrievalQuery.includes("infra:deploy"), true); // identifiers kept whole, lowercased
   assert.equal(got.retrievalQuery.split("infra:deploy").length - 1, 1); // deduplicated
-  assert.ok(got.retrievalQuery.length > 0);
 });
 
 test("an all-paths prompt compacts to nothing and falls back to the normalized prompt", () => {
-  const got = buildRecallQueryPolicy(
-    "~/a/b/c and /usr/local/bin/d",
-    ":cron:n:",
-    cfg({ cronRecallNormalizedQueryMaxChars: 120 })
-  );
+  // instruction-heavy shape (4 headings +2, 24 lines +2, 20 bullets +1, path density +1, 16 imperatives +1 = 7)
+  // whose every content word is a path or a stopword, so the compact query comes out empty
+  const prompt = [
+    "goal: ~/gh/aa",
+    "output format: ~/of/bb",
+    "data gathering: ~/dg/cc",
+    "return: ~/rt/dd",
+    ...Array.from({ length: 16 }, (_, n) => `- run ~/b${n}/xx`),
+    "- ~/pad0/yy",
+    "- ~/pad1/yy",
+    "- ~/pad2/yy",
+    "- ~/pad3/yy",
+  ].join("\n");
+  const got = buildRecallQueryPolicy(prompt, ":cron:n:", cfg({ cronRecallNormalizedQueryMaxChars: 120 }));
+  assert.equal(got.promptShape, "instruction_heavy"); // the instruction-heavy path ran
+  assert.equal(got.retrievalBudgetMode, "minimal");
   assert.ok(got.retrievalQuery.length > 0); // the empty compact query fell back
-  assert.ok(got.retrievalQuery.length <= 120);
+  assert.equal(got.retrievalQuery, prompt.replace(/\s+/g, " ").trim().slice(0, 120)); // to the normalized prompt
 });
 
 test("the empty prompt answers an empty query, not a crash", () => {
