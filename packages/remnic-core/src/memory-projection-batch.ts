@@ -11,7 +11,7 @@ import {
   parseCurrentRow,
   releaseProjectionRead,
 } from "./memory-projection-store.js";
-import { readProjectedPathStamp } from "./memory-projection-stamp.js";
+import { readProjectedPathStamp, readProjectionBuildId } from "./memory-projection-stamp.js";
 import { createProjectedPathResolver } from "./projected-memory-path.js";
 
 export interface ProjectedMemoryStateBatch {
@@ -64,16 +64,15 @@ function* readStateChunks(
         WHERE memory_id IN (SELECT value FROM json_each(?))
       `,
     );
-    const readMeta = () =>
-      // SAFETY: the SELECT names these two columns, `key` is TEXT, and each value is checked where it is used.
-      new Map<string, unknown>(
-        (db.prepare("SELECT key, value FROM meta WHERE key IN ('rebuiltAt', 'complete')").all() as Array<{
-          key: string;
-          value: unknown;
-        }>).map((row) => [row.key, row.value]),
-      );
-    // Read before the rows, so that no row is older than what this says about them.
-    const meta = readMeta();
+    // Both are read before the rows, so that no row is older than what they say about it.
+    const buildId = readProjectionBuildId(db);
+    // SAFETY: the SELECT names these two columns, `key` is TEXT, and each value is checked where it is used.
+    const meta = new Map<string, unknown>(
+      (db.prepare("SELECT key, value FROM meta WHERE key IN ('rebuiltAt', 'complete')").all() as Array<{
+        key: string;
+        value: unknown;
+      }>).map((row) => [row.key, row.value]),
+    );
     let released = false;
     const states = new Map<string, MemoryProjectionCurrentState>();
     const ids = [...memoryIds];
@@ -94,7 +93,7 @@ function* readStateChunks(
       states,
       rebuiltAt: typeof rebuiltAt === "string" ? rebuiltAt : null,
       // Rows from two builds do not cover every memory, whatever each build says about itself.
-      complete: meta.get("complete") === "true" && (!released || readMeta().get("rebuiltAt") === rebuiltAt),
+      complete: meta.get("complete") === "true" && (!released || readProjectionBuildId(db) === buildId),
     };
   } catch {
     return null;

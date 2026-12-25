@@ -101,7 +101,18 @@ test("a publish that is locked out for its whole wait keeps the live projection 
     assert.deepEqual(existsSync(backups) ? await readdir(backups) : [], [], "a rebuild that failed leaves no backup");
 
     projectionPublishTiming.waitMs = waitMs;
-    await rebuildMemoryProjection({ memoryDir, dryRun: false });
+    const now = new Date("2026-03-01T00:00:00.250Z");
+    const { backupPath } = await rebuildMemoryProjection({ memoryDir, dryRun: false, now });
+    assert.ok(backupPath);
+    const later = await runSqlInSecondProcess(dbPath, "BEGIN IMMEDIATE");
+    projectionPublishTiming.waitMs = 200;
+    try {
+      const sameSecond = new Date("2026-03-01T00:00:00.750Z");
+      await assert.rejects(rebuildMemoryProjection({ memoryDir, dryRun: false, now: sameSecond }), /stayed locked/);
+    } finally {
+      await later.release();
+    }
+    assert.equal(rows(backupPath, "memory_id").integrity, "ok", "the backup of a rebuild from the same second is kept");
     assert.deepEqual(rows(dbPath, "memory_id"), { values: [...IDS, "fact-d"], integrity: "ok" });
   });
 });

@@ -9,7 +9,7 @@
  * good, a connection that is open during a publish just sees the new content in
  * its next transaction.
  */
-import { lstatSync, statSync, truncateSync } from "node:fs";
+import { existsSync, lstatSync, statSync, truncateSync } from "node:fs";
 import { copyFile, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -17,10 +17,14 @@ import { z } from "zod";
 import { log } from "../logger.js";
 import { readProjectionBuildId } from "../memory-projection-stamp.js";
 import { type BetterSqlite3Database, displayErrorDetail, openBetterSqlite3 } from "../runtime/better-sqlite.js";
+import { type HeldFileLockController, withHeldFileLock } from "../utils/serialize-mutations.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
 
-/** How long a copy waits for other connections in all, and between two tries. */
+/** How long a rebuild waits for another one, and a copy for other connections; and the wait between two tries. */
 export const projectionPublishTiming = { waitMs: 30_000, retryMs: 50 };
+
+/** Shorter than the wait, so that a rebuild gets past the lock of one that died. */
+const PUBLISH_LOCK_STALE_MS = 10_000;
 
 /** Pages per event-loop turn: 4 MB at the default page size. */
 const PAGES_PER_STEP = 1000;
@@ -77,8 +81,13 @@ async function foldWal(live: BetterSqlite3Database): Promise<void> {
   }
 }
 
-/** One try. False when another connection was in the way and nothing was published. */
-async function tryPublish(stagedPath: string, livePath: string, signal: AbortSignal | undefined): Promise<boolean> {
+/** One try, by the holder of `lock`. False when another connection was in the way and nothing was published. */
+async function tryPublish(
+  stagedPath: string,
+  livePath: string,
+  lock: HeldFileLockController,
+  signal: AbortSignal | undefined,
+): Promise<boolean> {
   let live: BetterSqlite3Database | undefined;
   let staged: BetterSqlite3Database | undefined;
   try {
@@ -91,9 +100,11 @@ async function tryPublish(stagedPath: string, livePath: string, signal: AbortSig
       live.pragma(`journal_mode = ${samePageSize ? "WAL" : "DELETE"}`);
     } catch (err) {
       if (!damagedSchema.safeParse(err).success) throw err;
+      // Only a publish can repair the file, and only the holder of the lock publishes. So it is still damaged,
+      // unless the lock was lost: then somebody else may have repaired it, and the next try looks again.
+      if (!(await lock.refresh())) return false;
       log.warn(`memory projection: the live file is damaged and is emptied for the rebuilt one: ${displayErrorDetail(err)}`);
       // Emptied and not replaced, for the reason at the top. SQLite takes an empty file for a new database.
-      // In the same turn as the check, so that nothing in this process can repair it in between.
       truncateSync(livePath);
       return false;
     }
@@ -115,11 +126,26 @@ async function tryPublish(stagedPath: string, livePath: string, signal: AbortSig
  * content they started with until their transaction ends. A writer waits, or
  * gets `SQLITE_BUSY`, while the pages are copied. Rejects, with the live
  * projection unchanged, when it stays locked for the whole wait.
+ *
+ * One rebuild publishes at a time, across processes. Without that a rebuild
+ * could take the build of another one for a sign that its own did not land, and
+ * put its older rows back, or empty a damaged file that the other has repaired.
  */
 export async function publishProjection(stagedPath: string, livePath: string, signal?: AbortSignal): Promise<void> {
-  // Writing through a link would change a file outside the store. The link itself goes, as it did under a rename.
-  if (lstatSync(livePath, { throwIfNoEntry: false })?.isSymbolicLink()) await rm(livePath);
-  await untilUnlocked("publish the rebuilt one", signal, () => tryPublish(stagedPath, livePath, signal));
+  const { waitMs } = projectionPublishTiming;
+  // Named like a side file of the database, so that offline sync leaves it out too.
+  await withHeldFileLock(`${livePath}-publish.lock`, { staleMs: PUBLISH_LOCK_STALE_MS, maxWaitMs: waitMs }, async (acquired, lock) => {
+    if (!acquired) {
+      throw new Error(
+        lock.failure === "timeout"
+          ? `memory projection: another rebuild was still publishing after ${waitMs / 1000} s; this one is not published`
+          : "memory projection: could not create the publish lock; the rebuilt projection is not published",
+      );
+    }
+    // Writing through a link would change a file outside the store. The link itself goes, as it did under a rename.
+    if (lstatSync(livePath, { throwIfNoEntry: false })?.isSymbolicLink()) await rm(livePath);
+    await untilUnlocked("publish the rebuilt one", signal, () => tryPublish(stagedPath, livePath, lock, signal));
+  });
 }
 
 /**
@@ -153,4 +179,32 @@ export async function backupLiveProjection(livePath: string, backupPath: string,
     return true;
   });
   return true;
+}
+
+/**
+ * Back the live projection up to `<stamp folder>/state/<file>` and publish the
+ * staged one. Returns `backupPath`, or undefined when there was nothing to keep.
+ */
+export async function backUpAndPublishProjection(
+  stagedPath: string,
+  livePath: string,
+  backupPath: string | undefined,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (backupPath === undefined) {
+    await publishProjection(stagedPath, livePath, signal);
+    return undefined;
+  }
+  const stampFolder = path.dirname(path.dirname(backupPath));
+  // A stamp is a whole second, so another rebuild can have a backup there already.
+  const shared = existsSync(stampFolder);
+  try {
+    const kept = await backupLiveProjection(livePath, backupPath, signal);
+    await publishProjection(stagedPath, livePath, signal);
+    return kept ? backupPath : undefined;
+  } catch (err) {
+    // The old projection is still in use, so a backup of it would only push out a real one.
+    if (!shared) await rm(stampFolder, { recursive: true, force: true });
+    throw err;
+  }
 }

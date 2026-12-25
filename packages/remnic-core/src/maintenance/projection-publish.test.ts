@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { openSync, statSync, writeSync, closeSync } from "node:fs";
+import { closeSync, openSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { mkdir, readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -20,6 +20,7 @@ import { getMemoryProjectionPath, openProjectionReadonly } from "../memory-proje
 import { type BetterSqlite3Database, openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { runSqlInSecondProcess } from "../testing/second-sqlite-process.js";
 import { withTempDir } from "../testing/tmp-dir.js";
+import { withHeldFileLock } from "../utils/serialize-mutations.js";
 import { backupLiveProjection, projectionPublishTiming, publishProjection } from "./projection-publish.js";
 import { readPublishedProjectionBuildId } from "./projection-support.js";
 import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
@@ -272,20 +273,21 @@ test("a publish that is locked out to the end fails, and the old build stays", a
   });
 });
 
-test("a publish that is cancelled halfway leaves the old build", async () => {
+// The first step of a copy only takes the lock. So there is a look before any page is copied, also when one step is enough.
+for (const [size, rows, cancelAt] of [["one step", 200, 1], ["several steps", 20_000, 2]] as const) {
+test(`a publish of ${size} that is cancelled halfway leaves the old build`, async () => {
   await withFiles(async ({ live, staged }) => {
     build(live, "old", { mode: "wal" });
-    // More pages than one step copies.
-    build(staged, "new", { rows: 20_000 });
+    build(staged, "new", { rows });
     let looks = 0;
     const cancel = watch({
       beforeStep() {
         looks += 1;
-        if (looks === 2) cancel.abort(new Error("the parent is gone"));
+        if (looks === cancelAt) cancel.abort(new Error("the parent is gone"));
       },
     });
     await assert.rejects(publishProjection(staged, live, cancel.signal), /the parent is gone/);
-    assert.equal(looks, 2, "the copy had started");
+    assert.equal(looks, cancelAt, "the copy had started");
     assert.deepEqual(content(live), whole("old"));
     const writer = openBetterSqlite3(live, { timeout: 0 });
     try {
@@ -293,6 +295,68 @@ test("a publish that is cancelled halfway leaves the old build", async () => {
     } finally {
       writer.close();
     }
+  });
+});
+}
+
+test("while another rebuild publishes, a damaged live file is not touched, and the wait has an end", async (t) => {
+  giveUpAfter(t, 200);
+  await withFiles(async ({ live, staged }) => {
+    build(live, "old");
+    build(staged, "new");
+    writeAt(live, 0, 100);
+    const damaged = await readFile(live);
+    await withHeldFileLock(`${live}-publish.lock`, { staleMs: 60_000 }, async (acquired) => {
+      assert.equal(acquired, true);
+      await assert.rejects(publishProjection(staged, live), /another rebuild was still publishing after 0.2 s/);
+      assert.ok((await readFile(live)).equals(damaged), "the other rebuild may be repairing it");
+    });
+    await publishProjection(staged, live);
+    assert.deepEqual(content(live), whole("new"));
+  });
+});
+
+test("a rebuild that has lost the publish lock does not empty a damaged live file", async () => {
+  await withFiles(async ({ live, staged, dir }) => {
+    build(live, "old");
+    build(staged, "new");
+    writeAt(live, 0, 100);
+    const damaged = await readFile(live);
+    const repaired = await readFile(build(path.join(dir, "repaired.sqlite"), "repaired"));
+    let tries = 0;
+    const { signal } = watch({
+      beforeTry() {
+        tries += 1;
+        // The other rebuild takes the lock over, as it does from one that seems dead, and repairs the file later.
+        if (tries === 1) writeFileSync(`${live}-publish.lock`, "1 another-rebuild 2026-01-01T00:00:00.000Z\n");
+        if (tries === 2) {
+          assert.ok(readFileSync(live).equals(damaged), "left for the holder of the lock");
+          writeFileSync(live, repaired);
+        }
+      },
+    });
+    await publishProjection(staged, live, signal);
+    assert.equal(tries, 2);
+    assert.deepEqual(content(live), whole("new"));
+  });
+});
+
+test("rebuilds that publish at the same time do it one after the other, each once", async () => {
+  await withFiles(async ({ live, dir }) => {
+    build(live, "old", { mode: "wal" });
+    const names = ["a", "b", "c"];
+    const staged = names.map((name) => build(path.join(dir, `${name}.sqlite`), name, { rows: 5000 }));
+    let tries = 0;
+    const { signal } = watch({
+      beforeTry() {
+        tries += 1;
+      },
+    });
+    await Promise.all(staged.map((file) => publishProjection(file, live, signal)));
+    assert.equal(tries, names.length, "none was tried again because of another one");
+    const { id } = content(live);
+    assert.ok(names.includes(String(id)));
+    assert.deepEqual(content(live), whole(String(id)));
   });
 });
 
@@ -322,7 +386,7 @@ for (const [name, apply] of Object.entries(damage)) {
         assert.throws(() => open.prepare("SELECT count(*), sum(length(pad)) FROM item").get());
         const kept = path.join(dir, "backup", "old.sqlite");
         assert.equal(await backupLiveProjection(live, kept), true);
-        if (name === "is no database") assert.deepEqual(await readFile(kept), damaged, "the damaged file is kept as it was");
+        if (name === "is no database") assert.ok((await readFile(kept)).equals(damaged), "the damaged file is kept as it was");
         await publishProjection(build(staged, "new"), live);
         assert.equal(statSync(live).ino, ino);
         assert.equal(readProjectionBuildId(open), "new");
@@ -428,20 +492,23 @@ test("a read that pauses while a rebuild is published returns one build", async 
 
     const other = openBetterSqlite3(live);
     try {
-      const change = (db: BetterSqlite3Database, stamp: string) => () =>
-        db.exec(`BEGIN IMMEDIATE; UPDATE memory_current SET entity_ref = '${stamp}'; UPDATE meta SET value = '${stamp}' WHERE key = 'rebuiltAt'; COMMIT`);
+      // Another build with the same `rebuiltAt`, as two rebuilds with the same `now` have.
+      const publish = (db: BetterSqlite3Database, name: string) => () =>
+        db.exec(`BEGIN IMMEDIATE; UPDATE memory_current SET entity_ref = '${name}'; UPDATE meta SET value = '${name}' WHERE key = 'buildId'; COMMIT`);
 
-      const inWal = await duringFirstPause(t, () => readProjectedMemoryStatesInSlices(memoryDir, ids), change(other, "2026-02-03T00:00:00.000Z"));
+      const inWal = await duringFirstPause(t, () => readProjectedMemoryStatesInSlices(memoryDir, ids), publish(other, "build-b"));
       assert.deepEqual([...new Set([...(inWal?.states.values() ?? [])].map((state) => state.entityRef))], ["person-new"]);
       assert.equal(inWal?.rebuiltAt, "2026-02-02T00:00:00.000Z");
       assert.equal(inWal?.complete, true);
 
       // Outside WAL mode the read lets the writer in, so its rows are from both. It must not call them complete.
       assert.equal(other.pragma("journal_mode = DELETE", { simple: true }), "delete");
-      const mixed = await duringFirstPause(t, () => readProjectedMemoryStatesInSlices(memoryDir, ids), change(other, "2026-02-04T00:00:00.000Z"));
-      assert.equal(new Set([...(mixed?.states.values() ?? [])].map((state) => state.entityRef)).size, 2);
-      assert.equal(mixed?.rebuiltAt, "2026-02-03T00:00:00.000Z", "the older stamp, so no row is older than it");
+      const mixed = await duringFirstPause(t, () => readProjectedMemoryStatesInSlices(memoryDir, ids), publish(other, "build-c"));
+      assert.deepEqual([...new Set([...(mixed?.states.values() ?? [])].map((state) => state.entityRef))], ["build-b", "build-c"]);
       assert.equal(mixed?.complete, false);
+      // A pause alone is no reason for doubt.
+      const calm = await duringFirstPause(t, () => readProjectedMemoryStatesInSlices(memoryDir, ids), () => {});
+      assert.equal(calm?.complete, true);
     } finally {
       other.close();
     }

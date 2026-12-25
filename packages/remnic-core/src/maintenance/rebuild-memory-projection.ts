@@ -1,5 +1,5 @@
 import path from "node:path";
-import { mkdir, rm, stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { StorageManager } from "../storage.js";
 import { log } from "../logger.js";
 import {
@@ -49,7 +49,7 @@ import {
 } from "../memory-projection-format.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { settleProjectionJournal } from "./projection-journal.js";
-import { backupLiveProjection, publishProjection } from "./projection-publish.js";
+import { backUpAndPublishProjection } from "./projection-publish.js";
 import { stampProjectionBuild } from "../memory-projection-stamp.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
@@ -1119,12 +1119,7 @@ export async function rebuildMemoryProjection(
     }
     try {
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
-      if (backupPath && !(await backupLiveProjection(outputPath, backupPath, options.signal))) backupPath = undefined;
-      await publishProjection(tempPath, outputPath, options.signal);
-    } catch (err) {
-      // The old projection is still in use, so a backup of it would only push out a real one.
-      if (backupPath) await rm(path.dirname(path.dirname(backupPath)), { recursive: true, force: true });
-      throw err;
+      backupPath = await backUpAndPublishProjection(tempPath, outputPath, backupPath, options.signal);
     } finally {
       await removeProjectionTemp(tempPath);
     }
