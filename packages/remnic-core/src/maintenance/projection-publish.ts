@@ -94,6 +94,8 @@ async function tryPublish(
     staged = openBetterSqlite3(stagedPath, { readonly: true, fileMustExist: true });
     // Creates the file when there is none. SQLite removes side files that a deleted database left behind.
     live = openBetterSqlite3(livePath, { timeout: 0 });
+    // A stale-broken lock can have a new holder by now: that one publishes its own build, not ours.
+    if (!(await lock.refresh())) return false;
     try {
       // In WAL mode readers and the publish do not wait for each other. SQLite cannot change the page size there.
       const samePageSize = live.pragma("page_size", { simple: true }) === staged.pragma("page_size", { simple: true });
@@ -108,8 +110,14 @@ async function tryPublish(
       truncateSync(livePath);
       return false;
     }
+    // The copy rewrites the live file: the ownership must be fresh when it starts, so the window in
+    // which a peer can judge our lock stale and take over is the copy itself, and a peer that did
+    // take over mid-copy publishes instead of us. The build id check below still catches a copy of
+    // a staged build somebody superseded while it was in flight.
+    if (!(await lock.refresh())) return false;
     await copyDatabase(staged, livePath, signal);
     if (readProjectionBuildId(live) !== readProjectionBuildId(staged)) return false;
+    if (!(await lock.refresh())) return false;
     await foldWal(live);
     return true;
   } catch (err) {
@@ -198,16 +206,18 @@ export async function backUpAndPublishProjection(
   const stampFolder = path.dirname(path.dirname(backupPath));
   // A stamp is a whole second, so another rebuild can have a backup there already.
   const shared = existsSync(stampFolder);
+  let kept = false;
   try {
-    const kept = await backupLiveProjection(livePath, backupPath, signal);
+    kept = await backupLiveProjection(livePath, backupPath, signal);
     await publishProjection(stagedPath, livePath, signal);
     return kept ? backupPath : undefined;
   } catch (err) {
     // The old projection is still in use, so a backup of it would only push out a real one.
-    // It is also another rebuild's possible backup folder, so nothing recursive goes:
-    // only this rebuild's own failed backup file, then the emptied dirs, dir by dir.
+    // It is also another rebuild's possible backup folder, so nothing recursive goes: only a
+    // backup file this rebuild itself wrote (kept: a same-second rebuild's file is never ours
+    // to remove), then the emptied dirs, dir by dir.
+    if (!shared && kept) await rm(backupPath, { force: true });
     if (!shared) {
-      await rm(backupPath, { force: true });
       await rmdir(path.dirname(backupPath)).catch(() => {});
       await rmdir(stampFolder).catch(() => {});
     }
