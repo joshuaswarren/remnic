@@ -345,3 +345,47 @@ test("readReviewDeckSnapshot returns corpus version 0 when the sentinel is absen
   assert.equal(snapshot.total, 0);
   assert.deepEqual(snapshot.rows, []);
 });
+
+test("buildReviewDeckPage paginates every row when confidences collide at cursor precision", () => {
+  const rows = [
+    sourceRow({ itemId: "a-first", confidence: 0.5000004, created: "2026-01-01T00:00:00.000Z" }),
+    sourceRow({ itemId: "b-second", confidence: 0.4999996, created: "2026-01-02T00:00:00.000Z" }),
+    sourceRow({ itemId: "c-third", confidence: 0.7, created: "2026-01-03T00:00:00.000Z" }),
+  ];
+  const pageScope = scope();
+  const seen: string[] = [];
+  let cursor: string | undefined;
+  for (let i = 0; i < rows.length + 2; i += 1) {
+    const page = buildReviewDeckPage(rows, { scope: pageScope, cursor, limit: 1 });
+    for (const item of page.items) seen.push(item.itemId);
+    cursor = page.nextCursor;
+    if (cursor === undefined) break;
+  }
+  assert.equal(seen.length, rows.length);
+  assert.deepEqual([...seen].sort(), ["a-first", "b-second", "c-third"]);
+});
+
+test("buildReviewDeckPage paginates every row with out-of-range confidence", () => {
+  const rows = [
+    sourceRow({ itemId: "h-42", confidence: 42, created: "2026-01-02T00:00:00.000Z" }),
+    sourceRow({ itemId: "x-nine", confidence: 9, created: "2026-01-01T00:00:00.000Z" }),
+    sourceRow({ itemId: "y-mid", confidence: 0.5, created: "2026-01-03T00:00:00.000Z" }),
+  ];
+  const pageScope = scope();
+  const seen: string[] = [];
+  let cursor: string | undefined;
+  for (let i = 0; i < rows.length + 2; i += 1) {
+    const page = buildReviewDeckPage(rows, { scope: pageScope, cursor, limit: 1 });
+    for (const item of page.items) seen.push(item.itemId);
+    cursor = page.nextCursor;
+    if (cursor === undefined) break;
+  }
+  assert.equal(seen.length, rows.length);
+  assert.deepEqual([...seen].sort(), ["h-42", "x-nine", "y-mid"]);
+});
+
+test("compareReviewDeckRows stays antisymmetric for non-finite confidence", () => {
+  const nan = sourceRow({ itemId: "n", confidence: Number.NaN, created: "2026-01-01T00:00:00.000Z" });
+  const normal = sourceRow({ itemId: "x", confidence: 0.6, created: "2026-01-01T00:00:00.000Z" });
+  assert.equal(Math.sign(compareReviewDeckRows(nan, normal)), -Math.sign(compareReviewDeckRows(normal, nan)));
+});
