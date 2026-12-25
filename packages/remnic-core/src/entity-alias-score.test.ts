@@ -26,12 +26,23 @@ test("the exact match still wins regardless of what the alias is made of", () =>
   assert.equal(scoreAliasMatch(query, "Person"), 10);
 });
 
-test("a one-character alias has no tokens and no phrase bonus", () => {
-  const query = prepareAliasQuery("tell me about a thing");
-  assert.equal(scoreAliasMatch(query, "a"), 0);
+test("a one-character name still earns the phrase path (w18)", () => {
+  // tokenize drops every token shorter than two characters, so "R" has no
+  // tokens to judge - the distinctive-evidence rule does not apply to it,
+  // and single-letter names keep the phrase match they had on main.
+  const query = prepareAliasQuery("do I use R for stats");
+  assert.equal(scoreAliasMatch(query, "R"), 9);
 });
 
 test("the documented distinctive-token example still scores one", () => {
   const query = prepareAliasQuery("Tell me about Alice");
   assert.equal(scoreAliasMatch(query, "Alice Example"), 1);
+});
+
+test("a two-word alias keeps the full phrase bonus when its second word is short", () => {
+  // "Plan B" has a distinctive token and a short name token: the bonus word
+  // count is the normalized alias's own count (2 words -> 10), not the
+  // filtered token count (which would drop "b" and score 9).
+  const query = prepareAliasQuery("did you see plan b yet");
+  assert.equal(scoreAliasMatch(query, "Plan B"), 10);
 });

@@ -21,15 +21,21 @@ export function scoreAliasMatch(query: AliasQuery, alias: string): number {
   if (!normalizedAlias) return 0;
   if (query.normalized === normalizedAlias) return 10;
   const aliasTokens = tokenize(normalizedAlias);
-  if (aliasTokens.length === 0) return 0;
   // The phrase hit earns its bonus only on distinctive evidence, the same
   // rule the token-overlap path below enforces: an alias made only of
   // generic affix tokens ("person", "team") phrase-matches nearly every
   // query about that kind of entity and used to score 9 through this path
-  // while the same evidence scored at most 1 through tokens.
-  if (containsPhrase(query.normalized, normalizedAlias) && aliasTokens.some((token) => !isAliasAffixToken(token))) {
-    return 8 + Math.min(aliasTokens.length, 3);
+  // while the same evidence scored at most 1 through tokens. The rule
+  // applies only when there are tokens to judge: an alias too short to
+  // tokenize (a one-character name like "R" or a CJK glyph) keeps the
+  // phrase path it always had.
+  if (
+    containsPhrase(query.normalized, normalizedAlias)
+    && (aliasTokens.length === 0 || aliasTokens.some((token) => !isAliasAffixToken(token)))
+  ) {
+    return 8 + Math.min(normalizedAlias.split(/\s+/).length, 3);
   }
+  if (aliasTokens.length === 0) return 0;
   const overlap = aliasTokens.filter((token) => query.tokens.has(token)).length;
   if (overlap === 0) return 0;
   // Cross-entity contamination guard (#682 PR 2/3 R-2). For multi-token
