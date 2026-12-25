@@ -1466,3 +1466,7 @@ export type { ActiveContextAdapter, ActiveContextMessage, ActiveContextPlan, Mem
 export * from "./rustscrapling-ledger.js";
 export { createBufferSessionStore, registerBufferSessionStoreMode, resolveBufferSessionStoreMode } from "./storage/buffer-session-store.js";
 export type { BufferSessionStore, BufferSessionStoreHost, BufferSessionStoreMode } from "./storage/buffer-session-store.js";
+
+// WB #377 / T-MEM transfer (issue #17819 PR-B1): cluster-conditioned
+// semantic canonicalization + needCurrentOnly recall pin.
+export * from "./csc-canonicalization.js";

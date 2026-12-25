@@ -847,6 +847,7 @@ export class RecallSearchPipelineCoordinator {
         recallNamespaces: options.recallNamespaces,
         requestingConnector: options.requestingConnector,
         stateViewActive: options.stateViewActive,
+        needCurrentOnly: options.needCurrentOnly,
       },
     );
     results = boostInput.results;
@@ -868,6 +869,7 @@ export class RecallSearchPipelineCoordinator {
                   allowLifecycleFiltered: true,
                   asOfMs: options.asOfMs, asOfTsMs: options.asOfTsMs,
                   stateViewActive: options.stateViewActive,
+                  needCurrentOnly: options.needCurrentOnly,
                   requestingConnector: options.requestingConnector,
                 },
               ),
@@ -887,6 +889,7 @@ export class RecallSearchPipelineCoordinator {
                 allowLifecycleFiltered: true,
                 asOfMs: options.asOfMs, asOfTsMs: options.asOfTsMs,
                 stateViewActive: options.stateViewActive,
+                needCurrentOnly: options.needCurrentOnly,
                 requestingConnector: options.requestingConnector,
               },
             ));
@@ -1137,7 +1140,11 @@ export class RecallSearchPipelineCoordinator {
     // #2859: anchors are namespace-qualified and include the successor
     // `supersedes` back-pointer (see StateViewAnchorTracker); superseded
     // rows defer admission to the post-pass fixpoint.
-    const stateViewActive = options?.stateViewActive === true;
+    // WB #377: needCurrentOnly suppresses state-view admission at this
+    // gate too — a state view exists to render superseded chains, which
+    // the flag excludes.
+    const needCurrentOnly = options?.needCurrentOnly === true;
+    const stateViewActive = options?.stateViewActive === true && !needCurrentOnly;
     const stateViewAnchors = stateViewActive ? new StateViewAnchorTracker() : null;
     const stateViewDeferred: number[] = [];
     const stateViewBuilt: (QmdSearchResult | null)[] | null = stateViewActive
@@ -1266,7 +1273,10 @@ export class RecallSearchPipelineCoordinator {
           // isValidAsOf stays the authoritative historical gate.
           shouldFilterSupersededFromRecall(memory.frontmatter, {
             enabled: lifecycleCaps.temporalSupersession,
-            includeInRecall: this.deps.config.temporalSupersessionIncludeInRecall,
+            // WB #377: needCurrentOnly overrides the audit include-in-recall
+            // opt-in — superseded rows never enter the packet.
+            includeInRecall:
+              this.deps.config.temporalSupersessionIncludeInRecall && !needCurrentOnly,
           })
         ) {
           if (stateViewActive) {

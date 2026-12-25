@@ -197,6 +197,14 @@ export function isCreatedOnOrBefore(
 export interface TemporalRecallPins {
   asOfMs?: number;
   asOfTsMs?: number;
+  /**
+   * WB #377 / T-MEM transfer (PR-B1): when `true`, recall surfaces only
+   * current-status records — superseded rows never enter the packet even
+   * under `temporalSupersessionIncludeInRecall` audit mode or an active
+   * #1952 state view. An `asOf` pin stays authoritative: at a pinned
+   * instant the `[valid_at, invalid_at)` gate already defines currentness.
+   */
+  needCurrentOnly?: boolean;
 }
 
 /** Recall sections whose every row is checked against the `asOf` pin. */

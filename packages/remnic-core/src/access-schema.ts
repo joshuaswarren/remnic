@@ -184,6 +184,13 @@ export const recallRequestSchema = z.object({
    * effect, so this can never perturb ordinary recalls.
    */
   stateView: z.boolean().optional(),
+  /**
+   * WB #377 / T-MEM transfer (PR-B1): when `true`, recall surfaces only
+   * current-status facts — superseded rows are excluded even under
+   * `temporalSupersessionIncludeInRecall` audit mode or an active
+   * `stateView`/`recallStateViews` view. `asOf` pins stay authoritative.
+   */
+  needCurrentOnly: z.boolean().optional(),
   /** Per-call QCQ framing opt-in (Workbooks #273): query before and after the recalled context. */
   qcq: z.boolean().optional(),
   /**

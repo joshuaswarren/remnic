@@ -260,6 +260,15 @@ export interface RecallInvocationOptions {
    * config flag; a change-intent query is still required for any effect.
    */
   stateView?: boolean;
+  /**
+   * WB #377 / T-MEM transfer (PR-B1): when `true`, recall returns only
+   * current-status facts — superseded rows are dropped even under
+   * `temporalSupersessionIncludeInRecall` audit mode, and #1952 state-view
+   * admission is suppressed (state views exist to render superseded
+   * chains). Independent of `asOf`: a pinned instant defines "current"
+   * through the `[valid_at, invalid_at)` gate.
+   */
+  needCurrentOnly?: boolean;
   /** Per-call QMD options (HTTP/MCP `searchOptions`). */
   searchOptions?: SearchQueryOptions;
   /**

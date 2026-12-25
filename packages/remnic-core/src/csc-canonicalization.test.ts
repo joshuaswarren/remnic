@@ -1,0 +1,173 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  canonicalizeFactsCsc,
+  computeCscMutualKnnEdges,
+  type CscFact,
+} from "./csc-canonicalization.js";
+
+function fact(id: string, fields: Partial<CscFact> = {}): CscFact {
+  return { id, content: id, ...fields };
+}
+
+/** 2-D embedding at the given angle (degrees) from the x-axis. */
+function vec(deg: number): number[] {
+  const rad = (deg * Math.PI) / 180;
+  return [Math.cos(rad), Math.sin(rad)];
+}
+
+test("mutual-kNN edge requires BOTH directions — one-way neighbor does not cluster", () => {
+  // a and b are each other's nearest neighbor; c's nearest is b but b's is a.
+  const edges = computeCscMutualKnnEdges([vec(0), vec(1), vec(89)], 1);
+  assert.deepEqual(edges, [[0, 1]]);
+});
+
+test("mutual-kNN clips k to n-1", () => {
+  const edges = computeCscMutualKnnEdges([vec(0), vec(0)], 99);
+  assert.deepEqual(edges, [[0, 1]]);
+});
+
+test("theta gates edges — identical mutual neighbors split below the floor", () => {
+  // cos(60deg) = 0.5
+  const high = canonicalizeFactsCsc([fact("a"), fact("b")], [vec(0), vec(60)], {
+    neighborCount: 1,
+    similarityThreshold: 0.6,
+  });
+  assert.equal(high.clusters.length, 2);
+  const low = canonicalizeFactsCsc([fact("a"), fact("b")], [vec(0), vec(60)], {
+    neighborCount: 1,
+    similarityThreshold: 0.4,
+  });
+  assert.equal(low.clusters.length, 1);
+});
+
+test("a zero-norm embedding can only land in a singleton cluster", () => {
+  const result = canonicalizeFactsCsc(
+    [fact("zero"), fact("real")],
+    [[0, 0], vec(0)],
+    { neighborCount: 1 },
+  );
+  assert.equal(result.clusters.length, 2);
+  assert.equal(result.clusters.every((c) => c.factIds.length === 1), true);
+});
+
+test("cluster-conditioned canonicalization merges surface variants onto one anchor", () => {
+  const facts = [
+    fact("f1", { subject: "Joshua Warren", predicate: "works on", object: "Remnic" }),
+    fact("f2", { subject: "joshua   warren", predicate: "WORKS ON", object: "remnic" }),
+    fact("f3", { subject: "Josh Warren", predicate: "works on", object: "remnic" }),
+  ];
+  const embeddings = [vec(0), vec(0.5), vec(1)];
+  const result = canonicalizeFactsCsc(facts, embeddings, {
+    neighborCount: 2,
+    similarityThreshold: 0.9,
+  });
+  assert.equal(result.clusters.length, 1);
+  const cluster = result.clusters[0]!;
+  assert.equal(cluster.historyFree, false);
+  // f1 registers the anchor; f2's variant rewrites to it; f3's distinct
+  // normalized form registers a second anchor.
+  assert.deepEqual(cluster.anchors.subjects, ["joshua warren", "josh warren"]);
+  const [c1, c2, c3] = result.facts;
+  assert.equal(c1!.subject, "joshua warren");
+  assert.equal(c2!.subject, "joshua warren", "variant must rewrite to the cluster anchor");
+  assert.equal(c3!.subject, "josh warren");
+  assert.equal(c1!.canonicalKey, c2!.canonicalKey, "identical normalized triples share one key");
+  assert.notEqual(c1!.canonicalKey, c3!.canonicalKey);
+});
+
+test("small clusters canonicalize history-free — each fact keeps its own forms", () => {
+  const result = canonicalizeFactsCsc(
+    [fact("solo", { subject: "Joshua   Warren" })],
+    [vec(0)],
+    { neighborCount: 1 },
+  );
+  const cluster = result.clusters[0]!;
+  assert.equal(cluster.historyFree, true);
+  assert.deepEqual(cluster.anchors.subjects, [], "history-free clusters never populate Λ");
+  assert.equal(result.facts[0]!.subject, "joshua warren");
+});
+
+test("a fact with no structured fields canonicalizes on normalized content", () => {
+  const result = canonicalizeFactsCsc(
+    [fact("free", { content: "  Remember   THE Milk " })],
+    [vec(0)],
+  );
+  assert.equal(result.facts[0]!.canonicalKey, "remember the milk");
+});
+
+test("a throwing normalizer triggers the single-fact fallback", () => {
+  const result = canonicalizeFactsCsc(
+    [fact("boom", { subject: "x" }), fact("fine", { subject: "y" })],
+    [vec(0), vec(80)],
+    {
+      neighborCount: 1,
+      similarityThreshold: 0,
+      normalizer: (s) => {
+        if (s === "x") throw new Error("normalize failed");
+        return s;
+      },
+    },
+  );
+  // Both facts land in one cluster (theta 0 admits the orthogonal pair);
+  // the failing fact keeps raw fields, the healthy one canonicalizes.
+  assert.equal(result.facts[0]!.canonicalizationApplied, false);
+  assert.equal(result.facts[0]!.subject, "x");
+  assert.equal(result.facts[1]!.canonicalizationApplied, true);
+});
+
+test("canonicalization is deterministic — identical inputs give identical output", () => {
+  const facts = [
+    fact("a", { subject: "X" }),
+    fact("b", { subject: "x" }),
+    fact("c", { subject: "Y" }),
+  ];
+  const embeddings = [vec(0), vec(0.5), vec(1)];
+  const opts = { neighborCount: 2, similarityThreshold: 0.9 };
+  assert.deepEqual(canonicalizeFactsCsc(facts, embeddings, opts), canonicalizeFactsCsc(facts, embeddings, opts));
+});
+
+test("output preserves input fact order", () => {
+  const facts = [fact("third"), fact("first"), fact("second")];
+  const result = canonicalizeFactsCsc(facts, [vec(0), vec(1), vec(2)], { neighborCount: 2 });
+  assert.deepEqual(result.facts.map((f) => f.id), ["third", "first", "second"]);
+});
+
+test("invalid inputs refuse before any canonicalization", () => {
+  const one = [fact("a")];
+  const emb = [vec(0)];
+  assert.throws(() => canonicalizeFactsCsc(one, emb, { neighborCount: 0 }), TypeError);
+  assert.throws(() => canonicalizeFactsCsc(one, emb, { neighborCount: 1.5 }), TypeError);
+  assert.throws(() => canonicalizeFactsCsc(one, emb, { similarityThreshold: -0.1 }), TypeError);
+  assert.throws(() => canonicalizeFactsCsc(one, emb, { similarityThreshold: 1.5 }), TypeError);
+  assert.throws(() => canonicalizeFactsCsc(one, emb, { similarityThreshold: NaN }), TypeError);
+  assert.throws(() => canonicalizeFactsCsc(one, emb, { minClusterSize: 0 }), TypeError);
+  assert.throws(
+    () => canonicalizeFactsCsc([fact("a"), fact("b")], [vec(0), [1, 0, 0]]),
+    TypeError,
+    "dimension mismatch",
+  );
+  assert.throws(() => canonicalizeFactsCsc(one, [[NaN, 0]]), TypeError, "non-finite component");
+  assert.throws(() => canonicalizeFactsCsc(one, [[]]), TypeError, "empty embedding");
+  assert.throws(() => canonicalizeFactsCsc(one, []), TypeError, "fact/embedding count mismatch");
+  assert.throws(
+    () => canonicalizeFactsCsc([{ id: "", content: "x" }], emb),
+    TypeError,
+    "empty id",
+  );
+});
+
+test("an empty batch canonicalizes to an empty result", () => {
+  assert.deepEqual(canonicalizeFactsCsc([], []), { clusters: [], facts: [] });
+});
+
+test("canonical key uses a unit-separator join — commas in fields cannot collide", () => {
+  const a = fact("a", { subject: "x,y", predicate: "z", object: "w" });
+  const b = fact("b", { subject: "x", predicate: "y,z", object: "w" });
+  const result = canonicalizeFactsCsc([a, b], [vec(0), vec(90)], {
+    neighborCount: 1,
+    similarityThreshold: 0,
+  });
+  assert.notEqual(result.facts[0]!.canonicalKey, result.facts[1]!.canonicalKey);
+});
