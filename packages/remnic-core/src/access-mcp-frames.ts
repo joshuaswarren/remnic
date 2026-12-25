@@ -73,7 +73,12 @@ export class McpFrameReader {
 
     const headers = this.buffer.subarray(0, headerEnd).toString("utf-8").split("\r\n");
     const lengthHeader = headers.find((line) => line.toLowerCase().startsWith(HEADER_PREFIX));
-    const contentLength = lengthHeader ? Number.parseInt(lengthHeader.split(":")[1]?.trim() ?? "0", 10) : NaN;
+    // Content-Length is a decimal whole token: parseInt would read "12abc" as
+    // 12 and "0x10" as 0, and the mis-framed body then desyncs every later
+    // frame in the stream. A malformed or missing length drops the buffer,
+    // exactly like the negative and NaN cases below.
+    const lengthText = lengthHeader ? lengthHeader.split(":").slice(1).join(":").trim() : "";
+    const contentLength = /^\d+$/.test(lengthText) ? Number.parseInt(lengthText, 10) : Number.NaN;
     if (!Number.isFinite(contentLength) || contentLength < 0) {
       this.buffer = Buffer.alloc(0);
       return null;

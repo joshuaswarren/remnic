@@ -14,6 +14,7 @@ import type {
   MemoryStatus,
 } from "./types.js";
 import { log } from "./logger.js";
+import { PROJECTION_ROW_CHANGES_SQL } from "./memory-projection-row-changes.js";
 import { applyProjectionRowUpdate } from "./memory-projection-row-updates.js";
 import { ensureMemoryCurrentCategoryStatusIndex } from "./memory-projection-indexes.js";
 import {
@@ -131,6 +132,7 @@ function migrateMemoryCurrentTable(db: BetterSqlite3Database): void {
   if (!columns.has("preview_text")) db.exec(`ALTER TABLE memory_current ADD COLUMN preview_text TEXT NOT NULL DEFAULT ''`);
   if (!columns.has("private_record")) db.exec(`ALTER TABLE memory_current ADD COLUMN private_record INTEGER NOT NULL DEFAULT 0; UPDATE memory_current SET private_record = 1 WHERE tags_json LIKE '%support-passport-%'`);
   ensureMemoryCurrentCategoryStatusIndex(db);
+  db.exec(PROJECTION_ROW_CHANGES_SQL);
 }
 
 function memoryCurrentRequiresMigration(db: BetterSqlite3Database): boolean {

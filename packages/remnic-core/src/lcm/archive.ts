@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import {
   FTS_BM25_TWO_PASS_SEED_HITS,
+  FTS_NON_WORD,
   buildSecondPassFtsQuery,
   extractRareNonQueryTermsFromHitBodies,
   mergeTwoPassRankedResults,
@@ -142,6 +143,8 @@ export class LcmArchive {
     if (messages.length === 0) return;
     const captureMessageParts = options.messagePartsEnabled !== false;
 
+    // better-sqlite3 uses a savepoint when the caller already holds a
+    // transaction, so this batch stays atomic without releasing its lock.
     const txn = this.db.transaction(() => {
       for (const msg of messages) {
         const explicitParts =
@@ -334,7 +337,7 @@ export class LcmArchive {
 
       // Extract content words from query for excerpt windowing
       const queryWords = query
-        .replace(/[^\w\s]/g, " ")
+        .replace(FTS_NON_WORD, " ")
         .split(/\s+/)
         .filter((w) => w.length > 1 && !STOPWORDS.has(w.toLowerCase()))
         .map((w) => w.toLowerCase());
@@ -811,12 +814,12 @@ function asNullableString(value: unknown): string | null {
  */
 function sanitizeFtsQuery(raw: string): string {
   const words = raw
-    .replace(/[^\w\s]/g, " ")
+    .replace(FTS_NON_WORD, " ")
     .split(/\s+/)
     .filter((w) => w.length > 1 && !STOPWORDS.has(w.toLowerCase()));
   if (words.length === 0) {
     // If all words were stopwords, fall back to using all words
-    const allWords = raw.replace(/[^\w\s]/g, " ").split(/\s+/).filter((w) => w.length > 1);
+    const allWords = raw.replace(FTS_NON_WORD, " ").split(/\s+/).filter((w) => w.length > 1);
     if (allWords.length === 0) return "";
     return allWords.map((w) => `"${w}"`).join(" OR ");
   }
@@ -826,7 +829,7 @@ function sanitizeFtsQuery(raw: string): string {
 function extractQueryTermsLower(raw: string): Set<string> {
   return new Set(
     raw
-      .replace(/[^\w\s]/g, " ")
+      .replace(FTS_NON_WORD, " ")
       .split(/\s+/)
       .filter((w) => w.length > 1 && !STOPWORDS.has(w.toLowerCase()))
       .map((w) => w.toLowerCase()),

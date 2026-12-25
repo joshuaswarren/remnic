@@ -202,6 +202,20 @@ export function isPreferenceEvidence(
   return Boolean(content) && content.trim().length >= 10;
 }
 
+function compareConfidenceAndRecency(a: MemoryFile, b: MemoryFile): number {
+  const confDiff = (b.frontmatter.confidence ?? 0) - (a.frontmatter.confidence ?? 0);
+  if (confDiff) return confDiff;
+  const aTime = Date.parse(a.frontmatter.created);
+  const bTime = Date.parse(b.frontmatter.created);
+  const aValid = Number.isFinite(aTime);
+  const bValid = Number.isFinite(bTime);
+  return aValid && bValid ? bTime - aTime : Number(bValid) - Number(aValid);
+}
+
+function compareEvidenceKind(a: MemoryFile, b: MemoryFile): number {
+  return Number(a.frontmatter.category === "fact") - Number(b.frontmatter.category === "fact");
+}
+
 /**
  * Consolidate preference and correction memories into explicit preference statements.
  *
@@ -213,38 +227,27 @@ export function consolidatePreferences(
   memories: MemoryFile[],
   opts?: PreferenceConsolidationOptions,
 ): PreferenceConsolidationResult {
-  const maxPreferences = opts?.maxPreferences ?? 20;
-  // Stated preferences and corrections first, then facts in preference language.
-  const evidence = memories.filter((memory) => isPreferenceEvidence(memory, opts));
-  const allRelevant = [
-    ...evidence.filter((memory) => memory.frontmatter.category !== "fact"),
-    ...evidence.filter((memory) => memory.frontmatter.category === "fact"),
-  ];
-
-  if (allRelevant.length === 0) {
-    return { preferences: [], recallSection: null };
+  const maxPreferences = Math.trunc(opts?.maxPreferences ?? 20);
+  if (!(maxPreferences > 0)) return { preferences: [], recallSection: null };
+  const bestByText = new Map<string, MemoryFile>();
+  for (const memory of memories) {
+    if (!isPreferenceEvidence(memory, opts)) continue;
+    // The end of a preference can name a different subject or context.
+    const key = memory.content.trim().toLowerCase();
+    const incumbent = bestByText.get(key);
+    if (incumbent &&
+      (compareEvidenceKind(memory, incumbent) || compareConfidenceAndRecency(memory, incumbent)) >= 0) continue;
+    bestByText.set(key, memory);
   }
 
-  // Deduplicate by content similarity
-  const seen = new Set<string>();
-  const deduped = allRelevant.filter((m) => {
-    const key = m.content.trim().toLowerCase().slice(0, 80);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-
-  // Sort by confidence (descending), then recency
-  deduped.sort((a, b) => {
-    const confDiff = (b.frontmatter.confidence ?? 0) - (a.frontmatter.confidence ?? 0);
-    if (confDiff !== 0) return confDiff;
-    return b.frontmatter.created.localeCompare(a.frontmatter.created);
-  });
+  const deduped = [...bestByText.values()].sort(
+    (a, b) => compareConfidenceAndRecency(a, b) || compareEvidenceKind(a, b),
+  );
 
   // Synthesize preference statements
   const preferences: ConsolidatedPreference[] = [];
 
-  for (const mem of deduped.slice(0, maxPreferences * 2)) {
+  for (const mem of deduped) {
     const content = mem.content.trim();
     const hasDoubleNegatedAversion = DOUBLE_NEGATED_AVERSION_PATTERN.test(content);
     const hasWithdrawnPreference = WITHDRAWN_PREFERENCE_PATTERN.test(content);
@@ -287,19 +290,11 @@ export function consolidatePreferences(
       confidence: mem.frontmatter.confidence ?? 0.7,
       keywords,
     });
+    if (preferences.length === maxPreferences) break;
   }
 
-  // Limit to maxPreferences
-  const finalPreferences = preferences.slice(0, maxPreferences);
-
-  if (finalPreferences.length === 0) {
-    return { preferences: [], recallSection: null };
-  }
-
-  // Build recall section
-  const recallSection = buildPreferenceRecallSection(finalPreferences);
-
-  return { preferences: finalPreferences, recallSection };
+  if (preferences.length === 0) return { preferences, recallSection: null };
+  return { preferences, recallSection: buildPreferenceRecallSection(preferences) };
 }
 
 /**
