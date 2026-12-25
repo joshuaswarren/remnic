@@ -204,7 +204,12 @@ export function isPreferenceEvidence(
 
 function compareConfidenceAndRecency(a: MemoryFile, b: MemoryFile): number {
   const confDiff = (b.frontmatter.confidence ?? 0) - (a.frontmatter.confidence ?? 0);
-  return confDiff || b.frontmatter.created.localeCompare(a.frontmatter.created);
+  if (confDiff) return confDiff;
+  const aTime = Date.parse(a.frontmatter.created);
+  const bTime = Date.parse(b.frontmatter.created);
+  const aValid = Number.isFinite(aTime);
+  const bValid = Number.isFinite(bTime);
+  return aValid && bValid ? bTime - aTime : Number(bValid) - Number(aValid);
 }
 
 function compareEvidenceKind(a: MemoryFile, b: MemoryFile): number {
@@ -222,7 +227,8 @@ export function consolidatePreferences(
   memories: MemoryFile[],
   opts?: PreferenceConsolidationOptions,
 ): PreferenceConsolidationResult {
-  const maxPreferences = opts?.maxPreferences ?? 20;
+  const maxPreferences = Math.trunc(opts?.maxPreferences ?? 20);
+  if (!(maxPreferences > 0)) return { preferences: [], recallSection: null };
   const bestByText = new Map<string, MemoryFile>();
   for (const memory of memories) {
     if (!isPreferenceEvidence(memory, opts)) continue;
@@ -241,7 +247,7 @@ export function consolidatePreferences(
   // Synthesize preference statements
   const preferences: ConsolidatedPreference[] = [];
 
-  for (const mem of deduped.slice(0, maxPreferences * 2)) {
+  for (const mem of deduped) {
     const content = mem.content.trim();
     const hasDoubleNegatedAversion = DOUBLE_NEGATED_AVERSION_PATTERN.test(content);
     const hasWithdrawnPreference = WITHDRAWN_PREFERENCE_PATTERN.test(content);
@@ -284,19 +290,11 @@ export function consolidatePreferences(
       confidence: mem.frontmatter.confidence ?? 0.7,
       keywords,
     });
+    if (preferences.length === maxPreferences) break;
   }
 
-  // Limit to maxPreferences
-  const finalPreferences = preferences.slice(0, maxPreferences);
-
-  if (finalPreferences.length === 0) {
-    return { preferences: [], recallSection: null };
-  }
-
-  // Build recall section
-  const recallSection = buildPreferenceRecallSection(finalPreferences);
-
-  return { preferences: finalPreferences, recallSection };
+  if (preferences.length === 0) return { preferences, recallSection: null };
+  return { preferences, recallSection: buildPreferenceRecallSection(preferences) };
 }
 
 /**

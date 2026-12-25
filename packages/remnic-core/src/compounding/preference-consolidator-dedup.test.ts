@@ -56,6 +56,28 @@ test("duplicate evidence of equal confidence keeps the more recent source", () =
   assert.deepEqual(result.preferences.map((pref) => pref.sourceIds), [["recent"]]);
 });
 
+test("duplicate recency uses the timestamp, not its spelling", () => {
+  const text = "The user prefers Markdown for internal design notes.";
+  const newer = memory(text, { id: "new", confidence: 0.7, created: "2026-01-01T00:00:00.500Z" });
+  const older = memory(text, { id: "old", confidence: 0.7, created: "2026-01-01T00:00:00Z" });
+  const unknown = memory(text, { id: "unknown", confidence: 0.7, created: "invalid" });
+  assert.deepEqual(
+    consolidatePreferences([newer, older, unknown]).preferences.map((pref) => pref.sourceIds),
+    [["new"]],
+  );
+});
+
+test("unusable candidates do not consume the synthesized recall cap", () => {
+  const opening = "The user does not dislike receiving a short plain-text checklist with named owners and a review deadline for ";
+  const result = consolidatePreferences([
+    memory(`${opening}database changes.`, { id: "db", category: "fact", confidence: 0.99 }),
+    memory(`${opening}authentication changes.`, { id: "auth", category: "fact", confidence: 0.98 }),
+    memory("The user prefers Markdown for design notes.", { id: "usable", confidence: 0.8 }),
+    memory("The user prefers a separate log for build warnings.", { id: "later", confidence: 0.7 }),
+  ], { maxPreferences: 1 });
+  assert.deepEqual(result.preferences.map((pref) => pref.sourceIds), [["usable"]]);
+});
+
 test("stated evidence still wins over a duplicate inferred from a fact", () => {
   const text = "The user prefers concise written updates.";
   const result = consolidatePreferences([
