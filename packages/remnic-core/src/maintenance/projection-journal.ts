@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -128,21 +128,21 @@ function takeOverLiveProjection(dbPath: string): LiveProjection {
 /** What Windows answers when a file that some process has open is to be replaced or removed. */
 const OPEN_ELSEWHERE_CODES = ["EPERM", "EACCES", "EBUSY"] as const;
 
-/** Keep the replaced file under a second name. Opening it to copy would drop this process's SQLite locks. */
+/**
+ * Keep the replaced file under a second name. There is no copy fallback on
+ * purpose: opening the file to copy it would drop this process's SQLite locks,
+ * so a link failure fails the swap instead of silently unlocking it.
+ */
 function keepAsBackup(outputPath: string, backupPath: string): void {
   mkdirSync(path.dirname(backupPath), { recursive: true });
   rmSync(backupPath, { force: true });
-  try {
-    linkSync(outputPath, backupPath);
-  } catch (err) {
-    log.debug(`memory projection: copying the backup, a hard link failed: ${displayErrorDetail(err)}`);
-    copyFileSync(outputPath, backupPath);
-  }
+  linkSync(outputPath, backupPath);
 }
 
 /**
  * Put the rebuilt file at a path that was free a moment ago. False when another process has used it since:
- * a hard link fails then, while a rename would replace that file and leave its open connections behind.
+ * a hard link fails then, and so does an exclusive copy, while a rename would replace that file and leave
+ * its open connections behind.
  */
 function installAtFreePath(tempPath: string, outputPath: string): boolean {
   try {
@@ -150,9 +150,14 @@ function installAtFreePath(tempPath: string, outputPath: string): boolean {
     return true;
   } catch (err) {
     if (isErrnoCode(err, "EEXIST")) return false;
-    log.debug(`memory projection: renaming into place, a hard link failed: ${displayErrorDetail(err)}`);
-    renameSync(tempPath, outputPath);
-    return true;
+    log.debug(`memory projection: copying into place, a hard link failed: ${displayErrorDetail(err)}`);
+    try {
+      copyFileSync(tempPath, outputPath, constants.COPYFILE_EXCL);
+      return true;
+    } catch (copyErr) {
+      if (isErrnoCode(copyErr, "EEXIST")) return false;
+      throw copyErr;
+    }
   }
 }
 
