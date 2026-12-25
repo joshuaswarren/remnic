@@ -21,6 +21,7 @@ import type { Orchestrator } from "../orchestrator.js";
 import { resolveCapabilities, resolveSecurityCapabilities, resolveUtilityLearningCapabilities, resolveObjectiveStateCapabilities, resolveConsolidationCapabilities } from "../capabilities.js";
 import type { CliCommand } from "../cli.js";
 import { runHarmonicSearchCliCommand } from "./harmonic-search.js";
+import { parseCountOption, parseFiniteNonNegativeOption } from "./option-parsing.js";
 import type { UtilityTelemetryEvent } from "../utility-telemetry.js";
 import { resolveRecallEnhancementCapabilities } from "../capabilities.js";
 import {
@@ -146,9 +147,7 @@ cmd
   .action(async (...args: unknown[]) => {
     const query = typeof args[0] === "string" ? args[0] : "";
     const options = (args[1] ?? {}) as Record<string, unknown>;
-    const maxResults = typeof options.maxResults === "string"
-      ? Number.parseInt(options.maxResults, 10)
-      : 3;
+    const maxResults = parseCountOption(options.maxResults, 3, "--max-results");
     const results = await runHarmonicSearchCliCommand({
       memoryDir: orchestrator.config.memoryDir,
       abstractionNodeStoreDir: orchestrator.config.abstractionNodeStoreDir,
@@ -156,7 +155,7 @@ cmd
       abstractionAnchorsEnabled: resolveConsolidationCapabilities(orchestrator.config).abstractionAnchors,
       temporalExpiredInInjection: orchestrator.config.temporalExpiredInInjection,
       query,
-      maxResults: Number.isFinite(maxResults) ? maxResults : 3,
+      maxResults,
       sessionKey: typeof options.sessionKey === "string" ? options.sessionKey : undefined,
     });
     console.log(JSON.stringify(results, null, 2));
@@ -240,15 +239,9 @@ cmd
   .option("--max-weight-magnitude <value>", "Maximum absolute learned weight magnitude", "0.35")
   .action(async (...args: unknown[]) => {
     const options = (args[0] ?? {}) as Record<string, unknown>;
-    const learningWindowDays = typeof options.windowDays === "string"
-      ? Number.parseInt(options.windowDays, 10)
-      : 14;
-    const minEventCount = typeof options.minEventCount === "string"
-      ? Number.parseInt(options.minEventCount, 10)
-      : 3;
-    const maxWeightMagnitude = typeof options.maxWeightMagnitude === "string"
-      ? Number.parseFloat(options.maxWeightMagnitude)
-      : 0.35;
+    const learningWindowDays = parseCountOption(options.windowDays, 14, "--window-days");
+    const minEventCount = parseCountOption(options.minEventCount, 3, "--min-event-count");
+    const maxWeightMagnitude = parseFiniteNonNegativeOption(options.maxWeightMagnitude, 0.35, "--max-weight-magnitude");
     const result = await runUtilityLearningCliCommand({
       memoryDir: orchestrator.config.memoryDir,
       memoryUtilityLearningEnabled: resolveUtilityLearningCapabilities(orchestrator.config).memoryUtilityLearning,

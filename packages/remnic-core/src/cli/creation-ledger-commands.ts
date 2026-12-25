@@ -16,6 +16,7 @@
  */
 
 import type { Orchestrator } from "../orchestrator.js";
+import { parseCountOption } from "./option-parsing.js";
 import type { CliCommand } from "../cli.js";
 import type { CommitmentLedgerEntry } from "../commitment-ledger.js";
 import type { WorkProductLedgerEntry } from "../work-product-ledger.js";
@@ -329,16 +330,14 @@ cmd
   .action(async (...args: unknown[]) => {
     const query = typeof args[0] === "string" ? args[0] : "";
     const options = (args[1] ?? {}) as Record<string, unknown>;
-    const maxResults = typeof options.maxResults === "string"
-      ? Number.parseInt(options.maxResults, 10)
-      : 3;
+    const maxResults = parseCountOption(options.maxResults, 3, "--max-results");
     const results = await runWorkProductRecallSearchCliCommand({
       memoryDir: orchestrator.config.memoryDir,
       workProductLedgerDir: orchestrator.config.workProductLedgerDir,
       creationMemoryEnabled: resolveCreationMemoryCapabilities(orchestrator.config).creationMemory,
       workProductRecallEnabled: resolveRecallAuxiliaryCapabilities(orchestrator.config).workProductRecall,
       query,
-      maxResults: Number.isFinite(maxResults) ? maxResults : 3,
+      maxResults,
       sessionKey: typeof options.sessionKey === "string" ? options.sessionKey : undefined,
     });
     console.log(JSON.stringify(results, null, 2));
