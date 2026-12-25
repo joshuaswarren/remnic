@@ -142,7 +142,7 @@ export class LcmArchive {
     if (messages.length === 0) return;
     const captureMessageParts = options.messagePartsEnabled !== false;
 
-    const txn = this.db.transaction(() => {
+    const writeBatch = () => {
       for (const msg of messages) {
         const explicitParts =
           msg.parts && msg.parts.length > 0 ? msg.parts : undefined;
@@ -164,8 +164,15 @@ export class LcmArchive {
           parts,
         );
       }
-    });
-    txn();
+    };
+    // A caller may already hold the write transaction (the engine's turn
+    // allocation reserves it across the read-then-append). better-sqlite3
+    // throws on a nested transaction(), so participate in the ambient one.
+    if (this.db.inTransaction) {
+      writeBatch();
+    } else {
+      this.db.transaction(writeBatch)();
+    }
   }
 
   insertMessageParts(
