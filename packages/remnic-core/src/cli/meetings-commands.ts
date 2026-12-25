@@ -37,22 +37,20 @@ export function registerMeetingsCommands(cmd: CliCommand, orchestrator: Orchestr
     date?: string;
     json?: boolean;
   }
-  // The sanctioned decode shape: a type guard. no-runtime-typeof exempts
-  // predicates because the return type states the contract the check pairs with.
-  function isMeetingsDateOptions(value: unknown): value is MeetingsDateOptions {
-    if (typeof value !== "object" || value === null) {
-      return false;
-    }
-    // SAFETY: the checks below this assertion ARE the predicate's contract -
-    // they verify the date/json members before the narrowed value is used.
-    const bag = value as MeetingsDateOptions;
-    return (bag.date === undefined || typeof bag.date === "string") && typeof bag.json === "boolean";
-  }
+  // Forward --date whenever commander recorded one, including the empty
+  // string: an explicit --date "" dropped here silently widened the listing
+  // to all days. The runner's date validator owns the value contract for
+  // both commands, so the forwarder only decides presence.
+  // SAFETY: commander constructs this bag from the declared .option() flags,
+  // so the members match the interface above; the runner re-validates the
+  // date value it receives, which is where the refusal contract lives.
   const parseDateOptions = (value: unknown): MeetingsDateOptions => {
-    if (!isMeetingsDateOptions(value)) {
-      return {};
+    const bag = (value ?? {}) as MeetingsDateOptions;
+    const out: MeetingsDateOptions = { json: bag.json === true };
+    if (bag.date !== undefined) {
+      out.date = bag.date;
     }
-    return { date: value.date, json: value.json === true };
+    return out;
   };
 
   meetingsCmd
