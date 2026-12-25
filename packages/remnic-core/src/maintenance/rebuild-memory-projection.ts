@@ -49,6 +49,7 @@ import {
 } from "../memory-projection-format.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { settleProjectionJournal } from "./projection-journal.js";
+import { noteProjectionRebuildStart } from "../memory-projection-row-changes.js";
 import { backUpAndPublishProjection } from "./projection-publish.js";
 import { stampProjectionBuild } from "../memory-projection-stamp.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
@@ -1031,6 +1032,7 @@ export async function rebuildMemoryProjection(
   const dryRun = options.dryRun !== false;
   const now = options.now ?? new Date();
   const outputPath = getMemoryProjectionPath(options.memoryDir);
+  const start = dryRun ? undefined : noteProjectionRebuildStart(outputPath, now.toISOString());
   const snapshot = await loadAuthoritativeProjectionSnapshot(options);
   await throwIfProjectionRebuildAborted(options.signal);
 
@@ -1113,7 +1115,7 @@ export async function rebuildMemoryProjection(
         !hasScopedProjectionFilter(snapshot.scope),
       );
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
-      backupPath = await backUpAndPublishProjection(tempPath, outputPath, backupPath, options.signal);
+      backupPath = await backUpAndPublishProjection(tempPath, outputPath, backupPath, options.signal, start);
     } finally {
       // Also after a publish, which copies the staged file and does not move it. The first error is the one to report.
       await removeProjectionTemp(tempPath).catch(() => undefined);
