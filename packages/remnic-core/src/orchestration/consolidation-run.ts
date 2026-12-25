@@ -172,7 +172,7 @@ function sameMemorySnapshot(a: MemoryFile, b: MemoryFile): boolean {
 export function splitConsolidationWindows(
   memories: readonly MemoryFile[],
   recentCount = 20,
-): { recent: MemoryFile[]; existing: MemoryFile[] } {
+) {
   const byNewest = [...memories].sort(
     (a, b) =>
       new Date(b.frontmatter.created).getTime() -
