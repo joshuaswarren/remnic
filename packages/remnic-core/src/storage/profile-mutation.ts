@@ -26,38 +26,18 @@ function normalizeForDedup(s: string): string {
     .trim();
 }
 
-/**
- * Check if a new bullet is a fuzzy duplicate of any existing bullet.
- * Returns true if the new bullet should be skipped.
- */
-function isFuzzyDuplicate(newNorm: string, existingNorms: string[]): boolean {
-  for (const existing of existingNorms) {
-    // Exact normalized match
-    if (newNorm === existing) return true;
-
-    // Containment check: shorter must be >60% length of longer
-    const shorter = newNorm.length <= existing.length ? newNorm : existing;
-    const longer = newNorm.length > existing.length ? newNorm : existing;
-    if (shorter.length > 20 && shorter.length / longer.length > 0.6 && longer.includes(shorter)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 async function appendToProfileUnlocked(ports: ProfileMutationPorts, updates: string[]): Promise<void> {
   // Filter out empty entries the LLM may return (persist screens strings already).
   updates = updates.filter((u) => u.trim().length > 0);
   if (updates.length === 0) return;
   const existing = await ports.readProfile();
 
-  const existingNorms = (existing ? existing.split("\n") : [])
-    .filter((l) => l.startsWith("- "))
-    .map((l) => normalizeForDedup(l.slice(2).trim()));
-  const newBullets = updates.filter((u) => {
-    const norm = normalizeForDedup(u);
-    return !isFuzzyDuplicate(norm, existingNorms);
-  });
+  const existingNorms = new Set(
+    (existing ? existing.split("\n") : []).filter((l) => l.startsWith("- ")).map((l) => normalizeForDedup(l.slice(2))),
+  );
+  // Only the same text is a duplicate: "No longer prefers X" contains "prefers X" and must be saved. Consolidation
+  // merges near-duplicates later.
+  const newBullets = updates.filter((u) => !existingNorms.has(normalizeForDedup(u)));
   if (newBullets.length === 0) return;
 
   await ports.writeProfile(

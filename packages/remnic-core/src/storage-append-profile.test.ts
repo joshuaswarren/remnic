@@ -70,6 +70,29 @@ test("appendToProfile keeps distinct bullets in any script and still drops a rep
   }
 });
 
+test("appendToProfile saves a reversed preference that contains the old one", async () => {
+  const { storage, cleanup } = await makeStorage();
+  try {
+    const bullets = [
+      "Prefers dark mode in every editor",
+      "No longer prefers dark mode in every editor",
+      "Любит получать подробные ответы",
+      "Больше не любит получать подробные ответы",
+      "Prefers ответы на русском языке",
+      "No longer prefers ответы на русском языке",
+    ];
+    for (const bullet of bullets) await storage.appendToProfile([bullet]);
+
+    const profile = await storage.readProfile();
+    assert.deepEqual(
+      profile.split("\n").filter((line) => line.startsWith("- ")),
+      bullets.map((bullet) => `- ${bullet}`),
+    );
+  } finally {
+    await cleanup();
+  }
+});
+
 test("appendToProfile fails closed when a cross-process peer holds profile.md.lock", async () => {
   const { storage, cleanup } = await makeStorage();
   const peer = new StorageManager(storage["baseDir"]);
