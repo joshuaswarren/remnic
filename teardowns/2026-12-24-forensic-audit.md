@@ -169,7 +169,7 @@ because a teardown without its negatives oversells the method.
 ## Reproduce
 
 ```bash
-node scripts/repro-teardown-1-dec24-audit.sh
+./scripts/repro-teardown-1-dec24-audit.sh
 ```
 
 The script reproduces the audit steps against the current tree and prints one

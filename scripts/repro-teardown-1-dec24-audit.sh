@@ -9,7 +9,7 @@
 # failing, so the script is safe to run cold. Exit status reflects verification
 # failures only.
 #
-# Usage: node scripts/repro-teardown-1-dec24-audit.sh
+# Usage: ./scripts/repro-teardown-1-dec24-audit.sh
 #
 # Seams (same idea as REMNIC_DOCS_PARITY_ROOT):
 #   REMNIC_TSX_BIN      absolute path to a tsx binary when repo-local node_modules
