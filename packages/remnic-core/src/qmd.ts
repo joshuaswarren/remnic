@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { abortError, isAbortError, isDeadlineAbort, raceAbort, raceTimeout, throwIfAborted } from "./abort-error.js";
+import { abortError, isAbortError, isDeadlineAbort, raceAbort, raceTimeout, stopWaitingOnAbort, throwIfAborted } from "./abort-error.js";
 import { log } from "./logger.js";
 import { clearQmdResultCaches, getCachedQmdSearch, setCachedQmdSearch } from "./memory-cache.js";
 import { QmdDaemonSession } from "./qmd-daemon-session.js";
@@ -1060,13 +1060,9 @@ export class QmdClient
     const cliOk = await this.probeCli({ signal });
     if (signal?.aborted) return false;
     if (this.daemonEnabled) {
-      try {
-        // Only stop waiting. Other callers still need the shared daemon to warm up.
-        await raceAbort(this.probeDaemon(), signal, "QMD daemon probe aborted");
-      } catch (error) {
-        if (!(signal?.aborted && isAbortError(error))) throw error;
-        return false;
-      }
+      // Only stop waiting. Other callers still need the shared daemon to warm up.
+      const probed = await stopWaitingOnAbort(this.probeDaemon(), signal, "QMD daemon probe aborted");
+      if (!probed && signal?.aborted) return false;
     }
     return cliOk || this.daemonAvailable;
   }
