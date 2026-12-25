@@ -19,6 +19,8 @@ test("parseTagMatch leaves nothing given, and refuses to default a bad value", (
 });
 
 test("normalizeTags keeps trimmed string entries, drops the rest, dedupes", () => {
+  // SAFETY: the `as never` entries deliberately feed non-string values so the
+  // test can check they are dropped at runtime.
   assert.deepEqual(normalizeTags([" a ", "b", "a", "", 42 as never, null as never]), ["a", "b"]);
   assert.equal(normalizeTags("not-an-array"), undefined);
   assert.equal(normalizeTags(undefined), undefined);
