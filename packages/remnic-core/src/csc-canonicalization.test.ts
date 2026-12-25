@@ -50,6 +50,32 @@ test("a zero-norm embedding can only land in a singleton cluster", () => {
   );
   assert.equal(result.clusters.length, 2);
   assert.equal(result.clusters.every((c) => c.factIds.length === 1), true);
+  // Even at theta 0 a zero-norm pair must not join (scored below the
+  // cosine range, not as similarity 0).
+  const floored = canonicalizeFactsCsc(
+    [fact("zero"), fact("real")],
+    [[0, 0], vec(0)],
+    { neighborCount: 1, similarityThreshold: 0 },
+  );
+  assert.equal(floored.clusters.length, 2);
+});
+
+test("cosine similarity survives huge and tiny magnitudes", () => {
+  // 1e200^2 overflows to Infinity — scaled accumulation must still see
+  // two identical vectors as similar.
+  const huge = canonicalizeFactsCsc(
+    [fact("a"), fact("b")],
+    [[1e200, 0], [1e200, 0]],
+    { neighborCount: 1 },
+  );
+  assert.equal(huge.clusters.length, 1, "identical huge embeddings must cluster");
+  // 1e-200^2 underflows to 0 — must not read as a zero-norm vector.
+  const tiny = canonicalizeFactsCsc(
+    [fact("a"), fact("b")],
+    [[1e-200, 0], [1e-200, 0]],
+    { neighborCount: 1 },
+  );
+  assert.equal(tiny.clusters.length, 1, "identical tiny embeddings must cluster");
 });
 
 test("cluster-conditioned canonicalization merges surface variants onto one anchor", () => {
@@ -162,12 +188,20 @@ test("an empty batch canonicalizes to an empty result", () => {
   assert.deepEqual(canonicalizeFactsCsc([], []), { clusters: [], facts: [] });
 });
 
-test("canonical key uses a unit-separator join — commas in fields cannot collide", () => {
-  const a = fact("a", { subject: "x,y", predicate: "z", object: "w" });
-  const b = fact("b", { subject: "x", predicate: "y,z", object: "w" });
+test("canonical key encoding is injective — separator bytes in a field cannot collide", () => {
+  const a = fact("a", { subject: "xy", predicate: "z", object: "w" });
+  const b = fact("b", { subject: "x", predicate: "yz", object: "w" });
   const result = canonicalizeFactsCsc([a, b], [vec(0), vec(90)], {
     neighborCount: 1,
     similarityThreshold: 0,
   });
   assert.notEqual(result.facts[0]!.canonicalKey, result.facts[1]!.canonicalKey);
+  // A structured key can never collide with a content-only one either.
+  const spo = fact("s", { subject: "a", predicate: "b", object: "c" });
+  const raw = fact("r", { content: '["spo","a","b","c"]' });
+  const mixed = canonicalizeFactsCsc([spo, raw], [vec(0), vec(90)], {
+    neighborCount: 1,
+    similarityThreshold: 0,
+  });
+  assert.notEqual(mixed.facts[0]!.canonicalKey, mixed.facts[1]!.canonicalKey);
 });

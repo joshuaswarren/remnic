@@ -4381,7 +4381,12 @@ export class RecallInternalCoordinator {
             namespaceOf: (p) => this.deps.namespaceFromPath(p),
             isExcluded: (p) => isGenericRecallExcludedPath(p, this.deps.config),
             supersessionOptions: {
-              enabled: lifecycleCaps.temporalSupersession,
+              // WB #377: needCurrentOnly forces the status check itself —
+              // a superseded row drops even when the supersession
+              // capability is disabled.
+              enabled:
+                lifecycleCaps.temporalSupersession ||
+                options.needCurrentOnly === true,
               // WB #377: needCurrentOnly overrides audit include-in-recall —
               // superseded rows never enter the recent-scan packet either.
               includeInRecall:

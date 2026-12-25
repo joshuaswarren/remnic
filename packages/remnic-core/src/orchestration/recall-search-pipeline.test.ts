@@ -852,12 +852,14 @@ test("#3836: recall QMD fetch execution signal caps daemon waits", () => {
 async function makeSupersessionCoordinator(
   memoryDir: string,
   includeInRecall: boolean,
+  supersessionEnabled = true,
 ): Promise<RecallSearchPipelineCoordinator> {
   const config = parseConfig({
     openaiApiKey: "sk-test",
     memoryDir,
     workspaceDir: path.join(memoryDir, "workspace"),
     namespaces: true,
+    temporalSupersessionEnabled: supersessionEnabled,
     temporalSupersessionIncludeInRecall: includeInRecall,
   });
   const deps = {
@@ -942,6 +944,28 @@ test("needCurrentOnly keeps active rows and leaves the as_of pin authoritative (
       needCurrentOnly: true,
     });
     assert.deepEqual(asOf.map((r) => r.path), ["facts/old.md"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("needCurrentOnly drops superseded rows even when temporal supersession is disabled (WB #377)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-nco-off-"));
+  try {
+    const coordinator = await makeSupersessionCoordinator(memoryDir, false, false);
+    const results = [result("default", "facts/old.md"), result("default", "facts/new.md")];
+    const memoryByPath = new Map<string, MemoryFile>([
+      ["default\0facts/old.md", memory("facts/old.md", "superseded")],
+      ["default\0facts/new.md", memory("facts/new.md", "active")],
+    ]);
+    // Baseline: with the capability off, superseded rows pass through.
+    const kept = coordinator.filterSearchResultsByRecallSafety(results, memoryByPath);
+    assert.deepEqual(kept.map((r) => r.path).sort(), ["facts/new.md", "facts/old.md"]);
+    // needCurrentOnly forces the status check itself.
+    const current = coordinator.filterSearchResultsByRecallSafety(results, memoryByPath, {
+      needCurrentOnly: true,
+    });
+    assert.deepEqual(current.map((r) => r.path), ["facts/new.md"]);
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }

@@ -35,8 +35,9 @@
  * Fail-closed bounds: inputs are validated up front — a dimension
  * mismatch, non-finite embedding component, or out-of-range option throws
  * before any canonicalization runs. A zero-norm embedding has undefined
- * cosine similarity; it is treated as similarity 0 so it can only land in
- * a singleton cluster and never merge facts it cannot represent.
+ * cosine similarity; it is scored below the whole cosine range so it can
+ * only land in a singleton cluster and never merge facts it cannot
+ * represent.
  */
 
 export const CSC_DEFAULT_NEIGHBOR_COUNT = 5;
@@ -98,10 +99,12 @@ export interface CscCanonicalizedFact {
   predicate: string;
   object: string;
   /**
-   * Cluster-conditioned canonical key: `subject US predicate US object`
-   * (unit separator) when the fact carries structured fields, else the
-   * normalized `content`. Unchanged raw join when
-   * `canonicalizationApplied` is false.
+   * Cluster-conditioned canonical key: `JSON.stringify(["spo", s, p, o])`
+   * when the fact carries structured fields, else
+   * `JSON.stringify(["raw", content])` — an injective tagged-tuple
+   * encoding, so a field containing any separator bytes can never collide
+   * with a shifted triple, and a structured key never collides with a
+   * content-only one. Raw fields when `canonicalizationApplied` is false.
    */
   canonicalKey: string;
   /** False when the single-fact fallback preserved the raw surface forms. */
@@ -118,20 +121,38 @@ function cscNormalize(surface: string): string {
   return surface.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
+/**
+ * Scored for a zero-norm operand: below the whole cosine range [-1, 1],
+ * so a zero-norm embedding never clears any `similarityThreshold` in
+ * [0, 1] and always ranks last in a kNN list — it can only land in a
+ * singleton cluster.
+ */
+const CSC_ZERO_NORM_SIMILARITY = -2;
+
 function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
+  // Accumulate on max-scaled components: raw products overflow to
+  // Infinity for components like 1e200 (dot/norms NaN out), and tiny
+  // magnitudes like 1e-200 underflow the norms to 0, which would read as
+  // a false zero-norm vector.
+  let maxA = 0;
+  let maxB = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    const absA = Math.abs(a[i]!);
+    const absB = Math.abs(b[i]!);
+    if (absA > maxA) maxA = absA;
+    if (absB > maxB) maxB = absB;
+  }
+  if (maxA === 0 || maxB === 0) return CSC_ZERO_NORM_SIMILARITY;
   let dot = 0;
   let normA = 0;
   let normB = 0;
   for (let i = 0; i < a.length; i += 1) {
-    const ai = a[i]!;
-    const bi = b[i]!;
+    const ai = a[i]! / maxA;
+    const bi = b[i]! / maxB;
     dot += ai * bi;
     normA += ai * ai;
     normB += bi * bi;
   }
-  // Zero-norm vector has undefined cosine — fail closed to 0 so it can
-  // never forge a mutual-kNN edge.
-  if (normA === 0 || normB === 0) return 0;
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
@@ -305,8 +326,8 @@ export function canonicalizeFactsCsc(
         }
         const hasStructured = subject !== "" || predicate !== "" || object !== "";
         const canonicalKey = hasStructured
-          ? [subject, predicate, object].join("\u001f")
-          : normalize(fact.content);
+          ? JSON.stringify(["spo", subject, predicate, object])
+          : JSON.stringify(["raw", normalize(fact.content)]);
         out[member] = {
           id: fact.id,
           clusterIndex: clusterIdx,
@@ -328,7 +349,9 @@ export function canonicalizeFactsCsc(
           subject,
           predicate,
           object,
-          canonicalKey: hasStructured ? [subject, predicate, object].join("\u001f") : fact.content,
+          canonicalKey: hasStructured
+            ? JSON.stringify(["spo", subject, predicate, object])
+            : JSON.stringify(["raw", fact.content]),
           canonicalizationApplied: false,
         };
       }

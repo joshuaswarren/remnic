@@ -1272,7 +1272,10 @@ export class RecallSearchPipelineCoordinator {
           // Skipped entirely when `as_of` is active (above branch);
           // isValidAsOf stays the authoritative historical gate.
           shouldFilterSupersededFromRecall(memory.frontmatter, {
-            enabled: lifecycleCaps.temporalSupersession,
+            // WB #377: needCurrentOnly forces the status check itself —
+            // a superseded row drops even when the supersession
+            // capability is disabled.
+            enabled: lifecycleCaps.temporalSupersession || needCurrentOnly,
             // WB #377: needCurrentOnly overrides the audit include-in-recall
             // opt-in — superseded rows never enter the packet.
             includeInRecall:
