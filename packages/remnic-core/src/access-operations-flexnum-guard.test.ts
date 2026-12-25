@@ -31,7 +31,7 @@ function mustBeRegistered(name: Parameters<typeof getOperation>[0]): BoundOperat
 }
 
 const FULL_ACCESS = {
-  version: 1,
+  version: 1 as const,
   namespaces: ["default"],
   ops: ["wearables_sync", "transcript_search", "transcript_memories"],
 };
