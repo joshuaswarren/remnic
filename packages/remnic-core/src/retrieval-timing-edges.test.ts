@@ -112,7 +112,9 @@ test("returned records are copies: mutating them cannot corrupt the history", ()
   const cfg = config();
   recordRecallTiming(cfg, { timestamp: "t", namespace: "n", total: "5ms" });
   const first = getRecallTimings(cfg);
-  first[0].timingsMs.total = 999;
+  // SAFETY: the write is the thing under test — a returned record must be a
+  // mutable copy, so the cast reaches past the readonly index signature.
+  (first[0].timingsMs as Record<string, number>).total = 999;
   assert.equal(getRecallTimings(cfg)[0].timingsMs.total, 5);
 });
 
