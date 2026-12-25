@@ -143,6 +143,8 @@ export class LcmArchive {
     if (messages.length === 0) return;
     const captureMessageParts = options.messagePartsEnabled !== false;
 
+    // better-sqlite3 uses a savepoint when the caller already holds a
+    // transaction, so this batch stays atomic without releasing its lock.
     const txn = this.db.transaction(() => {
       for (const msg of messages) {
         const explicitParts =
