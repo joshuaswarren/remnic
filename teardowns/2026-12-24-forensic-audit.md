@@ -40,7 +40,7 @@ Deliverables of the original audit:
 
 ## Receipts
 
-### The headline: pair scans were quadratic, and are not anymore
+### The headline: pair scans were quadratic on the measured corpora, and are not anymore on them
 
 #4042 measured, on synthetic corpora, one run each, on a busy 6-core host (verbatim):
 
@@ -70,6 +70,13 @@ Output identity, verbatim from #4044: "In the governance rows the old and new pa
 returned identical pairs (71, 198 and 416 pairs). In the scan rows both sides queued the
 same candidates (2, 7 and 7)." The fix changed how much work the passes do, not what they
 return.
+
+The claim is scoped to the measured corpora on purpose: the post-fix governance pass can
+still do quadratic work in the worst case. With identical content and distinct ids every
+memory is a look-alike of every earlier one, so the candidate enumeration visits each
+pair and skips it as an exact copy — an isolated loop model counts ~2.0M pairs at 2,000
+memories and ~50.0M at 10,000. Those are model counts, not timings of repository code;
+no timing receipt is claimed for that shape.
 
 ### Other receipts worth keeping
 

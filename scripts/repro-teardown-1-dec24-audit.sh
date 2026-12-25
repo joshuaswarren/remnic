@@ -43,6 +43,10 @@ receipt "node: $(command -v node >/dev/null 2>&1 && node --version || echo missi
 # ---------------------------------------------------------------------------
 if [ "${REMNIC_SKIP_LEDGER:-0}" = "1" ]; then
   receipt "SKIP ledger recount (REMNIC_SKIP_LEDGER=1)"
+elif ! command -v gh >/dev/null 2>&1; then
+  receipt "SKIP ledger recount (gh not installed)"
+elif ! command -v node >/dev/null 2>&1; then
+  receipt "SKIP ledger recount (node missing — the count needs it)"
 elif command -v gh >/dev/null 2>&1; then
   if LEDGER_JSON="$(gh issue list -R "$REPO" --state all \
       --search "created:${AUDIT_DATE} in:body" --limit 100 --json number,state 2>/dev/null)"; then
@@ -62,8 +66,6 @@ elif command -v gh >/dev/null 2>&1; then
   else
     receipt "SKIP ledger recount (gh not authenticated or unavailable)"
   fi
-else
-  receipt "SKIP ledger recount (gh not installed)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -80,12 +82,12 @@ SCAN="packages/remnic-core/src/contradiction/contradiction-scan.ts"
 
 grep -Fq "export function findSemanticDuplicatePairs" "$GOV" \
   || fail "findSemanticDuplicatePairs moved out of $GOV — update teardown #1 receipts"
-grep -Fq "buildJaccardCandidateIndex" "$GOV" \
-  || fail "governance pass no longer uses the shared-rare-word candidate index — the #4044 fix shape changed"
+grep -Fq "buildJaccardCandidateIndex(" "$GOV" \
+  || fail "governance pass no longer calls the shared-rare-word candidate index — the #4044 fix shape changed"
 grep -Fq "const tagSets = orderedMemories.map" "$SCAN" \
   || fail "contradiction tag pass no longer builds each tag set once — the #4044 tag-pass fix moved"
-grep -Fq "buildJaccardCandidateIndex" "$SCAN" \
-  || fail "contradiction tag pass no longer uses the candidate index — the #4044 fix shape changed"
+grep -Fq "buildJaccardCandidateIndex(" "$SCAN" \
+  || fail "contradiction tag pass no longer calls the candidate index — the #4044 fix shape changed"
 receipt "fix markers present: once-per-memory tokenization + tag sets, candidate index in both passes"
 
 # ---------------------------------------------------------------------------
@@ -182,8 +184,15 @@ if (t2k <= 0) {
 console.log("SHAPE OK");
 EOF
 
-  MEASURE_OUT="$(node "$TSX_BIN" "$TMP_TS")"
+  # Execute the tsx binary directly: node_modules shims can be shell wrappers
+  # (isolated linker), which `node` cannot parse. Receipts print before any
+  # failure so a SHAPE FAIL keeps its SCALE timings in the log.
+  MEASURE_STATUS=0
+  MEASURE_OUT="$("$TSX_BIN" "$TMP_TS")" || MEASURE_STATUS=$?
   while IFS= read -r line; do receipt "measurement: $line"; done <<< "$MEASURE_OUT"
+  if [ "$MEASURE_STATUS" -ne 0 ]; then
+    fail "measurement step exited $MEASURE_STATUS (SCALE receipts above; stderr on the invoking terminal)"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
