@@ -604,6 +604,8 @@ export class EngramMcpServer {
               description: "Opt in to state-aware recall views (issue #1952); ORs with the recallStateViews config flag.",
             },
             qcq: { type: "boolean", description: "Opt in to QCQ framing: the query is stated before and after the recalled context (Workbooks #273)." },
+            holdoutRate: { type: "number", minimum: 0.1, maximum: 0.15, description: "Opt in to the PAWL holdout (Workbook #363): withhold this share of the session's injectable facts and record both arms; needs sessionKey." },
+            watercooler: { type: "boolean", description: "Opt in to the watercooler (G27): also report patterns that recur in other projects you may already search; context and results are unchanged." },
             searchOptions: engramRecallSearchOptionsMcpProperty,
             deadlineMs: {
               type: "number", minimum: 0,

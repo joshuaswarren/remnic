@@ -27,7 +27,8 @@ import {
 import { EngramAccessInputError, type EngramAccessService, type EngramAccessBriefingRequest } from "./access-service.js";
 import { CONTINUITY_LOOP_CADENCES, CONTINUITY_LOOP_STATUSES } from "./identity-continuity.js";
 import { applyRecallFraming } from "./recall-framing.js";
-import { enforceNamespaceAllowList, tokenCapabilityStore } from "./access-token-capabilities.js";
+import { runWatercoolerDiscovery } from "./watercooler-recall.js";
+import { capabilityAllowsOp, enforceNamespaceAllowList, tokenCapabilityStore } from "./access-token-capabilities.js";
 import { projectTagProjectId } from "./coding/coding-namespace.js";
 import {
   parseNamespacePreflightWriteOp,
@@ -127,15 +128,30 @@ defineOperation({
   name: "recall",
   description: "Semantic recall.",
   schema: z.preprocess((data) => stripNullsExcept(data, ["codingContext"]), recallRequestSchema) as unknown as z.ZodType<RecallRequest>,
-  handler: async (input, ctx) => ({
-    result: await ctx.service.recall({
+  handler: async (input, ctx) => {
+    const result = await ctx.service.recall({
       ...input,
       authenticatedPrincipal: ctx.authenticatedPrincipal,
       interactiveRecall: ctx.interactiveRecall,
       ...(ctx.sourceConnector ? { sourceConnector: ctx.sourceConnector } : {}),
       ...(ctx.abortSignal ? { abortSignal: ctx.abortSignal } : {}),
-    }),
-  }),
+    });
+    // Opt-in watercooler (G27). Here, per request, and not in the service's
+    // recall: that one is coalesced between callers and replayed from the
+    // idempotency store, and what this caller's token may search must never
+    // ride in another caller's response.
+    const watercooler = await runWatercoolerDiscovery({
+      requested: input.watercooler,
+      query: result.query,
+      authenticatedPrincipal: ctx.authenticatedPrincipal,
+      searchAllowed: capabilityAllowsOp(tokenCapabilityStore.getStore(), "memory_search"),
+      homeNamespaces: [result.namespace, ...result.results.map((memory) => memory.namespace)],
+      homePaths: result.results.map((memory) => memory.path),
+      homeTexts: result.results.map((memory) => memory.content || memory.preview),
+      search: (request) => ctx.service.memorySearch(request),
+    });
+    return { result: watercooler ? { ...result, watercooler } : result };
+  },
 });
 defineOperation({ name: "recall_explain", description: "Explain recall plan.", schema: strictSchema({ sessionKey: S.str, namespace: S.str }), handler: async (input, ctx) => ({ result: await ctx.service.recallExplain({ sessionKey: optStr(input.sessionKey), namespace: optStr(input.namespace), authenticatedPrincipal: ctx.authenticatedPrincipal }) }) });
 defineOperation({ name: "set_coding_context", description: "Set coding context.", schema: z.preprocess((data) => stripNullsExcept(data, ["codingContext"]), z.object({ sessionKey: S.str, codingContext: z.union([z.null(), z.object({ projectId: S.str, branch: z.union([z.string(), z.null()]).optional(), rootPath: S.str, defaultBranch: z.union([z.string(), z.null()]).optional() }).passthrough()]).optional(), projectTag: S.str }).passthrough()) as unknown as z.ZodType<Record<string, unknown>>, // codingContext: null = clear context (preserved).
