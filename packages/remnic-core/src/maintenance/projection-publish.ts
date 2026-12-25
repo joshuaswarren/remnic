@@ -9,22 +9,19 @@
  * good, a connection that is open during a publish just sees the new content in
  * its next transaction.
  */
-import { existsSync, lstatSync, statSync, truncateSync } from "node:fs";
-import { copyFile, mkdir, rmdir, rm } from "node:fs/promises";
+import { lstatSync, statSync, truncateSync } from "node:fs";
+import { copyFile, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { log } from "../logger.js";
 import { readProjectionBuildId } from "../memory-projection-stamp.js";
 import { type BetterSqlite3Database, displayErrorDetail, openBetterSqlite3 } from "../runtime/better-sqlite.js";
-import { type HeldFileLockController, withHeldFileLock } from "../utils/serialize-mutations.js";
+import { isErrnoCode } from "../utils/errno.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
 
 /** How long a rebuild waits for another one, and a copy for other connections; and the wait between two tries. */
 export const projectionPublishTiming = { waitMs: 30_000, retryMs: 50 };
-
-/** Shorter than the wait, so that a rebuild gets past the lock of one that died. */
-const PUBLISH_LOCK_STALE_MS = 10_000;
 
 /** Pages per event-loop turn: 4 MB at the default page size. */
 const PAGES_PER_STEP = 1000;
@@ -35,16 +32,20 @@ const lockedSchema = z.object({ code: z.string().regex(/^SQLITE_(BUSY|LOCKED)/) 
 /** No connection can read a file like this, in any process. */
 const damagedSchema = z.object({ code: z.string().regex(/^SQLITE_(NOTADB|CORRUPT)/) });
 
-/** Run `attempt` until it says true. Waits between the tries without holding the event loop. */
-async function untilUnlocked(what: string, signal: AbortSignal | undefined, attempt: () => Promise<boolean>): Promise<void> {
+/** Run `attempt` until it says true. Waits between the tries without holding the event loop. `problem` is for the error. */
+async function untilUnlocked(
+  problem: string,
+  signal: AbortSignal | undefined,
+  attempt: () => boolean | Promise<boolean>,
+): Promise<void> {
   const deadline = performance.now() + projectionPublishTiming.waitMs;
   for (;;) {
     await throwIfProjectionRebuildAborted(signal);
     if (await attempt()) return;
     if (performance.now() >= deadline) {
       throw new Error(
-        `memory projection: could not ${what}, the database stayed locked for ` +
-          `${projectionPublishTiming.waitMs / 1000} s; the projection from before stays in use`,
+        `memory projection: ${problem} for ${projectionPublishTiming.waitMs / 1000} s; ` +
+          "the projection from before stays in use",
       );
     }
     await sleep(projectionPublishTiming.retryMs);
@@ -81,43 +82,59 @@ async function foldWal(live: BetterSqlite3Database): Promise<void> {
   }
 }
 
-/** One try, by the holder of `lock`. False when another connection was in the way and nothing was published. */
-async function tryPublish(
-  stagedPath: string,
-  livePath: string,
-  lock: HeldFileLockController,
-  signal: AbortSignal | undefined,
-): Promise<boolean> {
+/**
+ * Run `publish` while no other rebuild publishes, in any process.
+ *
+ * The lock is SQLite's write lock on an empty database of its own. The system
+ * keeps it for as long as this process lives, also when it stalls, and drops it
+ * when the process dies. A lock file that goes by its age cannot tell those two
+ * apart: a rebuild that stalls loses it, wakes up, and copies its older build
+ * over the newer one.
+ *
+ * The file is not removed. Otherwise one process could hold the lock on the
+ * removed file while another gets it on the next one.
+ */
+async function withPublishLock(livePath: string, signal: AbortSignal | undefined, publish: () => Promise<void>): Promise<void> {
+  // Named like a side file of the database, so that offline sync leaves it out too.
+  const lock = openBetterSqlite3(`${livePath}-publish-lock`, { timeout: 0 });
+  try {
+    await untilUnlocked("could not publish the rebuilt one, another rebuild held the publish lock", signal, () => {
+      try {
+        lock.exec("BEGIN IMMEDIATE");
+        return true;
+      } catch (err) {
+        if (lockedSchema.safeParse(err).success) return false;
+        throw err;
+      }
+    });
+    await publish();
+  } finally {
+    lock.close();
+  }
+}
+
+/** One try, with the publish lock held. False when another connection was in the way and nothing was published. */
+async function tryPublish(stagedPath: string, livePath: string, signal: AbortSignal | undefined): Promise<boolean> {
   let live: BetterSqlite3Database | undefined;
   let staged: BetterSqlite3Database | undefined;
   try {
     staged = openBetterSqlite3(stagedPath, { readonly: true, fileMustExist: true });
     // Creates the file when there is none. SQLite removes side files that a deleted database left behind.
     live = openBetterSqlite3(livePath, { timeout: 0 });
-    // A stale-broken lock can have a new holder by now: that one publishes its own build, not ours.
-    if (!(await lock.refresh())) return false;
     try {
       // In WAL mode readers and the publish do not wait for each other. SQLite cannot change the page size there.
       const samePageSize = live.pragma("page_size", { simple: true }) === staged.pragma("page_size", { simple: true });
       live.pragma(`journal_mode = ${samePageSize ? "WAL" : "DELETE"}`);
     } catch (err) {
       if (!damagedSchema.safeParse(err).success) throw err;
-      // Only a publish can repair the file, and only the holder of the lock publishes. So it is still damaged,
-      // unless the lock was lost: then somebody else may have repaired it, and the next try looks again.
-      if (!(await lock.refresh())) return false;
+      // Only a publish can repair the file, and no other rebuild publishes now. So it is still damaged.
       log.warn(`memory projection: the live file is damaged and is emptied for the rebuilt one: ${displayErrorDetail(err)}`);
       // Emptied and not replaced, for the reason at the top. SQLite takes an empty file for a new database.
       truncateSync(livePath);
       return false;
     }
-    // The copy rewrites the live file: the ownership must be fresh when it starts, so the window in
-    // which a peer can judge our lock stale and take over is the copy itself, and a peer that did
-    // take over mid-copy publishes instead of us. The build id check below still catches a copy of
-    // a staged build somebody superseded while it was in flight.
-    if (!(await lock.refresh())) return false;
     await copyDatabase(staged, livePath, signal);
     if (readProjectionBuildId(live) !== readProjectionBuildId(staged)) return false;
-    if (!(await lock.refresh())) return false;
     await foldWal(live);
     return true;
   } catch (err) {
@@ -140,19 +157,12 @@ async function tryPublish(
  * put its older rows back, or empty a damaged file that the other has repaired.
  */
 export async function publishProjection(stagedPath: string, livePath: string, signal?: AbortSignal): Promise<void> {
-  const { waitMs } = projectionPublishTiming;
-  // Named like a side file of the database, so that offline sync leaves it out too.
-  await withHeldFileLock(`${livePath}-publish.lock`, { staleMs: PUBLISH_LOCK_STALE_MS, maxWaitMs: waitMs }, async (acquired, lock) => {
-    if (!acquired) {
-      throw new Error(
-        lock.failure === "timeout"
-          ? `memory projection: another rebuild was still publishing after ${waitMs / 1000} s; this one is not published`
-          : "memory projection: could not create the publish lock; the rebuilt projection is not published",
-      );
-    }
+  await withPublishLock(livePath, signal, async () => {
     // Writing through a link would change a file outside the store. The link itself goes, as it did under a rename.
     if (lstatSync(livePath, { throwIfNoEntry: false })?.isSymbolicLink()) await rm(livePath);
-    await untilUnlocked("publish the rebuilt one", signal, () => tryPublish(stagedPath, livePath, lock, signal));
+    await untilUnlocked("could not publish the rebuilt one, the database stayed locked", signal, () =>
+      tryPublish(stagedPath, livePath, signal),
+    );
   });
 }
 
@@ -163,7 +173,7 @@ export async function publishProjection(stagedPath: string, livePath: string, si
 export async function backupLiveProjection(livePath: string, backupPath: string, signal?: AbortSignal): Promise<boolean> {
   if (!statSync(livePath, { throwIfNoEntry: false })?.size) return false;
   await mkdir(path.dirname(backupPath), { recursive: true });
-  await untilUnlocked("back up the old one", signal, async () => {
+  await untilUnlocked("could not back up the old one, the database stayed locked", signal, async () => {
     let live: BetterSqlite3Database | undefined;
     try {
       live = openBetterSqlite3(livePath, { readonly: true, fileMustExist: true, timeout: 0 });
@@ -190,8 +200,29 @@ export async function backupLiveProjection(livePath: string, backupPath: string,
 }
 
 /**
+ * Make a folder that belongs to one backup, and return its path.
+ *
+ * A stamp is a whole second, so another rebuild can have the same one. `mkdir`
+ * fails when the folder is there, so each of them gets its own: `-1` and so on
+ * after the stamp.
+ */
+async function claimBackupFolder(stampFolder: string): Promise<string> {
+  await mkdir(path.dirname(stampFolder), { recursive: true });
+  for (let taken = 0; ; taken += 1) {
+    const folder = taken === 0 ? stampFolder : `${stampFolder}-${taken}`;
+    try {
+      await mkdir(folder);
+      return folder;
+    } catch (err) {
+      if (!isErrnoCode(err, "EEXIST")) throw err;
+    }
+  }
+}
+
+/**
  * Back the live projection up to `<stamp folder>/state/<file>` and publish the
- * staged one. Returns `backupPath`, or undefined when there was nothing to keep.
+ * staged one. Returns where the backup is, or undefined when there was nothing
+ * to keep. It is not at `backupPath` when that stamp folder was taken.
  */
 export async function backUpAndPublishProjection(
   stagedPath: string,
@@ -204,23 +235,16 @@ export async function backUpAndPublishProjection(
     return undefined;
   }
   const stampFolder = path.dirname(path.dirname(backupPath));
-  // A stamp is a whole second, so another rebuild can have a backup there already.
-  const shared = existsSync(stampFolder);
-  let kept = false;
+  const folder = await claimBackupFolder(stampFolder);
+  const ownPath = path.join(folder, path.relative(stampFolder, backupPath));
+  let needed = false;
   try {
-    kept = await backupLiveProjection(livePath, backupPath, signal);
+    const kept = await backupLiveProjection(livePath, ownPath, signal);
     await publishProjection(stagedPath, livePath, signal);
-    return kept ? backupPath : undefined;
-  } catch (err) {
-    // The old projection is still in use, so a backup of it would only push out a real one.
-    // It is also another rebuild's possible backup folder, so nothing recursive goes: only a
-    // backup file this rebuild itself wrote (kept: a same-second rebuild's file is never ours
-    // to remove), then the emptied dirs, dir by dir.
-    if (!shared && kept) await rm(backupPath, { force: true });
-    if (!shared) {
-      await rmdir(path.dirname(backupPath)).catch(() => {});
-      await rmdir(stampFolder).catch(() => {});
-    }
-    throw err;
+    needed = kept;
+    return kept ? ownPath : undefined;
+  } finally {
+    // When it failed, the old projection is still in use, and a backup of it would only push out a real one.
+    if (!needed) await rm(folder, { recursive: true, force: true });
   }
 }

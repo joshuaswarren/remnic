@@ -8,8 +8,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, openSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
-import { mkdir, readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
+import { closeSync, openSync, statSync, writeSync } from "node:fs";
+import { mkdir, readFile, readdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -20,8 +20,7 @@ import { getMemoryProjectionPath, openProjectionReadonly } from "../memory-proje
 import { type BetterSqlite3Database, openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { runSqlInSecondProcess } from "../testing/second-sqlite-process.js";
 import { withTempDir } from "../testing/tmp-dir.js";
-import { withHeldFileLock } from "../utils/serialize-mutations.js";
-import { backupLiveProjection, projectionPublishTiming, publishProjection } from "./projection-publish.js";
+import { backUpAndPublishProjection, backupLiveProjection, projectionPublishTiming, publishProjection } from "./projection-publish.js";
 import { readPublishedProjectionBuildId } from "./projection-support.js";
 import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 
@@ -85,15 +84,19 @@ function watch({ beforeTry, beforeStep }: Looks): AbortController {
     Object.defineProperty(signal, "aborted", {
       get() {
         beforeTry();
-        return false;
+        return signal.reason !== undefined;
       },
     });
   }
   return cancel;
 }
 
-/** A signal, and a promise that settles when two tries with it are over: that is at the third look. */
-function afterTwoTries() {
+/**
+ * A signal, and a promise that settles at the third look at it. By then a
+ * publish has its lock and one try behind it, or two tries for the lock. A
+ * backup has two tries behind it.
+ */
+function afterFailedTry() {
   const { promise, resolve } = Promise.withResolvers<string>();
   let looks = 0;
   const { signal } = watch({
@@ -102,7 +105,13 @@ function afterTwoTries() {
       if (looks === 3) resolve("still trying");
     },
   });
-  return { signal, twoTriesOver: promise };
+  return { signal, tryFailed: promise };
+}
+
+/** Another process that is publishing: it has the publish lock until it is released or killed. */
+async function otherPublisher(live: string) {
+  await writeFile(`${live}-publish-lock`, "", { flag: "a" });
+  return runSqlInSecondProcess(`${live}-publish-lock`, "BEGIN IMMEDIATE");
 }
 
 /** For the rest of the test, a publish gives up after `waitMs`. */
@@ -179,10 +188,10 @@ for (const [holder, mode, sql] of [
       build(live, "old", { mode });
       build(staged, "new");
       const other = await runSqlInSecondProcess(live, sql);
-      const { signal, twoTriesOver } = afterTwoTries();
+      const { signal, tryFailed } = afterFailedTry();
       const publish = publishProjection(staged, live, signal).then(() => "published");
       try {
-        assert.equal(await Promise.race([publish, twoTriesOver]), "still trying", "reported as published while the lock is held");
+        assert.equal(await Promise.race([publish, tryFailed]), "still trying", "reported as published while the lock is held");
         assert.deepEqual(content(live), whole("old"));
       } finally {
         await other.release();
@@ -246,11 +255,11 @@ test("a backup waits for a writer that locks readers out", async () => {
   await withFiles(async ({ live, dir }) => {
     build(live, "old");
     const other = await runSqlInSecondProcess(live, "BEGIN EXCLUSIVE");
-    const { signal, twoTriesOver } = afterTwoTries();
+    const { signal, tryFailed } = afterFailedTry();
     const kept = path.join(dir, "old.sqlite");
     const backup = backupLiveProjection(live, kept, signal);
     try {
-      assert.equal(await Promise.race([backup, twoTriesOver]), "still trying");
+      assert.equal(await Promise.race([backup, tryFailed]), "still trying");
     } finally {
       await other.release();
     }
@@ -306,38 +315,119 @@ test("while another rebuild publishes, a damaged live file is not touched, and t
     build(staged, "new");
     writeAt(live, 0, 100);
     const damaged = await readFile(live);
-    await withHeldFileLock(`${live}-publish.lock`, { staleMs: 60_000 }, async (acquired) => {
-      assert.equal(acquired, true);
-      await assert.rejects(publishProjection(staged, live), /another rebuild was still publishing after 0.2 s/);
+    const other = await otherPublisher(live);
+    try {
+      await assert.rejects(publishProjection(staged, live), /another rebuild held the publish lock for 0.2 s/);
       assert.ok((await readFile(live)).equals(damaged), "the other rebuild may be repairing it");
-    });
+    } finally {
+      await other.release();
+    }
     await publishProjection(staged, live);
     assert.deepEqual(content(live), whole("new"));
   });
 });
 
-test("a rebuild that has lost the publish lock does not empty a damaged live file", async () => {
-  await withFiles(async ({ live, staged, dir }) => {
+test("a rebuild keeps the publish lock while it stalls, for however long, and loses it when it dies", async (t) => {
+  giveUpAfter(t, 200);
+  await withFiles(async ({ live, staged }) => {
+    build(live, "old", { mode: "wal" });
+    build(staged, "new");
+    const stalled = await otherPublisher(live);
+    try {
+      // An hour without a sign of life. If the lock were free now, the stalled rebuild would later copy over this one.
+      const anHourAgo = new Date(Date.now() - 3_600_000);
+      await utimes(`${live}-publish-lock`, anHourAgo, anHourAgo);
+      await assert.rejects(publishProjection(staged, live), /another rebuild held the publish lock/);
+      assert.deepEqual(content(live), whole("old"));
+    } finally {
+      await stalled.kill();
+    }
+    await publishProjection(staged, live);
+    assert.deepEqual(content(live), whole("new"));
+  });
+});
+
+test("a rebuild that has to try again keeps its turn, and a later one lands after it", async () => {
+  await withFiles(async ({ live, dir }) => {
+    build(live, "old", { mode: "wal" });
+    const earlier = build(path.join(dir, "earlier.sqlite"), "earlier");
+    const later = build(path.join(dir, "later.sqlite"), "later");
+    const writer = await runSqlInSecondProcess(live, "BEGIN IMMEDIATE");
+    const landed: string[] = [];
+    const publish = async (staged: string, signal: AbortSignal) => {
+      await publishProjection(staged, live, signal);
+      landed.push(path.basename(staged, ".sqlite"));
+    };
+    const publishes: Array<Promise<void>> = [];
+    try {
+      const first = afterFailedTry();
+      publishes.push(publish(earlier, first.signal));
+      await first.tryFailed;
+      const second = afterFailedTry();
+      publishes.push(publish(later, second.signal));
+      await second.tryFailed;
+      assert.deepEqual(content(live), whole("old"));
+    } finally {
+      await writer.release();
+    }
+    await Promise.all(publishes);
+    assert.deepEqual(landed, ["earlier", "later"]);
+    assert.deepEqual(content(live), whole("later"));
+  });
+});
+
+test("a rebuild that is cancelled while another one publishes stops waiting, and says why", async () => {
+  await withFiles(async ({ live, staged }) => {
     build(live, "old");
     build(staged, "new");
-    writeAt(live, 0, 100);
-    const damaged = await readFile(live);
-    const repaired = await readFile(build(path.join(dir, "repaired.sqlite"), "repaired"));
-    let tries = 0;
-    const { signal } = watch({
-      beforeTry() {
-        tries += 1;
-        // The other rebuild takes the lock over, as it does from one that seems dead, and repairs the file later.
-        if (tries === 1) writeFileSync(`${live}-publish.lock`, "1 another-rebuild 2026-01-01T00:00:00.000Z\n");
-        if (tries === 2) {
-          assert.ok(readFileSync(live).equals(damaged), "left for the holder of the lock");
-          writeFileSync(live, repaired);
-        }
-      },
-    });
-    await publishProjection(staged, live, signal);
-    assert.equal(tries, 2);
-    assert.deepEqual(content(live), whole("new"));
+    const other = await otherPublisher(live);
+    try {
+      let looks = 0;
+      const cancel = watch({
+        beforeTry() {
+          looks += 1;
+          if (looks === 3) cancel.abort(new Error("the parent is gone"));
+        },
+      });
+      await assert.rejects(publishProjection(staged, live, cancel.signal), /the parent is gone/);
+      assert.deepEqual(content(live), whole("old"));
+    } finally {
+      await other.release();
+    }
+  });
+});
+
+test("two rebuilds from the same second have a backup each, and the one that fails removes only its own", async () => {
+  await withFiles(async ({ live, dir }) => {
+    build(live, "old", { mode: "wal" });
+    const backups = path.join(dir, "backups");
+    const target = path.join(backups, "20260101T000000Z", "state", "old.sqlite");
+    // Both write their backup and then wait for this one, so neither can see how the other ends.
+    const other = await otherPublisher(live);
+    const waiting = afterFailedTry();
+    const published = backUpAndPublishProjection(build(path.join(dir, "a.sqlite"), "a"), live, target, waiting.signal);
+    try {
+      let looks = 0;
+      const cancel = watch({
+        beforeTry() {
+          looks += 1;
+          if (looks === 3) cancel.abort(new Error("the parent is gone"));
+        },
+      });
+      const failed = assert.rejects(
+        backUpAndPublishProjection(build(path.join(dir, "b.sqlite"), "b"), live, target, cancel.signal),
+        /the parent is gone/,
+      );
+      await waiting.tryFailed;
+      await failed;
+    } finally {
+      await other.release();
+    }
+    const kept = await published;
+    assert.ok(kept);
+    assert.deepEqual(content(kept), whole("old"));
+    assert.deepEqual(await readdir(backups), [path.relative(backups, kept).split(path.sep)[0]]);
+    assert.deepEqual(content(live), whole("a"));
   });
 });
 
@@ -346,14 +436,14 @@ test("rebuilds that publish at the same time do it one after the other, each onc
     build(live, "old", { mode: "wal" });
     const names = ["a", "b", "c"];
     const staged = names.map((name) => build(path.join(dir, `${name}.sqlite`), name, { rows: 5000 }));
-    let tries = 0;
+    let copies = 0;
     const { signal } = watch({
-      beforeTry() {
-        tries += 1;
+      beforeStep() {
+        copies += 1;
       },
     });
     await Promise.all(staged.map((file) => publishProjection(file, live, signal)));
-    assert.equal(tries, names.length, "none was tried again because of another one");
+    assert.equal(copies, names.length, "each copy has one step, and none was made again because of another one");
     const { id } = content(live);
     assert.ok(names.includes(String(id)));
     assert.deepEqual(content(live), whole(String(id)));

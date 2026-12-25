@@ -112,8 +112,17 @@ test("a publish that is locked out for its whole wait keeps the live projection 
     } finally {
       await later.release();
     }
-    assert.equal(rows(backupPath, "memory_id").integrity, "ok", "the backup of a rebuild from the same second is kept");
+    const first = { values: IDS, integrity: "ok" };
+    assert.deepEqual(rows(backupPath, "memory_id"), first, "the backup of a rebuild from the same second is as it was");
+    assert.deepEqual(await readdir(backups), ["20260301T000000Z"], "the rebuild that failed removed its own backup");
     assert.deepEqual(rows(dbPath, "memory_id"), { values: [...IDS, "fact-d"], integrity: "ok" });
+
+    projectionPublishTiming.waitMs = waitMs;
+    const again = await rebuildMemoryProjection({ memoryDir, dryRun: false, now });
+    assert.ok(again.backupPath);
+    assert.deepEqual(rows(again.backupPath, "memory_id").values, [...IDS, "fact-d"]);
+    assert.deepEqual(rows(backupPath, "memory_id"), first, "each rebuild from that second has its own backup");
+    assert.deepEqual((await readdir(backups)).sort(), ["20260301T000000Z", "20260301T000000Z-1"]);
   });
 });
 

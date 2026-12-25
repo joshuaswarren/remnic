@@ -625,6 +625,7 @@ Operational guarantees:
 - a rebuild puts the store into SQLite's WAL mode, in which reads do not wait for a writer. Two side files, `-wal` and `-shm`, can sit beside it while it is in use. They belong to the database: copy or remove all three together, and only while no Remnic process runs. On a file system without shared memory the store stays in the older mode, and a write can hold up reads. The same is true until the first rebuild after an update, or the second one when the page size of the store was changed
 - a process that can only read the `state` folder, such as one with a read-only mount, cannot open the store while no other process has it open. It then reads the memory files instead, which is slower
 - a rebuild is written into the existing store in one transaction, one rebuild at a time. It waits up to 30 seconds for another rebuild and for a lock; after that it fails and the old projection stays in use
+- the empty file `memory-projection.sqlite-publish-lock` beside the store stays there. The rebuild that publishes holds a lock on it, which the system drops when that process ends. There is nothing to clean up; do not remove it while a Remnic process runs
 - to update from a version without WAL mode, stop all Remnic processes before you start the first one with the new version. Restarting them one after the other is not enough: an older process that rebuilds the projection replaces the file, and that can damage it while a newer process has it open
 
 ## Memory Governance Maintenance
