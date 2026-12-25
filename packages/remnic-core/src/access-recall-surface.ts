@@ -223,16 +223,12 @@ export class AccessRecallSurface {
     rawExcerptsSuppressed?: boolean;
   }): Promise<EngramAccessRecallResponse> {
     const memoryIds = options.snapshot.results.map((result) => result.memoryId);
-    const includedMemories = options.snapshot.results.map((result) => ({
-      id: result.memoryId,
-      path: result.path,
-    }));
+    const includedMemories = options.snapshot.results.map(
+      ({ memoryId: id, path }) => ({ id, path }));
     const namespace = options.snapshot.namespace
       ? this.deps.resolveNamespace(options.snapshot.namespace)
       : this.deps.orchestrator.config.defaultNamespace;
-    const sourcesUsed = Array.from(
-      new Set(options.snapshot.results.map((result) => result.servedBy)),
-    );
+    const sourcesUsed = Array.from(new Set(options.snapshot.results.map((r) => r.servedBy)));
     const snapshotForSerialization: LastRecallSnapshot = {
       sessionKey: options.sessionKey ?? "",
       recordedAt: new Date(options.snapshot.capturedAt).toISOString(),
