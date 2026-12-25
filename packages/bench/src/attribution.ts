@@ -84,6 +84,7 @@ export interface AttributionEnvironment {
 
 export interface AttributeOptions {
   similarity?: (gold: string, candidate: string) => number;
+  threshold?: number;
 }
 
 export const DEFAULT_ATTRIBUTION_THRESHOLD = 0.6;
