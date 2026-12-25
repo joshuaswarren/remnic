@@ -83,6 +83,15 @@ export async function ensureDirExists(dirPath: string): Promise<void> {
   await mkdir(dirPath, { recursive: true });
 }
 
+/**
+ * Permission bits of a file that is about to be replaced by a rename, or
+ * undefined when there is none. Without them a private file would come back
+ * with the default permissions.
+ */
+export async function existingFileMode(filePath: string): Promise<number | undefined> {
+  return (await fileExists(filePath)) ? (await stat(filePath)).mode & 0o777 : undefined;
+}
+
 export async function fileExists(filePath: string): Promise<boolean> {
   try {
     await stat(filePath);
