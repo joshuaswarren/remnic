@@ -202,6 +202,15 @@ export function isPreferenceEvidence(
   return Boolean(content) && content.trim().length >= 10;
 }
 
+function compareConfidenceAndRecency(a: MemoryFile, b: MemoryFile): number {
+  const confDiff = (b.frontmatter.confidence ?? 0) - (a.frontmatter.confidence ?? 0);
+  return confDiff || b.frontmatter.created.localeCompare(a.frontmatter.created);
+}
+
+function compareEvidenceKind(a: MemoryFile, b: MemoryFile): number {
+  return Number(a.frontmatter.category === "fact") - Number(b.frontmatter.category === "fact");
+}
+
 /**
  * Consolidate preference and correction memories into explicit preference statements.
  *
@@ -214,32 +223,20 @@ export function consolidatePreferences(
   opts?: PreferenceConsolidationOptions,
 ): PreferenceConsolidationResult {
   const maxPreferences = opts?.maxPreferences ?? 20;
-  // Stated preferences and corrections first, then facts in preference language.
-  const evidence = memories.filter((memory) => isPreferenceEvidence(memory, opts));
-  const allRelevant = [
-    ...evidence.filter((memory) => memory.frontmatter.category !== "fact"),
-    ...evidence.filter((memory) => memory.frontmatter.category === "fact"),
-  ];
-
-  if (allRelevant.length === 0) {
-    return { preferences: [], recallSection: null };
+  const bestByText = new Map<string, MemoryFile>();
+  for (const memory of memories) {
+    if (!isPreferenceEvidence(memory, opts)) continue;
+    // The end of a preference can name a different subject or context.
+    const key = memory.content.trim().toLowerCase();
+    const incumbent = bestByText.get(key);
+    if (incumbent &&
+      (compareEvidenceKind(memory, incumbent) || compareConfidenceAndRecency(memory, incumbent)) >= 0) continue;
+    bestByText.set(key, memory);
   }
 
-  // Deduplicate by content similarity
-  const seen = new Set<string>();
-  const deduped = allRelevant.filter((m) => {
-    const key = m.content.trim().toLowerCase().slice(0, 80);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-
-  // Sort by confidence (descending), then recency
-  deduped.sort((a, b) => {
-    const confDiff = (b.frontmatter.confidence ?? 0) - (a.frontmatter.confidence ?? 0);
-    if (confDiff !== 0) return confDiff;
-    return b.frontmatter.created.localeCompare(a.frontmatter.created);
-  });
+  const deduped = [...bestByText.values()].sort(
+    (a, b) => compareConfidenceAndRecency(a, b) || compareEvidenceKind(a, b),
+  );
 
   // Synthesize preference statements
   const preferences: ConsolidatedPreference[] = [];
