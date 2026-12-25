@@ -72,11 +72,14 @@ same candidates (2, 7 and 7)." The fix changed how much work the passes do, not 
 return.
 
 The claim is scoped to the measured corpora on purpose: the post-fix governance pass can
-still do quadratic work in the worst case. With identical content and distinct ids every
-memory is a look-alike of every earlier one, so the candidate enumeration visits each
-pair and skips it as an exact copy — an isolated loop model counts ~2.0M pairs at 2,000
-memories and ~50.0M at 10,000. Those are model counts, not timings of repository code;
-no timing receipt is claimed for that shape.
+still do quadratic work in the worst case. A corpus of same-category memories with
+identical content, compatible entity references, at least six distinct indexed tokens
+and distinct ids makes every memory a look-alike of every earlier one (the index
+partitions by category, drops memories under six tokens and checks entity
+compatibility), so the candidate enumeration visits each pair and skips it as an exact
+copy — an isolated loop model counts ~2.0M pairs at 2,000 memories and ~50.0M at
+10,000. Those are model counts, not timings of repository code; no timing receipt is
+claimed for that shape.
 
 ### Other receipts worth keeping
 
