@@ -578,6 +578,42 @@ test("MCP capsule list tolerates client-injected sessionKey (#1513)", async () =
   assert.equal((response as Record<string, unknown> & { result?: { isError?: boolean } }).result?.isError, false);
 });
 
+// #4052: a client that injects sessionKey into every tools/call must reach
+// the write tools too. Export/import accept-and-ignore it — unlike
+// capsule_list they must NOT derive a write principal from it.
+test("MCP capsule export and import tolerate client-injected sessionKey (#4052)", async () => {
+  for (const toolName of ["engram.capsule_export", "engram.capsule_import"]) {
+    let received: { sessionKey?: string } | undefined;
+    const service = Object.assign(makeMockService(), {
+      capsuleExport: async (args: { sessionKey?: string }) => {
+        received = args;
+        return { exported: true };
+      },
+      capsuleImport: async (args: { sessionKey?: string }) => {
+        received = args;
+        return { imported: true };
+      },
+    });
+    const server = new EngramMcpServer(service);
+    const args =
+      toolName === "engram.capsule_export"
+        ? { sessionKey: "pi-injected-session", name: "cap-1" }
+        : { sessionKey: "pi-injected-session", archivePath: "/tmp/a.capsule.json.gz" };
+
+    const response = await server.handleRequest(makeToolRequest(toolName, args));
+    // SAFETY: a tools/call request always resolves to a JSON-RPC result envelope; only isError is asserted.
+    const result = (response as { result?: { isError?: boolean } }).result;
+    assert.equal(result?.isError, false, `${toolName} should tolerate sessionKey`);
+    // The session key is accepted at the boundary but never forwarded to the
+    // service: it must not resolve a write principal.
+    assert.equal(
+      received !== undefined && received.sessionKey === undefined,
+      true,
+      `${toolName} must not forward sessionKey to the service`,
+    );
+  }
+});
+
 test("MCP capsule list derives namespace principal from client-injected sessionKey (#1513)", async () => {
   let received: Record<string, unknown> | undefined;
   const service = {
