@@ -36,7 +36,7 @@ const FULL_ACCESS = {
   ops: ["wearables_sync", "transcript_search", "transcript_memories"],
 };
 
-async function runOp(op: BoundOperation, input: Record<string, unknown>, service: EngramAccessService) {
+async function runOp(op: BoundOperation, input: Record<string, string | number | boolean | string[] | null | undefined>, service: EngramAccessService) {
   return tokenCapabilityStore.run(FULL_ACCESS, () => op.run(input, { service }));
 }
 
