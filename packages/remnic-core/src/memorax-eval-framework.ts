@@ -331,9 +331,9 @@ export async function runMemoraXEval(options: MemoraXEvalOptions): Promise<Memor
       outcomes.push(await evaluateWrite(task, writer, answerer, countSerializedTokens, judgeByCase.get(task.id)));
     }
     const overall = summarize(outcomes, leaked.length);
+    // SAFETY: the keys come from MEMORAX_WAVES, whose union is exactly MemoraXWave.
     const byWave = Object.fromEntries(MEMORAX_WAVES.map(wave => [wave,
       summarize(outcomes.filter(r => r.wave === wave), leaked.filter(c => c.wave === wave).length),
-    // SAFETY: the keys come from MEMORAX_WAVES, whose union is exactly MemoraXWave.
     ])) as Record<MemoraXWave, MemoraXEvalSlice>;
     results.push({ name: writer.name, family: writer.family, overall, byWave, cases: outcomes });
     if (overall.qaScore !== null && overall.meanQaSerializedTokens !== null) {
