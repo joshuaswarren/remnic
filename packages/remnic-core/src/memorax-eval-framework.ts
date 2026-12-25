@@ -307,7 +307,7 @@ export async function runMemoraXEval(options: MemoraXEvalOptions): Promise<Memor
     if (!MEMORAX_WAVES.includes(task.wave)) throw new RangeError(`Unknown MemoraX wave: ${task.wave}`);
     routeMemoraXDomain(task.domain);
     if (task.expected === "answer") nonblank(task.reference, "Reference answer");
-    else throw new Error(`Invalid expected outcome for a MemoraX case (want "answer" or "abstain")`);
+    else if (task.expected !== "abstain") throw new Error(`Invalid expected outcome for a MemoraX case (want "answer" or "abstain")`);
     ids.add(task.id);
   }
   const qa = cases.filter((task): task is Extract<MemoraXCase, { expected: "answer" }> => task.expected === "answer");
