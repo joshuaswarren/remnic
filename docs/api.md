@@ -214,6 +214,8 @@ Recall response fields:
 - `latencyMs`
 - `watercooler` — only when requested: `patterns` (each with `sharedTerms`, `projects`, `touchesThisRecall` and up to 4 `members`), `projectsSeen`, `inventoryComplete`, and `unavailable` when the search could not run.
 
+Verify the endpoint in staging with `npm run verify:watercooler-staging`. It provisions a fresh local staging server (or takes `--url`/`--token` for a deployed one), seeds three or more git repos that share one failure-retry pattern, recalls from the home repo with `watercooler: true`, and asserts the endpoint answers inside the latency budget (default 1000 ms) with an adjacent-repo pattern whose members it re-checks against the staged store. The recall reads other projects through the caller's own `memory_search`, so the search backend must be live: the script syncs its staging index after seeding, and a deployed staging must have finished its own startup sync before the check.
+
 Write request envelope:
 
 - `schemaVersion`
