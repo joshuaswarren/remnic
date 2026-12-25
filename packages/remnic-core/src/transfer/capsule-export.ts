@@ -1,4 +1,4 @@
-import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { CAPSULE_SCHEMA_VERSION, EXPORT_FORMAT } from "./constants.js";
@@ -19,7 +19,7 @@ import {
   type ExportManifestV2,
   type ExportMemoryRecordV1,
 } from "./types.js";
-import { encryptCapsuleFile } from "./capsule-crypto.js";
+import { writeEncryptedCapsule } from "./capsule-crypto.js";
 import { computeTransferOutputRel, DEFAULT_TRANSFER_EXCLUDE_DIRS } from "./exclusions.js";
 import { isNodeLocalStatePath } from "./node-local-state.js";
 
@@ -78,9 +78,9 @@ const PEERS_DIR = "peers" as const;
  *
  * `encrypt` — when `true`, encrypt the output archive using the secure-store
  * master key for `memoryDir`. The keyring must be unlocked before calling
- * (`remnic secure-store unlock`). The plaintext `.capsule.json.gz` is written
- * first, then encrypted to `<name>.capsule.json.gz.enc`; the plaintext is
- * removed after successful encryption. Requires `memoryDir` to be provided.
+ * (`remnic secure-store unlock`). The archive is sealed in memory and written
+ * to `<name>.capsule.json.gz.enc`. An older plaintext archive of the same name
+ * is removed only after that succeeds. Requires `memoryDir` to be provided.
  *
  * `memoryDir` — required when `encrypt` is `true`. The memory directory whose
  * secure-store keyring holds the master key.
@@ -97,8 +97,8 @@ export interface ExportCapsuleOptions {
   now?: number;
   /**
    * When `true`, encrypt the output archive. Requires the secure-store to be
-   * unlocked and `memoryDir` to be set. The plaintext `.capsule.json.gz` is
-   * replaced by `<name>.capsule.json.gz.enc` on success.
+   * unlocked and `memoryDir` to be set. An existing `.capsule.json.gz` of the
+   * same name is replaced by `<name>.capsule.json.gz.enc` on success.
    */
   encrypt?: boolean;
   /**
@@ -250,40 +250,28 @@ export async function exportCapsule(
   const archivePath = path.join(outDirAbs, `${opts.name}.capsule.json.gz`);
   const manifestPath = path.join(outDirAbs, `${opts.name}.manifest.json`);
 
-  // Sidecar manifest for cheap inspection without decompressing the archive.
-  await writeJsonFile(manifestPath, manifest);
-
   // Single-artifact gzip archive containing the whole bundle. JSON encoded
   // before gzip so the archive is opaque to file-tree filtering. Using the
   // sync helper keeps the function pure async (no filesystem callback chain)
   // and matches the existing transfer modules' style.
   const json = JSON.stringify(bundle);
   const gz = gzipSync(Buffer.from(json, "utf-8"));
-  await writeFile(archivePath, gz);
 
-  // Optional encryption (PR 4/4). When opts.encrypt is true, wrap the
-  // plaintext gzip in a REMNIC-ENC sealed envelope and remove the plaintext.
-  // Per gotcha #54: write the encrypted file before removing the plaintext so
-  // a crash mid-encrypt does not destroy the only copy.
-  if (opts.encrypt === true) {
-    try {
-      const { encPath } = await encryptCapsuleFile({
-        sourceGzPath: archivePath,
-        memoryDir: encryptionMemoryDir!,
-      });
-      // Remove the plaintext only after the encrypted file was written successfully.
-      await unlink(archivePath);
-      return { archivePath: encPath, manifestPath, manifest, encryptedArchivePath: encPath };
-    } catch (error) {
-      try {
-        await unlink(archivePath);
-      } catch {
-        // Best-effort cleanup: do not leave a plaintext capsule after a failed encrypted export.
-      }
-      throw error;
-    }
+  // The sidecar manifest allows cheap inspection without decompressing the
+  // archive. It is written after the archive, so a refused export leaves an
+  // earlier capsule of the same name and its manifest untouched.
+  if (encryptionMemoryDir !== undefined) {
+    const encPath = `${archivePath}.enc`;
+    await writeEncryptedCapsule(gz, encPath, encryptionMemoryDir);
+    await writeJsonFile(manifestPath, manifest);
+    // Per gotcha #54: remove an older plaintext archive only now that the
+    // encrypted one exists.
+    await rm(archivePath, { force: true });
+    return { archivePath: encPath, manifestPath, manifest, encryptedArchivePath: encPath };
   }
 
+  await writeFile(archivePath, gz);
+  await writeJsonFile(manifestPath, manifest);
   return { archivePath, manifestPath, manifest, encryptedArchivePath: null };
 }
 

@@ -21,6 +21,7 @@ encrypted backup after you upgrade.
 
 Encrypted backups and capsule exports now fail when the secure-store header is
 missing or does not match the unlocked key. Before, they reported success but
-the passphrase could not open the archive.
+the passphrase could not open the archive. A refused encrypted export no longer
+deletes an earlier unencrypted capsule of the same name.
 
 Stability: stable

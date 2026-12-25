@@ -295,28 +295,24 @@ test("encrypted format-v2 capsule restores from passphrase without source keyrin
   }
 });
 
-test("exportCapsule with encrypt=true removes plaintext archive when encryption fails", async () => {
+test("a refused encrypted export writes nothing and keeps an earlier capsule of the same name", async () => {
   const srcDir = await makeTempDir();
   const outDir = await makeTempDir();
   try {
     await makeMemoryDir(srcDir);
+    const options = { name: "locked-capsule", root: srcDir, outDir, pluginVersion: "0.0.0-test" };
+    const encryptedExport = () =>
+      exportCapsule({ ...options, encrypt: true, memoryDir: srcDir, now: 1_700_000_000_700 });
 
-    await assert.rejects(
-      async () =>
-        exportCapsule({
-          name: "locked-capsule",
-          root: srcDir,
-          outDir,
-          pluginVersion: "0.0.0-test",
-          encrypt: true,
-          memoryDir: srcDir,
-          now: 1_700_000_000_700,
-        }),
-      /Secure-store is locked/,
-    );
+    await assert.rejects(encryptedExport(), /Secure-store is locked/);
+    assert.deepEqual(await readdir(outDir), []);
 
-    const files = await readdir(outDir);
-    assert.equal(files.some((name) => name.endsWith(".capsule.json.gz")), false);
+    const earlier = await exportCapsule({ ...options, now: 1_600_000_000_000 });
+    const readEarlier = () => Promise.all([readFile(earlier.archivePath), readFile(earlier.manifestPath)]);
+    const before = await readEarlier();
+    await assert.rejects(encryptedExport(), /Secure-store is locked/);
+    assert.deepEqual(await readEarlier(), before);
+    assert.equal((await readdir(outDir)).length, 2);
   } finally {
     keyring.lockAll();
     await rm(srcDir, { recursive: true, force: true });
