@@ -871,7 +871,7 @@ export function parseConfig(
         ? rawDreaming.journalPath.trim()
         : "DREAMS.md",
     maxEntries:
-      typeof rawDreaming.maxEntries === "number"
+      typeof rawDreaming.maxEntries === "number" && Number.isFinite(rawDreaming.maxEntries)
         ? rawDreaming.maxEntries === 0
           ? 0
           : rawDreaming.maxEntries < 0
@@ -881,11 +881,11 @@ export function parseConfig(
             : Math.min(10000, Math.floor(rawDreaming.maxEntries))
         : 500,
     injectRecentCount:
-      typeof rawDreaming.injectRecentCount === "number"
+      typeof rawDreaming.injectRecentCount === "number" && Number.isFinite(rawDreaming.injectRecentCount)
         ? Math.min(20, Math.max(0, Math.floor(rawDreaming.injectRecentCount)))
         : 3,
     minIntervalMinutes:
-      typeof rawDreaming.minIntervalMinutes === "number"
+      typeof rawDreaming.minIntervalMinutes === "number" && Number.isFinite(rawDreaming.minIntervalMinutes)
         ? Math.max(1, Math.floor(rawDreaming.minIntervalMinutes))
         : 120,
     narrativeModel:
@@ -940,37 +940,37 @@ export function parseConfig(
   // without duplicating the clamping logic.
   const legacyLifecyclePolicyEnabled = coerceBooleanLike(cfg.lifecyclePolicyEnabled) ?? true;
   const legacyLifecyclePromoteHeatThreshold =
-    typeof cfg.lifecyclePromoteHeatThreshold === "number"
+    typeof cfg.lifecyclePromoteHeatThreshold === "number" && Number.isFinite(cfg.lifecyclePromoteHeatThreshold)
       ? Math.min(1, Math.max(0, cfg.lifecyclePromoteHeatThreshold))
       : 0.55;
   const legacyLifecycleStaleDecayThreshold =
-    typeof cfg.lifecycleStaleDecayThreshold === "number"
+    typeof cfg.lifecycleStaleDecayThreshold === "number" && Number.isFinite(cfg.lifecycleStaleDecayThreshold)
       ? Math.min(1, Math.max(0, cfg.lifecycleStaleDecayThreshold))
       : 0.65;
   const legacyLifecycleArchiveDecayThreshold =
-    typeof cfg.lifecycleArchiveDecayThreshold === "number"
+    typeof cfg.lifecycleArchiveDecayThreshold === "number" && Number.isFinite(cfg.lifecycleArchiveDecayThreshold)
       ? Math.min(1, Math.max(0, cfg.lifecycleArchiveDecayThreshold))
       : 0.85;
   const legacySemanticConsolidationEnabled = cfg.semanticConsolidationEnabled === true;
   const legacySemanticConsolidationIntervalHours =
-    typeof cfg.semanticConsolidationIntervalHours === "number"
+    typeof cfg.semanticConsolidationIntervalHours === "number" && Number.isFinite(cfg.semanticConsolidationIntervalHours)
       ? Math.max(1, Math.floor(cfg.semanticConsolidationIntervalHours))
       : 168;
   const legacySemanticConsolidationThreshold =
-    typeof cfg.semanticConsolidationThreshold === "number" ? cfg.semanticConsolidationThreshold : 0.8;
+    typeof cfg.semanticConsolidationThreshold === "number" && Number.isFinite(cfg.semanticConsolidationThreshold) ? cfg.semanticConsolidationThreshold : 0.8;
   const legacySemanticConsolidationMinClusterSize =
-    typeof cfg.semanticConsolidationMinClusterSize === "number"
+    typeof cfg.semanticConsolidationMinClusterSize === "number" && Number.isFinite(cfg.semanticConsolidationMinClusterSize)
       ? Math.max(2, Math.floor(cfg.semanticConsolidationMinClusterSize))
       : 3;
   const legacySemanticConsolidationMaxPerRun =
-    typeof cfg.semanticConsolidationMaxPerRun === "number"
+    typeof cfg.semanticConsolidationMaxPerRun === "number" && Number.isFinite(cfg.semanticConsolidationMaxPerRun)
       ? Math.max(0, Math.floor(cfg.semanticConsolidationMaxPerRun))
       : 100;
   const legacyConsolidationMinIntervalMs =
-    typeof cfg.consolidationMinIntervalMs === "number" ? cfg.consolidationMinIntervalMs : 10 * 60_000;
+    typeof cfg.consolidationMinIntervalMs === "number" && Number.isFinite(cfg.consolidationMinIntervalMs) ? cfg.consolidationMinIntervalMs : 10 * 60_000;
   const legacyVersioningEnabled = cfg.versioningEnabled === true;
   const legacyVersioningMaxPerPage =
-    typeof cfg.versioningMaxPerPage === "number"
+    typeof cfg.versioningMaxPerPage === "number" && Number.isFinite(cfg.versioningMaxPerPage)
       ? Math.max(0, Math.floor(cfg.versioningMaxPerPage))
       : 50;
   const legacyDeepSleepEnabled =
@@ -984,19 +984,19 @@ export function parseConfig(
     // new key wins; fall back to resolved legacy default
     enabled: dreamsLightSleepEnabledRaw !== undefined ? dreamsLightSleepEnabledRaw : legacyLifecyclePolicyEnabled,
     cadenceMs:
-      typeof rawDreamsLightSleep.cadenceMs === "number"
+      typeof rawDreamsLightSleep.cadenceMs === "number" && Number.isFinite(rawDreamsLightSleep.cadenceMs)
         ? Math.max(0, Math.floor(rawDreamsLightSleep.cadenceMs))
         : 0, // 0 = no override; orchestrator uses its own internal cadence
     promoteHeatThreshold:
-      typeof rawDreamsLightSleep.promoteHeatThreshold === "number"
+      typeof rawDreamsLightSleep.promoteHeatThreshold === "number" && Number.isFinite(rawDreamsLightSleep.promoteHeatThreshold)
         ? Math.min(1, Math.max(0, rawDreamsLightSleep.promoteHeatThreshold))
         : legacyLifecyclePromoteHeatThreshold,
     staleDecayThreshold:
-      typeof rawDreamsLightSleep.staleDecayThreshold === "number"
+      typeof rawDreamsLightSleep.staleDecayThreshold === "number" && Number.isFinite(rawDreamsLightSleep.staleDecayThreshold)
         ? Math.min(1, Math.max(0, rawDreamsLightSleep.staleDecayThreshold))
         : legacyLifecycleStaleDecayThreshold,
     archiveDecayThreshold:
-      typeof rawDreamsLightSleep.archiveDecayThreshold === "number"
+      typeof rawDreamsLightSleep.archiveDecayThreshold === "number" && Number.isFinite(rawDreamsLightSleep.archiveDecayThreshold)
         ? Math.min(1, Math.max(0, rawDreamsLightSleep.archiveDecayThreshold))
         : legacyLifecycleArchiveDecayThreshold,
     filterStaleEnabled:
@@ -1010,23 +1010,23 @@ export function parseConfig(
   const dreamsRem: DreamsRemConfig = {
     enabled: dreamsRemEnabledRaw !== undefined ? dreamsRemEnabledRaw : legacySemanticConsolidationEnabled,
     cadenceMs:
-      typeof rawDreamsRem.cadenceMs === "number"
+      typeof rawDreamsRem.cadenceMs === "number" && Number.isFinite(rawDreamsRem.cadenceMs)
         ? Math.max(0, Math.floor(rawDreamsRem.cadenceMs))
         : legacySemanticConsolidationIntervalHours * 3_600_000,
     similarityThreshold:
-      typeof rawDreamsRem.similarityThreshold === "number"
+      typeof rawDreamsRem.similarityThreshold === "number" && Number.isFinite(rawDreamsRem.similarityThreshold)
         ? Math.min(1, Math.max(0, rawDreamsRem.similarityThreshold))
         : legacySemanticConsolidationThreshold,
     minClusterSize:
-      typeof rawDreamsRem.minClusterSize === "number"
+      typeof rawDreamsRem.minClusterSize === "number" && Number.isFinite(rawDreamsRem.minClusterSize)
         ? Math.max(2, Math.floor(rawDreamsRem.minClusterSize))
         : legacySemanticConsolidationMinClusterSize,
     maxPerRun:
-      typeof rawDreamsRem.maxPerRun === "number"
+      typeof rawDreamsRem.maxPerRun === "number" && Number.isFinite(rawDreamsRem.maxPerRun)
         ? Math.max(0, Math.floor(rawDreamsRem.maxPerRun))
         : legacySemanticConsolidationMaxPerRun,
     minIntervalMs:
-      typeof rawDreamsRem.minIntervalMs === "number"
+      typeof rawDreamsRem.minIntervalMs === "number" && Number.isFinite(rawDreamsRem.minIntervalMs)
         ? Math.max(0, Math.floor(rawDreamsRem.minIntervalMs))
         : legacyConsolidationMinIntervalMs,
   };
@@ -1040,7 +1040,7 @@ export function parseConfig(
         : legacyDeepSleepEnabled,
     enabledExplicitlySet: dreamsDeepSleepEnabledRaw !== undefined,
     cadenceMs:
-      typeof rawDreamsDeepSleep.cadenceMs === "number"
+      typeof rawDreamsDeepSleep.cadenceMs === "number" && Number.isFinite(rawDreamsDeepSleep.cadenceMs)
         ? Math.max(0, Math.floor(rawDreamsDeepSleep.cadenceMs))
         : 24 * 3_600_000, // default: 24 h (mirrors nightly governance cron)
     versioningEnabled:
@@ -1048,7 +1048,7 @@ export function parseConfig(
         ? coerceBooleanLike(rawDreamsDeepSleep.versioningEnabled) === true
         : legacyVersioningEnabled,
     versioningMaxPerPage:
-      typeof rawDreamsDeepSleep.versioningMaxPerPage === "number"
+      typeof rawDreamsDeepSleep.versioningMaxPerPage === "number" && Number.isFinite(rawDreamsDeepSleep.versioningMaxPerPage)
         ? Math.max(0, Math.floor(rawDreamsDeepSleep.versioningMaxPerPage))
         : legacyVersioningMaxPerPage,
   };
@@ -1071,7 +1071,7 @@ export function parseConfig(
         ? rawHeartbeat.journalPath.trim()
         : "HEARTBEAT.md",
     maxPreviousRuns:
-      typeof rawHeartbeat.maxPreviousRuns === "number"
+      typeof rawHeartbeat.maxPreviousRuns === "number" && Number.isFinite(rawHeartbeat.maxPreviousRuns)
         ? Math.min(20, Math.max(0, Math.floor(rawHeartbeat.maxPreviousRuns)))
         : 5,
     watchFile: rawHeartbeat.watchFile !== false,
