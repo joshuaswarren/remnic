@@ -42,6 +42,11 @@ export function registerMeetingsCommands(cmd: CliCommand, orchestrator: Orchestr
       // explicit --date "" dropped here silently widened the listing to all
       // days, while `meetings build --date ""` refuses loudly one branch
       // over. The runner's date validator owns the decision for both.
+      // SAFETY: commander hands this action an untyped options bag; the
+      // typeof check is the boundary test that distinguishes an explicitly
+      // passed --date (including "") from an absent one, and the string is
+      // forwarded verbatim to the runner whose date validator owns the
+      // semantics - nothing downstream trusts it as a parsed date.
       await forwardMeetings([
         "list",
         ...(typeof options.date === "string" ? ["--date", options.date] : []),

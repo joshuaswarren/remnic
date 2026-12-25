@@ -11,8 +11,8 @@ type Action = (...args: unknown[]) => Promise<void>;
 // A recording CliCommand fake: the registrar chains .description/.option and
 // ends each subcommand with .action, and we need the action per subcommand
 // name. The fake cannot structurally match the full CliCommand interface, so
-// the single cast at the factory boundary is deliberate.
-function fakeCommandTree(): { actions: Map<string, Action>; cli: CliCommand } {
+// the cast at the factory boundary is deliberate.
+function fakeCommandTree() {
 	const actions = new Map<string, Action>();
 	const chain = (name: string): CliCommand => {
 		const node = {
@@ -23,11 +23,17 @@ function fakeCommandTree(): { actions: Map<string, Action>; cli: CliCommand } {
 				return undefined;
 			},
 		};
-		return node as unknown as CliCommand; // fake tree, not a real command
+		// SAFETY: the recording fake implements only description/option/action;
+		// this double assertion is the single deliberate seam at the factory
+		// boundary, and the actions map is the state under test - the tests
+		// never invoke another CliCommand member on it.
+		return node as unknown as CliCommand;
 	};
+	// SAFETY: same recording-fake contract as the node cast above; the tests
+	// only read the captured actions and never touch real command behavior.
 	const cli = {
 		command: (sub: string) => chain(sub),
-	} as unknown as CliCommand; // fake tree, not a real command
+	} as unknown as CliCommand;
 	return { actions, cli };
 }
 
