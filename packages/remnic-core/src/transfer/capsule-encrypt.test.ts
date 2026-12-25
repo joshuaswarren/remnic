@@ -22,7 +22,8 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { rm, writeFile, readFile, mkdir, stat, readdir } from "node:fs/promises";
+import fsPromises, { rm, writeFile, readFile, mkdir, stat, readdir } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 
@@ -313,6 +314,42 @@ test("a refused encrypted export writes nothing and keeps an earlier capsule of 
     await assert.rejects(encryptedExport(), /Secure-store is locked/);
     assert.deepEqual(await readEarlier(), before);
     assert.equal((await readdir(outDir)).length, 2);
+  } finally {
+    keyring.lockAll();
+    await rm(srcDir, { recursive: true, force: true });
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+test("an export whose archive write fails keeps the earlier archive and manifest", async (t) => {
+  const srcDir = await makeTempDir();
+  const outDir = await makeTempDir();
+  try {
+    await makeMemoryDir(srcDir);
+    await initAndUnlockStore(srcDir);
+    for (const encrypt of [true, false]) {
+      const options = { name: `failed-${encrypt}`, root: srcDir, outDir, pluginVersion: "0.0.0-test", encrypt, memoryDir: srcDir };
+      const earlier = await exportCapsule({ ...options, now: 1_600_000_000_000 });
+      const archive = await readFile(earlier.archivePath);
+      const manifest = await readFile(earlier.manifestPath);
+      const names = await readdir(outDir);
+
+      const realRename = fsPromises.rename;
+      const mocked = t.mock.method(fsPromises, "rename", async (from: string, to: string) => {
+        if (to === earlier.archivePath) throw new Error("injected archive failure");
+        await realRename(from, to);
+      });
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(exportCapsule({ ...options, now: 1_700_000_000_000 }), /injected archive failure/);
+      } finally {
+        mocked.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.deepEqual(await readFile(earlier.archivePath), archive);
+      assert.deepEqual(await readFile(earlier.manifestPath), manifest);
+      assert.deepEqual(await readdir(outDir), names);
+    }
   } finally {
     keyring.lockAll();
     await rm(srcDir, { recursive: true, force: true });

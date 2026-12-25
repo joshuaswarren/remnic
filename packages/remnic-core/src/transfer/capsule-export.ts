@@ -1,4 +1,5 @@
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { CAPSULE_SCHEMA_VERSION, EXPORT_FORMAT } from "./constants.js";
@@ -19,6 +20,7 @@ import {
   type ExportManifestV2,
   type ExportMemoryRecordV1,
 } from "./types.js";
+import { writeFileAtomically } from "../maintenance/atomic-file.js";
 import { writeEncryptedCapsule } from "./capsule-crypto.js";
 import { computeTransferOutputRel, DEFAULT_TRANSFER_EXCLUDE_DIRS } from "./exclusions.js";
 import { isNodeLocalStatePath } from "./node-local-state.js";
@@ -258,21 +260,29 @@ export async function exportCapsule(
   const gz = gzipSync(Buffer.from(json, "utf-8"));
 
   // The sidecar manifest allows cheap inspection without decompressing the
-  // archive. It is written after the archive, so a refused export leaves an
-  // earlier capsule of the same name and its manifest untouched.
-  if (encryptionMemoryDir !== undefined) {
-    const encPath = `${archivePath}.enc`;
-    await writeEncryptedCapsule(gz, encPath, encryptionMemoryDir);
-    await writeJsonFile(manifestPath, manifest);
-    // Per gotcha #54: remove an older plaintext archive only now that the
-    // encrypted one exists.
-    await rm(archivePath, { force: true });
-    return { archivePath: encPath, manifestPath, manifest, encryptedArchivePath: encPath };
+  // archive. It is staged before the archive is replaced and only renamed
+  // after, so a refused export or a failed write leaves an earlier capsule of
+  // the same name and its manifest untouched.
+  const encPath = encryptionMemoryDir === undefined ? null : `${archivePath}.enc`;
+  const stagedManifestPath = `${manifestPath}.${randomUUID()}.tmp`;
+  try {
+    await writeJsonFile(stagedManifestPath, manifest);
+    if (encPath !== null && encryptionMemoryDir !== undefined) {
+      await writeEncryptedCapsule(gz, encPath, encryptionMemoryDir);
+    } else {
+      // Keep the permissions of an archive that this export replaces.
+      const mode = (await stat(archivePath).catch(() => undefined))?.mode;
+      await writeFileAtomically(archivePath, gz, undefined, mode === undefined ? undefined : mode & 0o777);
+    }
+    await rename(stagedManifestPath, manifestPath);
+  } catch (error) {
+    await rm(stagedManifestPath, { force: true }).catch(() => undefined);
+    throw error;
   }
-
-  await writeFile(archivePath, gz);
-  await writeJsonFile(manifestPath, manifest);
-  return { archivePath, manifestPath, manifest, encryptedArchivePath: null };
+  // Per gotcha #54: remove an older plaintext archive only now that the
+  // encrypted one exists.
+  if (encPath !== null) await rm(archivePath, { force: true });
+  return { archivePath: encPath ?? archivePath, manifestPath, manifest, encryptedArchivePath: encPath };
 }
 
 // ---------------------------------------------------------------------------
