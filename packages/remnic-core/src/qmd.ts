@@ -1106,9 +1106,10 @@ export class QmdClient
     try {
       // Race start() against a short window: fail fast if still loading; the
       // underlying promise continues so the process is NOT killed.
-      const ok = await raceTimeout(this.daemonSession.start(), 3_000, false);
+      const PROBE_QUICK_TIMEOUT_MS = 3_000;
+      const ok = await raceTimeout(this.daemonSession.start(), PROBE_QUICK_TIMEOUT_MS, false);
       if (!ok) {
-        log.debug(`QMD daemon: stdio session not ready within 3000ms probe window${this.daemonSession.isLoading() ? " (still loading)" : ""}`);
+        log.debug(`QMD daemon: stdio session not ready within ${PROBE_QUICK_TIMEOUT_MS}ms probe window${this.daemonSession.isLoading() ? " (still loading)" : ""}`);
         this.daemonAvailable = false;
         return false;
       }
