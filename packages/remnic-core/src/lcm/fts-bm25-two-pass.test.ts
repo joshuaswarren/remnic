@@ -22,6 +22,12 @@ test("extractRareNonQueryTermsFromHitBodies keeps single-doc terms outside the q
   assert.equal(terms.includes("rocket"), false);
 });
 
+test("a query word written with a combining accent is not mined as an expansion term", () => {
+  const word = "cafe\u0301teria";
+  const terms = extractRareNonQueryTermsFromHitBodies([`${word} closed`], new Set([word]), STOP);
+  assert.deepEqual(terms, ["closed"]);
+});
+
 test("buildSecondPassFtsQuery quotes expansion tokens with OR logic", () => {
   assert.equal(buildSecondPassFtsQuery(["telemetry", "staging"]), '"telemetry" OR "staging"');
 });
