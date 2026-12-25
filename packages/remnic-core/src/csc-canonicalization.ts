@@ -20,11 +20,12 @@
  *      deterministic component partition so identical inputs always
  *      produce identical clusters.
  *   4. Each cluster maintains a canonicalization history
- *      Λ = (S, P, O): ordered maps from a normalized surface form to the
- *      cluster-accepted canonical value, updated while facts are
- *      canonicalized in input order. A fact's field whose normalized
- *      form is already anchored rewrites to the anchor; a new form
- *      registers itself.
+ *      Λ = (S, P, O): per field, the first nonempty normalized form in
+ *      input order elects the cluster's canonical string, and every
+ *      later member whose field is present rewrites to the elected
+ *      form — differently spelled claims collapse onto one
+ *      cluster-accepted canonical. A field a member lacks stays empty:
+ *      a partial claim is not the same statement.
  *   5. Clusters smaller than `minClusterSize` canonicalize history-free
  *      (each fact keeps its own normalized forms — matching T-MEM's
  *      small-cluster path that skips history-conditioned rewriting).
@@ -88,7 +89,7 @@ export interface CscCluster {
   factIds: string[];
   /** True when the cluster fell below `minClusterSize` — no history applied. */
   historyFree: boolean;
-  /** Canonical anchors registered in Λ, in first-seen order. */
+  /** Normalized surface forms the cluster saw per field, first-seen order; the first entry is the elected canonical. */
   anchors: { subjects: string[]; predicates: string[]; objects: string[] };
 }
 
@@ -188,19 +189,6 @@ export function computeCscMutualKnnEdges(
   return edges;
 }
 
-function fieldAnchor(
-  value: string | undefined,
-  anchors: Map<string, string>,
-  normalize: (surface: string) => string,
-): string {
-  if (value === undefined) return "";
-  const norm = normalize(value);
-  const anchored = anchors.get(norm);
-  if (anchored !== undefined) return anchored;
-  anchors.set(norm, norm);
-  return norm;
-}
-
 /**
  * Canonicalize a batch of facts conditioned on their mutual-kNN clusters.
  * Throws on malformed input; per-fact failures degrade to the raw fields.
@@ -219,7 +207,6 @@ export function canonicalizeFactsCsc(
     throw new TypeError(`csc: neighborCount must be an integer >= 1, got ${neighborCount}`);
   }
   if (
-    typeof similarityThreshold !== "number" ||
     !Number.isFinite(similarityThreshold) ||
     similarityThreshold < 0 ||
     similarityThreshold > 1
@@ -242,16 +229,16 @@ export function canonicalizeFactsCsc(
       throw new TypeError("csc: embeddings must share one dimension");
     }
     for (const component of embedding) {
-      if (typeof component !== "number" || !Number.isFinite(component)) {
+      if (!Number.isFinite(component)) {
         throw new TypeError("csc: embedding components must be finite numbers");
       }
     }
   }
   for (const fact of facts) {
-    if (typeof fact.id !== "string" || fact.id.length === 0) {
+    if (fact.id !== String(fact.id) || fact.id.length === 0) {
       throw new TypeError("csc: every fact needs a non-empty string id");
     }
-    if (typeof fact.content !== "string") {
+    if (fact.content !== String(fact.content)) {
       throw new TypeError(`csc: fact ${fact.id} content must be a string`);
     }
   }
@@ -289,11 +276,9 @@ export function canonicalizeFactsCsc(
   const components = [...byRoot.values()].sort((a, b) => a[0]! - b[0]!);
 
   const clusters: CscCluster[] = [];
-  const clusterAnchors: Array<{ subjects: Map<string, string>; predicates: Map<string, string>; objects: Map<string, string> }> = [];
   for (const members of components) {
     const index = clusters.length;
     const historyFree = members.length < minClusterSize;
-    clusterAnchors.push({ subjects: new Map(), predicates: new Map(), objects: new Map() });
     clusters.push({
       index,
       factIds: members.map((member) => facts[member]!.id),
@@ -303,28 +288,40 @@ export function canonicalizeFactsCsc(
   }
 
   // Batch-wise canonicalization: facts processed in input order within a
-  // cluster; Λ grows as each new surface form registers its anchor.
+  // cluster; per field the first nonempty normalized form elects the
+  // cluster's canonical string and later members rewrite onto it.
   const out = new Array<CscCanonicalizedFact>(facts.length);
   for (const [clusterIdx, members] of components.entries()) {
-    const anchors = clusterAnchors[clusterIdx]!;
     const historyFree = clusters[clusterIdx]!.historyFree;
+    const elected = { subject: "", predicate: "", object: "" };
+    const seen = { subjects: new Set<string>(), predicates: new Set<string>(), objects: new Set<string>() };
     for (const member of members) {
       const fact = facts[member]!;
       try {
-        let subject: string;
-        let predicate: string;
-        let object: string;
-        if (historyFree) {
-          // History-free: keep each fact's own normalized surface.
-          subject = fact.subject === undefined ? "" : normalize(fact.subject);
-          predicate = fact.predicate === undefined ? "" : normalize(fact.predicate);
-          object = fact.object === undefined ? "" : normalize(fact.object);
-        } else {
-          subject = fieldAnchor(fact.subject, anchors.subjects, normalize);
-          predicate = fieldAnchor(fact.predicate, anchors.predicates, normalize);
-          object = fieldAnchor(fact.object, anchors.objects, normalize);
-        }
+        let subject = fact.subject === undefined ? "" : normalize(fact.subject);
+        let predicate = fact.predicate === undefined ? "" : normalize(fact.predicate);
+        let object = fact.object === undefined ? "" : normalize(fact.object);
         const hasStructured = subject !== "" || predicate !== "" || object !== "";
+        if (!historyFree && hasStructured) {
+          // Cluster-conditioned rewrite: a present field whose form is not
+          // the elected one maps onto the elected form; an absent field
+          // stays absent — a partial claim is not the same statement.
+          if (subject !== "") {
+            if (elected.subject === "") elected.subject = subject;
+            seen.subjects.add(subject);
+            subject = elected.subject;
+          }
+          if (predicate !== "") {
+            if (elected.predicate === "") elected.predicate = predicate;
+            seen.predicates.add(predicate);
+            predicate = elected.predicate;
+          }
+          if (object !== "") {
+            if (elected.object === "") elected.object = object;
+            seen.objects.add(object);
+            object = elected.object;
+          }
+        }
         const canonicalKey = hasStructured
           ? JSON.stringify(["spo", subject, predicate, object])
           : JSON.stringify(["raw", normalize(fact.content)]);
@@ -357,9 +354,9 @@ export function canonicalizeFactsCsc(
       }
     }
     clusters[clusterIdx]!.anchors = {
-      subjects: [...anchors.subjects.values()],
-      predicates: [...anchors.predicates.values()],
-      objects: [...anchors.objects.values()],
+      subjects: [...seen.subjects],
+      predicates: [...seen.predicates],
+      objects: [...seen.objects],
     };
   }
 

@@ -92,15 +92,49 @@ test("cluster-conditioned canonicalization merges surface variants onto one anch
   assert.equal(result.clusters.length, 1);
   const cluster = result.clusters[0]!;
   assert.equal(cluster.historyFree, false);
-  // f1 registers the anchor; f2's variant rewrites to it; f3's distinct
-  // normalized form registers a second anchor.
+  // f1 elects each field's canonical form; the variants the cluster saw
+  // stay recorded in Λ in first-seen order.
   assert.deepEqual(cluster.anchors.subjects, ["joshua warren", "josh warren"]);
   const [c1, c2, c3] = result.facts;
   assert.equal(c1!.subject, "joshua warren");
   assert.equal(c2!.subject, "joshua warren", "variant must rewrite to the cluster anchor");
-  assert.equal(c3!.subject, "josh warren");
-  assert.equal(c1!.canonicalKey, c2!.canonicalKey, "identical normalized triples share one key");
-  assert.notEqual(c1!.canonicalKey, c3!.canonicalKey);
+  assert.equal(c3!.subject, "joshua warren", "a differently spelled subject maps onto the elected form");
+  assert.equal(c1!.canonicalKey, c2!.canonicalKey);
+  assert.equal(c1!.canonicalKey, c3!.canonicalKey, "cluster members collapse onto one canonical key");
+});
+
+test("history changes the output — clustered and history-free runs differ", () => {
+  const factFields = { subject: "Josh Warren", predicate: "works on", object: "remnic" };
+  const clustered = canonicalizeFactsCsc(
+    [
+      fact("anchor", { subject: "Joshua Warren", predicate: "works on", object: "Remnic" }),
+      fact("variant", factFields),
+    ],
+    [vec(0), vec(0.5)],
+    { neighborCount: 2, similarityThreshold: 0.9 },
+  );
+  const historyFree = canonicalizeFactsCsc([fact("solo", factFields)], [vec(0)], { neighborCount: 1 });
+  assert.equal(historyFree.facts[0]!.subject, "josh warren");
+  assert.equal(clustered.facts[1]!.subject, "joshua warren", "clustering must rewrite the surface form");
+  assert.notEqual(clustered.facts[1]!.canonicalKey, historyFree.facts[0]!.canonicalKey);
+  assert.equal(clustered.facts[0]!.canonicalKey, clustered.facts[1]!.canonicalKey);
+});
+
+test("a partial claim never gains fields it does not state", () => {
+  const result = canonicalizeFactsCsc(
+    [
+      fact("subjectOnly", { subject: "Josh" }),
+      fact("full", { subject: "Joshua", predicate: "lives in", object: "austin" }),
+    ],
+    [vec(0), vec(0.5)],
+    { neighborCount: 2, similarityThreshold: 0.9 },
+  );
+  const [partial, full] = result.facts;
+  assert.equal(partial!.subject, "josh");
+  assert.equal(partial!.predicate, "");
+  assert.equal(partial!.object, "");
+  assert.equal(full!.subject, "josh", "later forms rewrite onto the first-elected canonical");
+  assert.notEqual(partial!.canonicalKey, full!.canonicalKey);
 });
 
 test("small clusters canonicalize history-free — each fact keeps its own forms", () => {
@@ -120,7 +154,7 @@ test("a fact with no structured fields canonicalizes on normalized content", () 
     [fact("free", { content: "  Remember   THE Milk " })],
     [vec(0)],
   );
-  assert.equal(result.facts[0]!.canonicalKey, "remember the milk");
+  assert.equal(result.facts[0]!.canonicalKey, JSON.stringify(["raw", "remember the milk"]));
 });
 
 test("a throwing normalizer triggers the single-fact fallback", () => {

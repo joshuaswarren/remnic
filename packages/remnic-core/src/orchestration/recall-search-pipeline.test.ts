@@ -862,10 +862,9 @@ async function makeSupersessionCoordinator(
     temporalSupersessionEnabled: supersessionEnabled,
     temporalSupersessionIncludeInRecall: includeInRecall,
   });
-  const deps = {
-    config,
-    storage: {} as StorageManager,
-  } as unknown as RecallSearchPipelineDeps;
+  // SAFETY: needCurrentOnly tests drive filterSearchResultsByRecallSafety only;
+  // the storage stub and the omitted deps are never reached.
+  const deps = { config, storage: {} as StorageManager } as RecallSearchPipelineDeps;
   return new RecallSearchPipelineCoordinator(deps);
 }
 
