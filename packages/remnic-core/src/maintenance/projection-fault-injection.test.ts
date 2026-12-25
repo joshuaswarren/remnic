@@ -8,8 +8,9 @@
  * caller throw, or stay broken after the next rebuild.
  */
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { mkdir, readdir, stat, truncate, writeFile } from "node:fs/promises";
+import { existsSync, type PathLike } from "node:fs";
+import fs, { mkdir, readdir, stat, truncate, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test from "node:test";
 
@@ -123,6 +124,31 @@ test("a publish that is locked out for its whole wait keeps the live projection 
     assert.deepEqual(rows(again.backupPath, "memory_id").values, [...IDS, "fact-d"]);
     assert.deepEqual(rows(backupPath, "memory_id"), first, "each rebuild from that second has its own backup");
     assert.deepEqual((await readdir(backups)).sort(), ["20260301T000000Z", "20260301T000000Z-1"]);
+  });
+});
+
+test("a failed backup probe discards the staged projection and leaves the live database readable", async (t) => {
+  await withProjection(async (memoryDir, dbPath) => {
+    await writeFact(memoryDir, "fact-d");
+    const statBeforeFault = fs.stat;
+    t.mock.method(fs, "stat", async (file: PathLike) => {
+      if (file === dbPath && (await readdir(path.dirname(dbPath))).some((name) => name.includes(".tmp-"))) {
+        throw Object.assign(new Error("EIO: i/o error, stat"), { code: "EIO" });
+      }
+      return statBeforeFault(file);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(rebuildMemoryProjection({ memoryDir, dryRun: false }), { code: "EIO" });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    assert.deepEqual(rows(dbPath, "memory_id"), { values: IDS, integrity: "ok" });
+    assert.deepEqual((await readdir(path.dirname(dbPath))).filter((name) => name.includes(".tmp-")), []);
+    await rebuildMemoryProjection({ memoryDir, dryRun: false });
+    assert.deepEqual(rows(dbPath, "memory_id"), { values: [...IDS, "fact-d"], integrity: "ok" });
   });
 });
 

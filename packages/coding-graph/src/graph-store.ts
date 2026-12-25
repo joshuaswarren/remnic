@@ -2273,6 +2273,13 @@ export class GraphStore {
     const incomingStmt = this.db.prepare(
       `SELECT src AS neighbor, dst AS via_id FROM edges WHERE dst = ? ${typeClause}`,
     );
+    // The per-node read is the same statement for the start row and every
+    // frontier hit — compiling it once outside the BFS loop matters on wide
+    // traces, where SQLite would otherwise re-prepare it once per node found
+    // (issue #4046).
+    const nodeLookupStmt = this.db.prepare(
+      "SELECT n.id, n.qualified_name, n.name, n.label, f.path AS file_path FROM nodes n JOIN files f ON n.file_id = f.id WHERE n.id = ?",
+    );
 
     const visited = new Set<string>([startId]);
     const hits: TraverseHit[] = [];
@@ -2283,11 +2290,7 @@ export class GraphStore {
       label: string;
       file_path: string;
     }>(
-      this.db
-        .prepare(
-          "SELECT n.id, n.qualified_name, n.name, n.label, f.path AS file_path FROM nodes n JOIN files f ON n.file_id = f.id WHERE n.id = ?",
-        )
-        .get(startId),
+      nodeLookupStmt.get(startId),
       ["id", "qualified_name", "name", "label", "file_path"],
     );
     if (!startRow) {
@@ -2344,11 +2347,7 @@ export class GraphStore {
             label: string;
             file_path: string;
           }>(
-            this.db
-              .prepare(
-                "SELECT n.id, n.qualified_name, n.name, n.label, f.path AS file_path FROM nodes n JOIN files f ON n.file_id = f.id WHERE n.id = ?",
-              )
-              .get(neighbor),
+            nodeLookupStmt.get(neighbor),
             ["id", "qualified_name", "name", "label", "file_path"],
           );
           if (hitRow) {

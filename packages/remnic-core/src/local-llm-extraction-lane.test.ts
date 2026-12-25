@@ -68,6 +68,7 @@ interface ChatCall {
   model: string;
   operation: string;
   promptChars: number;
+  signal: AbortSignal | undefined;
 }
 
 function ok(content = "ok"): Response {
@@ -105,6 +106,7 @@ async function withWire(chat: (call: ChatCall) => Promise<Response>, fn: () => P
       model: body.model,
       operation: new Headers(init?.headers).get("X-Remnic-Operation") ?? "",
       promptChars: body.messages.reduce((sum, message) => sum + message.content.length, 0),
+      signal: init?.signal ?? undefined,
     });
   };
   resetLocalLlmRateLimitStateForTests();
@@ -257,6 +259,35 @@ test("with the lane off, extraction stays on the shared route", async () => {
       }));
       assert.equal((await client.chatCompletion(user("e"), extraction))?.content, "ok");
       assert.deepEqual(calls.map((call) => [call.port, call.model]), [["4103", SHARED_MODEL]]);
+    },
+  );
+});
+
+test("shutdown aborts an extraction request in flight on the lane", async () => {
+  const stop = new AbortController();
+  const calls: ChatCall[] = [];
+  await withWire(
+    (call) => {
+      calls.push(call);
+      // Held until the client gives up on it, as a real fetch would be.
+      const held = Promise.withResolvers<Response>();
+      call.signal?.addEventListener("abort", () => held.reject(call.signal?.reason), { once: true });
+      return held.promise;
+    },
+    async () => {
+      const client = new LocalLlmClient(
+        createConfig({ localLlmUrl: "http://127.0.0.1:4116", localLlmExtractionLaneEnabled: true }),
+        undefined,
+        stop.signal,
+      );
+      const pending = client.chatCompletion(user("e"), extraction);
+      await eventually(() => calls.length === 1, "the extraction request reaches the wire");
+      assert.equal(calls[0].signal?.aborted, false);
+      stop.abort();
+      // Read at once: without the owner's signal only the request timeout would end it.
+      assert.equal(calls[0].signal?.aborted, true, "the lane client must carry its owner's shutdown signal");
+      assert.equal(await pending, null);
+      assert.equal(calls.length, 1, "no retry after shutdown");
     },
   );
 });

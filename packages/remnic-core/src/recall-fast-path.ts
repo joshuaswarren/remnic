@@ -105,6 +105,9 @@ export function applyRecallCodingContextForEnvelope(
 /** Unkeyed recalls under multi-tenant namespaces need cross-namespace budget accounting. */
 export function recallRequestAllowsFastPath(request: RecallRequest, namespacesEnabled: boolean): boolean {
   if (request.includeDebug === true) return false;
+  // A holdout response belongs to one session and a watercooler response to
+  // one caller's token; the cache key holds neither (Workbook #363, G27).
+  if (request.holdoutRate !== undefined || request.watercooler === true) return false;
   if (!namespacesEnabled) return true;
   if (request.mode === "no_recall") return true;
   return request.namespace !== undefined && request.namespace.length > 0;

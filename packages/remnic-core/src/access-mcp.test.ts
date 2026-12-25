@@ -578,6 +578,90 @@ test("MCP capsule list tolerates client-injected sessionKey (#1513)", async () =
   assert.equal((response as Record<string, unknown> & { result?: { isError?: boolean } }).result?.isError, false);
 });
 
+// #4053: the tool advertises vote as required enum ["up","down"], but the
+// boundary used to coerce anything else — missing included — into an "up"
+// write. A malformed vote must refuse at the boundary, not record.
+test("MCP memory_feedback refuses a missing or unlisted vote instead of recording 'up' (#4053)", async () => {
+  let calls = 0;
+  const service = Object.assign(makeMockService(), {
+    memoryFeedback: async () => {
+      calls += 1;
+      return { recorded: true };
+    },
+  });
+  const server = new EngramMcpServer(service);
+
+  for (const args of [
+    { memoryId: "m-1" },
+    { memoryId: "m-1", vote: "neutral" },
+  ]) {
+    const response = await server.handleRequest(
+      makeToolRequest("engram.memory_feedback", args),
+    );
+    // SAFETY: a tools/call request always resolves to a JSON-RPC result envelope; only isError and text are asserted.
+    const result = (
+      response as { result?: { isError?: boolean; content?: { text?: string }[] } }
+    ).result;
+    assert.equal(result?.isError, true, `args ${JSON.stringify(args)} must refuse`);
+    assert.match(
+      result?.content?.[0]?.text ?? "",
+      /vote must be "up" or "down"/,
+    );
+  }
+  assert.equal(calls, 0, "a refused call must not reach the service");
+
+  // The listed values still dispatch, and "down" is no longer flattened to "up".
+  let received: { vote?: string } | undefined;
+  const service2 = Object.assign(makeMockService(), {
+    memoryFeedback: async (args: { vote?: string }) => {
+      received = args;
+      return { recorded: true };
+    },
+  });
+  const ok = await new EngramMcpServer(service2).handleRequest(
+    makeToolRequest("engram.memory_feedback", { memoryId: "m-1", vote: "down" }),
+  );
+  // SAFETY: same tools/call result envelope as above.
+  assert.equal((ok as { result?: { isError?: boolean } }).result?.isError, false);
+  assert.equal(received?.vote, "down");
+});
+
+// #4052: a client that injects sessionKey into every tools/call must reach
+// the write tools too. Export/import accept-and-ignore it — unlike
+// capsule_list they must NOT derive a write principal from it.
+test("MCP capsule export and import tolerate client-injected sessionKey (#4052)", async () => {
+  for (const toolName of ["engram.capsule_export", "engram.capsule_import"]) {
+    let received: { sessionKey?: string } | undefined;
+    const service = Object.assign(makeMockService(), {
+      capsuleExport: async (args: { sessionKey?: string }) => {
+        received = args;
+        return { exported: true };
+      },
+      capsuleImport: async (args: { sessionKey?: string }) => {
+        received = args;
+        return { imported: true };
+      },
+    });
+    const server = new EngramMcpServer(service);
+    const args =
+      toolName === "engram.capsule_export"
+        ? { sessionKey: "pi-injected-session", name: "cap-1" }
+        : { sessionKey: "pi-injected-session", archivePath: "/tmp/a.capsule.json.gz" };
+
+    const response = await server.handleRequest(makeToolRequest(toolName, args));
+    // SAFETY: a tools/call request always resolves to a JSON-RPC result envelope; only isError is asserted.
+    const result = (response as { result?: { isError?: boolean } }).result;
+    assert.equal(result?.isError, false, `${toolName} should tolerate sessionKey`);
+    // The session key is accepted at the boundary but never forwarded to the
+    // service: it must not resolve a write principal.
+    assert.equal(
+      received !== undefined && received.sessionKey === undefined,
+      true,
+      `${toolName} must not forward sessionKey to the service`,
+    );
+  }
+});
+
 test("MCP capsule list derives namespace principal from client-injected sessionKey (#1513)", async () => {
   let received: Record<string, unknown> | undefined;
   const service = {

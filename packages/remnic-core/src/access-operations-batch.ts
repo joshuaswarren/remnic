@@ -27,7 +27,8 @@ import {
 import { EngramAccessInputError, type EngramAccessService, type EngramAccessBriefingRequest } from "./access-service.js";
 import { CONTINUITY_LOOP_CADENCES, CONTINUITY_LOOP_STATUSES } from "./identity-continuity.js";
 import { applyRecallFraming } from "./recall-framing.js";
-import { enforceNamespaceAllowList, tokenCapabilityStore } from "./access-token-capabilities.js";
+import { runWatercoolerDiscovery } from "./watercooler-recall.js";
+import { capabilityAllowsOp, enforceNamespaceAllowList, tokenCapabilityStore } from "./access-token-capabilities.js";
 import { projectTagProjectId } from "./coding/coding-namespace.js";
 import {
   parseNamespacePreflightWriteOp,
@@ -127,15 +128,32 @@ defineOperation({
   name: "recall",
   description: "Semantic recall.",
   schema: z.preprocess((data) => stripNullsExcept(data, ["codingContext"]), recallRequestSchema) as unknown as z.ZodType<RecallRequest>,
-  handler: async (input, ctx) => ({
-    result: await ctx.service.recall({
+  handler: async (input, ctx) => {
+    const result = await ctx.service.recall({
       ...input,
       authenticatedPrincipal: ctx.authenticatedPrincipal,
       interactiveRecall: ctx.interactiveRecall,
       ...(ctx.sourceConnector ? { sourceConnector: ctx.sourceConnector } : {}),
       ...(ctx.abortSignal ? { abortSignal: ctx.abortSignal } : {}),
-    }),
-  }),
+    });
+    // Opt-in watercooler (G27). Here, per request, and not in the service's
+    // recall: that one is coalesced between callers and replayed from the
+    // idempotency store, and what this caller's token may search must never
+    // ride in another caller's response.
+    // A service may answer without `results` (stubs, older builds).
+    const recalled = result.results ?? [];
+    const watercooler = await runWatercoolerDiscovery({
+      requested: input.watercooler,
+      query: result.query,
+      authenticatedPrincipal: ctx.authenticatedPrincipal,
+      searchAllowed: capabilityAllowsOp(tokenCapabilityStore.getStore(), "memory_search"),
+      homeNamespaces: [result.namespace, ...recalled.map((memory) => memory.namespace)],
+      homePaths: recalled.map((memory) => memory.path),
+      homeTexts: recalled.map((memory) => memory.content || memory.preview),
+      search: (request) => ctx.service.memorySearch(request),
+    });
+    return { result: watercooler ? { ...result, watercooler } : result };
+  },
 });
 defineOperation({ name: "recall_explain", description: "Explain recall plan.", schema: strictSchema({ sessionKey: S.str, namespace: S.str }), handler: async (input, ctx) => ({ result: await ctx.service.recallExplain({ sessionKey: optStr(input.sessionKey), namespace: optStr(input.namespace), authenticatedPrincipal: ctx.authenticatedPrincipal }) }) });
 defineOperation({ name: "set_coding_context", description: "Set coding context.", schema: z.preprocess((data) => stripNullsExcept(data, ["codingContext"]), z.object({ sessionKey: S.str, codingContext: z.union([z.null(), z.object({ projectId: S.str, branch: z.union([z.string(), z.null()]).optional(), rootPath: S.str, defaultBranch: z.union([z.string(), z.null()]).optional() }).passthrough()]).optional(), projectTag: S.str }).passthrough()) as unknown as z.ZodType<Record<string, unknown>>, // codingContext: null = clear context (preserved).
@@ -422,7 +440,7 @@ defineOperation({ name: "memory_intent_debug", description: "Debug intent.", sch
 defineOperation({ name: "memory_qmd_debug", description: "Debug QMD.", schema: strictSchema({ namespace: S.str }), handler: async (input, ctx) => ({ result: await ctx.service.qmdDebug(optStr(input.namespace)) }) });
 defineOperation({ name: "memory_graph_explain", description: "Explain graph.", schema: strictSchema({ namespace: S.str }), handler: async (input, ctx) => ({ result: await ctx.service.graphExplainLastRecall(optStr(input.namespace)) }) });
 defineOperation({ name: "graph_snapshot", description: "Graph snapshot.", schema: strictSchema({ namespace: S.str, limit: S.num, since: S.str, focusNodeId: S.str, categories: S.strArr }), handler: async (input, ctx) => ({ result: await ctx.service.graphSnapshot({ namespace: optStr(input.namespace), limit: optNum(input.limit), since: optStr(input.since), focusNodeId: optStr(input.focusNodeId), categories: optStrArr(input.categories) }, ctx.authenticatedPrincipal) }) });
-defineOperation({ name: "memory_feedback", description: "Record feedback.", schema: strictSchema({ memoryId: S.str, vote: S.str, note: S.str, namespace: S.str, sessionKey: S.str }), handler: async (input, ctx) => ({ result: await ctx.service.memoryFeedback({ memoryId: optStr(input.memoryId) ?? "", vote: optStr(input.vote) === "down" ? "down" : "up", note: optStr(input.note), namespace: optStr(input.namespace), sessionKey: optStr(input.sessionKey), principal: ctx.authenticatedPrincipal }) }) });
+defineOperation({ name: "memory_feedback", description: "Record feedback.", schema: strictSchema({ memoryId: S.str, vote: S.str, note: S.str, namespace: S.str, sessionKey: S.str }), handler: async (input, ctx) => { const v = optStr(input.vote); if (v !== "up" && v !== "down") throw new EngramAccessInputError("memory_feedback: vote must be \"up\" or \"down\"; got " + JSON.stringify(v)); return { result: await ctx.service.memoryFeedback({ memoryId: optStr(input.memoryId) ?? "", vote: v, note: optStr(input.note), namespace: optStr(input.namespace), sessionKey: optStr(input.sessionKey), principal: ctx.authenticatedPrincipal }) }; } });
 defineOperation({ name: "memory_promote", description: "Promote memory.", schema: strictSchema({ memoryId: S.str, namespace: S.str, sessionKey: S.str }), handler: async (input, ctx) => ({ result: await ctx.service.memoryPromote({ memoryId: optStr(input.memoryId) ?? "", namespace: optStr(input.namespace), sessionKey: optStr(input.sessionKey), principal: ctx.authenticatedPrincipal }) }) });
 defineOperation({ name: "memory_outcome", description: "Record outcome.", schema: strictSchema({ memoryId: S.str, outcome: S.str, reason: S.str, lesson: S.str, namespace: S.str, sessionKey: S.str, timestamp: S.str }), handler: async (input, ctx) => { const o = optStr(input.outcome); if (o !== "success" && o !== "failure") throw new EngramAccessInputError("memory_outcome: outcome must be \"success\" or \"failure\"; got " + JSON.stringify(o)); return { result: await ctx.service.memoryOutcome({ memoryId: optStr(input.memoryId) ?? "", outcome: o, reason: optStr(input.reason), lesson: optStr(input.lesson), namespace: optStr(input.namespace), sessionKey: optStr(input.sessionKey), timestamp: optStr(input.timestamp), principal: ctx.authenticatedPrincipal }) }; } });
 defineOperation({ name: "memory_action_apply", description: "Apply action.", schema: strictSchema({ action: S.str, outcome: S.str, reason: S.str, memoryId: S.str, namespace: S.str, sessionKey: S.str, content: S.str, category: S.str, linkTargetId: S.str, linkType: S.str, linkStrength: S.num, artifactType: S.str, execute: S.bool, sourcePrompt: S.str, dryRun: S.bool }), handler: async (input, ctx) => ({ result: await ctx.service.memoryActionApply({ action: optStr(input.action) ?? "", outcome: optStr(input.outcome), reason: optStr(input.reason), memoryId: optStr(input.memoryId) ?? "", namespace: optStr(input.namespace), sessionKey: optStr(input.sessionKey), content: optStr(input.content), category: optStr(input.category), linkTargetId: optStr(input.linkTargetId), linkType: optStr(input.linkType), linkStrength: optNum(input.linkStrength), artifactType: optStr(input.artifactType), execute: optBool(input.execute), sourcePrompt: optStr(input.sourcePrompt), dryRun: input.dryRun === true, principal: ctx.authenticatedPrincipal }) }) });

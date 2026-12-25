@@ -1112,16 +1112,11 @@ export async function rebuildMemoryProjection(
         snapshot.sourceLifecycleLedgerEventCount,
         !hasScopedProjectionFilter(snapshot.scope),
       );
-    } catch (err) {
-      // A mid-write failure must not leave the staging db + SQLite sidecars.
-      await removeProjectionTemp(tempPath);
-      throw err;
-    }
-    try {
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
       backupPath = await backUpAndPublishProjection(tempPath, outputPath, backupPath, options.signal);
     } finally {
-      await removeProjectionTemp(tempPath);
+      // Also after a publish, which copies the staged file and does not move it. The first error is the one to report.
+      await removeProjectionTemp(tempPath).catch(() => undefined);
     }
     await pruneProjectionBackups(options.memoryDir, backupPath);
   }
