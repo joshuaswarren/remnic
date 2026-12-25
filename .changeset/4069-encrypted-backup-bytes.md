@@ -15,9 +15,9 @@ A backup still leaves out `.secure-store/` and, without `--include-transcripts`,
 the transcripts. Memory files that are encrypted at rest need a separate copy of
 `.secure-store/header.json`.
 
-Encrypted backups made before this version still restore. The command lists the
-files that are possibly damaged and then exits with code 1. Make a new encrypted
-backup after you upgrade.
+Encrypted backups made before this version still restore. If the command finds
+files that are possibly damaged, it lists them and exits with code 1. Make a new
+encrypted backup after you upgrade.
 
 Encrypted backups and capsule exports now fail when the secure-store header is
 missing or does not match the unlocked key. Before, they reported success but

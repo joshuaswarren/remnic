@@ -303,7 +303,8 @@ backed up makes the backup fail with the name of that file.
 
 The archive leaves out `.secure-store/`, `.capsules/`, `.git/` and
 `node_modules/`, and also the transcripts unless you pass
-`--include-transcripts`.
+`--include-transcripts`. Symbolic links are skipped without a message, so back
+up the files and directories they point to separately.
 
 ### Restore (`openclaw engram backup-restore`)
 
@@ -324,8 +325,8 @@ openclaw engram backup-restore \
   encrypted at rest, they come back encrypted: keep a copy of
   `.secure-store/header.json` and put it in the restored directory.
 - Encrypted backups from earlier versions damaged every file that was not UTF-8
-  text. They restore too, but the command lists the files that are possibly
-  damaged and exits with code 1. Make a new backup after you upgrade.
+  text. They restore too. If the command finds files that are possibly damaged,
+  it lists them and exits with code 1. Make a new backup after you upgrade.
 
 ---
 

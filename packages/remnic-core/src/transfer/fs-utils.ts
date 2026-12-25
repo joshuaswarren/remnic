@@ -8,6 +8,7 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
   stat,
   writeFile,
 } from "node:fs/promises";
@@ -81,6 +82,27 @@ export async function listFilesRecursive(rootDir: string): Promise<string[]> {
 
 export async function ensureDirExists(dirPath: string): Promise<void> {
   await mkdir(dirPath, { recursive: true });
+}
+
+/**
+ * Move a complete directory to `targetDir`, which must be empty or absent. A
+ * target that holds files is refused, and a failure keeps an empty target.
+ */
+export async function publishDirectory(stagingDir: string, targetDir: string): Promise<void> {
+  if (process.platform !== "win32") {
+    // POSIX rename replaces an empty directory in one step.
+    await rename(stagingDir, targetDir);
+    return;
+  }
+  // Windows cannot rename onto an existing directory.
+  const existed = await fileExists(targetDir);
+  if (existed) await rmdir(targetDir);
+  try {
+    await rename(stagingDir, targetDir);
+  } catch (error) {
+    if (existed) await mkdir(targetDir).catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function fileExists(filePath: string): Promise<boolean> {

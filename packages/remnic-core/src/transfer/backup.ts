@@ -1,5 +1,5 @@
 import path from "node:path";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, rmdir } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { BACKUP_BUNDLE_FORMAT, type BackupRecord, decodeBackupBundle, encodeBackupRecord } from "./backup-bundle.js";
 import { exportMarkdownBundle } from "./export-md.js";
@@ -11,6 +11,7 @@ import {
   fromPosixRelPath,
   listFilesRecursive,
   prepareSafeArchiveRoot,
+  publishDirectory,
   toPosixRelPath,
   writeSafeArchiveTarget,
 } from "./fs-utils.js";
@@ -144,8 +145,7 @@ export async function restoreEncryptedBackup(
   const { files, possiblyDamaged } = decodeBackupBundle(gunzipSync(gz).toString("utf-8"), errorPrefix);
 
   const targetDir = path.resolve(opts.targetDir);
-  const targetExists = await fileExists(targetDir);
-  if (targetExists) {
+  if (await fileExists(targetDir)) {
     await assertIsDirectoryNotSymlink(targetDir, errorPrefix, "targetDir");
     if ((await readdir(targetDir)).length > 0) {
       throw new Error(`${errorPrefix}: 'targetDir' must be empty: ${targetDir}`);
@@ -164,10 +164,8 @@ export async function restoreEncryptedBackup(
       }
       await writeSafeArchiveTarget(root, file.path, file.content);
     }
-    // rmdir and rename both refuse a directory that holds files, so a target
-    // that something else filled in the meantime is never replaced.
-    if (targetExists) await rmdir(targetDir);
-    await rename(stagingDir, targetDir);
+    // Refuses a target that something else filled in the meantime.
+    await publishDirectory(stagingDir, targetDir);
   } catch (error) {
     await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
     throw error;

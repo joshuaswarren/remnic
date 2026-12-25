@@ -13,7 +13,8 @@ import * as keyring from "../secure-store/keyring.js";
 import { makeTempDir } from "../testing/tmp-dir.js";
 import { backupMemoryDir, restoreEncryptedBackup } from "./backup.js";
 import { encryptCapsuleFile } from "./capsule-crypto.js";
-import { sha256String } from "./fs-utils.js";
+import { publishDirectory, sha256String } from "./fs-utils.js";
+import { snapshotSqliteDatabase } from "./sqlite-snapshot.js";
 
 const PASSPHRASE = "synthetic-test-passphrase";
 
@@ -147,6 +148,47 @@ test("encrypted backup captures a SQLite database that is in use, with its write
       live.close();
     }
   });
+});
+
+test("a snapshot has the rows of a writer that closed after the first read", async () => {
+  const dir = await makeTempDir("sqlite-snapshot-");
+  try {
+    const dbPath = path.join(dir, "lcm.sqlite");
+    const writer = openBetterSqlite3(dbPath);
+    writer.pragma("journal_mode = WAL");
+    writer.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    writer.pragma("wal_checkpoint(TRUNCATE)");
+    writer.exec("INSERT INTO t DEFAULT VALUES");
+    const staleRaw = await readFile(dbPath);
+    writer.close();
+    assert.deepEqual(await readdir(dir), ["lcm.sqlite"]);
+
+    const copyPath = path.join(dir, "copy.sqlite");
+    await writeFile(copyPath, await snapshotSqliteDatabase(dbPath, staleRaw));
+    const copy = openBetterSqlite3(copyPath);
+    assert.deepEqual(copy.prepare("SELECT count(*) AS n FROM t").get(), { n: 1 });
+    copy.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("publishing a restore keeps the target when it fails", async () => {
+  const dir = await makeTempDir("publish-directory-");
+  try {
+    const staging = path.join(dir, "staging");
+    const target = path.join(dir, "target");
+    await mkdir(target);
+    await assert.rejects(publishDirectory(staging, target));
+    assert.deepEqual(await readdir(target), []);
+
+    await mkdir(staging);
+    await writeFile(path.join(target, "other.md"), "other");
+    await assert.rejects(publishDirectory(staging, target));
+    assert.equal(await readFile(path.join(target, "other.md"), "utf8"), "other");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("encrypted backup fails instead of making an archive that cannot be restored", async (t) => {
