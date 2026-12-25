@@ -7,7 +7,21 @@ import { test } from "node:test";
 import { formatProjectionAge, readProjectionRebuiltAt } from "./maintenance/projection-support.js";
 import { parseTimelineRows } from "./memory-projection-store.js";
 
-function row(over: Record<string, unknown> = {}): Record<string, unknown> {
+type TimelineRowFields = {
+  event_id: string;
+  memory_id: string;
+  event_type: string;
+  timestamp: string;
+  actor: string;
+  reason_code: string;
+  rule_version: string;
+  related_memory_ids_json: string;
+  before_json: string;
+  after_json: string;
+  correlation_id: string;
+};
+
+function row(over: Partial<TimelineRowFields> = {}): TimelineRowFields {
   return {
     event_id: "evt-1",
     memory_id: "m-1",
@@ -38,9 +52,9 @@ test("a timeline row parses into an event with its json columns decoded", () => 
 
 test("a row without a required string is left out, the rest still parse", () => {
   const events = parseTimelineRows([
-    row({ timestamp: 12345 }), // a number is not a timestamp
-    row({ event_id: undefined }),
-    row({ actor: null }),
+    { ...row(), timestamp: 12345 }, // a number is not a timestamp
+    { ...row(), event_id: undefined },
+    { ...row(), actor: null },
     row({ rule_version: "" }), // required, and the empty string still counts as a string, so this row stays
     row({ event_id: "evt-2" }),
   ]);
@@ -52,7 +66,7 @@ test("a row without a required string is left out, the rest still parse", () => 
 
 test("malformed and empty json columns fall back to nothing", () => {
   const [event] = parseTimelineRows([
-    row({ related_memory_ids_json: "not json", before_json: "", after_json: '{"deep":true}', correlation_id: 7 }),
+    { ...row({ related_memory_ids_json: "not json", before_json: "", after_json: '{"deep":true}' }), correlation_id: 7 },
   ]);
   assert.deepEqual(event.relatedMemoryIds, []);
   assert.equal(event.before, undefined);
