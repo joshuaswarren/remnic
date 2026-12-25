@@ -1,4 +1,5 @@
-@remnic/core
+---
+"@remnic/core": patch
 ---
 
 fix: calibration frontmatter confidence is finite and bounded
