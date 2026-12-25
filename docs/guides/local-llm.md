@@ -67,7 +67,7 @@ By default every local LLM request shares one route: one request queue per clien
 - **Own concurrency permits.** `localLlmExtractionMaxConcurrency` (default `2`) caps extraction requests in flight. They are not counted against `localLlmMaxConcurrency` and do not wait for it. Set it to the capacity you reserved for extraction: requests above the cap wait inside Remnic instead of being sent and refused.
 - **Own route (optional).** `localLlmExtractionUrl` and `localLlmExtractionModel` point the lane at a separate endpoint or a separate model name. Unset, the lane uses `localLlmUrl` and `localLlmModel`. Rate-limit backoff is tracked per endpoint and operation, so a 429 on either route never delays the other.
 
-The lane has no credentials of its own. It sends the shared `localLlmApiKey` and `localLlmHeaders` to `localLlmExtractionUrl` as well, also when that is a different host, so point it only at a server you trust with them.
+The lane has no credentials of its own. It sends the shared `localLlmApiKey` (unless `localLlmAuthHeader` is `false`) and `localLlmHeaders` to `localLlmExtractionUrl` as well, also when that is a different host, so point it only at a server you trust with them.
 
 Only the `extraction` operation moves. Judge, faithfulness, proactive, summary and consolidation requests stay on the shared route.
 
