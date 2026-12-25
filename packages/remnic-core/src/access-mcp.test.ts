@@ -1848,3 +1848,54 @@ test("MCP stdio takes the reply form from the first JSON frame, not from a refus
   const replies = afterHeader.slice(afterHeader.indexOf("}}") + 2).split("\n").filter((line) => line.length > 0);
   assert.deepEqual(replies.map((line) => JSON.parse(line).id), [5, 6]);
 });
+
+// #4053: context_checkpoint advertises sessionKey+context as required, but the
+// boundary substituted "" for either — a missing context then wrote an empty
+// checkpoint file and reported saved:true. A missing required field must
+// refuse at the boundary, not write.
+test("MCP context_checkpoint refuses a missing required field instead of writing an empty checkpoint (#4053)", async () => {
+  let calls = 0;
+  const service = Object.assign(makeMockService(), {
+    contextCheckpoint: async () => {
+      calls += 1;
+      return { saved: true };
+    },
+  });
+  const server = new EngramMcpServer(service);
+
+  for (const args of [
+    { context: "the state to keep" },
+    { sessionKey: "s-1" },
+    { sessionKey: "s-1", context: "" },
+  ]) {
+    const response = await server.handleRequest(
+      makeToolRequest("engram.context_checkpoint", args),
+    );
+    // SAFETY: a tools/call request always resolves to a JSON-RPC result envelope; only isError and text are asserted.
+    const result = (
+      response as { result?: { isError?: boolean; content?: { text?: string }[] } }
+    ).result;
+    assert.equal(result?.isError, true, `args ${JSON.stringify(args)} must refuse`);
+    assert.match(
+      result?.content?.[0]?.text ?? "",
+      /context_checkpoint: (sessionKey|context) is required/,
+    );
+  }
+  assert.equal(calls, 0, "a refused call must not reach the service");
+
+  // A call with both required fields still dispatches unchanged.
+  let received: { sessionKey?: string; context?: string } | undefined;
+  const service2 = Object.assign(makeMockService(), {
+    contextCheckpoint: async (args: { sessionKey?: string; context?: string }) => {
+      received = args;
+      return { saved: true };
+    },
+  });
+  const ok = await new EngramMcpServer(service2).handleRequest(
+    makeToolRequest("engram.context_checkpoint", { sessionKey: "s-1", context: "state" }),
+  );
+  // SAFETY: same tools/call result envelope as above.
+  assert.equal((ok as { result?: { isError?: boolean } }).result?.isError, false);
+  assert.equal(received?.sessionKey, "s-1");
+  assert.equal(received?.context, "state");
+});
