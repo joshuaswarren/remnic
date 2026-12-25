@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { z } from "zod";
+
 import { getOperation } from "./access-boundary.js";
 import type { RecallRequest } from "./access-schema.js";
 import { type EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
@@ -14,6 +16,7 @@ import { recallRequestAllowsFastPath } from "./recall-fast-path.js";
 import "./access-operations.js";
 import {
   RECALL_HOLDOUT_MIN_SAMPLES_PER_ARM,
+  RECALL_HOLDOUT_RETIRE_THRESHOLD,
   type RecallHoldoutCandidate,
   RecallHoldoutLedger,
   type RecallHoldoutMemoryView,
@@ -366,6 +369,16 @@ function fakeStorage(memories: Record<string, RecallHoldoutMemoryView>): FakeSto
   };
 }
 
+/** The structured retirement log row the gate appends on every demotion. */
+const retirementRowSchema = z.object({
+  timestamp: z.string(),
+  skill_id: z.string(),
+  eval_score: z.number(),
+  threshold: z.number(),
+  action: z.literal("retire"),
+  namespace: z.string().optional(),
+});
+
 /** Drive `sessions` holdout recalls of one memory through the plan, the ledger and the outcome path. */
 async function runSessions(options: {
   ledger: RecallHoldoutLedger;
@@ -424,6 +437,157 @@ test("a fact that does no better injected than withheld is demoted to stale, onc
     assert.equal(records[0]?.memoryId, "fact-1");
     assert.ok((records[0]?.lift ?? 0) < 0);
     assert.deepEqual(records[0]?.injected, { success: 0, failure: n });
+  });
+});
+
+test("each demotion appends a structured retirement log row (timestamp, skill_id, eval_score, threshold, action=retire)", async () => {
+  await withMemoryDir(async (dir) => {
+    const ledger = new RecallHoldoutLedger(dir);
+    const storage = fakeStorage({
+      "fact-regress": { category: "fact", lifecycleState: "active" },
+      "fact-good": { category: "fact", lifecycleState: "active" },
+      "fact-ns": { category: "fact", lifecycleState: "active" },
+    });
+    const n = RECALL_HOLDOUT_MIN_SAMPLES_PER_ARM;
+
+    // Seed the regression: the fact does harm injected and helps withheld.
+    await runSessions({
+      ledger,
+      storage,
+      memory: fact("fact-regress"),
+      arm: "injected",
+      outcome: "failure",
+      sessions: n,
+    });
+    await runSessions({
+      ledger,
+      storage,
+      memory: fact("fact-regress"),
+      arm: "withheld",
+      outcome: "success",
+      sessions: n,
+    });
+    // The same regression recorded under the outcome call's namespace.
+    await runSessions({
+      ledger,
+      storage,
+      memory: fact("fact-ns", "default"),
+      arm: "injected",
+      outcome: "failure",
+      sessions: n,
+    });
+    await runSessions({
+      ledger,
+      storage,
+      memory: fact("fact-ns", "default"),
+      arm: "withheld",
+      outcome: "success",
+      sessions: n,
+    });
+    // A fact the gate must keep: it helps injected and hurts withheld.
+    await runSessions({ ledger, storage, memory: fact("fact-good"), arm: "injected", outcome: "success", sessions: n });
+    await runSessions({ ledger, storage, memory: fact("fact-good"), arm: "withheld", outcome: "failure", sessions: n });
+    assert.deepEqual(
+      storage.writes.map((write) => write.id).sort(),
+      ["fact-ns", "fact-regress"],
+      "only the regressed facts are retired"
+    );
+
+    const logPath = path.join(dir, "state", "recall_holdout_retirements.jsonl");
+    const rows = (await readFile(logPath, "utf-8"))
+      .trim()
+      .split("\n")
+      .map((line) => retirementRowSchema.parse(JSON.parse(line)));
+    assert.equal(rows.length, 2, "one log row per retirement, and none for the fact that helps");
+    const row = rows.find((entry) => entry.skill_id === "fact-regress");
+    const namespaced = rows.find((entry) => entry.skill_id === "fact-ns");
+    assert.ok(row, "the retirement log row for the plain fact exists");
+    assert.ok(namespaced, "the retirement log row for the namespaced fact exists");
+    assert.equal(row.action, "retire");
+    assert.equal(row.timestamp, "2026-12-24T12:00:00.000Z");
+    assert.equal(row.threshold, RECALL_HOLDOUT_RETIRE_THRESHOLD);
+    assert.equal(row.namespace, undefined, "the plain fixture has no namespace");
+    // The logged score must be the lift itself, not the threshold: compute
+    // the expected lift from the same counts the gate judged.
+    const regressStats = await ledger.statsFor("fact-regress");
+    assert.ok(regressStats, "the judged counts exist");
+    assert.equal(row.eval_score, evaluateRecallHoldout(regressStats).lift);
+    assert.equal(namespaced.action, "retire");
+    assert.equal(namespaced.namespace, "default", "the row carries the memory's namespace");
+    const namespacedStats = await ledger.statsFor("fact-ns", "default");
+    assert.ok(namespacedStats, "the namespaced counts exist");
+    assert.equal(namespaced.eval_score, evaluateRecallHoldout(namespacedStats).lift);
+  });
+});
+
+test("an incomplete tail row is isolated, never joined to the next append", async () => {
+  await withMemoryDir(async (dir) => {
+    const ledger = new RecallHoldoutLedger(dir);
+    const logPath = path.join(dir, "state", "recall_holdout_retirements.jsonl");
+    await mkdir(path.join(dir, "state"), { recursive: true });
+    // A rejected append can leave a row without its newline.
+    await writeFile(logPath, '{"skill_id":"torn","timestamp":"2026-12-24T11:00:00.000Z"', "utf-8");
+
+    await ledger.recordRetirementLog({
+      timestamp: "2026-12-24T12:00:00.000Z",
+      skill_id: "fact-1",
+      eval_score: -0.4,
+      threshold: RECALL_HOLDOUT_RETIRE_THRESHOLD,
+      action: "retire",
+    });
+
+    const lines = (await readFile(logPath, "utf-8")).split("\n");
+    assert.equal(lines.length, 3, "torn tail on its own line, new row after it, trailing newline");
+    const torn = lines[0];
+    assert.ok(torn, "the torn row is kept");
+    assert.match(torn, /^\{"skill_id":"torn"/);
+    const row = retirementRowSchema.parse(JSON.parse(lines[1]));
+    assert.equal(row.skill_id, "fact-1");
+    assert.equal(lines[2], "", "the file ends with a newline");
+  });
+});
+
+test("a failed history flush still attempts the retirement log append", async () => {
+  await withMemoryDir(async (dir) => {
+    // The demotion-history flush is the write whose content carries a lift.
+    const ledger = new RecallHoldoutLedger(dir, {
+      writeStateFile: async (_filePath, content) => {
+        if (content.includes('"lift"')) throw new Error("flush failed");
+      },
+    });
+    const storage = fakeStorage({ "fact-1": { category: "fact", lifecycleState: "active" } });
+    const memory = fact("fact-1");
+    const n = RECALL_HOLDOUT_MIN_SAMPLES_PER_ARM;
+
+    // Seed the regression through the failing writer: assignments flush fine,
+    // the demotion-history flush at the verdict does not.
+    await runSessions({ ledger, storage, memory, arm: "injected", outcome: "failure", sessions: n });
+    await runSessions({ ledger, storage, memory, arm: "withheld", outcome: "success", sessions: n - 1 });
+    const sessionKey = sessionInArm(memory, "withheld", n - 1);
+    const plan = planRecallHoldout([memory], { sessionKey, rate: RATE, isInjectable: () => true });
+    await ledger.recordAssignment({ sessionKey, injected: plan.injected, withheld: plan.withheld });
+    const settlement = settleRecallHoldoutOutcome({
+      ledger,
+      sessionKey,
+      outcome: "success",
+      namespace: "default",
+      storage,
+      now: () => new Date("2026-12-24T12:00:00.000Z"),
+    });
+    await assert.rejects(settlement, /flush failed/, "the history-flush failure still propagates");
+
+    assert.deepEqual(storage.writes, [
+      { id: "fact-1", patch: { lifecycleState: "stale", updated: "2026-12-24T12:00:00.000Z" } },
+    ]);
+    const logPath = path.join(dir, "state", "recall_holdout_retirements.jsonl");
+    const rows = (await readFile(logPath, "utf-8"))
+      .trim()
+      .split("\n")
+      .map((line) => retirementRowSchema.parse(JSON.parse(line)));
+    assert.equal(rows.length, 1, "the committed retirement still gets its audit row");
+    const row = rows[0];
+    assert.ok(row, "the audit row exists");
+    assert.equal(row.skill_id, "fact-1");
   });
 });
 

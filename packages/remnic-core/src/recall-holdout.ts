@@ -17,23 +17,29 @@
  *   decisions, principles and commitments are never withheld.
  * - Demotion writes `lifecycleState: "stale"` and nothing else. A protected
  *   or user-confirmed memory is never demoted, and `memory_promote` undoes it.
+ * - Every demotion also appends a structured row to
+ *   `state/recall_holdout_retirements.jsonl`, the retirement log of the gate
+ *   (timestamp, skill_id, eval_score, threshold, action=retire).
  *
  * This module owns no storage type: the outcome path hands it the two storage
  * calls it needs.
  */
 
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { z } from "zod";
 
+import { log } from "./logger.js";
 import { writeFileAtomically } from "./maintenance/atomic-file.js";
 
 export const RECALL_HOLDOUT_MIN_RATE = 0.1;
 export const RECALL_HOLDOUT_MAX_RATE = 0.15;
 /** Outcomes each arm needs before a memory can be judged. */
 export const RECALL_HOLDOUT_MIN_SAMPLES_PER_ARM = 8;
+/** A memory survives the gate only when its lift is strictly above this. */
+export const RECALL_HOLDOUT_RETIRE_THRESHOLD = 0;
 
 const MAX_PENDING_SESSIONS = 200;
 const MAX_ASSIGNMENTS_PER_SESSION = 200;
@@ -161,7 +167,11 @@ export function evaluateRecallHoldout(
     return { status: "insufficient", lift: null, ...base };
   }
   const lift = injectedRate - withheldRate;
-  return { status: lift > 0 ? "positive" : "non_positive", lift, ...base };
+  return {
+    status: lift > RECALL_HOLDOUT_RETIRE_THRESHOLD ? "positive" : "non_positive",
+    lift,
+    ...base,
+  };
 }
 
 /** The frontmatter fields the demotion rule reads. */
@@ -217,6 +227,24 @@ export interface RecallHoldoutDemotionRecord {
   lift: number;
   injected: RecallHoldoutArmCounts;
   withheld: RecallHoldoutArmCounts;
+}
+
+/**
+ * One structured row of the retirement log
+ * (`state/recall_holdout_retirements.jsonl`), appended every time the holdout
+ * gate retires a memory. The holdout judges memories; the row keeps the
+ * retirement-log column names: `skill_id` is the memory id, `eval_score` the
+ * lift that failed the gate, and `threshold` the score a memory must beat to
+ * survive (`RECALL_HOLDOUT_RETIRE_THRESHOLD`).
+ */
+export interface RecallHoldoutRetirementLogEntry {
+  timestamp: string;
+  skill_id: string;
+  eval_score: number;
+  threshold: number;
+  action: "retire";
+  /** Present when the memory was recorded under a namespace. */
+  namespace?: string;
 }
 
 interface LedgerState {
@@ -277,6 +305,7 @@ function memoryKey(memoryId: string, namespace?: string): string {
  */
 export class RecallHoldoutLedger {
   private readonly statePath: string;
+  private readonly retirementLogPath: string;
   private readonly now: () => Date;
   private readonly writeStateFile: (filePath: string, content: string) => Promise<void>;
   private pending = new Map<string, PendingSession>();
@@ -290,6 +319,7 @@ export class RecallHoldoutLedger {
     options: { now?: () => Date; writeStateFile?: (filePath: string, content: string) => Promise<void> } = {}
   ) {
     this.statePath = path.join(memoryDir, "state", "recall_holdout.json");
+    this.retirementLogPath = path.join(memoryDir, "state", "recall_holdout_retirements.jsonl");
     this.now = options.now ?? (() => new Date());
     this.writeStateFile =
       options.writeStateFile ??
@@ -470,6 +500,42 @@ export class RecallHoldoutLedger {
     await this.flush();
   }
 
+  /**
+   * Append one structured row to the retirement log. The log is append-only
+   * JSONL, one row per demotion, and the gate never reads it back.
+   *
+   * A rejected append can leave a row half-written; the tail is never joined
+   * to the next row. Before appending, a last byte that is not a newline is
+   * pushed onto its own line so every complete row keeps parsing.
+   */
+  async recordRetirementLog(entry: RecallHoldoutRetirementLogEntry): Promise<void> {
+    const run = this.writeChain.then(async () => {
+      await mkdir(path.dirname(this.retirementLogPath), { recursive: true });
+      let tornTail = false;
+      try {
+        const { size } = await stat(this.retirementLogPath);
+        if (size > 0) {
+          const handle = await open(this.retirementLogPath, "r");
+          try {
+            const last = Buffer.alloc(1);
+            await handle.read(last, 0, 1, size - 1);
+            tornTail = last[0] !== 0x0a;
+          } finally {
+            await handle.close();
+          }
+        }
+      } catch {
+        // No file yet, or an unreadable tail: appendFile re-raises real write errors.
+      }
+      await appendFile(this.retirementLogPath, `${tornTail ? "\n" : ""}${JSON.stringify(entry)}\n`, "utf-8");
+    });
+    this.writeChain = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
   async statsFor(memoryId: string, namespace?: string): Promise<RecallHoldoutMemoryStats | null> {
     await this.load();
     return this.stats.get(memoryKey(memoryId, namespace)) ?? null;
@@ -527,6 +593,21 @@ export async function settleRecallHoldoutOutcome(options: {
   if (!options.sessionKey?.trim()) return settlement;
   const touched = await options.ledger.settleSession(options.sessionKey, options.outcome);
   settlement.settled = touched.length;
+  const appendRetirement = async (stats: RecallHoldoutMemoryStats, lift: number, at: string) => {
+    const retirement: RecallHoldoutRetirementLogEntry = {
+      timestamp: at,
+      skill_id: stats.memoryId,
+      eval_score: lift,
+      threshold: RECALL_HOLDOUT_RETIRE_THRESHOLD,
+      action: "retire",
+    };
+    if (stats.namespace !== undefined) retirement.namespace = stats.namespace;
+    // The log is audit-only: a failed append must not reject a settlement
+    // whose demotion already committed, or skip later memories in the loop.
+    await options.ledger.recordRetirementLog(retirement).catch((err) => {
+      log.debug(`recall holdout retirement log append failed for ${stats.memoryId}: ${err}`);
+    });
+  };
   for (const stats of touched) {
     const verdict = evaluateRecallHoldout(stats);
     if (verdict.status !== "non_positive" || verdict.lift === null) continue;
@@ -537,7 +618,15 @@ export async function settleRecallHoldoutOutcome(options: {
     if (!(await options.storage.updateMemoryFrontmatter(stats.memoryId, { lifecycleState: "stale", updated })))
       continue;
     settlement.demoted.push(stats.memoryId);
-    await options.ledger.recordDemotion(stats, verdict.lift);
+    try {
+      await options.ledger.recordDemotion(stats, verdict.lift);
+    } catch (err) {
+      // The retirement committed; the audit row is still attempted before the
+      // pre-existing history-flush failure propagates.
+      await appendRetirement(stats, verdict.lift, updated);
+      throw err;
+    }
+    await appendRetirement(stats, verdict.lift, updated);
   }
   return settlement;
 }
