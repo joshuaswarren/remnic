@@ -825,6 +825,25 @@ test("traversePaths: malformed minHops rejected with 'invalid_query'", async () 
   }
 });
 
+test("traversePaths: minHops above maxHops is rejected, not an empty result", async () => {
+  const { store, dir } = await tempStore();
+  try {
+    const r = await store.upsertFileBatch([multiPathFile]);
+    assert.equal(r.ok, true);
+    // `*4..3` can match no path; the Cypher parser refuses it at parse time,
+    // and the store must refuse it too instead of answering ok + no hits.
+    const out = store.traversePaths({ start: "mp.a", minHops: 4, maxHops: 3 });
+    assert.equal(out.ok, false, "minHops > maxHops should fail");
+    if (out.ok) throw new Error("expected failure");
+    assert.equal(out.code, "invalid_query");
+    // The boundary itself stays valid: equal bounds mean an exact hop count.
+    const exact = store.traversePaths({ start: "mp.a", minHops: 2, maxHops: 2 });
+    assert.equal(exact.ok, true, "minHops === maxHops is the *N form");
+  } finally {
+    await dispose(store, dir);
+  }
+});
+
 test("traversePaths: maxHops 0 yields no paths (every path has length >= 1)", async () => {
   const { store, dir } = await tempStore();
   try {

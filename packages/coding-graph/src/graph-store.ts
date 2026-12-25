@@ -2441,6 +2441,13 @@ export class GraphStore {
     ) {
       return { ok: false, code: "invalid_query" };
     }
+    // A range whose minimum exceeds its maximum is contradictory input,
+    // not an empty result (rule 51: surface what's wrong). The Cypher
+    // parser rejects the same `*4..3` in query-parser.ts; direct callers
+    // of the store get the same refusal instead of a silent empty page.
+    if (minHops > query.maxHops) {
+      return { ok: false, code: "invalid_query" };
+    }
     // maxPaths: reject a malformed EXPLICIT value rather than silently
     // defaulting (rule 51 -- surface what's wrong). Only `undefined` defaults
     // (chatgpt-codex-connector P2: 'Reject malformed maxPaths instead of
