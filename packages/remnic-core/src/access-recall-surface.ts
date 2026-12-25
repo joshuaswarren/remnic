@@ -28,7 +28,7 @@ import { resolveScopePlan } from "./scopes/scope-plan.js";
 import type { Orchestrator, RecallInvocationOptions } from "./orchestrator.js";
 import { createRecallCorpusVersionCapture, mergeRecallCorpusVersions } from "./access-recall-corpus-versions.js";
 import { decideDisclosureEscalation } from "./recall-disclosure-escalation.js";
-import { evidenceConfidenceFromPacket } from "./recall-evidence-confidence.js";
+import { evidenceConfidenceFromPacket, matchReturnedEvidence } from "./recall-evidence-confidence.js";
 import { assembleRecallResponse } from "./access-recall-response.js";
 import { coerceIncludedMemories, type LastRecallSnapshot } from "./recall-state.js";
 import type { IncludedMemory } from "./included-memories.js";
@@ -301,10 +301,9 @@ export class AccessRecallSurface {
       latencyMs: snapshotForSerialization.latencyMs,
       timings: snapshotForSerialization.timings,
       evidenceConfidence: evidenceConfidenceFromPacket({
-        results: options.snapshot.results,
+        results: matchReturnedEvidence(options.snapshot.results, new Set(results.map((r) => r.id))),
         appliedResultLimit: options.snapshot.appliedResultLimit,
-        storageCorpusVersions: options.storageCorpusVersionsAtRecallStart,
-      }),
+        storageCorpusVersions: options.storageCorpusVersionsAtRecallStart }),
     };
   }
 

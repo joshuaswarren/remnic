@@ -66,9 +66,16 @@ function isUnitInterval(value: number | undefined): boolean {
   return Number.isFinite(value) && value >= 0 && value <= 1;
 }
 
+// The weights are decimal fractions whose IEEE-754 sum can land one ulp
+// under a threshold (0.30 + 0.15 computes 0.44999999999999996, not 0.45),
+// so a band compares against the threshold minus a small epsilon — a score
+// that is mathematically AT the boundary bands on it, while a genuinely
+// smaller score still falls through.
+const BAND_EPSILON = 1e-9;
+
 export function evidenceConfidenceBand(score: number): EvidenceConfidenceBand {
-  if (score >= C_EVD_BAND_HIGH) return "high";
-  if (score >= C_EVD_BAND_GUARDED) return "guarded";
+  if (score >= C_EVD_BAND_HIGH - BAND_EPSILON) return "high";
+  if (score >= C_EVD_BAND_GUARDED - BAND_EPSILON) return "guarded";
   return "low";
 }
 
@@ -106,7 +113,20 @@ export function computeEvidenceConfidence(signals: EvidenceConfidenceSignals): E
 }
 
 interface EvidenceConfidenceResult {
-  scoreDecomposition?: { final?: number } | null;
+  scoreDecomposition?: { final?: number; scoreCaptured?: boolean } | null;
+  /** Set on exclusion rows (e.g. trust-quarantined): not served evidence. */
+  rejectedBy?: string;
+}
+
+/** A row counts as grounded when its final score is real evidence: either
+ *  it carries the `scoreCaptured` marker (new captures distinguish a real
+ *  zero from a defaulted missing score), or it predates the marker and a
+ *  finite final is present at all. Rejected rows are never evidence. */
+function isGroundedEvidence(r: EvidenceConfidenceResult): boolean {
+  if (r.rejectedBy !== undefined) return false;
+  const f = r.scoreDecomposition?.final;
+  if (f === undefined || !Number.isFinite(f) || f < 0) return false;
+  return r.scoreDecomposition?.scoreCaptured !== false;
 }
 
 /**
@@ -122,20 +142,19 @@ export function evidenceConfidenceSignalsFromPacket(input: {
 }): EvidenceConfidenceSignals {
   const { results, appliedResultLimit, storageCorpusVersions } = input;
 
-  const grounded = results.filter((r) => {
-    const f = r.scoreDecomposition?.final;
-    return f !== undefined && Number.isFinite(f) && f >= 0;
-  }).length;
-  const cGnd = results.length > 0 ? grounded / results.length : 0;
+  const served = results.filter((r) => r.rejectedBy === undefined);
+  const grounded = served.filter(isGroundedEvidence).length;
+  const cGnd = served.length > 0 ? grounded / served.length : 0;
 
   const cCov =
-    results.length === 0
+    served.length === 0
       ? 0
       : appliedResultLimit > 0
-        ? Math.min(1, results.length / appliedResultLimit)
+        ? Math.min(1, served.length / appliedResultLimit)
         : 0;
 
-  const finals = results
+  const finals = served
+    .filter(isGroundedEvidence)
     .map((r) => r.scoreDecomposition?.final)
     .filter((v): v is number => v !== undefined && Number.isFinite(v) && v >= 0);
   const cRank =
@@ -147,6 +166,21 @@ export function evidenceConfidenceSignalsFromPacket(input: {
   const cSt = storageCorpusVersions.length > 0 ? anchored / storageCorpusVersions.length : 0;
 
   return { cGnd, cCov, cRank, cSt };
+}
+
+/**
+ * The captured rows matching the results the response actually returned:
+ * serialization can drop rows (a deleted file resolves to nothing), and a
+ * confidence block that scored them anyway would claim evidence the packet
+ * no longer holds.
+ */
+export function matchReturnedEvidence<T extends EvidenceConfidenceResult & { memoryId?: string }>(
+  scoredResults: readonly T[],
+  returnedIds: ReadonlySet<string>,
+): T[] {
+  return scoredResults.filter(
+    (r) => r.memoryId !== undefined && returnedIds.has(r.memoryId),
+  );
 }
 
 /** Convenience: derive then score. */

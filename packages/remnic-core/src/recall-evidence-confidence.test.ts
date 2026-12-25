@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   computeEvidenceConfidence,
+  matchReturnedEvidence,
   evidenceConfidenceBand,
   evidenceConfidenceFromPacket,
   evidenceConfidenceSignalsFromPacket,
@@ -103,4 +104,66 @@ test("unscored rows are ungrounded; truncated coverage is partial", () => {
   });
   assert.equal(s.cGnd, 1 / 3);
   assert.equal(s.cCov, 0.5);
+});
+
+test("the guarded threshold reached through the weighted formula still bands guarded", () => {
+  // 0.30*1 + 0.30*0.5 computes 0.44999999999999996, one ulp under 0.45
+  const c = computeEvidenceConfidence({ cGnd: 1, cCov: 0.5, cRank: 0, cSt: 0 });
+  assert.equal(c.band, "guarded");
+  assert.ok(c.score < 0.45); // the raw sum really is below the threshold
+});
+
+test("a defaulted score (scoreCaptured: false) is not evidence", () => {
+  const s = evidenceConfidenceSignalsFromPacket({
+    results: [
+      { scoreDecomposition: { final: 0.9, scoreCaptured: true } },
+      { scoreDecomposition: { final: 0, scoreCaptured: false } },
+    ],
+    appliedResultLimit: 2,
+    storageCorpusVersions: versions(3),
+  });
+  assert.equal(s.cGnd, 0.5);
+  // only the captured row feeds ranking: one score -> no discrimination
+  assert.equal(s.cRank, 0);
+});
+
+test("a captured zero stays distinguishable from a missing score", () => {
+  const s = evidenceConfidenceSignalsFromPacket({
+    results: [
+      { scoreDecomposition: { final: 0.9, scoreCaptured: true } },
+      { scoreDecomposition: { final: 0, scoreCaptured: true } },
+    ],
+    appliedResultLimit: 2,
+    storageCorpusVersions: versions(3),
+  });
+  assert.equal(s.cGnd, 1);
+  assert.equal(s.cRank, 1); // real 0 vs real 0.9 -> full discrimination
+});
+
+test("rejected rows are not served evidence", () => {
+  const s = evidenceConfidenceSignalsFromPacket({
+    results: [
+      { scoreDecomposition: { final: 0.9, scoreCaptured: true } },
+      { scoreDecomposition: { final: 0 }, rejectedBy: "trust-score:quarantine" },
+    ],
+    appliedResultLimit: 2,
+    storageCorpusVersions: versions(3),
+  });
+  assert.equal(s.cGnd, 1); // the quarantined row leaves the set entirely
+  assert.equal(s.cCov, 0.5);
+  assert.equal(s.cRank, 0);
+});
+
+test("rows dropped at serialization contribute nothing", () => {
+  const captured = [
+    { memoryId: "m1", scoreDecomposition: { final: 0.9, scoreCaptured: true } },
+    { memoryId: "m2", scoreDecomposition: { final: 0.8, scoreCaptured: true } },
+  ];
+  const s = evidenceConfidenceSignalsFromPacket({
+    results: matchReturnedEvidence(captured, new Set(["m1"])),
+    appliedResultLimit: 2,
+    storageCorpusVersions: versions(3),
+  });
+  assert.equal(s.cCov, 0.5);
+  assert.equal(s.cRank, 0); // one surviving row -> no discrimination
 });
