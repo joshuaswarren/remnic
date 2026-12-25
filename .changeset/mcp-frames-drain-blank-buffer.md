@@ -2,7 +2,7 @@
 "@remnic/core": patch
 ---
 
-fix: MCP stdio framer drains a buffer of only blank bytes instead of holding a phantom byte
+access: harden the MCP stdio frame reader's blank-byte drain
 
-nextHeader dropped leading blank bytes with buffer.subarray(findIndex(...)), but findIndex returns -1 when every byte is blank, and subarray(-1) keeps the last byte - so an all-blank buffer never drained, hasUnread stayed true, and a stream ending in whitespace held a byte forever. The -1 case now releases to an empty buffer; a real frame after a blank run still parses from clean state. Regression test pins the drain and the follow-on frame.
+nextHeader already runs only when a non-blank byte exists in the buffer; make the all-blank release explicit (an empty buffer, not a subarray(-1) that would keep one byte) so the drain does not depend on Buffer.subarray's negative-index semantics. No behavior change: a blank run still drains and a following frame parses from clean state.
 Stability: stable

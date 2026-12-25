@@ -101,7 +101,7 @@ test("a blank line in the same read as a header block does not swallow the reque
   assert.equal(reader.next(), null);
 });
 
-test("a buffer of only blank bytes drains to empty instead of holding a phantom byte", () => {
+test("a buffer of only blank bytes drains to empty and a following frame parses", () => {
   const reader = new McpFrameReader();
   reader.push(Buffer.from("\n\r\n  \n", "utf-8"));
   assert.equal(reader.next(), null);
