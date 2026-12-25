@@ -602,8 +602,8 @@ async function main(): Promise<number> {
         staging = await provisionStagingServer(stagingRoot, repos);
       } catch (error) {
         // Config/spawn failures can echo env-derived values (CodeQL flags
-        // clear-text logging of them), so the console gets only the class.
-        console.error(`staging provisioning failed: ${error instanceof Error ? error.name : "unknown error"}`);
+        // clear-text logging of them), so the console gets a static line.
+        console.error("staging provisioning failed");
         throw new Error("staging provisioning failed");
       }
       baseUrl = staging.baseUrl;
