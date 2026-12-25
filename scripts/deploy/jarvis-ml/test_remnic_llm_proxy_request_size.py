@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """One large request must not hold a pool back from everyone else (no external network)."""
+import base64
 import importlib.util
 import json
 import os
+import struct
 import tempfile
 import threading
 import time
@@ -42,9 +44,16 @@ class _Upstream(BaseHTTPRequestHandler):
             out = self.server.refusal
         elif "input" in payload:
             # Each vector holds its own text's length, so a mixed-up order shows.
+            rows = []
+            for index, item in enumerate(payload["input"]):
+                width = self.server.embedding_width(item)
+                vector = [float(len(item))] * width
+                if payload.get("encoding_format") == "base64":
+                    vector = base64.b64encode(struct.pack(f"<{width}f", *vector)).decode()
+                rows.append({"index": index, "embedding": vector})
             out = {
                 "model": payload["model"],
-                "data": [{"index": i, "embedding": [float(len(item))] * 4} for i, item in enumerate(payload["input"])],
+                "data": rows,
                 "usage": {"prompt_tokens": len(payload["input"]), "total_tokens": len(payload["input"])},
             }
         else:
@@ -85,6 +94,7 @@ class RequestSizeCase(unittest.TestCase):
         server.hits, server.status, server.released = [], 200, self.released
         server.hangs = server.refuses = lambda _payload: False
         server.refusal = TOO_LARGE
+        server.embedding_width = lambda _item: 4
         server.url = self.serve(server)
         return server
 
@@ -185,6 +195,18 @@ class EmbedSizeTest(RequestSizeCase):
         self.assertEqual([row["index"] for row in body["data"]], [0, 1, 2, 3, 4])
         self.assertEqual([row["embedding"][0] for row in body["data"]], [12.0, 15.0, 9.0, 90.0, 3.0])
         self.assertEqual(body["usage"], {"prompt_tokens": 5, "total_tokens": 5})
+
+    def test_a_split_batch_without_fixed_dimensions_rejects_different_widths(self):
+        self.pool(dimensions=None, max_batch_tokens=1, members=[{"url": self.a.url}])
+        self.a.embedding_width = lambda item: 4 if item == "one" else 3
+        for encoding in ("float", "base64"):
+            with self.subTest(encoding=encoding):
+                payload = {"model": "e", "input": ["one", "two"], "encoding_format": encoding}
+                status, body = self.call("/v1/embeddings", payload)
+                self.assertEqual(status, 502)
+                self.assertNotIn("data", body)
+                self.assertEqual(self.members_down(), set())
+                self.assertEqual(self.call("/v1/embeddings", {**payload, "input": ["one", "one"]})[0], 200)
 
     def test_a_batch_at_the_limit_or_without_one_stays_whole(self):
         texts = ["a" * 15, "b" * 15]

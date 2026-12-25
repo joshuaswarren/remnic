@@ -5,8 +5,11 @@ import { log } from "../logger.js";
 import { isErrnoCode } from "../utils/errno.js";
 import { displayErrorDetail } from "../runtime/better-sqlite.js";
 
-/** `toBackupStamp` names. Anything else in the folder was put there by someone else and stays. */
-const STAMP_FOLDER = /^\d{8}T\d{6}Z$/;
+/**
+ * `toBackupStamp` names, with a number after them for a further backup from the same second.
+ * Anything else in the folder was put there by someone else and stays.
+ */
+const STAMP_FOLDER = /^\d{8}T\d{6}Z(-\d+)?$/;
 
 /**
  * Keep the newest `keep` stamp folders of one backup kind and remove the older ones.

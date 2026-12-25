@@ -82,10 +82,10 @@ test("consolidation with only an INVALIDATE memory-item action records a catalog
       receivedNewMemories?.map((memory) => memory.content),
       ids.map((_, index) => `seed fact ${4 - index}`)
     );
-    assert.deepEqual(
-      receivedExistingMemories?.map((memory) => memory.content),
-      ids.map((_, index) => `seed fact ${index}`)
-    );
+    // The window split is disjoint: a 5-memory corpus puts everything on the
+    // recent side, so the existing side is empty and no memory is its own
+    // consolidation candidate.
+    assert.deepEqual(receivedExistingMemories?.map((memory) => memory.content), []);
 
     // The catalog touch is best-effort/fire-and-forget; let its serialized write
     // chain settle, then read back the record.
@@ -164,10 +164,8 @@ test("cleanup-only consolidation (TTL expiry, no LLM outputs) records a catalog 
       receivedNewMemories?.map((memory) => memory.content),
       ["expired speculative fact", "keeper fact 3", "keeper fact 2", "keeper fact 1", "keeper fact 0"]
     );
-    assert.deepEqual(
-      receivedExistingMemories?.map((memory) => memory.content),
-      ["keeper fact 0", "keeper fact 1", "keeper fact 2", "keeper fact 3", "expired speculative fact"]
-    );
+    // Same disjoint split: with only 5 memories the existing side stays empty.
+    assert.deepEqual(receivedExistingMemories?.map((memory) => memory.content), []);
     await new Promise((resolve) => setTimeout(resolve, 50));
 
     const record = await orchestrator.namespaceCatalog.getNamespaceRecord(config.defaultNamespace);
