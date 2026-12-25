@@ -86,7 +86,7 @@ class RecProgram implements CliProgram {
   }
 }
 
-function registeredCommand(...path: string[]): RecCmd {
+function registeredCommand(...segments: string[]): RecCmd {
   const program = new RecProgram();
   const api: CliApi = { registerCli: (handler) => handler({ program }) };
   const orchestrator = {
@@ -96,24 +96,24 @@ function registeredCommand(...path: string[]): RecCmd {
   // under test throw on the flag parse before they touch storage.
   registerCli(api, orchestrator as Orchestrator);
   let node: RecCmd | undefined = program.root.children.get(path[0]!);
-  for (const segment of path.slice(1)) {
+  for (const segment of segments.slice(1)) {
     node = node?.children.get(segment);
   }
-  assert.ok(node?.actionFn, `engram ${path.join(" ")} registered an action`);
+  assert.ok(node?.actionFn, `engram ${segments.join(" ")} registered an action`);
   return node;
 }
 
 test("engram access http-serve refuses a malformed --port before binding", async () => {
   const serveCmd = registeredCommand("engram", "access", "http-serve");
   for (const port of ["abc", "43x", "65536", "99999"]) {
-    await assert.rejects(() => serveCmd.actionFn!({ port }), /integer from 0 to 65535/, `--port ${port} must refuse`);
+    await assert.rejects(async () => { await serveCmd.actionFn!({ port }); }, /integer from 0 to 65535/, `--port ${port} must refuse`);
   }
 });
 
 test("engram access http-serve refuses a malformed --max-body-bytes", async () => {
   const serveCmd = registeredCommand("engram", "access", "http-serve");
   for (const maxBodyBytes of ["abc", "131072x", "0"]) {
-    await assert.rejects(() => serveCmd.actionFn!({ maxBodyBytes }), /positive integer/, `--max-body-bytes ${maxBodyBytes} must refuse`);
+    await assert.rejects(async () => { await serveCmd.actionFn!({ maxBodyBytes }); }, /positive integer/, `--max-body-bytes ${maxBodyBytes} must refuse`);
   }
 });
 
@@ -121,7 +121,7 @@ test("engram webdav-serve refuses a malformed --port before binding", async () =
   const serveCmd = registeredCommand("engram", "webdav-serve");
   for (const port of ["abc", "8080junk", "65536"]) {
     await assert.rejects(
-      () => serveCmd.actionFn!({ allowlist: "/tmp/notes", port }),
+      async () => { await serveCmd.actionFn!({ allowlist: "/tmp/notes", port }); },
       /integer from 0 to 65535/,
       `--port ${port} must refuse`,
     );
