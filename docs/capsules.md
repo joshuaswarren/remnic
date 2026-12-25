@@ -99,6 +99,24 @@ Options:
 - `<name>.capsule.json.gz.enc` — the encrypted archive (only when `--encrypt`)
 - `<name>.manifest.json` — sidecar manifest for inspection without decompression
 
+**What an export leaves out:** runtime state that belongs to one node — the
+SQLite databases under `state/` with their `-wal` / `-shm` files, lock files,
+staging directories and the version logs (`state/.*-version.log`,
+`state/.*-epoch.log`) — never enters a capsule. Each node keeps its own.
+
+Capsules written by earlier versions can carry some of these files. Import,
+merge and fork do not write them, in any mode, and list them as skipped with
+the reason `node-local`.
+
+**Text records only:** a capsule carries each remaining file as UTF-8 text. If
+the export reaches a file that is not valid UTF-8, such as an image, it stops,
+names the file, and writes no archive. Leave such files out with
+`--include-kinds`, listing the directories that hold memory records:
+
+```bash
+openclaw engram capsule export --name my-capsule --include-kinds facts,entities,corrections
+```
+
 When `--encrypt` is used, the plaintext `.gz` is written first, then replaced
 by the `.enc` file. A crash between the two steps leaves the plaintext `.gz`
 on disk (recoverable). The `.manifest.json` sidecar is always plaintext for

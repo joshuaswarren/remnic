@@ -15,6 +15,7 @@ import { parseRecallSearchQuery, type RecallSearchQuery, scoreRecallSearchText }
 import type { SearchDegradation, SearchQueryOptions } from "../search/port.js";
 import type { QmdSearchResult, RecallPlanMode } from "../types.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
+import { sleepAbortable } from "../utils/sleep.js";
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import type { QueryAwarePrefilter, RecallInvocationOptions } from "./orchestrator-helpers.js";
 import type { RecallInternalDeps } from "./recall-internal-deps.js";
@@ -54,6 +55,12 @@ function readEnvMs(name: string): number | undefined {
     : undefined;
 }
 const MAX_LOCAL_CANDIDATES = 48;
+/**
+ * The waits before another look at a locked projection. A commit locks readers out for a few
+ * milliseconds, and so does the last connection to close under WAL (#3997). Together 30 ms,
+ * so a longer lock costs recall little before it falls back to the newest memories.
+ */
+const LOCKED_PROJECTION_WAITS_MS = [2, 4, 8, 16] as const;
 const QMD_REPROBE_COOLDOWN_MS = 60_000;
 
 interface RecallPlan {
@@ -84,8 +91,23 @@ interface Candidates {
   source: "hot_qmd" | "qmd_cache" | "local_fts5" | "local_lexical";
 }
 
-/** The projection supplies paths only. A busy writer or an older schema must not block recall. */
-function projectedPaths(dir: string, query: RecallSearchQuery): string[] {
+/**
+ * The projection supplies paths only. A busy writer or an older schema must not block recall,
+ * so a lock is waited out between tries, never inside one, and only for a moment.
+ */
+async function projectedPaths(dir: string, query: RecallSearchQuery, signal: AbortSignal): Promise<string[]> {
+  for (const waitMs of LOCKED_PROJECTION_WAITS_MS) {
+    const paths = searchProjection(dir, query);
+    if (paths) return paths;
+    await sleepAbortable(waitMs, signal);
+  }
+  const paths = searchProjection(dir, query);
+  if (!paths) log.debug("Recall projection stayed locked, using the local window");
+  return paths ?? [];
+}
+
+/** Null when another connection has the projection locked. Every other failure is an empty result. */
+function searchProjection(dir: string, query: RecallSearchQuery): string[] | null {
   const db = openProjectionReadonly(dir);
   if (!db) return [];
   try {
@@ -114,6 +136,8 @@ function projectedPaths(dir: string, query: RecallSearchQuery): string[] {
       .filter(relative => isProjectedMemoryPathValid(dir, relative))
       .map(relative => path.resolve(dir, relative));
   } catch (error) {
+    // SQLITE_BUSY, or SQLITE_BUSY_RECOVERY while another connection sets up the WAL.
+    if (error instanceof Error && "code" in error && String(error.code).startsWith("SQLITE_BUSY")) return null;
     log.debug(`Recall projection unavailable, using the local window: ${error}`);
     return [];
   } finally {
@@ -132,7 +156,7 @@ async function localCandidates(
     const allowed = (file: string) => deps.namespaceFromPath(file) === namespace
       && (!prefilter?.candidatePaths || prefilter.candidatePaths.has(file))
       && !isGenericRecallExcludedPath(file, deps.config, "filesystem");
-    const paths = projectedPaths(storage.dir, query).filter(allowed);
+    const paths = (await projectedPaths(storage.dir, query, signal)).filter(allowed);
     const memories = paths.length
       ? await Promise.all(paths.map(file => storage.readMemoryByPath(file)))
       : (await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, abortSignal: signal })).memories;
@@ -299,27 +323,40 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   // read again now, inside what is left of this request's budget.
   if (!current.rows.length && (failures.length || !partialAdmitted.length) && local.timedOut) {
     throwIfAborted(options.abortSignal);
-    const retry = createEnrichmentAbortHandle(options.abortSignal,
-      Math.max(LOCAL_READ_MS, resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs)));
-    try {
-      current = await raceAbort(readLocal(retry.signal), retry.signal);
-    } catch (error) {
-      throwIfAborted(options.abortSignal);
-      log.debug(`Interactive local recall retry failed: ${error}`);
-    } finally {
-      retry.dispose();
+    const remainingMs = resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs);
+    // The initial local slice is not a minimum for a retry. A zero timeout
+    // would not arm the child timer at all.
+    if (remainingMs > 0) {
+      const retry = createEnrichmentAbortHandle(options.abortSignal, remainingMs);
+      try {
+        current = await raceAbort(readLocal(retry.signal), retry.signal);
+      } catch (error) {
+        throwIfAborted(options.abortSignal);
+        log.debug(`Interactive local recall retry failed: ${error}`);
+      } finally {
+        retry.dispose();
+      }
     }
   }
   if (current.rows.length) return current;
   // Partial hot-QMD results beat a stale snapshot and beat nothing.
   if (partialAdmitted.length) return { rows: partialAdmitted, source: "hot_qmd" };
   if (!cached) return current;
-  // `local` may already be disposed or past its deadline — stale-cache
-  // admission runs on the request signal (a bounded fresh handle when the
-  // caller gave none), not the spent local handle.
-  const admitted = await admitInteractiveRows(deps, plan, cached.value,
-    options.abortSignal ?? AbortSignal.timeout(LOCAL_READ_MS));
-  return { rows: admitted, source: "qmd_cache" };
+  // Stale hits still need admission from storage; they do not start a new
+  // retrieval window after the live searches have spent it.
+  const remainingMs = resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs);
+  if (remainingMs <= 0) return current;
+  const stale = createEnrichmentAbortHandle(options.abortSignal, Math.min(LOCAL_READ_MS, remainingMs));
+  try {
+    const admitted = await raceAbort(admitInteractiveRows(deps, plan, cached.value, stale.signal), stale.signal);
+    return { rows: admitted, source: "qmd_cache" };
+  } catch (error) {
+    throwIfAborted(options.abortSignal);
+    if (!stale.timedOut) throw error;
+    return current;
+  } finally {
+    stale.dispose();
+  }
 }
 
 /** Only search and memory admission run on the interactive path. All candidate sources use the same policy. */

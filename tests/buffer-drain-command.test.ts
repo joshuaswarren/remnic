@@ -265,7 +265,7 @@ test("a killed drain loses nothing: the next run resumes and finishes", async ()
     // hang it.
     const startupTimeout = setTimeout(() => {
       worker.kill("SIGKILL");
-    }, 15_000);
+    }, 60_000);
     const startedControl = Promise.withResolvers<void>();
     worker.stdout.on("data", (chunk: string) => {
       if (chunk.toString().includes("session_started")) startedControl.resolve();

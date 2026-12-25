@@ -9,9 +9,10 @@ import {
   memoryCurrentSelectExpressions,
   openProjectionReadonly,
   parseCurrentRow,
+  releaseProjectionRead,
 } from "./memory-projection-store.js";
+import { readProjectedPathStamp, readProjectionBuildId } from "./memory-projection-stamp.js";
 import { createProjectedPathResolver } from "./projected-memory-path.js";
-import type { BetterSqlite3Database } from "./runtime/better-sqlite.js";
 
 export interface ProjectedMemoryStateBatch {
   states: Map<string, MemoryProjectionCurrentState>;
@@ -63,10 +64,23 @@ function* readStateChunks(
         WHERE memory_id IN (SELECT value FROM json_each(?))
       `,
     );
+    // Both are read before the rows, so that no row is older than what they say about it.
+    const buildId = readProjectionBuildId(db);
+    // SAFETY: the SELECT names these two columns, `key` is TEXT, and each value is checked where it is used.
+    const meta = new Map<string, unknown>(
+      (db.prepare("SELECT key, value FROM meta WHERE key IN ('rebuiltAt', 'complete')").all() as Array<{
+        key: string;
+        value: unknown;
+      }>).map((row) => [row.key, row.value]),
+    );
+    let released = false;
     const states = new Map<string, MemoryProjectionCurrentState>();
     const ids = [...memoryIds];
     for (let start = 0; start < ids.length; start += STATE_CHUNK_IDS) {
-      if (start > 0) yield;
+      if (start > 0) {
+        released = releaseProjectionRead(db) || released;
+        yield;
+      }
       // One resolver per chunk: a folder replaced during a pause is resolved again.
       const resolvePath = createProjectedPathResolver(memoryDir);
       for (const row of select.iterate(JSON.stringify(ids.slice(start, start + STATE_CHUNK_IDS)))) {
@@ -74,17 +88,12 @@ function* readStateChunks(
         if (state) states.set(state.memoryId, state);
       }
     }
-    const meta = new Map<string, unknown>(
-      (db.prepare("SELECT key, value FROM meta WHERE key IN ('rebuiltAt', 'complete')").all() as Array<{
-        key: string;
-        value: unknown;
-      }>).map((row) => [row.key, row.value]),
-    );
     const rebuiltAt = meta.get("rebuiltAt");
     return {
       states,
       rebuiltAt: typeof rebuiltAt === "string" ? rebuiltAt : null,
-      complete: meta.get("complete") === "true",
+      // Rows from two builds do not cover every memory, whatever each build says about itself.
+      complete: meta.get("complete") === "true" && (!released || readProjectionBuildId(db) === buildId),
     };
   } catch {
     return null;
@@ -111,8 +120,9 @@ export function readProjectedMemoryStates(
 
 /**
  * `readProjectedMemoryStates` for thousands of ids: other requests run between
- * chunks. The projection holds no lock in between, so a write that lands midway
- * is seen by the later chunks only, as it was when every id had its own query.
+ * chunks. Nothing waits for this read in between. In WAL mode all rows are from
+ * the moment it started. Otherwise a write that lands midway is seen by the
+ * later chunks only, as it was when every id had its own query.
  */
 export async function readProjectedMemoryStatesInSlices(
   memoryDir: string,
@@ -147,69 +157,17 @@ const PROJECTED_PATH_CENSUS_SETTLE_MS = 2_000;
 
 const PROJECTED_PATH_PAGE_ROWS = 2_000;
 
-// WAL census entries hold a persistent read-only connection so `PRAGMA
-// data_version` can be the commit token: it changes whenever another
-// connection commits, and in WAL mode commits from other processes count
-// too. An own-connection write would not bump it, so the memoized
-// connection is kept strictly read-only. `borrowers` counts scans in
-// flight: a dropped entry closes only when its borrowers drain, so a
-// cancelled scan or an inode swap cannot close a connection another
-// caller is still paging through.
-type WalPathCensusEntry = {
-  ino: number;
-  dataVersion: number;
-  db: BetterSqlite3Database;
-  paths: Set<string>;
-  borrowers: number;
-  dead?: true;
-};
-const walPathCensuses = new Map<string, WalPathCensusEntry>();
-
-function releaseWalPathCensus(entry: WalPathCensusEntry): void {
-  if (--entry.borrowers === 0 && entry.dead) {
-    try {
-      entry.db.close();
-    } catch {
-      // A broken connection evicts all the same.
-    }
-  }
-}
-
-function retireWalPathCensus(entry: WalPathCensusEntry): void {
-  entry.dead = true;
-  if (entry.borrowers === 0) {
-    try {
-      entry.db.close();
-    } catch {
-      // A broken connection evicts all the same.
-    }
-  }
-}
-
-function dropWalPathCensus(dbPath: string): void {
-  const entry = walPathCensuses.get(dbPath);
-  if (entry === undefined) return;
-  walPathCensuses.delete(dbPath);
-  retireWalPathCensus(entry);
-}
-
-export function __closeProjectedPathCensusesForTest(): void {
-  for (const dbPath of [...walPathCensuses.keys()]) dropWalPathCensus(dbPath);
-  projectedPathCensuses.clear();
-}
-
 /** A relative path that `path.resolve` would only append: no empty, `.` or `..` segment. */
 function isPlainRelativePath(relative: string): boolean {
   const bounded = `/${relative}/`;
   return path.sep === "/" && !bounded.includes("//") && !bounded.includes("/./") && !bounded.includes("/../");
 }
 
-function projectionCensusSignature(dbPath: string): { signature: string; ino: number; settled: boolean } | null {
+function projectionCensusSignature(dbPath: string): { signature: string; settled: boolean } | null {
   try {
     const stat = statSync(dbPath);
     return {
       signature: `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`,
-      ino: stat.ino,
       settled: Date.now() - stat.mtimeMs > PROJECTED_PATH_CENSUS_SETTLE_MS,
     };
   } catch {
@@ -217,54 +175,25 @@ function projectionCensusSignature(dbPath: string): { signature: string; ino: nu
   }
 }
 
-async function scanProjectedPaths(
-  db: BetterSqlite3Database,
-  memoryDir: string,
-  abortSignal?: AbortSignal,
-): Promise<Set<string>> {
-  const paths = new Set<string>();
-  const base = path.resolve(memoryDir) + path.sep;
-  const page = db.prepare("SELECT rowid AS position, CAST(path_rel AS TEXT) AS relative FROM memory_current WHERE rowid > ? ORDER BY rowid LIMIT ?");
-  const slice = new TimeSlice(abortSignal);
-  for (let after = Number.MIN_SAFE_INTEGER; ; ) {
-    // SAFETY: rowid is an integer, and `path_rel` is NOT NULL and cast to text.
-    const rows = page.all(after, PROJECTED_PATH_PAGE_ROWS) as Array<{ position: number; relative: string }>;
-    for (const { relative } of rows) {
-      paths.add(isPlainRelativePath(relative) ? base + relative : path.resolve(memoryDir, relative));
-    }
-    const last = rows.at(-1);
-    if (last === undefined || rows.length < PROJECTED_PATH_PAGE_ROWS) break;
-    after = last.position;
-    if (slice.due()) await slice.pause();
-    throwIfAborted(abortSignal, "projected path read aborted");
-  }
-  return paths;
-}
-
 /**
  * Path-only census used to avoid parsing already-projected files during a fallback lookup.
  *
- * The census is memoized per projection database file and revalidated with `stat` of
- * the database file. The harmonic graph rebuilds after every memory write (the corpus
+ * The census is memoized per projection database file. The harmonic graph rebuilds after every memory write (the corpus
  * version bump), while `memory_current` only changes when the projection is rebuilt or
  * a path row is repaired — so without the memo a write storm re-opened SQLite and
  * scanned every row (hundreds of ms on a 100k+ corpus) synchronously on the main
- * thread for each graph build. The signature is taken before the scan, so a projection
- * write that lands mid-scan cannot be vouched for by the entry that scan produces.
+ * thread for each graph build.
  *
- * WAL databases are memoized through `PRAGMA data_version` on a persistent
- * read-only connection instead of the file stamp: a writer publishes the `-wal`
- * sidecar before the commit is visible to stat, so no file stamp is a commit
- * token. `data_version` bumps on another connection's commit — in WAL mode
- * including commits from other processes — while an own-connection write cannot
- * bump it, which is why the memoized connection is strictly read-only. The
- * version is read before each scan, so a commit landing mid-scan re-reads on
- * the next call. A rebuild swaps in a new inode, which closes the entry.
+ * In WAL mode the memo is checked against the path stamp inside the database, read in
+ * the same transaction as the rows. No file stamp works there: a writer publishes the
+ * `-wal`/`-shm` stats before its commit is visible. A WAL database without a path stamp
+ * is read on every call. Outside WAL mode the `stat` of the database file is the
+ * signature. It is taken before the scan, so a projection write that lands mid-scan
+ * cannot be vouched for by the entry that scan produces.
  *
- * The scan runs in short slices, so requests are served while it runs. A row
- * written during a pause may be missing. That is safe: the caller then reads that
- * file itself instead of skipping it. A rebuilt projection is a new file, and this
- * scan keeps reading the one it opened.
+ * The scan runs in short slices, so requests are served while it runs. Outside WAL mode
+ * a row written during a pause may be missing. That is safe: the caller then reads that
+ * file itself instead of skipping it.
  *
  * The returned set is shared memo state: callers must only read it.
  */
@@ -273,37 +202,7 @@ export async function readProjectedMemoryPaths(memoryDir: string, abortSignal?: 
   const stamp = projectionCensusSignature(dbPath);
   if (stamp === null) {
     projectedPathCensuses.delete(dbPath);
-    dropWalPathCensus(dbPath);
     return null;
-  }
-  const walCached = walPathCensuses.get(dbPath);
-  if (walCached !== undefined && walCached.ino === stamp.ino) {
-    // Re-insert to keep the most recently used entry at the tail (bounded LRU).
-    walPathCensuses.delete(dbPath);
-    walPathCensuses.set(dbPath, walCached);
-    try {
-      if (walCached.db.pragma("journal_mode", { simple: true }) === "wal") {
-        const dataVersion = Number(walCached.db.pragma("data_version", { simple: true }));
-        if (dataVersion === walCached.dataVersion) return walCached.paths;
-        walCached.borrowers++;
-        try {
-          walCached.paths = await scanProjectedPaths(walCached.db, memoryDir, abortSignal);
-          walCached.dataVersion = dataVersion;
-          return walCached.paths;
-        } finally {
-          releaseWalPathCensus(walCached);
-        }
-      }
-      dropWalPathCensus(dbPath);
-    } catch {
-      dropWalPathCensus(dbPath);
-      throwIfAborted(abortSignal, "projected path read aborted");
-      return null;
-    }
-  } else if (walCached !== undefined) {
-    // A rebuilt projection is a new inode; the old connection still holds the
-    // deleted file and would never see another commit.
-    dropWalPathCensus(dbPath);
   }
   const cached = projectedPathCensuses.get(dbPath);
   if (cached !== undefined && cached.signature === stamp.signature) {
@@ -314,33 +213,33 @@ export async function readProjectedMemoryPaths(memoryDir: string, abortSignal?: 
   }
   const db = openProjectionReadonly(memoryDir);
   if (!db) return null;
-  let keepConnection = false;
   try {
+    const pathStamp = readProjectedPathStamp(db);
     const wal = db.pragma("journal_mode", { simple: true }) === "wal";
-    const dataVersion = wal ? Number(db.pragma("data_version", { simple: true })) : 0;
-    const paths = await scanProjectedPaths(db, memoryDir, abortSignal);
-    if (wal) {
-      const existing = walPathCensuses.get(dbPath);
-      if (existing !== undefined && existing.ino === stamp.ino) {
-        // A concurrent miss already cached a connection for this inode: keep
-        // it, and let the finally close the surplus local connection.
-        return paths;
+    const signature = wal ? pathStamp && `wal:${pathStamp}` : stamp.settled ? stamp.signature : null;
+    if (cached !== undefined && cached.signature === signature) return cached.paths;
+    const paths = new Set<string>();
+    const base = path.resolve(memoryDir) + path.sep;
+    const page = db.prepare("SELECT rowid AS position, CAST(path_rel AS TEXT) AS relative FROM memory_current WHERE rowid > ? ORDER BY rowid LIMIT ?");
+    const slice = new TimeSlice(abortSignal);
+    for (let after = Number.MIN_SAFE_INTEGER; ; ) {
+      // SAFETY: rowid is an integer, and `path_rel` is NOT NULL and cast to text.
+      const rows = page.all(after, PROJECTED_PATH_PAGE_ROWS) as Array<{ position: number; relative: string }>;
+      for (const { relative } of rows) {
+        paths.add(isPlainRelativePath(relative) ? base + relative : path.resolve(memoryDir, relative));
       }
-      if (existing !== undefined) retireWalPathCensus(existing);
-      walPathCensuses.set(dbPath, { ino: stamp.ino, dataVersion, db, paths, borrowers: 0 });
-      keepConnection = true;
-      while (walPathCensuses.size > PROJECTED_PATH_CENSUS_MAX_ENTRIES) {
-        const oldest = walPathCensuses.keys().next().value;
-        if (oldest === undefined) break;
-        dropWalPathCensus(oldest);
+      const last = rows.at(-1);
+      if (last === undefined || rows.length < PROJECTED_PATH_PAGE_ROWS) break;
+      after = last.position;
+      if (slice.due()) {
+        releaseProjectionRead(db);
+        await slice.pause();
       }
-      return paths;
+      throwIfAborted(abortSignal, "projected path read aborted");
     }
-    if (!stamp.settled) {
-      projectedPathCensuses.delete(dbPath);
-      return paths;
-    }
-    projectedPathCensuses.set(dbPath, { signature: stamp.signature, paths });
+    projectedPathCensuses.delete(dbPath);
+    if (!signature) return paths;
+    projectedPathCensuses.set(dbPath, { signature, paths });
     while (projectedPathCensuses.size > PROJECTED_PATH_CENSUS_MAX_ENTRIES) {
       const oldest = projectedPathCensuses.keys().next().value;
       if (oldest === undefined) break;
@@ -351,6 +250,6 @@ export async function readProjectedMemoryPaths(memoryDir: string, abortSignal?: 
     throwIfAborted(abortSignal, "projected path read aborted");
     return null;
   } finally {
-    if (!keepConnection) db.close();
+    db.close();
   }
 }

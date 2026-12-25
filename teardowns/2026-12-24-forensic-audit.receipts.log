@@ -1,0 +1,12 @@
+[receipt] teardown #1 repro start — 2026-12-25T14:41:43Z
+[receipt] git HEAD: 8436c1207
+[receipt] node: v24.24.0
+[receipt] ledger: 29 issues filed 2026-12-24: 13 open, 16 closed (audit range #4039..#4108: 29)
+[receipt] ledger source: gh issue list -R joshuaswarren/remnic --search 'created:2026-12-24 in:body'
+[receipt] fix markers present: once-per-memory tokenization + tag sets, candidate index in both passes
+[receipt] measurement: SCALE 2000 ms=123.8 pairs=166
+[receipt] measurement: SCALE 5000 ms=467.5 pairs=416
+[receipt] measurement: SCALE 10000 ms=1330.9 pairs=833
+[receipt] measurement: RATIO 10000/2000 = 10.75x
+[receipt] measurement: SHAPE OK
+[receipt] teardown #1 repro complete — receipts above; numbers are shape receipts, not magnitude (see honest_negative_results)

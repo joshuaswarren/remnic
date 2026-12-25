@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
-  __closeProjectedPathCensusesForTest,
   readProjectedMemoryPaths,
   readProjectedMemoryStates,
   readProjectedMemoryStatesInSlices,
@@ -60,7 +59,7 @@ test("projection batches return only requested rows and preserve completeness me
   }
 });
 
-test("the projected path census is memoized until the projection database changes", async () => {
+test("outside WAL mode the projected path census is memoized until the database file changes", async () => {
   const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-projection-census-"));
   try {
     const storage = new StorageManager(memoryDir);
@@ -68,15 +67,10 @@ test("the projected path census is memoized until the projection database change
     const source = await storage.writeMemory("fact", "census payload", { source: "test" });
     await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
     const dbPath = getMemoryProjectionPath(memoryDir);
-    // The memo keys on file stamps, which are only commit proxies under a
-    // rollback journal — this exercises the legacy-mode path (WAL files are
-    // memoized through PRAGMA data_version instead).
-    const modePin = openBetterSqlite3(dbPath, { fileMustExist: true });
-    try {
-      modePin.pragma("journal_mode = delete");
-    } finally {
-      modePin.close();
-    }
+    // What a file system without shared memory gets, and what older versions wrote.
+    const rollback = openBetterSqlite3(dbPath);
+    assert.equal(rollback.pragma("journal_mode = DELETE", { simple: true }), "delete");
+    rollback.close();
     const settled = new Date(Date.now() - 60_000);
     // Age the database stamp past the timestamp-granularity guard so the memo can engage.
     await utimes(dbPath, settled, settled);
@@ -130,7 +124,44 @@ test("the projected path census is memoized until the projection database change
       assert.equal(opens, 3);
     } finally {
       restore();
-      __closeProjectedPathCensusesForTest();
+    }
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("in WAL mode the projected path census is memoized until a path changes or a rebuild is published", async () => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-projection-census-stamp-"));
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const source = await storage.writeMemory("fact", "census payload", { source: "test" });
+    await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+    const writer = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+    try {
+      assert.equal(writer.pragma("journal_mode", { simple: true }), "wal", "a rebuild publishes in WAL mode");
+      writer.pragma("wal_autocheckpoint = 0");
+      const first = await readProjectedMemoryPaths(memoryDir);
+      assert.equal(first?.size, 1);
+      assert.equal(await readProjectedMemoryPaths(memoryDir), first, "nothing changed: the same set");
+
+      writer.prepare("UPDATE memory_current SET path_valid = 0 WHERE memory_id = ?").run(source.id);
+      assert.equal(await readProjectedMemoryPaths(memoryDir), first, "no path changed: the same set");
+
+      // The commit stays in the `-wal`, so the stat of the database file does not move.
+      writer.prepare("UPDATE memory_current SET path_rel = 'facts/moved.md' WHERE memory_id = ?").run(source.id);
+      const moved = await readProjectedMemoryPaths(memoryDir);
+      assert.deepEqual([...(moved ?? [])], [path.resolve(memoryDir, "facts/moved.md")]);
+      assert.equal(await readProjectedMemoryPaths(memoryDir), moved);
+
+      writer.prepare("DELETE FROM memory_current WHERE memory_id = ?").run(source.id);
+      assert.equal((await readProjectedMemoryPaths(memoryDir))?.size, 0);
+
+      await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+      const rebuilt = await readProjectedMemoryPaths(memoryDir);
+      assert.deepEqual(rebuilt, first, "the rebuilt projection is read, not an older census");
+    } finally {
+      writer.close();
     }
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
@@ -175,20 +206,17 @@ test("the census memo sees uncheckpointed WAL commits from an open writer", asyn
       };
       assert.equal(visible.path_rel, movedRel);
 
-      // Before any checkpoint or close: the WAL census memo revalidates through
-      // PRAGMA data_version on its persistent read-only connection, so the
-      // committed row is re-read on that same connection — no new open.
+      // Before any checkpoint or close: the path stamp inside the database has changed,
+      // so this read does not answer from the memo.
       const after = await readProjectedMemoryPaths(memoryDir);
       assert.equal(after?.has(path.resolve(memoryDir, movedRel)), true);
       assert.equal(after?.has(originalPath), false);
-      // No commit since the rescan: data_version holds, so the memo answers
-      // with the same set and the database is not opened again.
-      assert.equal(await readProjectedMemoryPaths(memoryDir), after, "the WAL memo hands back the same read-only set");
-      assert.equal(opens, 1, "the WAL census memo reuses one read-only connection");
+      // No change since the last read: the stamp is read again, the rows are not.
+      assert.equal(await readProjectedMemoryPaths(memoryDir), after);
+      assert.equal(opens, 3, "in WAL mode every call opens the database to read the stamp");
     } finally {
       restore();
       writer.close();
-      __closeProjectedPathCensusesForTest();
     }
   } finally {
     await rm(memoryDir, { recursive: true, force: true });

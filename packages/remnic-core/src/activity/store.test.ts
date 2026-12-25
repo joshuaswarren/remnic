@@ -4,8 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
+import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { activityDayWindow } from "./digest.js";
-import { ActivityStore } from "./store.js";
+import { ActivityStore, applyActivitySchema } from "./store.js";
 import type { ActivitySnapshot } from "./types.js";
 
 function snapshot(overrides: Partial<ActivitySnapshot> = {}): ActivitySnapshot {
@@ -229,6 +230,28 @@ test("snapshotCaptureExtent is null on an empty store", async () => {
   await withStore((store) => {
     assert.equal(store.snapshotCaptureExtent(), null);
   });
+});
+
+test("snapshotCaptureExtent seeks each end of the time index instead of reading all of it", () => {
+  const db = openBetterSqlite3(":memory:");
+  try {
+    applyActivitySchema(db);
+    const prepare = db.prepare.bind(db);
+    let extentSql = "";
+    // SAFETY: records the SQL and forwards it unchanged, so the prepared statement keeps its type.
+    db.prepare = ((sql: string) => {
+      extentSql = sql;
+      return prepare(sql);
+    }) as typeof db.prepare;
+    new ActivityStore(db).snapshotCaptureExtent();
+    // SAFETY: EXPLAIN QUERY PLAN rows carry a `detail` column.
+    const plan = (prepare(`EXPLAIN QUERY PLAN ${extentSql}`).all() as Array<{ detail: string }>).map((row) => row.detail);
+    const reads = plan.filter((detail) => detail.includes("activity_snapshots"));
+    assert.equal(reads.length, 2, plan.join("\n"));
+    for (const read of reads) assert.match(read, /^SEARCH .*COVERING INDEX/, plan.join("\n"));
+  } finally {
+    db.close();
+  }
 });
 
 test("snapshotCaptureExtent returns the min and max capture instants", async () => {

@@ -22,6 +22,7 @@ import {
 import { getMemoryProjectionPath } from "../memory-projection-store.js";
 import {
   openProjectionLifecycleLedgerLagTracker,
+  readPublishedProjectionBuildId,
   type ProjectionLifecycleLedgerLagTracker,
 } from "../maintenance/projection-support.js";
 import {
@@ -340,7 +341,8 @@ export class ProjectionLedgerLagManager {
     }
 
     const { projectionIdentity, ledgerIdentity } = identities;
-    const generation = `${projectionIdentity}\0${ledgerIdentity}`;
+    // The file stamp alone does not show a rebuild whose pages are still in the `-wal`.
+    const generation = `${projectionIdentity}\0${readPublishedProjectionBuildId(baseDir)}\0${ledgerIdentity}`;
 
     const cachedLag = this.lagCache?.generation === generation
       ? this.lagCache.telemetry

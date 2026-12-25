@@ -3235,3 +3235,26 @@ test("parseConfig harmonicGraphCacheTtlMs defaults and validates (COS-825)", () 
   assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 3_600_001 }));
   assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 2.5 }));
 });
+
+test("parseConfig pins the documented advanced-retrieval defaults (docs/advanced-retrieval.md)", () => {
+  const cfg = parseConfig({});
+  assert.equal(cfg.queryExpansionEnabled, false);
+  assert.equal(cfg.queryExpansionMaxQueries, 4);
+  assert.equal(cfg.queryExpansionMinTokenLen, 3);
+  assert.equal(cfg.rerankEnabled, false);
+  assert.equal(cfg.rerankProvider, "local");
+  assert.equal(cfg.rerankMaxCandidates, 20);
+  assert.equal(cfg.rerankTimeoutMs, 8000);
+  assert.equal(cfg.rerankCacheEnabled, true);
+  assert.equal(cfg.rerankCacheTtlMs, 3_600_000);
+  assert.equal(cfg.rerankCloudUrl, undefined);
+  assert.equal(cfg.rerankCloudModel, undefined);
+  assert.equal(cfg.rerankCloudApiKeyEnv, undefined);
+  // #3854 flipped the feedback loop on by default; the doc's table says so too.
+  assert.equal(cfg.feedbackEnabled, true);
+  assert.equal(cfg.negativeExamplesEnabled, false);
+  assert.equal(cfg.negativeExamplesPenaltyPerHit, 0.05);
+  assert.equal(cfg.negativeExamplesPenaltyCap, 0.25);
+  const optedOut = parseConfig({ feedbackEnabled: false });
+  assert.equal(optedOut.feedbackEnabled, false);
+});

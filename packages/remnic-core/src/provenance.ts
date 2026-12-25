@@ -23,6 +23,7 @@
  *    when no source survives.
  */
 
+import { SOURCE_TIERS, sourceTierOf } from "./source-tier.js";
 import { z } from "zod";
 
 import { coerceBool, coerceNumber } from "./connectors/coerce.js";
@@ -45,6 +46,7 @@ const PROVENANCE_SOURCE_KEY_ORDER = [
   "charEnd",
   "model",
   "tool",
+  "tier",
 ] as const;
 
 /**
@@ -446,6 +448,7 @@ const ProvenanceSourceSchema = z
     charEnd: z.number().finite().nonnegative().int().optional(),
     model: z.string().min(1).optional().catch(undefined),
     tool: z.string().min(1).optional().catch(undefined),
+    tier: z.enum(SOURCE_TIERS).optional().catch(undefined),
   })
   .refine(
     (src) => src.charStart === undefined || src.charEnd === undefined || src.charEnd >= src.charStart,
@@ -583,6 +586,7 @@ export function parseProvenanceConfig(raw: unknown): ProvenanceConfig {
  * shape so the validator is pure and testable without the full BufferTurn type.
  */
 export interface ProvenanceTurnInput {
+  role?: "user" | "assistant";
   content: string;
   sessionKey?: string;
   logicalSessionKey?: string;
@@ -591,12 +595,16 @@ export interface ProvenanceTurnInput {
   capturedFrom?: import("./buffer-turn.js").CapturedFrom;
 }
 
-/** Copies the two labels by name, so nothing else on a turn can replace checked evidence. */
-function sourceLabels(turn: ProvenanceTurnInput | undefined): Pick<ProvenanceSource, "model" | "tool"> {
+/** Copies the labels by name, so nothing else on a turn can replace checked evidence. */
+function sourceLabels(
+  turn: ProvenanceTurnInput | undefined,
+  span?: { charStart: number; charEnd: number },
+): Pick<ProvenanceSource, "model" | "tool" | "tier"> {
   const { model, tool } = turn?.capturedFrom ?? {};
-  const labels: Pick<ProvenanceSource, "model" | "tool"> = {};
+  const labels: Pick<ProvenanceSource, "model" | "tool" | "tier"> = {};
   if (model) labels.model = model;
   if (tool) labels.tool = tool;
+  if (turn?.role) labels.tier = tool ? "agent_inferred" : sourceTierOf(turn.role, turn.content, span);
   return labels;
 }
 
@@ -867,7 +875,7 @@ export function buildFactProvenance(
         ...(located.offsets
           ? { charStart: located.offsets.charStart, charEnd: located.offsets.charEnd }
           : {}),
-        ...sourceLabels(turn),
+        ...sourceLabels(turn, located.offsets),
       });
     }
 

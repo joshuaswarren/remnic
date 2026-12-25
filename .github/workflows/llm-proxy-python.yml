@@ -1,0 +1,27 @@
+name: LLM Proxy Python CI
+
+on:
+  pull_request:
+    paths:
+      - "scripts/deploy/jarvis-ml/**"
+      - ".github/workflows/llm-proxy-python.yml"
+  push:
+    branches: [main]
+    paths:
+      - "scripts/deploy/jarvis-ml/**"
+      - ".github/workflows/llm-proxy-python.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # Standard library only. The model servers are stand-ins on the loopback address.
+      - name: Tests
+        run: python3 -m unittest discover -s scripts/deploy/jarvis-ml -p 'test_*.py' -v

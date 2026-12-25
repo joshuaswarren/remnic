@@ -2,7 +2,7 @@
 
 Remnic's retrieval pipeline can optionally do extra work at recall time to improve relevance.
 
-These features are **disabled by default** to keep latency low and avoid new failure modes.
+These features are **disabled by default** to keep latency low and avoid new failure modes — except the feedback loop, which has been on by default since #3854 (opt out with `feedbackEnabled: false`).
 
 ## Features
 
@@ -66,7 +66,7 @@ Measured on LoCoMo's labelled evidence turns, conversations 6-10 (the ranker's w
 ### Feedback loop (thumbs up/down)
 
 Config:
-- `feedbackEnabled` (default `false`)
+- `feedbackEnabled` (default `true` since #3854; opt out with `feedbackEnabled: false`)
 
 Tool:
 - `memory_feedback` with params:

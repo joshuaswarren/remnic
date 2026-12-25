@@ -1,10 +1,10 @@
 /**
- * Crash recovery for the projection rebuild swap.
+ * Crash recovery for a rebuild over a projection in rollback-journal mode,
+ * which is what older versions wrote.
  *
- * In-place projection writers use a rollback journal, so a crash mid-commit
- * leaves a hot `-journal` beside the database. Readonly readers cannot roll it
- * back, and a rename does not move it: left alone, the next read-write open
- * replays the old file's pages into the rebuilt one.
+ * A writer that crashes mid-commit there leaves a hot `-journal` beside the
+ * database. Readonly readers cannot roll it back: left alone, the backup would
+ * hold the torn pages, and a scoped rebuild could not read the old rows.
  */
 import assert from "node:assert/strict";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -32,10 +32,8 @@ async function crashWriteInPlace(dbPath: string): Promise<void> {
     await mkdir(path.dirname(dbPath), { recursive: true });
     const db = openBetterSqlite3(dbPath);
     try {
+      db.pragma("journal_mode = DELETE");
       initializeMemoryProjectionDb(db);
-      // The fixture simulates a legacy store: initialize promotes to WAL, but
-      // a hot `-journal` only exists under rollback-journal mode.
-      db.pragma("journal_mode = delete");
       const insert = db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)");
       db.transaction(() => {
         for (let i = 0; i < FILLER_ROWS; i += 1) insert.run(`filler-${i}`, COMMITTED_VALUE);

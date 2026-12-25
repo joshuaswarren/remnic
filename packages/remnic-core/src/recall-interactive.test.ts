@@ -107,6 +107,29 @@ test("HTTP recall can serve a cached hybrid hit with no lexical overlap when QMD
   assert.ok(stale.elapsed < 1000, `cached hybrid fallback took ${stale.elapsed} ms`);
 });
 
+test("interactive recall does not admit stale hybrid rows after the retrieval ceiling", async (t) => {
+  const { id, orchestrator } = await fixture(t);
+  orchestrator.config.qmdSearchStrategy = "lex-vec";
+  orchestrator.config.qmdRecallCacheTtlMs = 0;
+  const memory = await orchestrator.storage.getMemoryById(id);
+  assert.ok(memory);
+  const query = "deployment socket";
+  const options = { interactiveRecall: true, mode: "full" as const, topK: 1, ensureMinimumRetrieval: true };
+  orchestrator.qmd.search = async () => [{ path: memory.path, docid: id, score: 1, snippet: memory.content }];
+  assert.match(await orchestrator.recall(query, "stale-ceiling", options), /8312/);
+
+  const realNow = Date.now;
+  let elapsedOffset = 1;
+  t.mock.method(Date, "now", () => realNow() + elapsedOffset);
+  orchestrator.qmd.search = async () => {
+    // The cache lookup happens first, so it can see the stale entry. Model
+    // QMD returning with the retrieval window already exhausted.
+    elapsedOffset = 10_000;
+    return [];
+  };
+  assert.doesNotMatch(await orchestrator.recall(query, "stale-ceiling", options), /8312/);
+});
+
 test("a stale hybrid entry cannot hide a current local match when QMD stalls", async (t) => {
   const { id, orchestrator, recall } = await fixture(t);
   orchestrator.config.qmdRecallCacheTtlMs = 0;
@@ -136,33 +159,27 @@ test("partial QMD rows are kept when local search finds no token overlap", async
   assert.ok(result.sourcesUsed.includes("hot_qmd"));
 });
 
-test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock without waiting", async (t) => {
+// A lock that keeps readers out exists only outside WAL mode. In WAL mode the index answers while a writer holds it.
+for (const [mode, source] of [["wal", "local_fts5"], ["delete", "local_lexical"]] as const) {
+test(`HTTP recall uses the FTS5 projection and does not wait for an exclusive lock (journal_mode ${mode})`, async (t) => {
   const { id, memoryDir, orchestrator, recall } = await fixture(t);
   await orchestrator.storage.writeMemory("preference", "Magnolia headset preference.", {
     source: "conversation", tags: ["support-passport-card"],
   });
   await rebuildMemoryProjection({ memoryDir, storage: orchestrator.storage, dryRun: false });
-  // Legacy stores ran a rollback journal, and an exclusive lock there blocks
-  // readers: this exercises the skip-the-lock fallback. Under WAL (the mode
-  // rebuilds now write) readers are not blocked at all — covered below.
-  const modePin = openBetterSqlite3(getMemoryProjectionPath(memoryDir), { fileMustExist: true });
-  try {
-    modePin.pragma("journal_mode = delete");
-  } finally {
-    modePin.close();
-  }
   orchestrator.qmd.search = async () => [];
   const indexed = await recall("Citrine");
   assert.deepEqual(indexed.result.memoryIds, [id]);
   assert.ok(indexed.result.sourcesUsed.includes("local_fts5"));
   const writer = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
   try {
+    assert.equal(writer.pragma(`journal_mode = ${mode}`, { simple: true }), mode);
     writer.exec("BEGIN EXCLUSIVE");
     orchestrator.qmd.isAvailable = () => false;
     orchestrator.qmd.probe = async () => new Promise<never>(() => {});
     const locked = await recall("Citrine port");
     assert.deepEqual(locked.result.memoryIds, [id]);
-    assert.ok(locked.result.sourcesUsed.includes("local_lexical"));
+    assert.ok(locked.result.sourcesUsed.includes(source));
     // The bound proves the busy projection lock did not block the recall: a
     // regression that waited on the lock would blow the 1000 ms client
     // timeout. Healthy hosts land under 150 ms; loaded hosts run slower.
@@ -174,34 +191,7 @@ test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock 
     writer.close();
   }
 });
-
-test("HTTP recall reads the WAL FTS5 projection while a writer holds an open transaction", async (t) => {
-  const { id, memoryDir, orchestrator, recall } = await fixture(t);
-  await rebuildMemoryProjection({ memoryDir, storage: orchestrator.storage, dryRun: false });
-  orchestrator.qmd.search = async () => [];
-  const indexed = await recall("Citrine");
-  assert.deepEqual(indexed.result.memoryIds, [id]);
-  assert.ok(indexed.result.sourcesUsed.includes("local_fts5"));
-
-  const writer = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
-  try {
-    writer.exec("BEGIN IMMEDIATE");
-    writer
-      .prepare("INSERT INTO meta(key, value) VALUES ('pending', 'uncommitted')")
-      .run();
-    orchestrator.qmd.isAvailable = () => false;
-    orchestrator.qmd.probe = async () => new Promise<never>(() => {});
-    const locked = await recall("Citrine port");
-    // Under WAL the reader never waits on the writer's commit: the FTS5
-    // projection still answers, with no lexical fallback needed.
-    assert.deepEqual(locked.result.memoryIds, [id]);
-    assert.ok(locked.result.sourcesUsed.includes("local_fts5"));
-    assert.ok(locked.elapsed < 1000, `WAL recall during write took ${locked.elapsed} ms`);
-  } finally {
-    writer.exec("ROLLBACK");
-    writer.close();
-  }
-});
+}
 
 // The whole point is a search slower than the old 30 ms abort: a real clock is
 // the system under test here, so a genuine 120 ms delay is deliberate (rule
@@ -301,6 +291,30 @@ test("an empty QMD answer still serves local memories when the parallel local re
   const { result } = await recall("Citrine launch port", undefined, undefined, 1, 60_000);
   assert.deepEqual(result.memoryIds, [id]);
   assert.match(result.context, /8312/);
+});
+
+test("interactive recall does not start a second local read after its retrieval ceiling", async (t) => {
+  const { orchestrator } = await fixture(t);
+  orchestrator.qmd.search = async () => [];
+  const storage = await orchestrator.getStorage(orchestrator.config.defaultNamespace);
+  const readWindow = storage.readMemoriesWindow.bind(storage);
+  const realNow = Date.now;
+  let elapsedOffset = 0;
+  let reads = 0;
+  t.mock.method(Date, "now", () => realNow() + elapsedOffset);
+  t.mock.method(storage, "readMemoriesWindow", (options: Parameters<typeof readWindow>[0]) => {
+    if (++reads !== 1) return readWindow(options);
+    options?.abortSignal?.addEventListener("abort", () => {
+      // Model an overdue callback without sleeping past the full request ceiling.
+      elapsedOffset = 10_000;
+    }, { once: true });
+    return new Promise<never>(() => {});
+  });
+
+  await orchestrator.recall("Citrine launch port", "expired-retry", {
+    interactiveRecall: true, mode: "full", topK: 1, ensureMinimumRetrieval: true,
+  });
+  assert.equal(reads, 1, "a timed-out first read must not renew an exhausted budget");
 });
 
 test("a slow QMD search is dropped once local memory already has an answer", async (t) => {

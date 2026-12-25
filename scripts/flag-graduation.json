@@ -459,6 +459,12 @@
       "graduationCriterion": "UNDECIDED: candidate for removal. No graduation criterion has been articulated for this flag; it must either get one or be deleted with its code."
     },
     {
+      "flag": "localLlmExtractionLaneEnabled",
+      "addedIn": "10.1.0",
+      "issue": 3974,
+      "graduationCriterion": "A deployment whose extraction shares a model server with other work runs the lane for two consecutive weeks with zero rate-limit failures on the extraction operation while the shared route records them, extraction completions/h >= arrivals/h, and no open regression issue names the flag."
+    },
+    {
       "flag": "localLlmFastEnabled",
       "addedIn": "<=9.69.55",
       "issue": 3032,
