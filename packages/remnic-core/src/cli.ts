@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
 import type { Orchestrator } from "./orchestrator.js";
 import { forceExtractBufferedTurns } from "./extract-cli.js";
+import { parseIntegerOption } from "./cli/strict-numeric-option.js";
 import type { ConversationIndexCoordinator } from "./orchestration/conversation-index-coordinator.js";
 import { resolveNamespaceCapabilities,
   resolveMemoryLifecycleCapabilities,
@@ -3624,15 +3625,13 @@ function setupReportPassed(report: OperatorSetupReport): boolean {
 function buildConversationIndexRebuildAction(orchestrator: Orchestrator) {
   return async (...args: unknown[]) => {
     const options = (args[0] ?? {}) as Record<string, unknown>;
-    const hours = typeof options.hours === "string"
-      ? Number.parseInt(options.hours, 10)
-      : 24;
+    const hours = parseIntegerOption(options.hours, "--hours", { min: 1 }) ?? 24;
     const result = await runConversationIndexRebuildCliCommand(orchestrator, {
       sessionKey:
         typeof options.sessionKey === "string" && options.sessionKey.trim().length > 0
           ? options.sessionKey.trim()
           : undefined,
-      hours: Number.isFinite(hours) ? hours : 24,
+      hours,
       embed: options.embed === true,
     });
     console.log(JSON.stringify(result, null, 2));
@@ -6256,14 +6255,12 @@ export function registerCli(
         .action(async (...args: unknown[]) => {
           const query = typeof args[0] === "string" ? args[0] : "";
           const options = (args[1] ?? {}) as Record<string, unknown>;
-          const maxResults = typeof options.maxResults === "string"
-            ? Number.parseInt(options.maxResults, 10)
-            : 3;
+          const maxResults = parseIntegerOption(options.maxResults, "--max-results", { min: 1 }) ?? 3;
           const results = await runVerifiedRecallSearchCliCommand({
             memoryDir: orchestrator.config.memoryDir,
             verifiedRecallEnabled: resolveRecallAuxiliaryCapabilities(orchestrator.config).verifiedRecall,
             query,
-            maxResults: Number.isFinite(maxResults) ? maxResults : 3,
+            maxResults,
             boxRecallDays: orchestrator.config.boxRecallDays,
           });
           console.log(JSON.stringify(results, null, 2));
@@ -6315,14 +6312,12 @@ export function registerCli(
         .action(async (...args: unknown[]) => {
           const query = typeof args[0] === "string" ? args[0] : "";
           const options = (args[1] ?? {}) as Record<string, unknown>;
-          const maxResults = typeof options.maxResults === "string"
-            ? Number.parseInt(options.maxResults, 10)
-            : 3;
+          const maxResults = parseIntegerOption(options.maxResults, "--max-results", { min: 1 }) ?? 3;
           const results = await runSemanticRuleVerifyCliCommand({
             memoryDir: orchestrator.config.memoryDir,
             semanticRuleVerificationEnabled: resolveRecallAuxiliaryCapabilities(orchestrator.config).semanticRuleVerification,
             query,
-            maxResults: Number.isFinite(maxResults) ? maxResults : 3,
+            maxResults,
           });
           console.log(JSON.stringify(results, null, 2));
           console.log("OK");
@@ -6467,11 +6462,11 @@ export function registerCli(
         .option("--limit <n>", "Override migration move limit for this run")
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
-          const limitRaw = parseInt(String(options.limit ?? ""), 10);
+          const limitRaw = parseIntegerOption(options.limit, "--limit") ?? undefined;
           const explicitDryRun = options.dryRun === true;
           const summary = await runTierMigrateCliCommand(orchestrator, {
             dryRun: explicitDryRun || options.write !== true,
-            limit: Number.isFinite(limitRaw) ? Math.max(0, limitRaw) : undefined,
+            limit: limitRaw === undefined ? undefined : Math.max(0, limitRaw),
           });
           console.log(JSON.stringify(summary, null, 2));
           console.log("OK");
@@ -6518,10 +6513,10 @@ export function registerCli(
         .option("--limit <n>", "Maximum memories to scan", "200")
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
-          const limitRaw = parseInt(String(options.limit ?? "200"), 10);
+          const limitRaw = parseIntegerOption(options.limit, "--limit", { min: 1 }) ?? 200;
           const report = await runMigrateNormalizeFrontmatterCliCommand(orchestrator, {
             write: options.write === true,
-            limit: Number.isFinite(limitRaw) ? limitRaw : 200,
+            limit: parseIntegerOption(limitRaw, "--limit", { min: 1 }) ?? 200,
           });
           console.log(JSON.stringify(report, null, 2));
           console.log("OK");
@@ -6534,10 +6529,10 @@ export function registerCli(
         .option("--limit <n>", "Maximum memories to scan", "200")
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
-          const limitRaw = parseInt(String(options.limit ?? "200"), 10);
+          const limitRaw = parseIntegerOption(options.limit, "--limit", { min: 1 }) ?? 200;
           const report = await runMigrateRescoreImportanceCliCommand(orchestrator, {
             write: options.write === true,
-            limit: Number.isFinite(limitRaw) ? limitRaw : 200,
+            limit: parseIntegerOption(limitRaw, "--limit", { min: 1 }) ?? 200,
           });
           console.log(JSON.stringify(report, null, 2));
           console.log("OK");
@@ -6550,10 +6545,10 @@ export function registerCli(
         .option("--limit <n>", "Maximum parent memories to scan", "200")
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
-          const limitRaw = parseInt(String(options.limit ?? "200"), 10);
+          const limitRaw = parseIntegerOption(options.limit, "--limit", { min: 1 }) ?? 200;
           const report = await runMigrateRechunkCliCommand(orchestrator, {
             write: options.write === true,
-            limit: Number.isFinite(limitRaw) ? limitRaw : 200,
+            limit: parseIntegerOption(limitRaw, "--limit", { min: 1 }) ?? 200,
           });
           console.log(JSON.stringify(report, null, 2));
           console.log("OK");
@@ -6568,11 +6563,11 @@ export function registerCli(
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
           const model = typeof options.model === "string" ? options.model : "";
-          const limitRaw = parseInt(String(options.limit ?? "100"), 10);
+          const limitRaw = parseIntegerOption(options.limit, "--limit", { min: 1 }) ?? 100;
           const report = await runMigrateReextractCliCommand(orchestrator, {
             model,
             write: options.write === true,
-            limit: Number.isFinite(limitRaw) ? limitRaw : 100,
+            limit: limitRaw,
           });
           console.log(JSON.stringify(report, null, 2));
           console.log("OK");
@@ -6585,13 +6580,13 @@ export function registerCli(
         .option("--limit <n>", "Max events to read per namespace", "200")
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
-          const limitRaw = parseInt(String(options.limit ?? "200"), 10);
+          const limitRaw = parseIntegerOption(options.limit, "--limit", { min: 1 }) ?? 200;
           const report = await runMemoryActionAuditCliCommand(orchestrator, {
             namespace:
               typeof options.namespace === "string" && options.namespace.trim().length > 0
                 ? options.namespace.trim()
                 : undefined,
-            limit: Number.isFinite(limitRaw) ? Math.max(0, limitRaw) : 200,
+            limit: Math.max(0, limitRaw),
           });
           console.log(JSON.stringify(report, null, 2));
           console.log("OK");
