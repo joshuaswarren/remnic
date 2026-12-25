@@ -149,7 +149,7 @@ class RemnicMemoryProvider(HermesMemoryProvider):  # type: ignore[misc]
         self._session_key = cfg.session_key or f"hermes-{uuid.uuid4().hex[:12]}"
         self._client: RemnicClient | None = None
         self._prefetch_cache: OrderedDict[str, tuple[str, float]] = OrderedDict()
-        self._prefetch_inflight: set[str] = set()
+        self._prefetch_inflight: dict[str, object] = {}
         self._prefetch_lock = threading.Lock()
         # Cap the synchronous prefetch wait by the overall HTTP timeout.
         # Default 2.0s: local daemons routinely take 250-500ms per recall
@@ -217,7 +217,7 @@ class RemnicMemoryProvider(HermesMemoryProvider):  # type: ignore[misc]
             except FutureTimeoutError:
                 _log.debug(
                     "prefetch: recall still in flight after %.2fs wait (session=%s); "
-                    "result will populate the cache for the next turn",
+                    "result may still warm the cache if it is not invalidated",
                     self._prefetch_wait_timeout,
                     session_key,
                 )
@@ -262,11 +262,13 @@ class RemnicMemoryProvider(HermesMemoryProvider):  # type: ignore[misc]
         with self._prefetch_lock:
             if session_key is None:
                 self._prefetch_cache.clear()
+                self._prefetch_inflight.clear()
                 return
             prefix = f"{session_key}\0"
-            for cache_key in list(self._prefetch_cache.keys()):
+            for cache_key in self._prefetch_cache.keys() | self._prefetch_inflight.keys():
                 if cache_key.startswith(prefix):
                     self._prefetch_cache.pop(cache_key, None)
+                    self._prefetch_inflight.pop(cache_key, None)
 
     async def _client_call(self, operation: Callable[[RemnicClient], Awaitable[Any]]) -> dict[str, Any]:
         client = self._client
@@ -288,11 +290,12 @@ class RemnicMemoryProvider(HermesMemoryProvider):  # type: ignore[misc]
         return cast(dict[str, Any], await asyncio.wrap_future(future))
 
     def _queue_prefetch_locked(self, cache_key: str, query: str, session_key: str) -> Future[Any]:
-        self._prefetch_inflight.add(cache_key)
+        ticket = object()
         future = asyncio.run_coroutine_threadsafe(
-            self._prefetch_async(cache_key, query, session_key),
+            self._prefetch_async(cache_key, query, session_key, ticket),
             _get_loop(),
         )
+        self._prefetch_inflight[cache_key] = ticket
 
         def _consume_result(done: Future[Any]) -> None:
             try:
@@ -303,11 +306,16 @@ class RemnicMemoryProvider(HermesMemoryProvider):  # type: ignore[misc]
         future.add_done_callback(_consume_result)
         return future
 
-    async def _prefetch_async(self, cache_key: str, query: str, session_key: str) -> str:
+    async def _prefetch_async(self, cache_key: str, query: str, session_key: str, ticket: object) -> str:
         try:
             block = await self._recall_block(query=query, session_key=session_key)
-            if block:
-                with self._prefetch_lock:
+            with self._prefetch_lock:
+                # Observation or a session switch can invalidate this recall
+                # while the daemon is answering it. Don't publish that snapshot
+                # to either the cache or the caller waiting on this future.
+                if self._prefetch_inflight.get(cache_key) is not ticket:
+                    return ""
+                if block:
                     self._set_prefetch_cache_locked(cache_key, block)
             return block
         except Exception:
@@ -317,7 +325,8 @@ class RemnicMemoryProvider(HermesMemoryProvider):  # type: ignore[misc]
             return ""
         finally:
             with self._prefetch_lock:
-                self._prefetch_inflight.discard(cache_key)
+                if self._prefetch_inflight.get(cache_key) is ticket:
+                    del self._prefetch_inflight[cache_key]
 
     async def _recall_block(self, *, query: str, session_key: str) -> str:
         if not self._client:

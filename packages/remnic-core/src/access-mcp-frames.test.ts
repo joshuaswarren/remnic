@@ -111,3 +111,20 @@ test("a buffer of only blank bytes drains to empty instead of holding a phantom 
   reader.push(frame('{"id":2}'));
   assert.deepEqual(reader.next(), { kind: "body", text: '{"id":2}', form: "header" });
 });
+
+test("a malformed Content-Length token drops the buffer instead of mis-framing the stream", () => {
+  for (const bad of ["Content-Length: 12abc\r\n\r\n{\"id\":1}", "Content-Length: 0x10\r\n\r\n{}", "Content-Length:\r\n\r\n{}"]) {
+    const reader = new McpFrameReader();
+    reader.push(Buffer.from(bad, "utf-8"));
+    assert.equal(reader.next(), null, `expected null for ${JSON.stringify(bad)}`);
+    assert.equal(reader.hasUnread(), false, `expected drained buffer for ${JSON.stringify(bad)}`);
+  }
+});
+
+test("a valid frame after a malformed length still parses from a clean buffer", () => {
+  const reader = new McpFrameReader();
+  reader.push(Buffer.from("Content-Length: 12abc\r\n\r\njunk", "utf-8"));
+  assert.equal(reader.next(), null);
+  reader.push(frame('{"id":3}'));
+  assert.deepEqual(reader.next(), { kind: "body", text: '{"id":3}', form: "header" });
+});
