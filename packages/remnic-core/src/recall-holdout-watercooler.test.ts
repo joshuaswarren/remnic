@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { z } from "zod";
+
 import { getOperation } from "./access-boundary.js";
 import type { RecallRequest } from "./access-schema.js";
 import { type EngramAccessRecallResponse, EngramAccessService } from "./access-service.js";
@@ -14,6 +16,7 @@ import { recallRequestAllowsFastPath } from "./recall-fast-path.js";
 import "./access-operations.js";
 import {
   RECALL_HOLDOUT_MIN_SAMPLES_PER_ARM,
+  RECALL_HOLDOUT_RETIRE_THRESHOLD,
   type RecallHoldoutCandidate,
   RecallHoldoutLedger,
   type RecallHoldoutMemoryView,
@@ -366,6 +369,16 @@ function fakeStorage(memories: Record<string, RecallHoldoutMemoryView>): FakeSto
   };
 }
 
+/** The structured retirement log row the gate appends on every demotion. */
+const retirementRowSchema = z.object({
+  timestamp: z.string(),
+  skill_id: z.string(),
+  eval_score: z.number(),
+  threshold: z.number(),
+  action: z.literal("retire"),
+  namespace: z.string().optional(),
+});
+
 /** Drive `sessions` holdout recalls of one memory through the plan, the ledger and the outcome path. */
 async function runSessions(options: {
   ledger: RecallHoldoutLedger;
@@ -424,6 +437,58 @@ test("a fact that does no better injected than withheld is demoted to stale, onc
     assert.equal(records[0]?.memoryId, "fact-1");
     assert.ok((records[0]?.lift ?? 0) < 0);
     assert.deepEqual(records[0]?.injected, { success: 0, failure: n });
+  });
+});
+
+test("each demotion appends a structured retirement log row (timestamp, skill_id, eval_score, threshold, action=retire)", async () => {
+  await withMemoryDir(async (dir) => {
+    const ledger = new RecallHoldoutLedger(dir);
+    const storage = fakeStorage({
+      "fact-regress": { category: "fact", lifecycleState: "active" },
+      "fact-good": { category: "fact", lifecycleState: "active" },
+    });
+    const n = RECALL_HOLDOUT_MIN_SAMPLES_PER_ARM;
+
+    // Seed the regression: the fact does harm injected and helps withheld.
+    await runSessions({
+      ledger,
+      storage,
+      memory: fact("fact-regress"),
+      arm: "injected",
+      outcome: "failure",
+      sessions: n,
+    });
+    await runSessions({
+      ledger,
+      storage,
+      memory: fact("fact-regress"),
+      arm: "withheld",
+      outcome: "success",
+      sessions: n,
+    });
+    // A fact the gate must keep: it helps injected and hurts withheld.
+    await runSessions({ ledger, storage, memory: fact("fact-good"), arm: "injected", outcome: "success", sessions: n });
+    await runSessions({ ledger, storage, memory: fact("fact-good"), arm: "withheld", outcome: "failure", sessions: n });
+    assert.deepEqual(
+      storage.writes.map((write) => write.id),
+      ["fact-regress"],
+      "only the regressed fact is retired"
+    );
+
+    const logPath = path.join(dir, "state", "recall_holdout_retirements.jsonl");
+    const rows = (await readFile(logPath, "utf-8"))
+      .trim()
+      .split("\n")
+      .map((line) => retirementRowSchema.parse(JSON.parse(line)));
+    assert.equal(rows.length, 1, "one log row per retirement, and none for the fact that helps");
+    const row = rows[0];
+    assert.ok(row, "the retirement log row exists");
+    assert.equal(row.action, "retire");
+    assert.equal(row.skill_id, "fact-regress");
+    assert.equal(row.timestamp, "2026-12-24T12:00:00.000Z");
+    assert.equal(row.threshold, RECALL_HOLDOUT_RETIRE_THRESHOLD);
+    assert.equal(row.namespace, undefined, "the fixture has no namespace");
+    assert.ok(row.eval_score <= row.threshold, "the logged score is the one that failed the gate");
   });
 });
 
