@@ -15,6 +15,7 @@ import { bumpMemoryCorpusVersionForDir } from "./memory-corpus-version.js";
 import { utcDayRange } from "./transcript.js";
 import { padEndDisplay, truncateGraphemeSafe } from "./whitespace.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
+import { parseBindPort, parseDashboardPort, parsePositiveIntFlag } from "./cli/serve-flags.js";
 import { runWearablesCliCommand } from "./wearables/cli.js";
 import { registerMeetingsCommands } from "./cli/meetings-commands.js"; import { registerDeepRecallCommands } from "./cli/deep-recall-commands.js"; import { registerRecallNavigationCommands } from "./cli/recall-navigation-commands.js"; import { registerMemoryBrowseCommands } from "./cli/memory-browse-commands.js"; import { registerQuestionsCommands } from "./cli/questions-commands.js";
 import { registerExportOkfCommand, registerOkfCommands } from "./cli/okf-commands.js";
@@ -823,43 +824,7 @@ let dashboardOperationChain: Promise<void> = Promise.resolve();
 let activeAccessHttpServer: AccessHttpServerLike | null = null;
 let accessHttpOperationChain: Promise<void> = Promise.resolve();
 
-/**
- * Strict `--port` parse for the serve commands: `parseInt` silently truncates
- * (`--port 43x` bound port 43!) and the old NaN check silently fell back to
- * the default (`--port abc` bound the default), either of which rewrites the
- * operator's flag into a different bind. Reject instead (checklist §1).
- */
-// the commander flag bag is untyped; this parser IS the boundary decoder
-// oxlint-disable-next-line anti-slop/no-unknown-parameters
-export function parseBindPort(value: unknown, fallback: number, label = "port"): number {
-  if (value === undefined || value === null || String(value).trim().length === 0) {
-    return fallback;
-  }
-  const port = Number(String(value).trim());
-  if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new Error(`${label} must be an integer from 0 to 65535`);
-  }
-  return port;
-}
-
-/** Strict positive-integer flag parse, same refusal contract as parseBindPort. */
-// oxlint-disable-next-line anti-slop/no-unknown-parameters
-export function parsePositiveIntFlag(value: unknown, fallback: number, label: string): number {
-  if (value === undefined || value === null || String(value).trim().length === 0) {
-    return fallback;
-  }
-  const parsed = Number(String(value).trim());
-  if (!Number.isInteger(parsed) || parsed < 1) {
-    throw new Error(`${label} must be a positive integer`);
-  }
-  return parsed;
-}
-
-// oxlint-disable-next-line anti-slop/no-unknown-parameters
-function parseDashboardPort(value: unknown, fallback = 4319): number {
-  return parseBindPort(value, fallback, "dashboard port");
-}
-
+export { parseBindPort, parsePositiveIntFlag };
 async function withWebDavLock<T>(operation: () => Promise<T>): Promise<T> {
   const run = webDavOperationChain.then(operation, operation);
   webDavOperationChain = run.then(
