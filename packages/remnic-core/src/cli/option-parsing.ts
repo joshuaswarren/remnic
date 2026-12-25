@@ -11,8 +11,12 @@
  */
 
 /** Parse a positive whole-number option; `undefined` takes the fallback. */
+// the commander option bag is untyped; this parser IS the boundary decoder
+// oxlint-disable-next-line anti-slop/no-unknown-parameters
 export function parseCountOption(raw: unknown, fallback: number, flag: string): number {
   if (raw === undefined) return fallback;
+  // only a string token can carry flag text; anything else is malformed input
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof
   const text = typeof raw === "string" ? raw.trim() : "";
   if (!/^[0-9]+$/.test(text)) {
     throw new Error(`${flag} must be a positive whole number, got ${String(raw)}`);
@@ -25,8 +29,10 @@ export function parseCountOption(raw: unknown, fallback: number, flag: string): 
 }
 
 /** Parse a finite non-negative numeric option; `undefined` takes the fallback. */
+// oxlint-disable-next-line anti-slop/no-unknown-parameters
 export function parseFiniteNonNegativeOption(raw: unknown, fallback: number, flag: string): number {
   if (raw === undefined) return fallback;
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof
   const value = typeof raw === "string" ? Number.parseFloat(raw) : Number.NaN;
   if (!Number.isFinite(value) || value < 0) {
     throw new Error(`${flag} must be a finite non-negative number, got ${String(raw)}`);
