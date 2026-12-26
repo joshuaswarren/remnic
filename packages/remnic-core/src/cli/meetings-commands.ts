@@ -37,12 +37,15 @@ export function registerMeetingsCommands(cmd: CliCommand, orchestrator: Orchestr
     .option("--date <date>", "Day to list (YYYY-MM-DD)")
     .option("--json", "JSON output")
     .action(async (...args: unknown[]) => {
-      const options = (args[0] ?? {}) as Record<string, unknown>;
+      // SAFETY: commander passes the parsed options object as the first action argument for commands that declare no positional parameters.
+      const options = (args[0] ?? {}) as { date?: string; json?: boolean };
+      // Forward --date whenever it was given, including the empty string: an
+      // explicit --date "" dropped here silently widened the listing to all
+      // days, while `meetings build --date ""` refuses loudly one branch
+      // over. The runner's date validator owns the decision for both.
       await forwardMeetings([
         "list",
-        ...(typeof options.date === "string" && options.date.length > 0
-          ? ["--date", options.date]
-          : []),
+        ...(options.date !== undefined ? ["--date", options.date] : []),
         ...(options.json === true ? ["--json"] : []),
       ]);
     });
@@ -60,10 +63,11 @@ export function registerMeetingsCommands(cmd: CliCommand, orchestrator: Orchestr
     .option("--date <date>", "Day to build (YYYY-MM-DD)")
     .option("--json", "JSON output")
     .action(async (...args: unknown[]) => {
-      const options = (args[0] ?? {}) as Record<string, unknown>;
+      // SAFETY: commander passes the parsed options object as the first action argument for commands that declare no positional parameters.
+      const options = (args[0] ?? {}) as { date?: string; json?: boolean };
       await forwardMeetings([
         "build",
-        ...(typeof options.date === "string" ? ["--date", options.date] : []),
+        ...(options.date !== undefined ? ["--date", options.date] : []),
         ...(options.json === true ? ["--json"] : []),
       ]);
     });
