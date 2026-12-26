@@ -39,6 +39,7 @@ async function withDir(run: (memoryDir: string, storage: StorageManager) => Prom
     await run(memoryDir, storage);
   } finally {
     clearMemoryCache();
+    await settleEntityMentionIndex();
     await rm(memoryDir, { recursive: true, force: true });
   }
 }
@@ -125,6 +126,35 @@ test("currentOnly drops superseded memory snippets without narrowing the unfilte
       /retired deploy/,
       "the filtered build must not narrow the unfiltered slot",
     );
+  });
+});
+
+test("currentOnly drops archived memory snippets even when status stays active (WB #377)", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const entityRef = await storage.writeEntity("Bob", "person", []);
+    await storage.writeMemory("fact", "Bob runs the current deploy.", { source: "test", entityRef });
+    const archived = await storage.writeMemory("fact", "Bob ran the archived deploy.", { source: "test", entityRef });
+    const base = {
+      storage,
+      config: parseConfig({ memoryDir, workspaceDir: path.join(memoryDir, "workspace") }),
+      query: "What is the deployment note for Bob?",
+      recentTurns: 0,
+      maxHints: 2,
+      maxSupportingFacts: 2,
+      maxRelatedEntities: 2,
+      maxChars: 10_000,
+      transcriptEntries: [] as TranscriptEntry[],
+    };
+    const warmStrict = await buildEntityRecallSection({ ...base, currentOnly: true });
+    assert.ok(warmStrict);
+    assert.match(warmStrict, /archived deploy/, "the strict slot links it before archival");
+    // Archival flips lifecycleState while status stays "active" on disk —
+    // the filter must read the same field the recall pipeline gates on.
+    assert.equal(await storage.updateMemoryFrontmatter(archived.id, { lifecycleState: "archived" }), true);
+    const filtered = await buildEntityRecallSection({ ...base, currentOnly: true });
+    assert.ok(filtered, "the filtered section builds");
+    assert.match(filtered, /current deploy/, "the active snippet still links");
+    assert.doesNotMatch(filtered, /archived deploy/, "the archived snippet stays out");
   });
 });
 

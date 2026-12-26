@@ -5458,8 +5458,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       },
       lifecycle?.ruleVersion
     );
-    if (beforeStatus !== afterStatus) {
-      // Status change bumps memory-status; a corpus bump does not cover it (#1902).
+    // A corpus bump does not cover lifecycle transitions (#1902). Status is
+    // the common case; lifecycleState is the other filter axis strict recall
+    // scopes on, and an archive flip leaves status "active" on disk.
+    const lifecycleMoved =
+      (memory.frontmatter.lifecycleState ?? "active") !== (updated.lifecycleState ?? "active");
+    if (beforeStatus !== afterStatus || lifecycleMoved) {
       this.bumpMemoryStatusVersion(memory.path);
     }
     return true;

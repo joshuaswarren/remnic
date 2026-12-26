@@ -364,7 +364,13 @@ async function linkMemorySnippets(
     await yieldEntityRecallScanEvery(scanned, abortSignal);
     const entry = entities.get(memory.frontmatter.entityRef ?? "");
     if (!entry) continue;
-    if (currentOnly && (memory.frontmatter.status ?? "active") !== "active") {
+    // Same gate the recall pipeline applies: an archived memory keeps
+    // status "active" on disk, so lifecycle must filter alongside status.
+    if (
+      currentOnly &&
+      ((memory.frontmatter.status ?? "active") !== "active" ||
+        memory.frontmatter.lifecycleState === "archived")
+    ) {
       entry.linkedMemoryFilteredOut = true;
       continue;
     }
