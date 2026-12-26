@@ -1063,6 +1063,7 @@ export {
 export {
   buildTokenEntry,
   commitTokenEntry,
+  defaultTokensPath,
   generateToken,
   listTokens,
   revokeToken,

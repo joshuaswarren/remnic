@@ -47,10 +47,13 @@
  */
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 import express, { type Express, type Request, type Response } from "express";
 import { rateLimit } from "express-rate-limit";
 import { authorizationHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/authorize.js";
+import { clientRegistrationHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/register.js";
 import { isLoopbackHost } from "@remnic/core/runtime/http-transport.js";
 import { tokenHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/token.js";
 import { createOAuthMetadata, mcpAuthMetadataRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
@@ -67,6 +70,7 @@ import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextproto
 import {
   buildTokenEntry,
   commitTokenEntry,
+  defaultTokensPath,
   getAllValidTokensCached,
   log,
   OAUTH_APP_CONNECTOR_PREFIX,
@@ -727,6 +731,193 @@ Open a terminal on the Remnic host and run:</p>
 </html>`;
 }
 
+// ── Dynamic client registration (RFC 7591) ──────────────────────────────────
+
+/**
+ * Upper bound on dynamically registered clients. `/register` is a public
+ * unauthenticated endpoint; without a cap a remote peer could fill the
+ * registrations file indefinitely. A cap overflow simply refuses new
+ * registrations (deleting the registrations file resets the registry;
+ * tokens already issued keep working).
+ */
+const MAX_DYNAMIC_CLIENTS = 50;
+
+/**
+ * Persisted registry for dynamically registered OAuth clients. Only the
+ * SDK's public-client shape is ever minted: authorization_code grant,
+ * PKCE enforced by the SDK handlers, no client secret, https-only
+ * redirect URIs (connector callbacks all redirect over https; a public
+ * endpoint must not mint redirect targets for insecure schemes).
+ */
+export class DynamicClientRegistry {
+  private readonly clients = new Map<
+    string,
+    {
+      client_id: string;
+      client_id_issued_at: number;
+      redirect_uris: string[];
+      grant_types: string[];
+      response_types: string[];
+      token_endpoint_auth_method: "none" | "client_secret_post";
+      client_secret?: string;
+      client_secret_expires_at?: number;
+      client_name?: string;
+    }
+  >();
+  private readonly registrationsPath?: string;
+
+  constructor(registrationsPath?: string) {
+    this.registrationsPath = registrationsPath;
+    if (!registrationsPath) return;
+    let raw: string | undefined;
+    try {
+      raw = fs.readFileSync(registrationsPath, "utf8");
+    } catch {
+      // Absent file starts an empty registry — first registration creates it.
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw) as {
+        clients?: Array<Record<string, unknown>>;
+      };
+      for (const c of parsed.clients ?? []) {
+        if (
+          typeof c.client_id !== "string" ||
+          !Array.isArray(c.redirect_uris) ||
+          !c.redirect_uris.every((u) => typeof u === "string")
+        ) {
+          continue; // skip malformed entries rather than poisoning the registry
+        }
+        this.clients.set(c.client_id, {
+          client_id: c.client_id,
+          client_id_issued_at: typeof c.client_id_issued_at === "number" ? c.client_id_issued_at : 0,
+          redirect_uris: c.redirect_uris as string[],
+          grant_types: Array.isArray(c.grant_types) ? (c.grant_types as string[]) : ["authorization_code"],
+          response_types: Array.isArray(c.response_types) ? (c.response_types as string[]) : ["code"],
+          token_endpoint_auth_method:
+            c.token_endpoint_auth_method === "client_secret_post" ? "client_secret_post" : "none",
+          ...(typeof c.client_secret === "string" ? { client_secret: c.client_secret } : {}),
+          ...(typeof c.client_secret_expires_at === "number" ? { client_secret_expires_at: c.client_secret_expires_at } : {}),
+          ...(typeof c.client_name === "string" ? { client_name: c.client_name } : {}),
+        });
+      }
+    } catch {
+      // Unparseable file starts an empty registry; the next registration
+      // overwrites it.
+    }
+  }
+
+  register(
+    input: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at"> & {
+      client_id?: string;
+      client_id_issued_at?: number;
+    },
+  ): OAuthClientInformationFull {
+    const uris = input.redirect_uris ?? [];
+    if (uris.length === 0 || uris.length > 5) {
+      throw new Error("redirect_uris must contain between 1 and 5 URIs");
+    }
+    for (const uri of uris) {
+      let parsed: URL;
+      try {
+        parsed = new URL(uri);
+      } catch {
+        throw new Error(`redirect URI is not a valid URL: ${uri}`);
+      }
+      if (parsed.protocol !== "https:") {
+        throw new Error("only https redirect URIs are accepted");
+      }
+    }
+    const grants = input.grant_types ?? ["authorization_code"];
+    // refresh_token is tolerated in the registration (Claude requests it)
+    // but is inert: the token endpoint does not implement it, no refresh
+    // token is ever minted, and access tokens do not expire — a refresh
+    // attempt gets unsupported_grant_type and the client re-authorizes.
+    if (!grants.includes("authorization_code")) {
+      throw new Error("grant_types must include authorization_code");
+    }
+    const responses = input.response_types ?? ["code"];
+    if (!responses.includes("code")) {
+      throw new Error("response_types must include code");
+    }
+    // The SDK passes token_endpoint_auth_method through verbatim; both
+    // shapes below are supported (public = no secret; confidential = the
+    // SDK generated and returned a secret, stored here for exchange-time
+    // validation).
+    const auth = ((): "none" | "client_secret_post" => {
+      const requested = input.token_endpoint_auth_method ?? "none";
+      if (requested !== "none" && requested !== "client_secret_post") {
+        throw new Error("only token_endpoint_auth_method none or client_secret_post is supported");
+      }
+      return requested;
+    })();
+    if (this.clients.size >= MAX_DYNAMIC_CLIENTS) {
+      throw new Error("dynamic client registration limit reached");
+    }
+    // The SDK pre-generates client_id (+ secret for confidential clients)
+    // and passes them through; honor them, fall back to minting only when
+    // a non-SDK caller omits them.
+    const raw = input as Record<string, unknown>;
+    const stored = {
+      client_id:
+        typeof raw.client_id === "string" && raw.client_id ? raw.client_id : `dyn-${randomHex(HIGH_ENTROPY_HEX_BYTES)}`,
+      client_id_issued_at:
+        typeof raw.client_id_issued_at === "number" ? raw.client_id_issued_at : Math.floor(Date.now() / 1000),
+      redirect_uris: [...uris],
+      grant_types: [...grants],
+      response_types: [...responses],
+      token_endpoint_auth_method: auth,
+      ...(auth === "client_secret_post" && typeof input.client_secret === "string" && input.client_secret
+        ? { client_secret: input.client_secret }
+        : {}),
+      ...(typeof raw.client_secret_expires_at === "number" ? { client_secret_expires_at: raw.client_secret_expires_at } : {}),
+      ...(typeof input.client_name === "string" && input.client_name ? { client_name: input.client_name } : {}),
+    };
+    this.clients.set(stored.client_id, stored);
+    this.persist();
+    return this.toClientInformation(stored);
+  }
+
+  getClient(clientId: string): OAuthClientInformationFull | undefined {
+    const stored = this.clients.get(clientId);
+    return stored ? this.toClientInformation(stored) : undefined;
+  }
+
+  private toClientInformation(stored: {
+    client_id: string;
+    client_id_issued_at: number;
+    redirect_uris: string[];
+    grant_types: string[];
+    response_types: string[];
+    token_endpoint_auth_method: "none" | "client_secret_post";
+    client_secret?: string;
+    client_secret_expires_at?: number;
+    client_name?: string;
+  }): OAuthClientInformationFull {
+    return {
+      client_id: stored.client_id,
+      client_id_issued_at: stored.client_id_issued_at,
+      redirect_uris: stored.redirect_uris,
+      grant_types: stored.grant_types,
+      response_types: stored.response_types,
+      token_endpoint_auth_method: stored.token_endpoint_auth_method,
+      ...(stored.client_secret !== undefined ? { client_secret: stored.client_secret } : {}),
+      ...(stored.client_secret_expires_at !== undefined
+        ? { client_secret_expires_at: stored.client_secret_expires_at }
+        : {}),
+      ...(stored.client_name ? { client_name: stored.client_name } : {}),
+    };
+  }
+
+  private persist(): void {
+    if (!this.registrationsPath) return;
+    const body = JSON.stringify({ clients: [...this.clients.values()] }, null, 2) + "\n";
+    const tmp = `${this.registrationsPath}.tmp`;
+    fs.writeFileSync(tmp, body, { mode: 0o600 });
+    fs.renameSync(tmp, this.registrationsPath);
+  }
+}
+
 // ── Provider (SDK OAuthServerProvider implementation) ────────────────────────
 
 /**
@@ -741,11 +932,20 @@ class RemnicOAuthProvider implements OAuthServerProvider {
   private readonly staticClient: OAuthClientInformationFull;
   /** Token-store override for tests; production uses the default path. */
   private readonly tokensPath?: string;
+  private readonly dynamicClients: DynamicClientRegistry;
 
-  constructor(config: ParsedOAuthConfig, state: OAuthState, tokensPath?: string) {
+  constructor(
+    config: ParsedOAuthConfig,
+    state: OAuthState,
+    tokensPath?: string,
+    registrationsPath?: string,
+  ) {
     this.config = config;
     this.state = state;
     this.tokensPath = tokensPath;
+    this.dynamicClients = new DynamicClientRegistry(
+      registrationsPath ?? path.join(path.dirname(tokensPath ?? defaultTokensPath()), "oauth-clients.json"),
+    );
     this.staticClient = {
       client_id: config.clientId,
       // With `none`, the client is public: no secret is stored, so the
@@ -762,9 +962,12 @@ class RemnicOAuthProvider implements OAuthServerProvider {
   get clientsStore(): OAuthRegisteredClientsStore {
     const client = this.staticClient;
     return {
-      getClient: (clientId: string) => (clientId === client.client_id ? client : undefined),
-      // No registerClient: dynamic client registration is deliberately
-      // NOT supported — the single client is pre-registered via config.
+      getClient: (clientId: string) =>
+        clientId === client.client_id ? client : this.dynamicClients.getClient(clientId),
+      // Defining registerClient is what makes the SDK advertise and mount
+      // POST /register — connectors like Claude's app add themselves with
+      // zero pasted credentials (public client + PKCE).
+      registerClient: (input) => this.dynamicClients.register(input),
     };
   }
 
@@ -919,7 +1122,11 @@ export function buildOAuthApp(
   // SDK metadata, truthfully narrowed to what this server actually
   // accepts: a single client-auth method and the authorization_code grant.
   const oauthMetadata = createOAuthMetadata({ provider, issuerUrl: issuer });
-  oauthMetadata.token_endpoint_auth_methods_supported = [config.tokenEndpointAuthMethod];
+  // Dynamic clients are public (auth method "none"); the static client may
+  // require a secret. Advertise both so either client kind sees a method it
+  // can actually use.
+  oauthMetadata.token_endpoint_auth_methods_supported =
+    config.tokenEndpointAuthMethod === "none" ? ["none"] : [config.tokenEndpointAuthMethod, "none"];
   oauthMetadata.grant_types_supported = ["authorization_code"];
 
   // SDK handlers own the protocol-critical endpoints.
@@ -959,11 +1166,25 @@ export function buildOAuthApp(
       legacyHeaders: false,
       message: { error: "rate_limited", error_description: "too many requests; retry later" },
     });
+  // Registration is public and unauthenticated, so it gets the tightest
+  // limiter: legitimate connectors register once per add.
+  const registerLimiter = makeLimiter(30);
   const pollLimiter = makeLimiter(120);
   // Read listing gets its own bucket so polling `pending` can never
   // exhaust the decision (approve/deny) capacity below.
   const operatorReadLimiter = makeLimiter(60);
   const operatorDecisionLimiter = makeLimiter(30);
+
+  // ── Dynamic client registration (public; https-only via the registry) ─
+  // app.use (not app.post): the SDK handler is a sub-router matching "/" —
+  // use() strips the /register prefix so its routes see the right path.
+  app.use(
+    "/register",
+    registerLimiter,
+    // clientSecretExpirySeconds: 0 — a confidential connector registration
+    // must not silently expire after the SDK default of 30 days.
+    clientRegistrationHandler({ clientsStore: provider.clientsStore, clientSecretExpirySeconds: 0 }),
+  );
 
   // ── Poll endpoint (public; gated by txn id + pollSecret) ──────────────
   app.post("/oauth/authorize/poll", pollLimiter, (req: Request, res: Response) => {
@@ -1048,6 +1269,7 @@ export function buildOAuthApp(
     ownedExactPaths: [
       "/authorize",
       "/token",
+      "/register",
       "/.well-known/oauth-authorization-server",
       "/.well-known/oauth-protected-resource",
       "/.well-known/oauth-protected-resource/mcp",
