@@ -43,6 +43,15 @@ export type EntityMentionIndexEntry = {
   memorySnippets: string[]; memorySnippetOrigins?: Array<string | undefined>;
   /** Calibrated confidence of each memory snippet, by index. */
   memorySnippetConfidences?: number[];
+  /**
+   * A corpus filter (WB #377 `currentOnly`) dropped at least one memory linked
+   * to this entity before confidence tagging. Consulted only when
+   * `memorySnippets` is empty: an entity whose linked evidence was filtered
+   * out entirely abstains exactly like an entity whose evidence is all
+   * unreliable — entities that genuinely have no linked memories are
+   * unaffected.
+   */
+  linkedMemoryFilteredOut?: boolean;
   nativeChunks: Array<{
     chunkId: string;
     title: string;

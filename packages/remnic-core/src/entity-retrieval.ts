@@ -364,9 +364,12 @@ async function linkMemorySnippets(
   for (const memory of memories) {
     scanned += 1;
     await yieldEntityRecallScanEvery(scanned, abortSignal);
-    if (currentOnly && (memory.frontmatter.status ?? "active") !== "active") continue;
     const entry = entities.get(memory.frontmatter.entityRef ?? "");
     if (!entry) continue;
+    if (currentOnly && (memory.frontmatter.status ?? "active") !== "active") {
+      entry.linkedMemoryFilteredOut = true;
+      continue;
+    }
     const snippet = await readMemorySnippet(memory);
     const confidence = calibratedConfidence(memory.frontmatter);
     const confidences = (entry.memorySnippetConfidences ??= []);
@@ -393,7 +396,7 @@ async function withCurrentMemorySnippets(
 ): Promise<EntityCandidate[]> {
   const current = candidates.map((candidate) => ({
     ...candidate,
-    entry: { ...candidate.entry, memorySnippets: [], memorySnippetOrigins: undefined, memorySnippetConfidences: undefined },
+    entry: { ...candidate.entry, memorySnippets: [], memorySnippetOrigins: undefined, memorySnippetConfidences: undefined, linkedMemoryFilteredOut: undefined },
   }));
   const memories = await Promise.all(storages.map((storage) => storage.readAllMemories({ abortSignal })));
   await linkMemorySnippets(
