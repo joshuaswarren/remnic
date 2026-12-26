@@ -5,6 +5,7 @@ import { log } from "./logger.js";
 import type {
   NativeKnowledgeConfig,
   NativeKnowledgeObsidianVaultConfig,
+  NativeKnowledgeOpenClawWorkspaceConfig,
 } from "./types.js";
 
 export type NativeKnowledgeChunk = {
@@ -584,13 +585,22 @@ function matchesCompiledGlobs(notePath: string, patterns: RegExp[]): boolean {
   return patterns.some((pattern) => pattern.test(notePath));
 }
 
-async function listMarkdownFiles(rootDir: string): Promise<string[] | null> {
+async function listMarkdownFiles(rootDir: string, pruneGlobs?: RegExp[]): Promise<string[] | null> {
   const results: string[] = [];
+  const prunes = pruneGlobs ?? [];
   async function walk(currentDir: string): Promise<void> {
     const entries = await readdir(currentDir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
+        // Prune excluded trees during the walk (issue #4193): a directory
+        // that an exclude glob matches is never descended into, so a large
+        // dependency tree cannot enter the listing at all. Only anchored
+        // patterns (matching a directory segment path) prune; patterns with
+        // a basename suffix (like **/*.log) are file-level and must not
+        // hide same-named directories, so they are ignored here.
+        const relDir = toPosixRelative(rootDir, fullPath);
+        if (prunes.length > 0 && matchesCompiledGlobs(`${relDir}/`, prunes)) continue;
         await walk(fullPath);
         continue;
       }
@@ -1314,7 +1324,19 @@ export async function loadPersistedNativeKnowledgeChunks(options: {
   return dedupeNativeKnowledgeChunks(chunks);
 }
 
-export async function syncOpenClawWorkspaceArtifacts(options: {
+let openclawBackgroundSync: Promise<unknown> | null = null;
+
+/** Older than this and the next recall trigger a background refresh. */
+const OPENCLAW_REFRESH_AFTER_MS_DEFAULT = 60_000;
+
+function openclawRefreshAfterMs(adapter: NativeKnowledgeOpenClawWorkspaceConfig): number {
+  return typeof adapter.refreshAfterMs === "number" && adapter.refreshAfterMs >= 0
+    ? adapter.refreshAfterMs
+    : OPENCLAW_REFRESH_AFTER_MS_DEFAULT;
+}
+
+/** The persisted chunks only - never touches the workspace. (issue #4193) */
+async function loadOpenClawWorkspaceArtifacts(options: {
   workspaceDir: string;
   memoryDir: string;
   config: NativeKnowledgeConfig;
@@ -1330,9 +1352,73 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
   if (!adapter?.enabled) {
     return { statePath, touchedFiles: 0, deletedFiles: 0, chunkCount: 0, activeChunks: [] };
   }
+  const state = await loadOpenClawWorkspaceState(options.memoryDir, options.config);
+  return {
+    statePath,
+    touchedFiles: 0,
+    deletedFiles: 0,
+    chunkCount: Object.values(state.files)
+      .filter((file) => !file.deleted)
+      .reduce((total, file) => total + file.chunks.length, 0),
+    activeChunks: loadActiveOpenClawWorkspaceChunks({
+      state,
+      defaultNamespace: "default",
+    }),
+  };
+}
+
+/** Kick a full sync in the background; recall never awaits it. */
+function kickOpenClawBackgroundSync(options: {
+  workspaceDir: string;
+  memoryDir: string;
+  config: NativeKnowledgeConfig;
+}): void {
+  if (openclawBackgroundSync !== null) return; // one refresh in flight
+  openclawBackgroundSync = syncOpenClawWorkspaceArtifacts({
+    workspaceDir: options.workspaceDir,
+    memoryDir: options.memoryDir,
+    config: options.config,
+  })
+    .catch(() => {
+      // Background refresh is best-effort (fail-open, issue #4193): a walk
+      // that fails leaves the previously persisted state serving recall.
+    })
+    .finally(() => {
+      openclawBackgroundSync = null;
+    });
+}
+
+export async function syncOpenClawWorkspaceArtifacts(options: {
+  workspaceDir: string;
+  memoryDir: string;
+  config: NativeKnowledgeConfig;
+  /** "recall" serves from persisted state only and refreshes in the
+   * background when stale; "sync" (the default) walks now. (issue #4193) */
+  mode?: "sync" | "recall";
+}): Promise<{
+  statePath: string;
+  touchedFiles: number;
+  deletedFiles: number;
+  chunkCount: number;
+  activeChunks: NativeKnowledgeChunk[];
+}> {
+  const adapter = options.config.openclawWorkspace;
+  const statePath = resolveOpenClawWorkspaceStatePath(options.memoryDir, options.config);
+  if (!adapter?.enabled) {
+    return { statePath, touchedFiles: 0, deletedFiles: 0, chunkCount: 0, activeChunks: [] };
+  }
+
+  if (options.mode === "recall") {
+    const state = await loadOpenClawWorkspaceState(options.memoryDir, options.config);
+    const age = Date.now() - Date.parse(state.updatedAt);
+    if (Number.isNaN(age) || age >= openclawRefreshAfterMs(adapter)) {
+      kickOpenClawBackgroundSync(options);
+    }
+    return loadOpenClawWorkspaceArtifacts(options);
+  }
 
   const previousState = await loadOpenClawWorkspaceState(options.memoryDir, options.config);
-  const listedFiles = await listMarkdownFiles(options.workspaceDir);
+  const listedFiles = await listMarkdownFiles(options.workspaceDir, compileGlobs(adapter.excludeGlobs));
   if (listedFiles === null) {
     return {
       statePath,
@@ -1693,10 +1779,13 @@ export async function collectNativeKnowledgeChunks(options: {
 
   if (options.memoryDir && options.config.openclawWorkspace?.enabled) {
     throwIfNativeKnowledgeAborted(options.abortSignal);
+    // Recall never walks the workspace (issue #4193): serve the persisted
+    // state and let a stale-state background refresh catch up.
     const syncResult = await syncOpenClawWorkspaceArtifacts({
       workspaceDir: options.workspaceDir,
       memoryDir: options.memoryDir,
       config: options.config,
+      mode: "recall",
     });
     chunks.push(
       ...syncResult.activeChunks.filter((chunk) =>

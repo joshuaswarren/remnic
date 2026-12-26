@@ -319,3 +319,161 @@ test("collectNativeKnowledgeChunks keeps bootstrap files in includeFiles when th
   assert.equal(chunks.some((chunk) => chunk.sourcePath === "IDENTITY.md"), true);
   assert.equal(chunks.some((chunk) => chunk.sourceKind === "bootstrap_doc"), false);
 });
+
+test("recall mode serves persisted state without walking a large workspace (issue #4193)", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "engram-openclaw-recall-"));
+  const workspaceDir = path.join(root, "workspace");
+  const memoryDir = path.join(root, "memory");
+  await mkdir(workspaceDir, { recursive: true });
+  await mkdir(memoryDir, { recursive: true });
+  await mkdir(path.join(workspaceDir, "handoffs"), { recursive: true });
+  await mkdir(path.join(workspaceDir, "repos", "big", "node_modules", "leftpad"), { recursive: true });
+
+  await writeFile(path.join(workspaceDir, "handoffs", "warm.md"), [
+    "---",
+    "sessionKey: agent:main",
+    "---",
+    "",
+    "Warm the state before measuring recall.",
+  ].join("\n"), "utf-8");
+  // Noise a walker would pay for; excluded trees must never be listed, and
+  // non-matching .md files must not enter candidates.
+  await writeFile(path.join(workspaceDir, "repos", "big", "README.md"), "unrelated", "utf-8");
+
+  const config = baseConfig();
+  config.openclawWorkspace!.refreshAfterMs = 60_000;
+
+  const warm = await collectNativeKnowledgeChunks({
+    workspaceDir,
+    memoryDir,
+    config,
+    defaultNamespace: "default",
+  });
+  assert.ok(warm.some((chunk) => chunk.sourcePath === "handoffs/warm.md"));
+
+  // Diverge: the workspace changes under recall's feet. Recall mode must
+  // still return the persisted chunk without walking, and the new file must
+  // NOT appear until a background refresh lands.
+  await writeFile(path.join(workspaceDir, "handoffs", "fresh.md"), [
+    "---",
+    "sessionKey: agent:main",
+    "---",
+    "",
+    "Written after the warm sync.",
+  ].join("\n"), "utf-8");
+
+  const recalled = await collectNativeKnowledgeChunks({
+    workspaceDir,
+    memoryDir,
+    config,
+    defaultNamespace: "default",
+  });
+  assert.ok(recalled.some((chunk) => chunk.sourcePath === "handoffs/warm.md"));
+  assert.equal(recalled.some((chunk) => chunk.sourcePath === "handoffs/fresh.md"), false);
+
+  // The persisted state is what served the recall.
+  const statePath = resolveOpenClawWorkspaceStatePath(memoryDir, config);
+  const persisted = JSON.parse(await readFile(statePath, "utf-8")) as {
+    files: Record<string, { deleted: boolean }>;
+  };
+  assert.equal(persisted.files["handoffs/warm.md"]?.deleted, false);
+  assert.equal(persisted.files["handoffs/fresh.md"]?.deleted, undefined);
+});
+
+test("background refresh converges persisted state after a stale recall (issue #4193)", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "engram-openclaw-stale-"));
+  const workspaceDir = path.join(root, "workspace");
+  const memoryDir = path.join(root, "memory");
+  await mkdir(workspaceDir, { recursive: true });
+  await mkdir(memoryDir, { recursive: true });
+  await mkdir(path.join(workspaceDir, "handoffs"), { recursive: true });
+
+  await writeFile(path.join(workspaceDir, "handoffs", "a.md"), [
+    "---",
+    "sessionKey: agent:main",
+    "---",
+    "",
+    "First handoff.",
+  ].join("\n"), "utf-8");
+
+  const config = baseConfig();
+  config.openclawWorkspace!.refreshAfterMs = 0;
+
+  const first = await collectNativeKnowledgeChunks({
+    workspaceDir,
+    memoryDir,
+    config,
+    defaultNamespace: "default",
+  });
+  assert.ok(first.some((chunk) => chunk.sourcePath === "handoffs/a.md"));
+
+  await writeFile(path.join(workspaceDir, "handoffs", "b.md"), [
+    "---",
+    "sessionKey: agent:main",
+    "---",
+    "",
+    "Second handoff.",
+  ].join("\n"), "utf-8");
+
+  // refreshAfterMs = 0: every recall kicks a background refresh. The next
+  // recall still serves persisted state (fast), then we poll the PERSISTED
+  // FILE (not the walk) until the background sync lands. No local build -
+  // this exercises the same code CI runs.
+  const second = await collectNativeKnowledgeChunks({
+    workspaceDir,
+    memoryDir,
+    config,
+    defaultNamespace: "default",
+  });
+  assert.equal(second.some((chunk) => chunk.sourcePath === "handoffs/b.md"), false);
+
+  const statePath = resolveOpenClawWorkspaceStatePath(memoryDir, config);
+  let landed = false;
+  for (let attempt = 0; attempt < 100 && !landed; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const state = JSON.parse(await readFile(statePath, "utf-8")) as {
+      files: Record<string, { deleted: boolean }>;
+    };
+    landed = state.files["handoffs/b.md"]?.deleted === false;
+  }
+  assert.equal(landed, true, "background refresh should converge the persisted state");
+
+  const third = await collectNativeKnowledgeChunks({
+    workspaceDir,
+    memoryDir,
+    config,
+    defaultNamespace: "default",
+  });
+  assert.ok(third.some((chunk) => chunk.sourcePath === "handoffs/b.md"));
+});
+
+test("default excludes match nested dependency trees at any depth (issue #4193)", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "engram-openclaw-nested-"));
+  const workspaceDir = path.join(root, "workspace");
+  const memoryDir = path.join(root, "memory");
+  await mkdir(path.join(workspaceDir, "repos", "x", "node_modules", "a"), { recursive: true });
+  await mkdir(memoryDir, { recursive: true });
+
+  // A README inside a nested dependency tree: the old root-anchored
+  // node_modules/** default never matched repos/x/node_modules/..., so a
+  // walker had no signal that this tree is prunable. The new any-depth
+  // default excludes it, and the prune-aware walk skips the directory.
+  await writeFile(path.join(workspaceDir, "repos", "x", "node_modules", "a", "README.md"), "dep doc", "utf-8");
+  await writeFile(path.join(workspaceDir, "docs", "real.md"), [
+    "---",
+    "---",
+    "",
+    "A real workspace doc.",
+  ].join("\n"), "utf-8");
+
+  const config = baseConfig();
+  delete config.openclawWorkspace!.excludeGlobs;
+
+  const chunks = await collectNativeKnowledgeChunks({
+    workspaceDir,
+    memoryDir,
+    config,
+    defaultNamespace: "default",
+  });
+  assert.equal(chunks.some((chunk) => chunk.sourcePath.includes("node_modules")), false);
+});

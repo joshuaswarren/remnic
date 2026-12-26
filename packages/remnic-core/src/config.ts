@@ -1373,11 +1373,11 @@ export function parseConfig(
                   .filter(Boolean)
                 : [],
               excludeGlobs: [
-                ".git/**",
-                "node_modules/**",
-                "dist/**",
-                "build/**",
-                "coverage/**",
+                "**/.git/**",
+                "**/node_modules/**",
+                "**/dist/**",
+                "**/build/**",
+                "**/coverage/**",
                 "**/*.log",
                 "**/.env*",
                 "**/*.pem",
@@ -1395,6 +1395,10 @@ export function parseConfig(
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : [],
+              refreshAfterMs: typeof (rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).refreshAfterMs === "number"
+                && ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).refreshAfterMs as number) >= 0
+                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).refreshAfterMs as number)
+                : undefined,
             }
             : undefined,
         obsidianVaults: Array.isArray(rawNativeKnowledge.obsidianVaults)

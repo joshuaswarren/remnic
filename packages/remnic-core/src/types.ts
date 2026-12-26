@@ -265,6 +265,11 @@ export interface NativeKnowledgeOpenClawWorkspaceConfig {
   workspaceDocGlobs: string[];
   excludeGlobs: string[];
   sharedSafeGlobs: string[];
+  /** Minimum age of the persisted sync state before a recall triggers a
+   * background workspace refresh. Default 60000 (60 s). A value of 0 makes
+   * every recall kick a background refresh; recall still never walks
+   * synchronously (issue #4193). */
+  refreshAfterMs?: number;
 }
 
 /**
