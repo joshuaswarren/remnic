@@ -17,17 +17,15 @@ test("a rejection waits for in-flight siblings before propagating", async () => 
   let settled = 0;
   const items = Array.from({ length: 6 }, (_, i) => i);
   const started = Date.now();
-  const failure = await mapInBatches(items, async (n) => {
-    if (n === 0) throw new Error("boom");
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    settled += 1;
-    return n;
-  }).then(
-    () => null,
-    (error: unknown) => error,
+  await assert.rejects(
+    mapInBatches(items, async (n) => {
+      if (n === 0) throw new Error("boom");
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      settled += 1;
+      return n;
+    }),
+    { message: "boom" },
   );
-  if (!(failure instanceof Error)) assert.fail("expected an Error rejection");
-  assert.equal(failure.message, "boom");
   // All five sibling callbacks in the first batch settled before the error
   // reached the caller — no write can land after the rejection is observed.
   assert.equal(settled, 5);
