@@ -31,12 +31,13 @@ test("privateStatus is stored in B_t but NEVER emitted to <context_for_action>",
     summary: "INTERNAL_SECRET_PROGRESS_NOTE: suspecting SQLite WAL lock contention",
     activeRisks: ["PRIVATE_RISK_TOKEN_99"],
   });
+  const quote = "    Always open SQLite archive connections with a busy timeout.\r\n";
   sidecar.upsertEntry({
     id: "k-wal",
     kind: "knowledge",
     namespace: "remnic",
     docId: "fact-wal-1",
-    quote: "Always open SQLite archive connections with busy_timeout >= 5000ms.",
+    quote,
     summary: "SQLite archive connections require busy_timeout >= 5000ms",
     confidence: 0.95,
     updatedAt: "2026-12-20T00:00:00.000Z",
@@ -46,6 +47,7 @@ test("privateStatus is stored in B_t but NEVER emitted to <context_for_action>",
   const snap = sidecar.getBankSnapshot();
   assert.equal(snap.privateStatus?.summary.includes("INTERNAL_SECRET_PROGRESS_NOTE"), true);
   assert.equal(snap.knowledge.length, 1);
+  assert.equal(snap.knowledge[0]?.quote, quote);
 
   const result = sidecar.evaluateIntervention({
     contextText: "debugging sqlite wal busy_timeout archive lock",
@@ -54,7 +56,8 @@ test("privateStatus is stored in B_t but NEVER emitted to <context_for_action>",
   assert.equal(result.intervened, true);
   assert.equal(result.promptBlock.includes("<context_for_action"), true);
   assert.equal(result.promptBlock.includes("fact-wal-1"), true);
-  assert.equal(result.promptBlock.includes("Always open SQLite archive connections"), true);
+  assert.equal(result.items[0]?.quote, quote);
+  assert.equal(result.promptBlock.includes(`evidence: "${quote}"`), true);
   assert.equal(result.promptBlock.includes("INTERNAL_SECRET_PROGRESS_NOTE"), false);
   assert.equal(result.promptBlock.includes("PRIVATE_RISK_TOKEN_99"), false);
 });
@@ -286,6 +289,7 @@ test("4-way agent verdict feedback updates stats, suppresses dismissed/outdated 
   assert.equal(v2.rewriteSignal?.docId, "doc-2");
   assert.equal(v2.rewriteSignal?.reason, "Proxy port moved to 4399 on 2026-12-22");
   assert.equal(sidecar.getPendingRewriteSignals().length, 1);
+  assert.equal(sidecar.getBankSnapshot().knowledge.some((entry) => entry.id === t2.entryId), false);
 
   // Re-upserting the same outdated docId still stays suppressed in this session.
   sidecar.upsertEntry({
@@ -394,6 +398,43 @@ test("delayed outdated verdict does not delete or suppress a replacement documen
   });
   assert.equal(second.intervened, true);
   assert.equal(second.items[0]?.docId, "doc-new");
+});
+
+test("a delayed outdated verdict preserves a replacement in another namespace or project", () => {
+  const original = {
+    id: "slot-route",
+    kind: "knowledge" as const,
+    namespace: "team-alpha",
+    projectTag: "project-one",
+    docId: "doc-route",
+    quote: "Route builds to the spare runner.",
+    summary: "Spare runner routing",
+    confidence: 0.9,
+    updatedAt: "2026-12-25T00:00:00.000Z",
+  };
+  for (const scope of [
+    { namespace: "team-beta", projectTag: "project-one" },
+    { namespace: "team-alpha", projectTag: "project-two" },
+  ]) {
+    const sidecar = new ProactiveMemorySidecar({
+      namespace: original.namespace,
+      projectTag: original.projectTag,
+      now: fixedClock(),
+    });
+    sidecar.upsertEntry(original);
+    const [emitted] = sidecar.evaluateIntervention({
+      contextText: "runner routing",
+      scoreOverrides: new Map([[original.id, 0.95]]),
+    }).items;
+    assert.ok(emitted);
+
+    const replacement = { ...original, ...scope };
+    sidecar.upsertEntry(replacement);
+    sidecar.recordVerdict({ thoughtId: emitted.thoughtId, verdict: "outdated" });
+
+    assert.deepEqual(sidecar.getBankSnapshot().knowledge, [replacement]);
+    assert.equal(sidecar.getPendingRewriteSignals()[0]?.namespace, original.namespace);
+  }
 });
 
 test("changing a returned trajectory cannot change the next intervention", () => {
@@ -521,6 +562,17 @@ test("intra-check duplicate signatures are deduplicated before applying maxInter
     updatedAt: "2026-12-25T00:00:00.000Z",
   });
 
+  sidecar.upsertEntry({
+    id: "distinct-d",
+    kind: "knowledge",
+    namespace: "remnic",
+    docId: "doc-overflow",
+    quote: "Alternate build route.",
+    summary: "Alternate route",
+    confidence: 0.8,
+    updatedAt: "2026-12-25T00:00:00.000Z",
+  });
+
   // Mutating the snapshot must not corrupt stored bank entries.
   const snap = sidecar.getBankSnapshot();
   const firstEntry = snap.knowledge[0];
@@ -533,6 +585,7 @@ test("intra-check duplicate signatures are deduplicated before applying maxInter
       ["dup-a", 0.95],
       ["dup-b", 0.9],
       ["distinct-c", 0.85],
+      ["distinct-d", 0.8],
     ]),
   });
   assert.equal(result.intervened, true);
@@ -541,4 +594,7 @@ test("intra-check duplicate signatures are deduplicated before applying maxInter
   assert.equal(result.items[0]?.quote, "Same verified constraint.");
   assert.equal(result.items[1]?.entryId, "distinct-c");
   assert.equal(result.suppressionBreakdown.duplicate_repeat, 1);
+  assert.equal(result.suppressedCount, 1);
+  assert.equal(result.limitExcludedCount, 1);
+  assert.equal(sidecar.getSuppressionStats().suppressionRate, 0);
 });

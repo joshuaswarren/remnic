@@ -134,6 +134,8 @@ export interface ProactiveInterventionResult {
   suppressionReason?: SuppressionReason;
   suppressedCount: number;
   suppressionBreakdown: SuppressionCounts;
+  /** Eligible, deduplicated entries not sent because the item limit was reached. */
+  limitExcludedCount: number;
 }
 
 export interface VerdictFeedbackMapping {
@@ -449,6 +451,7 @@ interface EmittedThoughtRef {
   docId: string;
   kind: SidecarEntryKind;
   namespace: string;
+  projectTag: string | undefined;
 }
 
 /**
@@ -539,7 +542,7 @@ export class ProactiveMemorySidecar {
     const id = assertNonEmptyText(entry.id, "entry.id");
     const namespace = assertNonEmptyText(entry.namespace, "entry.namespace");
     const docId = assertNonEmptyText(entry.docId, "entry.docId");
-    const quote = assertNonEmptyText(entry.quote, "entry.quote");
+    assertNonEmptyText(entry.quote, "entry.quote");
     const summary = assertNonEmptyText(entry.summary, "entry.summary");
     const confidence = assertUnitInterval(entry.confidence, "entry.confidence");
     const stored: SidecarBankEntry = {
@@ -547,7 +550,7 @@ export class ProactiveMemorySidecar {
       kind: entry.kind,
       namespace,
       docId,
-      quote,
+      quote: entry.quote,
       summary,
       confidence,
       updatedAt: entry.updatedAt || this.now().toISOString(),
@@ -738,6 +741,7 @@ export class ProactiveMemorySidecar {
     }
 
     const selected = deduped.slice(0, this.maxInterventionItems);
+    const limitExcludedCount = deduped.length - selected.length;
     const suppressedCount =
       breakdown.no_candidates +
       breakdown.below_threshold +
@@ -760,6 +764,7 @@ export class ProactiveMemorySidecar {
         suppressionReason: reason,
         suppressedCount,
         suppressionBreakdown: breakdown,
+        limitExcludedCount,
       };
     }
 
@@ -773,6 +778,7 @@ export class ProactiveMemorySidecar {
         docId: chosen.entry.docId,
         kind: chosen.entry.kind,
         namespace: chosen.entry.namespace,
+        projectTag: chosen.entry.projectTag,
       });
       items.push({
         thoughtId,
@@ -796,6 +802,7 @@ export class ProactiveMemorySidecar {
       items,
       suppressedCount,
       suppressionBreakdown: breakdown,
+      limitExcludedCount,
     };
   }
 
@@ -848,7 +855,12 @@ export class ProactiveMemorySidecar {
       this.outdatedDocIds.add(ref.docId);
       const bucket = ref.kind === "knowledge" ? this.knowledge : this.procedural;
       const current = bucket.get(ref.entryId);
-      if (current && current.docId === ref.docId) {
+      if (
+        current &&
+        current.docId === ref.docId &&
+        current.namespace === ref.namespace &&
+        current.projectTag === ref.projectTag
+      ) {
         bucket.delete(ref.entryId);
       }
       rewriteSignal = {
