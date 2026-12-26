@@ -1464,5 +1464,7 @@ export type { ActiveContextAdapter, ActiveContextMessage, ActiveContextPlan, Mem
 
 // RustScrapling (`rscr ledger`) SHA-256 web-provenance ingestion bridge
 export * from "./rustscrapling-ledger.js";
+// WB #393 mid-turn proactive memory sidecar + 4-way agent feedback verdict
+export * from "./proactive-memory-sidecar.js";
 export { createBufferSessionStore, registerBufferSessionStoreMode, resolveBufferSessionStoreMode } from "./storage/buffer-session-store.js";
 export type { BufferSessionStore, BufferSessionStoreHost, BufferSessionStoreMode } from "./storage/buffer-session-store.js";
