@@ -24,6 +24,7 @@ const MAX_ARCHIVE_PATH_INDEXES = 32;
 const MAX_ARCHIVE_PATH_INDEX_BUILDS = 32;
 const MAX_ARCHIVE_PATH_INDEX_GENERATION_RETRIES = 1;
 const MAX_ARCHIVE_INDEX_ENTRIES = 100_000;
+const ARCHIVE_REALPATH_BATCH_SIZE = 32;
 
 function isArchiveScanAbsenceError(error: unknown): boolean {
   return isErrnoCode(error, "ENOENT") || isErrnoCode(error, "ENOTDIR");
@@ -223,7 +224,30 @@ export class GraphPathStateLoader {
       return { version, pathsByBasename };
     }
     const pending = [canonicalArchiveRoot];
-    let indexedPathCount = 0;
+    const batch: string[] = [];
+    const indexBatch = async (): Promise<void> => {
+      const canonicalPaths = await Promise.all(batch.map(async (entryPath) => {
+        try {
+          return await this.archiveRealpath(entryPath);
+        } catch (error) {
+          if (isArchiveScanAbsenceError(error)) return null;
+          throw error;
+        }
+      }));
+      for (const [index, entryPath] of batch.entries()) {
+        const canonical = canonicalPaths[index];
+        if (!canonical) continue;
+        const relative = path.relative(storageRoot, canonical);
+        if (relative.length > 0 && (relative.startsWith("..") || path.isAbsolute(relative))) {
+          continue;
+        }
+        const basename = path.basename(entryPath);
+        const paths = pathsByBasename.get(basename);
+        if (paths) paths.push(canonical);
+        else pathsByBasename.set(basename, [canonical]);
+      }
+      batch.length = 0;
+    };
     let visitedEntryCount = 1;
     while (pending.length > 0) {
       const current = pending.pop();
@@ -276,28 +300,10 @@ export class GraphPathStateLoader {
             continue;
           }
           if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
-          if (indexedPathCount >= MAX_ARCHIVE_INDEX_ENTRIES) {
-            return { version, unavailable: "oversized" };
-          }
-          let canonical: string;
-          try {
-            canonical = await this.archiveRealpath(entryPath);
-          } catch (error) {
-            if (isArchiveScanAbsenceError(error)) continue;
-            return null;
-          }
-          const relative = path.relative(storageRoot, canonical);
-          if (
-            relative.length > 0 &&
-            (relative.startsWith("..") || path.isAbsolute(relative))
-          ) {
-            continue;
-          }
-          const paths = pathsByBasename.get(entry.name);
-          if (paths) paths.push(canonical);
-          else pathsByBasename.set(entry.name, [canonical]);
-          indexedPathCount += 1;
+          batch.push(entryPath);
+          if (batch.length === ARCHIVE_REALPATH_BATCH_SIZE) await indexBatch();
         }
+        if (batch.length > 0) await indexBatch();
       } catch {
         return null;
       }

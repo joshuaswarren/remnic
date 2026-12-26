@@ -529,11 +529,15 @@ test("real coordinator demotes a path through an archived intermediate", async (
     );
     assert.ok(intermediate);
     const intermediateId = intermediate.frontmatter.id;
-    assert.ok(await fixture.storage.archiveMemory(intermediate));
+    const archivedPath = await fixture.storage.archiveMemory(intermediate);
+    assert.ok(archivedPath);
     const archived = await fixture.storage.readArchivedMemories();
     const archivedIntermediate = archived.find((memory) => memory.frontmatter.id === intermediateId);
     assert.ok(archivedIntermediate);
     assert.equal(path.basename(archivedIntermediate.path, ".md"), intermediateId);
+    await Promise.all(Array.from({ length: 70 }, (_, i) =>
+      writeFile(path.join(path.dirname(archivedPath), `unrelated-${i}.md`), "unrelated"),
+    ));
     const config = makeConfig();
     const coordinator = makeCoordinator(config, new Map([[fixture.name, fixture]]));
     const result = await expand(coordinator, [seedResult(fixture)], [fixture.name]);
