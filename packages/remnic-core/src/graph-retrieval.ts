@@ -391,7 +391,9 @@ export function queryGraph(
 
   const { outgoing, outSum } = buildAdjacency(graph);
 
-  // Initialize rank vector = seed.
+  // Initialize rank vector = seed. Dense on purpose: inserting in
+  // `graph.nodes` order keeps the first iteration's dangling-mass sum
+  // bit-identical to the pre-change implementation.
   let rank = new Map<string, number>();
   for (const id of graph.nodes.keys()) rank.set(id, seed.get(id) ?? 0);
   // If the seed vector is empty (e.g. graph has no nodes matching seeds
@@ -405,8 +407,11 @@ export function queryGraph(
 
   let converged = false;
   let iter = 0;
+  // `next` is double-buffered: each iteration clears the previous rank map
+  // (swapped in below) instead of allocating a fresh Map per round.
+  let next = new Map<string, number>();
   for (; iter < maxIter; iter++) {
-    const next = new Map<string, number>();
+    next.clear();
 
     // Sum of rank on dangling nodes (no outgoing edges) — redistribute
     // proportional to the seed vector to conserve probability mass.
@@ -439,7 +444,9 @@ export function queryGraph(
       delta += Math.abs((next.get(id) ?? 0) - (rank.get(id) ?? 0));
     }
 
+    const swapped = rank;
     rank = next;
+    next = swapped;
     if (delta < tolerance) {
       converged = true;
       iter += 1; // record that this iteration completed
@@ -666,7 +673,13 @@ export function extractGraphEdges(
   // mention would be silently dropped (and vice versa), producing
   // order-dependent output.
   const entityClaimed = new Set<string>();
-  for (const memory of memories) {
+  // Citation scan results per input position — collected here so the second
+  // pass below can replay them instead of re-running CITATION_REGEX over
+  // every memory's content. Parallel to `memories` (indexed by position, not
+  // by memory id) so two records sharing an id keep their own citations.
+  const citationAgentIds: (string[] | null)[] = new Array(memories.length).fill(null);
+  for (let i = 0; i < memories.length; i++) {
+    const memory = memories[i];
     if (!memory?.id) continue;
     // Do not mark the memory's own id as entity-claimed just because it
     // carries an entityRef — the memory node takes precedence over its
@@ -685,14 +698,17 @@ export function extractGraphEdges(
     if (typeof memory.content === "string" && memory.content.length > 0) {
       CITATION_REGEX.lastIndex = 0;
       let match: RegExpExecArray | null;
+      let agentIds: string[] | undefined;
       while ((match = CITATION_REGEX.exec(memory.content)) !== null) {
         const body = match[1];
         if (!body) continue;
         const agent = parseCitationFields(body).agent;
         if (!agent) continue;
         const agentId = `agent:${agent}`;
+        (agentIds ??= []).push(agentId);
         if (agentId !== memory.id) entityClaimed.add(agentId);
       }
+      if (agentIds) citationAgentIds[i] = agentIds;
     }
   }
   // Ids claimed by both roles (memory + entity) stay memory — an
@@ -705,7 +721,8 @@ export function extractGraphEdges(
   }
 
   // Second pass — walk each memory's relationship fields.
-  for (const memory of memories) {
+  for (let i = 0; i < memories.length; i++) {
+    const memory = memories[i];
     if (!memory?.id) continue;
     const from = memory.id;
 
@@ -782,18 +799,12 @@ export function extractGraphEdges(
     }
 
     // Inline [Source: agent=..., ...] citations → authored-by edge.
-    // Same type-collision guard as the entity block above.
-    if (typeof memory.content === "string" && memory.content.length > 0) {
-      // Reset the regex's lastIndex on each memory since it is a global regex.
-      CITATION_REGEX.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = CITATION_REGEX.exec(memory.content)) !== null) {
-        const body = match[1];
-        if (!body) continue;
-        const fields = parseCitationFields(body);
-        const agent = fields.agent;
-        if (!agent) continue;
-        const agentId = `agent:${agent}`;
+    // Same type-collision guard as the entity block above. The pre-scan
+    // already collected this memory's agent ids in match order — replaying
+    // them skips a second CITATION_REGEX pass over the content.
+    const agentIds = citationAgentIds[i];
+    if (agentIds) {
+      for (const agentId of agentIds) {
         const existing = nodes.get(agentId);
         if (existing !== undefined && existing.type !== "entity") continue;
         if (!existing) addNode(agentId, "entity");
