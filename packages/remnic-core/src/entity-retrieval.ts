@@ -9,13 +9,8 @@ import { compareEntityTimestamps, normalizeEntityName, type StorageManager } fro
 import { normalizeEntityText, resolveRequestedEntitySectionKeys } from "./entity-schema.js";
 import type { EntityStructuredSection, MemoryFile, PluginConfig, TranscriptEntry } from "./types.js";
 import { truncateGraphemeSafe } from "./whitespace.js";
-import {
-  prepareAlias,
-  prepareAliasQuery,
-  scorePreparedAliasMatch,
-  tokenize,
-  type PreparedAlias,
-} from "./entity-alias-score.js";
+import { prepareAliasQuery, scorePreparedAliasMatch, tokenize } from "./entity-alias-score.js";
+import { preparedAliasesFor } from "./entity-prepared-aliases.js";
 import {
   detectEntityQueryMode,
   isStructuralEntityFollowUpQuery,
@@ -581,40 +576,6 @@ async function buildEntityMentionIndex(
   }
   if (pendingSnippetReconcile) index.pendingSnippetReconcile = true;
   return index;
-}
-
-/**
- * Per-index normalized-alias table. Entity indexes are immutable for a
- * recall, yet every resolver loop re-ran `normalizeEntityText` + `tokenize`
- * on every alias for every query/recent-turn — O(entities × aliases ×
- * turns) of identical string work. Keyed on the index object itself, so a
- * rebuilt index re-prepares automatically and nothing can go stale.
- */
-interface PreparedEntityAliases {
-  /** index.entities order preserved. */
-  entries: Array<{ entry: EntityMentionIndexEntry; aliases: PreparedAlias[] }>;
-  /** normalized alias -> canonical ids carrying it (the resolver's map). */
-  canonicalIdsByAlias: Map<string, Set<string>>;
-}
-
-const preparedAliasesByIndex = new WeakMap<EntityMentionIndex, PreparedEntityAliases>();
-
-function preparedAliasesFor(index: EntityMentionIndex): PreparedEntityAliases {
-  const cached = preparedAliasesByIndex.get(index);
-  if (cached) return cached;
-  const prepared: PreparedEntityAliases = { entries: [], canonicalIdsByAlias: new Map() };
-  for (const entry of index.entities) {
-    const aliases = uniqueStrings([entry.name, ...entry.aliases]).map(prepareAlias);
-    prepared.entries.push({ entry, aliases });
-    for (const { normalized } of aliases) {
-      if (!normalized) continue;
-      const canonicalIds = prepared.canonicalIdsByAlias.get(normalized) ?? new Set<string>();
-      canonicalIds.add(entry.canonicalId);
-      prepared.canonicalIdsByAlias.set(normalized, canonicalIds);
-    }
-  }
-  preparedAliasesByIndex.set(index, prepared);
-  return prepared;
 }
 
 function resolveExplicitCandidates(
