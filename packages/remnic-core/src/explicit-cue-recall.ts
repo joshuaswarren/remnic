@@ -8,9 +8,9 @@ import {
 } from "./lcm-fallback-read.js";
 import { unifiedDedupeAndRank } from "./recall-pipeline-stages.js";
 import {
-  metNamePattern,
-  referenceLabelPattern,
-  TRAJECTORY_LABEL_PATTERNS,
+  hasReferenceLabelPrefix,
+  matchesAnyMetName,
+  parseTrajectoryLabelPrefix,
 } from "./explicit-cue-patterns.js";
 import {
   lcmArchiveRowId,
@@ -1058,7 +1058,7 @@ function contentHasReferenceLabel(
   referenceNumber: number,
 ): boolean {
   const label = labelKind === "action" ? "Action" : "Observation";
-  return referenceLabelPattern(label, referenceNumber).test(content);
+  return hasReferenceLabelPrefix(content, label, referenceNumber);
 }
 
 function isReferenceLabelRole(
@@ -1328,16 +1328,7 @@ function parseTrajectoryLabel(
   content: string,
   label: "Action" | "Observation",
 ): { step: number; value: string } | undefined {
-  const match = TRAJECTORY_LABEL_PATTERNS[label].exec(content);
-  if (!match) {
-    return undefined;
-  }
-  const step = parseNonNegativeIntegerToken(match[1] ?? "");
-  if (step === undefined) {
-    return undefined;
-  }
-  const value = content.slice(match[0].length).trim();
-  return { step, value };
+  return parseTrajectoryLabelPrefix(content, label);
 }
 
 function getOrCreateTrajectoryStep(
@@ -4912,9 +4903,10 @@ function scoreMeetingFactResult(
 
 function isNamedMeetingFactEvidence(content: string, query: string): boolean {
   const normalizedContent = content.toLowerCase();
-  return extractMeetingFactNames(query).some((name) =>
-    metNamePattern(name.toLowerCase()).test(normalizedContent),
-  );
+  if (!normalizedContent.includes("met")) {
+    return false;
+  }
+  return matchesAnyMetName(normalizedContent, extractMeetingFactNames(query));
 }
 
 function extractMeetingFactNames(query: string): string[] {

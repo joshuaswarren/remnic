@@ -1,48 +1,121 @@
-// Bounded regex caches and hoisted patterns for the explicit-cue recall scan.
+// Linear prefix parsers and bounded regex cache for the explicit-cue recall scan.
 // Extracted from explicit-cue-recall.ts to keep that module under the
-// structural ratchet ceiling; matching logic is unchanged.
+// structural ratchet ceiling while preserving exact pre-change semantics.
+
+export interface ParsedTrajectoryLabel {
+  step: number;
+  value: string;
+}
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// The pattern depends on the reference number, so it can't be a literal —
-// but reference numbers repeat across a scan, so a small bounded cache
-// keeps the per-message compile count near zero.
-const REFERENCE_LABEL_PATTERN_CACHE = new Map<string, RegExp>();
-const REFERENCE_LABEL_PATTERN_CACHE_MAX = 512;
-
-export function referenceLabelPattern(
-  label: "Action" | "Observation",
-  referenceNumber: number,
-): RegExp {
-  const key = `${label}:${referenceNumber}`;
-  const cached = REFERENCE_LABEL_PATTERN_CACHE.get(key);
-  if (cached) return cached;
-  const escapedNumber = String(referenceNumber).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(
-    `^\\s*\\[\\s*${label}\\s+${escapedNumber}\\s*\\]\\s*(?::\\s*)?`,
-    "i",
+// Matches the ECMAScript RegExp `\s` character class (WhiteSpace + LineTerminator).
+function isJsWhitespace(code: number): boolean {
+  if (code === 0x20 || (code >= 0x09 && code <= 0x0d)) return true;
+  if (code < 0xa0) return false;
+  return (
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
   );
-  if (REFERENCE_LABEL_PATTERN_CACHE.size >= REFERENCE_LABEL_PATTERN_CACHE_MAX) {
-    REFERENCE_LABEL_PATTERN_CACHE.clear();
-  }
-  REFERENCE_LABEL_PATTERN_CACHE.set(key, pattern);
-  return pattern;
 }
 
-// Hoisted out of parseLabeledTrajectory's per-message loop — compiling the
-// same two patterns per transcript line was the dominant cost of the scan.
-// Header-only match; the caller slices the body off match[0]. Keeping the
-// body out of the pattern avoids the unbounded ([\s\S]*)$ tail and the
-// whitespace chains that the regex-safety gate rejects (issue #2439).
-export const TRAJECTORY_LABEL_PATTERNS = {
-  Action: /^\s{0,64}\[\s{0,8}Action\s+(\d+)\s{0,8}\]\s{0,8}(?::\s{0,8})?/i,
-  Observation: /^\s{0,64}\[\s{0,8}Observation\s+(\d+)\s{0,8}\]\s{0,8}(?::\s{0,8})?/i,
-} as const;
+function skipJsWhitespace(content: string, start: number): number {
+  const len = content.length;
+  let i = start;
+  while (i < len && isJsWhitespace(content.charCodeAt(i))) {
+    i += 1;
+  }
+  return i;
+}
 
-// Same shape as referenceLabelPattern: one pattern per extracted name,
-// reused across every result checked on the scan.
+// Matches `^\s*\[\s*${label}\s+` case-insensitively (ASCII /i semantics) and
+// returns the index of the token following `\s+`, or -1 on mismatch.
+function matchLabelPrefixStart(content: string, label: "Action" | "Observation"): number {
+  const len = content.length;
+  let i = skipJsWhitespace(content, 0);
+  if (i >= len || content.charCodeAt(i) !== 0x5b) return -1;
+  i = skipJsWhitespace(content, i + 1);
+  const lower = label === "Action" ? "action" : "observation";
+  const labelLen = lower.length;
+  if (i + labelLen >= len) return -1;
+  for (let k = 0; k < labelLen; k += 1) {
+    if ((content.charCodeAt(i + k) | 0x20) !== lower.charCodeAt(k)) {
+      return -1;
+    }
+  }
+  const afterLabel = i + labelLen;
+  const tokenStart = skipJsWhitespace(content, afterLabel);
+  return tokenStart > afterLabel ? tokenStart : -1;
+}
+
+// Linear prefix parser equivalent to:
+//   /^\s*\[\s*(Action|Observation)\s+(\d+)\s*\]\s*(?::\s*)?([\s\S]*)$/i
+// followed by parseNonNegativeIntegerToken(step) and value.trim().
+// Preserves unrestricted whitespace in every slot without polynomial-ReDoS risk.
+export function parseTrajectoryLabelPrefix(
+  content: string,
+  label: "Action" | "Observation"
+): ParsedTrajectoryLabel | undefined {
+  const numStart = matchLabelPrefixStart(content, label);
+  if (numStart < 0) return undefined;
+  const len = content.length;
+  let i = numStart;
+  let step = 0;
+  while (i < len) {
+    const code = content.charCodeAt(i);
+    if (code < 0x30 || code > 0x39) break;
+    step = step * 10 + (code - 0x30);
+    i += 1;
+  }
+  if (i === numStart) return undefined;
+  i = skipJsWhitespace(content, i);
+  if (i >= len || content.charCodeAt(i) !== 0x5d) return undefined;
+  let bodyStart = skipJsWhitespace(content, i + 1);
+  if (bodyStart < len && content.charCodeAt(bodyStart) === 0x3a) {
+    bodyStart += 1;
+  }
+  const value = content.slice(bodyStart).trim();
+  return { step, value };
+}
+
+// Linear prefix check equivalent to:
+//   new RegExp(`^\\s*\\[\\s*${label}\\s+${escapeRegExp(String(referenceNumber))}\\s*\\]\\s*(?::\\s*)?`, "i").test(content)
+export function hasReferenceLabelPrefix(
+  content: string,
+  label: "Action" | "Observation",
+  referenceNumber: number
+): boolean {
+  const numStart = matchLabelPrefixStart(content, label);
+  if (numStart < 0) return false;
+  const expected = String(referenceNumber);
+  const numEnd = numStart + expected.length;
+  const len = content.length;
+  if (numEnd >= len) return false;
+  for (let k = 0; k < expected.length; k += 1) {
+    const actual = content.charCodeAt(numStart + k);
+    const want = expected.charCodeAt(k);
+    if (actual !== want) {
+      const wantLower = want | 0x20;
+      if (wantLower < 0x61 || wantLower > 0x7a || (actual | 0x20) !== wantLower) {
+        return false;
+      }
+    }
+  }
+  const closeBracket = skipJsWhitespace(content, numEnd);
+  return closeBracket < len && content.charCodeAt(closeBracket) === 0x5d;
+}
+
+// One compiled pattern per extracted name, reused across every result checked
+// on the scan.
 const MET_NAME_PATTERN_CACHE = new Map<string, RegExp>();
 const MET_NAME_PATTERN_CACHE_MAX = 512;
 
@@ -55,4 +128,9 @@ export function metNamePattern(name: string): RegExp {
   }
   MET_NAME_PATTERN_CACHE.set(name, pattern);
   return pattern;
+}
+
+export function matchesAnyMetName(normalizedContent: string, names: readonly string[]): boolean {
+  if (!normalizedContent.includes("met")) return false;
+  return names.some((name) => metNamePattern(name.toLowerCase()).test(normalizedContent));
 }
