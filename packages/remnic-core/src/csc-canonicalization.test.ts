@@ -144,10 +144,46 @@ test("distinct slot values in one cluster keep distinct canonical keys", () => {
   const [a, d, aa] = result.facts;
   assert.equal(a!.object, "austin");
   assert.equal(d!.object, "dallas", "a distinct value must never collapse onto the elected form");
-  assert.equal(aa!.object, "austin", "an abbreviation form still aliases onto the elected form");
+  // "aus" is a 3-letter prefix — below the truncation floor, it stays its own value.
+  assert.equal(aa!.object, "aus");
   assert.notEqual(a!.canonicalKey, d!.canonicalKey);
-  assert.equal(a!.canonicalKey, aa!.canonicalKey);
-  assert.deepEqual(result.clusters[0]!.anchors.objects, ["austin", "dallas"]);
+  assert.notEqual(a!.canonicalKey, aa!.canonicalKey);
+  assert.deepEqual(result.clusters[0]!.anchors.objects, ["austin", "dallas", "aus"]);
+});
+
+test("lookalike values never merge: negations, numerics, currency, versions, names", () => {
+  const cases: Array<["subject" | "predicate" | "object", string, string]> = [
+    ["predicate", "is", "is not"], // a negation is the opposite claim
+    ["predicate", "can", "cannot"],
+    ["predicate", "does", "does not"],
+    ["object", "$10", "$100"],
+    ["object", "1.5", "1.55"],
+    ["object", "v1", "v10"],
+    ["object", "10", "100"],
+    ["object", "2026", "2026-12-25"],
+    ["subject", "dan", "dana"],
+    ["subject", "ann", "anna"],
+    ["subject", "john", "johnson"],
+    ["object", "austin", "austin powers"], // an extra token is a qualifier, not an alias
+  ];
+  for (const [field, a, b] of cases) {
+    const fa = fact("a", { subject: "alice", predicate: "rel", object: "x" });
+    const fb = fact("b", { subject: "alice", predicate: "rel", object: "x" });
+    fa[field] = a;
+    fb[field] = b;
+    const result = canonicalizeFactsCsc([fa, fb], [vec(0), vec(0.5)], {
+      neighborCount: 1,
+      similarityThreshold: 0.9,
+    });
+    assert.equal(result.clusters.length, 1, `${a}/${b} must co-cluster for the test to mean anything`);
+    assert.equal(result.facts[0]![field], a, `${a} kept its own ${field}`);
+    assert.equal(result.facts[1]![field], b, `${b} kept its own ${field}`);
+    assert.notEqual(
+      result.facts[0]!.canonicalKey,
+      result.facts[1]!.canonicalKey,
+      `${a} and ${b} share a canonical key`,
+    );
+  }
 });
 
 test("numeric prefixes never merge: '10' and '100' keep distinct keys", () => {

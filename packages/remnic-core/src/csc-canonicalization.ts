@@ -22,13 +22,14 @@
  *   4. Each cluster maintains a canonicalization history
  *      Λ = (S, P, O): per field, distinct normalized forms elect
  *      canonical strings in first-seen order, and a member's field
- *      rewrites to an elected form only when it is an unambiguous
- *      abbreviation of that single form ("josh warren" ~ "joshua
- *      warren") — a form abbreviating two distinct values merges
- *      nothing ("aus" before "austin" and "australia"), and pure
- *      numbers never abbreviate ("10" vs "100"). Distinct slot values
- *      always keep distinct keys. A field a member lacks stays
- *      empty — a partial claim is not the same statement.
+ *      rewrites to an elected form only as an unambiguous truncation
+ *      of it — equal token counts, and each divergent token a 4+ letter
+ *      prefix with a tail of at most two letters ("josh warren" ~
+ *      "joshua warren", "live in" ~ "lives in"). Numbers, versions,
+ *      currencies, short prefixes ("dan"/"dana"), long tails
+ *      ("john"/"johnson"), extra tokens ("is"/"is not"), and negations
+ *      never merge. A field a member lacks stays empty — a partial
+ *      claim is not the same statement.
  *   5. Clusters smaller than `minClusterSize` canonicalize history-free
  *      (each fact keeps its own normalized forms — matching T-MEM's
  *      small-cluster path that skips history-conditioned rewriting).
@@ -227,36 +228,53 @@ export function computeCscMutualKnnEdges(
   return edges;
 }
 
-/** A pure number is a value, not an abbreviation: "10" never stands for "100". */
-const CSC_NUMERIC_TOKEN = /^\d+$/;
+/** A truncatable token is 4+ plain letters — "josh", "live". Not "dan", "aus", "v1", "$10". */
+const CSC_TRUNCATABLE_TOKEN = /^[a-z]{4,}$/;
+/** A divergent token's target must be letters-only — any digit makes it a value, not a word. */
+const CSC_ALPHA_TOKEN = /^[a-z]+$/;
+/** Negation tokens: "is" / "is not" and "can" / "cannot" are opposite claims, never aliases. */
+const CSC_NEGATION_TOKENS = new Set([
+  "not", "no", "never", "none", "nobody", "nothing", "nowhere", "neither", "nor", "without",
+  "cannot", "cant", "can't", "wont", "won't", "dont", "don't", "doesnt", "doesn't",
+  "didnt", "didn't", "isnt", "isn't", "wasnt", "wasn't", "werent", "weren't",
+  "hasnt", "hasn't", "havent", "haven't", "hadnt", "hadn't",
+  "wouldnt", "wouldn't", "shouldnt", "shouldn't", "couldnt", "couldn't", "mustnt", "mustn't",
+]);
 
 /**
- * `shorter` abbreviates `longer` when every token of `shorter` is a
- * character prefix of the same-position token of `longer` ("josh warren"
- * ~ "joshua warren", "live in" ~ "lives in", "nyc" ~ "nyc office").
- * Genuinely different values ("austin" vs "dallas", "10" vs "100") are
- * never aliases, so distinct slot values can never collapse onto one
- * canonical key.
+ * `shorter` abbreviates `longer` only as a conservative truncation of the
+ * SAME claim: identical token counts (an extra token is a qualifier —
+ * "austin powers" is not "austin"), and every divergent token pair is a
+ * 4+ letter alphabetic prefix with a tail of at most two letters ("josh"
+ * ~ "joshua", "live" ~ "lives", "test" ~ "tests"). Digit-bearing tokens,
+ * 3-letter prefixes ("dan"/"dana", "aus"/"austin"), longer tails
+ * ("john"/"johnson", "mark"/"marketing"), and negations never merge, so
+ * distinct slot values keep distinct canonical keys.
  */
 function abbreviatesForm(shorter: string, longer: string): boolean {
   if (shorter === longer || shorter.length > longer.length) return false;
   const shortTokens = shorter.split(" ");
   const longTokens = longer.split(" ");
-  if (shortTokens.length > longTokens.length) return false;
+  if (shortTokens.length !== longTokens.length) return false;
   return shortTokens.every((token, i) => {
     const longToken = longTokens[i]!;
-    if (!longToken.startsWith(token)) return false;
-    if (token !== longToken && CSC_NUMERIC_TOKEN.test(token)) return false;
-    return true;
+    if (token === longToken) return true;
+    return (
+      longToken.startsWith(token) &&
+      CSC_TRUNCATABLE_TOKEN.test(token) &&
+      CSC_ALPHA_TOKEN.test(longToken) &&
+      longToken.length - token.length <= 2 &&
+      !CSC_NEGATION_TOKENS.has(token) &&
+      !CSC_NEGATION_TOKENS.has(longToken)
+    );
   });
 }
 
 /**
  * Map each distinct normalized form to its cluster-elected canonical.
  * A shorter form merges onto a longer one only when that longer is the
- * UNIQUE form it abbreviates — an ambiguous abbreviation ("aus" standing
- * before both "austin" and "australia") merges nothing, so ambiguous
- * short forms keep their own keys instead of absorbing distinct values.
+ * UNIQUE form it abbreviates — an ambiguous truncation merges nothing,
+ * so a short form shared by two distinct values absorbs neither.
  * The canonical of a merged class is its first-seen member.
  */
 function buildCanonicalFieldMap(forms: readonly string[]): Map<string, string> {
