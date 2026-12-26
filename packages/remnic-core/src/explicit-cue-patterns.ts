@@ -33,9 +33,12 @@ export function referenceLabelPattern(
 
 // Hoisted out of parseLabeledTrajectory's per-message loop — compiling the
 // same two patterns per transcript line was the dominant cost of the scan.
+// Header-only match; the caller slices the body off match[0]. Keeping the
+// body out of the pattern avoids the unbounded ([\s\S]*)$ tail and the
+// whitespace chains that the regex-safety gate rejects (issue #2439).
 export const TRAJECTORY_LABEL_PATTERNS = {
-  Action: /^\s*\[\s*Action\s+(\d+)\s*\]\s*(?::\s*)?([\s\S]*)$/i,
-  Observation: /^\s*\[\s*Observation\s+(\d+)\s*\]\s*(?::\s*)?([\s\S]*)$/i,
+  Action: /^\s{0,64}\[\s{0,8}Action\s+(\d+)\s{0,8}\]\s{0,8}(?::\s{0,8})?/i,
+  Observation: /^\s{0,64}\[\s{0,8}Observation\s+(\d+)\s{0,8}\]\s{0,8}(?::\s{0,8})?/i,
 } as const;
 
 // Same shape as referenceLabelPattern: one pattern per extracted name,

@@ -1336,7 +1336,7 @@ function parseTrajectoryLabel(
   if (step === undefined) {
     return undefined;
   }
-  const value = (match[2] ?? "").trim();
+  const value = content.slice(match[0].length).trim();
   return { step, value };
 }
 

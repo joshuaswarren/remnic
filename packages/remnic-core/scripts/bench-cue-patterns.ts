@@ -87,8 +87,8 @@ function oldIsNamedMeetingFactEvidence(
 // ---------- new arm (hoisted / cached) ----------
 
 const TRAJECTORY_LABEL_PATTERNS = {
-  Action: /^\s*\[\s*Action\s+(\d+)\s*\]\s*(?::\s*)?([\s\S]*)$/i,
-  Observation: /^\s*\[\s*Observation\s+(\d+)\s*\]\s*(?::\s*)?([\s\S]*)$/i,
+  Action: /^\s{0,64}\[\s{0,8}Action\s+(\d+)\s{0,8}\]\s{0,8}(?::\s{0,8})?/i,
+  Observation: /^\s{0,64}\[\s{0,8}Observation\s+(\d+)\s{0,8}\]\s{0,8}(?::\s{0,8})?/i,
 } as const;
 
 function newParseTrajectoryLabel(
@@ -99,7 +99,7 @@ function newParseTrajectoryLabel(
   if (!match) return undefined;
   const step = Number.parseInt(match[1] ?? "", 10);
   if (!Number.isInteger(step) || step < 0) return undefined;
-  const value = (match[2] ?? "").trim();
+  const value = content.slice(match[0].length).trim();
   return { step, value };
 }
 
