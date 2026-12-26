@@ -1216,11 +1216,54 @@ async function loadBenchDefinitionsFromPackage(): Promise<BenchmarkDefinition[] 
 const MISSING_BENCH_RUNTIME_HINT =
   "@remnic/bench. Build the workspace packages (or install @remnic/bench) and retry.";
 
+/**
+ * Boolean-like config flag coercion for the --all expansion gate (mirrors
+ * the bench-side remnicConfigFlagOn contract: absent/false-ish are off,
+ * true/"true"/"1"/"yes"/"on" are on, anything else is a named failure).
+ */
+// The record is JSON.parse output of the user's own remnic config; this
+// function is the boundary that gives its flag values their contract.
+// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
+function remnicConfigFlagOn(record: Record<string, unknown>, key: string): boolean {
+  const value = record[key];
+  if (value === undefined || value === null) return false;
+  if (value === true) return true;
+  if (value === false) return false;
+  if (Object.prototype.toString.call(value) === "[object String]") {
+    const normalized = String(value).trim().toLowerCase();
+    if (["true", "1", "yes", "on"].includes(normalized)) return true;
+    if (["false", "0", "no", "off", ""].includes(normalized)) return false;
+  }
+  throw new Error(
+    `${key} must be a boolean when provided; received ${String(value)}.`,
+  );
+}
+
+// The raw config document is parsed, not typed, until each consumer narrows
+// its own keys; remnicConfigFlagOn is that narrowing for the gate flag.
+// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
+function readRawRemnicConfigRecord(): Record<string, unknown> {
+  const configPath = resolveConfigPath();
+  const raw = fs.existsSync(configPath)
+    ? JSON.parse(fs.readFileSync(configPath, "utf8"))
+    : {};
+  return resolveRemnicConfigRecord(raw);
+}
+
 async function resolveAllBenchmarks(): Promise<string[]> {
   const packageBenchmarks = await loadBenchDefinitionsFromPackage();
   if (packageBenchmarks) {
+    // Default-off alpha gates: a definition that declares defaultOffFlag is
+    // excluded from --all expansion unless its flag resolves true, so the
+    // all-benchmark selection cannot sweep an opt-in family into a run.
+    const configRecord = readRawRemnicConfigRecord();
     return packageBenchmarks
       .filter((entry) => entry.runnerAvailable)
+      .filter(
+        (entry) =>
+          !entry.meta.defaultOffFlag ||
+          remnicConfigFlagOn(configRecord, entry.meta.defaultOffFlag),
+      )
       .map((entry) => entry.id);
   }
   return [];
