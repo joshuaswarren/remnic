@@ -71,7 +71,7 @@ import { assertSafeEntityId } from "./storage/entity-id-safety.js";
 export { normalizeEntityName } from "./entity-id-normalization.js";
 import { isErrnoCode } from "./utils/errno.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
-import { findActiveMemoriesByIds, findActiveMemoryById } from "./storage/memory-by-id.js";
+import { collectFirstMemoryMatches, findActiveMemoriesByIds, findActiveMemoryById } from "./storage/memory-by-id.js";
 import { getCategoryDir, categoryDirName } from "./utils/category-dir.js";
 import { decodeTimestampScalar, decodeYamlScalar } from "./utils/yaml-scalar.js";
 import { qmdCollectionPathParts, qmdResultPathCandidates } from "./orchestration/qmd-result-resolver.js";
@@ -6644,7 +6644,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   async getMemoriesByIds(ids: readonly string[]): Promise<(MemoryFile | null)[]> {
     const cached = this.cachedActiveMemories();
     if (cached === null) return findActiveMemoriesByIds(this, ids);
-    const byId = new Map(cached.map((m) => [m.frontmatter.id, m]));
+    const byId = new Map<string, MemoryFile>();
+    collectFirstMemoryMatches(cached, new Set(ids), byId);
     return ids.map((id) => this.rememberMemorySnapshot(byId.get(id) ?? null));
   }
 

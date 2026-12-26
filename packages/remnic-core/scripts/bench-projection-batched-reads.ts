@@ -10,11 +10,9 @@
  *     `batched` runs findActiveMemoriesByIds: one chunked prepared statement
  *     plus shared directory-walk / corpus-read fallbacks.
  *
- *   - ROW UPDATES: a deferred projection-update queue draining N updates in
- *     one transaction. `prepared` reports the statements the drain compiled —
- *     one per queued update before this change, one per SQL shape after.
- *     `per-row` times the previous prepare-per-update loop on a raw
- *     connection for comparison.
+ *   - ROW UPDATES: replay the same deferred backlog in both arms, with one
+ *     SQLite transaction per repetition. This isolates statement reuse from
+ *     the retry timer and completion polling; it does not time the queue.
  *
  * Usage: tsx packages/remnic-core/scripts/bench-projection-batched-reads.ts
  *        [--ids=N] [--reps=N] [--label=NAME]
@@ -24,12 +22,9 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
+import type BetterSqlite3 from "better-sqlite3";
+
 import { rebuildMemoryProjection } from "../src/maintenance/rebuild-memory-projection.js";
-import {
-  applyProjectionRowUpdate,
-  projectionRowUpdateStats,
-  whenProjectionRowUpdatesSettled,
-} from "../src/memory-projection-row-updates.js";
 import { getMemoryProjectionPath } from "../src/memory-projection-store.js";
 import { openBetterSqlite3 } from "../src/runtime/better-sqlite.js";
 import { StorageManager } from "../src/storage.js";
@@ -111,49 +106,57 @@ async function benchTraverse(storage: StorageManager, ids: string[], reps: numbe
   );
 }
 
-async function benchRowUpdates(dir: string, ids: string[], reps: number): Promise<void> {
+function benchRowUpdates(dir: string, ids: string[], reps: number): void {
   const dbPath = getMemoryProjectionPath(dir);
   const invalidateRowSql = "UPDATE memory_current SET path_valid = 0 WHERE memory_id = ?";
   const moveRowSql = "UPDATE memory_current SET path_rel = ?, path_valid = ? WHERE memory_id = ?";
   const updates = ids.map((id, i) => ({
-    memoryId: id,
     sql: i % 2 === 0 ? invalidateRowSql : moveRowSql,
     params: () => (i % 2 === 0 ? [id] : ["facts/bench.md", 1, id]),
   }));
 
-  let drainMs = 0;
-  let prepared = 0;
-  for (let rep = 0; rep < reps; rep += 1) {
-    // Hold the write lock so every update queues; the drain then applies the
-    // whole backlog in one transaction — the path this change batches.
-    const holder = openBetterSqlite3(dbPath, { fileMustExist: true });
-    holder.exec("BEGIN IMMEDIATE");
-    const preparedBefore = projectionRowUpdateStats.preparedStatements;
-    for (const update of updates) applyProjectionRowUpdate(dbPath, update.memoryId, update);
-    const t0 = now();
-    holder.exec("COMMIT");
-    holder.close();
-    await whenProjectionRowUpdatesSettled();
-    drainMs += msSince(t0);
-    prepared += projectionRowUpdateStats.preparedStatements - preparedBefore;
+  function replay(reuse: boolean): { ms: number; prepares: number } {
+    const db = openBetterSqlite3(dbPath, { fileMustExist: true });
+    const statements = new Map<string, BetterSqlite3.Statement<unknown[]>>();
+    let prepares = 0;
+    const transaction = db.transaction(() => {
+      for (const update of updates) {
+        let statement = reuse ? statements.get(update.sql) : undefined;
+        if (statement === undefined) {
+          statement = db.prepare(update.sql);
+          if (reuse) statements.set(update.sql, statement);
+          prepares += 1;
+        }
+        statement.run(...update.params());
+      }
+    });
+    try {
+      const t0 = now();
+      transaction.immediate();
+      return { ms: msSince(t0), prepares };
+    } finally {
+      db.close();
+    }
   }
 
-  // The previous drain ran this loop verbatim: one prepare per update.
-  const raw = openBetterSqlite3(dbPath, { fileMustExist: true });
-  const t0 = now();
-  raw
-    .transaction(() => {
-      for (let rep = 0; rep < reps; rep += 1) {
-        for (const update of updates) raw.prepare(update.sql).run(...update.params());
-      }
-    })
-    .immediate();
-  const perRowMs = msSince(t0);
-  raw.close();
+  // Put both arms on the same settled row values, then alternate their order.
+  replay(false);
+  replay(true);
+  const perRow = { ms: 0, prepares: 0 };
+  const reused = { ms: 0, prepares: 0 };
+  for (let rep = 0; rep < reps; rep += 1) {
+    for (const reuse of rep % 2 === 0 ? [false, true] : [true, false]) {
+      const sample = replay(reuse);
+      const totals = reuse ? reused : perRow;
+      totals.ms += sample.ms;
+      totals.prepares += sample.prepares;
+    }
+  }
 
   console.log(
-    `row-update arm: drain ${drainMs.toFixed(1)} ms with ${prepared} prepared statements, ` +
-      `prepare-per-update ${perRowMs.toFixed(1)} ms (${updates.length} updates x ${reps} reps, 2 SQL shapes)`,
+    `row-update replay: reuse ${reused.ms.toFixed(1)} ms (${reused.prepares} prepares), ` +
+      `prepare-per-update ${perRow.ms.toFixed(1)} ms (${perRow.prepares} prepares) ` +
+      `for ${updates.length} updates x ${reps} reps`,
   );
 }
 
@@ -162,7 +165,7 @@ async function main(): Promise<void> {
   const { dir, storage, ids } = await seedCorpus(options.ids);
   try {
     await benchTraverse(storage, ids, options.reps);
-    await benchRowUpdates(dir, ids, options.reps);
+    benchRowUpdates(dir, ids, options.reps);
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

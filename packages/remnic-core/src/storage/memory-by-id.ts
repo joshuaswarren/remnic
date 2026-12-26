@@ -33,6 +33,19 @@ async function isLinkedOrMissing(dir: string, pathRel: string): Promise<boolean>
   }
 }
 
+/** Consume pending IDs in corpus order, matching the single lookup's first hit. */
+export function collectFirstMemoryMatches(
+  memories: Iterable<MemoryFile>,
+  pending: Set<string>,
+  found: Map<string, MemoryFile>,
+): void {
+  for (const memory of memories) {
+    const id = memory.frontmatter.id;
+    if (pending.delete(id)) found.set(id, memory);
+    if (pending.size === 0) break;
+  }
+}
+
 /** The projection and the file name are only hints: a file counts when it carries the id itself. */
 export async function findActiveMemoryById(storage: MemoryByIdStorage, id: string): Promise<MemoryFile | null> {
   const projected = readProjectedMemoryState(storage.dir, id);
@@ -119,9 +132,7 @@ export async function findActiveMemoriesByIds(
 
   // A file that is not named after its id, or no such memory.
   if (pending.size > 0) {
-    for (const memory of await storage.readAllMemories()) {
-      if (pending.has(memory.frontmatter.id)) found.set(memory.frontmatter.id, memory);
-    }
+    collectFirstMemoryMatches(await storage.readAllMemories(), pending, found);
   }
   return ids.map((id) => found.get(id) ?? null);
 }

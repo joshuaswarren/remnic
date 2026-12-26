@@ -215,6 +215,28 @@ test("a batch read shares one directory walk and one corpus read across misses",
   assert.equal(fullReads(), 1);
 });
 
+test("cold and cached batch lookups both keep the first file with a duplicate ID", async (t) => {
+  const { dir, storage, fullReads } = await createStore(t);
+  const id = "fact-duplicate";
+  // Neither filename matches the ID; no projection exists, so only a corpus scan can resolve it.
+  await writeFact(dir, "facts/2026-03-01/import-a.md", id, "content A");
+  await writeFact(dir, "facts/2026-03-01/import-b.md", id, "content B");
+
+  async function checkParity(reader: StorageManager): Promise<void> {
+    const first = await reader.getMemoryById(id);
+    assert.ok(first);
+    const batch = await reader.getMemoriesByIds([id, "fact-missing", id]);
+    assert.deepEqual(batch.map((memory) => memory?.path ?? null), [first.path, null, first.path]);
+  }
+
+  await checkParity(new StorageManager(dir, undefined, false));
+  const corpus = await storage.readAllMemories();
+  assert.equal(corpus.filter((memory) => memory.frontmatter.id === id).length, 2);
+  const scans = fullReads();
+  await checkParity(storage);
+  assert.equal(fullReads(), scans, "the warm batch never falls back to reading the corpus");
+});
+
 test("a cached full read answers a batch lookup without file reads", async (t) => {
   const { storage } = await createStore(t);
   const first = await storage.writeMemory("fact", "The first batch member.", { source: "test" });
