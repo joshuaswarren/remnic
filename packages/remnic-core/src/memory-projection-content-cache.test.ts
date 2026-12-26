@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { renameSync, statSync, utimesSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import test from "node:test";
 import {
   clearLowercasedFileCache,
   lowercasedFileCacheStats,
+  lowercasedMemoryFileContent,
 } from "./memory-projection-content-cache.js";
 import { readProjectedMemoryBrowse } from "./memory-projection-store.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
@@ -104,6 +106,51 @@ test(
           first?.memories.map((m) => m.id),
         );
       }
+    } finally {
+      clearLowercasedFileCache();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "a same-size same-mtime replacement does not serve the stale body",
+  SERIAL,
+  async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proj-cache-ident-"));
+    try {
+      const file = path.join(dir, "memory.md");
+      const bodyA = "AAAA same-length body one  ";
+      const bodyB = "BBBB same-length body two  ";
+      assert.equal(bodyA.length, bodyB.length);
+
+      // Pin an exactly float64-representable mtime so both files share the
+      // same mtimeNs — the old (mtimeNs, size) key would collide here.
+      const pinned = 1700000000.5;
+      await writeFile(file, bodyA, "utf-8");
+      utimesSync(file, pinned, pinned);
+      const statA = statSync(file, { bigint: true });
+
+      clearLowercasedFileCache();
+      assert.equal(lowercasedMemoryFileContent(file), bodyA.toLowerCase());
+      const readsAfterCold = lowercasedFileCacheStats().diskReads;
+
+      // Replace via rename-over: different inode, forged-identical mtime.
+      const tmp = path.join(dir, "replacement.md");
+      await writeFile(tmp, bodyB, "utf-8");
+      utimesSync(tmp, pinned, pinned);
+      renameSync(tmp, file);
+      const statB = statSync(file, { bigint: true });
+      assert.equal(statB.mtimeNs, statA.mtimeNs, "replacement must share mtimeNs");
+      assert.equal(Number(statB.size), bodyA.length, "replacement must share size");
+      assert.notEqual(statB.ino, statA.ino, "rename-over must change the inode");
+
+      const served = lowercasedMemoryFileContent(file);
+      assert.equal(served, bodyB.toLowerCase(), "cache must not serve the old body");
+      assert.ok(
+        lowercasedFileCacheStats().diskReads > readsAfterCold,
+        "the replacement must be re-read",
+      );
     } finally {
       clearLowercasedFileCache();
       await rm(dir, { recursive: true, force: true });
