@@ -92,9 +92,10 @@ test("cluster-conditioned canonicalization merges surface variants onto one anch
   assert.equal(result.clusters.length, 1);
   const cluster = result.clusters[0]!;
   assert.equal(cluster.historyFree, false);
-  // f1 elects each field's canonical form; the variants the cluster saw
-  // stay recorded in Λ in first-seen order.
-  assert.deepEqual(cluster.anchors.subjects, ["joshua warren", "josh warren"]);
+  // f1 elects each field's canonical form; "josh warren" is a tokenwise
+  // abbreviation of "joshua warren", so it aliases onto the elected form
+  // and never registers separately.
+  assert.deepEqual(cluster.anchors.subjects, ["joshua warren"]);
   const [c1, c2, c3] = result.facts;
   assert.equal(c1!.subject, "joshua warren");
   assert.equal(c2!.subject, "joshua warren", "variant must rewrite to the cluster anchor");
@@ -118,6 +119,27 @@ test("history changes the output — clustered and history-free runs differ", ()
   assert.equal(clustered.facts[1]!.subject, "joshua warren", "clustering must rewrite the surface form");
   assert.notEqual(clustered.facts[1]!.canonicalKey, historyFree.facts[0]!.canonicalKey);
   assert.equal(clustered.facts[0]!.canonicalKey, clustered.facts[1]!.canonicalKey);
+});
+
+test("distinct slot values in one cluster keep distinct canonical keys", () => {
+  const facts = [
+    fact("austin", { subject: "alice", predicate: "lives in", object: "austin" }),
+    fact("dallas", { subject: "alice", predicate: "lives in", object: "dallas" }),
+    fact("austinAlias", { subject: "alice", predicate: "lives in", object: "aus" }),
+  ];
+  const embeddings = [vec(0), vec(0.5), vec(1)];
+  const result = canonicalizeFactsCsc(facts, embeddings, {
+    neighborCount: 2,
+    similarityThreshold: 0.9,
+  });
+  assert.equal(result.clusters.length, 1);
+  const [a, d, aa] = result.facts;
+  assert.equal(a!.object, "austin");
+  assert.equal(d!.object, "dallas", "a distinct value must never collapse onto the elected form");
+  assert.equal(aa!.object, "austin", "an abbreviation form still aliases onto the elected form");
+  assert.notEqual(a!.canonicalKey, d!.canonicalKey);
+  assert.equal(a!.canonicalKey, aa!.canonicalKey);
+  assert.deepEqual(result.clusters[0]!.anchors.objects, ["austin", "dallas"]);
 });
 
 test("a partial claim never gains fields it does not state", () => {

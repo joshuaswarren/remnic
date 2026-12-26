@@ -20,12 +20,14 @@
  *      deterministic component partition so identical inputs always
  *      produce identical clusters.
  *   4. Each cluster maintains a canonicalization history
- *      Λ = (S, P, O): per field, the first nonempty normalized form in
- *      input order elects the cluster's canonical string, and every
- *      later member whose field is present rewrites to the elected
- *      form — differently spelled claims collapse onto one
- *      cluster-accepted canonical. A field a member lacks stays empty:
- *      a partial claim is not the same statement.
+ *      Λ = (S, P, O): per field, normalized forms elect canonical
+ *      strings in input order, and a later member's field rewrites to
+ *      an elected form only when the two are alias forms — one is a
+ *      tokenwise abbreviation of the other ("josh warren" ~ "joshua
+ *      warren"). A genuinely distinct value elects its own canonical
+ *      and keeps a distinct key: cluster membership never merges
+ *      different claims. A field a member lacks stays empty — a
+ *      partial claim is not the same statement.
  *   5. Clusters smaller than `minClusterSize` canonicalize history-free
  *      (each fact keeps its own normalized forms — matching T-MEM's
  *      small-cluster path that skips history-conditioned rewriting).
@@ -89,7 +91,7 @@ export interface CscCluster {
   factIds: string[];
   /** True when the cluster fell below `minClusterSize` — no history applied. */
   historyFree: boolean;
-  /** Normalized surface forms the cluster saw per field, first-seen order; the first entry is the elected canonical. */
+  /** Elected canonical forms per field, first-seen order; alias forms rewrite to their elected canonical and never register. */
   anchors: { subjects: string[]; predicates: string[]; objects: string[] };
 }
 
@@ -187,6 +189,31 @@ export function computeCscMutualKnnEdges(
     }
   }
   return edges;
+}
+
+/**
+ * Two normalized surface forms are aliases when one token sequence is a
+ * tokenwise abbreviation of the other: every token of the shorter form is a
+ * character prefix of the same-position token of the longer ("josh warren"
+ * ~ "joshua warren", "live in" ~ "lives in", "nyc" ~ "nyc office").
+ * Genuinely different values ("austin" vs "dallas") are never aliases, so
+ * distinct slot values can never collapse onto one canonical key.
+ */
+function isAliasForm(a: string, b: string): boolean {
+  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
+  const shortTokens = shorter.split(" ");
+  const longTokens = longer.split(" ");
+  if (shortTokens.length > longTokens.length) return false;
+  return shortTokens.every((token, i) => longTokens[i]!.startsWith(token));
+}
+
+/** Rewrite `form` onto the first elected form it aliases, else register it as a new elected form. */
+function electAliasForm(form: string, elected: string[]): string {
+  for (const canonical of elected) {
+    if (isAliasForm(form, canonical)) return canonical;
+  }
+  elected.push(form);
+  return form;
 }
 
 /**
@@ -288,13 +315,14 @@ export function canonicalizeFactsCsc(
   }
 
   // Batch-wise canonicalization: facts processed in input order within a
-  // cluster; per field the first nonempty normalized form elects the
-  // cluster's canonical string and later members rewrite onto it.
+  // cluster; per field the first nonempty normalized form elects a
+  // canonical string and later ALIAS forms rewrite onto it, while a
+  // distinct value elects its own canonical — the cluster never merges
+  // facts that differ in a real slot value.
   const out = new Array<CscCanonicalizedFact>(facts.length);
   for (const [clusterIdx, members] of components.entries()) {
     const historyFree = clusters[clusterIdx]!.historyFree;
-    const elected = { subject: "", predicate: "", object: "" };
-    const seen = { subjects: new Set<string>(), predicates: new Set<string>(), objects: new Set<string>() };
+    const elected = { subjects: [] as string[], predicates: [] as string[], objects: [] as string[] };
     for (const member of members) {
       const fact = facts[member]!;
       try {
@@ -303,24 +331,12 @@ export function canonicalizeFactsCsc(
         let object = fact.object === undefined ? "" : normalize(fact.object);
         const hasStructured = subject !== "" || predicate !== "" || object !== "";
         if (!historyFree && hasStructured) {
-          // Cluster-conditioned rewrite: a present field whose form is not
-          // the elected one maps onto the elected form; an absent field
-          // stays absent — a partial claim is not the same statement.
-          if (subject !== "") {
-            if (elected.subject === "") elected.subject = subject;
-            seen.subjects.add(subject);
-            subject = elected.subject;
-          }
-          if (predicate !== "") {
-            if (elected.predicate === "") elected.predicate = predicate;
-            seen.predicates.add(predicate);
-            predicate = elected.predicate;
-          }
-          if (object !== "") {
-            if (elected.object === "") elected.object = object;
-            seen.objects.add(object);
-            object = elected.object;
-          }
+          // Cluster-conditioned rewrite: a present field maps onto an
+          // elected canonical only as an alias form; an absent field stays
+          // absent — a partial claim is not the same statement.
+          if (subject !== "") subject = electAliasForm(subject, elected.subjects);
+          if (predicate !== "") predicate = electAliasForm(predicate, elected.predicates);
+          if (object !== "") object = electAliasForm(object, elected.objects);
         }
         const canonicalKey = hasStructured
           ? JSON.stringify(["spo", subject, predicate, object])
@@ -354,9 +370,9 @@ export function canonicalizeFactsCsc(
       }
     }
     clusters[clusterIdx]!.anchors = {
-      subjects: [...seen.subjects],
-      predicates: [...seen.predicates],
-      objects: [...seen.objects],
+      subjects: [...elected.subjects],
+      predicates: [...elected.predicates],
+      objects: [...elected.objects],
     };
   }
 
