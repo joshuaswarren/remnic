@@ -452,6 +452,7 @@ interface EmittedThoughtRef {
   kind: SidecarEntryKind;
   namespace: string;
   projectTag: string | undefined;
+  signature: string;
 }
 
 /**
@@ -779,6 +780,7 @@ export class ProactiveMemorySidecar {
         kind: chosen.entry.kind,
         namespace: chosen.entry.namespace,
         projectTag: chosen.entry.projectTag,
+        signature: chosen.signature,
       });
       items.push({
         thoughtId,
@@ -852,16 +854,20 @@ export class ProactiveMemorySidecar {
 
     let rewriteSignal: ConsolidationRewriteSignal | undefined;
     if (input.verdict === "outdated") {
-      this.outdatedDocIds.add(ref.docId);
       const bucket = ref.kind === "knowledge" ? this.knowledge : this.procedural;
       const current = bucket.get(ref.entryId);
+      // The verdict judges the exact evidence revision that was emitted. An
+      // in-place update keeping entryId/docId is a different revision: a
+      // delayed verdict must neither delete it nor suppress its docId.
       if (
         current &&
         current.docId === ref.docId &&
         current.namespace === ref.namespace &&
-        current.projectTag === ref.projectTag
+        current.projectTag === ref.projectTag &&
+        contentSignature(current) === ref.signature
       ) {
         bucket.delete(ref.entryId);
+        this.outdatedDocIds.add(ref.docId);
       }
       rewriteSignal = {
         entryId: ref.entryId,

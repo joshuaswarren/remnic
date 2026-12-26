@@ -400,6 +400,53 @@ test("delayed outdated verdict does not delete or suppress a replacement documen
   assert.equal(second.items[0]?.docId, "doc-new");
 });
 
+test("delayed outdated verdict does not delete or suppress an in-place revision update", () => {
+  const sidecar = new ProactiveMemorySidecar({
+    namespace: "remnic",
+    now: fixedClock(),
+  });
+  const original = {
+    id: "slot-port",
+    kind: "knowledge" as const,
+    namespace: "remnic",
+    docId: "doc-port",
+    quote: "Old proxy port 4000.",
+    summary: "Proxy port is 4000",
+    confidence: 0.9,
+    updatedAt: "2026-12-01T00:00:00.000Z",
+  };
+  sidecar.upsertEntry(original);
+  const first = sidecar.evaluateIntervention({
+    contextText: "proxy port 4000",
+    scoreOverrides: new Map<string, number>([["slot-port", 0.95]]),
+  });
+  const oldThought = first.items[0];
+  assert.ok(oldThought);
+
+  // Same entryId AND docId, new content: the emitted revision is outdated but
+  // the current bank entry is a newer revision of the same evidence.
+  const revised = {
+    ...original,
+    quote: "Current proxy port is 4399.",
+    summary: "Proxy port moved to 4399",
+    confidence: 0.95,
+    updatedAt: "2026-12-26T00:00:00.000Z",
+  };
+  sidecar.upsertEntry(revised);
+
+  const verdict = sidecar.recordVerdict({ thoughtId: oldThought.thoughtId, verdict: "outdated" });
+  assert.equal(verdict.rewriteSignal?.docId, "doc-port");
+  assert.deepEqual(sidecar.getBankSnapshot().knowledge, [revised]);
+
+  const second = sidecar.evaluateIntervention({
+    contextText: "proxy port 4399",
+    scoreOverrides: new Map<string, number>([["slot-port", 0.95]]),
+  });
+  assert.equal(second.intervened, true);
+  assert.equal(second.items[0]?.docId, "doc-port");
+  assert.equal(second.items[0]?.summary, "Proxy port moved to 4399");
+});
+
 test("a delayed outdated verdict preserves a replacement in another namespace or project", () => {
   const original = {
     id: "slot-route",
