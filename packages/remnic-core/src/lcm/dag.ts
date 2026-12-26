@@ -24,18 +24,32 @@ export interface SummaryNode {
 export const ORPHAN_NODES_SQL =
   "SELECT * FROM lcm_summary_nodes WHERE session_id = ? AND depth = ? AND parent_id IS NULL ORDER BY msg_start";
 
+/**
+ * Summary-node write statements are prepared once per LcmDag and reused for
+ * every insert/setParent call. Before this change each summary node compiled
+ * its node and FTS inserts again, so a compaction pass over hundreds of
+ * batches recompiled the same SQL hundreds of times. Prepare counts are
+ * pinned in lcm-append-prepared.test.ts.
+ */
+const INSERT_NODE_SQL = `
+  INSERT INTO lcm_summary_nodes (id, session_id, depth, parent_id, summary_text, token_count, msg_start, msg_end, escalation, fallback_reason, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`;
+const INSERT_NODE_FTS_SQL = "INSERT INTO lcm_summaries_fts (rowid, summary_text) VALUES (?, ?)";
+const SET_PARENT_SQL = "UPDATE lcm_summary_nodes SET parent_id = ? WHERE id = ?";
+
 export class LcmDag {
+  private stmtInsertNode?: Database.Statement<unknown[]>;
+  private stmtInsertNodeFts?: Database.Statement<unknown[]>;
+  private stmtSetParent?: Database.Statement<unknown[]>;
+
   constructor(private readonly db: Database.Database) {}
 
   /** Insert a summary node with its search row, and link `childIds` to it, in one transaction. */
   insertNode(node: Omit<SummaryNode, "created_at">, childIds: string[] = []): void {
     const now = new Date().toISOString();
     this.db.transaction(() => {
-      const { lastInsertRowid } = this.db
-        .prepare(`
-          INSERT INTO lcm_summary_nodes (id, session_id, depth, parent_id, summary_text, token_count, msg_start, msg_end, escalation, fallback_reason, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
+      const { lastInsertRowid } = (this.stmtInsertNode ??= this.db.prepare(INSERT_NODE_SQL))
         .run(
           node.id,
           node.session_id,
@@ -49,11 +63,47 @@ export class LcmDag {
           node.fallback_reason ?? null,
           now,
         );
-      this.db
-        .prepare("INSERT INTO lcm_summaries_fts (rowid, summary_text) VALUES (?, ?)")
+      (this.stmtInsertNodeFts ??= this.db.prepare(INSERT_NODE_FTS_SQL))
         .run(lastInsertRowid, node.summary_text);
       if (childIds.length > 0) this.setParent(childIds, node.id);
     })();
+  }
+
+  /** Publish a generated leaf only if its source rows still head the unsummarized tail. */
+  insertLeafIfCurrent(node: Omit<SummaryNode, "created_at">, messageIds: readonly number[]): boolean {
+    if (messageIds.length === 0) return false;
+    // Generation awaits outside SQLite. Reserve the writer before checking
+    // the prefix, and compare row IDs because a clear can reuse turn indices.
+    return this.db.transaction(() => {
+      // SAFETY: this query selects only the numeric message ID.
+      const prefix = this.db.prepare(`
+        SELECT id FROM lcm_messages
+        WHERE session_id = ?
+          AND turn_index > COALESCE((
+            SELECT MAX(msg_end) FROM lcm_summary_nodes WHERE session_id = ? AND depth = 0
+          ), -1)
+        ORDER BY turn_index, id LIMIT ?
+      `).all(node.session_id, node.session_id, messageIds.length) as Array<{ id: number }>;
+      if (prefix.length !== messageIds.length || prefix.some((row, i) => row.id !== messageIds[i])) {
+        return false;
+      }
+      this.insertNode(node);
+      return true;
+    }).immediate();
+  }
+
+  /** Publish a generated roll-up only if none of its children disappeared or were claimed. */
+  insertRollupIfCurrent(node: Omit<SummaryNode, "created_at">, childIds: string[]): boolean {
+    if (childIds.length === 0) return false;
+    return this.db.transaction(() => {
+      const orphan = this.db.prepare(`
+        SELECT 1 FROM lcm_summary_nodes
+        WHERE id = ? AND session_id = ? AND depth = ? AND parent_id IS NULL
+      `);
+      if (childIds.some((id) => !orphan.get(id, node.session_id, node.depth - 1))) return false;
+      this.insertNode(node, childIds);
+      return true;
+    }).immediate();
   }
 
   /** Get leaf nodes (depth=0) for a session without a parent yet, ordered by msg_start. */
@@ -159,9 +209,7 @@ export class LcmDag {
 
   /** Set parent_id for a list of child node IDs. */
   setParent(childIds: string[], parentId: string): void {
-    const stmt = this.db.prepare(
-      "UPDATE lcm_summary_nodes SET parent_id = ? WHERE id = ?",
-    );
+    const stmt = (this.stmtSetParent ??= this.db.prepare(SET_PARENT_SQL));
     const txn = this.db.transaction(() => {
       for (const childId of childIds) {
         stmt.run(parentId, childId);

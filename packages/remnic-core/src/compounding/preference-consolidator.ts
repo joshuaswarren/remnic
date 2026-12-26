@@ -197,13 +197,27 @@ export function isPreferenceEvidence(
   const isStated = category === "preference" || (category === "correction" && (opts?.includeCorrections ?? true));
   if (!isFact && !isStated) return false;
   if (status && status !== "active") return false;
-  if ((confidence ?? 0) < (opts?.minConfidence ?? 0.3)) return false;
+  // (confidence ?? 0) does not catch NaN - ?? only traps null/undefined - so a
+  // NaN-confidence entry passed this gate and then degraded every confidence
+  // comparison it reached (NaN is falsy, so confDiff fell through to recency
+  // and the strongest-source ordering silently became recency-only).
+  // storage.ts derives the field as parseFloat(fm.confidence ?? "0.8"), so a
+  // stored `confidence: high` arrives here as NaN while a missing line
+  // arrives as 0.8; per that file's rule ("a non-finite confidence derives
+  // the default tier, as an absent one does"), a non-finite value takes the
+  // same 0.8 default instead of dropping the memory from recall.
+  const effectiveConfidence =
+    confidence === undefined || !Number.isFinite(confidence) ? 0.8 : confidence;
+  if (effectiveConfidence < (opts?.minConfidence ?? 0.3)) return false;
   if (isFact) return FACT_PREFERENCE_LANGUAGE_PATTERN.test(content) || FACT_USE_CONTEXT_PATTERN.test(content);
   return Boolean(content) && content.trim().length >= 10;
 }
 
 function compareConfidenceAndRecency(a: MemoryFile, b: MemoryFile): number {
-  const confDiff = (b.frontmatter.confidence ?? 0) - (a.frontmatter.confidence ?? 0);
+  // Same derivation rule as storage.ts: non-finite behaves as the 0.8 default.
+  const confOf = (c: number | undefined) =>
+    c === undefined || !Number.isFinite(c) ? 0.8 : c;
+  const confDiff = confOf(b.frontmatter.confidence) - confOf(a.frontmatter.confidence);
   if (confDiff) return confDiff;
   const aTime = Date.parse(a.frontmatter.created);
   const bTime = Date.parse(b.frontmatter.created);
@@ -287,7 +301,10 @@ export function consolidatePreferences(
       statement,
       sourceIds: [mem.frontmatter.id],
       category: mem.frontmatter.category,
-      confidence: mem.frontmatter.confidence ?? 0.7,
+      confidence:
+        mem.frontmatter.confidence !== undefined && Number.isFinite(mem.frontmatter.confidence)
+          ? mem.frontmatter.confidence
+          : 0.7,
       keywords,
     });
     if (preferences.length === maxPreferences) break;

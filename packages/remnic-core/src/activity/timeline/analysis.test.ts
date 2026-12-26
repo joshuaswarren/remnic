@@ -411,3 +411,41 @@ test("local and remote provider ids are forwarded unchanged", async () => {
   }
   assert.deepEqual(seen, ["local/llama", "openai/gpt-4.1"]);
 });
+
+test("unparseable capturedAtUtc sorts last deterministically, never NaN to the comparator", async () => {
+  const observations = [
+    observation({ id: 3, capturedAtUtc: "not-a-date", contentHash: "hash-b" }),
+    observation({ id: 1, capturedAtUtc: "2026-08-17T11:00:00.000Z", contentHash: "hash-late" }),
+    observation({ id: 2, capturedAtUtc: "2026-08-17T09:00:00.000Z", contentHash: "hash-early" }),
+    observation({ id: 4, capturedAtUtc: "", contentHash: "hash-a" }),
+  ];
+  const promptOf = async (obs: readonly TimelineObservation[]): Promise<string> => {
+    let prompt = "";
+    await analyzeTimelineCards({
+      enabled: true,
+      cards: sampleCards(),
+      observations: obs,
+      provider: "openai",
+      model: "gpt-4.1",
+      complete: async (input) => {
+        prompt = input.prompt;
+        return '{"ops":[]}';
+      },
+    });
+    return prompt;
+  };
+
+  const first = await promptOf(observations);
+  for (const key of ["hash-early", "hash-late", "hash-a", "hash-b"]) {
+    assert.ok(first.includes(key), `prompt should include ${key}`);
+  }
+  // Chronological for parseable instants; malformed rows last in contentHash order.
+  const positions = ["hash-early", "hash-late", "hash-a", "hash-b"].map((key) => first.indexOf(key));
+  assert.deepEqual(
+    [...positions].sort((a, b) => a - b),
+    positions,
+  );
+  // A reversed input produces the byte-identical prompt: the comparator is total.
+  const second = await promptOf([...observations].reverse());
+  assert.equal(second, first);
+});
