@@ -575,8 +575,18 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(regex);
 }
 
+// Config glob families are the same array instances on every sync pass (they
+// come straight off the parsed config), so memoizing per array turns each
+// sync/recall pass's recompiles into WeakMap hits. The WeakMap key is the
+// array itself: a changed pattern list is a new array and recompiles.
+const compiledGlobCache = new WeakMap<string[], RegExp[]>();
+
 function compileGlobs(patterns: string[]): RegExp[] {
-  return patterns.map((pattern) => globToRegExp(pattern));
+  const cached = compiledGlobCache.get(patterns);
+  if (cached) return cached;
+  const compiled = patterns.map((pattern) => globToRegExp(pattern));
+  compiledGlobCache.set(patterns, compiled);
+  return compiled;
 }
 
 function matchesCompiledGlobs(notePath: string, patterns: RegExp[]): boolean {
