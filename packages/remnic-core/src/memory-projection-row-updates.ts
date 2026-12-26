@@ -9,6 +9,7 @@
  * same database meanwhile. It used to wait 5 s inside one event-loop turn and
  * was then dropped without a trace (#4018).
  */
+import type BetterSqlite3 from "better-sqlite3";
 import { log } from "./logger.js";
 import { type BetterSqlite3Database, openBetterSqlite3 } from "./runtime/better-sqlite.js";
 
@@ -59,7 +60,9 @@ function tryUpdates(dbPath: string, updates: Iterable<ProjectionRowUpdate>): boo
     // One prepared statement per SQL text for the whole batch: `prepare` is a
     // full SQL compile, and a deferred queue replays many updates of a few
     // shapes in this one transaction.
-    const statements = new Map<string, ReturnType<BetterSqlite3Database["prepare"]>>();
+    // `ReturnType<typeof prepare>` resolves to the single-argument Statement<[BindParameters]>
+    // branch; the statements here take positional binds, so they are `Statement<unknown[]>`.
+    const statements = new Map<string, BetterSqlite3.Statement<unknown[]>>();
     opened
       .transaction(() => {
         for (const update of updates) {

@@ -391,10 +391,11 @@ export async function runRecallNavigation(
     // of opening it once per hop.
     const neighborIds = selection.neighbors.map((neighbor) => neighbor.targetId);
     const neighborMemories: (MemoryFile | null)[] = [];
-    if (typeof storage.getMemoriesByIds === "function") {
-      neighborMemories.push(...(await storage.getMemoriesByIds(neighborIds)));
-    } else {
+    const batchedNeighbors = await storage.getMemoriesByIds?.(neighborIds);
+    if (batchedNeighbors === undefined) {
       for (const id of neighborIds) neighborMemories.push(await storage.getMemoryById(id));
+    } else {
+      neighborMemories.push(...batchedNeighbors);
     }
     const items: NavigationItem[] = [];
     for (const [index, neighbor] of selection.neighbors.entries()) {

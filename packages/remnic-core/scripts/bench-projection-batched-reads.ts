@@ -113,11 +113,11 @@ async function benchTraverse(storage: StorageManager, ids: string[], reps: numbe
 
 async function benchRowUpdates(dir: string, ids: string[], reps: number): Promise<void> {
   const dbPath = getMemoryProjectionPath(dir);
-  const shapeA = "UPDATE memory_current SET path_valid = 0 WHERE memory_id = ?";
-  const shapeB = "UPDATE memory_current SET path_rel = ?, path_valid = ? WHERE memory_id = ?";
+  const invalidateRowSql = "UPDATE memory_current SET path_valid = 0 WHERE memory_id = ?";
+  const moveRowSql = "UPDATE memory_current SET path_rel = ?, path_valid = ? WHERE memory_id = ?";
   const updates = ids.map((id, i) => ({
     memoryId: id,
-    sql: i % 2 === 0 ? shapeA : shapeB,
+    sql: i % 2 === 0 ? invalidateRowSql : moveRowSql,
     params: () => (i % 2 === 0 ? [id] : ["facts/bench.md", 1, id]),
   }));
 

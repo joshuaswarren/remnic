@@ -51,6 +51,19 @@ export interface ProjectedMemoryBrowsePage {
   memories: ProjectedMemoryBrowseRow[];
 }
 
+/** The columns the browse select list projects from `memory_current`. */
+type ProjectedCurrentRow = {
+  memory_id: string;
+  path_rel: string;
+  category: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  entity_ref: string | null;
+  tags_json: string | null;
+  preview_text: string | null;
+};
+
 export interface ProjectedEntityMentionRow {
   memoryId: string;
   entityRef: string;
@@ -947,7 +960,8 @@ export function readProjectedMemoryBrowse(
         LIMIT ? OFFSET ?
       `);
     while (true) {
-      const rows = page.all(...params, fetchSize, scanOffset) as Array<Record<string, unknown>>;
+      // SAFETY: the prepared select above projects exactly these memory_current columns.
+      const rows = page.all(...[...params, fetchSize, scanOffset]) as ProjectedCurrentRow[];
       if (rows.length === 0) break;
       scanOffset += rows.length;
       for (const row of rows) {
