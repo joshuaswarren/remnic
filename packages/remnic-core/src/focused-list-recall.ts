@@ -10,6 +10,22 @@ import {
 } from "./lcm-fallback-read.js";
 import { isSameLcmRow, lcmEvidenceIdentity } from "./lcm/evidence-identity.js";
 
+import {
+  extractFocusedTerms,
+  extractRelationTerms,
+  extractSpecialEventPersonTerms,
+  isCoverLetterCountQuery,
+  isProbabilityCountQuery,
+  isSecurityFeatureCountQuery,
+  isSneakerFeatureRecommendationQuery,
+  isSoySauceSubstituteCountQuery,
+  isSpecialEventLocationQuery,
+  isWeatherFeatureCountQuery,
+  isWritingPlaceRecommendationQuery,
+  planFocusedListQuery,
+  type FocusedListQueryPlan,
+} from "./focused-list-query-plan.js";
+
 export interface FocusedListRecallOptions {
   engine: ExplicitCueRecallEngine | null | undefined;
   sessionId?: string;
@@ -112,6 +128,7 @@ async function collectFocusedListItems(
 
   const items: EvidencePackItem[] = [];
   const seen = new Set<string>();
+  const focusedPlan = planFocusedListQuery(options.query);
   const searchResults = await engine.searchContextFull(
     buildFocusedListQuery(options.query, intent),
     normalizePositiveInteger(options.maxSearchResults ?? DEFAULT_MAX_SEARCH_RESULTS),
@@ -178,7 +195,7 @@ async function collectFocusedListItems(
           : undefined
       );
       if (candidateId && seen.has(candidateId)) continue;
-      if (!isFocusedListEvidence(candidate, options.query, intent)) continue;
+      if (!isFocusedListEvidence(candidate, focusedPlan, intent)) continue;
       if (candidateId) seen.add(candidateId);
       items.push(candidate);
     }
@@ -220,6 +237,7 @@ async function collectFocusedListScanItems(
     normalizePositiveInteger(options.maxScanWindowTokens ?? DEFAULT_SCAN_WINDOW_TOKENS),
   );
   const items: EvidencePackItem[] = [];
+  const focusedPlan = planFocusedListQuery(options.query);
 
   const fromTurn = Math.max(0, maxTurn - windowTurns + 1);
   const messages = await engine.expandContext(
@@ -236,7 +254,7 @@ async function collectFocusedListScanItems(
       role: message.role,
       content: message.content,
     };
-    if (!isFocusedListEvidence(candidate, options.query, intent)) continue;
+    if (!isFocusedListEvidence(candidate, focusedPlan, intent)) continue;
     items.push(candidate);
   }
 
@@ -251,6 +269,7 @@ function rankAndDedupeFocusedListItems(
   const seenIds = new Set<string>();
   const seenContent = new Set<string>();
   const ranked: RankedFocusedListItem[] = [];
+  const focusedPlan = planFocusedListQuery(query);
 
   for (const item of items) {
     const id = item.id ?? (
@@ -265,7 +284,7 @@ function rankAndDedupeFocusedListItems(
     seenContent.add(contentKey);
     ranked.push({
       ...item,
-      rank: scoreFocusedListEvidence(item, query, intent),
+      rank: scoreFocusedListEvidence(item, focusedPlan, intent),
     });
   }
 
@@ -591,18 +610,18 @@ function deriveSoySauceSubstituteCountCandidates(
 
 function isFocusedListEvidence(
   candidate: EvidencePackItem,
-  query: string,
+  plan: FocusedListQueryPlan,
   intent: FocusedListIntent,
 ): boolean {
   const content = candidate.content.toLowerCase();
-  const normalizedQuery = query.toLowerCase();
-  const overlap = countFocusedTermOverlap(content, normalizedQuery);
+  const normalizedQuery = plan.normalizedQuery;
+  const overlap = countFocusedTermsOverlap(content, plan.focusTerms);
 
   if (intent === "count") {
     if (candidate.role !== "user") {
       return false;
     }
-    if (isProbabilityCountQuery(query)) {
+    if (plan.isProbabilityCount) {
       const hasProbabilityCue =
         /\b(?:probability|calculation|calculate|formula|ratio)\b/.test(content) ||
         extractProbabilityFormulas(candidate.content).length > 0;
@@ -618,7 +637,7 @@ function isFocusedListEvidence(
         /\b(?:coin|coins|toss|tossing|dice|die|roll|rolling|heads)\b/.test(content) &&
         hasConfirmIntent(content);
     }
-    if (isWeatherFeatureCountQuery(query)) {
+    if (plan.isWeatherFeatureCount) {
       return (
         /\bweather app\b/.test(content) ||
         /\b(?:openweather|api response caching|localstorage|github pages|autocomplete|api error|error messages?|invalid city)\b/.test(
@@ -629,13 +648,13 @@ function isFocusedListEvidence(
           content,
         );
     }
-    if (isCoverLetterCountQuery(query)) {
+    if (plan.isCoverLetterCount) {
       return /\bcover letter\b/.test(content) &&
         /\b(?:submit|submitted|submitting|submission|revise|revised|revising|revision|draft|feedback|interview)\b/.test(
           content,
         );
     }
-    if (isSecurityFeatureCountQuery(query)) {
+    if (plan.isSecurityFeatureCount) {
       return /\b(?:password hash(?:ing)?|hash(?:ed|ing)? passwords?|generate_password_hash|check_password_hash|role-based access control|role based access control|rbac|admin|user roles?|permissions?|account lockout|lock(?:ed)? out|failed login attempts?)\b/.test(
         content,
       ) &&
@@ -643,7 +662,7 @@ function isFocusedListEvidence(
           content,
         );
     }
-    if (isSoySauceSubstituteCountQuery(query)) {
+    if (plan.isSoySauceSubstituteCount) {
       return isSoySauceSubstituteEvidenceText(content);
     }
     return overlap >= 2 &&
@@ -653,12 +672,12 @@ function isFocusedListEvidence(
   }
 
   if (intent === "recommendation") {
-    if (isWritingPlaceRecommendationQuery(query)) {
+    if (plan.isWritingPlaceRecommendation) {
       return /\b(?:writing|write|personal statement|library|cafe|coffee|quiet|focus|productive|productivity|morning|place|location)\b/.test(
         content,
       );
     }
-    if (isSneakerFeatureRecommendationQuery(query)) {
+    if (plan.isSneakerFeatureRecommendation) {
       return /\b(?:sneaker|shoe|nike|comfort|support|cushion|breathability|fit|break-in|injury|arch|festival|wear)\b/.test(
         content,
       );
@@ -670,8 +689,8 @@ function isFocusedListEvidence(
   }
 
   if (intent === "relation") {
-    if (isSpecialEventLocationQuery(query)) {
-      const personTerms = extractSpecialEventPersonTerms(normalizedQuery);
+    if (plan.isSpecialEventLocation) {
+      const personTerms = plan.specialEventPersonTerms;
       const hasPersonTerm = personTerms.length === 0 ||
         personTerms.some((term) => content.includes(term));
       return hasPersonTerm &&
@@ -682,7 +701,7 @@ function isFocusedListEvidence(
           content,
         );
     }
-    const relationTerms = extractRelationTerms(normalizedQuery);
+    const relationTerms = plan.relationTerms;
     const hasRelationTerm = relationTerms.some((term) => content.includes(term));
     return hasRelationTerm &&
       /\b(?:met|meet|meeting|introduced|connected|worked with|recommended|referred)\b/.test(content) &&
@@ -696,7 +715,7 @@ function isFocusedListEvidence(
 
 function scoreFocusedListEvidence(
   item: EvidencePackItem,
-  query: string,
+  plan: FocusedListQueryPlan,
   intent: FocusedListIntent,
 ): number {
   const content = item.content.toLowerCase();
@@ -704,27 +723,27 @@ function scoreFocusedListEvidence(
 
   if (item.role === "user") score += intent === "count" ? 12 : 5;
   if (item.role === "assistant") score += intent === "recommendation" ? 10 : 2;
-  score += countFocusedTermOverlap(content, query.toLowerCase()) * 2;
+  score += countFocusedTermsOverlap(content, plan.focusTerms) * 2;
 
   if (intent === "count") {
     if (hasConfirmIntent(content)) score += 8;
     if (extractProbabilityFormulas(item.content).length > 0) score += 10;
-    if (isWeatherFeatureCountQuery(query) && /\bweather app\b/.test(content)) score += 8;
-    if (isCoverLetterCountQuery(query) && /\bcover letter\b/.test(content)) score += 8;
-    if (isSecurityFeatureCountQuery(query) && /\b(?:password|role|rbac|permissions?|lockout|failed login)\b/.test(content)) {
+    if (plan.isWeatherFeatureCount && /\bweather app\b/.test(content)) score += 8;
+    if (plan.isCoverLetterCount && /\bcover letter\b/.test(content)) score += 8;
+    if (plan.isSecurityFeatureCount && /\b(?:password|role|rbac|permissions?|lockout|failed login)\b/.test(content)) {
       score += 10;
     }
-    if (isSoySauceSubstituteCountQuery(query) && isSoySauceSubstituteEvidenceText(content)) {
+    if (plan.isSoySauceSubstituteCount && isSoySauceSubstituteEvidenceText(content)) {
       score += 12;
     }
   } else {
     if (/\b(?:recommend|suggest|should|consider|places?|features?|tips?)\b/.test(content)) {
       score += 7;
     }
-    if (isWritingPlaceRecommendationQuery(query) && /\b(?:library|cafe|coffee|quiet|morning|productive)\b/.test(content)) {
+    if (plan.isWritingPlaceRecommendation && /\b(?:library|cafe|coffee|quiet|morning|productive)\b/.test(content)) {
       score += 10;
     }
-    if (isSneakerFeatureRecommendationQuery(query) && /\b(?:comfort|support|cushion|breathability|fit|break-in|injury|arch)\b/.test(content)) {
+    if (plan.isSneakerFeatureRecommendation && /\b(?:comfort|support|cushion|breathability|fit|break-in|injury|arch)\b/.test(content)) {
       score += 10;
     }
   }
@@ -736,14 +755,14 @@ function scoreFocusedListEvidence(
     if (/\b(?:where|location|place|at|in|on set|studio|hotel|conference|library|cafe|workshop|office|school|university)\b/.test(content)) {
       score += 10;
     }
-    if (isSpecialEventLocationQuery(query) && /\b(?:weekend getaway|anniversary dinner|resort|restaurant|venue)\b/.test(content)) {
+    if (plan.isSpecialEventLocation && /\b(?:weekend getaway|anniversary dinner|resort|restaurant|venue)\b/.test(content)) {
       score += 16;
       if (item.role === "user") score += 14;
-      score += extractSpecialEventPersonTerms(query.toLowerCase()).filter((term) =>
+      score += plan.specialEventPersonTerms.filter((term) =>
         content.includes(term)
       ).length * 8;
     }
-    score += extractRelationTerms(query.toLowerCase()).filter((term) =>
+    score += plan.relationTerms.filter((term) =>
       content.includes(term)
     ).length * 6;
   }
@@ -831,71 +850,12 @@ function focusedListTitle(intent: FocusedListIntent): string {
   return "Focused relation evidence";
 }
 
-function isProbabilityCountQuery(query: string): boolean {
-  const normalized = query.toLowerCase();
-  return /\b(?:probability|calculations?)\b/.test(normalized) &&
-    /\b(?:coin|coins|tossing|toss|dice|die|rolling|roll)\b/.test(normalized);
-}
-
-function isWeatherFeatureCountQuery(query: string): boolean {
-  const normalized = query.toLowerCase();
-  return /\bweather app\b/.test(normalized) &&
-    /\b(?:features?|concerns?|handle|wanting|wanted|mentioned)\b/.test(normalized);
-}
-
-function isCoverLetterCountQuery(query: string): boolean {
-  const normalized = query.toLowerCase();
-  return /\bcover letter\b/.test(normalized) &&
-    /\b(?:submit|submitted|submitting|submission|revise|revised|revising|revision|times?)\b/.test(
-      normalized,
-    );
-}
-
-function isSecurityFeatureCountQuery(query: string): boolean {
-  const normalized = query.toLowerCase();
-  return /\bhow many\b/.test(normalized) &&
-    /\b(?:security|authentication|authorization|auth|user roles?|roles?|permissions?)\b/.test(normalized) &&
-    /\b(?:features?|roles?|implement|across|sessions|trying)\b/.test(normalized);
-}
-
-function isSoySauceSubstituteCountQuery(query: string): boolean {
-  const normalized = query.toLowerCase();
-  return /\bhow many\b/.test(normalized) &&
-    /\bsoy sauce\b/.test(normalized) &&
-    /\bsubstitutes?\b/.test(normalized);
-}
-
 function isSoySauceSubstituteEvidenceText(content: string): boolean {
   return /\bsoy sauce\b/.test(content) &&
     /\b(?:coconut aminos|liquid aminos)\b/.test(content) &&
     /\b(?:substitute|replace|replaced|instead of|remov(?:e|ed|ing)|buy|buying|bought|use|using)\b/.test(
       content,
     );
-}
-
-function isWritingPlaceRecommendationQuery(query: string): boolean {
-  const normalized = query.toLowerCase();
-  return /\bwriting\b/.test(normalized) && /\b(?:places?|locations?|where|spend)\b/.test(normalized);
-}
-
-function isSneakerFeatureRecommendationQuery(query: string): boolean {
-  const normalized = query.toLowerCase();
-  return /\b(?:sneakers?|shoes?)\b/.test(normalized) &&
-    /\b(?:features?|pay attention|attention|should)\b/.test(normalized);
-}
-
-function isSpecialEventLocationQuery(query: string): boolean {
-  const normalized = query.toLowerCase();
-  return /\b(?:what|where|which)\b/.test(normalized) &&
-    /\b(?:special events?|planning with|take place|where will|events? am i planning)\b/.test(
-      normalized,
-    );
-}
-
-function extractSpecialEventPersonTerms(text: string): string[] {
-  return extractFocusedTerms(text).filter((term) =>
-    !SPECIAL_EVENT_STOP_WORDS.has(term) && term.length >= 4,
-  );
 }
 
 function hasConfirmIntent(content: string): boolean {
@@ -1054,28 +1014,12 @@ function numberWord(value: number): string | undefined {
   return NUMBER_WORDS[value];
 }
 
-function countFocusedTermOverlap(content: string, query: string): number {
-  const terms = extractFocusedTerms(query);
+function countFocusedTermsOverlap(content: string, terms: readonly string[]): number {
   let overlap = 0;
   for (const term of terms) {
     if (content.includes(term)) overlap += 1;
   }
   return overlap;
-}
-
-function extractFocusedTerms(text: string): string[] {
-  const terms = text.toLowerCase().match(/[a-z][a-z0-9-]{2,}/g) ?? [];
-  return [...new Set(terms.filter((term) =>
-    !FOCUSED_LIST_STOP_WORDS.has(term) &&
-    !/^\d+$/.test(term),
-  ))];
-}
-
-function extractRelationTerms(text: string): string[] {
-  return extractFocusedTerms(text).filter((term) =>
-    !RELATION_STOP_WORDS.has(term) &&
-    !/\b(?:met|meet|meeting|know|connected|introduced)\b/.test(term),
-  );
 }
 
 function normalizePositiveInteger(value: number): number {
@@ -1094,77 +1038,6 @@ function clipTextToBudget(text: string, maxChars: number): string {
   }
   return `${text.slice(0, maxChars - 3).trimEnd()}...`;
 }
-
-const FOCUSED_LIST_STOP_WORDS = new Set([
-  "about",
-  "across",
-  "after",
-  "also",
-  "and",
-  "are",
-  "before",
-  "between",
-  "can",
-  "could",
-  "did",
-  "different",
-  "does",
-  "for",
-  "from",
-  "have",
-  "how",
-  "into",
-  "many",
-  "mention",
-  "mentioned",
-  "next",
-  "off",
-  "pay",
-  "planning",
-  "should",
-  "some",
-  "spend",
-  "that",
-  "the",
-  "this",
-  "time",
-  "times",
-  "total",
-  "want",
-  "wanted",
-  "wanting",
-  "were",
-  "what",
-  "when",
-  "where",
-  "which",
-  "with",
-  "would",
-  "you",
-]);
-
-const RELATION_STOP_WORDS = new Set([
-  "did",
-  "how",
-  "know",
-  "meet",
-  "met",
-  "say",
-  "saying",
-  "when",
-  "where",
-]);
-
-const SPECIAL_EVENT_STOP_WORDS = new Set([
-  "events",
-  "event",
-  "planning",
-  "place",
-  "special",
-  "take",
-  "where",
-  "will",
-]);
 
 const NUMBER_WORDS: Record<number, string> = {
   0: "zero",
