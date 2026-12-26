@@ -256,6 +256,7 @@ export class LcmArchive {
 
   /** Get the highest turn_index for a session, or -1 if none. */
   getMaxTurnIndex(sessionId: string): number {
+    // SAFETY: MAX over one session's rows returns one row whose `max_turn` is NULL when none match.
     const row = this.prepared(
       "SELECT MAX(turn_index) as max_turn FROM lcm_messages WHERE session_id = ?",
     ).get(sessionId) as { max_turn: number | null } | undefined;
@@ -264,6 +265,7 @@ export class LcmArchive {
 
   /** Retrieve messages in a turn range (inclusive). */
   getMessages(sessionId: string, fromTurn: number, toTurn: number): LcmMessage[] {
+    // SAFETY: SELECT * over lcm_messages reads back exactly the LcmMessage column set.
     return this.prepared(
       "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index >= ? AND turn_index <= ? ORDER BY turn_index",
     ).all(sessionId, fromTurn, toTurn) as LcmMessage[];
@@ -426,6 +428,7 @@ export class LcmArchive {
         Math.max(cappedLimit, FTS_BM25_TWO_PASS_SEED_HITS),
       );
       params[params.length - 1] = firstPassLimit;
+      // SAFETY: each SELECT branch above projects `id, turn_index, role, content, session_id, rank`.
       const rows = this.prepared(sql).all(...params) as Array<{
         id: number;
         turn_index: number;
@@ -589,6 +592,7 @@ export class LcmArchive {
     const exactFileScoreParams = [...fileTerms];
     const sqlParams = [...exactFileScoreParams, ...whereParams, cappedLimit];
 
+    // SAFETY: the SELECT aliases every projected column to the LcmStructuredRecallMatch field set.
     const rows = this.preparedStructuredSearch(`
       SELECT
         p.id AS part_id,
@@ -619,6 +623,7 @@ export class LcmArchive {
 
   /** Get total message count for a session. */
   getMessageCount(sessionId: string): number {
+    // SAFETY: COUNT(*) always returns exactly one row carrying a numeric `cnt`.
     const row = this.prepared("SELECT COUNT(*) as cnt FROM lcm_messages WHERE session_id = ?")
       .get(sessionId) as { cnt: number };
     return row.cnt;
@@ -626,6 +631,7 @@ export class LcmArchive {
 
   /** Get total message count across all sessions. */
   getTotalMessageCount(): number {
+    // SAFETY: COUNT(*) over the whole table still returns a single numeric `cnt` row.
     const row = this.prepared("SELECT COUNT(*) as cnt FROM lcm_messages")
       .get() as { cnt: number };
     return row.cnt;
@@ -836,6 +842,11 @@ function asNullableString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+type AnalyzedFtsQuery = {
+  match: string;
+  contentWords: string[];
+};
+
 /**
  * One tokenization pass over the raw query: the sanitized FTS5 MATCH
  * expression and the lowered content-word vocabulary derive from the same
@@ -844,7 +855,7 @@ function asNullableString(value: unknown): string | null {
  * stopwords to focus on content words, falling back to all words when the
  * query is nothing but stopwords.
  */
-function analyzeFtsQuery(raw: string): { match: string; contentWords: string[] } {
+function analyzeFtsQuery(raw: string): AnalyzedFtsQuery {
   const words = raw
     .replace(FTS_NON_WORD, " ")
     .split(/\s+/)

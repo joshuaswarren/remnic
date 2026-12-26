@@ -97,11 +97,11 @@ test("structured search keeps at most 32 SQL shapes and evicts the least recentl
   ]);
   assert.equal(archive.getMessageCount("s1"), 1);
 
-  const shapes: { query: string; sessionId?: string }[] = [];
+  const structuredQueries: { query: string; sessionId?: string }[] = [];
   for (let n = 1; n <= 12; n += 1) {
     const files = Array.from({ length: n }, (_, i) => `file${i}.ts`).join(" ");
     for (const query of [files, `tool execute ${files}`]) {
-      shapes.push({ query }, { query, sessionId: "s1" });
+      structuredQueries.push({ query }, { query, sessionId: "s1" });
     }
   }
 
@@ -110,10 +110,10 @@ test("structured search keeps at most 32 SQL shapes and evicts the least recentl
   }
 
   const counts = countPrepares(db);
-  const [hot, cold] = shapes;
-  const newcomer = shapes[32];
+  const [hot, cold] = structuredQueries;
+  const newcomer = structuredQueries[32];
   assert.ok(hot && cold && newcomer);
-  for (const shape of shapes.slice(0, 32)) search(shape);
+  for (const request of structuredQueries.slice(0, 32)) search(request);
   assert.equal(counts.size, 32, "the workload warmed 32 distinct SQL texts");
 
   counts.clear();

@@ -287,6 +287,7 @@ function legacySearchWithContent(
   }
   const firstPassLimit = Math.min(100, Math.max(cappedLimit, FTS_BM25_TWO_PASS_SEED_HITS));
   params[params.length - 1] = firstPassLimit;
+  // SAFETY: each SELECT branch above projects `id, turn_index, role, content, session_id, rank`.
   const rows = db.prepare(sql).all(...params) as LegacyContentRow[];
 
   const queryTermsLower = new Set(queryWords);
@@ -294,6 +295,7 @@ function legacySearchWithContent(
   const bodies = seedRows.map((r) => r.content);
   const expansionTerms = extractRareNonQueryTermsFromHitBodies(bodies, queryTermsLower, STOPWORDS);
   const expansionQuery = buildSecondPassFtsQuery(expansionTerms);
+  // SAFETY: the expansion pass re-binds the same SELECT, so its rows keep the LegacyContentRow columns.
   const secondPass = expansionQuery
     ? (db.prepare(sql).all(expansionQuery, ...params.slice(1, -1), cappedLimit) as LegacyContentRow[])
     : [];
@@ -318,11 +320,13 @@ function legacySearchWithContent(
 
 /** The previous session bookkeeping reads: one fresh prepare per call each. */
 function legacySessionMeta(db: BetterSqlite3Database, sessionId: string, limit: number) {
+  // SAFETY: MAX over one session's rows returns one row whose `max_turn` is NULL when none match.
   const maxTurn = (
     db
       .prepare("SELECT MAX(turn_index) as max_turn FROM lcm_messages WHERE session_id = ?")
       .get(sessionId) as { max_turn: number | null } | undefined
   )?.max_turn ?? -1;
+  // SAFETY: MAX over one session's leaf summaries returns one row with a nullable `last_end`.
   const lastEnd = (
     db
       .prepare(
@@ -335,11 +339,13 @@ function legacySessionMeta(db: BetterSqlite3Database, sessionId: string, limit: 
       "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index, id LIMIT ?",
     )
     .all(sessionId, lastEnd, limit);
+  // SAFETY: COUNT(*) over the filtered session rows returns one row carrying a numeric `n`.
   const unsummarizedCount = (
     db
       .prepare("SELECT COUNT(*) as n FROM lcm_messages WHERE session_id = ? AND turn_index > ?")
       .get(sessionId, lastEnd) as { n: number }
   ).n;
+  // SAFETY: COUNT(*) over one session returns one row carrying a numeric `cnt`.
   const count = (
     db
       .prepare("SELECT COUNT(*) as cnt FROM lcm_messages WHERE session_id = ?")
