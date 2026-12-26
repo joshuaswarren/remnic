@@ -410,10 +410,10 @@ export function canonicalizeFactsCsc(
       objects: Map<string, string>;
     } | null = null;
     if (!historyFree) {
-      const seen: { subjects: string[]; predicates: string[]; objects: string[] } = {
-        subjects: [],
-        predicates: [],
-        objects: [],
+      const seen = {
+        subjects: new Set<string>(),
+        predicates: new Set<string>(),
+        objects: new Set<string>(),
       };
       for (const member of members) {
         const fact = facts[member]!;
@@ -421,17 +421,17 @@ export function canonicalizeFactsCsc(
           const s = fact.subject === undefined ? "" : normalize(fact.subject);
           const p = fact.predicate === undefined ? "" : normalize(fact.predicate);
           const o = fact.object === undefined ? "" : normalize(fact.object);
-          if (s !== "" && !seen.subjects.includes(s)) seen.subjects.push(s);
-          if (p !== "" && !seen.predicates.includes(p)) seen.predicates.push(p);
-          if (o !== "" && !seen.objects.includes(o)) seen.objects.push(o);
+          if (s !== "") seen.subjects.add(s);
+          if (p !== "") seen.predicates.add(p);
+          if (o !== "") seen.objects.add(o);
         } catch {
           // Per-fact fallback applies in pass 2.
         }
       }
       fieldMaps = {
-        subjects: buildCanonicalFieldMap(seen.subjects),
-        predicates: buildCanonicalFieldMap(seen.predicates),
-        objects: buildCanonicalFieldMap(seen.objects),
+        subjects: buildCanonicalFieldMap([...seen.subjects]),
+        predicates: buildCanonicalFieldMap([...seen.predicates]),
+        objects: buildCanonicalFieldMap([...seen.objects]),
       };
       clusters[clusterIdx]!.anchors = {
         subjects: [...new Set(fieldMaps.subjects.values())],
