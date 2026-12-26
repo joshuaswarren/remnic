@@ -115,7 +115,7 @@ function benchRowUpdates(dir: string, ids: string[], reps: number): void {
     params: () => (i % 2 === 0 ? [id] : ["facts/bench.md", 1, id]),
   }));
 
-  function replay(reuse: boolean): { ms: number; prepares: number } {
+  function replay(reuse: boolean) {
     const db = openBetterSqlite3(dbPath, { fileMustExist: true });
     const statements = new Map<string, BetterSqlite3.Statement<unknown[]>>();
     let prepares = 0;
