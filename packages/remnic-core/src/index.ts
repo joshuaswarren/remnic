@@ -1460,6 +1460,7 @@ export * from "./maintenance/atomic-file.js";
 export * from "./eval-trajectory.js";
 export * from "./memorax-eval-framework.js";
 export * from "./active-memory-exports.js";
+export type { ActiveContextMessage } from "./active-memory-exports.js";
 
 // RustScrapling (`rscr ledger`) SHA-256 web-provenance ingestion bridge
 export * from "./rustscrapling-ledger.js";
