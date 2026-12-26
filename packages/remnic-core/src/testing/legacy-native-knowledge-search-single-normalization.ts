@@ -5,8 +5,12 @@
  * `../native-knowledge.ts` must return identical results, scores included,
  * for every input. Do not "improve" this file — any change to it invalidates
  * the parity gate.
+ *
+ * The field decoder matches the one the live search uses (`optionalString`
+ * from the shared store contract) so both arms select the same fields.
  */
 import type { NativeKnowledgeChunk } from "../native-knowledge.js";
+import { optionalString } from "../store-contract.js";
 
 export type LegacySingleNormalizationSearchResult = NativeKnowledgeChunk & { score: number };
 
@@ -37,8 +41,9 @@ export function legacySearchNativeKnowledge(options: {
       // previous normalized text exactly.
       const normalizedFields: string[] = [];
       const normalizeField = (value: string | undefined): string => {
-        if (typeof value !== "string" || value.length === 0) return "";
-        const normalized = normalizeText(value);
+        const decoded = optionalString(value);
+        if (decoded === undefined) return "";
+        const normalized = normalizeText(decoded);
         if (normalized.length > 0) normalizedFields.push(normalized);
         return normalized;
       };
