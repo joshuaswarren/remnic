@@ -17,7 +17,7 @@ test("positionToByteOffset: negative line clamps to line 0", () => {
   assert.equal(positionToByteOffset(CONTENT, { line: -3, character: 2 }, MAP), 2);
 });
 
-test("positionToByteOffset: non-finite line clamps to line 0", () => {
+test("positionToByteOffset: non-finite line clamps to a valid line", () => {
   assert.equal(positionToByteOffset(CONTENT, { line: Number.NaN, character: 1 }, MAP), 1);
   assert.equal(positionToByteOffset(CONTENT, { line: Number.POSITIVE_INFINITY, character: 0 }, MAP), 12);
 });

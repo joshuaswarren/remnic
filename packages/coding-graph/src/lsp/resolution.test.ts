@@ -140,12 +140,16 @@ test("mapLocationToNode: malformed wire locations are skipped, not thrown on", (
   // well-formed location still maps.
   const locator: NodeLocator = (_path, byteOffset) =>
     byteOffset >= 0 && byteOffset < 10 ? "mod.target" : null;
-  const malformed = [
+  // SAFETY: the malformed shapes are intentionally not LspLocation — the
+  // test feeds them through the same unchecked cast definition() applies
+  // to the wire reply, so the element types cannot satisfy the target.
+  const malformedWire: unknown[] = [
     { range: { start: { line: 0, character: 1 } } },
     { uri: "file:///src/target.ts", range: null },
-    { uri: "file:///src/target.ts", range: { end: { line: 0, character: 3 } } },
+    { uri: "file:///src/target.ts", range: { start: null, end: { line: 0, character: 3 } } },
     { uri: "file:///src/target.ts" },
-  ] as unknown as LspLocation[];
+  ];
+  const malformed = malformedWire as LspLocation[];
   const good: LspLocation[] = [
     {
       uri: "file:///src/target.ts",

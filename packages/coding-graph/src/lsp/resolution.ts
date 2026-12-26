@@ -490,7 +490,9 @@ export function mapLocationToNode(
   for (const loc of locations) {
     // definition() casts the wire reply straight to LspLocation[] — a
     // location without a string uri or a range.start object would throw
-    // inside positionToByteOffset. Skip it like an unindexed file.
+    // inside positionToByteOffset. Skip it like an unindexed file. The
+    // typeof checks ARE the boundary decode of the cast wire shape.
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof
     if (typeof loc?.uri !== "string" || loc.range?.start === null || typeof loc.range?.start !== "object") {
       continue;
     }
