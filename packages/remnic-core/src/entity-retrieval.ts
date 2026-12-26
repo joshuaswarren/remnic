@@ -1,5 +1,5 @@
 import { resolveCapabilities, resolveNamespaceCapabilities } from "./capabilities.js";
-import { readNativeChunks } from "./entity-recall-reads.js";
+import { readNativeChunks, resolveEntityIndexStorages } from "./entity-recall-reads.js";
 import { renderAuthorityBoundContent } from "./recall-context-composition.js";
 import { createHash } from "node:crypto";
 import { sanitizeMemoryContent } from "./sanitize.js";
@@ -25,7 +25,6 @@ import {
 import { applyCarriedMemorySnippets, type CarriedMemorySnippet } from "./entity-mention-carry.js";
 import { ENTITY_ABSTENTION, withReliableClaims } from "./entity-claim-confidence.js";
 import { calibratedConfidence } from "./memory-worth.js";
-import { shouldFilterSupersededFromRecall } from "./temporal-supersession.js";
 import {
   entityMentionCacheGeneration,
   entityMentionIdentity,
@@ -268,35 +267,6 @@ function buildAliasIndex(entries: EntityMentionIndexEntry[]): Map<string, Entity
   }
   return index;
 }
-async function resolveEntityIndexStorages(
-  storage: StorageManager,
-  config: PluginConfig,
-  recallNamespaces?: string[],
-  namespaceStorage?: (namespace: string) => Promise<StorageManager>,
-): Promise<StorageManager[]> {
-  if (
-    !resolveNamespaceCapabilities(config).namespaces ||
-    !namespaceStorage ||
-    !recallNamespaces ||
-    recallNamespaces.length === 0
-  ) {
-    return [storage];
-  }
-  const storages: StorageManager[] = [];
-  const seenDirs = new Set<string>();
-  for (const namespace of uniqueStrings(recallNamespaces)) {
-    try {
-      const scopedStorage = await namespaceStorage(namespace);
-      const storageDir = path.resolve(scopedStorage.dir);
-      if (seenDirs.has(storageDir)) continue;
-      seenDirs.add(storageDir);
-      storages.push(scopedStorage);
-    } catch {
-      continue;
-    }
-  }
-  return storages.length > 0 ? storages : [storage];
-}
 type CarriedMemorySnippets = Map<string, CarriedMemorySnippet>;
 
 function carriedMemorySnippets(index: EntityMentionIndex): CarriedMemorySnippets {
@@ -394,12 +364,7 @@ async function linkMemorySnippets(
   for (const memory of memories) {
     scanned += 1;
     await yieldEntityRecallScanEvery(scanned, abortSignal);
-    if (
-      currentOnly &&
-      shouldFilterSupersededFromRecall(memory.frontmatter, { enabled: true, includeInRecall: false })
-    ) {
-      continue;
-    }
+    if (currentOnly && (memory.frontmatter.status ?? "active") !== "active") continue;
     const entry = entities.get(memory.frontmatter.entityRef ?? "");
     if (!entry) continue;
     const snippet = await readMemorySnippet(memory);
@@ -440,11 +405,10 @@ async function withCurrentMemorySnippets(
   return current;
 }
 
-const CURRENT_ONLY_INDEX_MODE = "current-only";
-
 async function buildEntityMentionIndex(
   storage: StorageManager,
   config: PluginConfig,
+  scopeKey: string,
   recallNamespaces?: string[],
   namespaceStorage?: (namespace: string) => Promise<StorageManager>,
   nativeChunksOverride?: NativeKnowledgeChunk[],
@@ -595,12 +559,7 @@ async function buildEntityMentionIndex(
       // stamped identity claims. Only a full memory rescan may stamp a
       // cold-servable identity; a carried build's sidecar must stay absent.
       carrySnippets ? undefined : mentionIdentityBefore,
-      entityMentionScopeKey(
-        recallNamespaces,
-        storages,
-        nativeEntityIndexRevision(nativeChunks),
-        currentOnly ? CURRENT_ONLY_INDEX_MODE : "",
-      ),
+      scopeKey,
     );
   }
   if (pendingSnippetReconcile) index.pendingSnippetReconcile = true;
@@ -1058,11 +1017,13 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
   const nativeChunks = await readNativeChunks(options.config, options.recallNamespaces, options.abortSignal);
   checkEntityRecallAbort(options.abortSignal);
   const currentOnly = options.currentOnly === true;
+  // A status-only rewrite is deliberately mention-epoch neutral. Strict
+  // recalls must miss rather than serve or carry snippets from that old scope.
   const scopeKey = entityMentionScopeKey(
     options.recallNamespaces,
     indexStorages,
     nativeEntityIndexRevision(nativeChunks),
-    currentOnly ? CURRENT_ONLY_INDEX_MODE : "",
+    currentOnly ? `current-only:${indexStorages.map((storage) => storage.getMemoryLifecycleVersion()).join(",")}` : "",
   );
   // A warm slot for this exact scope already holds an index at least as
   // fresh as the persisted file; run the fast no-candidate absence check on
@@ -1108,6 +1069,7 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
     buildFull: (signal) => buildEntityMentionIndex(
       options.storage,
       options.config,
+      scopeKey,
       options.recallNamespaces,
       options.namespaceStorage,
       nativeChunks,
@@ -1119,6 +1081,7 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
     rebuildEntities: (previous, signal) => buildEntityMentionIndex(
       options.storage,
       options.config,
+      scopeKey,
       options.recallNamespaces,
       options.namespaceStorage,
       nativeChunks,

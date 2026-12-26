@@ -94,11 +94,7 @@ test("currentOnly drops superseded memory snippets without narrowing the unfilte
   await withDir(async (memoryDir, storage) => {
     const entityRef = await storage.writeEntity("Bob", "person", []);
     await storage.writeMemory("fact", "Bob runs the current deploy.", { source: "test", entityRef });
-    await storage.writeMemory("fact", "Bob ran the retired deploy.", {
-      source: "test",
-      entityRef,
-      status: "superseded",
-    });
+    const retiring = await storage.writeMemory("fact", "Bob ran the retired deploy.", { source: "test", entityRef });
     const transcriptEntries: TranscriptEntry[] = [];
     const base = {
       storage,
@@ -114,6 +110,10 @@ test("currentOnly drops superseded memory snippets without narrowing the unfilte
     const unfiltered = await buildEntityRecallSection({ ...base });
     assert.ok(unfiltered, "the unfiltered section builds");
     assert.match(unfiltered, /retired deploy/, "the unfiltered corpus still carries history");
+    const warmStrict = await buildEntityRecallSection({ ...base, currentOnly: true });
+    assert.ok(warmStrict);
+    assert.match(warmStrict, /retired deploy/, "the strict slot links it before the status changes");
+    assert.equal(await storage.updateMemoryFrontmatter(retiring.id, { status: "superseded" }), true);
     const filtered = await buildEntityRecallSection({ ...base, currentOnly: true });
     assert.ok(filtered, "the filtered section builds");
     assert.match(filtered, /current deploy/, "the active snippet still links");

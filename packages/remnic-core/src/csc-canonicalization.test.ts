@@ -308,6 +308,27 @@ test("a throwing normalizer triggers the single-fact fallback", () => {
   assert.equal(result.facts[1]!.canonicalizationApplied, true);
 });
 
+test("a transient normalizer failure stays a raw fallback without re-normalizing the fact", () => {
+  let calls = 0;
+  const result = canonicalizeFactsCsc(
+    [fact("first", { subject: "X" }), fact("second", { subject: "X" })],
+    [vec(0), vec(0)],
+    {
+      neighborCount: 1,
+      normalizer: (value) => {
+        calls += 1;
+        if (calls === 1) throw new Error("normalize failed");
+        return value.toLowerCase();
+      },
+    },
+  );
+  assert.equal(result.clusters.length, 1);
+  assert.deepEqual(result.facts.map(({ subject, canonicalizationApplied }) =>
+    [subject, canonicalizationApplied]), [["X", false], ["x", true]]);
+  assert.notEqual(result.facts[0]?.canonicalKey, result.facts[1]?.canonicalKey);
+  assert.equal(calls, 2);
+});
+
 test("canonicalization is deterministic — identical inputs give identical output", () => {
   const facts = [
     fact("a", { subject: "X" }),
