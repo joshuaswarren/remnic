@@ -168,6 +168,53 @@ test("identical source without session anchors is never independent (fail closed
   assert.equal(decision.echoSuppressedCount, 1);
 });
 
+test("a different source with only the seed anchored is never independent (echo can re-label)", () => {
+  // The seed's own session can write an unanchored restatement under a
+  // different source; a missing anchor on the evidence side must not let the
+  // source string carry the "different provenance" proof on its own.
+  const seed = fakeMemory({
+    id: "seed-1",
+    content: SEED_TEXT,
+    created: "2026-08-01T10:00:00.000Z",
+    status: "pending_review",
+    source: "observe",
+    structuredAttributes: { sessionKey: "session-a" },
+  });
+  const echo = fakeMemory({
+    id: "ev-1",
+    content: RESTATE_TEXT,
+    created: "2026-08-02T10:00:00.000Z",
+    source: "import",
+  });
+  const decision = evaluateSeedGraduation(seed, [echo], { config: ENABLED });
+  assert.equal(decision.decision, "hold");
+  assert.equal(decision.corroborationCount, 0);
+  assert.equal(decision.echoSuppressedCount, 1);
+});
+
+test("a different source with only the evidence anchored is never independent", () => {
+  // Symmetric case: the seed is unanchored, so it may share the evidence's
+  // session — a different source label cannot prove otherwise.
+  const seed = fakeMemory({
+    id: "seed-1",
+    content: SEED_TEXT,
+    created: "2026-08-01T10:00:00.000Z",
+    status: "pending_review",
+    source: "observe",
+  });
+  const lookalike = fakeMemory({
+    id: "ev-1",
+    content: RESTATE_TEXT,
+    created: "2026-08-02T10:00:00.000Z",
+    source: "import",
+    structuredAttributes: { sessionKey: "session-b" },
+  });
+  const decision = evaluateSeedGraduation(seed, [lookalike], { config: ENABLED });
+  assert.equal(decision.decision, "hold");
+  assert.equal(decision.corroborationCount, 0);
+  assert.equal(decision.echoSuppressedCount, 1);
+});
+
 test("a session that recalled the seed cannot corroborate it (quoted-back echo)", () => {
   const seed = fakeMemory({
     id: "seed-1",
@@ -415,6 +462,10 @@ test("a same-session negation is a draft correction, not a contradiction", () =>
     content: RESTATE_TEXT,
     created: "2026-08-02T10:00:00.000Z",
     source: "wearable:limitless",
+    // Anchored to a different session: under the one-sided-anchor
+    // fail-closed rule an unanchored row cannot prove independence from
+    // the session that wrote the seed.
+    structuredAttributes: { sessionKey: "session-b" },
   });
   const decision = evaluateSeedGraduation(seed, [retraction, corroborator], {
     config: ENABLED,
