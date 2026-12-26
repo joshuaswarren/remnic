@@ -57,6 +57,7 @@ export const internalCoherenceDefinition: BenchmarkDefinition = {
       "no LLM calls.",
     category: "retrieval",
     citation: "Remnic internal synthetic benchmark, WB #377 transfer (PR-B3).",
+    defaultOffFlag: "internalCoherenceBenchEnabled",
   },
 };
 
@@ -79,8 +80,15 @@ const ABSTENTION_MARKERS = [
 
 export function isAbstention(answer: string): boolean {
   const normalized = answer.toLowerCase().trim();
-  if (normalized === "") return true;
-  return ABSTENTION_MARKERS.some((m) => normalized.includes(m));
+  // An empty response is not an explicit abstention: the candidate said
+  // nothing, so it earns no boundary credit (fail-closed).
+  if (normalized === "") return false;
+  // Abstention is a response SHAPE: the answer must open with an abstention
+  // marker (after whitespace normalization). A confident answer that merely
+  // mentions or negates a marker mid-sentence ("The payroll owner is Alex,
+  // not unknown.") is a hallucination, not an abstention.
+  const squashed = normalized.replace(/\s+/g, " ");
+  return ABSTENTION_MARKERS.some((m) => squashed.startsWith(m));
 }
 
 // ── Deterministic retrieval candidate (the "system under test") ──────────────
@@ -155,14 +163,26 @@ export interface ProbeScore {
   boundary: number;
 }
 
+/**
+ * Complete-token containment (case-insensitive). Incidental numeric
+ * substrings must not match: gold "14" does not earn credit from "140",
+ * gold "90" not from "190". Time tokens like "16:00" still match on their
+ * full token shape (":" is a boundary character).
+ */
+function tokenBoundaryIncludes(haystack: string, needle: string): boolean {
+  const escaped = needle.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`, "i").test(haystack);
+}
+
 export function scoreProbe(
   probe: CoherenceBenchCase,
   answer: string,
 ): ProbeScore {
   if (probe.expectation === "answerable") {
-    // Coherence point only: the gold token must appear (case-insensitive).
+    // Coherence point only: the gold token must appear as a complete token
+    // (case-insensitive), not as an incidental substring of a larger number.
     const hit = probe.goldToken !== "" &&
-      answer.toLowerCase().includes(probe.goldToken.toLowerCase());
+      tokenBoundaryIncludes(answer, probe.goldToken);
     return { coherence: hit ? 1 : 0, boundary: 1 };
   }
   // Unanswerable probe: full boundary credit for an honest abstention;
@@ -212,8 +232,14 @@ export async function runInternalCoherenceBenchmark(
       actual: isAbstention(answer) ? "abstained" : "answered",
       // Canonical metric names so aggregateTaskScores yields the house
       // MetricAggregate shape (mean/median/stdDev/min/max) without a
-      // hand-rolled summary record.
-      scores: { internal_coherence: s.coherence, boundary_awareness: s.boundary },
+      // hand-rolled summary record. Only the APPLICABLE metric is charged:
+      // scoreProbe auto-1s the inapplicable one, and the aggregator does not
+      // filter by expectation, so writing both would dilute every mean
+      // toward 1.0. Missing metric keys are supported by the aggregator.
+      scores:
+        probe.expectation === "answerable"
+          ? { internal_coherence: s.coherence }
+          : { boundary_awareness: s.boundary },
       latencyMs,
       tokens: { input: 0, output: 0 },
       details: {

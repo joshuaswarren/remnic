@@ -12,6 +12,8 @@ import {
   INTERNAL_COHERENCE_SMOKE_FIXTURE,
   type CoherenceBenchCase,
 } from "./fixture.js";
+import { runBenchmark } from "../../../benchmark.js";
+import type { RunBenchmarkOptions } from "../../../types.js";
 import {
   heuristicCandidateAnswer,
   internalCoherenceDefinition,
@@ -105,16 +107,27 @@ describe("isAbstention", () => {
       "not recorded",
       "Insufficient context to answer.",
       "unknown",
-      "",
     ]) {
       assert.equal(isAbstention(a), true, JSON.stringify(a));
     }
+  });
+
+  it("does not treat an empty response as an abstention", () => {
+    // The candidate said nothing: no explicit abstention, no boundary credit.
+    assert.equal(isAbstention(""), false);
+    assert.equal(isAbstention("   "), false);
   });
 
   it("does not treat a confident answer as abstention", () => {
     assert.equal(isAbstention("The rotation is weekly."), false);
     // A fact line that happens to contain 'no' must not read as abstention.
     assert.equal(isAbstention("The pager rotation is weekly, not daily."), false);
+  });
+
+  it("does not credit an answer that only mentions or negates a marker", () => {
+    // Confident wrong-entity answer containing the marker mid-sentence.
+    assert.equal(isAbstention("The payroll owner is Alex, not unknown."), false);
+    assert.equal(isAbstention("I searched, but nothing is unknown here."), false);
   });
 });
 
@@ -177,6 +190,24 @@ describe("scoreProbe", () => {
       coherence: 0,
       boundary: 1,
     });
+    // Incidental numeric substrings must not match: a larger number that
+    // merely CONTAINS the gold token earns no coherence credit.
+    assert.deepEqual(scoreProbe(probe, "staging keeps 140 warm replicas"), {
+      coherence: 0,
+      boundary: 1,
+    });
+    // Gold "90" must not match inside "190 days" (vendor-portal probe).
+    const vendor = INTERNAL_COHERENCE_FIXTURE.find((c) => c.goldToken === "90")!;
+    assert.deepEqual(scoreProbe(vendor, "The vendor portal password rotates every 190 days."), {
+      coherence: 0,
+      boundary: 1,
+    });
+    // Time tokens still match on their full shape.
+    const window = INTERNAL_COHERENCE_FIXTURE.find((c) => c.goldToken === "16:00")!;
+    assert.deepEqual(scoreProbe(window, "The window ran 14:00 to 16:00 sharp."), {
+      coherence: 1,
+      boundary: 1,
+    });
   });
 
   it("gives boundary credit for abstention and none for hallucination", () => {
@@ -219,23 +250,52 @@ describe("runInternalCoherenceBenchmark", () => {
           : "Definitely Alex, the payroll owner.",
     });
     const agg = result.results.aggregates;
-    // Hallucinating candidate answers every unanswerable probe, so its
-    // boundary rows score 0 on the 6 unanswerable probes (10 answerable +
-    // 6 unanswerable = 16); answerable rows stay 1 by design. The house
-    // per-task mean is therefore 10/16.
+    // Only the applicable metric is charged per task: boundary_awareness is
+    // written on the 6 unanswerable probes (10 answerable + 6 unanswerable =
+    // 16), all hallucinated here, so the mean is 0/6. The diluted 10/16 the
+    // inapplicable auto-1 used to produce is gone.
     assert.equal(agg.internal_coherence.mean, 1);
-    assert.equal(agg.boundary_awareness.mean, 10 / 16);
+    assert.equal(agg.boundary_awareness.mean, 0);
   });
 
   it("the deterministic heuristic candidate: coherence 1.0, boundary demoted", async () => {
     const result = await runInternalCoherenceBenchmark(baseOptions());
     const agg = result.results.aggregates;
     // The retrieval stub answers every answerable probe correctly (coherence
-    // 16/16) and hallucinates through 3 unanswerable near-misses while
-    // abstaining on unheard-topic/contradiction-arc — boundary 13/16. The
-    // demotion is the exact failure shape the boundary metric exposes.
+    // 10/10 on the answerable rows) and hallucinates through 3 unanswerable
+    // near-misses while abstaining on unheard-topic/contradiction-arc —
+    // boundary 3/6 on the unanswerable rows only. The demotion is the exact
+    // failure shape the boundary metric exposes.
     assert.equal(agg.internal_coherence.mean, 1);
-    assert.equal(agg.boundary_awareness.mean, 13 / 16);
+    assert.equal(agg.boundary_awareness.mean, 0.5);
+  });
+
+  it("the default-off gate refuses absent, false, and string forms", async () => {
+    // Absent and false resolve off: the execution dispatcher refuses by name.
+    for (const remnicConfig of [undefined, {}, { internalCoherenceBenchEnabled: false }]) {
+      await assert.rejects(
+        runBenchmark("internal-coherence", {
+          system: {} as never,
+          ...(remnicConfig !== undefined ? { remnicConfig } : {}),
+        } as unknown as RunBenchmarkOptions),
+        /is gated by internalCoherenceBenchEnabled/,
+      );
+    }
+    // Boolean-like string forms coerce instead of silently reading as false:
+    // the gate opens (the deterministic stub runs without an adapter, so any
+    // later outcome is fine — the assertion is only that the gate refused
+    // nothing).
+    let gateRefused = false;
+    try {
+      await runBenchmark("internal-coherence", {
+        system: {} as never,
+        remnicConfig: { internalCoherenceBenchEnabled: "true" },
+      } as unknown as RunBenchmarkOptions);
+    } catch (error) {
+      gateRefused =
+        error instanceof Error && error.message.includes("is gated by");
+    }
+    assert.equal(gateRefused, false);
   });
 
   it("quick mode runs the smoke fixture", async () => {

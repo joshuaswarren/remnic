@@ -1216,11 +1216,47 @@ async function loadBenchDefinitionsFromPackage(): Promise<BenchmarkDefinition[] 
 const MISSING_BENCH_RUNTIME_HINT =
   "@remnic/bench. Build the workspace packages (or install @remnic/bench) and retry.";
 
+/**
+ * Boolean-like config flag coercion for the --all expansion gate (mirrors
+ * the bench-side remnicConfigFlagOn contract: absent/false-ish are off,
+ * true/"true"/"1"/"yes"/"on" are on, anything else is a named failure).
+ */
+function remnicConfigFlagOn(record: Record<string, unknown>, key: string): boolean {
+  const value = record[key];
+  if (value === undefined || value === null) return false;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (["true", "1", "yes", "on"].includes(normalized)) return true;
+    if (["false", "0", "no", "off", ""].includes(normalized)) return false;
+  }
+  throw new Error(
+    `${key} must be a boolean when provided; received ${String(value)}.`,
+  );
+}
+
+function readRawRemnicConfigRecord(): Record<string, unknown> {
+  const configPath = resolveConfigPath();
+  const raw = fs.existsSync(configPath)
+    ? JSON.parse(fs.readFileSync(configPath, "utf8"))
+    : {};
+  return resolveRemnicConfigRecord(raw);
+}
+
 async function resolveAllBenchmarks(): Promise<string[]> {
   const packageBenchmarks = await loadBenchDefinitionsFromPackage();
   if (packageBenchmarks) {
+    // Default-off alpha gates: a definition that declares defaultOffFlag is
+    // excluded from --all expansion unless its flag resolves true, so the
+    // all-benchmark selection cannot sweep an opt-in family into a run.
+    const configRecord = readRawRemnicConfigRecord();
     return packageBenchmarks
       .filter((entry) => entry.runnerAvailable)
+      .filter(
+        (entry) =>
+          !entry.meta.defaultOffFlag ||
+          remnicConfigFlagOn(configRecord, entry.meta.defaultOffFlag),
+      )
       .map((entry) => entry.id);
   }
   return [];
