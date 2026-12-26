@@ -213,7 +213,7 @@ export function buildReviewDeckPage(
 
 function reviewDeckConfidence(row: Pick<ReviewDeckSourceRow, "confidence">): number {
   const raw = row.confidence;
-  if (typeof raw !== "number" || !Number.isFinite(raw)) return 0.5;
+  if (raw === undefined || !Number.isFinite(raw)) return 0.5;
   return Number(Math.min(1, Math.max(0, raw)).toFixed(6));
 }
 
