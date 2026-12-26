@@ -58,6 +58,14 @@ test("a zero-norm embedding can only land in a singleton cluster", () => {
     { neighborCount: 1, similarityThreshold: 0 },
   );
   assert.equal(floored.clusters.length, 2);
+  // Two identical zero-norm embeddings score CSC_ZERO_NORM_SIMILARITY,
+  // not 1 — the identical-vector fast path never bypasses the guard.
+  const bothZero = canonicalizeFactsCsc(
+    [fact("zeroA"), fact("zeroB")],
+    [[0, 0], [0, 0]],
+    { neighborCount: 1, similarityThreshold: 0 },
+  );
+  assert.equal(bothZero.clusters.length, 2);
 });
 
 test("cosine similarity survives huge and tiny magnitudes", () => {

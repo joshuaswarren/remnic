@@ -134,16 +134,6 @@ function cscNormalize(surface: string): string {
 const CSC_ZERO_NORM_SIMILARITY = -2;
 
 function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
-  // Identical vectors score exactly 1: accumulation can round down to
-  // 0.9999999999999998, which would wrongly reject the pair at
-  // similarityThreshold 1.
-  if (a.length === b.length) {
-    let identical = a.length > 0;
-    for (let i = 0; i < a.length; i += 1) {
-      if (a[i] !== b[i]) { identical = false; break; }
-    }
-    if (identical) return 1;
-  }
   // Accumulate on max-scaled components: raw products overflow to
   // Infinity for components like 1e200 (dot/norms NaN out), and tiny
   // magnitudes like 1e-200 underflow the norms to 0, which would read as
@@ -156,7 +146,19 @@ function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
     if (absA > maxA) maxA = absA;
     if (absB > maxB) maxB = absB;
   }
+  // Zero-norm first: identical zero vectors must still score
+  // CSC_ZERO_NORM_SIMILARITY, never 1 — the singleton guarantee holds.
   if (maxA === 0 || maxB === 0) return CSC_ZERO_NORM_SIMILARITY;
+  // Identical vectors score exactly 1: accumulation can round down to
+  // 0.9999999999999998, which would wrongly reject the pair at
+  // similarityThreshold 1.
+  if (a.length === b.length) {
+    let identical = true;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) { identical = false; break; }
+    }
+    if (identical) return 1;
+  }
   let dot = 0;
   let normA = 0;
   let normB = 0;
