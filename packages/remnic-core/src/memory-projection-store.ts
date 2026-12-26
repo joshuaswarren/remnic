@@ -14,6 +14,8 @@ import type {
   MemoryStatus,
 } from "./types.js";
 import { log } from "./logger.js";
+import { closeProjectionReadHandle, createProjectionReadPool } from "./memory-projection-read-pool.js";
+import { setProjectionReadPoolDrain } from "./maintenance/projection-publish.js";
 import { PROJECTION_ROW_CHANGES_SQL } from "./memory-projection-row-changes.js";
 import { applyProjectionRowUpdate } from "./memory-projection-row-updates.js";
 import { ensureMemoryCurrentCategoryStatusIndex } from "./memory-projection-indexes.js";
@@ -156,17 +158,25 @@ function migrateProjectionSchemaIfNeeded(memoryDir: string): void {
   }
 }
 
-export function memoryCurrentSelectExpressions(db: BetterSqlite3Database): {
-  tagsJson: string; previewText: string; hasPathValid: boolean;
-  privateRecord: string; hasPrivateRecord: boolean;
-} {
-  const columns = listTableColumns(db, "memory_current");
+interface MemoryCurrentSelectExpressions {
+  tagsJson: string;
+  previewText: string;
+  hasPathValid: boolean;
+  privateRecord: string;
+  hasPrivateRecord: boolean;
+}
+
+function selectExpressionsFromColumns(columns: Set<string>): MemoryCurrentSelectExpressions {
   return {
     tagsJson: columns.has("tags_json") ? "tags_json" : `'[]' AS tags_json`,
     previewText: columns.has("preview_text") ? "preview_text" : `'' AS preview_text`, hasPathValid: columns.has("path_valid"),
     privateRecord: columns.has("private_record") ? "private_record" : "0 AS private_record",
     hasPrivateRecord: columns.has("private_record"),
   };
+}
+
+export function memoryCurrentSelectExpressions(db: BetterSqlite3Database): MemoryCurrentSelectExpressions {
+  return selectExpressionsFromColumns(listTableColumns(db, "memory_current"));
 }
 
 export function initializeMemoryProjectionDb(db: BetterSqlite3Database): void {
@@ -332,8 +342,10 @@ export function __setProjectionReadonlyOpenerForTest(
 ): () => void {
   const previous = projectionReadonlyOpener;
   projectionReadonlyOpener = opener ?? openBetterSqlite3;
+  __resetProjectionReadPoolForTest();
   return () => {
     projectionReadonlyOpener = previous;
+    __resetProjectionReadPoolForTest();
   };
 }
 
@@ -349,7 +361,7 @@ export function __resetProjectionOpenFailureSuppressionForTest(): void {
   projectionOpenFailureLoggedAt.clear();
 }
 
-function logProjectionOpenFailure(memoryDir: string, error: unknown): void {
+function logProjectionOpenFailureDetail(memoryDir: string, detail: string, nativeMismatch: boolean): void {
   const now = Date.now();
   const warnedAt = projectionOpenFailureLoggedAt.get(memoryDir) ?? 0;
   if (now - warnedAt < PROJECTION_OPEN_FAILURE_LOG_INTERVAL_MS) return;
@@ -358,8 +370,6 @@ function logProjectionOpenFailure(memoryDir: string, error: unknown): void {
   // message can embed absolute loader paths; displayErrorDetail returns class +
   // code. This is the DISTINCT signal that was missing before #1829, when a
   // wrong-ABI build collapsed into the same silent null as a missing file.
-  const detail = displayErrorDetail(error);
-  const nativeMismatch = isLikelyBetterSqlite3NativeBindingError(error);
   const detailSuffix = detail ? ` (${detail})` : "";
   const abiSuffix = nativeMismatch
     ? " — native binding built for the wrong Node.js ABI; rebuild better-sqlite3 for this process"
@@ -377,14 +387,23 @@ export function openProjectionReadonly(memoryDir: string): BetterSqlite3Database
   // the same silent null, hiding native-binding mismatches behind 17-27s
   // full-corpus scans on every memory list.
   if (!fs.existsSync(dbPath)) return null;
+  return openProjectionReadonlyHandle(dbPath, memoryDir);
+}
+
+function openProjectionReadonlyHandle(dbPath: string, memoryDir: string): BetterSqlite3Database | null {
+  let db: BetterSqlite3Database | undefined;
   try {
-    const db = projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
-    // One transaction for the whole read, so that a rebuild published in between cannot mix into it.
-    // This takes no lock yet. Closing the connection ends it.
+    db = projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
+    // Use one snapshot for the whole read. BEGIN itself takes no lock.
     db.exec("BEGIN");
     return db;
   } catch (error) {
-    logProjectionOpenFailure(memoryDir, error);
+    if (db) closeProjectionReadHandle(db);
+    logProjectionOpenFailureDetail(
+      memoryDir,
+      displayErrorDetail(error),
+      isLikelyBetterSqlite3NativeBindingError(error),
+    );
     return null;
   }
 }
@@ -400,6 +419,34 @@ export function releaseProjectionRead(db: BetterSqlite3Database): boolean {
   if (db.pragma("journal_mode", { simple: true }) === "wal") return false;
   db.exec("COMMIT; BEGIN");
   return true;
+}
+
+const projectionReadPool = createProjectionReadPool({
+  open: openProjectionReadonlyHandle,
+  readSchema(db) {
+    const columns = listTableColumns(db, "memory_current");
+    return {
+      select: selectExpressionsFromColumns(columns),
+      needsMigration:
+        columns.size > 0 &&
+        (!columns.has("tags_json") || !columns.has("preview_text") || !columns.has("private_record")),
+    };
+  },
+  onSetupFailure: ({ memoryDir, detail, nativeBindingMismatch }) => {
+    logProjectionOpenFailureDetail(memoryDir, detail, nativeBindingMismatch);
+  },
+});
+
+// A publish that must leave WAL mode (page-size change) cannot switch while any
+// connection, an idle one included, has the file open in WAL. The pool's idle
+// handles would pin it until eviction or exit (#4197), so the publish drains
+// them first. A pin from ANOTHER process cannot be drained from here; the
+// pool's idle lifetime bounds that one instead.
+setProjectionReadPoolDrain(() => projectionReadPool.clear());
+
+/** @internal Test seam: close and forget every pooled readonly handle. */
+export function __resetProjectionReadPoolForTest(): void {
+  projectionReadPool.clear();
 }
 
 export type ProjectionHealthState = "absent" | "openable" | "present-but-invalid" | "unopenable";
@@ -540,22 +587,17 @@ export function updateProjectedMemoryPath(
 
 function withProjectionReadonly<T>(
   memoryDir: string,
-  reader: (db: BetterSqlite3Database) => T,
+  reader: (db: BetterSqlite3Database, select: MemoryCurrentSelectExpressions) => T,
 ): T | null {
-  const db = openProjectionReadonly(memoryDir);
-  if (!db) return null;
-
-  let needsMigration = false;
+  const lease = projectionReadPool.acquire(getMemoryProjectionPath(memoryDir), memoryDir);
+  if (!lease) return null;
   try {
-    needsMigration = memoryCurrentRequiresMigration(db);
-    return reader(db);
+    return reader(lease.db, lease.schema.select);
   } catch {
     return null;
   } finally {
-    db.close();
-    if (needsMigration) {
-      migrateProjectionSchemaIfNeeded(memoryDir);
-    }
+    projectionReadPool.release(lease);
+    if (lease.schema.needsMigration) migrateProjectionSchemaIfNeeded(memoryDir);
   }
 }
 
@@ -711,8 +753,7 @@ export function readProjectedMemoryState(
   memoryDir: string,
   memoryId: string,
 ): MemoryProjectionCurrentState | null {
-  return withProjectionReadonly(memoryDir, (db) => {
-    const currentSelect = memoryCurrentSelectExpressions(db);
+  return withProjectionReadonly(memoryDir, (db, currentSelect) => {
     const row = db
       .prepare(
         `
@@ -750,10 +791,7 @@ export function readProjectedMemoryTimeline(
   memoryId: string,
   limit: number,
 ): MemoryLifecycleEvent[] | null {
-  const db = openProjectionReadonly(memoryDir);
-  if (!db) return null;
-
-  try {
+  return withProjectionReadonly(memoryDir, (db) => {
     const rows = db
       .prepare(
         `
@@ -782,20 +820,15 @@ export function readProjectedMemoryTimeline(
       .all(memoryId, limit) as Array<Record<string, unknown>>;
     if (rows.length === 0) return null;
     return parseTimelineRows(rows);
-  } catch {
-    return null;
-  } finally {
-    db.close();
-  }
+  });
 }
 
 export function readProjectedMemoryBrowse(
   memoryDir: string,
   options: ProjectedMemoryBrowseOptions,
 ): ProjectedMemoryBrowsePage | null {
-  return withProjectionReadonly(memoryDir, (db) => {
+  return withProjectionReadonly(memoryDir, (db, currentSelect) => {
     const normalizedQuery = options.query?.trim().toLowerCase() ?? "";
-    const currentSelect = memoryCurrentSelectExpressions(db);
     if ((options.excludeTags?.length ?? 0) > 0 && currentSelect.tagsJson.startsWith("'[]'"))
       throw new Error("tag exclusions require tags_json");
     if (options.excludePrivateRecords && !currentSelect.hasPrivateRecord)
@@ -971,10 +1004,7 @@ export function readProjectedEntityMentions(
   memoryDir: string,
   memoryIds?: Set<string>,
 ): ProjectedEntityMentionRow[] | null {
-  const db = openProjectionReadonly(memoryDir);
-  if (!db) return null;
-
-  try {
+  return withProjectionReadonly(memoryDir, (db) => {
     const rows = db
       .prepare(`
         SELECT
@@ -1005,20 +1035,13 @@ export function readProjectedEntityMentions(
         created: row.created_at as string,
         updated: row.updated_at as string,
       }));
-  } catch {
-    return null;
-  } finally {
-    db.close();
-  }
+  });
 }
 
 export function readProjectedNativeKnowledgeChunks(
   memoryDir: string,
 ): ProjectedNativeKnowledgeChunkRow[] | null {
-  const db = openProjectionReadonly(memoryDir);
-  if (!db) return null;
-
-  try {
+  return withProjectionReadonly(memoryDir, (db) => {
     const rows = db
       .prepare(`
         SELECT
@@ -1070,20 +1093,13 @@ export function readProjectedNativeKnowledgeChunks(
         sourceHash: typeof row.source_hash === "string" ? row.source_hash : undefined,
         preview: row.preview_text as string,
       }));
-  } catch {
-    return null;
-  } finally {
-    db.close();
-  }
+  });
 }
 
 export function readProjectedLatestReviewQueue(
   memoryDir: string,
 ): ProjectedReviewQueueSnapshot | null {
-  const db = openProjectionReadonly(memoryDir);
-  if (!db) return null;
-
-  try {
+  return withProjectionReadonly(memoryDir, (db) => {
     const latestRunId =
       (db.prepare(`SELECT value FROM meta WHERE key = 'latestGovernanceRunId'`).get() as { value?: string } | undefined)
         ?.value
@@ -1201,11 +1217,7 @@ export function readProjectedLatestReviewQueue(
           : (parseJsonObject<MemoryGovernanceAppliedAction[]>(runRow.applied_actions_json) ?? []),
       report: typeof runRow.report_markdown === "string" ? runRow.report_markdown : undefined,
     };
-  } catch {
-    return null;
-  } finally {
-    db.close();
-  }
+  });
 }
 
 export function readProjectedGovernanceRecord(

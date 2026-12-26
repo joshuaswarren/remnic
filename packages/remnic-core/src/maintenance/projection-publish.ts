@@ -16,10 +16,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { log } from "../logger.js";
 import {
-  applyProjectionRowChanges,
-  isNewerProjectionLive,
   type ProjectionRebuildStart,
   type ProjectionRowChange,
+  applyProjectionRowChanges,
+  isNewerProjectionLive,
   readProjectionRowChanges,
 } from "../memory-projection-row-changes.js";
 import { readProjectionBuildId } from "../memory-projection-stamp.js";
@@ -39,11 +39,23 @@ const lockedSchema = z.object({ code: z.string().regex(/^SQLITE_(BUSY|LOCKED)/) 
 /** No connection can read a file like this, in any process. */
 const damagedSchema = z.object({ code: z.string().regex(/^SQLITE_(NOTADB|CORRUPT)/) });
 
+/**
+ * Registered by the memory projection store: closes the read pool's idle
+ * handles at once. A page-size-changing publish asks for it right before it
+ * switches the live file out of WAL mode.
+ */
+let drainProjectionReadPool: (() => void) | undefined;
+
+/** The read pool registers its drain here, so a publish can close idle handles before a journal switch. */
+export function setProjectionReadPoolDrain(drain: (() => void) | undefined): void {
+  drainProjectionReadPool = drain;
+}
+
 /** Run `attempt` until it says true. Waits between the tries without holding the event loop. `problem` is for the error. */
 async function untilUnlocked(
   problem: string,
   signal: AbortSignal | undefined,
-  attempt: () => boolean | Promise<boolean>,
+  attempt: () => boolean | Promise<boolean>
 ): Promise<void> {
   const deadline = performance.now() + projectionPublishTiming.waitMs;
   for (;;) {
@@ -52,7 +64,7 @@ async function untilUnlocked(
     if (performance.now() >= deadline) {
       throw new Error(
         `memory projection: ${problem} for ${projectionPublishTiming.waitMs / 1000} s; ` +
-          "the projection from before stays in use",
+          "the projection from before stays in use"
       );
     }
     await sleep(projectionPublishTiming.retryMs);
@@ -73,7 +85,7 @@ async function copyDatabase(
   source: BetterSqlite3Database,
   targetPath: string,
   signal: AbortSignal | undefined,
-  beforeFirstPage?: () => void,
+  beforeFirstPage?: () => void
 ): Promise<void> {
   // Without an open read, SQLite starts the copy again each time somebody writes to the source.
   source.exec("BEGIN");
@@ -98,7 +110,11 @@ async function copyDatabase(
  * Bring the rows that changed in the live file since the rebuild began into the
  * staged one (#4026). Throws when a rebuild that started later is live already.
  */
-function keepRowChanges(live: BetterSqlite3Database, staged: BetterSqlite3Database, start: ProjectionRebuildStart): void {
+function keepRowChanges(
+  live: BetterSqlite3Database,
+  staged: BetterSqlite3Database,
+  start: ProjectionRebuildStart
+): void {
   let newerIsLive = false;
   let changes: ProjectionRowChange[] = [];
   try {
@@ -139,7 +155,11 @@ async function foldWal(live: BetterSqlite3Database): Promise<void> {
  * The file is not removed. Otherwise one process could hold the lock on the
  * removed file while another gets it on the next one.
  */
-async function withPublishLock(livePath: string, signal: AbortSignal | undefined, publish: () => Promise<void>): Promise<void> {
+async function withPublishLock(
+  livePath: string,
+  signal: AbortSignal | undefined,
+  publish: () => Promise<void>
+): Promise<void> {
   // Named like a side file of the database, so that offline sync leaves it out too.
   const lock = openBetterSqlite3(`${livePath}-publish-lock`, { timeout: 0 });
   try {
@@ -163,7 +183,7 @@ async function tryPublish(
   stagedPath: string,
   livePath: string,
   signal: AbortSignal | undefined,
-  start: ProjectionRebuildStart | undefined,
+  start: ProjectionRebuildStart | undefined
 ): Promise<boolean> {
   let live: BetterSqlite3Database | undefined;
   let staged: BetterSqlite3Database | undefined;
@@ -177,11 +197,22 @@ async function tryPublish(
     try {
       // In WAL mode readers and the publish do not wait for each other. SQLite cannot change the page size there.
       samePageSize = live.pragma("page_size", { simple: true }) === staged.pragma("page_size", { simple: true });
+      if (!samePageSize) {
+        // Leaving WAL mode fails while any connection has the file open, an idle
+        // one included. This runs on one event-loop turn: after the drain no read
+        // of this process can open a pooled handle again before the switch.
+        // An idle connection in ANOTHER process still refuses the switch; the
+        // tries below land once it closes, and the pool's idle lifetime bounds
+        // how long a process of ours keeps one open (#4197).
+        drainProjectionReadPool?.();
+      }
       live.pragma(`journal_mode = ${samePageSize ? "WAL" : "DELETE"}`);
     } catch (err) {
       if (!damagedSchema.safeParse(err).success) throw err;
       // Only a publish can repair the file, and no other rebuild publishes now. So it is still damaged.
-      log.warn(`memory projection: the live file is damaged and is emptied for the rebuilt one: ${displayErrorDetail(err)}`);
+      log.warn(
+        `memory projection: the live file is damaged and is emptied for the rebuilt one: ${displayErrorDetail(err)}`
+      );
       // Emptied and not replaced, for the reason at the top. SQLite takes an empty file for a new database.
       truncateSync(livePath);
       return false;
@@ -219,13 +250,13 @@ export async function publishProjection(
   stagedPath: string,
   livePath: string,
   signal?: AbortSignal,
-  start?: ProjectionRebuildStart,
+  start?: ProjectionRebuildStart
 ): Promise<void> {
   await withPublishLock(livePath, signal, async () => {
     // Writing through a link would change a file outside the store. The link itself goes, as it did under a rename.
     if (lstatSync(livePath, { throwIfNoEntry: false })?.isSymbolicLink()) await rm(livePath);
     await untilUnlocked("could not publish the rebuilt one, the database stayed locked", signal, () =>
-      tryPublish(stagedPath, livePath, signal, start),
+      tryPublish(stagedPath, livePath, signal, start)
     );
   });
 }
@@ -234,7 +265,11 @@ export async function publishProjection(
  * Copy the live projection to `backupPath`, with every commit up to now.
  * False when there is nothing to keep: no file, or an empty one.
  */
-export async function backupLiveProjection(livePath: string, backupPath: string, signal?: AbortSignal): Promise<boolean> {
+export async function backupLiveProjection(
+  livePath: string,
+  backupPath: string,
+  signal?: AbortSignal
+): Promise<boolean> {
   if (!statSync(livePath, { throwIfNoEntry: false })?.size) return false;
   await mkdir(path.dirname(backupPath), { recursive: true });
   await untilUnlocked("could not back up the old one, the database stayed locked", signal, async () => {
@@ -293,7 +328,7 @@ export async function backUpAndPublishProjection(
   livePath: string,
   backupPath: string | undefined,
   signal?: AbortSignal,
-  start?: ProjectionRebuildStart,
+  start?: ProjectionRebuildStart
 ): Promise<string | undefined> {
   if (backupPath === undefined) {
     await publishProjection(stagedPath, livePath, signal, start);
