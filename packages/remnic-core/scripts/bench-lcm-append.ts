@@ -122,7 +122,12 @@ async function main(): Promise<void> {
     const singles = await freshArchive(dir, "singles");
     const messages = makeMessages(options.msgs, "bench", 0);
 
-    const times = { reused: [] as number[], preparedPerMessage: [] as number[], singles: [] as number[] };
+    interface ArmTimes {
+      reused: number[];
+      preparedPerMessage: number[];
+      singles: number[];
+    }
+    const times: ArmTimes = { reused: [], preparedPerMessage: [], singles: [] };
     for (let rep = 0; rep < options.reps; rep += 1) {
       const session = `r${rep}`;
 
@@ -141,7 +146,11 @@ async function main(): Promise<void> {
       times.singles.push(msSince(start));
     }
 
-    const median = (xs: number[]): number => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
+    const median = (xs: number[]): number => {
+      const sorted = [...xs].sort((a, b) => a - b);
+      // SAFETY: reps >= 1 by positiveInt, so sorted is non-empty.
+      return sorted[Math.floor(sorted.length / 2)]!;
+    };
     const report = {
       label: options.label,
       msgs_per_rep: options.msgs,

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test, { type TestContext } from "node:test";
+import test from "node:test";
 
 import {
   INSERT_MESSAGE_FTS_SQL,
@@ -21,20 +21,20 @@ function openArchive() {
   return { db, archive: new LcmArchive(db) };
 }
 
-function countPrepares(t: TestContext, db: BetterSqlite3Database): Map<string, number> {
+function countPrepares(db: BetterSqlite3Database): Map<string, number> {
   const counts = new Map<string, number>();
-  const proto: BetterSqlite3Database = Object.getPrototypeOf(db);
-  const { prepare } = proto;
-  t.mock.method(proto, "prepare", function (this: BetterSqlite3Database, sql: string) {
+  const prepare = db.prepare.bind(db);
+  // SAFETY: records the SQL and forwards it unchanged, so the prepared statement keeps its type.
+  db.prepare = ((sql: string) => {
     counts.set(sql, (counts.get(sql) ?? 0) + 1);
-    return prepare.call(this, sql);
-  });
+    return prepare(sql);
+  }) as typeof db.prepare;
   return counts;
 }
 
-test("appendMessages prepares its insert statements once per batch, not once per message", (t) => {
+test("appendMessages prepares its insert statements once per batch, not once per message", () => {
   const { db, archive } = openArchive();
-  const counts = countPrepares(t, db);
+  const counts = countPrepares(db);
 
   archive.appendMessages(
     "s1",
@@ -52,9 +52,9 @@ test("appendMessages prepares its insert statements once per batch, not once per
   assert.ok((counts.get(INSERT_MESSAGE_PART_SQL) ?? 0) <= 1);
 });
 
-test("appendMessages prepares the part insert once across many parted messages", (t) => {
+test("appendMessages prepares the part insert once across many parted messages", () => {
   const { db, archive } = openArchive();
-  const counts = countPrepares(t, db);
+  const counts = countPrepares(db);
 
   archive.appendMessages(
     "s1",
@@ -74,11 +74,11 @@ test("appendMessages prepares the part insert once across many parted messages",
   assert.equal(counts.get(INSERT_MESSAGE_PART_SQL), 1);
 });
 
-test("insertNode and setParent prepare once across a compaction pass", (t) => {
+test("insertNode and setParent prepare once across a compaction pass", () => {
   const db = openBetterSqlite3(":memory:");
   applyLcmSchema(db);
   const dag = new LcmDag(db);
-  const counts = countPrepares(t, db);
+  const counts = countPrepares(db);
 
   const node = (id: string): Parameters<LcmDag["insertNode"]>[0] => ({
     id,
