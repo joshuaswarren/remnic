@@ -27,14 +27,13 @@ import process from "node:process";
 import {
   prepareAlias,
   prepareAliasQuery,
-  scoreAliasMatch,
   scorePreparedAliasMatch,
-  type PreparedAlias,
 } from "../src/entity-alias-score.js";
 import type {
   EntityMentionIndex,
   EntityMentionIndexEntry,
 } from "../src/entity-mention-index-state.js";
+import { legacyScoreAliasMatch } from "../src/testing/legacy-entity-alias-score.js";
 import type { TranscriptEntry } from "../src/types.js";
 
 interface Options {
@@ -84,7 +83,7 @@ function oldResolveRecentTurnCandidates(
     for (const entry of index.entities) {
       const aliases = uniqueStrings([entry.name, ...entry.aliases]);
       for (const alias of aliases) {
-        const score = scoreAliasMatch(turnQuery, alias);
+        const score = legacyScoreAliasMatch(turnQuery, alias);
         if (score <= 0) continue;
         const current = candidates.get(entry.canonicalId);
         const weightedScore = score + Math.max(0, 6 - recencyBoost) + roleWeight;
