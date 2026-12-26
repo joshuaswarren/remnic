@@ -30,14 +30,15 @@ const FTS_MATCH_SQL = `
   WHERE recall_fts MATCH ? AND m.path_valid = 1 AND m.private_record = 0 LIMIT ?
 `;
 const HAS_FTS_SQL = "SELECT name FROM sqlite_master WHERE type='table' AND name='recall_fts'";
+type FtsBindings = [match: string, limit: number];
+type FtsRow = { path_rel: string };
 
 interface RecallFtsPlan {
   readonly dbPath: string;
   readonly ino: number | bigint;
   db: BetterSqlite3Database;
-  /** Compiled for the current build; undefined when that build has no recall_fts. `ReturnType`
-      of `prepare` would resolve to the single-argument branch; the FTS call binds two params. */
-  search: BetterSqlite3.Statement<unknown[]> | undefined;
+  /** Compiled for the current build; undefined when that build has no recall_fts. */
+  search: BetterSqlite3.Statement<FtsBindings, FtsRow> | undefined;
   /** The build the `search` member was probed and compiled for. */
   buildId: string | null | undefined;
   /** A plan limit of zero keeps nothing: this connection closes on release. */
@@ -51,16 +52,20 @@ const RECALL_FTS_PLAN_LIMIT = 8;
 let planLimit = RECALL_FTS_PLAN_LIMIT;
 const plans = new Map<string, RecallFtsPlan>();
 
+function closeConnection(db: BetterSqlite3Database): void {
+  try {
+    db.close();
+  } catch {
+    // Cleanup must not replace the original recall/open error.
+  }
+}
+
 function dropPlan(dbPath: string): void {
   const plan = plans.get(dbPath);
   if (!plan) return;
   plans.delete(dbPath);
   recallFtsPlanStats.drops += 1;
-  try {
-    plan.db.close();
-  } catch {
-    // A close that fails is a lost plan either way.
-  }
+  closeConnection(plan.db);
 }
 
 function evictOverflow(): void {
@@ -95,7 +100,12 @@ function takePlan(dir: string): RecallFtsPlan | null {
   dropPlan(dbPath);
   const db = openProjectionReadonly(dir);
   if (!db) return null;
-  db.pragma("busy_timeout = 0");
+  try {
+    db.pragma("busy_timeout = 0");
+  } catch (error) {
+    closeConnection(db);
+    throw error;
+  }
   const next: RecallFtsPlan = {
     dbPath, ino: stat.ino, db, search: undefined, buildId: undefined, transient: planLimit === 0,
   };
@@ -108,12 +118,7 @@ function takePlan(dir: string): RecallFtsPlan | null {
 
 function releasePlan(plan: RecallFtsPlan): void {
   if (plan.transient) {
-    // Open-per-recall mode: the connection goes away like the old close().
-    try {
-      plan.db.close();
-    } catch {
-      // Closing a broken connection must not fail the recall.
-    }
+    closeConnection(plan.db);
     return;
   }
   if (!plan.db.open || !plan.db.inTransaction) return;
@@ -148,24 +153,23 @@ export function searchRecallFtsPaths(dir: string, query: RecallSearchQuery, maxC
       // Another build was published (or a restore put an older one back):
       // the FTS table check and the compile belong to a build, not to a
       // recall, so they re-run only here.
+      plan.search = plan.db.prepare(HAS_FTS_SQL).get() !== undefined
+        ? plan.db.prepare<FtsBindings, FtsRow>(FTS_MATCH_SQL)
+        : undefined;
       plan.buildId = buildId;
-      plan.search = plan.db.prepare(HAS_FTS_SQL).get() !== undefined ? plan.db.prepare(FTS_MATCH_SQL) : undefined;
     }
     const search = plan.search;
     if (search === undefined) return [];
     const quote = (text: string) => `"${text.replaceAll('"', '""')}"`;
     const groups = query.termGroups.map(group => `(${group.map(quote).join(" OR ")})`);
     // Quoted phrases go to FTS verbatim and come first; prose terms still widen the set.
-    // SAFETY: FTS_MATCH_SQL selects m.path_rel as its only column.
     const rows = query.phrases.length
-      ? search.all(query.phrases.map(quote).join(" OR "), maxCandidates) as Array<{ path_rel: string }>
+      ? search.all(query.phrases.map(quote).join(" OR "), maxCandidates)
       : [];
     if (groups.length) {
-      // SAFETY: same single-column select of m.path_rel.
-      let matches = search.all(groups.join(" AND "), maxCandidates) as Array<{ path_rel: string }>;
+      let matches = search.all(groups.join(" AND "), maxCandidates);
       if (!matches.length && groups.length > 1) {
-        // SAFETY: same single-column select of m.path_rel.
-        matches = search.all(groups.join(" OR "), maxCandidates) as Array<{ path_rel: string }>;
+        matches = search.all(groups.join(" OR "), maxCandidates);
       }
       rows.push(...matches);
     }
@@ -193,7 +197,11 @@ export function __setRecallFtsPlanLimitForTest(limit: number | null): void {
   evictOverflow();
 }
 
-/** Test seam: drops every held plan (closes the connections). */
-export function __clearRecallFtsPlansForTest(): void {
-  for (const dbPath of [...plans.keys()]) dropPlan(dbPath);
+/** Releases the cached connections at teardown, or before replacing one projection. */
+export function closeRecallFtsPlans(dir?: string): void {
+  if (dir !== undefined) {
+    dropPlan(getMemoryProjectionPath(dir));
+    return;
+  }
+  for (const dbPath of plans.keys()) dropPlan(dbPath);
 }

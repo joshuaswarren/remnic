@@ -10,6 +10,7 @@ import { EngramAccessService, type EngramAccessRecallResponse } from "./access-s
 import { parseConfig } from "./config.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
 import { getMemoryProjectionPath } from "./memory-projection-store.js";
+import { closeRecallFtsPlans } from "./orchestration/recall-fts-plan.js";
 import { Orchestrator } from "./orchestrator.js";
 import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
 
@@ -171,6 +172,7 @@ test(`HTTP recall uses the FTS5 projection and does not wait for an exclusive lo
   const indexed = await recall("Citrine");
   assert.deepEqual(indexed.result.memoryIds, [id]);
   assert.ok(indexed.result.sourcesUsed.includes("local_fts5"));
+  closeRecallFtsPlans(memoryDir);
   const writer = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
   try {
     assert.equal(writer.pragma(`journal_mode = ${mode}`, { simple: true }), mode);

@@ -24,8 +24,8 @@ import process from "node:process";
 
 import { rebuildMemoryProjection } from "../src/maintenance/rebuild-memory-projection.js";
 import {
-  __clearRecallFtsPlansForTest,
   __setRecallFtsPlanLimitForTest,
+  closeRecallFtsPlans,
   recallFtsPlanStats,
   searchRecallFtsPaths,
 } from "../src/orchestration/recall-fts-plan.js";
@@ -81,12 +81,12 @@ async function main(): Promise<void> {
     await rebuildMemoryProjection({ memoryDir: dir, storage, dryRun: false });
     dirs.push(dir);
   }
-  const queries = QUERIES.map(parseRecallSearchQuery);
+  const queries = QUERIES.map(query => parseRecallSearchQuery(query));
 
   try {
     for (const [name, limit] of [["uncached", 0], ["cached", 8]] as const) {
       __setRecallFtsPlanLimitForTest(limit);
-      __clearRecallFtsPlansForTest();
+      closeRecallFtsPlans();
       const opensBefore = recallFtsPlanStats.opens;
       const reusesBefore = recallFtsPlanStats.reuses;
       let hits = 0;
@@ -108,7 +108,7 @@ async function main(): Promise<void> {
     }
   } finally {
     __setRecallFtsPlanLimitForTest(null);
-    __clearRecallFtsPlansForTest();
+    closeRecallFtsPlans();
     for (const dir of dirs) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
   console.log(`bench-recall-fts-plan ${options.label}: done`);

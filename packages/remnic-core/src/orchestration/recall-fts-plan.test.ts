@@ -5,12 +5,17 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { rebuildMemoryProjection } from "../maintenance/rebuild-memory-projection.js";
-import { getMemoryProjectionPath } from "../memory-projection-store.js";
-import { parseRecallSearchQuery } from "../recall-tokenization.js";
-import { StorageManager } from "../storage.js";
 import {
-  __clearRecallFtsPlansForTest,
+  __setProjectionReadonlyOpenerForTest,
+  getMemoryProjectionPath,
+} from "../memory-projection-store.js";
+import { parseRecallSearchQuery } from "../recall-tokenization.js";
+import { openBetterSqlite3, type BetterSqlite3Database } from "../runtime/better-sqlite.js";
+import { StorageManager } from "../storage.js";
+import { disposeRecallResources } from "./recall-background-writes.js";
+import {
   __setRecallFtsPlanLimitForTest,
+  closeRecallFtsPlans,
   recallFtsPlanStats,
   searchRecallFtsPaths,
 } from "./recall-fts-plan.js";
@@ -18,7 +23,7 @@ import {
 async function fixture(t: TestContext, contents: readonly string[] = ["the launch port is 8312."]) {
   const dir = await mkdtemp(path.join(tmpdir(), "remnic-recall-fts-plan-"));
   t.after(async () => {
-    __clearRecallFtsPlansForTest();
+    closeRecallFtsPlans(dir);
     __setRecallFtsPlanLimitForTest(null);
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
@@ -54,6 +59,41 @@ test("a plan cached before a publish sees the new build's rows", async (t) => {
   const after = searchRecallFtsPaths(dir, query, 48);
   assert.equal(after?.length, 2, "the publish is visible through the cached plan");
   assert.equal(recallFtsPlanStats.opens, before.opens + 1, "publish lands in the same file: no reopen");
+});
+
+test("a failed busy-timeout setup closes the newly opened database", async (t) => {
+  const { dir } = await fixture(t);
+  const opened: BetterSqlite3Database[] = [];
+  const restore = __setProjectionReadonlyOpenerForTest((file, options) => {
+    const db = openBetterSqlite3(file, options);
+    opened.push(db);
+    db.pragma = () => {
+      throw new Error("pragma failed");
+    };
+    return db;
+  });
+  const query = parseRecallSearchQuery("launch");
+  try {
+    assert.deepEqual(searchRecallFtsPaths(dir, query, 48), []);
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0]?.open, false, "failed setup did not leave a reader open");
+  } finally {
+    restore();
+    for (const db of opened) if (db.open) db.close();
+  }
+  assert.equal(searchRecallFtsPaths(dir, query, 48)?.length, 1, "a healthy open can retry");
+});
+
+test("recall resource teardown releases the cached WAL reader", async (t) => {
+  const { dir } = await fixture(t);
+  assert.equal(searchRecallFtsPaths(dir, parseRecallSearchQuery("launch"), 48)?.length, 1);
+  await disposeRecallResources({});
+  const writer = openBetterSqlite3(getMemoryProjectionPath(dir));
+  try {
+    assert.equal(writer.pragma("journal_mode = delete", { simple: true }), "delete");
+  } finally {
+    writer.close();
+  }
 });
 
 test("a missing projection returns an empty result and a replaced file reopens", async (t) => {
