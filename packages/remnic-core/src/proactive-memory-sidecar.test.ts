@@ -291,14 +291,16 @@ test("4-way agent verdict feedback updates stats, suppresses dismissed/outdated 
   assert.equal(sidecar.getPendingRewriteSignals().length, 1);
   assert.equal(sidecar.getBankSnapshot().knowledge.some((entry) => entry.id === t2.entryId), false);
 
-  // Re-upserting the same outdated docId still stays suppressed in this session.
+  // Re-upserting the same outdated docId with the same evidence revision
+  // stays suppressed in this session; suppression is attached to the
+  // revision signature, not the bare docId.
   sidecar.upsertEntry({
     id: "k-2-readded",
     kind: "knowledge",
     namespace: "remnic",
     docId: "doc-2",
-    quote: "Old default port was 4000 (reworded).",
-    summary: "Legacy port 4000 reworded",
+    quote: "Old default port was 4000.",
+    summary: "Legacy proxy port 4000",
     confidence: 0.99,
     updatedAt: "2026-12-25T00:00:00.000Z",
   });
@@ -445,6 +447,64 @@ test("delayed outdated verdict does not delete or suppress an in-place revision 
   assert.equal(second.intervened, true);
   assert.equal(second.items[0]?.docId, "doc-port");
   assert.equal(second.items[0]?.summary, "Proxy port moved to 4399");
+});
+
+test("outdated verdict before a rewrite keeps the corrected revision eligible", () => {
+  const sidecar = new ProactiveMemorySidecar({
+    namespace: "remnic",
+    now: fixedClock(),
+  });
+  const original = {
+    id: "slot-port",
+    kind: "knowledge" as const,
+    namespace: "remnic",
+    docId: "doc-port",
+    quote: "Old proxy port 4000.",
+    summary: "Proxy port is 4000",
+    confidence: 0.9,
+    updatedAt: "2026-12-01T00:00:00.000Z",
+  };
+  sidecar.upsertEntry(original);
+  const first = sidecar.evaluateIntervention({
+    contextText: "proxy port 4000",
+    scoreOverrides: new Map<string, number>([["slot-port", 0.95]]),
+  });
+  const oldThought = first.items[0];
+  assert.ok(oldThought);
+
+  // Ordinary order: the verdict lands first, deleting the entry and
+  // suppressing the judged revision's signature.
+  const verdict = sidecar.recordVerdict({ thoughtId: oldThought.thoughtId, verdict: "outdated" });
+  assert.equal(verdict.rewriteSignal?.docId, "doc-port");
+  assert.equal(sidecar.getBankSnapshot().knowledge.length, 0);
+
+  // The consolidation rewrite then installs the corrected revision under
+  // the same docId. It is a different signature, so it must be eligible —
+  // identical to the delayed-verdict ordering's outcome.
+  const revised = {
+    ...original,
+    quote: "Current proxy port is 4399.",
+    summary: "Proxy port moved to 4399",
+    confidence: 0.95,
+    updatedAt: "2026-12-26T00:00:00.000Z",
+  };
+  sidecar.upsertEntry(revised);
+
+  const second = sidecar.evaluateIntervention({
+    contextText: "proxy port 4399",
+    scoreOverrides: new Map<string, number>([["slot-port", 0.95]]),
+  });
+  assert.equal(second.intervened, true);
+  assert.equal(second.items[0]?.docId, "doc-port");
+  assert.equal(second.items[0]?.summary, "Proxy port moved to 4399");
+
+  // The judged revision itself is still suppressed if re-ingested.
+  sidecar.upsertEntry({ ...original, id: "slot-port-stale" });
+  const third = sidecar.evaluateIntervention({
+    contextText: "proxy port 4000",
+    scoreOverrides: new Map<string, number>([["slot-port-stale", 0.99]]),
+  });
+  assert.equal(third.suppressionBreakdown.outdated_suppressed, 1);
 });
 
 test("a delayed outdated verdict preserves a replacement in another namespace or project", () => {

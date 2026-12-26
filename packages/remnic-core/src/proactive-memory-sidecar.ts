@@ -488,7 +488,13 @@ export class ProactiveMemorySidecar {
 
   private readonly emittedSignatures = new Set<string>();
   private readonly dismissedEntryDocs = new Set<string>();
-  private readonly outdatedDocIds = new Set<string>();
+  /**
+   * Suppression is attached to the evidence *revision* that was judged, not
+   * the bare docId: a verified correction re-ingested under the same docId is
+   * a different signature and must stay eligible (order-independent, matching
+   * the delayed-verdict path).
+   */
+  private readonly outdatedDocIds = new Map<string, Set<string>>();
   private readonly emittedThoughts = new Map<string, EmittedThoughtRef>();
   private readonly verdictedThoughts = new Set<string>();
 
@@ -699,7 +705,8 @@ export class ProactiveMemorySidecar {
           breakdown.namespace_mismatch += 1;
           continue;
         }
-        if (this.outdatedDocIds.has(entry.docId)) {
+        const signature = contentSignature(entry);
+        if (this.outdatedDocIds.get(entry.docId)?.has(signature)) {
           breakdown.outdated_suppressed += 1;
           continue;
         }
@@ -707,7 +714,6 @@ export class ProactiveMemorySidecar {
           breakdown.dismissed_suppressed += 1;
           continue;
         }
-        const signature = contentSignature(entry);
         if (this.emittedSignatures.has(signature)) {
           breakdown.duplicate_repeat += 1;
           continue;
@@ -867,7 +873,12 @@ export class ProactiveMemorySidecar {
         contentSignature(current) === ref.signature
       ) {
         bucket.delete(ref.entryId);
-        this.outdatedDocIds.add(ref.docId);
+        const suppressed = this.outdatedDocIds.get(ref.docId);
+        if (suppressed) {
+          suppressed.add(ref.signature);
+        } else {
+          this.outdatedDocIds.set(ref.docId, new Set([ref.signature]));
+        }
       }
       rewriteSignal = {
         entryId: ref.entryId,
