@@ -1,9 +1,10 @@
 import path from "node:path";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { EXPORT_FORMAT, EXPORT_SCHEMA_VERSION } from "./constants.js";
-import { listFilesRecursive, sha256File, toPosixRelPath, writeJsonFile } from "./fs-utils.js";
+import { listFilesRecursive, sha256Bytes, toPosixRelPath, writeJsonFile } from "./fs-utils.js";
 import type { ExportManifestV1 } from "./types.js";
 import { computeTransferOutputRel, isTransferPathExcluded } from "./exclusions.js";
+import { mapInBatches } from "../map-in-batches.js";
 
 export interface ExportMdOptions {
   memoryDir: string;
@@ -23,15 +24,26 @@ export async function exportMarkdownBundle(opts: ExportMdOptions): Promise<void>
 
   const manifestFiles: ExportManifestV1["files"] = [];
 
+  // Eligibility is cheap sync work — resolve it up front so the per-file
+  // copy loop below can run in batches instead of serialized round-trips.
+  const eligible: Array<{ abs: string; relPosix: string }> = [];
   for (const abs of filesAbs) {
     const relPosix = toPosixRelPath(abs, memDirAbs);
     if (isTransferPathExcluded(relPosix, { includeTranscripts, outputRelPosix })) continue;
+    eligible.push({ abs, relPosix });
+  }
 
+  // The old loop read each file twice: once for the copy and once inside
+  // sha256File. Hashing the buffer already read removes the second read;
+  // mapInBatches preserves order, so manifest entries land identically.
+  const hashed = await mapInBatches(eligible, async ({ abs, relPosix }) => {
     const dstAbs = path.join(outDirAbs, ...relPosix.split("/"));
     await mkdir(path.dirname(dstAbs), { recursive: true });
     const content = await readFile(abs);
     await writeFile(dstAbs, content);
-    const { sha256, bytes } = await sha256File(abs);
+    return { relPosix, ...sha256Bytes(content) };
+  });
+  for (const { relPosix, sha256, bytes } of hashed) {
     manifestFiles.push({ path: relPosix, sha256, bytes });
   }
 
