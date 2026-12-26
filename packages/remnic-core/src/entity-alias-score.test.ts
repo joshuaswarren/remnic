@@ -46,3 +46,27 @@ test("a two-word alias keeps the full phrase bonus when its second word is short
   const query = prepareAliasQuery("did you see plan b yet");
   assert.equal(scoreAliasMatch(query, "Plan B"), 10);
 });
+
+test("prepared-alias scoring is identical to per-pair scoring across sweeps", async () => {
+  const { prepareAlias, scorePreparedAliasMatch } = await import("./entity-alias-score.js");
+  const queries = [
+    "Tell me about Alice", "who is person alice", "do I use R for stats",
+    "did you see plan b yet", "person", "Team Sync notes", "érin?",
+    "what about that x", "", "Alice Example Alice Example",
+  ];
+  const aliases = [
+    "Alice Example", "Person", "person", "Person-A1", "R", "Plan B",
+    "Team", "team sync", "", "  ", "Alice", "é x", "x", "Bob Alt1 Person",
+    "ALICE  EXAMPLE!!", "example alice",
+  ];
+  for (const query of queries) {
+    const prepared = prepareAliasQuery(query);
+    for (const alias of aliases) {
+      assert.equal(
+        scorePreparedAliasMatch(prepared, prepareAlias(alias)),
+        scoreAliasMatch(prepared, alias),
+        `prepared score must equal per-pair score for query=${JSON.stringify(query)} alias=${JSON.stringify(alias)}`,
+      );
+    }
+  }
+});

@@ -1,0 +1,7 @@
+---
+"@remnic/core": patch
+---
+
+Per-index prepared-alias table for entity-candidate resolution: `resolveExplicitCandidates`, `resolveLanguageIndependentExplicitCandidates`, and `resolveRecentTurnCandidates` each re-ran `normalizeEntityText` + `tokenize` on every alias for every query and every transcript turn — O(entities × aliases × turns) of identical string work per recall, though the entity index is immutable for a recall. Aliases are now normalized and tokenized once per index object (WeakMap-keyed `PreparedEntityAliases` table — a rebuilt index re-prepares automatically, nothing can go stale) and scored via `scorePreparedAliasMatch`; `scoreAliasMatch` is now a thin wrapper so per-pair callers keep identical semantics. `resolveLanguageIndependentExplicitCandidates` also stops rebuilding its `canonicalIdsByAlias` map per call. Scoring is provably identical — `prepareAlias` computes exactly what `scoreAliasMatch` computed inline; parity sweep over a generated query × alias matrix (including unicode, affix tokens, and empties) in `entity-alias-score.test.ts`. Measured on the recent-turn resolver, 300 entities × 5 unique aliases × 8 turns (matched ABBA, `scripts/bench-entity-alias-prepared.ts`, candidate-map parity gate inside): 32.0ms → 13.8ms (2.32x), with the one-time table prepare counted inside the timed arm — repeat calls on a warm WeakMap are faster still.
+
+Stability: stable
