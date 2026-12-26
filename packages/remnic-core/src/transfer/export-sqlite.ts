@@ -5,6 +5,7 @@ import { listFilesRecursive, readUtf8FileStrict, toPosixRelPath } from "./fs-uti
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { computeTransferOutputRel, isTransferPathExcluded } from "./exclusions.js";
 import { isNodeLocalStatePath } from "./node-local-state.js";
+import { mapInBatches } from "../map-in-batches.js";
 
 export interface ExportSqliteOptions {
   memoryDir: string;
@@ -20,14 +21,22 @@ export async function exportSqlite(opts: ExportSqliteOptions): Promise<void> {
   const outputRelPosix = computeTransferOutputRel(memDirAbs, outAbs);
 
   const filesAbs = await listFilesRecursive(memDirAbs);
-  const rows: Array<{ rel: string; bytes: number; sha256: string; content: string }> = [];
+  // Eligibility is cheap sync work — resolve it up front so the per-file
+  // reads below can run in batches instead of one serialized round-trip.
+  const eligible: Array<{ abs: string; relPosix: string }> = [];
   for (const abs of filesAbs) {
     const relPosix = toPosixRelPath(abs, memDirAbs);
     if (isTransferPathExcluded(relPosix, { includeTranscripts, outputRelPosix })) continue;
     if (isNodeLocalStatePath(relPosix)) continue;
-    const { content, sha256, bytes } = await readUtf8FileStrict(abs);
-    rows.push({ rel: relPosix, bytes, sha256, content });
+    eligible.push({ abs, relPosix });
   }
+  const reads = await mapInBatches(eligible, (f) => readUtf8FileStrict(f.abs));
+  const rows = eligible.map(({ relPosix }, i) => ({
+    rel: relPosix,
+    bytes: reads[i].bytes,
+    sha256: reads[i].sha256,
+    content: reads[i].content,
+  }));
 
   await mkdir(path.dirname(outAbs), { recursive: true });
 
