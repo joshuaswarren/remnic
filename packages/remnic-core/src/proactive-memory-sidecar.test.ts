@@ -396,6 +396,93 @@ test("delayed outdated verdict does not delete or suppress a replacement documen
   assert.equal(second.items[0]?.docId, "doc-new");
 });
 
+test("changing a returned trajectory cannot change the next intervention", () => {
+  const sidecar = new ProactiveMemorySidecar({ namespace: "remnic", now: fixedClock() });
+  sidecar.upsertEntry({
+    id: "sqlite-lock",
+    kind: "knowledge",
+    namespace: "remnic",
+    docId: "doc-lock",
+    quote: "Use a SQLite busy timeout.",
+    summary: "SQLite busy timeout",
+    confidence: 1,
+    updatedAt: "2026-12-20T00:00:00.000Z",
+  });
+  sidecar.observeEvent({ kind: "tool_call", summary: "css padding", toolName: "editor" });
+
+  const [event] = sidecar.getRecentTrajectory();
+  assert.ok(event);
+  assert.equal(event.toolName, "editor");
+  event.summary = "SQLite busy timeout";
+  assert.equal(sidecar.getRecentTrajectory()[0]?.summary, "css padding");
+  assert.equal(sidecar.evaluateIntervention({ contextText: "" }).intervened, false);
+});
+
+test("deduplication preserves distinct facts with the same relevance tokens", () => {
+  const sidecar = new ProactiveMemorySidecar({
+    namespace: "remnic",
+    maxInterventionItems: 2,
+    now: fixedClock(),
+  });
+  for (const [region, port] of [["EU", 80], ["US", 81]] as const) {
+    sidecar.upsertEntry({
+      id: `endpoint-${region}`,
+      kind: "knowledge",
+      namespace: "remnic",
+      docId: "doc-endpoint",
+      quote: `${region}: port ${port}.`,
+      summary: "Service endpoints",
+      confidence: 0.9,
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    });
+  }
+
+  const query = { contextText: "Service endpoints port" };
+  assert.deepEqual(
+    sidecar.evaluateIntervention(query).items.map((item) => item.quote),
+    ["EU: port 80.", "US: port 81."],
+  );
+  assert.equal(sidecar.evaluateIntervention(query).suppressionReason, "duplicate_repeat");
+});
+
+test("a verdict can be retried when timestamp preparation fails", () => {
+  const clock = fixedClock();
+  let unavailable = false;
+  const sidecar = new ProactiveMemorySidecar({
+    namespace: "remnic",
+    now: () => {
+      if (unavailable) throw new Error("clock unavailable");
+      return clock();
+    },
+  });
+  sidecar.upsertEntry({
+    id: "endpoint",
+    kind: "knowledge",
+    namespace: "remnic",
+    docId: "doc-endpoint",
+    quote: "Use the internal proxy endpoint.",
+    summary: "Proxy endpoint",
+    confidence: 0.95,
+    updatedAt: "2026-12-20T00:00:00.000Z",
+  });
+  const [item] = sidecar.evaluateIntervention({ contextText: "proxy endpoint" }).items;
+  assert.ok(item);
+  const verdict = {
+    thoughtId: item.thoughtId,
+    verdict: "outdated" as const,
+    correctionNote: "Use the new endpoint",
+  };
+  unavailable = true;
+  assert.throws(() => sidecar.recordVerdict(verdict), /clock unavailable/);
+  assert.equal(sidecar.getVerdictStats().total, 0);
+  assert.deepEqual(sidecar.getPendingRewriteSignals(), []);
+  assert.equal(sidecar.getBankSnapshot().knowledge.length, 1);
+
+  unavailable = false;
+  assert.equal(sidecar.recordVerdict(verdict).rewriteSignal?.reason, "Use the new endpoint");
+  assert.throws(() => sidecar.recordVerdict(verdict), /already has a verdict/);
+});
+
 test("intra-check duplicate signatures are deduplicated before applying maxInterventionItems and snapshots are cloned", () => {
   const sidecar = new ProactiveMemorySidecar({
     namespace: "remnic",

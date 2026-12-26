@@ -322,8 +322,9 @@ function tokenize(text: string): string[] {
 }
 
 function contentSignature(entry: SidecarBankEntry): string {
-  const tokens = tokenize(`${entry.summary} ${entry.quote}`).slice(0, 16);
-  return `${entry.kind}:${entry.docId}:${tokens.join(" ")}`;
+  // Relevance tokens intentionally discard detail (e.g. short IDs and
+  // numeric values). Repeat identity must preserve every distinct fact.
+  return JSON.stringify([entry.kind, entry.docId, entry.summary, entry.quote]);
 }
 
 /** Runtime guard for the 4-way agent verdict taxonomy. */
@@ -647,7 +648,7 @@ export class ProactiveMemorySidecar {
   }
 
   getRecentTrajectory(): readonly TrajectoryEvent[] {
-    return [...this.trajectory];
+    return this.trajectory.map((event) => ({ ...event }));
   }
 
   /**
@@ -817,7 +818,6 @@ export class ProactiveMemorySidecar {
     if (this.verdictedThoughts.has(input.thoughtId)) {
       throw new Error(`proactive thoughtId already has a verdict: ${input.thoughtId}`);
     }
-    this.verdictedThoughts.add(input.thoughtId);
 
     const mapping = mapVerdictToFeedback(input.verdict);
     const recordedAt = this.now().toISOString();
@@ -837,6 +837,7 @@ export class ProactiveMemorySidecar {
     if (trimmedNote && trimmedNote.length > 0) {
       record.correctionNote = trimmedNote;
     }
+    this.verdictedThoughts.add(input.thoughtId);
 
     if (input.verdict === "already_knew" || input.verdict === "all_clear") {
       this.dismissedEntryDocs.add(entryDocKey(ref.entryId, ref.docId));
