@@ -339,12 +339,35 @@ function requiredSegmentableUnicodeTokens(queryTokens: Set<string>): string[] {
   });
 }
 
-function countTokenOverlap(queryTokens: Set<string>, valueTokens: Set<string>): number {
+function countTokenOverlap(queryTokens: Set<string>, valueTokens: ReadonlySet<string>): number {
   let matches = 0;
   for (const token of queryTokens) {
     if (valueTokens.has(token)) matches += 1;
   }
   return matches;
+}
+
+// A candidate's searchable text is the same across recalls (the store re-reads
+// it verbatim), so its token set is shared rather than re-normalized every
+// query — the same norm-reuse pattern as embedding-cosine.ts. Insertion-ordered
+// LRU: a hit refreshes, the oldest entry goes first, bounded so a large corpus
+// cannot pin the map.
+const SEARCHABLE_TOKEN_CACHE_LIMIT = 1024;
+const searchableTokenCache = new Map<string, ReadonlySet<string>>();
+
+function searchableTokenSet(searchable: string): ReadonlySet<string> {
+  const hit = searchableTokenCache.get(searchable);
+  if (hit !== undefined) {
+    searchableTokenCache.delete(searchable);
+    searchableTokenCache.set(searchable, hit);
+    return hit;
+  }
+  const tokens = normalizeRecallTokenSet(searchable);
+  if (searchableTokenCache.size >= SEARCHABLE_TOKEN_CACHE_LIMIT) {
+    searchableTokenCache.delete(searchableTokenCache.keys().next().value as string);
+  }
+  searchableTokenCache.set(searchable, tokens);
+  return tokens;
 }
 
 /**
@@ -431,17 +454,25 @@ export function isDirectAnswerEligible(input: DirectAnswerInput): DirectAnswerRe
     };
   }
 
+  // Per-query gates: identical for every candidate, so computed once here
+  // rather than inside the map (a per-candidate repeat multiplied the query
+  // scans and the second tokenization by the working-set size).
+  const requiredPhrases = requiredCjkPhraseTokens(query);
+  const requiredMixedTokens = requiredMixedScriptTokens(query);
+  const requiredUnicodeTokens = requiredSegmentableUnicodeTokens(queryTokens);
   const scored: ScoredCandidate[] = working.map((candidate) => {
     const searchable = `${candidate.memory.frontmatter.tags?.join(" ") ?? ""} ${candidate.memory.content}`.trim();
-    const searchableTokens = normalizeRecallTokenSet(searchable);
-    const requiredSearchableTokens = normalizeRecallTokenSet(searchable, [], { minTokenLength: 1 });
-    const requiredPhrases = requiredCjkPhraseTokens(query);
-    const requiredMixedTokens = requiredMixedScriptTokens(query);
-    const requiredUnicodeTokens = requiredSegmentableUnicodeTokens(queryTokens);
+    const searchableTokens = searchableTokenSet(searchable);
+    // The min-token-length-1 set is only consulted when a mixed-script token is
+    // missing from the default set; Latin-only recalls never pay for it.
+    let requiredTokens: ReadonlySet<string> | undefined;
+    const requiredSearchableTokens = () =>
+      (requiredTokens ??= normalizeRecallTokenSet(searchable, [], { minTokenLength: 1 }));
     const hasRequiredPhrase =
       requiredPhrases.length === 0 || requiredPhrases.every((token) => searchableTokens.has(token));
     const hasRequiredMixedTokens =
-      requiredMixedTokens.length === 0 || requiredMixedTokens.every((token) => requiredSearchableTokens.has(token));
+      requiredMixedTokens.length === 0 ||
+      requiredMixedTokens.every((token) => searchableTokens.has(token) || requiredSearchableTokens().has(token));
     const hasRequiredUnicodeTokens =
       requiredUnicodeTokens.length === 0 || requiredUnicodeTokens.every((token) => searchableTokens.has(token));
     const requiredTokenMismatch = !hasRequiredPhrase || !hasRequiredMixedTokens || !hasRequiredUnicodeTokens;
