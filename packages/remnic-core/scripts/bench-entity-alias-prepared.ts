@@ -6,17 +6,20 @@
  * Every resolver re-ran `normalizeEntityText` + `tokenize` on every alias
  * for every query and every recent turn — O(entities x aliases x turns)
  * of identical string work per recall, though the entity index is
- * immutable for a recall. The change prepares each alias once per index
- * (WeakMap-keyed table) and scores pairs against it.
+ * immutable for a recall. The production path prepares each alias once per
+ * index (WeakMap-keyed table with a token inverted index) and scores only
+ * candidate entries via `candidateEntriesForQuery` + `scorePreparedAliasMatch`.
  *
  *   - `old`: verbatim copy of `resolveRecentTurnCandidates`'s inner loops
- *     (the heaviest of the three — one full entities x aliases sweep per
- *     transcript turn).
- *
- *   - `new`: the same loops against the prepared-alias table.
+ *     using the independent pre-change `legacyScoreAliasMatch` oracle.
+ *   - `new (cold)`: builds a fresh `PreparedEntityAliases` table inside the
+ *     timed arm and resolves via `candidateEntriesForQuery` + `scorePreparedAliasMatch`.
+ *   - `new (warm)`: resolves against the WeakMap-cached `preparedAliasesFor(index)`
+ *     (the steady-state path across resolvers and repeat recalls).
  *
  * Arms alternate per rep so drift lands on both sides evenly. Parity is
- * asserted: the candidate maps must be deep-equal.
+ * asserted on every rep: candidate ids, winning aliases, scores, and order
+ * must be identical.
  *
  * Usage: tsx packages/remnic-core/scripts/bench-entity-alias-prepared.ts
  *        [--entities=N] [--aliases=N] [--turns=N] [--reps=N]
@@ -24,15 +27,13 @@
 import { performance } from "node:perf_hooks";
 import process from "node:process";
 
+import { prepareAliasQuery, scorePreparedAliasMatch } from "../src/entity-alias-score.js";
+import type { EntityMentionIndex, EntityMentionIndexEntry } from "../src/entity-mention-index-state.js";
 import {
-  prepareAlias,
-  prepareAliasQuery,
-  scorePreparedAliasMatch,
-} from "../src/entity-alias-score.js";
-import type {
-  EntityMentionIndex,
-  EntityMentionIndexEntry,
-} from "../src/entity-mention-index-state.js";
+  buildPreparedEntityAliases,
+  candidateEntriesForQuery,
+  preparedAliasesFor,
+} from "../src/entity-prepared-aliases.js";
 import { legacyScoreAliasMatch } from "../src/testing/legacy-entity-alias-score.js";
 import type { TranscriptEntry } from "../src/types.js";
 
@@ -43,15 +44,36 @@ interface Options {
   reps: number;
 }
 
+const USAGE =
+  "Usage: tsx packages/remnic-core/scripts/bench-entity-alias-prepared.ts [--entities=<pos-int>] [--aliases=<pos-int>] [--turns=<pos-int>] [--reps=<pos-int>]";
+
+function parsePositiveSafeInteger(raw: string, flag: string): number {
+  if (!/^\d+$/.test(raw)) {
+    console.error(`Invalid value for --${flag}: ${raw}\n${USAGE}`);
+    process.exit(2);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    console.error(`Invalid value for --${flag}: ${raw}\n${USAGE}`);
+    process.exit(2);
+  }
+  return value;
+}
+
 function parseArgs(): Options {
   const opts: Options = { entities: 300, aliases: 4, turns: 8, reps: 9 };
   for (const arg of process.argv.slice(2)) {
-    const m = /^--(\w+)=(.+)$/.exec(arg);
-    if (!m) continue;
-    const key = m[1];
-    if (key === "entities" || key === "aliases" || key === "turns" || key === "reps") {
-      opts[key] = Number(m[2]);
+    const m = /^--(entities|aliases|turns|reps)=(.+)$/.exec(arg);
+    if (!m) {
+      console.error(`Unsupported argument: ${arg}\n${USAGE}`);
+      process.exit(2);
     }
+    const key = m[1];
+    const value = parsePositiveSafeInteger(m[2], key);
+    if (key === "entities") opts.entities = value;
+    else if (key === "aliases") opts.aliases = value;
+    else if (key === "turns") opts.turns = value;
+    else opts.reps = value;
   }
   return opts;
 }
@@ -64,14 +86,14 @@ interface EntityCandidate {
 }
 
 function uniqueStrings(values: string[]): string[] {
-  return [...new Set(values)];
+  return [...new Set(values.map((value) => value.trim()).filter((value) => value.length > 0))];
 }
 
 /** Verbatim pre-change resolveRecentTurnCandidates body. */
 function oldResolveRecentTurnCandidates(
   index: EntityMentionIndex,
   transcriptEntries: TranscriptEntry[],
-  recentTurns: number,
+  recentTurns: number
 ): EntityCandidate[] {
   const recentEntries = transcriptEntries.slice(-recentTurns);
   const candidates = new Map<string, EntityCandidate>();
@@ -101,24 +123,22 @@ function oldResolveRecentTurnCandidates(
   return [...candidates.values()].sort((left, right) => right.score - left.score);
 }
 
-/** New body — same loops over the prepared-alias table. */
+/** Production resolveRecentTurnCandidates using prepared table + inverted token index. */
 function newResolveRecentTurnCandidates(
   index: EntityMentionIndex,
   transcriptEntries: TranscriptEntry[],
   recentTurns: number,
+  useWeakMapCache: boolean
 ): EntityCandidate[] {
   const recentEntries = transcriptEntries.slice(-recentTurns);
   const candidates = new Map<string, EntityCandidate>();
-  const entries = index.entities.map((entry) => ({
-    entry,
-    aliases: uniqueStrings([entry.name, ...entry.aliases]).map(prepareAlias),
-  }));
+  const preparedTable = useWeakMapCache ? preparedAliasesFor(index) : buildPreparedEntityAliases(index);
   for (let indexOffset = recentEntries.length - 1; indexOffset >= 0; indexOffset -= 1) {
     const turn = recentEntries[indexOffset];
     const recencyBoost = recentEntries.length - indexOffset;
     const roleWeight = turn.role === "user" ? 2 : turn.role === "assistant" ? -1 : 0;
     const turnQuery = prepareAliasQuery(turn.content);
-    for (const { entry, aliases } of entries) {
+    for (const { entry, aliases } of candidateEntriesForQuery(preparedTable, turnQuery)) {
       for (const prepared of aliases) {
         const score = scorePreparedAliasMatch(turnQuery, prepared);
         if (score <= 0) continue;
@@ -140,16 +160,19 @@ function newResolveRecentTurnCandidates(
 
 function buildIndex(entities: number, aliases: number): EntityMentionIndex {
   let state = 0x9e3779b9;
-  const rand = (): number => ((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32);
+  const rand = (): number => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 2 ** 32;
+  };
   const FIRST = ["Alice", "Bob", "Carol", "Dana", "Erin", "Frank", "Grace", "Henry", "Iris", "Jack"];
   const LAST = ["Example", "Sample", "Tester", "Builder", "Walker", "Singer", "Planner", "Coder"];
   const out: EntityMentionIndexEntry[] = [];
   for (let i = 0; i < entities; i += 1) {
-    const name = `${FIRST[i % FIRST.length]} ${LAST[(i / FIRST.length | 0) % LAST.length]}-${i}`;
+    const name = `${FIRST[i % FIRST.length]} ${LAST[((i / FIRST.length) | 0) % LAST.length]}-${i}`;
     const aliasList: string[] = [];
     for (let a = 0; a < aliases; a += 1) {
       aliasList.push(
-        `${FIRST[(i + a) % FIRST.length].toLowerCase()}${a === 0 ? "" : ` alt${a}`}${rand() < 0.2 ? " Person" : ""}`,
+        `${FIRST[(i + a) % FIRST.length].toLowerCase()}${a === 0 ? "" : ` alt${a}`}${rand() < 0.2 ? " Person" : ""}`
       );
     }
     out.push({
@@ -196,37 +219,44 @@ const opts = parseArgs();
 const index = buildIndex(opts.entities, opts.aliases);
 const turns = buildTurns(opts.turns);
 
-// Warm both arms' one-time costs: the new path prepares the table once per
-// index inside the resolver via a WeakMap; the bench replicates that by
-// including prepare in the timed arm (identical per-call cost).
-let oldMs = 0;
-let newMs = 0;
-for (let rep = 0; rep < opts.reps; rep += 1) {
-  const timeIt = (fn: () => EntityCandidate[]) => {
-    const start = performance.now();
-    const out = fn();
-    return { ms: performance.now() - start, out };
-  };
-  const first = rep % 2 === 0
-    ? timeIt(() => oldResolveRecentTurnCandidates(index, turns, opts.turns))
-    : timeIt(() => newResolveRecentTurnCandidates(index, turns, opts.turns));
-  const second = rep % 2 === 0
-    ? timeIt(() => newResolveRecentTurnCandidates(index, turns, opts.turns))
-    : timeIt(() => oldResolveRecentTurnCandidates(index, turns, opts.turns));
-  const oldRun = rep % 2 === 0 ? first : second;
-  const newRun = rep % 2 === 0 ? second : first;
-  oldMs += oldRun.ms;
-  newMs += newRun.ms;
-  const sig = (rows: EntityCandidate[]) => rows.map((r) => `${r.entry.canonicalId}|${r.alias}|${r.score}`).join(",");
-  if (sig(oldRun.out) !== sig(newRun.out)) {
-    console.error(`PARITY FAIL at rep ${rep}`);
-    process.exit(1);
+const sig = (rows: EntityCandidate[]) => rows.map((r) => `${r.entry.canonicalId}|${r.alias}|${r.score}`).join(",");
+
+function runAbba(label: string, useWeakMapCache: boolean): void {
+  if (useWeakMapCache) {
+    preparedAliasesFor(index);
   }
+  let oldMs = 0;
+  let newMs = 0;
+  for (let rep = 0; rep < opts.reps; rep += 1) {
+    const timeIt = (fn: () => EntityCandidate[]) => {
+      const start = performance.now();
+      const out = fn();
+      return { ms: performance.now() - start, out };
+    };
+    const first =
+      rep % 2 === 0
+        ? timeIt(() => oldResolveRecentTurnCandidates(index, turns, opts.turns))
+        : timeIt(() => newResolveRecentTurnCandidates(index, turns, opts.turns, useWeakMapCache));
+    const second =
+      rep % 2 === 0
+        ? timeIt(() => newResolveRecentTurnCandidates(index, turns, opts.turns, useWeakMapCache))
+        : timeIt(() => oldResolveRecentTurnCandidates(index, turns, opts.turns));
+    const oldRun = rep % 2 === 0 ? first : second;
+    const newRun = rep % 2 === 0 ? second : first;
+    oldMs += oldRun.ms;
+    newMs += newRun.ms;
+    if (sig(oldRun.out) !== sig(newRun.out)) {
+      console.error(`PARITY FAIL (${label}) at rep ${rep}`);
+      process.exit(1);
+    }
+  }
+  const oldAvg = oldMs / opts.reps;
+  const newAvg = newMs / opts.reps;
+  console.log(
+    `[${label}] old=${oldAvg.toFixed(2)} ms  new=${newAvg.toFixed(2)} ms  speedup=${(oldAvg / newAvg).toFixed(2)}x`
+  );
 }
 
-const oldAvg = oldMs / opts.reps;
-const newAvg = newMs / opts.reps;
 console.log(`entities=${opts.entities} aliases=${opts.aliases} turns=${opts.turns} reps=${opts.reps}`);
-console.log(`old per-pair normalize : ${oldAvg.toFixed(2)} ms`);
-console.log(`new prepared table     : ${newAvg.toFixed(2)} ms`);
-console.log(`speedup                : ${(oldAvg / newAvg).toFixed(2)}x`);
+runAbba("cold prepare+scan", false);
+runAbba("warm WeakMap scan", true);

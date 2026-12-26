@@ -10,7 +10,7 @@ import { normalizeEntityText, resolveRequestedEntitySectionKeys } from "./entity
 import type { EntityStructuredSection, MemoryFile, PluginConfig, TranscriptEntry } from "./types.js";
 import { truncateGraphemeSafe } from "./whitespace.js";
 import { prepareAliasQuery, scorePreparedAliasMatch, tokenize } from "./entity-alias-score.js";
-import { preparedAliasesFor } from "./entity-prepared-aliases.js";
+import { candidateEntriesForQuery, preparedAliasesFor } from "./entity-prepared-aliases.js";
 import {
   detectEntityQueryMode,
   isStructuralEntityFollowUpQuery,
@@ -584,7 +584,7 @@ function resolveExplicitCandidates(
 ): EntityCandidate[] {
   const candidates: EntityCandidate[] = [];
   const aliasQuery = prepareAliasQuery(query);
-  for (const { entry, aliases } of preparedAliasesFor(index).entries) {
+  for (const { entry, aliases } of candidateEntriesForQuery(preparedAliasesFor(index), aliasQuery)) {
     let bestAlias = "";
     let bestScore = 0;
     for (const prepared of aliases) {
@@ -667,11 +667,12 @@ function resolveLanguageIndependentExplicitCandidates(
   index: EntityMentionIndex,
   query: string,
 ): EntityCandidate[] {
-  const { entries, canonicalIdsByAlias } = preparedAliasesFor(index);
+  const preparedTable = preparedAliasesFor(index);
+  const { canonicalIdsByAlias } = preparedTable;
 
   const candidates: EntityCandidate[] = [];
   const aliasQuery = prepareAliasQuery(query);
-  for (const { entry, aliases } of entries) {
+  for (const { entry, aliases } of candidateEntriesForQuery(preparedTable, aliasQuery)) {
     let bestAlias = "";
     let bestScore = 0;
     for (const prepared of aliases) {
@@ -707,13 +708,13 @@ function resolveRecentTurnCandidates(
   if (recentTurns <= 0 || transcriptEntries.length === 0) return [];
   const recentEntries = transcriptEntries.slice(-recentTurns);
   const candidates = new Map<string, EntityCandidate>();
-  const { entries } = preparedAliasesFor(index);
+  const preparedTable = preparedAliasesFor(index);
   for (let indexOffset = recentEntries.length - 1; indexOffset >= 0; indexOffset -= 1) {
     const turn = recentEntries[indexOffset];
     const recencyBoost = recentEntries.length - indexOffset;
     const roleWeight = turn.role === "user" ? 2 : turn.role === "assistant" ? -1 : 0;
     const turnQuery = prepareAliasQuery(turn.content);
-    for (const { entry, aliases } of entries) {
+    for (const { entry, aliases } of candidateEntriesForQuery(preparedTable, turnQuery)) {
       for (const prepared of aliases) {
         const score = scorePreparedAliasMatch(turnQuery, prepared);
         if (score <= 0) continue;
