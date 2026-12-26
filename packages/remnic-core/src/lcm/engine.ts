@@ -937,22 +937,29 @@ export class LcmEngine {
     const normalizedSessionId = normalizeLcmSessionId(sessionId);
     if (!normalizedSessionId) return;
     await this.ensureInitialized();
-    if (this.closed || !this.archive || !this.dag) return;
     await this.waitForSessionObserveIdle(normalizedSessionId, abortSignal);
     abortSignal?.throwIfAborted();
-    this.dag.deleteSession(normalizedSessionId);
-    this.archive.deleteSession(normalizedSessionId);
+    const { db, dag, archive } = this;
+    if (!db || !dag || !archive) return;
+    // A peer publishing a summary must see both halves of the clear or neither.
+    db.transaction(() => {
+      dag.deleteSession(normalizedSessionId);
+      archive.deleteSession(normalizedSessionId);
+    }).immediate();
   }
 
   /** Clear all LCM archive and summary state without closing the engine. */
   async clearAll(abortSignal?: AbortSignal): Promise<void> {
     if (!this.config.enabled || this.closed) return;
     await this.ensureInitialized();
-    if (this.closed || !this.archive || !this.dag) return;
     await this.waitForObserveQueueIdle(abortSignal);
     abortSignal?.throwIfAborted();
-    this.dag.deleteAll();
-    this.archive.deleteAll();
+    const { db, dag, archive } = this;
+    if (!db || !dag || !archive) return;
+    db.transaction(() => {
+      dag.deleteAll();
+      archive.deleteAll();
+    }).immediate();
   }
 
   /** Prune old data beyond retention period. */

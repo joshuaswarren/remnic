@@ -56,6 +56,43 @@ export class LcmDag {
     })();
   }
 
+  /** Publish a generated leaf only if its source rows still head the unsummarized tail. */
+  insertLeafIfCurrent(node: Omit<SummaryNode, "created_at">, messageIds: readonly number[]): boolean {
+    if (messageIds.length === 0) return false;
+    // Generation awaits outside SQLite. Reserve the writer before checking
+    // the prefix, and compare row IDs because a clear can reuse turn indices.
+    return this.db.transaction(() => {
+      // SAFETY: this query selects only the numeric message ID.
+      const prefix = this.db.prepare(`
+        SELECT id FROM lcm_messages
+        WHERE session_id = ?
+          AND turn_index > COALESCE((
+            SELECT MAX(msg_end) FROM lcm_summary_nodes WHERE session_id = ? AND depth = 0
+          ), -1)
+        ORDER BY turn_index, id LIMIT ?
+      `).all(node.session_id, node.session_id, messageIds.length) as Array<{ id: number }>;
+      if (prefix.length !== messageIds.length || prefix.some((row, i) => row.id !== messageIds[i])) {
+        return false;
+      }
+      this.insertNode(node);
+      return true;
+    }).immediate();
+  }
+
+  /** Publish a generated roll-up only if none of its children disappeared or were claimed. */
+  insertRollupIfCurrent(node: Omit<SummaryNode, "created_at">, childIds: string[]): boolean {
+    if (childIds.length === 0) return false;
+    return this.db.transaction(() => {
+      const orphan = this.db.prepare(`
+        SELECT 1 FROM lcm_summary_nodes
+        WHERE id = ? AND session_id = ? AND depth = ? AND parent_id IS NULL
+      `);
+      if (childIds.some((id) => !orphan.get(id, node.session_id, node.depth - 1))) return false;
+      this.insertNode(node, childIds);
+      return true;
+    }).immediate();
+  }
+
   /** Get leaf nodes (depth=0) for a session without a parent yet, ordered by msg_start. */
   getOrphanNodesAtDepth(sessionId: string, depth: number): SummaryNode[] {
     // SAFETY: ORPHAN_NODES_SQL selects every lcm_summary_nodes column (`SELECT *`), which SummaryNode mirrors.
