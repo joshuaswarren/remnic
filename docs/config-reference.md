@@ -2114,8 +2114,9 @@ value matches the shipped default.
 | `nativeKnowledge.openclawWorkspace.dailySummaryGlobs` | `["**/*daily*summary*.md","summaries/**/*.md"]` | `["**/*daily*summary*.md","summaries/**/*.md"]` |
 | `nativeKnowledge.openclawWorkspace.automationNoteGlobs` | `[]` | `[]` |
 | `nativeKnowledge.openclawWorkspace.workspaceDocGlobs` | `[]` | `[]` |
-| `nativeKnowledge.openclawWorkspace.excludeGlobs` | `[]` | `[]` |
+| `nativeKnowledge.openclawWorkspace.excludeGlobs` | `[]` (additional globs; built-in exclusions apply at any depth) | `[]` |
 | `nativeKnowledge.openclawWorkspace.sharedSafeGlobs` | `[]` | `[]` |
+| `nativeKnowledge.openclawWorkspace.refreshAfterMs` | `60000` | Minimum snapshot age in milliseconds before recall starts a background refresh; `0` refreshes on every warm recall. First recall waits for the initial sync. |
 | `nativeKnowledge.obsidianVaults` | `[]` | `[]` |
 | `nativeKnowledge.obsidianVaults[].id` | (unset) | set explicitly for every configured vault |
 | `nativeKnowledge.obsidianVaults[].rootDir` | (unset) | (unset) |

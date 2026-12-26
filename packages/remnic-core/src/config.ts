@@ -36,6 +36,7 @@ import { parseCorrectionConfig } from "./correction/correction-config.js";
 import { parseConvergeConfig } from "./converge-config.js";
 import { parseExternalWikiRecallGuard } from "./external-wiki-guard.js";
 import { log } from "./logger.js";
+import { isRecord } from "./store-contract.js";
 import { cloneDefaultSessionObserverBands } from "./session-observer-bands.js";
 import { FALLBACK_MAX_TURNS_PER_SESSION } from "./buffer-session-cap.js";
 import { readEnvVar, resolveHomeDir } from "./runtime/env.js";
@@ -1312,6 +1313,8 @@ export function parseConfig(
     cfg.nativeKnowledge && typeof cfg.nativeKnowledge === "object" && !Array.isArray(cfg.nativeKnowledge)
       ? (cfg.nativeKnowledge as Record<string, unknown>)
       : undefined;
+  const workspace = rawNativeKnowledge?.openclawWorkspace;
+  const rawOpenClawWorkspace = isRecord(workspace) ? workspace : undefined;
   const nativeKnowledge = rawNativeKnowledge?.enabled === true
     ? {
         enabled: true,
@@ -1335,66 +1338,58 @@ export function parseConfig(
             : 2400,
         stateDir:
           normalizeMemoryRelativeDir(rawNativeKnowledge.stateDir, "state/native-knowledge"),
-        openclawWorkspace:
-          rawNativeKnowledge.openclawWorkspace &&
-            typeof rawNativeKnowledge.openclawWorkspace === "object" &&
-            !Array.isArray(rawNativeKnowledge.openclawWorkspace) &&
-            (rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).enabled === true
+        openclawWorkspace: rawOpenClawWorkspace?.enabled === true
             ? {
               enabled: true,
-              bootstrapFiles: Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).bootstrapFiles)
-                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).bootstrapFiles as unknown[])
+              bootstrapFiles: Array.isArray(rawOpenClawWorkspace.bootstrapFiles)
+                ? rawOpenClawWorkspace.bootstrapFiles
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : ["IDENTITY.md", "MEMORY.md", "USER.md"],
-              handoffGlobs: Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).handoffGlobs)
-                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).handoffGlobs as unknown[])
+              handoffGlobs: Array.isArray(rawOpenClawWorkspace.handoffGlobs)
+                ? rawOpenClawWorkspace.handoffGlobs
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : ["**/*handoff*.md", "handoffs/**/*.md"],
-              dailySummaryGlobs: Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).dailySummaryGlobs)
-                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).dailySummaryGlobs as unknown[])
+              dailySummaryGlobs: Array.isArray(rawOpenClawWorkspace.dailySummaryGlobs)
+                ? rawOpenClawWorkspace.dailySummaryGlobs
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : ["**/*daily*summary*.md", "summaries/**/*.md"],
-              automationNoteGlobs: Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).automationNoteGlobs)
-                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).automationNoteGlobs as unknown[])
+              automationNoteGlobs: Array.isArray(rawOpenClawWorkspace.automationNoteGlobs)
+                ? rawOpenClawWorkspace.automationNoteGlobs
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : [],
-              workspaceDocGlobs: Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).workspaceDocGlobs)
-                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).workspaceDocGlobs as unknown[])
+              workspaceDocGlobs: Array.isArray(rawOpenClawWorkspace.workspaceDocGlobs)
+                ? rawOpenClawWorkspace.workspaceDocGlobs
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : [],
               excludeGlobs: [
-                ".git/**",
-                "node_modules/**",
-                "dist/**",
-                "build/**",
-                "coverage/**",
-                "**/*.log",
-                "**/.env*",
-                "**/*.pem",
-                "**/*.key",
-                ...(Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).excludeGlobs)
-                  ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).excludeGlobs as unknown[])
+                "**/.git/**", "**/node_modules/**", "**/dist/**", "**/build/**", "**/coverage/**",
+                "**/*.log", "**/.env*", "**/*.pem", "**/*.key",
+                ...(Array.isArray(rawOpenClawWorkspace.excludeGlobs)
+                  ? rawOpenClawWorkspace.excludeGlobs
                     .filter((value): value is string => typeof value === "string")
                     .map((value) => value.trim())
                     .filter(Boolean)
                   : []),
               ].filter((value, index, array) => array.indexOf(value) === index),
-              sharedSafeGlobs: Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).sharedSafeGlobs)
-                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).sharedSafeGlobs as unknown[])
+              sharedSafeGlobs: Array.isArray(rawOpenClawWorkspace.sharedSafeGlobs)
+                ? rawOpenClawWorkspace.sharedSafeGlobs
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : [],
+              refreshAfterMs: isFiniteNumber(rawOpenClawWorkspace.refreshAfterMs) && rawOpenClawWorkspace.refreshAfterMs >= 0
+                ? rawOpenClawWorkspace.refreshAfterMs
+                : undefined,
             }
             : undefined,
         obsidianVaults: Array.isArray(rawNativeKnowledge.obsidianVaults)
