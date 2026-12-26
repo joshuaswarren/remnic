@@ -8,6 +8,7 @@ import { setJsonStoreReadTestHooks } from "./json-store.js";
 import {
   __resetTrustZoneEntryCacheForTest,
   __setTrustZoneEntryReadObserverForTest,
+  getTrustZoneStoreStatus,
   listTrustZoneRecords,
   recordTrustZoneRecord,
   searchTrustZoneRecords,
@@ -124,15 +125,21 @@ test("invalid records report the same error from the cache as from disk", SERIAL
     const dayDir = path.dirname(bad.records[0].filePath);
     await writeFile(path.join(dayDir, "broken.json"), JSON.stringify({ schemaVersion: 1, recordId: "x" }));
 
-    const first = await listTrustZoneRecords({ memoryDir: dir, limit: 100 });
-    // invalidRecords are not exposed on the public list type; the pin is that
-    // a cached walk re-reads nothing — the malformed file's error outcome is
-    // cached exactly like a valid record.
+    const statusOptions = {
+      memoryDir: dir,
+      enabled: true,
+      promotionEnabled: false,
+      poisoningDefenseEnabled: false,
+    };
+    const first = await getTrustZoneStoreStatus(statusOptions);
+    assert.equal(first.records.invalid, 1);
+
     let reads = 0;
     const restore = __setTrustZoneEntryReadObserverForTest(() => { reads += 1; });
     try {
-      const again = await listTrustZoneRecords({ memoryDir: dir, limit: 100 });
-      assert.equal(again.total, first.total);
+      const again = await getTrustZoneStoreStatus(statusOptions);
+      assert.deepEqual(again.invalidRecords, first.invalidRecords,
+        "the cached invalid outcome serves the same path and error as the cold read");
       assert.equal(reads, 0, "invalid outcomes are cached too — no re-read");
     } finally {
       restore();

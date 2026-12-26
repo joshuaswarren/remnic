@@ -4,9 +4,9 @@
  * Arms run the same trust-zone list/search round against the same seeded
  * record store:
  *
- *   - `walk`: the previous per-call sequence, verbatim — listJsonFiles, then
- *     read + JSON.parse + validateTrustZoneRecord for EVERY record file on
- *     EVERY call.
+ *   - `walk`: the previous per-call cost — the entry cache is cleared before
+ *     each public call, so every list/search pays a fresh read + JSON.parse +
+ *     validateTrustZoneRecord for EVERY record file.
  *
  *   - `cached`: listTrustZoneRecords + searchTrustZoneRecords — the zone walk
  *     stats every record file once and reuses the cached parsed+validated
@@ -25,16 +25,12 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-import { listJsonFiles, readJsonFile } from "../src/json-store.js";
 import {
   __resetTrustZoneEntryCacheForTest,
   listTrustZoneRecords,
   recordTrustZoneRecord,
-  resolveTrustZoneStoreDir,
   searchTrustZoneRecords,
-  validateTrustZoneRecord,
   type TrustZoneRecord,
-  type TrustZoneRecordEntry,
 } from "../src/trust-zones.js";
 
 interface Options {
@@ -89,37 +85,30 @@ function seedRecord(i: number): TrustZoneRecord {
   };
 }
 
-// The previous per-call read sequence, verbatim: walk the store, then read +
-// parse + validate every record file.
-async function walkEntries(memoryDir: string): Promise<{
-  entries: TrustZoneRecordEntry[];
-  invalidRecords: Array<{ path: string; error: string }>;
-}> {
-  const rootDir = resolveTrustZoneStoreDir(memoryDir);
-  const files = await listJsonFiles(path.join(rootDir, "zones"));
-  const entries: TrustZoneRecordEntry[] = [];
-  const invalidRecords: Array<{ path: string; error: string }> = [];
-  for (const filePath of files) {
-    try {
-      entries.push({ filePath, record: validateTrustZoneRecord(await readJsonFile(filePath)) });
-    } catch (error) {
-      invalidRecords.push({ path: filePath, error: error instanceof Error ? error.message : String(error) });
-    }
-  }
-  return { entries, invalidRecords };
-}
-
+// Equivalent list+search workload in both arms; the walk arm clears the entry
+// cache before each public call, reproducing the pre-PR fresh read+parse+
+// validate per call. Outputs — including the scored search hits — feed the
+// same equality check.
 async function walkRound(memoryDir: string): Promise<unknown> {
-  const { entries } = await walkEntries(memoryDir);
-  // The public list surface's allRecords is the same full, walk-ordered set.
-  return { total: entries.length, ids: entries.map((entry) => entry.record.recordId) };
+  __resetTrustZoneEntryCacheForTest();
+  const listed = await listTrustZoneRecords({ memoryDir, limit: 25 });
+  __resetTrustZoneEntryCacheForTest();
+  const found = await searchTrustZoneRecords({ memoryDir, query: "payment maru searchable", maxResults: 25 });
+  return {
+    total: listed.allRecords.length,
+    ids: listed.allRecords.map((record) => record.recordId),
+    found: found.map((hit) => ({ id: hit.record.recordId, score: hit.score, fields: hit.matchedFields })),
+  };
 }
 
 async function cachedRound(memoryDir: string): Promise<unknown> {
   const listed = await listTrustZoneRecords({ memoryDir, limit: 25 });
   const found = await searchTrustZoneRecords({ memoryDir, query: "payment maru searchable", maxResults: 25 });
-  void found.length; // exercises the scored path over the same cached entries
-  return { total: listed.allRecords.length, ids: listed.allRecords.map((record) => record.recordId) };
+  return {
+    total: listed.allRecords.length,
+    ids: listed.allRecords.map((record) => record.recordId),
+    found: found.map((hit) => ({ id: hit.record.recordId, score: hit.score, fields: hit.matchedFields })),
+  };
 }
 
 async function main(): Promise<number> {
