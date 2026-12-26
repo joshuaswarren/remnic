@@ -73,11 +73,9 @@ export interface BuildEntityRecallSectionOptions {
   transcriptEntries: TranscriptEntry[];
   originAuthorityEnabled?: boolean; untrustedOrigins?: readonly string[];
   /**
-   * WB #377 `needCurrentOnly`, gated at the call site: when true, superseded
-   * memories are excluded from the linked memory snippets, and the mention
-   * index is scoped apart so the filtered corpus never leaks into or out of
-   * an unfiltered recall. The `as_of`/`as_of_ts` pins stay authoritative —
-   * callers must not set this when a pin is active.
+   * WB #377 `needCurrentOnly`: excludes non-active linked memories and uses
+   * a separate mention index from unfiltered recall. Only `as_of` overrides
+   * current status; `as_of_ts` is an independent ingestion cutoff.
    */
   currentOnly?: boolean;
   /**
