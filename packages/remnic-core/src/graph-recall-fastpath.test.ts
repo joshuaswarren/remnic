@@ -137,11 +137,17 @@ test("extractGraphEdges citation replay matches all-stopword and mixed fields", 
 // than the implementation so agreement is meaningful.
 // ---------------------------------------------------------------------------
 
+interface NaivePprResult {
+  ranks: Record<string, number>;
+  iterations: number;
+  converged: boolean;
+}
+
 function naivePpr(
   graph: RemnicGraph,
   seedIds: readonly string[],
   opts: { damping: number; iterations: number; tolerance: number },
-): { ranks: Record<string, number>; iterations: number; converged: boolean } {
+): NaivePprResult {
   const seed: Record<string, number> = {};
   const valid = seedIds.filter((id) => graph.nodes.has(id));
   if (valid.length === 0) return { ranks: {}, iterations: 0, converged: true };
@@ -151,7 +157,7 @@ function naivePpr(
   const outSum: Record<string, number> = {};
   for (const e of graph.edges) {
     if (!graph.nodes.has(e.from) || !graph.nodes.has(e.to)) continue;
-    const w = typeof e.weight === "number" && Number.isFinite(e.weight) && e.weight > 0 ? e.weight : 1;
+    const w = e.weight !== undefined && Number.isFinite(e.weight) && e.weight > 0 ? e.weight : 1;
     (out[e.from] ??= []).push({ to: e.to, w });
     outSum[e.from] = (outSum[e.from] ?? 0) + w;
   }
