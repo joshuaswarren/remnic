@@ -14,6 +14,12 @@ export interface WindowedMemoryReadOptions {
   updatedAfter?: Date;
   /** Take a file that has not changed from the hot-memories cache instead of reading it. */
   reuseUnchanged?: boolean;
+  /**
+   * With `maxMemories`: read as many files at once as there are places left, and not 4 at a time. The
+   * result is the same. For a caller that someone waits for: every round takes several event-loop turns,
+   * and other work can hold up each of them. Background reads leave it off, so their turns stay short.
+   */
+  fewestRounds?: boolean;
   /** Require candidate paths so malformed files can be reported by governance. */
   includeMalformedPaths?: boolean;
   /**

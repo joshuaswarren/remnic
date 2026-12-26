@@ -460,9 +460,11 @@ export class MemoryReadStore {
     batchSize?: number;
     updatedAfter?: Date;
     reuseUnchanged?: boolean;
+    fewestRounds?: boolean;
     abortSignal?: AbortSignal;
   } = {}): Promise<{ memories: MemoryFile[]; filePaths: string[] }> {
-    const readOptions: CorpusReadOptions = { abortSignal: options.abortSignal, reuseUnchanged: options.reuseUnchanged };
+    const { abortSignal, reuseUnchanged, fewestRounds } = options;
+    const readOptions: CorpusReadOptions = { abortSignal, reuseUnchanged, fewestRounds };
     const maxMemories =
       typeof options.maxMemories === "number" && Number.isFinite(options.maxMemories)
         ? Math.max(1, Math.floor(options.maxMemories))
