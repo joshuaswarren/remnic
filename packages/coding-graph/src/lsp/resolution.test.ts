@@ -132,6 +132,63 @@ test("mapLocationToNode: location in span → returns qualified name", () => {
   assert.equal(result, "mod.target");
 });
 
+
+test("mapLocationToNode: malformed wire locations are skipped, not thrown on", () => {
+  // definition() casts the reply straight to LspLocation[]: a location with
+  // no uri, a null range, or a missing range.start used to TypeError inside
+  // positionToByteOffset. They must skip like unindexed files; a following
+  // well-formed location still maps.
+  const locator: NodeLocator = (_path, byteOffset) =>
+    byteOffset >= 0 && byteOffset < 10 ? "mod.target" : null;
+  const malformedWire: unknown[] = [
+    { range: { start: { line: 0, character: 1 } } },
+    { uri: "file:///src/target.ts", range: null },
+    { uri: "file:///src/target.ts", range: { start: null, end: { line: 0, character: 3 } } },
+    { uri: "file:///src/target.ts" },
+  ];
+  // SAFETY: the malformed shapes are intentionally not LspLocation — the
+  // test feeds them through the same unchecked cast definition() applies
+  // to the wire reply, so the element types cannot satisfy the target.
+  const malformed = malformedWire as LspLocation[];
+  const good: LspLocation[] = [
+    {
+      uri: "file:///src/target.ts",
+      range: { start: { line: 0, character: 5 }, end: { line: 0, character: 8 } },
+    },
+  ];
+  for (const loc of malformed) {
+    assert.equal(
+      mapLocationToNode([loc], { callerFilePath: "src/target.ts", callerContent: "abcdefghij" }, locator),
+      null,
+    );
+  }
+  assert.equal(
+    mapLocationToNode([...malformed, ...good], { callerFilePath: "src/target.ts", callerContent: "abcdefghij" }, locator),
+    "mod.target",
+  );
+});
+
+test("mapLocationToNode: negative-line location maps to line 0, never undefined", () => {
+  // A buggy server reply (line -1) must land on a defined byte offset —
+  // the line-0 start — rather than poisoning the containment check.
+  const seen: number[] = [];
+  const locator: NodeLocator = (_path, byteOffset) => {
+    seen.push(byteOffset);
+    return byteOffset === 3 ? "mod.target" : null;
+  };
+  const locations: LspLocation[] = [
+    {
+      uri: "file:///src/target.ts",
+      range: { start: { line: -1, character: 3 }, end: { line: -1, character: 4 } },
+    },
+  ];
+  assert.equal(
+    mapLocationToNode(locations, { callerFilePath: "src/target.ts", callerContent: "abcdefghij" }, locator),
+    "mod.target",
+  );
+  assert.deepEqual(seen, [3]);
+});
+
 test("mapLocationToNode: location outside span → null", () => {
   const locator: NodeLocator = () => null;
   const locations: LspLocation[] = [
