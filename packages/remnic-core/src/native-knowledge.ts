@@ -1270,7 +1270,7 @@ function runOpenClawWorkspaceSync(
   return result;
 }
 
-async function isSubtreeExcludePattern(pattern: string): boolean {
+function isSubtreeExcludePattern(pattern: string): boolean {
   // Subtree-shaped: ends with "/**" or "**", or a literal bare segment with
   // no wildcard and no slash (a directory name). Everything else is
   // file-scoped and must not hide directories.
