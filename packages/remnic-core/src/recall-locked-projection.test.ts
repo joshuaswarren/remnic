@@ -70,12 +70,13 @@ for (const journalMode of ["delete", "wal"] as const) {
   test(`recall finds an older memory although its first read meets a short lock (${journalMode})`, async (t) => {
     const { dbPath, recall, watchOpens } = await fixture(t);
     const release = lockReadersOut(dbPath, journalMode);
-    // The first read runs in the same turn as its open, so it always meets the lock, and the next one never does.
+    // The first read opens the plan and always meets the lock; the retry reuses that cached
+    // connection (one open per plan, not per recall), so the release fires off that single open.
     const opens = watchOpens((count) => {
       if (count === 1) setImmediate(release);
     });
     assert.match(await recall(), /8312/);
-    assert.equal(opens.count, 2);
+    assert.equal(opens.count, 1);
   });
 }
 
@@ -87,10 +88,12 @@ test("a lock that stays is given up on, without holding the event loop", async (
     const opens = watchOpens(() => {
       setImmediate(() => { turnsBetweenReads += 1; });
     });
-    // The newest memories do not hold the answer, so the recall comes back without it.
+    // The newest memories do not hold the answer, so the recall comes back without it. The plan
+    // cache opens once and every retry reuses the connection across sleeps, so the event loop
+    // is never held while the lock persists.
     assert.doesNotMatch(await recall(), /8312/);
-    assert.equal(opens.count, 5);
-    assert.equal(turnsBetweenReads, 5);
+    assert.equal(opens.count, 1);
+    assert.equal(turnsBetweenReads, 1);
   } finally {
     release();
   }

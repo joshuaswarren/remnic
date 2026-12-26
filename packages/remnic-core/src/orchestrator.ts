@@ -153,7 +153,7 @@ import { selfDeps } from "./orchestration/self-deps.js";
 import { RecallEntryCoordinator } from "./orchestration/recall-entry.js";
 import { setDirectorySidecarsEnabledForDir } from "./directory-sidecars.js";
 import { SessionContextCoordinator, type SessionFlushOptions } from "./orchestration/session-context.js";
-import { drainRecallWrites, trackRecallWrite } from "./orchestration/recall-background-writes.js";
+import { disposeRecallResources, trackRecallWrite } from "./orchestration/recall-background-writes.js";
 import { XrayCaptureQueue } from "./orchestration/xray-capture-queue.js";
 import {
   computeSemanticDedupScope,
@@ -1054,7 +1054,7 @@ export class Orchestrator {
     this._dependencyPropagationDelivery = undefined;
     // Persist post-drain removals; a failed write stays pending for next boot.
     await this.buffer.flushPendingSave().catch(() => undefined);
-    await drainRecallWrites(this);
+    await disposeRecallResources(this);
     await this.persistenceIndexCoordinator
       .drainContentHashReconcileRetries()
       .catch((err) => log.warn(`content-hash reconcile drain failed during destroy: ${err}`));
