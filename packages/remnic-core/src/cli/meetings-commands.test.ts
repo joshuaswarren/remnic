@@ -76,20 +76,15 @@ async function withCapturedIo(run: () => Promise<void>): Promise<{ stderr: strin
 		return true;
 	});
 	const outMock = mock.method(process.stdout, "write", () => true);
-	const exitDesc = Object.getOwnPropertyDescriptor(process, "exitCode");
-	Object.defineProperty(process, "exitCode", {
-		get: () => exitCodes[exitCodes.length - 1] ?? 0,
-		set: (v: number | string | undefined) => {
-			exitCodes.push(Number(v ?? 0));
-		},
-		configurable: true,
-	});
 	try {
 		await run();
 	} finally {
 		errMock.mock.restore();
 		outMock.mock.restore();
-		if (exitDesc) Object.defineProperty(process, "exitCode", exitDesc);
+		// process.exitCode is non-configurable on Node 24, so it cannot be
+		// redefined; the command writes it once, and the tests read the last
+		// code, so reading it after run() is the faithful capture.
+		exitCodes.push(Number(process.exitCode ?? 0));
 	}
 	return { stderr, exitCodes };
 }
