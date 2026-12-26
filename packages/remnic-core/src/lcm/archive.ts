@@ -80,6 +80,22 @@ export const UNSUMMARIZED_TAIL_SQL = `
   )
 `;
 
+/**
+ * Archive insert statements are prepared once per LcmArchive and reused for
+ * every append. Before this change each appendMessage compiled the message
+ * and FTS inserts again, so a 10k-message ingest ran 20k SQL compiles inside
+ * its transaction. Prepare counts are pinned in lcm-append-prepared.test.ts.
+ */
+export const INSERT_MESSAGE_SQL = `
+  INSERT INTO lcm_messages (session_id, turn_index, role, content, token_count, created_at, metadata)
+  VALUES (?, ?, ?, ?, ?, ?, ?)
+`;
+export const INSERT_MESSAGE_FTS_SQL = "INSERT INTO lcm_messages_fts (rowid, content) VALUES (?, ?)";
+export const INSERT_MESSAGE_PART_SQL = `
+  INSERT INTO lcm_message_parts (message_id, ordinal, kind, payload, tool_name, file_path, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?)
+`;
+
 function normalizeSearchLimit(limit: number, fallback = 10, max = PUBLIC_LCM_SEARCH_LIMIT): number {
   if (typeof limit !== "number" || !Number.isFinite(limit)) return fallback;
   const normalized = Math.floor(limit);
@@ -92,6 +108,10 @@ function escapeSqlLike(value: string): string {
 }
 
 export class LcmArchive {
+  private stmtInsertMessage?: Database.Statement<unknown[]>;
+  private stmtInsertMessageFts?: Database.Statement<unknown[]>;
+  private stmtInsertMessagePart?: Database.Statement<unknown[]>;
+
   constructor(private readonly db: Database.Database) {}
 
   /** Append a message to the archive. Returns the row id. */
@@ -107,23 +127,22 @@ export class LcmArchive {
     const now = new Date().toISOString();
     const metaJson = metadata ? JSON.stringify(metadata) : null;
 
-    const stmt = this.db.prepare(`
-      INSERT INTO lcm_messages (session_id, turn_index, role, content, token_count, created_at, metadata)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    const result = stmt.run(sessionId, turnIndex, role, content, tokenCount, now, metaJson);
-    const rowId = Number(result.lastInsertRowid);
+    // One commit covers the message, its FTS row and its parts; inside
+    // appendMessages' transaction this is a savepoint, not an extra commit.
+    return this.db.transaction(() => {
+      const stmt = (this.stmtInsertMessage ??= this.db.prepare(INSERT_MESSAGE_SQL));
+      const result = stmt.run(sessionId, turnIndex, role, content, tokenCount, now, metaJson);
+      const rowId = Number(result.lastInsertRowid);
 
-    // Keep FTS in sync
-    this.db
-      .prepare("INSERT INTO lcm_messages_fts (rowid, content) VALUES (?, ?)")
-      .run(rowId, content);
+      // Keep FTS in sync
+      (this.stmtInsertMessageFts ??= this.db.prepare(INSERT_MESSAGE_FTS_SQL)).run(rowId, content);
 
-    if (parts && parts.length > 0) {
-      this.insertMessageParts(rowId, parts, now);
-    }
+      if (parts && parts.length > 0) {
+        this.insertMessageParts(rowId, parts, now);
+      }
 
-    return rowId;
+      return rowId;
+    })();
   }
 
   /** Append multiple messages in a single transaction. */
@@ -177,10 +196,7 @@ export class LcmArchive {
     fallbackCreatedAt: string,
   ): void {
     if (parts.length === 0) return;
-    const stmt = this.db.prepare(`
-      INSERT INTO lcm_message_parts (message_id, ordinal, kind, payload, tool_name, file_path, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
+    const stmt = (this.stmtInsertMessagePart ??= this.db.prepare(INSERT_MESSAGE_PART_SQL));
     for (let index = 0; index < parts.length; index += 1) {
       const part = parts[index]!;
       const rawPart = part as unknown as Record<string, unknown>;
@@ -234,8 +250,8 @@ export class LcmArchive {
 
     const stmt = this.db.prepare(
       limit === undefined
-        ? "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index"
-        : "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index LIMIT ?",
+        ? "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index, id"
+        : "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index, id LIMIT ?",
     );
     // SAFETY: the statement selects the lcm_messages row shape.
     const rows = (

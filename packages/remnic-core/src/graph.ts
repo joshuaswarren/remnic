@@ -10,12 +10,10 @@
  * All writes are fail-open: errors are caught/logged, never thrown.
  */
 
-import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
-import * as path from "node:path";
+import { readFile, stat } from "node:fs/promises";
 import { GraphEdgeAppendError } from "./graph-append-error.js";
 import { readEdgeConfidence } from "./graph-edge-reinforcement.js";
 import { buildActivationAdjacency } from "./graph-activation-adjacency.js";
-import { emitGraphEvent } from "./graph-events.js";
 import type { GraphConstructionCapabilitySet } from "./capabilities.js";
 import {
   ActivationPathTracker,
@@ -25,12 +23,7 @@ import {
   type ActivationPredecessor,
 } from "./graph-path-reconstruction.js";
 export { reconstructActivationPath, type ActivationPredecessor };
-import {
-  assertGraphLockHeld,
-  GraphLockLostError,
-  withGraphWriteLock,
-  yieldForLockHeartbeat,
-} from "./graph-write-lock.js";
+import { yieldForLockHeartbeat } from "./graph-write-lock.js";
 import { isErrnoCode } from "./utils/errno.js";
 
 export type GraphType = "entity" | "time" | "causal";
@@ -106,45 +99,26 @@ export const DEFAULT_GRAPH_TRAVERSAL_PAGERANK_ITERATIONS = 8;
 // Causal signal phrases — order matters (most specific first)
 export const CAUSAL_PHRASES = ["as a result", "led to", "because of", "therefore", "caused", "because"];
 
-export function graphsDir(memoryDir: string): string {
-  return path.join(memoryDir, "state", "graphs");
-}
-
-export function graphFilePath(memoryDir: string, type: GraphType): string {
-  return path.join(graphsDir(memoryDir), `${type}.jsonl`);
-}
-
-export async function ensureGraphsDir(memoryDir: string): Promise<void> {
-  await mkdir(graphsDir(memoryDir), { recursive: true });
-}
+// The edge-append write path (path helpers, batched append, lock counters)
+// lives in the graph-append.ts sibling so this file stays under its
+// file-size ratchet (issue #1995) — the same split graph-write-lock.ts and
+// graph-append-error.ts already use. Re-exported because `@remnic/core/graph`
+// is a public subpath export whose consumers import them from here.
+export {
+  appendEdge,
+  appendEdges,
+  ensureGraphsDir,
+  graphAppendStats,
+  graphFilePath,
+  graphsDir,
+} from "./graph-append.js";
+import { appendEdges, graphFilePath } from "./graph-append.js";
 
 // Per-graph-file write lock lives in the graph-write-lock.ts sibling (the
 // in-process chain plus the cross-process advisory lock, issue #2330 round
 // N+18 A). Re-exported here because `@remnic/core/graph` is a public
 // subpath export whose consumers import `withGraphWriteLock` from it.
-export { withGraphWriteLock, GraphLockLostError };
-
-export async function appendEdge(memoryDir: string, edge: GraphEdge): Promise<void> {
-  await ensureGraphsDir(memoryDir);
-  const filePath = graphFilePath(memoryDir, edge.type);
-  const line = `${JSON.stringify(edge)}\n`;
-  await withGraphWriteLock(filePath, async (lock) => {
-    // Round N+19 A: never append into a file a peer that broke this lock may rename over.
-    await assertGraphLockHeld(filePath, lock);
-    await appendFile(filePath, line, "utf8");
-  });
-  // Emit edge-added event for SSE subscribers (issue #691 PR 5/5).
-  // Fail-open: emitGraphEvent catches listener errors so a bad SSE client
-  // can never surface into the extraction pipeline.
-  emitGraphEvent(memoryDir, "edge-added", {
-    source: edge.from,
-    target: edge.to,
-    kind: edge.type,
-    weight: edge.weight,
-    label: edge.label,
-    confidence: typeof edge.confidence === "number" ? edge.confidence : 1.0,
-  });
-}
+export { withGraphWriteLock, GraphLockLostError } from "./graph-write-lock.js";
 
 function parseEdgesJsonl(raw: string, expectedType: GraphType): GraphEdge[] {
   const edges: GraphEdge[] = [];
@@ -620,19 +594,20 @@ export class GraphIndex {
     try {
       // Entity graph
       if (entityOn && opts.entityRef && opts.entitySiblings?.length) {
+        const entityRef = opts.entityRef;
         const siblings = opts.entitySiblings.slice(0, this.cfg.maxEntityGraphEdgesPerMemory);
-        for (const sibling of siblings) {
-          const edge: GraphEdge = {
-            from: opts.memoryPath,
-            to: sibling,
-            type: "entity",
-            weight: 1.0,
-            label: opts.entityRef,
-            ts,
-          };
-          appended.push(edge);
-          await appendEdge(this.memoryDir, edge);
-        }
+        const edges: GraphEdge[] = siblings.map((sibling) => ({
+          from: opts.memoryPath,
+          to: sibling,
+          type: "entity",
+          weight: 1.0,
+          label: entityRef,
+          ts,
+        }));
+        // Recorded before the flush so a torn write still names its rows for
+        // the caller's surgical rollback — the per-edge path pushed first too.
+        appended.push(...edges);
+        await appendEdges(this.memoryDir, edges);
       }
 
       // Time graph — link to most recent memory in same thread
@@ -648,7 +623,7 @@ export class GraphIndex {
             ts,
           };
           appended.push(edge);
-          await appendEdge(this.memoryDir, edge);
+          await appendEdges(this.memoryDir, [edge]);
         }
       }
 
@@ -665,7 +640,7 @@ export class GraphIndex {
             ts,
           };
           appended.push(edge);
-          await appendEdge(this.memoryDir, edge);
+          await appendEdges(this.memoryDir, [edge]);
         }
       }
     } catch (err) {
