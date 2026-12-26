@@ -104,6 +104,31 @@ test("removeFromIndex after an ANN search drops the entry from results", async (
   );
 });
 
+for (const ann of [false, true]) {
+  test(`embedding scores refresh after replacing a warmed vector (ANN=${ann})`, async (t) => {
+    const memoryDir = await newMemoryDir();
+    t.after(() => rm(memoryDir, { recursive: true, force: true }));
+    t.after(() => clearHostEmbeddingProvidersForTest());
+    t.after(registerHostEmbeddingProvider(memoryDir, {
+      id: "norm-cache-model",
+      model: "norm-cache-model",
+      embed: async (text) => text === ALPHA ? [3, 4] : [3, 0],
+    }));
+
+    const fallback = new EmbeddingFallback({
+      ...annConfig(memoryDir),
+      embeddingAnnIndexEnabled: ann,
+    });
+    const filePath = "namespaces/alpha/facts/a.md";
+    await fallback.indexFile("mem-a", ALPHA, filePath);
+    assert.equal((await fallback.search(BETA, 1))[0]?.score, 3 / 5);
+    assert.equal((await fallback.search(BETA, 1))[0]?.score, 3 / 5);
+
+    await fallback.indexFile("mem-a", GAMMA, filePath);
+    assert.equal((await fallback.search(BETA, 1))[0]?.score, 1);
+  });
+}
+
 test("mixed-dimension index falls back to the exact scan", async (t) => {
   const memoryDir = await newMemoryDir();
   t.after(() => rm(memoryDir, { recursive: true, force: true }));

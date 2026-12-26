@@ -26,11 +26,6 @@ function vectorNorm(tf: ReadonlyMap<string, number>): number {
   return Math.sqrt(dot(tf, tf));
 }
 
-function cosine(a: ReadonlyMap<string, number>, b: ReadonlyMap<string, number>): number {
-  const denom = vectorNorm(a) * vectorNorm(b);
-  return denom > 0 ? dot(a, b) / denom : 0;
-}
-
 export function snapshotWorkingSetScores(
   workingSet: ReadonlyMap<string, { score: number }>,
 ): Map<string, number> {
@@ -86,7 +81,10 @@ export function rocchioPrfScores(
   query: string,
   contents: ReadonlyMap<string, string>,
   seedScores: ReadonlyMap<string, number>,
+  docTermFreqs?: ReadonlyMap<string, ReadonlyMap<string, number>>,
 ): Map<string, number> {
+  const tfOf = (id: string): ReadonlyMap<string, number> =>
+    docTermFreqs?.get(id) ?? termFreq(contents.get(id) ?? "");
   const queryVec = termFreq(query);
   const ids = [...contents.keys()].sort(
     (a, b) => (seedScores.get(b) ?? 0) - (seedScores.get(a) ?? 0) || compareDeterministicStrings(a, b),
@@ -95,21 +93,29 @@ export function rocchioPrfScores(
   const expanded = new Map(queryVec);
   const beta = 0.75;
   for (const id of relevant) {
-    const doc = termFreq(contents.get(id) ?? "");
-    for (const [term, count] of doc) {
+    for (const [term, count] of tfOf(id)) {
       expanded.set(term, (expanded.get(term) ?? 0) + (beta * count) / relevant.length);
     }
   }
+  // `expanded` is fixed across the scan: keep its norm out of the per-doc loop.
+  const expandedNorm = vectorNorm(expanded);
   const scores = new Map<string, number>();
-  for (const id of ids) scores.set(id, cosine(expanded, termFreq(contents.get(id) ?? "")));
+  for (const id of ids) {
+    const doc = tfOf(id);
+    const denom = expandedNorm * vectorNorm(doc);
+    scores.set(id, denom > 0 ? dot(expanded, doc) / denom : 0);
+  }
   return scores;
 }
 
-function meanTermFreq(docIds: readonly string[], contents: ReadonlyMap<string, string>): Map<string, number> {
+function meanTermFreq(
+  docIds: readonly string[],
+  tfOf: (id: string) => ReadonlyMap<string, number>,
+): Map<string, number> {
   const mean = new Map<string, number>();
   if (docIds.length === 0) return mean;
   for (const id of docIds) {
-    for (const [term, count] of termFreq(contents.get(id) ?? "")) {
+    for (const [term, count] of tfOf(id)) {
       mean.set(term, (mean.get(term) ?? 0) + count / docIds.length);
     }
   }
@@ -119,19 +125,22 @@ function meanTermFreq(docIds: readonly string[], contents: ReadonlyMap<string, s
 export function fisherLdaScores(
   contents: ReadonlyMap<string, string>,
   seedScores: ReadonlyMap<string, number>,
+  docTermFreqs?: ReadonlyMap<string, ReadonlyMap<string, number>>,
 ): Map<string, number> {
+  const tfOf = (id: string): ReadonlyMap<string, number> =>
+    docTermFreqs?.get(id) ?? termFreq(contents.get(id) ?? "");
   const ids = [...contents.keys()].sort(
     (a, b) => (seedScores.get(b) ?? 0) - (seedScores.get(a) ?? 0) || compareDeterministicStrings(a, b),
   );
   const top = ids.slice(0, Math.min(3, ids.length));
-  const muPos = meanTermFreq(top, contents);
-  const muAll = meanTermFreq(ids, contents);
+  const muPos = meanTermFreq(top, tfOf);
+  const muAll = meanTermFreq(ids, tfOf);
   const direction = new Map<string, number>();
   for (const term of new Set([...muPos.keys(), ...muAll.keys()])) {
     direction.set(term, (muPos.get(term) ?? 0) - (muAll.get(term) ?? 0));
   }
   const scores = new Map<string, number>();
-  for (const id of ids) scores.set(id, dot(direction, termFreq(contents.get(id) ?? "")));
+  for (const id of ids) scores.set(id, dot(direction, tfOf(id)));
   return scores;
 }
 
@@ -173,9 +182,12 @@ export function applyTtcScoring(options: {
 }): DeepRecallEntry[] {
   const baseline = new Map(options.entries.map((entry) => [entry.memoryId, entry.score]));
   const contents = new Map(options.entries.map((entry) => [entry.memoryId, entry.content]));
+  // One tokenization per entry, shared by the Rocchio and LDA passes below.
+  const docTermFreqs = new Map<string, ReadonlyMap<string, number>>();
+  for (const [memoryId, content] of contents) docTermFreqs.set(memoryId, termFreq(content));
   const rdr = rdrGlobalReadout(options.levelSnapshots, options.tau ?? DEFAULT_TTC_TAU);
-  const rocchio = rocchioPrfScores(options.query, contents, baseline);
-  const lda = fisherLdaScores(contents, baseline);
+  const rocchio = rocchioPrfScores(options.query, contents, baseline, docTermFreqs);
+  const lda = fisherLdaScores(contents, baseline, docTermFreqs);
   const rankLists: string[][] = [];
   if (isInformativeScores(rdr)) rankLists.push(rankIdsByScore(rdr));
   if (isInformativeScores(rocchio)) {
