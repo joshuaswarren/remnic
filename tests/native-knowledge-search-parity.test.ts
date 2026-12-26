@@ -26,9 +26,7 @@ function chunk(overrides: Partial<NativeKnowledgeChunk> & { chunkId: string }): 
     namespace: "default",
     privacyClass: "normal",
     sourceHash: `hash-${overrides.chunkId}`,
-    syncConfigHash: "config-hash",
     mtimeMs: 1_700_000_000_000,
-    deleted: false,
     ...overrides,
   };
 }
