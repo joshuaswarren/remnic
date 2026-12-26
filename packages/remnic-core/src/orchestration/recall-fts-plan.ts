@@ -197,6 +197,16 @@ export function __setRecallFtsPlanLimitForTest(limit: number | null): void {
   evictOverflow();
 }
 
+/**
+ * Releases the cached plan for one projection file path. Publishing calls
+ * this before leaving WAL mode: `journal_mode = DELETE` needs every other
+ * connection to the file closed, and a cached plan keeps an idle reader
+ * open between recalls.
+ */
+export function closeRecallFtsPlanForPath(dbPath: string): void {
+  dropPlan(dbPath);
+}
+
 /** Releases the cached connections at teardown, or before replacing one projection. */
 export function closeRecallFtsPlans(dir?: string): void {
   if (dir !== undefined) {
