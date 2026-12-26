@@ -1194,6 +1194,7 @@ FAISS notes:
 |---------|---------|-------------|
 | `evalHarnessEnabled` | `false` | Enable Remnic's benchmark/evaluation harness bookkeeping |
 | `evalShadowModeEnabled` | `false` | Record live recall decisions to the eval store without changing injected output |
+| `internalCoherenceBenchEnabled` | `false` | Opt in to the alpha `internal-coherence` benchmark family (internal coherence and boundary awareness). While off, the bench dispatcher refuses the family and the CLI's `--all` expansion skips it |
 | `benchmarkBaselineSnapshotsEnabled` | `false` | Enable versioned baseline snapshot artifacts for the latest completed benchmark runs |
 | `benchmarkDeltaReporterEnabled` | `false` | Enable named-baseline delta reports against the current eval store |
 | `evalStoreDir` | `{memoryDir}/state/evals` | Root directory for benchmark packs, run summaries, and shadow recall records |
@@ -2403,6 +2404,7 @@ value matches the shipped default.
 | `conversationRecallTimeoutMs` | `800` | `800` |
 | `evalHarnessEnabled` | `false` | `false` |
 | `evalShadowModeEnabled` | `false` | `false` |
+| `internalCoherenceBenchEnabled` | `false` | `false` |
 | `benchmarkBaselineSnapshotsEnabled` | `false` | `false` |
 | `benchmarkStoredBaselineEnabled` | `false` | `false` |
 | `benchmarkDeltaReporterEnabled` | `false` | `false` |

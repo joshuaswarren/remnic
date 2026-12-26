@@ -2432,10 +2432,8 @@ export function parseConfig(
       typeof cfg.conversationRecallTimeoutMs === "number" ? cfg.conversationRecallTimeoutMs : 800,
     evalHarnessEnabled: cfg.evalHarnessEnabled === true,
     evalShadowModeEnabled: cfg.evalShadowModeEnabled === true,
-    // WB #377 internal-coherence/boundary benchmark family: opt-in only, the
-    // registry (scripts/flag-graduation.json) gates graduation. Default-off.
-    // Boolean-like strings coerce at this config-read boundary, so "true"
-    // enables the family instead of silently reading as false.
+    // WB #377 internal-coherence/boundary bench family: default-off, graduation
+    // gated by scripts/flag-graduation.json; boolean-like strings coerce here.
     internalCoherenceBenchEnabled:
       coerceBooleanLike(cfg.internalCoherenceBenchEnabled) === true,
     benchmarkBaselineSnapshotsEnabled: cfg.benchmarkBaselineSnapshotsEnabled === true,
