@@ -62,6 +62,9 @@ function fakeOrchestrator(): Orchestrator {
 		config: DEFAULT_MEETINGS_CONFIG,
 	});
 	const orchestrator = { getMeetingsService };
+	// SAFETY: the registrar reads only getMeetingsService off the orchestrator;
+	// this stub supplies exactly that member, so the assertion cannot hide a
+	// missing dependency.
 	return orchestrator as Orchestrator;
 }
 
