@@ -1,6 +1,6 @@
 import path from "node:path";
 import { mkdir, writeFile } from "node:fs/promises";
-import { listJsonFiles, readJsonFile } from "./json-store.js";
+import { listJsonFileStats, readJsonFile } from "./json-store.js";
 import { countRecallTokenOverlap, normalizeRecallTokens } from "./recall-tokenization.js";
 import {
   assertIsoRecordedAt,
@@ -481,6 +481,41 @@ export async function promoteTrustZoneRecord(options: {
   };
 }
 
+/**
+ * Per-record-file read cache for the zone walk. searchTrustZoneRecords and
+ * listTrustZoneRecords used to read + JSON.parse + validate every record file
+ * on every call — a recall that fires the trust-zone section pays the whole
+ * store's parse cost each time. A record file is immutable once written
+ * (recordTrustZoneRecord creates with 'wx' and never edits in place), so the
+ * census signature `dev:ino:size:mtime:ctime` (the listJsonFileStats fields,
+ * same convention as the projection read pool) vouches the cached outcome:
+ * same signature, same bytes — read, parse, and validate are skipped.
+ */
+interface TrustZoneEntryCacheItem {
+  signature: string;
+  outcome:
+    | { ok: true; entry: TrustZoneRecordEntry }
+    | { ok: false; error: string };
+}
+
+const TRUST_ZONE_ENTRY_CACHE_MAX_ENTRIES = 4096;
+const trustZoneEntryCache = new Map<string, TrustZoneEntryCacheItem>();
+let trustZoneEntryReadObserverForTest: (() => void) | null = null;
+
+/** @internal Test seam: forget every cached record outcome. */
+export function __resetTrustZoneEntryCacheForTest(): void {
+  trustZoneEntryCache.clear();
+}
+
+/** @internal Test seam: observe each record file actually read (cache misses only). */
+export function __setTrustZoneEntryReadObserverForTest(observer: (() => void) | null): () => void {
+  const previous = trustZoneEntryReadObserverForTest;
+  trustZoneEntryReadObserverForTest = observer;
+  return () => {
+    trustZoneEntryReadObserverForTest = previous;
+  };
+}
+
 async function readTrustZoneRecordEntries(options: {
   memoryDir: string;
   trustZoneStoreDir?: string;
@@ -490,20 +525,42 @@ async function readTrustZoneRecordEntries(options: {
   invalidRecords: Array<{ path: string; error: string }>;
 }> {
   const rootDir = resolveTrustZoneStoreDir(options.memoryDir, options.trustZoneStoreDir);
-  const files = await listJsonFiles(path.join(rootDir, "zones"));
+  // Same walk and same sorted order as listJsonFiles, with the per-file census
+  // stat carried along; a missing zone dir still reads as an empty store.
+  const stats = await listJsonFileStats(path.join(rootDir, "zones"), { allowMissingDirectory: true }).catch(() => []);
+  const files = stats.map((stat) => stat.filePath);
   const entries: TrustZoneRecordEntry[] = [];
   const invalidRecords: Array<{ path: string; error: string }> = [];
-  for (const filePath of files) {
+  for (const stat of stats) {
+    const filePath = stat.filePath;
+    const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    const cached = trustZoneEntryCache.get(filePath);
+    if (cached && cached.signature === signature) {
+      if (cached.outcome.ok) entries.push(cached.outcome.entry);
+      else invalidRecords.push({ path: filePath, error: cached.outcome.error });
+      continue;
+    }
     try {
-      entries.push({
+      trustZoneEntryReadObserverForTest?.();
+      const entry: TrustZoneRecordEntry = {
         filePath,
         record: validateTrustZoneRecord(await readJsonFile(filePath)),
-      });
+      };
+      entries.push(entry);
+      trustZoneEntryCache.set(filePath, { signature, outcome: { ok: true, entry } });
     } catch (error) {
-      invalidRecords.push({
-        path: filePath,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      const message = error instanceof Error ? error.message : String(error);
+      invalidRecords.push({ path: filePath, error: message });
+      trustZoneEntryCache.set(filePath, { signature, outcome: { ok: false, error: message } });
+    }
+  }
+  // Bound: prune keys for files this walk did not see (deleted stores, other
+  // memoryDirs) only once the map grows past the cap, so steady-state walks
+  // keep one map lookup per file.
+  if (trustZoneEntryCache.size > TRUST_ZONE_ENTRY_CACHE_MAX_ENTRIES) {
+    const live = new Set(files);
+    for (const key of [...trustZoneEntryCache.keys()]) {
+      if (!live.has(key)) trustZoneEntryCache.delete(key);
     }
   }
   return { files, entries, invalidRecords };
