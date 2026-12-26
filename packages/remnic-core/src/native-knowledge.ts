@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { log } from "./logger.js";
+import { compileGlobs, matchesCompiledGlobs } from "./native-knowledge-globs.js";
 import type {
   NativeKnowledgeConfig,
   NativeKnowledgeObsidianVaultConfig,
@@ -540,48 +541,6 @@ function parseFrontmatterList(value: string | string[] | undefined): string[] {
 
 function toPosixRelative(rootDir: string, filePath: string): string {
   return path.relative(rootDir, filePath).split(path.sep).join("/");
-}
-
-function globToRegExp(glob: string): RegExp {
-  let regex = "^";
-  for (let index = 0; index < glob.length; index += 1) {
-    const char = glob[index]!;
-    const next = glob[index + 1];
-    if (char === "*") {
-      if (next === "*") {
-        if (glob[index + 2] === "/") {
-          regex += "(?:.*/)?";
-          index += 2;
-        } else {
-          regex += ".*";
-          index += 1;
-        }
-      } else {
-        regex += "[^/]*";
-      }
-      continue;
-    }
-    if (char === "?") {
-      regex += ".";
-      continue;
-    }
-    if (char === "/") {
-      regex += "/";
-      continue;
-    }
-    regex += char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  }
-  regex += "$";
-  return new RegExp(regex);
-}
-
-function compileGlobs(patterns: string[]): RegExp[] {
-  return patterns.map((pattern) => globToRegExp(pattern));
-}
-
-function matchesCompiledGlobs(notePath: string, patterns: RegExp[]): boolean {
-  if (patterns.length === 0) return false;
-  return patterns.some((pattern) => pattern.test(notePath));
 }
 
 async function listMarkdownFiles(rootDir: string): Promise<string[] | null> {
