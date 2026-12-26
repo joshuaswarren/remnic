@@ -275,6 +275,10 @@ function abbreviatesForm(shorter: string, longer: string): boolean {
  * A shorter form merges onto a longer one only when that longer is the
  * UNIQUE form it abbreviates — an ambiguous truncation merges nothing,
  * so a short form shared by two distinct values absorbs neither.
+ * Unions chain ("john" ~ "johns" ~ "johnson"), so a class is kept only
+ * when every pair in it is a truncation of one another; a class that
+ * joins forms the rule refuses directly ("john" / "johnson") is ambiguous
+ * as a whole and merges nothing, whatever the input order.
  * The canonical of a merged class is its first-seen member.
  */
 function buildCanonicalFieldMap(forms: readonly string[]): Map<string, string> {
@@ -295,10 +299,30 @@ function buildCanonicalFieldMap(forms: readonly string[]): Map<string, string> {
       if (rShort !== rLong) parent.set(rLong, rShort);
     }
   }
+  const membersByRoot = new Map<string, string[]>();
+  for (const form of forms) {
+    const root = find(form);
+    const members = membersByRoot.get(root);
+    if (members) members.push(form);
+    else membersByRoot.set(root, [form]);
+  }
+  const incoherentRoots = new Set<string>();
+  for (const [root, members] of membersByRoot) {
+    const coherent = members.every((a, i) =>
+      members.every(
+        (b, j) => j <= i || a === b || abbreviatesForm(a, b) || abbreviatesForm(b, a),
+      ),
+    );
+    if (!coherent) incoherentRoots.add(root);
+  }
   const canonicalByRoot = new Map<string, string>();
   const map = new Map<string, string>();
   for (const form of forms) {
     const root = find(form);
+    if (incoherentRoots.has(root)) {
+      map.set(form, form);
+      continue;
+    }
     let canonical = canonicalByRoot.get(root);
     if (canonical === undefined) {
       canonical = form;

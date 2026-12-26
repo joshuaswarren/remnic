@@ -205,18 +205,50 @@ test("numeric prefixes never merge: '10' and '100' keep distinct keys", () => {
 test("an ambiguous abbreviation merges nothing", () => {
   const result = canonicalizeFactsCsc(
     [
-      fact("aus", { subject: "alice", predicate: "lives in", object: "aus" }),
-      fact("austin", { subject: "alice", predicate: "lives in", object: "austin" }),
-      fact("australia", { subject: "alice", predicate: "lives in", object: "australia" }),
+      // "josh" clears the four-letter floor and is a valid truncation of both
+      // longer forms, so only the uniqueness rule keeps the three apart.
+      fact("josh", { subject: "alice", predicate: "works with", object: "josh" }),
+      fact("joshua", { subject: "alice", predicate: "works with", object: "joshua" }),
+      fact("joshie", { subject: "alice", predicate: "works with", object: "joshie" }),
     ],
     [vec(0), vec(0.4), vec(0.8)],
     { neighborCount: 2, similarityThreshold: 0.9 },
   );
   assert.equal(result.clusters.length, 1);
   const keys = result.facts.map((f) => f.canonicalKey);
-  assert.equal(new Set(keys).size, 3, "aus could mean austin or australia — no merge");
-  assert.equal(result.facts[1]!.object, "austin");
-  assert.equal(result.facts[2]!.object, "australia");
+  assert.equal(new Set(keys).size, 3, "josh could mean joshua or joshie — no merge");
+  assert.equal(result.facts[0]!.object, "josh");
+  assert.equal(result.facts[1]!.object, "joshua");
+  assert.equal(result.facts[2]!.object, "joshie");
+});
+
+test("a chain of truncations never joins forms the rule refuses directly", () => {
+  // "john" ~ "johns" and "johns" ~ "johnson" are each a valid truncation, but
+  // "john" / "johnson" is not: the class is ambiguous as a whole and merges
+  // nothing, in either input order.
+  for (const order of [
+    ["john", "johns", "johnson"],
+    ["johnson", "johns", "john"],
+  ]) {
+    const label = order.join("/");
+    const result = canonicalizeFactsCsc(
+      order.map((subject) => fact(subject, { subject, predicate: "lives in", object: "austin" })),
+      [vec(0), vec(0.4), vec(0.8)],
+      { neighborCount: 2, similarityThreshold: 0.9 },
+    );
+    assert.equal(result.clusters.length, 1, `${label} must co-cluster for the test to mean anything`);
+    const keys = result.facts.map((f) => f.canonicalKey);
+    assert.notEqual(
+      keys[order.indexOf("john")],
+      keys[order.indexOf("johnson")],
+      `john and johnson share a canonical key in order ${label}`,
+    );
+    assert.deepEqual(
+      result.facts.map((f) => f.subject),
+      order,
+      `each form keeps its own spelling in order ${label}`,
+    );
+  }
 });
 
 test("a partial claim never gains fields it does not state", () => {
