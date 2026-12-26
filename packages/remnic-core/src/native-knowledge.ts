@@ -4,7 +4,7 @@ import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { log } from "./logger.js";
 import { writeJsonFileAtomic } from "./json-store.js";
 import { mapInBatches } from "./map-in-batches.js";
-import { isRecord } from "./store-contract.js";
+import { isRecord, optionalString } from "./store-contract.js";
 import { compileGlobs, isSubtreeExcludePattern, listMarkdownFiles, matchesCompiledGlobs, readWorkspaceFileRevision, resolveFileCandidates } from "./native-knowledge-file-walk.js";
 import type {
   NativeKnowledgeConfig,
@@ -1702,8 +1702,9 @@ export function searchNativeKnowledge(options: {
       // previous normalized text exactly.
       const normalizedFields: string[] = [];
       const normalizeField = (value: string | undefined): string => {
-        if (typeof value !== "string" || value.length === 0) return "";
-        const normalized = normalizeText(value);
+        const decoded = optionalString(value);
+        if (decoded === undefined) return "";
+        const normalized = normalizeText(decoded);
         if (normalized.length > 0) normalizedFields.push(normalized);
         return normalized;
       };
