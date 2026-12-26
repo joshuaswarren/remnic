@@ -516,6 +516,19 @@ export function __setTrustZoneEntryReadObserverForTest(observer: (() => void) | 
   };
 }
 
+/**
+ * Cached entries are shared by reference across calls, so they are frozen on
+ * insert: a caller mutating a returned record throws in strict mode instead of
+ * silently contaminating every later walk that serves the same entry.
+ */
+function deepFreezeTrustZoneEntry(value: unknown): void {
+  if (value === null || typeof value !== "object") return;
+  for (const key of Object.keys(value)) {
+    deepFreezeTrustZoneEntry((value as Record<string, unknown>)[key]);
+  }
+  Object.freeze(value);
+}
+
 async function readTrustZoneRecordEntries(options: {
   memoryDir: string;
   trustZoneStoreDir?: string;
@@ -526,32 +539,61 @@ async function readTrustZoneRecordEntries(options: {
 }> {
   const rootDir = resolveTrustZoneStoreDir(options.memoryDir, options.trustZoneStoreDir);
   // Same walk and same sorted order as listJsonFiles, with the per-file census
-  // stat carried along; a missing zone dir still reads as an empty store.
-  const stats = await listJsonFileStats(path.join(rootDir, "zones"), { allowMissingDirectory: true }).catch(() => []);
-  const files = stats.map((stat) => stat.filePath);
+  // stat carried along; a missing zone dir still reads as an empty store. Files
+  // whose stat fails are retained so they keep their read-failure diagnostics
+  // instead of silently dropping out of the census.
+  const statFailedPaths: string[] = [];
+  const stats = await listJsonFileStats(path.join(rootDir, "zones"), {
+    allowMissingDirectory: true,
+    onStatFailure: (filePath) => statFailedPaths.push(filePath),
+  }).catch(() => []);
+  const statByPath = new Map(stats.map((stat) => [stat.filePath, stat]));
+  const files = [...statByPath.keys(), ...statFailedPaths].sort();
   const entries: TrustZoneRecordEntry[] = [];
   const invalidRecords: Array<{ path: string; error: string }> = [];
-  for (const stat of stats) {
-    const filePath = stat.filePath;
-    const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-    const cached = trustZoneEntryCache.get(filePath);
-    if (cached && cached.signature === signature) {
-      if (cached.outcome.ok) entries.push(cached.outcome.entry);
-      else invalidRecords.push({ path: filePath, error: cached.outcome.error });
-      continue;
+  for (const filePath of files) {
+    const stat = statByPath.get(filePath);
+    const signature = stat
+      ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
+      : null;
+    if (signature !== null) {
+      const cached = trustZoneEntryCache.get(filePath);
+      if (cached && cached.signature === signature) {
+        if (cached.outcome.ok) entries.push(cached.outcome.entry);
+        else invalidRecords.push({ path: filePath, error: cached.outcome.error });
+        continue;
+      }
     }
+    let raw: unknown;
     try {
       trustZoneEntryReadObserverForTest?.();
-      const entry: TrustZoneRecordEntry = {
-        filePath,
-        record: validateTrustZoneRecord(await readJsonFile(filePath)),
-      };
-      entries.push(entry);
-      trustZoneEntryCache.set(filePath, { signature, outcome: { ok: true, entry } });
+      raw = await readJsonFile(filePath);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       invalidRecords.push({ path: filePath, error: message });
-      trustZoneEntryCache.set(filePath, { signature, outcome: { ok: false, error: message } });
+      // Cache only deterministic content failures: malformed JSON parses the
+      // same way for the same signature. Transient I/O failures stay uncached
+      // so the next walk retries the read instead of hiding a valid record.
+      if (signature !== null && error instanceof SyntaxError) {
+        trustZoneEntryCache.set(filePath, { signature, outcome: { ok: false, error: message } });
+      }
+      continue;
+    }
+    try {
+      const entry: TrustZoneRecordEntry = { filePath, record: validateTrustZoneRecord(raw) };
+      if (signature !== null) {
+        deepFreezeTrustZoneEntry(entry);
+        trustZoneEntryCache.set(filePath, { signature, outcome: { ok: true, entry } });
+      }
+      entries.push(entry);
+    } catch (error) {
+      // Validation failures are deterministic for the same bytes, so the
+      // signature may vouch for the cached error outcome.
+      const message = error instanceof Error ? error.message : String(error);
+      invalidRecords.push({ path: filePath, error: message });
+      if (signature !== null) {
+        trustZoneEntryCache.set(filePath, { signature, outcome: { ok: false, error: message } });
+      }
     }
   }
   // Bound: prune keys for files this walk did not see (deleted stores, other

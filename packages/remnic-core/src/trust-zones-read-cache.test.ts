@@ -4,6 +4,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 
+import { setJsonStoreReadTestHooks } from "./json-store.js";
 import {
   __resetTrustZoneEntryCacheForTest,
   __setTrustZoneEntryReadObserverForTest,
@@ -136,6 +137,60 @@ test("invalid records report the same error from the cache as from disk", SERIAL
     } finally {
       restore();
     }
+  } finally {
+    __resetTrustZoneEntryCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a transient read failure is reported but never cached", SERIAL, async () => {
+  const { dir } = await seededDir(10);
+  try {
+    let reads = 0;
+    const restoreObserver = __setTrustZoneEntryReadObserverForTest(() => { reads += 1; });
+    let failedOnce = false;
+    setJsonStoreReadTestHooks({
+      shouldReadJsonFile: () => {
+        if (failedOnce) return true;
+        failedOnce = true;
+        return false;
+      },
+    });
+    try {
+      const first = await listTrustZoneRecords({ memoryDir: dir, limit: 100 });
+      assert.equal(first.total, 9, "the failed file is reported invalid this walk");
+      assert.equal(reads, 10);
+
+      const second = await listTrustZoneRecords({ memoryDir: dir, limit: 100 });
+      assert.equal(second.total, 10, "the next walk retries the read and recovers the record");
+      assert.equal(reads, 11, "only the transiently-failed file is re-read");
+    } finally {
+      setJsonStoreReadTestHooks(null);
+      restoreObserver();
+    }
+  } finally {
+    __resetTrustZoneEntryCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("mutating a returned record cannot contaminate later cached reads", SERIAL, async () => {
+  const { dir } = await seededDir(5);
+  try {
+    const first = await listTrustZoneRecords({ memoryDir: dir, limit: 100 });
+    const target = first.records.find((entry) => entry.record.recordId === "rec-0001")!;
+
+    assert.throws(() => {
+      target.record.zone = "quarantine";
+    }, TypeError);
+    assert.throws(() => {
+      target.record.tags = ["forged"];
+    }, TypeError);
+
+    const again = await listTrustZoneRecords({ memoryDir: dir, limit: 100 });
+    const served = again.records.find((entry) => entry.record.recordId === "rec-0001")!;
+    assert.equal(served.record.zone, "working");
+    assert.equal(served.record.tags, undefined);
   } finally {
     __resetTrustZoneEntryCacheForTest();
     await rm(dir, { recursive: true, force: true });
