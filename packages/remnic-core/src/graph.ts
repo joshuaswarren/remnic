@@ -1074,50 +1074,74 @@ export function applyPageRankRefinement(
   // edges-to-unseen-nodes) in the denominator while dropping their
   // flow during iteration leaks `safeDamping × score` every pass and
   // collapses leaf candidates' scores instead of just re-ranking them.
-  const outflow = new Map<string, { total: number; flows: Array<{ neighbor: string; strength: number }> }>();
-  // Only candidate nodes redistribute, so the rest of the graph is not visited.
-  for (const node of scores.keys()) {
+  // Index candidates in score-map order so each pass adds the same terms in
+  // the same order, without doing path-keyed lookups in the inner loop.
+  if (deadlineExpired()) return;
+  const nodes: string[] = [];
+  const indexByNode = new Map<string, number>();
+  let current = new Float64Array(scores.size);
+  let next = new Float64Array(scores.size);
+  for (const [node, score] of scores) {
+    const index = nodes.length;
+    if ((index & 1023) === 1023 && deadlineExpired()) return;
+    indexByNode.set(node, index);
+    nodes.push(node);
+    current[index] = score;
+  }
+
+  const outflow: Array<Array<{ target: number; share: number }> | undefined> = [];
+  for (const [source, node] of nodes.entries()) {
     if (deadlineExpired()) return;
-    const flows: Array<{ neighbor: string; strength: number }> = [];
+    const flows: Array<{ target: number; share: number }> = [];
     let total = 0;
     for (const [index, edge] of (adj.get(node) ?? []).entries()) {
       if ((index & 1023) === 1023 && deadlineExpired()) return;
       const confidence = readEdgeConfidence(edge);
+      if (confidence < floor) continue;
       const neighbor = edge.to === node ? edge.from : edge.to;
-      if (confidence < floor || !scores.has(neighbor)) continue;
-      flows.push({ neighbor, strength: confidence * edge.weight });
-      total += confidence * edge.weight;
+      const target = indexByNode.get(neighbor);
+      if (target === undefined) continue;
+      const strength = confidence * edge.weight;
+      flows.push({ target, share: strength });
+      total += strength;
     }
-    if (total > 0) outflow.set(node, { total, flows });
+    if (total > 0) {
+      // Normalize once, retaining each edge's original accumulation order.
+      for (let index = 0; index < flows.length; index += 1) {
+        if ((index & 1023) === 1023 && deadlineExpired()) return;
+        flows[index].share /= total;
+      }
+      outflow[source] = flows;
+    }
   }
 
-  for (let i = 0; i < iterations; i += 1) {
-    if (deadlineExpired()) return;
-    const next = new Map<string, number>();
-    // Teleport / damping floor: every node retains `(1 - damping) * score`
-    // of its current activation so dangling nodes do not bleed to zero.
-    for (const [node, score] of scores) {
-      next.set(node, (1 - safeDamping) * score);
+  let completed = 0;
+  refine: for (; completed < iterations; completed += 1) {
+    if (deadlineExpired()) break;
+    for (let source = 0; source < nodes.length; source += 1) {
+      next[source] = (1 - safeDamping) * current[source];
     }
-    for (const [node, score] of scores) {
-      if (deadlineExpired()) return;
-      const outbound = outflow.get(node);
-      // Dangling-node fallback: when a candidate has zero eligible
-      // outflow (no in-scores neighbors above the floor), the
-      // `safeDamping × score` portion would otherwise evaporate. Keep
-      // it on `node` so total mass is conserved and the score reflects
-      // the candidate's standing rather than its in-degree topology.
-      if (!outbound) {
-        next.set(node, (next.get(node) ?? 0) + safeDamping * score);
+    for (let source = 0; source < nodes.length; source += 1) {
+      if (deadlineExpired()) break refine;
+      const redistributed = safeDamping * current[source];
+      const flows = outflow[source];
+      // A dangling node keeps the part it cannot send to another candidate.
+      if (!flows) {
+        next[source] += redistributed;
         continue;
       }
-      for (const [index, { neighbor, strength }] of outbound.flows.entries()) {
-        if ((index & 1023) === 1023 && deadlineExpired()) return;
-        next.set(neighbor, (next.get(neighbor) ?? 0) + safeDamping * score * (strength / outbound.total));
+      for (let index = 0; index < flows.length; index += 1) {
+        if ((index & 1023) === 1023 && deadlineExpired()) break refine;
+        const { target, share } = flows[index];
+        next[target] += redistributed * share;
       }
     }
-    for (const [node, score] of next) {
-      scores.set(node, score);
+    // An expired deadline leaves `current` at the last fully completed pass.
+    [current, next] = [next, current];
+  }
+  if (completed > 0) {
+    for (const [source, node] of nodes.entries()) {
+      scores.set(node, current[source]);
     }
   }
 }
