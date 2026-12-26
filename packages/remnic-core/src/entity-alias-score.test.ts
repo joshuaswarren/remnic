@@ -92,14 +92,14 @@ test("a two-word alias keeps the full phrase bonus when its second word is short
 
 test("prepared-alias scoring is identical to the pre-change algorithm across sweeps", () => {
   const queries = [
-    "Tell me about Alice", "who is person alice", "do I use R for stats",
+    "say more about ǰones", "Tell me about Alice", "who is person alice", "do I use R for stats",
     "did you see plan b yet", "person", "Team Sync notes", "érin?",
     "what about that x", "", "Alice Example Alice Example",
   ];
   const aliases = [
     "Alice Example", "Person", "person", "Person-A1", "R", "Plan B",
     "Team", "team sync", "", "  ", "Alice", "é x", "x", "Bob Alt1 Person",
-    "ALICE  EXAMPLE!!", "example alice",
+    "ALICE  EXAMPLE!!", "example alice", "J̌ones Lab",
   ];
   for (const query of queries) {
     const prepared = prepareAliasQuery(query);
