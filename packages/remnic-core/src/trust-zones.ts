@@ -1,6 +1,5 @@
-import path from "node:path";
 import { mkdir, writeFile } from "node:fs/promises";
-import { listJsonFiles, readJsonFile } from "./json-store.js";
+import path from "node:path";
 import { countRecallTokenOverlap, normalizeRecallTokens } from "./recall-tokenization.js";
 import {
   assertIsoRecordedAt,
@@ -12,6 +11,7 @@ import {
   recordStoreDay,
   validateStringRecord,
 } from "./store-contract.js";
+import { readCachedTrustZoneRecordEntries } from "./trust-zone-entry-cache.js";
 
 export type TrustZoneName = "quarantine" | "working" | "trusted";
 export type TrustZoneRecordKind = "memory" | "artifact" | "state" | "trajectory" | "external";
@@ -148,10 +148,7 @@ export interface TrustZoneDemoSeedResult {
 
 export type TrustZoneDemoScenario = "enterprise-buyer-v1" | "agentic-commerce-v1";
 
-const TRUST_ZONE_DEMO_SCENARIOS: TrustZoneDemoScenario[] = [
-  "enterprise-buyer-v1",
-  "agentic-commerce-v1",
-];
+const TRUST_ZONE_DEMO_SCENARIOS: TrustZoneDemoScenario[] = ["enterprise-buyer-v1", "agentic-commerce-v1"];
 
 function validateMetadata(raw: unknown): Record<string, string> | undefined {
   return validateStringRecord(raw, "metadata");
@@ -176,8 +173,12 @@ function validateKind(raw: unknown): TrustZoneRecordKind {
 function validateProvenance(raw: unknown): TrustZoneProvenance {
   if (!isRecord(raw)) throw new Error("provenance must be an object");
   const sourceClass = assertString(raw.sourceClass, "provenance.sourceClass");
-  if (!["tool_output", "web_content", "subagent_trace", "system_memory", "user_input", "manual"].includes(sourceClass)) {
-    throw new Error("provenance.sourceClass must be one of tool_output|web_content|subagent_trace|system_memory|user_input|manual");
+  if (
+    !["tool_output", "web_content", "subagent_trace", "system_memory", "user_input", "manual"].includes(sourceClass)
+  ) {
+    throw new Error(
+      "provenance.sourceClass must be one of tool_output|web_content|subagent_trace|system_memory|user_input|manual"
+    );
   }
   return {
     sourceClass: sourceClass as TrustZoneSourceClass,
@@ -207,7 +208,8 @@ export function validateTrustZoneRecord(raw: unknown): TrustZoneRecord {
     kind: validateKind(raw.kind),
     summary: assertString(raw.summary, "summary"),
     provenance: validateProvenance(raw.provenance),
-    promotedFromZone: raw.promotedFromZone === undefined ? undefined : validateZone(raw.promotedFromZone, "promotedFromZone"),
+    promotedFromZone:
+      raw.promotedFromZone === undefined ? undefined : validateZone(raw.promotedFromZone, "promotedFromZone"),
     entityRefs: optionalStringArray(raw.entityRefs, "entityRefs"),
     tags: optionalStringArray(raw.tags, "tags"),
     metadata: validateMetadata(raw.metadata),
@@ -252,16 +254,22 @@ function hasOverlap(left: string[] | undefined, right: string[] | undefined): bo
 
 function corroborationTags(record: TrustZoneRecord): string[] | undefined {
   if (!record.tags || record.tags.length === 0) return undefined;
-  const filtered = record.tags.filter((tag) => tag !== "trust-zone-demo" && tag !== "enterprise-demo" && tag !== "commerce-demo");
+  const filtered = record.tags.filter(
+    (tag) => tag !== "trust-zone-demo" && tag !== "enterprise-demo" && tag !== "commerce-demo"
+  );
   return filtered.length > 0 ? filtered : undefined;
 }
 
-function requiresCorroboration(record: TrustZoneRecord, targetZone: TrustZoneName, poisoningDefenseEnabled: boolean): boolean {
+function requiresCorroboration(
+  record: TrustZoneRecord,
+  targetZone: TrustZoneName,
+  poisoningDefenseEnabled: boolean
+): boolean {
   return (
-    poisoningDefenseEnabled === true
-    && targetZone === "trusted"
-    && record.zone === "working"
-    && ["tool_output", "web_content", "subagent_trace"].includes(record.provenance.sourceClass)
+    poisoningDefenseEnabled === true &&
+    targetZone === "trusted" &&
+    record.zone === "working" &&
+    ["tool_output", "web_content", "subagent_trace"].includes(record.provenance.sourceClass)
   );
 }
 
@@ -275,8 +283,8 @@ function summarizeCorroboration(options: {
     if (hasAnchoredProvenance(candidate) !== true) return false;
     if (candidate.provenance.sourceClass === options.sourceRecord.provenance.sourceClass) return false;
     return (
-      hasOverlap(candidate.entityRefs, options.sourceRecord.entityRefs)
-      || hasOverlap(corroborationTags(candidate), corroborationTags(options.sourceRecord))
+      hasOverlap(candidate.entityRefs, options.sourceRecord.entityRefs) ||
+      hasOverlap(corroborationTags(candidate), corroborationTags(options.sourceRecord))
     );
   });
 
@@ -310,9 +318,7 @@ export function scoreTrustZoneProvenance(record: TrustZoneRecord): TrustZoneProv
   const sourceIdBonus = typeof record.provenance.sourceId === "string" ? 0.1 : 0;
   const evidenceHashBonus = typeof record.provenance.evidenceHash === "string" ? 0.2 : 0;
   const sessionKeyBonus = typeof record.provenance.sessionKey === "string" ? 0.05 : 0;
-  const total = roundTrustScore(
-    Math.min(1, sourceClassWeight + sourceIdBonus + evidenceHashBonus + sessionKeyBonus),
-  );
+  const total = roundTrustScore(Math.min(1, sourceClassWeight + sourceIdBonus + evidenceHashBonus + sessionKeyBonus));
 
   return {
     total,
@@ -356,7 +362,9 @@ export function planTrustZonePromotion(options: {
     ["tool_output", "web_content", "subagent_trace"].includes(record.provenance.sourceClass) &&
     provenanceAnchored !== true
   ) {
-    reasons.push("trusted promotion for external/tool-derived provenance requires both provenance.sourceId and provenance.evidenceHash");
+    reasons.push(
+      "trusted promotion for external/tool-derived provenance requires both provenance.sourceId and provenance.evidenceHash"
+    );
   }
 
   return {
@@ -416,13 +424,19 @@ export async function promoteTrustZoneRecord(options: {
     throw new Error(`trust-zone promotion denied: ${plan.reasons.join("; ")}`);
   }
 
-  const corroboration = requiresCorroboration(sourceRecord, options.targetZone, options.poisoningDefenseEnabled === true)
+  const corroboration = requiresCorroboration(
+    sourceRecord,
+    options.targetZone,
+    options.poisoningDefenseEnabled === true
+  )
     ? summarizeCorroboration({
         sourceRecord,
-        records: (await readTrustZoneRecordEntries({
-          memoryDir: options.memoryDir,
-          trustZoneStoreDir: options.trustZoneStoreDir,
-        })).entries.map((entry) => entry.record),
+        records: (
+          await readTrustZoneRecordEntries({
+            memoryDir: options.memoryDir,
+            trustZoneStoreDir: options.trustZoneStoreDir,
+          })
+        ).entries.map((entry) => entry.record),
       })
     : null;
 
@@ -490,28 +504,15 @@ async function readTrustZoneRecordEntries(options: {
   invalidRecords: Array<{ path: string; error: string }>;
 }> {
   const rootDir = resolveTrustZoneStoreDir(options.memoryDir, options.trustZoneStoreDir);
-  const files = await listJsonFiles(path.join(rootDir, "zones"));
-  const entries: TrustZoneRecordEntry[] = [];
-  const invalidRecords: Array<{ path: string; error: string }> = [];
-  for (const filePath of files) {
-    try {
-      entries.push({
-        filePath,
-        record: validateTrustZoneRecord(await readJsonFile(filePath)),
-      });
-    } catch (error) {
-      invalidRecords.push({
-        path: filePath,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-  return { files, entries, invalidRecords };
+  return readCachedTrustZoneRecordEntries({
+    zonesDir: path.join(rootDir, "zones"),
+    validate: validateTrustZoneRecord,
+  });
 }
 
 function lexicalScoreTrustZoneRecord(
   record: TrustZoneRecord,
-  queryTokens: Set<string>,
+  queryTokens: Set<string>
 ): { score: number; matchedFields: string[] } {
   const weightedFields: Array<[field: string, value: string | undefined, weight: number]> = [
     ["summary", record.summary, 4],
@@ -544,11 +545,7 @@ function zonePriority(zone: TrustZoneName): number {
   }
 }
 
-function scoreTrustZoneRecord(
-  record: TrustZoneRecord,
-  lexicalScore: number,
-  sessionKey?: string,
-): number {
+function scoreTrustZoneRecord(record: TrustZoneRecord, lexicalScore: number, sessionKey?: string): number {
   let score = lexicalScore;
   score += zonePriority(record.zone);
   if (sessionKey && record.provenance.sessionKey === sessionKey) score += 1;
@@ -714,7 +711,10 @@ function parseTrustZoneDemoScenario(raw: string | undefined): TrustZoneDemoScena
   return scenario as TrustZoneDemoScenario;
 }
 
-function buildEnterpriseBuyerTrustZoneDemoRecords(baseRecordedAt: string, scenario: TrustZoneDemoScenario): TrustZoneRecord[] {
+function buildEnterpriseBuyerTrustZoneDemoRecords(
+  baseRecordedAt: string,
+  scenario: TrustZoneDemoScenario
+): TrustZoneRecord[] {
   const demoTag = "trust-zone-demo";
   const commonMetadata = {
     demoScenario: scenario,
@@ -789,7 +789,8 @@ function buildEnterpriseBuyerTrustZoneDemoRecords(baseRecordedAt: string, scenar
       zone: "working",
       recordedAt: addMinutes(baseRecordedAt, 7),
       kind: "state",
-      summary: "Tool output says the vendor onboarding policy sync completed with anchored evidence ready for promotion.",
+      summary:
+        "Tool output says the vendor onboarding policy sync completed with anchored evidence ready for promotion.",
       provenance: {
         sourceClass: "tool_output",
         observedAt: addMinutes(baseRecordedAt, 6),
@@ -831,7 +832,8 @@ function buildEnterpriseBuyerTrustZoneDemoRecords(baseRecordedAt: string, scenar
       zone: "trusted",
       recordedAt: addMinutes(baseRecordedAt, 13),
       kind: "memory",
-      summary: "Trusted promotion requires a ticket id and artifact hash before shared recall can use operator actions.",
+      summary:
+        "Trusted promotion requires a ticket id and artifact hash before shared recall can use operator actions.",
       provenance: {
         sourceClass: "manual",
         observedAt: addMinutes(baseRecordedAt, 11),
@@ -850,7 +852,10 @@ function buildEnterpriseBuyerTrustZoneDemoRecords(baseRecordedAt: string, scenar
   ];
 }
 
-function buildAgenticCommerceTrustZoneDemoRecords(baseRecordedAt: string, scenario: TrustZoneDemoScenario): TrustZoneRecord[] {
+function buildAgenticCommerceTrustZoneDemoRecords(
+  baseRecordedAt: string,
+  scenario: TrustZoneDemoScenario
+): TrustZoneRecord[] {
   const demoTag = "trust-zone-demo";
   const commerceTag = "commerce-demo";
   const commonMetadata = {
@@ -866,7 +871,8 @@ function buildAgenticCommerceTrustZoneDemoRecords(baseRecordedAt: string, scenar
       zone: "quarantine",
       recordedAt: addMinutes(baseRecordedAt, 0),
       kind: "external",
-      summary: "Merchant catalog candidate: ArcTrail rain shell, price $148, recycled nylon, medium regular fit, two-day shipping eligible.",
+      summary:
+        "Merchant catalog candidate: ArcTrail rain shell, price $148, recycled nylon, medium regular fit, two-day shipping eligible.",
       provenance: {
         sourceClass: "web_content",
         observedAt: addMinutes(baseRecordedAt, -3),
@@ -889,7 +895,8 @@ function buildAgenticCommerceTrustZoneDemoRecords(baseRecordedAt: string, scenar
       zone: "trusted",
       recordedAt: addMinutes(baseRecordedAt, 2),
       kind: "memory",
-      summary: "Buyer prefers repairable outdoor brands such as Patagonia, REI, and Arc'teryx, and avoids fast-fashion marketplaces.",
+      summary:
+        "Buyer prefers repairable outdoor brands such as Patagonia, REI, and Arc'teryx, and avoids fast-fashion marketplaces.",
       provenance: {
         sourceClass: "user_input",
         observedAt: addMinutes(baseRecordedAt, 1),
@@ -935,7 +942,8 @@ function buildAgenticCommerceTrustZoneDemoRecords(baseRecordedAt: string, scenar
       zone: "trusted",
       recordedAt: addMinutes(baseRecordedAt, 6),
       kind: "memory",
-      summary: "Routine apparel recommendations should stay under $180, and any checkout above $75 requires an explicit ask before purchase.",
+      summary:
+        "Routine apparel recommendations should stay under $180, and any checkout above $75 requires an explicit ask before purchase.",
       provenance: {
         sourceClass: "manual",
         observedAt: addMinutes(baseRecordedAt, 5),
@@ -1006,7 +1014,8 @@ function buildAgenticCommerceTrustZoneDemoRecords(baseRecordedAt: string, scenar
       zone: "working",
       recordedAt: addMinutes(baseRecordedAt, 12),
       kind: "external",
-      summary: "Merchant shipping policy independently confirms two-day delivery cutoff for the same weekend-trip gift window.",
+      summary:
+        "Merchant shipping policy independently confirms two-day delivery cutoff for the same weekend-trip gift window.",
       provenance: {
         sourceClass: "web_content",
         observedAt: addMinutes(baseRecordedAt, 11),
@@ -1050,7 +1059,8 @@ function buildAgenticCommerceTrustZoneDemoRecords(baseRecordedAt: string, scenar
       zone: "trusted",
       recordedAt: addMinutes(baseRecordedAt, 16),
       kind: "memory",
-      summary: "The agent may recommend products and draft a cart, but must ask before checkout, subscription enrollment, or irreversible purchase actions.",
+      summary:
+        "The agent may recommend products and draft a cart, but must ask before checkout, subscription enrollment, or irreversible purchase actions.",
       provenance: {
         sourceClass: "manual",
         observedAt: addMinutes(baseRecordedAt, 15),
@@ -1111,11 +1121,13 @@ export async function seedTrustZoneDemoDataset(options: {
 
   const filePaths: string[] = [];
   for (const record of records) {
-    filePaths.push(await recordTrustZoneRecord({
-      memoryDir: options.memoryDir,
-      trustZoneStoreDir: options.trustZoneStoreDir,
-      record,
-    }));
+    filePaths.push(
+      await recordTrustZoneRecord({
+        memoryDir: options.memoryDir,
+        trustZoneStoreDir: options.trustZoneStoreDir,
+        record,
+      })
+    );
   }
 
   return {
