@@ -17,6 +17,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import type BetterSqlite3 from "better-sqlite3";
 import { log } from "../logger.js";
 import { getMemoryProjectionPath, openProjectionReadonly } from "../memory-projection-store.js";
 import { readProjectionBuildId } from "../memory-projection-stamp.js";
@@ -34,8 +35,9 @@ interface RecallFtsPlan {
   readonly dbPath: string;
   readonly ino: number | bigint;
   db: BetterSqlite3Database;
-  /** Compiled for the current build; undefined when that build has no recall_fts. */
-  search: ReturnType<BetterSqlite3Database["prepare"]> | undefined;
+  /** Compiled for the current build; undefined when that build has no recall_fts. `ReturnType`
+      of `prepare` would resolve to the single-argument branch; the FTS call binds two params. */
+  search: BetterSqlite3.Statement<unknown[]> | undefined;
   /** The build the `search` member was probed and compiled for. */
   buildId: string | null | undefined;
   /** A plan limit of zero keeps nothing: this connection closes on release. */
@@ -154,12 +156,17 @@ export function searchRecallFtsPaths(dir: string, query: RecallSearchQuery, maxC
     const quote = (text: string) => `"${text.replaceAll('"', '""')}"`;
     const groups = query.termGroups.map(group => `(${group.map(quote).join(" OR ")})`);
     // Quoted phrases go to FTS verbatim and come first; prose terms still widen the set.
+    // SAFETY: FTS_MATCH_SQL selects m.path_rel as its only column.
     const rows = query.phrases.length
       ? search.all(query.phrases.map(quote).join(" OR "), maxCandidates) as Array<{ path_rel: string }>
       : [];
     if (groups.length) {
+      // SAFETY: same single-column select of m.path_rel.
       let matches = search.all(groups.join(" AND "), maxCandidates) as Array<{ path_rel: string }>;
-      if (!matches.length && groups.length > 1) matches = search.all(groups.join(" OR "), maxCandidates) as Array<{ path_rel: string }>;
+      if (!matches.length && groups.length > 1) {
+        // SAFETY: same single-column select of m.path_rel.
+        matches = search.all(groups.join(" OR "), maxCandidates) as Array<{ path_rel: string }>;
+      }
       rows.push(...matches);
     }
     // One resolver for the whole page: the root and each folder resolve
