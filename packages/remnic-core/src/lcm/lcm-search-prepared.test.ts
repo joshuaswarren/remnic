@@ -129,6 +129,51 @@ test("structured search keeps at most 32 SQL shapes and evicts the least recentl
   assert.equal(totalPrepares(counts), 1, "the next oldest shape was evicted at the cap");
 });
 
+test("structured recall preserves ranking, ties, payloads, and session boundaries", (t) => {
+  const { db, archive } = openArchive();
+  t.after(() => { db.close(); });
+  const insert = db.prepare(`
+    INSERT INTO lcm_message_parts
+      (message_id, ordinal, kind, payload, tool_name, file_path, created_at)
+    VALUES (?, ?, 'tool_result', ?, 'Bash', ?, '2026-01-01')
+  `);
+  const exact = archive.appendMessage("a", 0, "assistant", "Exact file", 1);
+  const first = archive.appendMessage("a", 4, "user", "First at turn four", 1);
+  const second = archive.appendMessage("a", 4, "assistant", "Second at turn four", 1);
+  const other = archive.appendMessage("b", 9, "assistant", "Another session", 1);
+  insert.run(second, 0, "second", "vendor/src/a_b.ts");
+  insert.run(exact, 0, "exact", "src/a_b.ts");
+  insert.run(first, 1, "next part", "vendor/src/a_b.ts");
+  insert.run(first, 0, "first part", "vendor/src/a_b.ts");
+  insert.run(other, 0, "other", "src/a_b.ts");
+  insert.run(second, 2, "tool only", null);
+  insert.run(first, 2, "underscore is literal", "src/axb.ts");
+
+  const fileQuery = "src/a_b.ts";
+  const scoped = archive.searchStructuredParts(fileQuery, 3, "a");
+  assert.deepEqual(
+    scoped.map(({ message_id, score, payload, content, role, session_id }) =>
+      [message_id, score, payload, content, role, session_id]),
+    [
+      [exact, 3, "exact", "Exact file", "assistant", "a"],
+      [first, 2, "first part", "First at turn four", "user", "a"],
+      [second, 2, "second", "Second at turn four", "assistant", "a"],
+    ],
+  );
+  assert.deepEqual(
+    archive.searchStructuredParts(fileQuery, 20).map(({ payload }) => payload),
+    ["other", "exact", "second", "first part", "next part"],
+  );
+  assert.deepEqual(
+    archive.searchStructuredParts(`tool Bash ${fileQuery}`, 20, "a")
+      .map(({ payload, score }) => [payload, score]),
+    [["exact", 3], ["first part", 2], ["second", 2], ["next part", 2],
+      ["underscore is literal", 2], ["tool only", 1]],
+  );
+  assert.deepEqual(archive.searchStructuredParts(fileQuery, 0, "a"), []);
+  assert.deepEqual(archive.searchStructuredParts(fileQuery, 3, "missing"), []);
+});
+
 test("session metadata reads prepare once per archive", () => {
   const { db, archive } = openArchive();
   seedArchive(archive);

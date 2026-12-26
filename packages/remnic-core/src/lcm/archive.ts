@@ -589,8 +589,8 @@ export class LcmArchive {
       where.push("m.session_id = ?");
       whereParams.push(sessionId);
     }
-    const exactFileScoreParams = [...fileTerms];
-    const sqlParams = [...exactFileScoreParams, ...whereParams, cappedLimit];
+    const sqlParams = [...fileTerms, ...whereParams, cappedLimit];
+    const order = `rank_score DESC, rank_turn DESC, rank_ordinal ASC, ${sessionId ? "rank_message_id ASC, " : ""}rank_part_id ASC`;
 
     // SAFETY: the SELECT aliases every projected column to the LcmStructuredRecallMatch field set.
     const rows = this.preparedStructuredSearch(`
@@ -605,17 +605,25 @@ export class LcmArchive {
         p.tool_name AS tool_name,
         p.file_path AS file_path,
         p.payload AS payload,
-        CASE
-          WHEN p.file_path IN (${fileTerms.map(() => "?").join(",") || "NULL"}) THEN 3
-          WHEN p.file_path IS NOT NULL THEN 2
-          WHEN p.tool_name IS NOT NULL THEN 1
-          ELSE 0
-        END AS score
-      FROM lcm_message_parts p
-      JOIN lcm_messages m ON m.id = p.message_id
-      WHERE ${where.join(" AND ")}
-      ORDER BY score DESC, m.turn_index DESC, p.ordinal ASC
-      LIMIT ?
+        rank_score AS score
+      FROM (
+        SELECT p.id AS rank_part_id, p.message_id AS rank_message_id,
+          m.turn_index AS rank_turn, p.ordinal AS rank_ordinal,
+          CASE
+            WHEN p.file_path IN (${fileTerms.map(() => "?").join(",") || "NULL"}) THEN 3
+            WHEN p.file_path IS NOT NULL THEN 2
+            WHEN p.tool_name IS NOT NULL THEN 1
+            ELSE 0
+          END AS rank_score
+        FROM lcm_message_parts p
+        JOIN lcm_messages m ON m.id = p.message_id
+        WHERE ${where.join(" AND ")}
+        ORDER BY ${order}
+        LIMIT ?
+      )
+      JOIN lcm_message_parts p ON p.id = rank_part_id
+      JOIN lcm_messages m ON m.id = rank_message_id
+      ORDER BY ${order}
     `).all(...sqlParams) as LcmStructuredRecallMatch[];
 
     return rows;
