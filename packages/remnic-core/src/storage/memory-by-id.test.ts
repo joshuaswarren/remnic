@@ -230,6 +230,9 @@ test("cold and cached batch lookups both keep the first file with a duplicate ID
   }
 
   await checkParity(new StorageManager(dir, undefined, false));
+  // The hot cache stays a miss while the corpus version sentinel is 0 (issue
+  // #1902); ensureDirectories seeds it once, the same path the daemon runs at startup.
+  await storage.ensureDirectories();
   const corpus = await storage.readAllMemories();
   assert.equal(corpus.filter((memory) => memory.frontmatter.id === id).length, 2);
   const scans = fullReads();
