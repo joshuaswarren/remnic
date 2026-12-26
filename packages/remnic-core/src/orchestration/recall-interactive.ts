@@ -199,7 +199,7 @@ async function admitInteractiveRows(
   const batchSize = Math.max(plan.qmdFetchLimit, 8);
   for (let start = 0; start < scoped.length && admitted.length < plan.qmdFetchLimit; start += batchSize) {
     const safe = await deps.filterSearchResultsForRecall(scoped.slice(start, start + batchSize), undefined, {
-      asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive, abortSignal: signal,
+      asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive, needCurrentOnly: plan.options.needCurrentOnly, abortSignal: signal,
       dropUnresolved: true, recallNamespaces: plan.recallNamespaces, requestingConnector: plan.options.sourceConnector,
     });
     for (const row of safe.results) {
@@ -242,6 +242,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
     searchStrategy: config.qmdSearchStrategy, subprocessStrategy: config.qmdSubprocessStrategy,
     collection: "interactive",
     asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive,
+    needCurrentOnly: plan.options.needCurrentOnly === true,
     requestingConnector: options.sourceConnector,
   });
   const cached = getCachedQmdRecall<QmdSearchResult[]>(key, {
@@ -368,7 +369,7 @@ export async function runInteractiveRecall(deps: RecallInternalDeps, plan: Recal
   throwIfAborted(options.abortSignal);
   if (hits?.rows.length) {
     const safe = await deps.filterSearchResultsForRecall(hits.rows, undefined, {
-      asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive, abortSignal: options.abortSignal,
+      asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive, needCurrentOnly: options.needCurrentOnly, abortSignal: options.abortSignal,
       dropUnresolved: true, recallNamespaces, requestingConnector: options.sourceConnector,
     });
     const trusted = await deps.applyTrustScoreToBranch(

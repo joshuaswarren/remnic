@@ -73,6 +73,8 @@ export interface RecallInternalDeps {
     requestingConnector?: string;
     /** #1952 state-view admission — resolved by the caller from config/override + change intent. */
     stateViewActive?: boolean;
+    /** WB #377 / T-MEM: current-only recall — superseded rows never enter the packet. */
+    needCurrentOnly?: boolean;
     /**
      * Optional out-parameter that receives the pre-MMR / pre-truncation
      * pool size captured inside the pipeline (issue #570 PR 1).  The
@@ -131,6 +133,8 @@ export interface RecallInternalDeps {
       asOfTsMs?: number;
       /** #1952 state-view admission — see RecallSearchPipelineCoordinator. */
       stateViewActive?: boolean;
+      /** WB #377 / T-MEM: current-only recall — superseded rows never enter the packet. */
+      needCurrentOnly?: boolean;
       /** Forwarded to filterSearchResultsForRecall — drop hits with no loadable memory (set under an active rewind anchor: fail-closed). */
       dropUnresolved?: boolean;
       requestingConnector?: string;
@@ -238,6 +242,8 @@ export interface RecallInternalDeps {
       requestingConnector?: string;
       /** #1952 state-view admission — see RecallSearchPipelineCoordinator. */
       stateViewActive?: boolean;
+      /** WB #377 / T-MEM: current-only recall — superseded rows never enter the packet. */
+      needCurrentOnly?: boolean;
     },
   ): Promise<{ results: QmdSearchResult[]; memoryByPath: Map<string, MemoryFile> }>;
   formatCausalTrajectoryResults(

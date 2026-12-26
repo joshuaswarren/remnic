@@ -31,6 +31,8 @@ export interface QmdRecallCacheKeyOptions {
   // the inputs that decided admission; re-admission on a hit only drops rows.
   asOfMs?: number;
   stateViewActive?: boolean;
+  /** WB #377 — admission context like asOf/stateView: a current-only packet must never serve an audit-mode recall (and vice versa). */
+  needCurrentOnly?: boolean;
   requestingConnector?: string;
 }
 
@@ -75,6 +77,7 @@ export function buildQmdRecallCacheKey(
     subprocessStrategy: options.subprocessStrategy ?? "",
     asOfMs: options.asOfMs ?? 0,
     stateViewActive: options.stateViewActive ?? false,
+    needCurrentOnly: options.needCurrentOnly ?? false,
     requestingConnector: options.requestingConnector ?? "",
   });
 }

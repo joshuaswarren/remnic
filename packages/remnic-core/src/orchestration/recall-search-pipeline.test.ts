@@ -848,3 +848,124 @@ test("#3836: recall QMD fetch execution signal caps daemon waits", () => {
   assert.equal(capped?.aborted, false);
   assert.equal(recallQmdFetchExecutionSignal({ recallQmdFetchDeadlineMs: 0 }, parent), parent);
 });
+
+async function makeSupersessionCoordinator(
+  memoryDir: string,
+  includeInRecall: boolean,
+  supersessionEnabled = true,
+): Promise<RecallSearchPipelineCoordinator> {
+  const config = parseConfig({
+    openaiApiKey: "sk-test",
+    memoryDir,
+    workspaceDir: path.join(memoryDir, "workspace"),
+    namespaces: true,
+    temporalSupersessionEnabled: supersessionEnabled,
+    temporalSupersessionIncludeInRecall: includeInRecall,
+  });
+  // SAFETY: needCurrentOnly tests drive filterSearchResultsByRecallSafety only;
+  // the storage stub and the omitted deps are never reached.
+  const deps = { config, storage: {} as StorageManager } as RecallSearchPipelineDeps;
+  return new RecallSearchPipelineCoordinator(deps);
+}
+
+test("needCurrentOnly drops superseded rows even under audit include-in-recall (WB #377)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-nco-"));
+  try {
+    const coordinator = await makeSupersessionCoordinator(memoryDir, true);
+    const results = [result("default", "facts/old.md"), result("default", "facts/new.md")];
+    const memoryByPath = new Map<string, MemoryFile>([
+      ["default\0facts/old.md", memory("facts/old.md", "superseded")],
+      ["default\0facts/new.md", memory("facts/new.md", "active")],
+    ]);
+    // Audit baseline: includeInRecall keeps the superseded row.
+    const kept = coordinator.filterSearchResultsByRecallSafety(results, memoryByPath);
+    assert.deepEqual(
+      kept.map((r) => r.path).sort(),
+      ["facts/new.md", "facts/old.md"],
+      "audit include-in-recall must keep superseded rows",
+    );
+    // needCurrentOnly overrides the audit opt-in.
+    const current = coordinator.filterSearchResultsByRecallSafety(results, memoryByPath, {
+      needCurrentOnly: true,
+    });
+    assert.deepEqual(current.map((r) => r.path), ["facts/new.md"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("needCurrentOnly suppresses state-view admission of superseded rows (WB #377)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-nco-sv-"));
+  try {
+    const coordinator = await makeSupersessionCoordinator(memoryDir, false);
+    const old = memory("facts/old.md", "superseded");
+    old.frontmatter.id = "old";
+    old.frontmatter.supersededBy = "new";
+    const fresh = memory("facts/new.md", "active");
+    fresh.frontmatter.id = "new";
+    const results = [result("default", "facts/old.md"), result("default", "facts/new.md")];
+    const memoryByPath = new Map<string, MemoryFile>([
+      ["default\0facts/old.md", old],
+      ["default\0facts/new.md", fresh],
+    ]);
+    // State-view baseline: the admitted successor anchors the superseded row.
+    const viewed = coordinator.filterSearchResultsByRecallSafety(results, memoryByPath, {
+      stateViewActive: true,
+    });
+    assert.deepEqual(
+      viewed.map((r) => r.path).sort(),
+      ["facts/new.md", "facts/old.md"],
+      "state view must admit the anchored superseded row",
+    );
+    // needCurrentOnly wins over both stateView and include-in-recall.
+    const current = coordinator.filterSearchResultsByRecallSafety(results, memoryByPath, {
+      stateViewActive: true,
+      needCurrentOnly: true,
+    });
+    assert.deepEqual(current.map((r) => r.path), ["facts/new.md"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("needCurrentOnly keeps active rows and leaves the as_of pin authoritative (WB #377)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-nco-asof-"));
+  try {
+    const coordinator = await makeSupersessionCoordinator(memoryDir, true);
+    const results = [result("default", "facts/old.md")];
+    const memoryByPath = new Map<string, MemoryFile>([
+      ["default\0facts/old.md", memory("facts/old.md", "superseded")],
+    ]);
+    // An as_of pin asks for history — the [valid_at, invalid_at) gate is
+    // authoritative, so needCurrentOnly does not add an extra filter.
+    const asOf = coordinator.filterSearchResultsByRecallSafety(results, memoryByPath, {
+      asOfMs: Date.parse("2027-01-01T00:00:00.000Z"),
+      needCurrentOnly: true,
+    });
+    assert.deepEqual(asOf.map((r) => r.path), ["facts/old.md"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("needCurrentOnly drops superseded rows even when temporal supersession is disabled (WB #377)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-nco-off-"));
+  try {
+    const coordinator = await makeSupersessionCoordinator(memoryDir, false, false);
+    const results = [result("default", "facts/old.md"), result("default", "facts/new.md")];
+    const memoryByPath = new Map<string, MemoryFile>([
+      ["default\0facts/old.md", memory("facts/old.md", "superseded")],
+      ["default\0facts/new.md", memory("facts/new.md", "active")],
+    ]);
+    // Baseline: with the capability off, superseded rows pass through.
+    const kept = coordinator.filterSearchResultsByRecallSafety(results, memoryByPath);
+    assert.deepEqual(kept.map((r) => r.path).sort(), ["facts/new.md", "facts/old.md"]);
+    // needCurrentOnly forces the status check itself.
+    const current = coordinator.filterSearchResultsByRecallSafety(results, memoryByPath, {
+      needCurrentOnly: true,
+    });
+    assert.deepEqual(current.map((r) => r.path), ["facts/new.md"]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});

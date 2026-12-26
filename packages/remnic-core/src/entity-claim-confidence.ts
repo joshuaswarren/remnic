@@ -18,9 +18,13 @@ export interface ReliableClaims {
  * but carry no confidence. Native documents keep their own recall section.
  */
 export function withReliableClaims(entry: EntityMentionIndexEntry): ReliableClaims {
+  // A corpus filter that removed every linked memory leaves zero snippets —
+  // the same abstention state as evidence that was all unreliable. Entities
+  // that genuinely have no linked memories (flag unset) keep their claims.
+  const evidenceFilteredAway = entry.memorySnippets.length === 0 && entry.linkedMemoryFilteredOut === true;
   const confidences = entry.memorySnippetConfidences;
   const kept = [...entry.memorySnippets.keys()].filter((index) => !isUnreliable(confidences?.[index]));
-  if (kept.length === entry.memorySnippets.length) return { entry, abstained: false };
+  if (kept.length === entry.memorySnippets.length && !evidenceFilteredAway) return { entry, abstained: false };
   const reliable: EntityMentionIndexEntry = {
     ...entry,
     memorySnippets: kept.map((index) => entry.memorySnippets[index]!),

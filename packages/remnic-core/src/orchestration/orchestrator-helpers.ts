@@ -260,6 +260,8 @@ export interface RecallInvocationOptions {
    * config flag; a change-intent query is still required for any effect.
    */
   stateView?: boolean;
+  /** WB #377 / T-MEM (PR-B1): `true` returns only current-status facts — superseded rows drop even under `temporalSupersessionIncludeInRecall` audit mode and #1952 state-view admission is suppressed; `asOf` stays authoritative. */
+  needCurrentOnly?: boolean;
   /** Per-call QMD options (HTTP/MCP `searchOptions`). */
   searchOptions?: SearchQueryOptions;
   /**

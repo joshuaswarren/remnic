@@ -842,6 +842,7 @@ export class AccessRecallSurface {
         : {}),
     };
     if (asOfTs !== undefined) recallOptions.asOfTs = asOfTs;
+    if (request.needCurrentOnly === true) recallOptions.needCurrentOnly = true;
     if (request.searchOptions) recallOptions.searchOptions = request.searchOptions;
     // Assigned only when opted in, preserving the exact options shape for
     // default and disabled paths. Hook-pinned implicit auto recalls are

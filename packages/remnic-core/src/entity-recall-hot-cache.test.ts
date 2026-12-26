@@ -24,6 +24,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { buildEntityRecallSection } from "./entity-retrieval.js";
+import { entityMentionFullRebuildsStarted, entityMentionIndexScopeKeys, settleEntityMentionIndex } from "./entity-mention-index-cache.js";
 import { clearMemoryCache, entityCacheStats } from "./memory-cache.js";
 import { StorageManager } from "./storage.js";
 import { parseConfig } from "./config.js";
@@ -87,6 +88,127 @@ test("an entity file edit invalidates by listing snapshot even without a version
       alice.facts.some((fact) => fact.includes("DOUBLE ledger")),
       "the rebuilt entity carries the edited fact",
     );
+  });
+});
+
+test("currentOnly drops superseded memory snippets without narrowing the unfiltered slot (WB #377)", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const entityRef = await storage.writeEntity("Bob", "person", []);
+    await storage.writeMemory("fact", "Bob runs the current deploy.", { source: "test", entityRef });
+    const retiring = await storage.writeMemory("fact", "Bob ran the retired deploy.", { source: "test", entityRef });
+    const transcriptEntries: TranscriptEntry[] = [];
+    const base = {
+      storage,
+      config: parseConfig({ memoryDir, workspaceDir: path.join(memoryDir, "workspace") }),
+      query: "What is the deployment note for Bob?",
+      recentTurns: 0,
+      maxHints: 2,
+      maxSupportingFacts: 2,
+      maxRelatedEntities: 2,
+      maxChars: 10_000,
+      transcriptEntries,
+    };
+    const unfiltered = await buildEntityRecallSection({ ...base });
+    assert.ok(unfiltered, "the unfiltered section builds");
+    assert.match(unfiltered, /retired deploy/, "the unfiltered corpus still carries history");
+    const warmStrict = await buildEntityRecallSection({ ...base, currentOnly: true });
+    assert.ok(warmStrict);
+    assert.match(warmStrict, /retired deploy/, "the strict slot links it before the status changes");
+    assert.equal(await storage.updateMemoryFrontmatter(retiring.id, { status: "superseded" }), true);
+    const filtered = await buildEntityRecallSection({ ...base, currentOnly: true });
+    assert.ok(filtered, "the filtered section builds");
+    assert.match(filtered, /current deploy/, "the active snippet still links");
+    assert.doesNotMatch(filtered, /retired deploy/, "the superseded snippet stays out");
+    const unfilteredAgain = await buildEntityRecallSection({ ...base });
+    assert.match(
+      unfilteredAgain!,
+      /retired deploy/,
+      "the filtered build must not narrow the unfiltered slot",
+    );
+  });
+});
+
+test("currentOnly and unfiltered recalls keep independent warm slots (WB #377)", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const entityRef = await storage.writeEntity("Bob", "person", []);
+    await storage.writeMemory("fact", "Bob runs the current deploy.", { source: "test", entityRef });
+    const transcriptEntries: TranscriptEntry[] = [];
+    const base = {
+      storage,
+      config: parseConfig({ memoryDir, workspaceDir: path.join(memoryDir, "workspace") }),
+      query: "What is the deployment note for Bob?",
+      recentTurns: 0,
+      maxHints: 2,
+      maxSupportingFacts: 2,
+      maxRelatedEntities: 2,
+      maxChars: 10_000,
+      transcriptEntries,
+    };
+    await buildEntityRecallSection({ ...base });
+    await buildEntityRecallSection({ ...base, currentOnly: true });
+    // Slots are process-wide; scope the keys to this fixture's dir.
+    const keys = entityMentionIndexScopeKeys().filter((key) => key.includes(memoryDir));
+    const unfilteredKey = keys.find((key) => !key.includes("current-only"));
+    const strictKey = keys.find((key) => key.includes("current-only"));
+    assert.ok(unfilteredKey && strictKey, "both modes hold a slot");
+    await settleEntityMentionIndex();
+    const unfilteredRebuilds = entityMentionFullRebuildsStarted(unfilteredKey);
+    const strictRebuilds = entityMentionFullRebuildsStarted(strictKey);
+
+    // Re-serving each mode must hit its own warm slot: a family that ignores
+    // the mode segment evicts the other mode on every build and pays a full
+    // corpus re-index on each switch.
+    await buildEntityRecallSection({ ...base });
+    await buildEntityRecallSection({ ...base, currentOnly: true });
+    assert.equal(
+      entityMentionFullRebuildsStarted(unfilteredKey),
+      unfilteredRebuilds,
+      "the strict build must not evict the unfiltered slot",
+    );
+    assert.equal(
+      entityMentionFullRebuildsStarted(strictKey),
+      strictRebuilds,
+      "the unfiltered re-serve must not evict the strict slot",
+    );
+  });
+});
+
+test("currentOnly filtering all linked evidence abstains like all-unreliable evidence (WB #377)", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const entityRef = await storage.writeEntity("Bob", "person", ["Bob archived fact."]);
+    const retiring = await storage.writeMemory("fact", "Bob ran the retired deploy.", {
+      source: "test",
+      entityRef,
+      confidence: 0.9,
+    });
+    assert.equal(await storage.updateMemoryFrontmatter(retiring.id, { status: "superseded" }), true);
+    const base = {
+      storage,
+      config: parseConfig({
+        memoryDir,
+        workspaceDir: path.join(memoryDir, "workspace"),
+        recallConfidenceGateEnabled: true,
+      }),
+      query: "What is the deployment note for Bob?",
+      recentTurns: 0,
+      maxHints: 2,
+      maxSupportingFacts: 2,
+      maxRelatedEntities: 2,
+      maxChars: 10_000,
+      transcriptEntries: [],
+    };
+    const unfiltered = await buildEntityRecallSection(base);
+    assert.ok(unfiltered);
+    assert.match(unfiltered, /retired deploy/, "the ordinary entity section has supporting evidence");
+    assert.match(unfiltered, /archived fact/, "the dependent claim is normally shown");
+    const section = await buildEntityRecallSection({ ...base, currentOnly: true });
+    assert.ok(section);
+    assert.match(
+      section,
+      /not reliable enough to state as fact/,
+      "an entity whose linked evidence the filter removed abstains instead of showing claims",
+    );
+    assert.doesNotMatch(section, /archived fact|retired deploy/, "no claims or snippets ride beside the abstention");
   });
 });
 

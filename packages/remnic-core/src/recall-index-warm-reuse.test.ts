@@ -112,6 +112,41 @@ function section(context: string, header: string): string | null {
   return context.slice(start, next === -1 ? undefined : next).trim();
 }
 
+test("current-only recall still filters entity evidence with an as_of_ts pin (WB #377)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-current-rewind-entity-"));
+  const orchestrator = new Orchestrator({ ...makeConfig(memoryDir), recallConfidenceGateEnabled: true });
+  try {
+    const storage = new StorageManager(memoryDir);
+    await storage.ensureDirectories();
+    const entityRef = await storage.writeEntity("Alice", "person", ["Alice owns the former launch plan."]);
+    const retired = await storage.writeMemory("fact", "Alice led the retired platform launch.", {
+      source: "test",
+      entityRef,
+      confidence: 0.9,
+    });
+    assert.equal(await storage.updateMemoryFrontmatter(retired.id, { status: "superseded" }), true);
+    const service = new EngramAccessService(orchestrator);
+    const query = "What do you know about Alice?";
+    const asOfTs = new Date().toISOString();
+
+    const rewound = await service.recall({ query, sessionKey: "current-rewind:baseline", asOfTs });
+    const before = section(rewound.context, "entity_answer_hints");
+    assert.ok(before);
+    assert.match(before, /retired platform launch/);
+
+    const strict = await service.recall({
+      query, sessionKey: "current-rewind:strict", asOfTs, needCurrentOnly: true,
+    });
+    const after = section(strict.context, "entity_answer_hints");
+    assert.ok(after);
+    assert.match(after, /not reliable enough to state as fact/);
+    assert.doesNotMatch(after, /retired platform launch|former launch plan/);
+  } finally {
+    await orchestrator.destroy();
+    await cleanupDir(memoryDir);
+  }
+});
+
 test("warm second recall reuses the knowledge and entity indexes with zero corpus rereads (#3529)", async (t) => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-recall-reuse-"));
   try {

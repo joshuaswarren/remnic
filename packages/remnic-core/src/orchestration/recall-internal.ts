@@ -214,7 +214,11 @@ export class RecallInternalCoordinator {
     });
     // #1952 state views: config flag OR per-call override, gated on change intent; computed once for all branches.
     const retrievalQuery = queryPolicy.retrievalQuery || prompt;
-    const stateViewActive = resolveRecallStateViewActive(options, this.deps.config, prompt);
+    // WB #377: `needCurrentOnly` suppresses state-view admission — state
+    // views exist to render superseded chains, which the flag excludes.
+    const stateViewActive =
+      options.needCurrentOnly !== true &&
+      resolveRecallStateViewActive(options, this.deps.config, prompt);
     const stateViewPacketActive =
       stateViewActive === true && !(typeof asOfMs === "number" && Number.isFinite(asOfMs));
     const retrievalQueryHash = createHash("sha256")
@@ -996,6 +1000,8 @@ export class RecallInternalCoordinator {
             maxChars,
             transcriptEntries,
             originAuthorityEnabled: this.securityCapabilities.originAuthority, untrustedOrigins: this.deps.config.untrustedOrigins,
+            // as_of overrides current status; as_of_ts only bounds ingestion.
+            currentOnly: options.needCurrentOnly === true && asOfMs === undefined,
             abortSignal: sectionSignal,
           }).catch((err) => {
             // Cancellation is the deadline/abort contract working; let the bounded
@@ -3784,6 +3790,7 @@ export class RecallInternalCoordinator {
         {
           asOfMs, asOfTsMs,
           stateViewActive,
+          needCurrentOnly: options.needCurrentOnly,
           // If QMD had already settled before the ordered assembly reached it,
           // do not let unrelated slow enrichment turn those known results into
           // unchecked misses. QMD that only settles during its own wait remains
@@ -3807,7 +3814,7 @@ export class RecallInternalCoordinator {
             recallNamespaces,
             retrievalQuery,
             qmdBoostInput.memoryByPath,
-            { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector },
+            { asOfMs, asOfTsMs, stateViewActive, needCurrentOnly: options.needCurrentOnly, requestingConnector: options.sourceConnector },
           ),
         qmdBoostInput.results,
       );
@@ -4050,7 +4057,7 @@ export class RecallInternalCoordinator {
               recallNamespaces,
               retrievalQuery,
               undefined,
-              { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector, dropUnresolved: asOfMs !== undefined || asOfTsMs !== undefined },
+              { asOfMs, asOfTsMs, stateViewActive, needCurrentOnly: options.needCurrentOnly, requestingConnector: options.sourceConnector, dropUnresolved: asOfMs !== undefined || asOfTsMs !== undefined || options.needCurrentOnly === true },
             );
             xrayBranchPoolSize.hot_embedding = Math.max(
               xrayBranchPoolSize.hot_embedding,
@@ -4165,6 +4172,7 @@ export class RecallInternalCoordinator {
             trustByPathSink,
             deadlineAtMs: enrichmentAssemblyDeadlineAtMs,
             asOfMs, asOfTsMs,
+            needCurrentOnly: options.needCurrentOnly,
             requestingConnector: options.sourceConnector,
             searchOptions: qmdSearchOptions,
             ...(options.includeLowConfidence === true ? { includeLowConfidence: true } : {}),
@@ -4268,7 +4276,7 @@ export class RecallInternalCoordinator {
               recallNamespaces,
               retrievalQuery,
               undefined,
-              { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector, dropUnresolved: asOfMs !== undefined || asOfTsMs !== undefined },
+              { asOfMs, asOfTsMs, stateViewActive, needCurrentOnly: options.needCurrentOnly, requestingConnector: options.sourceConnector, dropUnresolved: asOfMs !== undefined || asOfTsMs !== undefined || options.needCurrentOnly === true },
             );
             // MMR runs on the pre-truncation pool (see the hot-embedding branch).
             xrayBranchPoolSize.hot_embedding = Math.max(
@@ -4375,8 +4383,17 @@ export class RecallInternalCoordinator {
             namespaceOf: (p) => this.deps.namespaceFromPath(p),
             isExcluded: (p) => isGenericRecallExcludedPath(p, this.deps.config),
             supersessionOptions: {
-              enabled: lifecycleCaps.temporalSupersession,
-              includeInRecall: this.deps.config.temporalSupersessionIncludeInRecall,
+              // WB #377: needCurrentOnly forces the status check itself —
+              // a superseded row drops even when the supersession
+              // capability is disabled.
+              enabled:
+                lifecycleCaps.temporalSupersession ||
+                options.needCurrentOnly === true,
+              // WB #377: needCurrentOnly overrides audit include-in-recall —
+              // superseded rows never enter the recent-scan packet either.
+              includeInRecall:
+                this.deps.config.temporalSupersessionIncludeInRecall &&
+                options.needCurrentOnly !== true,
             },
           });
           // Convert to QmdSearchResult with recency baseline, then boost so
@@ -4411,6 +4428,7 @@ export class RecallInternalCoordinator {
               trustByPathSink,
               deadlineAtMs: enrichmentAssemblyDeadlineAtMs,
               asOfMs, asOfTsMs,
+              needCurrentOnly: options.needCurrentOnly,
               requestingConnector: options.sourceConnector,
               searchOptions: qmdSearchOptions,
               ...(options.includeLowConfidence === true ? { includeLowConfidence: true } : {}),
@@ -4454,7 +4472,7 @@ export class RecallInternalCoordinator {
                     recallNamespaces,
                     retrievalQuery,
                     scan.memoryByPath,
-                    { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector },
+                    { asOfMs, asOfTsMs, stateViewActive, needCurrentOnly: options.needCurrentOnly, requestingConnector: options.sourceConnector },
                   )
                 ).sort((a, b) => b.score - a.score);
                 // MMR runs on the pre-truncation pool so diverse candidates just
@@ -4572,6 +4590,7 @@ export class RecallInternalCoordinator {
                 trustByPathSink,
                 deadlineAtMs: enrichmentAssemblyDeadlineAtMs,
                 asOfMs, asOfTsMs,
+                needCurrentOnly: options.needCurrentOnly,
                 requestingConnector: options.sourceConnector,
                 searchOptions: qmdSearchOptions,
                 ...(options.includeLowConfidence === true ? { includeLowConfidence: true } : {}),
@@ -4632,6 +4651,7 @@ export class RecallInternalCoordinator {
             trustByPathSink,
             deadlineAtMs: enrichmentAssemblyDeadlineAtMs,
             asOfMs, asOfTsMs,
+            needCurrentOnly: options.needCurrentOnly,
             requestingConnector: options.sourceConnector,
             searchOptions: qmdSearchOptions,
             ...(options.includeLowConfidence === true ? { includeLowConfidence: true } : {}),

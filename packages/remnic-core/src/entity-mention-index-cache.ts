@@ -358,15 +358,20 @@ function noteRebuild(scopeKey: string): void {
 }
 
 function scopeFamily(scopeKey: string): string {
-  const nsEnd = scopeKey.indexOf("\u001e");
-  const storageEnd = nsEnd === -1 ? -1 : scopeKey.indexOf("\u001e", nsEnd + 1);
-  const namespaceKey = nsEnd === -1 ? scopeKey : scopeKey.slice(0, nsEnd);
-  const storageKey = nsEnd === -1 || storageEnd === -1 ? "" : scopeKey.slice(nsEnd + 1, storageEnd);
+  const segments = scopeKey.split("\u001e");
+  const namespaceKey = segments[0] ?? "";
+  const storageKey = segments[1] ?? "";
   const dirs = storageKey
     .split("\u001f")
     .map((part) => part.split("\u001d")[0] ?? "")
     .join("\u001f");
-  return `${namespaceKey}\u001e${dirs}`;
+  // The corpus filter mode (segment 4, WB #377) keeps its own family so two
+  // modes over the same scope never evict each other's warm slot on every
+  // recall. Only the stable mode name before its version suffix joins the
+  // family: obsolete revisions and lifecycle generations within one mode
+  // still share it and replace one another.
+  const mode = (segments[3] ?? "").split(":")[0] ?? "";
+  return `${namespaceKey}\u001e${dirs}\u001e${mode}`;
 }
 
 function forgetScope(scopeKey: string, bumpPersisted = false): void {
@@ -459,6 +464,7 @@ export function entityMentionScopeKey(
   namespaces: readonly string[] | undefined,
   storages: readonly ScopedStorage[],
   nativeRevision: string,
+  mode = "",
 ): string {
   const namespaceKey = deduped(namespaces ?? []).join("\u001f");
   const storageKey = storages
@@ -469,7 +475,10 @@ export function entityMentionScopeKey(
       return `${path.resolve(storage.dir)}\u001d${storage.secureStoreKeyFingerprint?.() ?? storage.hotCacheKeyId?.() ?? ""}\u001d${JSON.stringify(aliases)}`;
     })
     .join("\u001f");
-  return `${namespaceKey}\u001e${storageKey}\u001e${nativeRevision}`;
+  // `mode` rides as a fourth segment so corpora filtered differently never
+  // share a warm slot or a persisted cold-serve; dirsInScope/scopeFamily only
+  // read the first two segments, so their parsing is unchanged.
+  return `${namespaceKey}\u001e${storageKey}\u001e${nativeRevision}${mode ? `\u001e${mode}` : ""}`;
 }
 
 export function entityMentionIdentity(storages: readonly ScopedStorage[]): EntityMentionIdentity {

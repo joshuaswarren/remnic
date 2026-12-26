@@ -847,6 +847,7 @@ export class RecallSearchPipelineCoordinator {
         recallNamespaces: options.recallNamespaces,
         requestingConnector: options.requestingConnector,
         stateViewActive: options.stateViewActive,
+        needCurrentOnly: options.needCurrentOnly,
       },
     );
     results = boostInput.results;
@@ -868,6 +869,7 @@ export class RecallSearchPipelineCoordinator {
                   allowLifecycleFiltered: true,
                   asOfMs: options.asOfMs, asOfTsMs: options.asOfTsMs,
                   stateViewActive: options.stateViewActive,
+                  needCurrentOnly: options.needCurrentOnly,
                   requestingConnector: options.requestingConnector,
                 },
               ),
@@ -887,6 +889,7 @@ export class RecallSearchPipelineCoordinator {
                 allowLifecycleFiltered: true,
                 asOfMs: options.asOfMs, asOfTsMs: options.asOfTsMs,
                 stateViewActive: options.stateViewActive,
+                needCurrentOnly: options.needCurrentOnly,
                 requestingConnector: options.requestingConnector,
               },
             ));
@@ -1130,14 +1133,15 @@ export class RecallSearchPipelineCoordinator {
       stateViewActive?: boolean;
     },
   ): QmdSearchResult[] {
-    // #1952 state-aware recall views. A superseded row is admitted only
-    // when its successor SURVIVES this filter — a successor rejected by
-    // the connector/lifecycle/validity/dedicated-surface/status gates
-    // must never anchor (or spend a result slot on) its superseded row.
-    // #2859: anchors are namespace-qualified and include the successor
-    // `supersedes` back-pointer (see StateViewAnchorTracker); superseded
-    // rows defer admission to the post-pass fixpoint.
-    const stateViewActive = options?.stateViewActive === true;
+    // #1952 state-aware recall views: a superseded row is admitted only when its
+    // successor SURVIVES this filter. #2859: anchors are namespace-qualified with
+    // the `supersedes` back-pointer (StateViewAnchorTracker); superseded rows defer
+    // to the post-pass fixpoint.
+    // WB #377: current-only suppresses state views; only as_of takes precedence over active status.
+    const asOfMs = options?.asOfMs;
+    const asOfActive = asOfMs !== undefined && Number.isFinite(asOfMs);
+    const needCurrentOnly = options?.needCurrentOnly === true;
+    const stateViewActive = options?.stateViewActive === true && !needCurrentOnly;
     const stateViewAnchors = stateViewActive ? new StateViewAnchorTracker() : null;
     const stateViewDeferred: number[] = [];
     const stateViewBuilt: (QmdSearchResult | null)[] | null = stateViewActive
@@ -1197,11 +1201,7 @@ export class RecallSearchPipelineCoordinator {
           connectorPartitionFilteredCount += 1;
           continue;
         }
-        // Review-lifecycle statuses never enter active recall injection
-        // (forgotten, pending_review, rejected, quarantined). Superseded and
-        // archived have dedicated filters below. #1576: the faithfulness gate
-        // routes unsupported/contradicted facts to pending_review — they must
-        // not leak back via the QMD/embedding path. chatgpt P2.
+        // Review-only statuses must not leak back via the QMD/embedding path (#1576).
         const recallStatus = memory.frontmatter.status;
         if (
           recallStatus === "forgotten" ||
@@ -1218,13 +1218,15 @@ export class RecallSearchPipelineCoordinator {
           continue;
         }
 
+        // Cold fallback can relax stale filtering, but cannot override an explicit current-only request.
         if (
-          options?.allowLifecycleFiltered !== true &&
-          shouldFilterLifecycleRecallCandidate(memory.frontmatter, {
-            lifecyclePolicyEnabled: lifecycleCaps.lifecyclePolicy,
-            lifecycleFilterStaleEnabled:
-              lifecycleCaps.lifecycleFilterStale,
-          })
+          (needCurrentOnly && !asOfActive &&
+            ((recallStatus ?? "active") !== "active" || memory.frontmatter.lifecycleState === "archived")) ||
+          (options?.allowLifecycleFiltered !== true &&
+            shouldFilterLifecycleRecallCandidate(memory.frontmatter, {
+              lifecyclePolicyEnabled: lifecycleCaps.lifecyclePolicy,
+              lifecycleFilterStaleEnabled: lifecycleCaps.lifecycleFilterStale,
+            }))
         ) {
           lifecycleFilteredCount += 1;
           continue;
@@ -1243,10 +1245,8 @@ export class RecallSearchPipelineCoordinator {
           temporalSupersededFilteredCount += 1;
           continue;
         }
-        const asOfActive =
-          typeof options?.asOfMs === "number" && Number.isFinite(options.asOfMs);
         if (asOfActive) {
-          if (!isValidAsOf(memory.frontmatter, options!.asOfMs!)) {
+          if (!isValidAsOf(memory.frontmatter, asOfMs)) {
             temporalSupersededFilteredCount += 1;
             continue;
           }
@@ -1258,12 +1258,9 @@ export class RecallSearchPipelineCoordinator {
           // allowLifecycleFiltered=true to include archived/retired
           // candidates, but superseded memories must still be filtered
           // unless temporalSupersessionIncludeInRecall is set.
-          // #1952: an active state view ADMITS the superseded row when its
-          // successor also survives this filter — history never renders
-          // unanchored, and a successor rejected by any gate here can
-          // never anchor. Admission defers to the post-pass fixpoint.
-          // Skipped entirely when `as_of` is active (above branch);
-          // isValidAsOf stays the authoritative historical gate.
+          // #1952: an active state view ADMITS the superseded row when its successor
+          // also survives this filter — history never renders unanchored. `as_of`
+          // skips this gate entirely; isValidAsOf stays authoritative.
           shouldFilterSupersededFromRecall(memory.frontmatter, {
             enabled: lifecycleCaps.temporalSupersession,
             includeInRecall: this.deps.config.temporalSupersessionIncludeInRecall,

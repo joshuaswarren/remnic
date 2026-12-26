@@ -1457,8 +1457,7 @@ export type { ResolvedScopeProfilePlan } from "./namespaces/scope-profiles.js";
 export * from "./maintenance/atomic-file.js";
 
 // Privacy-safe action-to-outcome trajectory eval (issue #2345)
-export * from "./eval-trajectory.js";
-export * from "./memorax-eval-framework.js";
+export * from "./eval-trajectory.js"; export * from "./memorax-eval-framework.js";
 export { MemoryControllerCoordinator, chooseAction, computeEvidenceReportHash, controllerConfigHash, evaluateActiveGates, hashControllerState, verifyEvidenceReport } from "./memory-controller.js";
 export type { ActiveContextAdapter, ActiveContextMessage, ActiveContextPlan, MemoryControllerActionFamily, MemoryControllerChoice, MemoryControllerConfig, MemoryControllerDeps, MemoryControllerEvent, MemoryControllerEvidence, MemoryControllerEvidenceReport, MemoryControllerExecutors, MemoryControllerMode, MemoryControllerPairedSeedEvidence, MemoryControllerReceipt, MemoryControllerRecorder, MemoryControllerReportReader, MemoryControllerRunResult, MemoryControllerState } from "./memory-controller.js"; export * from "./recall-navigate.js"; export * from "./recall-navigation.js"; export * from "./recall-navigation-config.js";
 
@@ -1466,3 +1465,4 @@ export type { ActiveContextAdapter, ActiveContextMessage, ActiveContextPlan, Mem
 export * from "./rustscrapling-ledger.js";
 export { createBufferSessionStore, registerBufferSessionStoreMode, resolveBufferSessionStoreMode } from "./storage/buffer-session-store.js";
 export type { BufferSessionStore, BufferSessionStoreHost, BufferSessionStoreMode } from "./storage/buffer-session-store.js";
+export * from "./csc-canonicalization.js"; // WB #377 PR-B1: CSC + needCurrentOnly
