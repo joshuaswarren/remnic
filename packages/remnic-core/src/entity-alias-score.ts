@@ -27,9 +27,12 @@ export interface PreparedAlias {
 
 export function prepareAlias(alias: string): PreparedAlias {
   const normalized = normalizeEntityText(alias);
-  // tokenize() re-normalizes its input; normalized text is already in the
-  // tokenizer's output form, so split directly.
-  return { alias, normalized, tokens: normalized.split(/\s+/).filter((token) => token.length >= 2) };
+  // tokenize() re-normalizes its input and that second pass is NOT a no-op:
+  // NFC runs before lowercasing, so "J̌" normalizes to decomposed
+  // "ǰ", then lowercases — only the second normalize composes it to
+  // "ǰ". Splitting `normalized` directly would emit the decomposed
+  // token and miss the composed query form.
+  return { alias, normalized, tokens: tokenize(normalized) };
 }
 
 export function scoreAliasMatch(query: AliasQuery, alias: string): number {
