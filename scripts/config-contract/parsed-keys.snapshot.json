@@ -634,6 +634,7 @@
     "inlineSourceAttributionEnabled",
     "inlineSourceAttributionFormat",
     "inlineSourceAttributionFormatHistory",
+    "internalCoherenceBenchEnabled",
     "intentRoutingBoost",
     "intentRoutingEnabled",
     "ircEnabled",

@@ -282,20 +282,13 @@ describe("runInternalCoherenceBenchmark", () => {
       );
     }
     // Boolean-like string forms coerce instead of silently reading as false:
-    // the gate opens (the deterministic stub runs without an adapter, so any
-    // later outcome is fine — the assertion is only that the gate refused
-    // nothing).
-    let gateRefused = false;
-    try {
-      await runBenchmark("internal-coherence", {
-        system: {} as never,
-        remnicConfig: { internalCoherenceBenchEnabled: "true" },
-      } as unknown as RunBenchmarkOptions);
-    } catch (error) {
-      gateRefused =
-        error instanceof Error && error.message.includes("is gated by");
-    }
-    assert.equal(gateRefused, false);
+    // the run must succeed outright — a refusal for the gate reason or any
+    // other reason both fail this test, so the coercion is what is pinned.
+    const result = await runBenchmark("internal-coherence", {
+      system: {} as never,
+      remnicConfig: { internalCoherenceBenchEnabled: "true" },
+    } as unknown as RunBenchmarkOptions);
+    assert.ok(result, "the string form must run, not refuse for any reason");
   });
 
   it("quick mode runs the smoke fixture", async () => {
