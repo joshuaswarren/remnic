@@ -303,7 +303,11 @@ test("4-way agent verdict feedback updates stats, suppresses dismissed/outdated 
     scoreOverrides: new Map<string, number>([["k-2-readded", 0.99]]),
   });
   assert.equal(afterOutdated.intervened, false);
-  assert.equal(afterOutdated.suppressionReason, "outdated_suppressed");
+  assert.equal(afterOutdated.suppressionReason, "duplicate_repeat");
+  assert.equal(afterOutdated.suppressionBreakdown.outdated_suppressed, 1);
+
+  // Duplicate verdict on the same thoughtId is rejected without inflating stats.
+  assert.throws(() => sidecar.recordVerdict({ thoughtId: t1.thoughtId, verdict: "used" }), /already has a verdict/);
 
   // 3. already_knew -> negative vote, neutral outcome, dismissed in session.
   const v3 = sidecar.recordVerdict({ thoughtId: t3.thoughtId, verdict: "already_knew" });
@@ -346,4 +350,108 @@ test("formatContextForAction escapes XML special characters and returns <no_inte
   assert.equal(block.includes('check_id="chk&amp;1"'), true);
   assert.equal(block.includes("doc: doc&lt;1&gt;"), true);
   assert.equal(block.includes("&lt;wrap&gt;"), true);
+});
+
+test("delayed outdated verdict does not delete or suppress a replacement document on the same entryId", () => {
+  const sidecar = new ProactiveMemorySidecar({
+    namespace: "remnic",
+    now: fixedClock(),
+  });
+  sidecar.upsertEntry({
+    id: "slot-port",
+    kind: "knowledge",
+    namespace: "remnic",
+    docId: "doc-old",
+    quote: "Old proxy port 4000.",
+    summary: "Proxy port is 4000",
+    confidence: 0.9,
+    updatedAt: "2026-12-01T00:00:00.000Z",
+  });
+  const first = sidecar.evaluateIntervention({
+    contextText: "proxy port 4000",
+    scoreOverrides: new Map<string, number>([["slot-port", 0.95]]),
+  });
+  assert.equal(first.intervened, true);
+  const oldThought = first.items[0];
+  assert.ok(oldThought);
+
+  // Entry slot-port is updated to point to doc-new before delayed verdict arrives.
+  sidecar.upsertEntry({
+    id: "slot-port",
+    kind: "knowledge",
+    namespace: "remnic",
+    docId: "doc-new",
+    quote: "Current proxy port is 4399.",
+    summary: "Proxy port moved to 4399",
+    confidence: 0.95,
+    updatedAt: "2026-12-26T00:00:00.000Z",
+  });
+
+  sidecar.recordVerdict({ thoughtId: oldThought.thoughtId, verdict: "outdated" });
+  const second = sidecar.evaluateIntervention({
+    contextText: "proxy port 4399",
+    scoreOverrides: new Map<string, number>([["slot-port", 0.95]]),
+  });
+  assert.equal(second.intervened, true);
+  assert.equal(second.items[0]?.docId, "doc-new");
+});
+
+test("intra-check duplicate signatures are deduplicated before applying maxInterventionItems and snapshots are cloned", () => {
+  const sidecar = new ProactiveMemorySidecar({
+    namespace: "remnic",
+    maxInterventionItems: 2,
+    now: fixedClock(),
+  });
+  sidecar.upsertEntry({
+    id: "dup-a",
+    kind: "knowledge",
+    namespace: "remnic",
+    docId: "doc-dup",
+    quote: "Same verified constraint.",
+    summary: "Same verified constraint",
+    confidence: 0.9,
+    updatedAt: "2026-12-25T00:00:00.000Z",
+    tags: ["tag-a"],
+  });
+  sidecar.upsertEntry({
+    id: "dup-b",
+    kind: "knowledge",
+    namespace: "remnic",
+    docId: "doc-dup",
+    quote: "Same verified constraint.",
+    summary: "Same verified constraint",
+    confidence: 0.85,
+    updatedAt: "2026-12-25T00:00:00.000Z",
+  });
+  sidecar.upsertEntry({
+    id: "distinct-c",
+    kind: "procedural",
+    namespace: "remnic",
+    docId: "doc-other",
+    quote: "Distinct procedural fix.",
+    summary: "Distinct procedural fix",
+    confidence: 0.8,
+    updatedAt: "2026-12-25T00:00:00.000Z",
+  });
+
+  // Mutating the snapshot must not corrupt stored bank entries.
+  const snap = sidecar.getBankSnapshot();
+  const firstEntry = snap.knowledge[0];
+  assert.ok(firstEntry);
+  firstEntry.quote = "MUTATED";
+
+  const result = sidecar.evaluateIntervention({
+    contextText: "verified constraint procedural fix",
+    scoreOverrides: new Map<string, number>([
+      ["dup-a", 0.95],
+      ["dup-b", 0.9],
+      ["distinct-c", 0.85],
+    ]),
+  });
+  assert.equal(result.intervened, true);
+  assert.equal(result.items.length, 2);
+  assert.equal(result.items[0]?.entryId, "dup-a");
+  assert.equal(result.items[0]?.quote, "Same verified constraint.");
+  assert.equal(result.items[1]?.entryId, "distinct-c");
+  assert.equal(result.suppressionBreakdown.duplicate_repeat, 1);
 });

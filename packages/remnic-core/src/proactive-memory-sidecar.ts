@@ -108,6 +108,22 @@ export interface ProactiveInterventionItem {
   score: number;
 }
 
+export interface SuppressionCounts {
+  no_candidates: number;
+  below_threshold: number;
+  duplicate_repeat: number;
+  outdated_suppressed: number;
+  dismissed_suppressed: number;
+  namespace_mismatch: number;
+}
+
+export interface VerdictCounts {
+  used: number;
+  already_knew: number;
+  all_clear: number;
+  outdated: number;
+}
+
 export interface ProactiveInterventionResult {
   schemaVersion: typeof PROACTIVE_SIDECAR_SCHEMA_VERSION;
   checkId: string;
@@ -117,7 +133,7 @@ export interface ProactiveInterventionResult {
   items: readonly ProactiveInterventionItem[];
   suppressionReason?: SuppressionReason;
   suppressedCount: number;
-  suppressionBreakdown: Record<SuppressionReason, number>;
+  suppressionBreakdown: SuppressionCounts;
 }
 
 export interface VerdictFeedbackMapping {
@@ -163,12 +179,12 @@ export interface SidecarSuppressionStats {
   suppressedTotal: number;
   suppressionRate: number;
   meetsSuppressionTarget: boolean;
-  byReason: Record<SuppressionReason, number>;
+  byReason: SuppressionCounts;
 }
 
 export interface ProactiveVerdictStats {
   total: number;
-  counts: Record<ProactiveThoughtVerdict, number>;
+  counts: VerdictCounts;
   usedRate: number;
   noiseRate: number;
   outdatedRate: number;
@@ -214,7 +230,7 @@ const SUPPRESSION_REASONS: readonly SuppressionReason[] = [
   "no_candidates",
 ];
 
-function emptySuppressionCounts(): Record<SuppressionReason, number> {
+function emptySuppressionCounts(): SuppressionCounts {
   return {
     no_candidates: 0,
     below_threshold: 0,
@@ -225,13 +241,33 @@ function emptySuppressionCounts(): Record<SuppressionReason, number> {
   };
 }
 
-function emptyVerdictCounts(): Record<ProactiveThoughtVerdict, number> {
+function emptyVerdictCounts(): VerdictCounts {
   return {
     used: 0,
     already_knew: 0,
     all_clear: 0,
     outdated: 0,
   };
+}
+
+function cloneBankEntry(entry: SidecarBankEntry): SidecarBankEntry {
+  const copy: SidecarBankEntry = {
+    id: entry.id,
+    kind: entry.kind,
+    namespace: entry.namespace,
+    docId: entry.docId,
+    quote: entry.quote,
+    summary: entry.summary,
+    confidence: entry.confidence,
+    updatedAt: entry.updatedAt,
+  };
+  if (entry.projectTag !== undefined) copy.projectTag = entry.projectTag;
+  if (entry.tags !== undefined) copy.tags = [...entry.tags];
+  return copy;
+}
+
+function entryDocKey(entryId: string, docId: string): string {
+  return `${entryId}\0${docId}`;
 }
 
 function isUnitInterval(value: number): boolean {
@@ -395,7 +431,7 @@ function scoreEntryRelevance(
   return Number(Math.min(1, Math.max(0, raw)).toFixed(4));
 }
 
-function dominantSuppressionReason(counts: Record<SuppressionReason, number>): SuppressionReason {
+function dominantSuppressionReason(counts: SuppressionCounts): SuppressionReason {
   let best: SuppressionReason = "no_candidates";
   let bestCount = 0;
   for (const reason of SUPPRESSION_REASONS) {
@@ -446,10 +482,10 @@ export class ProactiveMemorySidecar {
   private readonly suppressionByReason = emptySuppressionCounts();
 
   private readonly emittedSignatures = new Set<string>();
-  private readonly dismissedEntryIds = new Set<string>();
-  private readonly outdatedEntryIds = new Set<string>();
+  private readonly dismissedEntryDocs = new Set<string>();
   private readonly outdatedDocIds = new Set<string>();
   private readonly emittedThoughts = new Map<string, EmittedThoughtRef>();
+  private readonly verdictedThoughts = new Set<string>();
 
   private readonly verdictCounts = emptyVerdictCounts();
   private verdictTotal = 0;
@@ -542,8 +578,8 @@ export class ProactiveMemorySidecar {
             updatedAt: this.privateStatus.updatedAt,
           }
         : null,
-      knowledge: [...this.knowledge.values()],
-      procedural: [...this.procedural.values()],
+      knowledge: [...this.knowledge.values()].map(cloneBankEntry),
+      procedural: [...this.procedural.values()].map(cloneBankEntry),
     };
     if (this.projectTag !== undefined) snapshot.projectTag = this.projectTag;
     return snapshot;
@@ -631,6 +667,11 @@ export class ProactiveMemorySidecar {
     if (query.activeFiles && query.activeFiles.length > 0) {
       queryParts.push(query.activeFiles.join(" "));
     }
+    for (const event of this.trajectory) {
+      queryParts.push(event.summary);
+      if (event.targetFile) queryParts.push(event.targetFile);
+      if (event.errorText) queryParts.push(event.errorText);
+    }
     const queryTokens = new Set(tokenize(queryParts.join(" ")));
 
     const breakdown = emptySuppressionCounts();
@@ -653,11 +694,11 @@ export class ProactiveMemorySidecar {
           breakdown.namespace_mismatch += 1;
           continue;
         }
-        if (this.outdatedEntryIds.has(entry.id) || this.outdatedDocIds.has(entry.docId)) {
+        if (this.outdatedDocIds.has(entry.docId)) {
           breakdown.outdated_suppressed += 1;
           continue;
         }
-        if (this.dismissedEntryIds.has(entry.id)) {
+        if (this.dismissedEntryDocs.has(entryDocKey(entry.id, entry.docId))) {
           breakdown.dismissed_suppressed += 1;
           continue;
         }
@@ -684,7 +725,18 @@ export class ProactiveMemorySidecar {
       return a.entry.id.localeCompare(b.entry.id);
     });
 
-    const selected = candidates.slice(0, this.maxInterventionItems);
+    const deduped: Array<{ entry: SidecarBankEntry; score: number; signature: string }> = [];
+    const seenBatchSignatures = new Set<string>();
+    for (const candidate of candidates) {
+      if (seenBatchSignatures.has(candidate.signature)) {
+        breakdown.duplicate_repeat += 1;
+        continue;
+      }
+      seenBatchSignatures.add(candidate.signature);
+      deduped.push(candidate);
+    }
+
+    const selected = deduped.slice(0, this.maxInterventionItems);
     const suppressedCount =
       breakdown.no_candidates +
       breakdown.below_threshold +
@@ -762,6 +814,10 @@ export class ProactiveMemorySidecar {
     if (!ref) {
       throw new Error(`unknown proactive thoughtId: ${input.thoughtId}`);
     }
+    if (this.verdictedThoughts.has(input.thoughtId)) {
+      throw new Error(`proactive thoughtId already has a verdict: ${input.thoughtId}`);
+    }
+    this.verdictedThoughts.add(input.thoughtId);
 
     const mapping = mapVerdictToFeedback(input.verdict);
     const recordedAt = this.now().toISOString();
@@ -783,14 +839,17 @@ export class ProactiveMemorySidecar {
     }
 
     if (input.verdict === "already_knew" || input.verdict === "all_clear") {
-      this.dismissedEntryIds.add(ref.entryId);
+      this.dismissedEntryDocs.add(entryDocKey(ref.entryId, ref.docId));
     }
 
     let rewriteSignal: ConsolidationRewriteSignal | undefined;
     if (input.verdict === "outdated") {
-      this.outdatedEntryIds.add(ref.entryId);
       this.outdatedDocIds.add(ref.docId);
-      this.deleteEntry(ref.kind, ref.entryId);
+      const bucket = ref.kind === "knowledge" ? this.knowledge : this.procedural;
+      const current = bucket.get(ref.entryId);
+      if (current && current.docId === ref.docId) {
+        bucket.delete(ref.entryId);
+      }
       rewriteSignal = {
         entryId: ref.entryId,
         docId: ref.docId,
@@ -806,7 +865,7 @@ export class ProactiveMemorySidecar {
 
     const feedbackPayload = toMemoryFeedbackPayload(record, input.sessionKey ?? this.sessionKey);
     const output: RecordVerdictOutput = { record, feedbackPayload };
-    if (rewriteSignal !== undefined) output.rewriteSignal = rewriteSignal;
+    if (rewriteSignal !== undefined) output.rewriteSignal = { ...rewriteSignal };
     return output;
   }
 
@@ -843,6 +902,6 @@ export class ProactiveMemorySidecar {
 
   /** Consolidation rewrite signals queued by `outdated` verdicts in this session. */
   getPendingRewriteSignals(): readonly ConsolidationRewriteSignal[] {
-    return [...this.pendingRewrites];
+    return this.pendingRewrites.map((signal) => ({ ...signal }));
   }
 }
