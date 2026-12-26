@@ -1270,15 +1270,25 @@ function runOpenClawWorkspaceSync(
   return result;
 }
 
-async function refreshOpenClawWorkspaceArtifacts(
+async function isSubtreeExcludePattern(pattern: string): boolean {
+  // Subtree-shaped: ends with "/**" or "**", or a literal bare segment with
+  // no wildcard and no slash (a directory name). Everything else is
+  // file-scoped and must not hide directories.
+  return pattern.endsWith("/**") || pattern.endsWith("**") || (!pattern.includes("*") && !pattern.includes("?") && !pattern.includes("/"));
+}
+
+function refreshOpenClawWorkspaceArtifacts(
   options: { workspaceDir: string; config: NativeKnowledgeConfig },
   statePath: string,
   adapter: NativeKnowledgeOpenClawWorkspaceConfig,
   configKey: string,
   previousState: OpenClawWorkspaceSyncState | null,
 ): Promise<OpenClawWorkspaceSyncResult> {
-  const excludes = compileGlobs(adapter.excludeGlobs);
-  const listedFiles = await listMarkdownFiles(options.workspaceDir, excludes);
+  // Only patterns written as subtree excludes may prune directories
+  // during the walk (issue #4196 review): file-scoped patterns such as
+  // `notes?` or `**/*.log` match individual files, and pruning on them
+  // would tombstone indexed descendants the pattern never excluded.
+  const excludes = compileGlobs(adapter.excludeGlobs.filter(isSubtreeExcludePattern));
   if (listedFiles === null) {
     return snapshotOpenClawWorkspace(statePath, previousState?.configKey === configKey ? previousState : undefined);
   }
