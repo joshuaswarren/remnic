@@ -12,6 +12,7 @@ import {
   type HostEmbeddingProvider,
   normalizeHostEmbeddingVector,
 } from "./host-embedding-provider.js";
+import { prepareEmbeddingCosine } from "./embedding-cosine.js";
 import {
   EmbeddingIndexFileStore,
   EmbeddingIndexStorageError,
@@ -184,6 +185,8 @@ export class EmbeddingFallback {
    */
   private readonly annIndexByLoadedIndex = new WeakMap<EmbeddingIndexFile, HnswIndex>();
   private readonly annIndexDimsByLoadedIndex = new WeakMap<EmbeddingIndexFile, ReadonlySet<number>>();
+  // Updates replace vector arrays; weak keys leave evicted generations collectible.
+  private readonly indexNorms = new WeakMap<readonly number[], number>();
   /** True when the cached index came from a published generation. */
   private loadedFromDisk = false;
   private identityProbe: { stamp: string; identity: EmbeddingIndexIdentity | null } | null = null;
@@ -403,13 +406,14 @@ export class EmbeddingFallback {
         if (annScored !== null) return annScored;
       }
 
+      const scoreVector = prepareEmbeddingCosine(active.vector, this.indexNorms);
       const scored = ids
         .map((id) => {
           const entry = index.entries[id];
           return {
             id,
             path: entry.path,
-            score: cosineSimilarity(active.vector, entry.vector),
+            score: scoreVector(entry.vector),
           };
         })
         .filter((r) => {
@@ -445,7 +449,7 @@ export class EmbeddingFallback {
    * lazily on the first ANN-enabled query. Candidates come back oversampled
    * (ef = max(64, limit*8)), are restored to `entries` key order so score
    * ties resolve exactly like the exact scan, then rescored with the same
-   * cosineSimilarity + prefix filters. Returns null when the post-filter
+   * cosine scores and prefix filters. Returns null when the post-filter
    * candidate set is smaller than `limit` — an ANN miss may have dropped a
    * true top-k hit, so the caller falls back to the exact scan for that
    * query.
@@ -485,11 +489,12 @@ export class EmbeddingFallback {
     const candidates = ann.search(queryVector, Math.min(ids.length, ef), ef);
     // Restore index order so score ties resolve exactly like the exact scan.
     candidates.sort((a, b) => a.order - b.order);
+    const scoreVector = prepareEmbeddingCosine(queryVector, this.indexNorms);
     const scored: Array<{ id: string; path: string; score: number }> = [];
     for (const c of candidates) {
       const entry = index.entries[c.id];
       if (entry === undefined) continue;
-      const score = cosineSimilarity(queryVector, entry.vector);
+      const score = scoreVector(entry.vector);
       if (!Number.isFinite(score)) continue;
       const normalized = normalizeEntryPath(entry.path);
       if (includePrefix !== undefined && !normalized.startsWith(includePrefix)) continue;
@@ -1156,22 +1161,4 @@ function hasVectorNorm(v: readonly number[]): boolean {
     if (x !== 0) return true;
   }
   return false;
-}
-
-function cosineSimilarity(a: number[], b: number[]): number {
-  const n = Math.min(a.length, b.length);
-  if (n === 0) return 0;
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < n; i++) {
-    const av = a[i] ?? 0;
-    const bv = b[i] ?? 0;
-    dot += av * bv;
-    normA += av * av;
-    normB += bv * bv;
-  }
-  const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  if (denom === 0) return 0;
-  return dot / denom;
 }

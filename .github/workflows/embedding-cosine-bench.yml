@@ -1,0 +1,33 @@
+name: Embedding cosine benchmark
+
+on:
+  pull_request:
+    paths:
+      - packages/remnic-core/src/embedding-cosine.ts
+      - packages/remnic-core/src/embedding-fallback.ts
+      - scripts/bench/embedding-cosine.mjs
+      - .github/workflows/embedding-cosine-bench.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+      - name: Measure exact cosine scans with and without norm reuse
+        run: |
+          set -o pipefail
+          {
+            echo 'Median milliseconds per scan; excludes provider, storage and sorting.'
+            echo
+            echo '| Vectors | Dimensions | Original (ms) | Cold cache (ms) | Warm cache (ms) | Warm speedup |'
+            echo '| ---: | ---: | ---: | ---: | ---: | ---: |'
+            node --experimental-strip-types scripts/bench/embedding-cosine.mjs
+          } | tee -a "$GITHUB_STEP_SUMMARY"
