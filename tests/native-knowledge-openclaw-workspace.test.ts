@@ -460,3 +460,109 @@ test("default excludes match nested dependency trees at any depth (issue #4193)"
   });
   assert.deepEqual(chunks.map((chunk) => chunk.sourcePath), ["docs/real.md"]);
 });
+async function writeDoc(workspaceDir: string, name: string, frontmatter: string[]): Promise<void> {
+  await mkdir(path.join(workspaceDir, "docs"), { recursive: true });
+  await writeFile(
+    path.join(workspaceDir, "docs", name),
+    ["---", ...frontmatter, "---", "", "Rollout notes body for policy checks.", ""].join("\n"),
+    "utf-8",
+  );
+}
+
+test("warm recall re-checks frontmatter policy when a document reclassifies itself (issue #4196)", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "engram-openclaw-reclass-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspaceDir = path.join(root, "workspace");
+  const memoryDir = path.join(root, "memory");
+  const config = baseConfig();
+  config.openclawWorkspace!.refreshAfterMs = 60_000;
+  const options = { workspaceDir, memoryDir, config };
+
+  await writeDoc(workspaceDir, "note.md", ["title: Rollout"]);
+  const warmUp = await collectNativeKnowledgeChunks({ ...options, defaultNamespace: "default" });
+  assert.ok(warmUp.some((chunk) => chunk.sourcePath === "docs/note.md"));
+
+  // Same adapter config, same configKey: only the document's own frontmatter
+  // moved. The warm snapshot must not serve the old grant.
+  await writeDoc(workspaceDir, "note.md", ["title: Rollout", "namespace: secret-team"]);
+
+  const restricted = await collectNativeKnowledgeChunks({
+    ...options,
+    recallNamespaces: ["default"],
+    defaultNamespace: "default",
+  });
+  assert.equal(
+    restricted.some((chunk) => chunk.sourcePath === "docs/note.md"),
+    false,
+    "reclassified document must be withheld on the warm recall that sees the edit",
+  );
+
+  await syncOpenClawWorkspaceArtifacts(options);
+  const admitted = await collectNativeKnowledgeChunks({
+    ...options,
+    recallNamespaces: ["default", "secret-team"],
+    defaultNamespace: "default",
+  });
+  const reclassified = admitted.find((chunk) => chunk.sourcePath === "docs/note.md");
+  assert.ok(reclassified);
+  assert.equal(reclassified.namespace, "secret-team");
+});
+
+test("warm recall withholds a document whose frontmatter revokes privacy (issue #4196)", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "engram-openclaw-privrev-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspaceDir = path.join(root, "workspace");
+  const memoryDir = path.join(root, "memory");
+  const config = baseConfig();
+  config.openclawWorkspace!.refreshAfterMs = 60_000;
+  const options = { workspaceDir, memoryDir, config };
+  const scope = { recallNamespaces: ["default", "team"], defaultNamespace: "default" };
+
+  await writeDoc(workspaceDir, "private-note.md", ["title: Private", "namespace: team"]);
+  const warmUp = await collectNativeKnowledgeChunks({ ...options, ...scope });
+  assert.ok(warmUp.some((chunk) => chunk.sourcePath === "docs/private-note.md"));
+
+  await writeDoc(workspaceDir, "private-note.md", ["title: Private", "namespace: team", "privacyClass: private"]);
+
+  const revoked = await collectNativeKnowledgeChunks({ ...options, ...scope });
+  assert.equal(
+    revoked.some((chunk) => chunk.sourcePath === "docs/private-note.md"),
+    false,
+    "private reclassification must fail closed before the refresh lands",
+  );
+
+  await syncOpenClawWorkspaceArtifacts(options);
+  const afterRefresh = await collectNativeKnowledgeChunks({ ...options, ...scope });
+  assert.equal(afterRefresh.some((chunk) => chunk.sourcePath === "docs/private-note.md"), false);
+});
+
+test("warm recall fails closed for a snapshot document that vanished (issue #4196)", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "engram-openclaw-vanish-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspaceDir = path.join(root, "workspace");
+  const memoryDir = path.join(root, "memory");
+  const config = baseConfig();
+  config.openclawWorkspace!.refreshAfterMs = 60_000;
+
+  await writeDoc(workspaceDir, "gone.md", ["title: Gone"]);
+  const warmUp = await collectNativeKnowledgeChunks({
+    workspaceDir,
+    memoryDir,
+    config,
+    defaultNamespace: "default",
+  });
+  assert.ok(warmUp.some((chunk) => chunk.sourcePath === "docs/gone.md"));
+
+  await rm(path.join(workspaceDir, "docs", "gone.md"));
+  const recalled = await collectNativeKnowledgeChunks({
+    workspaceDir,
+    memoryDir,
+    config,
+    defaultNamespace: "default",
+  });
+  assert.equal(
+    recalled.some((chunk) => chunk.sourcePath === "docs/gone.md"),
+    false,
+    "an unverifiable grant must not serve chunks",
+  );
+});

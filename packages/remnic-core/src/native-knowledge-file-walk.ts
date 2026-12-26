@@ -1,13 +1,14 @@
 import path from "node:path";
 import { readdir, stat } from "node:fs/promises";
 // Share the process-wide compiled-glob cache (#4206) with every native-knowledge caller.
-export { compileGlobs, matchesCompiledGlobs } from "./native-knowledge-globs.js";
+import { compileGlobs, matchesCompiledGlobs } from "./native-knowledge-globs.js";
+export { compileGlobs, matchesCompiledGlobs };
 
 function toPosixRelative(rootDir: string, filePath: string): string {
   return path.relative(rootDir, filePath).split(path.sep).join("/");
 }
 
-export async function listMarkdownFiles(rootDir: string, pruneGlobs?: RegExp[]): Promise<string[] | null> {
+export async function listMarkdownFiles(rootDir: string, pruneGlobs?: readonly RegExp[]): Promise<string[] | null> {
   const results: string[] = [];
   const prunes = pruneGlobs ?? [];
   async function walk(currentDir: string): Promise<void> {
@@ -43,7 +44,7 @@ export function resolveFileCandidates(options: {
   dailySummaryGlobs: string[];
   automationNoteGlobs: string[];
   workspaceDocGlobs: string[];
-  excludes: RegExp[];
+  excludes: readonly RegExp[];
 }): Array<{
   sourcePath: string;
   sourceKind: "bootstrap_doc" | "handoff" | "daily_summary" | "automation_note" | "workspace_doc";
