@@ -488,6 +488,12 @@ export function mapLocationToNode(
   nodeLocator: NodeLocator,
 ): string | null {
   for (const loc of locations) {
+    // definition() casts the wire reply straight to LspLocation[] — a
+    // location without a string uri or a range.start object would throw
+    // inside positionToByteOffset. Skip it like an unindexed file.
+    if (typeof loc?.uri !== "string" || loc.range?.start === null || typeof loc.range?.start !== "object") {
+      continue;
+    }
     const filePath = normalizeLocationPath(loc.uri, context.workspaceRoot);
 
     // Resolve content for this location's file.
