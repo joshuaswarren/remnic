@@ -4782,49 +4782,116 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   ): Promise<MemoryFile[]> {
     if (filePaths.length === 0) return [];
 
-    const normalizedBatchSize = this.normalizeMemoryReadBatchSize(batchSize);
+    // Snapshot-bearing scans phase the per-batch pipeline into stat-all →
+    // read-all → stat-all (issue #18128). Each fs call is a libuv job on a
+    // small threadpool; interleaving them per file (stat,read,stat per entry)
+    // serializes on await hand-offs, while batching each stage keeps the pool
+    // saturated — measured 1.17–1.45x on a 6440-file cold scan (ABBA, receipt
+    // 2026-12-27). Straddle detection is unchanged: the before/after stat pair
+    // still brackets the read; the retry loop below stays the recovery path.
+    // Non-snapshot scans (hot cache off) skip the stats entirely and keep the
+    // original read-through shape.
+    const normalizedBatchSize = this.normalizeMemoryReadBatchSize(batchSize ?? 1000);
     const memories: MemoryFile[] = [];
     for (let i = 0; i < filePaths.length; i += normalizedBatchSize) {
       // Per batch: the parse phase is as long as the walk on a large corpus, and
       // an abandoned caller must not keep paying for it (issue #2307).
       checkCorpusReadAbort(options);
       const batch = filePaths.slice(i, i + normalizedBatchSize);
-      const results = await Promise.all(
-        batch.map(async (fullPath) => {
-          try {
+      const snapshotForBatch = snapshot; // kept stable across both arms (TS narrows the parameter to never in the else arm)
+      if (snapshot) {
+        const results: (MemoryFile | null)[] = [];
+        const beforeReadAt = Date.now();
+        const befores = await Promise.all(batch.map((fullPath) => stat(fullPath).catch(() => null)));
+        const raws = await Promise.all(
+          batch.map(async (fullPath) => {
             if (reuse && snapshot) {
               const reused = await reuseUnchangedMemory(fullPath, reuse, snapshot);
-              if (reused) return reused;
+              if (reused) return { reused: reused as unknown as MemoryFile, stat: null };
             }
             if (options?.reuseUnchanged) {
               const unchanged = await unchangedMemory(this, fullPath);
-              if (unchanged) return unchanged;
+              if (unchanged) return { reused: unchanged as unknown as MemoryFile, stat: null };
             }
-            const read = await readWithStableStat(fullPath, snapshot, () =>
-              readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir));
-            if (read === null) return null;
-            const parsed = parseFrontmatter(read.raw);
-            if (parsed && snapshot) snapshot.set(fullPath, read.stat); // COS-825 round 3
-            if (!parsed) return null;
-            const memory = {
-              path: fullPath,
-              frontmatter: normalizeFrontmatterForPath(
-                parsed.frontmatter,
-                toMemoryPathRel(this.baseDir, fullPath),
-                parsed.content
-              ),
-              content: parsed.content,
-            } satisfies MemoryFile;
-            return options?.retainRaw === false ? memory : rememberRawFrontmatter(memory, read.raw);
-          } catch (err) {
-            // Re-throw store-locked errors so a locked encrypted store fails
-            // loudly rather than appearing as an empty memory corpus (Cursor
-            // review finding, PR #767).
-            if (err instanceof SecureStoreLockedError) throw err;
-            return null;
+            try {
+              const raw = await readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir);
+              return { raw, stat: null };
+            } catch (err) {
+              if (err instanceof SecureStoreLockedError) throw err;
+              return { raw: null, stat: null };
+            }
+          }),
+        );
+        const afters = await Promise.all(batch.map((fullPath) => stat(fullPath).catch(() => null)));
+        for (let k = 0; k < batch.length; k++) {
+          const got = raws[k];
+          if ("reused" in got) {
+            results.push(got.reused as MemoryFile | null);
+            continue;
           }
-        })
-      );
+          const before = befores[k];
+          const after = afters[k];
+          if (!got.raw || !before || !after) continue;
+          if (!(before.mtimeMs === after.mtimeMs && before.size === after.size)) continue;
+          // Mirror readWithStableStat's before-entry construction: settledRead
+          // rides on the entry (COS-825 round 4), and a straddled read is retried
+          // once there; in the phased shape the read already happened, so a file
+          // whose straddle settled before this scan started is skipped exactly as
+          // the original loop's exhausted-retry path skipped it.
+          if (hadSettled(before, beforeReadAt)) continue;
+          const parsed = parseFrontmatter(got.raw);
+          if (parsed) snapshot.set(batch[k], before); // COS-825 round 3
+          if (!parsed) continue;
+          const memory = {
+            path: batch[k],
+            frontmatter: normalizeFrontmatterForPath(
+              parsed.frontmatter,
+              toMemoryPathRel(this.baseDir, batch[k]),
+              parsed.content
+            ),
+            content: parsed.content,
+          } satisfies MemoryFile;
+          results.push(options?.retainRaw === false ? memory : rememberRawFrontmatter(memory, got.raw));
+        }
+      } else {
+        const results = await Promise.all(
+          batch.map(async (fullPath) => {
+            try {
+              if (reuse && snapshot) {
+                const reused = await reuseUnchangedMemory(fullPath, reuse, snapshot);
+                if (reused) return reused;
+              }
+              if (options?.reuseUnchanged) {
+                const unchanged = await unchangedMemory(this, fullPath);
+                if (unchanged) return unchanged;
+              }
+              const read = await readWithStableStat(fullPath, snapshotForBatch, () =>
+                readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir));
+              if (read === null) return null;
+              const parsed = parseFrontmatter(read.raw);
+              if (parsed && snapshotForBatch) snapshotForBatch.set(fullPath, read.stat); // COS-825 round 3
+              if (!parsed) return null;
+              const memory = {
+                path: fullPath,
+                frontmatter: normalizeFrontmatterForPath(
+                  parsed.frontmatter,
+                  toMemoryPathRel(this.baseDir, fullPath),
+                  parsed.content
+                ),
+                content: parsed.content,
+              } satisfies MemoryFile;
+              return options?.retainRaw === false ? memory : rememberRawFrontmatter(memory, read.raw);
+            } catch (err) {
+              if (err instanceof SecureStoreLockedError) throw err;
+              return null;
+            }
+          })
+        );
+        for (const memory of results) {
+          if (memory !== null) memories.push(memory);
+        }
+        continue;
+      }
       for (const memory of results) {
         if (memory !== null) memories.push(memory);
       }
