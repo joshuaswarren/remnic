@@ -3,6 +3,7 @@ import { appendFile, chmod, mkdir, mkdtemp, rename, rm, utimes, writeFile } from
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { readEdgeConfidence } from "./graph-edge-reinforcement.js";
 
 import {
   type ActivationPredecessor,
@@ -490,6 +491,73 @@ test("#1904: onMemoryWritten reloads when an equal-length atomic rewrite changed
   }
 });
 
+test("PageRank preserves Map-based score and ordering parity", () => {
+  const edge = (from: string, to: string, weight: number, confidence: number): GraphEdge => ({
+    ...makeEdge(from, to),
+    weight,
+    confidence,
+  });
+  const adjacency = new Map([
+    ["x", [
+      edge("x", "y", 0.7, 0.8),
+      edge("x", "y", 0.3, 1),
+      edge("x", "z", 0.2, 0.4),
+      edge("x", "seed", 42, 1),
+    ]],
+    ["y", [edge("x", "y", 0.7, 0.8), edge("y", "y", 0.25, 1), edge("y", "z", 1, 0.1)]],
+    ["z", [edge("z", "x", 1, 0.1)]],
+  ]);
+  const initial = new Map([["z", 0.5], ["x", 0.75], ["y", 0.25], ["isolated", 0.4]]);
+  const damping = 0.85;
+  for (const floor of [0, 0.2, 1]) {
+    for (const iterations of [0, 1, 8]) {
+      let expected = new Map(initial);
+      for (let i = 0; i < iterations; i += 1) {
+        const next = new Map([...expected].map(([node, score]) => [node, (1 - damping) * score]));
+        for (const [node, score] of expected) {
+          const flows = (adjacency.get(node) ?? []).flatMap((link) => {
+            const neighbor = link.to === node ? link.from : link.to;
+            const confidence = readEdgeConfidence(link);
+            return confidence >= floor && expected.has(neighbor)
+              ? [{ neighbor, strength: confidence * link.weight }]
+              : [];
+          });
+          const total = flows.reduce((sum, { strength }) => sum + strength, 0);
+          if (total > 0) {
+            for (const { neighbor, strength } of flows) {
+              next.set(neighbor, next.get(neighbor)! + damping * score * (strength / total));
+            }
+          } else {
+            next.set(node, next.get(node)! + damping * score);
+          }
+        }
+        expected = next;
+      }
+      const actual = new Map(initial);
+      applyPageRankRefinement(actual, adjacency, { iterations, damping, floor });
+      assert.deepEqual([...actual], [...expected], `iterations=${iterations}, floor=${floor}`);
+    }
+  }
+});
+
+test("PageRank publishes the last complete iteration when a later one expires", (t) => {
+  const actual = new Map([["a", 1], ["b", 0.5], ["c", 0.2]]);
+  const adjacency = new Map([["a", [makeEdge("a", "b")]], ["b", [makeEdge("b", "c")]]]);
+  const options = { damping: 0.85, floor: 0 };
+  const afterOne = new Map(actual);
+  applyPageRankRefinement(afterOne, adjacency, { ...options, iterations: 1 });
+  const afterTwo = new Map(actual);
+  applyPageRankRefinement(afterTwo, adjacency, { ...options, iterations: 2 });
+  assert.notDeepEqual(afterOne, afterTwo);
+
+  // After setup and one full pass, allow the next pass's first source to
+  // redistribute, then expire before it can finish.
+  let checks = 0;
+  t.mock.method(Date, "now", () => (checks += 1));
+  applyPageRankRefinement(actual, adjacency, { ...options, iterations: 8, deadlineAtMs: 11 });
+  assert.deepEqual([...actual], [...afterOne]);
+});
+
 test("PageRank stops partway through a hub's links once its deadline passes", (t) => {
   let linksRead = 0;
   const links = Array.from({ length: 5_000 }, (_, i) =>
@@ -502,11 +570,9 @@ test("PageRank stops partway through a hub's links once its deadline passes", (t
   );
   const scores = new Map([["hub", 1], ...links.map((_, i): [string, number] => [`s${i}`, 0.5])]);
   const before = new Map(scores);
-  // The first check is in time and every later one is not.
-  let checks = 0;
-  t.mock.method(Date, "now", () => (checks += 1));
+  t.mock.method(Date, "now", () => (linksRead >= 1_023 ? 2 : 1));
   applyPageRankRefinement(scores, new Map([["hub", links]]), { iterations: 1, floor: 0, damping: 0.85, deadlineAtMs: 2 });
-  assert.ok(linksRead <= 2 * 1_024, `${linksRead} endpoint reads after the deadline`);
+  assert.ok(linksRead > 0 && linksRead <= 2 * 1_024, `${linksRead} endpoint reads`);
   assert.deepEqual(scores, before);
 });
 
