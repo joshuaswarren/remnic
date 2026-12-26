@@ -61,7 +61,11 @@ export interface JsonFileStat {
  * caller comparing file identity tuples sees in-place and atomic replacements that
  * preserve mtime/size. Stats are far cheaper than reading and parsing every file.
  */
-async function listJsonFileStatsInner(dir: string, allowMissingDirectory: boolean): Promise<JsonFileStat[]> {
+async function listJsonFileStatsInner(
+  dir: string,
+  allowMissingDirectory: boolean,
+  onStatFailure?: (filePath: string) => void,
+): Promise<JsonFileStat[]> {
   let entries: Dirent[];
   try {
     entries = await readdir(dir, { withFileTypes: true });
@@ -77,7 +81,7 @@ async function listJsonFileStatsInner(dir: string, allowMissingDirectory: boolea
     if (isMacOsReplicationJunkBasename(entry.name)) continue;
     const fullPath = prefix + entry.name;
     if (entry.isDirectory()) {
-      out.push(...(await listJsonFileStatsInner(fullPath, false)));
+      out.push(...(await listJsonFileStatsInner(fullPath, false, onStatFailure)));
     } else if (entry.isFile() && entry.name.endsWith(".json")) {
       filePaths.push(fullPath);
     }
@@ -98,7 +102,10 @@ async function listJsonFileStatsInner(dir: string, allowMissingDirectory: boolea
           }
         : null;
     } catch {
-      // A file unlinked mid-walk simply does not take part in this snapshot.
+      // A file unlinked mid-walk simply does not take part in this snapshot;
+      // a stat failure on a listed file is reported so callers can keep their
+      // per-file diagnostics instead of silently dropping the record.
+      onStatFailure?.(filePath);
       return null;
     }
   });
@@ -108,9 +115,13 @@ async function listJsonFileStatsInner(dir: string, allowMissingDirectory: boolea
 
 export async function listJsonFileStats(
   dir: string,
-  options: { allowMissingDirectory?: boolean } = {}
+  options: {
+    allowMissingDirectory?: boolean;
+    /** Called once per listed file whose stat fails (e.g. access denied). */
+    onStatFailure?: (filePath: string) => void;
+  } = {}
 ): Promise<JsonFileStat[]> {
-  const stats = await listJsonFileStatsInner(dir, options.allowMissingDirectory === true);
+  const stats = await listJsonFileStatsInner(dir, options.allowMissingDirectory === true, options.onStatFailure);
   return stats.sort((a, b) => (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : 0));
 }
 
