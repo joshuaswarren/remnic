@@ -8,6 +8,11 @@ import {
 } from "./lcm-fallback-read.js";
 import { unifiedDedupeAndRank } from "./recall-pipeline-stages.js";
 import {
+  metNamePattern,
+  referenceLabelPattern,
+  TRAJECTORY_LABEL_PATTERNS,
+} from "./explicit-cue-patterns.js";
+import {
   lcmArchiveRowId,
   lcmEvidenceIdentity,
 } from "./lcm/evidence-identity.js";
@@ -1047,31 +1052,6 @@ function hasNamedTrajectoryActionCue(normalizedQuery: string): boolean {
   ).test(normalizedQuery);
 }
 
-// The pattern depends on the reference number, so it can't be a literal —
-// but reference numbers repeat across a scan, so a small bounded cache
-// keeps the per-message compile count near zero.
-const REFERENCE_LABEL_PATTERN_CACHE = new Map<string, RegExp>();
-const REFERENCE_LABEL_PATTERN_CACHE_MAX = 512;
-
-function referenceLabelPattern(
-  label: "Action" | "Observation",
-  referenceNumber: number,
-): RegExp {
-  const key = `${label}:${referenceNumber}`;
-  const cached = REFERENCE_LABEL_PATTERN_CACHE.get(key);
-  if (cached) return cached;
-  const escapedNumber = String(referenceNumber).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(
-    `^\\s*\\[\\s*${label}\\s+${escapedNumber}\\s*\\]\\s*(?::\\s*)?`,
-    "i",
-  );
-  if (REFERENCE_LABEL_PATTERN_CACHE.size >= REFERENCE_LABEL_PATTERN_CACHE_MAX) {
-    REFERENCE_LABEL_PATTERN_CACHE.clear();
-  }
-  REFERENCE_LABEL_PATTERN_CACHE.set(key, pattern);
-  return pattern;
-}
-
 function contentHasReferenceLabel(
   content: string,
   labelKind: "action" | "observation",
@@ -1343,13 +1323,6 @@ function parseLabeledTrajectory(
 
   return [...byStep.values()].sort((left, right) => left.step - right.step);
 }
-
-// Hoisted out of parseLabeledTrajectory's per-message loop — compiling the
-// same two patterns per transcript line was the dominant cost of the scan.
-const TRAJECTORY_LABEL_PATTERNS = {
-  Action: /^\s*\[\s*Action\s+(\d+)\s*\]\s*(?::\s*)?([\s\S]*)$/i,
-  Observation: /^\s*\[\s*Observation\s+(\d+)\s*\]\s*(?::\s*)?([\s\S]*)$/i,
-} as const;
 
 function parseTrajectoryLabel(
   content: string,
@@ -4937,22 +4910,6 @@ function scoreMeetingFactResult(
   return score;
 }
 
-// Same shape as referenceLabelPattern: one pattern per extracted name,
-// reused across every result checked on the scan.
-const MET_NAME_PATTERN_CACHE = new Map<string, RegExp>();
-const MET_NAME_PATTERN_CACHE_MAX = 512;
-
-function metNamePattern(name: string): RegExp {
-  const cached = MET_NAME_PATTERN_CACHE.get(name);
-  if (cached) return cached;
-  const pattern = new RegExp(`\\b(?:i\\s+)?met\\s+${escapeRegExp(name)}\\b`);
-  if (MET_NAME_PATTERN_CACHE.size >= MET_NAME_PATTERN_CACHE_MAX) {
-    MET_NAME_PATTERN_CACHE.clear();
-  }
-  MET_NAME_PATTERN_CACHE.set(name, pattern);
-  return pattern;
-}
-
 function isNamedMeetingFactEvidence(content: string, query: string): boolean {
   const normalizedContent = content.toLowerCase();
   return extractMeetingFactNames(query).some((name) =>
@@ -4967,10 +4924,6 @@ function extractMeetingFactNames(query: string): string[] {
     if (name) names.add(name);
   }
   return [...names].sort((left, right) => left.localeCompare(right));
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export function collectQuestionSlotCues(query: string): string[] {
