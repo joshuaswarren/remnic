@@ -2,7 +2,8 @@ import path from "node:path";
 import { raceAbort, throwIfAborted } from "../abort-error.js";
 import { type CapabilitySet, resolveIndexingCapabilities, resolveQmdCapabilities } from "../capabilities.js";
 import { log } from "../logger.js";
-import { isProjectedMemoryPathValid, openProjectionReadonly } from "../memory-projection-store.js";
+import { openProjectionReadonly } from "../memory-projection-store.js";
+import { createProjectedPathResolver } from "../projected-memory-path.js";
 import { buildQmdRecallCacheKey, getCachedQmdRecall, setCachedQmdRecall } from "../qmd-recall-cache.js";
 import { emitRecallTiming } from "../recall-attempt-timing.js";
 import {
@@ -107,7 +108,7 @@ async function projectedPaths(dir: string, query: RecallSearchQuery, signal: Abo
 }
 
 /** Null when another connection has the projection locked. Every other failure is an empty result. */
-function searchProjection(dir: string, query: RecallSearchQuery): string[] | null {
+export function searchProjection(dir: string, query: RecallSearchQuery): string[] | null {
   const db = openProjectionReadonly(dir);
   if (!db) return [];
   try {
@@ -132,8 +133,10 @@ function searchProjection(dir: string, query: RecallSearchQuery): string[] | nul
       if (!matches.length && groups.length > 1) matches = search.all(groups.join(" OR "), MAX_LOCAL_CANDIDATES);
       rows.push(...matches);
     }
+    if (rows.length === 0) return [];
+    const resolvePath = createProjectedPathResolver(dir);
     return [...new Set(rows.map(row => row.path_rel))].slice(0, MAX_LOCAL_CANDIDATES)
-      .filter(relative => isProjectedMemoryPathValid(dir, relative))
+      .filter(relative => resolvePath(relative) !== null)
       .map(relative => path.resolve(dir, relative));
   } catch (error) {
     // SQLITE_BUSY, or SQLITE_BUSY_RECOVERY while another connection sets up the WAL.
