@@ -799,6 +799,7 @@
     "nativeKnowledge.openclawWorkspace.enabled",
     "nativeKnowledge.openclawWorkspace.excludeGlobs",
     "nativeKnowledge.openclawWorkspace.handoffGlobs",
+    "nativeKnowledge.openclawWorkspace.refreshAfterMs",
     "nativeKnowledge.openclawWorkspace.sharedSafeGlobs",
     "nativeKnowledge.openclawWorkspace.workspaceDocGlobs",
     "nativeKnowledge.stateDir",

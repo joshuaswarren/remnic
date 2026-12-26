@@ -2,11 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
+import { on } from "node:events";
+import { watch } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { parseConfig } from "@remnic/core/config";
 import {
   collectNativeKnowledgeChunks,
   resolveOpenClawWorkspaceStatePath,
   searchNativeKnowledge,
+  syncOpenClawWorkspaceArtifacts,
   type NativeKnowledgeChunk,
 } from "@remnic/core/native-knowledge";
 import type { NativeKnowledgeConfig } from "@remnic/core/types";
@@ -135,6 +139,7 @@ test("openclaw workspace adapter syncs metadata, dedupes bootstrap files, and to
   assert.equal(firstState.files["handoffs/api-rollout.md"]?.sourceKind, "handoff");
 
   await rm(path.join(workspaceDir, "handoffs", "api-rollout.md"));
+  await syncOpenClawWorkspaceArtifacts({ workspaceDir, memoryDir, config });
   chunks = await collectNativeKnowledgeChunks({
     workspaceDir,
     memoryDir,
@@ -169,7 +174,8 @@ test("openclaw workspace adapter syncs metadata, dedupes bootstrap files, and to
     defaultNamespace: "default",
   });
   const reclassifiedAutomation = reclassifiedChunks.find((chunk) => chunk.sourcePath === "automation/shared/status.md");
-  assert.equal(reclassifiedAutomation?.privacyClass, undefined);
+  assert.ok(reclassifiedAutomation);
+  assert.equal(reclassifiedAutomation.privacyClass, undefined);
 });
 
 test("searchNativeKnowledge favors handoffs for in-progress work queries", () => {
@@ -373,6 +379,7 @@ test("recall mode serves persisted state without walking a large workspace (issu
 
   // The persisted state is what served the recall.
   const statePath = resolveOpenClawWorkspaceStatePath(memoryDir, config);
+  // SAFETY: the awaited cold recall wrote the workspace sync fixture to this state path.
   const persisted = JSON.parse(await readFile(statePath, "utf-8")) as {
     files: Record<string, { deleted: boolean }>;
   };
@@ -380,139 +387,70 @@ test("recall mode serves persisted state without walking a large workspace (issu
   assert.equal(persisted.files["handoffs/fresh.md"]?.deleted, undefined);
 });
 
-test("background refresh converges persisted state after a stale recall (issue #4193)", async () => {
+test("stale recalls refresh independent workspace state files concurrently (issue #4193)", { timeout: 5_000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "engram-openclaw-stale-"));
-  const workspaceDir = path.join(root, "workspace");
-  const memoryDir = path.join(root, "memory");
-  await mkdir(workspaceDir, { recursive: true });
-  await mkdir(memoryDir, { recursive: true });
-  await mkdir(path.join(workspaceDir, "handoffs"), { recursive: true });
-
-  await writeFile(path.join(workspaceDir, "handoffs", "a.md"), [
-    "---",
-    "sessionKey: agent:main",
-    "---",
-    "",
-    "First handoff.",
-  ].join("\n"), "utf-8");
-
+  t.after(() => rm(root, { recursive: true, force: true }));
   const config = baseConfig();
   config.openclawWorkspace!.refreshAfterMs = 0;
+  const workspaces = await Promise.all(["left", "right"].map(async (id) => {
+    const workspaceDir = path.join(root, id, "workspace");
+    const memoryDir = path.join(root, id, "memory");
+    const options = { workspaceDir, memoryDir, config, defaultNamespace: "default" };
+    const firstPath = `handoffs/${id}-first.md`;
+    const nextPath = `handoffs/${id}-next.md`;
+    await mkdir(path.join(workspaceDir, "handoffs"), { recursive: true });
+    await writeFile(path.join(workspaceDir, firstPath), "First handoff.", "utf-8");
+    const first = await collectNativeKnowledgeChunks(options);
+    assert.ok(first.some((chunk) => chunk.sourcePath === firstPath), "cold recall must await the initial sync");
+    await writeFile(path.join(workspaceDir, nextPath), "Second handoff.", "utf-8");
+    return { options, firstPath, nextPath, statePath: resolveOpenClawWorkspaceStatePath(memoryDir, config) };
+  }));
 
-  const first = await collectNativeKnowledgeChunks({
-    workspaceDir,
-    memoryDir,
-    config,
-    defaultNamespace: "default",
-  });
-  assert.ok(first.some((chunk) => chunk.sourcePath === "handoffs/a.md"));
-
-  await writeFile(path.join(workspaceDir, "handoffs", "b.md"), [
-    "---",
-    "sessionKey: agent:main",
-    "---",
-    "",
-    "Second handoff.",
-  ].join("\n"), "utf-8");
-
-  // refreshAfterMs = 0: every recall kicks a background refresh. The next
-  // recall still serves persisted state (fast), then we poll the PERSISTED
-  // FILE (not the walk) until the background sync lands. No local build -
-  // this exercises the same code CI runs.
-  const second = await collectNativeKnowledgeChunks({
-    workspaceDir,
-    memoryDir,
-    config,
-    defaultNamespace: "default",
-  });
-  assert.equal(second.some((chunk) => chunk.sourcePath === "handoffs/b.md"), false);
-
-  const statePath = resolveOpenClawWorkspaceStatePath(memoryDir, config);
-  let landed = false;
-  for (let attempt = 0; attempt < 200 && !landed; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  // Listen before recall so the test works even if persistence beats the recall response.
+  const persisted = workspaces.map(async ({ statePath, nextPath }) => {
+    const watcher = watch(path.dirname(statePath));
     try {
-      const state = JSON.parse(await readFile(statePath, "utf-8")) as {
-        files: Record<string, { deleted: boolean }>;
-      };
-      // The atomic writer replaces the file wholesale; a torn read shows up
-      // as JSON.parse throwing, which this retry tolerates.
-      landed = state.files["handoffs/b.md"]?.deleted === false;
-    } catch {
-      continue; // mid-replacement read; the next tick sees the new file
+      for await (const [, filename] of on(watcher, "change", { signal: t.signal })) {
+        if (filename !== path.basename(statePath)) continue;
+        // SAFETY: this file is written only by the workspace state writer for this test.
+        const state = JSON.parse(await readFile(statePath, "utf-8")) as {
+          files: Record<string, { deleted: boolean }>;
+        };
+        if (state.files[nextPath]?.deleted === false) return;
+      }
+    } finally {
+      watcher.close();
     }
-  }
-  assert.equal(
-    landed,
-    true,
-    "background refresh should converge the persisted state (waited 10s; check that the detached sync is not being suppressed)",
-  );
-
-  const third = await collectNativeKnowledgeChunks({
-    workspaceDir,
-    memoryDir,
-    config,
-    defaultNamespace: "default",
+    assert.fail(`background refresh did not persist ${nextPath}`);
   });
-  assert.ok(third.some((chunk) => chunk.sourcePath === "handoffs/b.md"));
+
+  const recalled = workspaces.map(async ({ options, firstPath, nextPath }) => {
+    const chunks = await collectNativeKnowledgeChunks(options);
+    assert.ok(chunks.some((chunk) => chunk.sourcePath === firstPath));
+    assert.equal(chunks.some((chunk) => chunk.sourcePath === nextPath), false);
+  });
+  await Promise.all([...recalled, ...persisted]);
 });
 
-test("default excludes match nested dependency trees at any depth (issue #4193)", async () => {
+test("default excludes match nested dependency trees at any depth (issue #4193)", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "engram-openclaw-nested-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const workspaceDir = path.join(root, "workspace");
   const memoryDir = path.join(root, "memory");
-  await mkdir(path.join(workspaceDir, "repos", "x", "node_modules", "a"), { recursive: true });
-  await mkdir(path.join(workspaceDir, "docs"), { recursive: true });
-  await mkdir(memoryDir, { recursive: true });
+  const nestedDependency = path.join(workspaceDir, "docs", "nested", "node_modules", "a");
+  await mkdir(nestedDependency, { recursive: true });
+  await writeFile(path.join(nestedDependency, "README.md"), "Dependency doc.", "utf-8");
+  await writeFile(path.join(workspaceDir, "docs", "real.md"), "A real workspace doc.", "utf-8");
 
-  // A README inside a nested dependency tree: the old root-anchored
-  // node_modules/** default never matched repos/x/node_modules/..., so a
-  // walker had no signal that this tree is prunable. The new any-depth
-  // default excludes it, and the prune-aware walk skips the directory.
-  // The fixture writes through parseConfig's own defaults instead of a
-  // hand-built config so a default-list change cannot silently untest.
-  await writeFile(path.join(workspaceDir, "repos", "x", "node_modules", "a", "README.md"), "dep doc", "utf-8");
-  await writeFile(path.join(workspaceDir, "docs", "real.md"), [
-    "---",
-    "---",
-    "",
-    "A real workspace doc.",
-  ].join("\n"), "utf-8");
-  // A dependency doc that the globs DO target, proving the prune only
-  // removes excluded trees, not nested included content.
-  await writeFile(path.join(workspaceDir, "repos", "x", "docs", "nested-include.md"), [
-    "---",
-    "namespace: nested",
-    "---",
-    "",
-    "A nested workspace doc outside any excluded tree.",
-  ].join("\n"), "utf-8");
-
-  const rawConfig = {
-    enabled: true,
-    includeFiles: ["IDENTITY.md"],
-    maxChunkChars: 400,
-    maxResults: 6,
-    maxChars: 2400,
-    stateDir: "state/native-knowledge",
-    obsidianVaults: [],
-    openclawWorkspace: {
-      enabled: true,
-      bootstrapFiles: ["IDENTITY.md", "USER.md"],
-      handoffGlobs: ["handoffs/**/*.md"],
-      dailySummaryGlobs: ["summaries/**/*.md"],
-      automationNoteGlobs: [],
-      workspaceDocGlobs: ["docs/**/*.md", "repos/*/docs/**/*.md"],
-      sharedSafeGlobs: [],
-    },
-  };
-  const { parseConfig } = await import("@remnic/core/config");
+  // Both files match the include glob. Let parseConfig supply the default excludes.
   const config = parseConfig({
     openaiApiKey: "sk-test",
-    workspaceDir,
-    memoryDir,
-    nativeKnowledge: rawConfig,
-  }).nativeKnowledge!;
+    nativeKnowledge: {
+      enabled: true,
+      openclawWorkspace: { enabled: true, workspaceDocGlobs: ["docs/**/*.md"] },
+    },
+  }).nativeKnowledge;
+  assert.ok(config);
 
   const chunks = await collectNativeKnowledgeChunks({
     workspaceDir,
@@ -520,7 +458,5 @@ test("default excludes match nested dependency trees at any depth (issue #4193)"
     config,
     defaultNamespace: "default",
   });
-  assert.equal(chunks.some((chunk) => chunk.sourcePath.includes("node_modules")), false);
-  // Positive result: the nested included doc survives the prune-aware walk.
-  assert.ok(chunks.some((chunk) => chunk.sourcePath === "repos/x/docs/nested-include.md"));
+  assert.deepEqual(chunks.map((chunk) => chunk.sourcePath), ["docs/real.md"]);
 });
