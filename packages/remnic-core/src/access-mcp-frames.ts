@@ -63,7 +63,11 @@ export class McpFrameReader {
   private nextHeader(): McpFrame | null {
     // Blank lines before a header block carry no message; drop them so they
     // cannot end up inside the first header line.
-    this.buffer = this.release(this.buffer.subarray(this.buffer.findIndex((byte) => byte > 0x20)));
+    // isHeaderFrame() only calls this when a byte > 0x20 exists, so
+    // findIndex cannot return -1 here; keep the empty-buffer release explicit
+    // anyway rather than relying on subarray(-1)'s keep-last-byte semantics.
+    const first = this.buffer.findIndex((byte) => byte > 0x20);
+    this.buffer = this.release(first < 0 ? Buffer.alloc(0) : this.buffer.subarray(first));
     const headerEnd = this.buffer.indexOf("\r\n\r\n");
     if (headerEnd < 0) {
       if (this.buffer.length <= MCP_STDIO_MAX_FRAME_BYTES) return this.wait();
