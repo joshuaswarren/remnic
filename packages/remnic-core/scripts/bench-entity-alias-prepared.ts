@@ -185,6 +185,8 @@ function buildTurns(turns: number): TranscriptEntry[] {
       role: i % 2 === 0 ? "user" : "assistant",
       content: lines[i % lines.length],
       timestamp: `2026-01-0${(i % 9) + 1}T00:00:00Z`,
+      sessionKey: "bench",
+      turnId: `turn-${i}`,
     });
   }
   return out;
