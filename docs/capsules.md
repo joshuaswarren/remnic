@@ -296,6 +296,44 @@ The `--encrypt` flag produces a single encrypted `.backup.json.gz.enc` file
 instead of a plaintext timestamped directory. The secure-store must be
 unlocked before running the backup.
 
+Every file in the archive keeps its exact bytes and has a checksum. SQLite
+databases are captured as a consistent snapshot, also while they are in use, so
+their `-wal`, `-shm` and `-journal` files are left out. A file that cannot be
+backed up makes the backup fail with the name of that file.
+
+The archive leaves out `.secure-store/`, `.capsules/`, `.git/` and
+`node_modules/`, and also the transcripts unless you pass
+`--include-transcripts`. Symbolic links are skipped without a message, so back
+up the files and directories they point to separately.
+
+### Restore (`openclaw engram backup-restore`)
+
+```bash
+openclaw engram backup-restore \
+  --from /path/to/backups/<timestamp>.backup.json.gz.enc \
+  --target-dir /path/to/restored
+```
+
+- `--target-dir` must be empty or not exist yet (on Windows, it must not exist
+  yet), so a restore never writes over a live memory directory. All checksums
+  are checked first, and the directory appears only when the restore is
+  complete.
+- The key comes from the unlocked secure-store, or from `--passphrase` when you
+  restore on another machine. `--namespace` selects whose secure-store to use.
+- Keep the archive's original file name. The name is part of what the encryption
+  authenticates, so a renamed archive does not open.
+- A backup leaves out `.secure-store/`. If the memory files themselves are
+  encrypted at rest, they come back encrypted: keep a copy of
+  `.secure-store/header.json` and put it in the restored directory.
+- Encrypted backups from earlier versions damaged every file that was not UTF-8
+  text. They restore too. If the command finds files that are possibly damaged,
+  it lists them and exits with code 1. Make a new backup after you upgrade.
+- A restore stops, and writes nothing, when the archive has a file name that it
+  cannot create safely. An archive from an earlier version can hold such a name,
+  for example one with a backslash. An archive with two names that differ only in
+  case does not restore on a file system that ignores case. Test a restore on the
+  system where you would need it.
+
 ---
 
 ## Encrypted archive format

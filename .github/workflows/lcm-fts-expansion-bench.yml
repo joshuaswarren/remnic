@@ -1,0 +1,32 @@
+name: LCM FTS expansion benchmark
+
+on:
+  pull_request:
+    paths:
+      - packages/remnic-core/src/lcm/fts-bm25-two-pass.ts
+      - scripts/bench/lcm-fts-expansion.mjs
+      - .github/workflows/lcm-fts-expansion-bench.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+      - name: Measure bounded expansion against the full-sort reference
+        run: |
+          set -o pipefail
+          {
+            echo 'Median milliseconds per expansion (tokenization through term selection; no SQLite or model time).'
+            echo
+            echo '| Fixture | Seed characters | Full sort (ms) | Bounded (ms) | Speedup |'
+            echo '| --- | ---: | ---: | ---: | ---: |'
+            node --experimental-strip-types scripts/bench/lcm-fts-expansion.mjs
+          } | tee -a "$GITHUB_STEP_SUMMARY"

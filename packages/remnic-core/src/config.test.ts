@@ -3258,3 +3258,41 @@ test("parseConfig pins the documented advanced-retrieval defaults (docs/advanced
   const optedOut = parseConfig({ feedbackEnabled: false });
   assert.equal(optedOut.feedbackEnabled, false);
 });
+
+test("parseConfig falls back for non-finite maintenance-phase numerics", () => {
+  // A JSON literal like 1e999 parses to Infinity. Without the finite check
+  // an Infinity cadence silently disables the phase forever, a zero-clamped
+  // one runs every tick, and a threshold clamped to 0 consolidates the
+  // whole corpus into one cluster.
+  const rem = parseConfig({
+    dreams: { phases: { rem: { cadenceMs: Infinity, similarityThreshold: -Infinity, minIntervalMs: Infinity } } },
+  });
+  assert.equal(rem.dreamsPhases.rem.cadenceMs, 168 * 3_600_000);
+  assert.equal(rem.semanticConsolidationIntervalHours, 168);
+  assert.equal(rem.dreamsPhases.rem.similarityThreshold, 0.8);
+  assert.equal(rem.semanticConsolidationThreshold, 0.8);
+  assert.equal(rem.consolidationMinIntervalMs, 10 * 60_000);
+
+  const deep = parseConfig({
+    dreams: { phases: { deepSleep: { cadenceMs: -Infinity, versioningMaxPerPage: Infinity } } },
+  });
+  assert.equal(deep.dreamsPhases.deepSleep.cadenceMs, 24 * 3_600_000);
+  assert.equal(deep.versioningMaxPerPage, 50);
+
+  const legacy = parseConfig({
+    semanticConsolidationThreshold: Number.NaN,
+    consolidationMinIntervalMs: Infinity,
+    lifecycleArchiveDecayThreshold: -Infinity,
+    versioningMaxPerPage: Infinity,
+  });
+  assert.equal(legacy.semanticConsolidationThreshold, 0.8);
+  assert.equal(legacy.consolidationMinIntervalMs, 10 * 60_000);
+  assert.equal(legacy.lifecycleArchiveDecayThreshold, 0.85);
+  assert.equal(legacy.versioningMaxPerPage, 50);
+
+  const dreaming = parseConfig({ dreaming: { minIntervalMinutes: Infinity } });
+  assert.equal(dreaming.dreaming.minIntervalMinutes, 120);
+
+  const heartbeat = parseConfig({ heartbeat: { maxPreviousRuns: -Infinity } });
+  assert.equal(heartbeat.heartbeat.maxPreviousRuns, 5);
+});

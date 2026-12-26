@@ -5051,6 +5051,10 @@ export class RecallInternalCoordinator {
           const xrayResult = xrayResultByPath.get(`${recalledNamespace ?? ""}\0${recalledPath}`);
           const scoreDecomposition: RecallXrayScoreDecomposition = {
             final: xrayResult?.score ?? 0,
+            // Procedure-injected rows and other aligned paths have no
+            // captured score; keep availability so C_evd does not read a
+            // defaulted 0 as grounding or ranking evidence (issue #17819).
+            scoreCaptured: xrayResult !== undefined,
           };
           if (
             xrayResult?.explain?.reinforcementBoost !== undefined &&

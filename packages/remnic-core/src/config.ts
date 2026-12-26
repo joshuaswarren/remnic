@@ -41,7 +41,7 @@ import { FALLBACK_MAX_TURNS_PER_SESSION } from "./buffer-session-cap.js";
 import { readEnvVar, resolveHomeDir } from "./runtime/env.js";
 import { normalizeEntitySchemas } from "./entity-schema.js";
 import { expandTildePath } from "./utils/path.js";
-import { coerceBool, coerceBooleanLike, coerceInstallExtension, coerceNumber } from "./connectors/coerce.js";
+import { coerceBool, coerceBooleanLike, coerceInstallExtension, coerceNumber, isFiniteNumber } from "./connectors/coerce.js";
 import { parseSubjectRuntimeConfig } from "./subject-config.js";
 import { parseRecallStateViews } from "./recall-state-view.js";
 import {
@@ -871,7 +871,7 @@ export function parseConfig(
         ? rawDreaming.journalPath.trim()
         : "DREAMS.md",
     maxEntries:
-      typeof rawDreaming.maxEntries === "number"
+      isFiniteNumber(rawDreaming.maxEntries)
         ? rawDreaming.maxEntries === 0
           ? 0
           : rawDreaming.maxEntries < 0
@@ -881,11 +881,11 @@ export function parseConfig(
             : Math.min(10000, Math.floor(rawDreaming.maxEntries))
         : 500,
     injectRecentCount:
-      typeof rawDreaming.injectRecentCount === "number"
+      isFiniteNumber(rawDreaming.injectRecentCount)
         ? Math.min(20, Math.max(0, Math.floor(rawDreaming.injectRecentCount)))
         : 3,
     minIntervalMinutes:
-      typeof rawDreaming.minIntervalMinutes === "number"
+      isFiniteNumber(rawDreaming.minIntervalMinutes)
         ? Math.max(1, Math.floor(rawDreaming.minIntervalMinutes))
         : 120,
     narrativeModel:
@@ -940,37 +940,37 @@ export function parseConfig(
   // without duplicating the clamping logic.
   const legacyLifecyclePolicyEnabled = coerceBooleanLike(cfg.lifecyclePolicyEnabled) ?? true;
   const legacyLifecyclePromoteHeatThreshold =
-    typeof cfg.lifecyclePromoteHeatThreshold === "number"
+    isFiniteNumber(cfg.lifecyclePromoteHeatThreshold)
       ? Math.min(1, Math.max(0, cfg.lifecyclePromoteHeatThreshold))
       : 0.55;
   const legacyLifecycleStaleDecayThreshold =
-    typeof cfg.lifecycleStaleDecayThreshold === "number"
+    isFiniteNumber(cfg.lifecycleStaleDecayThreshold)
       ? Math.min(1, Math.max(0, cfg.lifecycleStaleDecayThreshold))
       : 0.65;
   const legacyLifecycleArchiveDecayThreshold =
-    typeof cfg.lifecycleArchiveDecayThreshold === "number"
+    isFiniteNumber(cfg.lifecycleArchiveDecayThreshold)
       ? Math.min(1, Math.max(0, cfg.lifecycleArchiveDecayThreshold))
       : 0.85;
   const legacySemanticConsolidationEnabled = cfg.semanticConsolidationEnabled === true;
   const legacySemanticConsolidationIntervalHours =
-    typeof cfg.semanticConsolidationIntervalHours === "number"
+    isFiniteNumber(cfg.semanticConsolidationIntervalHours)
       ? Math.max(1, Math.floor(cfg.semanticConsolidationIntervalHours))
       : 168;
   const legacySemanticConsolidationThreshold =
-    typeof cfg.semanticConsolidationThreshold === "number" ? cfg.semanticConsolidationThreshold : 0.8;
+    isFiniteNumber(cfg.semanticConsolidationThreshold) ? cfg.semanticConsolidationThreshold : 0.8;
   const legacySemanticConsolidationMinClusterSize =
-    typeof cfg.semanticConsolidationMinClusterSize === "number"
+    isFiniteNumber(cfg.semanticConsolidationMinClusterSize)
       ? Math.max(2, Math.floor(cfg.semanticConsolidationMinClusterSize))
       : 3;
   const legacySemanticConsolidationMaxPerRun =
-    typeof cfg.semanticConsolidationMaxPerRun === "number"
+    isFiniteNumber(cfg.semanticConsolidationMaxPerRun)
       ? Math.max(0, Math.floor(cfg.semanticConsolidationMaxPerRun))
       : 100;
   const legacyConsolidationMinIntervalMs =
-    typeof cfg.consolidationMinIntervalMs === "number" ? cfg.consolidationMinIntervalMs : 10 * 60_000;
+    isFiniteNumber(cfg.consolidationMinIntervalMs) ? cfg.consolidationMinIntervalMs : 10 * 60_000;
   const legacyVersioningEnabled = cfg.versioningEnabled === true;
   const legacyVersioningMaxPerPage =
-    typeof cfg.versioningMaxPerPage === "number"
+    isFiniteNumber(cfg.versioningMaxPerPage)
       ? Math.max(0, Math.floor(cfg.versioningMaxPerPage))
       : 50;
   const legacyDeepSleepEnabled =
@@ -984,19 +984,19 @@ export function parseConfig(
     // new key wins; fall back to resolved legacy default
     enabled: dreamsLightSleepEnabledRaw !== undefined ? dreamsLightSleepEnabledRaw : legacyLifecyclePolicyEnabled,
     cadenceMs:
-      typeof rawDreamsLightSleep.cadenceMs === "number"
+      isFiniteNumber(rawDreamsLightSleep.cadenceMs)
         ? Math.max(0, Math.floor(rawDreamsLightSleep.cadenceMs))
         : 0, // 0 = no override; orchestrator uses its own internal cadence
     promoteHeatThreshold:
-      typeof rawDreamsLightSleep.promoteHeatThreshold === "number"
+      isFiniteNumber(rawDreamsLightSleep.promoteHeatThreshold)
         ? Math.min(1, Math.max(0, rawDreamsLightSleep.promoteHeatThreshold))
         : legacyLifecyclePromoteHeatThreshold,
     staleDecayThreshold:
-      typeof rawDreamsLightSleep.staleDecayThreshold === "number"
+      isFiniteNumber(rawDreamsLightSleep.staleDecayThreshold)
         ? Math.min(1, Math.max(0, rawDreamsLightSleep.staleDecayThreshold))
         : legacyLifecycleStaleDecayThreshold,
     archiveDecayThreshold:
-      typeof rawDreamsLightSleep.archiveDecayThreshold === "number"
+      isFiniteNumber(rawDreamsLightSleep.archiveDecayThreshold)
         ? Math.min(1, Math.max(0, rawDreamsLightSleep.archiveDecayThreshold))
         : legacyLifecycleArchiveDecayThreshold,
     filterStaleEnabled:
@@ -1010,23 +1010,23 @@ export function parseConfig(
   const dreamsRem: DreamsRemConfig = {
     enabled: dreamsRemEnabledRaw !== undefined ? dreamsRemEnabledRaw : legacySemanticConsolidationEnabled,
     cadenceMs:
-      typeof rawDreamsRem.cadenceMs === "number"
+      isFiniteNumber(rawDreamsRem.cadenceMs)
         ? Math.max(0, Math.floor(rawDreamsRem.cadenceMs))
         : legacySemanticConsolidationIntervalHours * 3_600_000,
     similarityThreshold:
-      typeof rawDreamsRem.similarityThreshold === "number"
+      isFiniteNumber(rawDreamsRem.similarityThreshold)
         ? Math.min(1, Math.max(0, rawDreamsRem.similarityThreshold))
         : legacySemanticConsolidationThreshold,
     minClusterSize:
-      typeof rawDreamsRem.minClusterSize === "number"
+      isFiniteNumber(rawDreamsRem.minClusterSize)
         ? Math.max(2, Math.floor(rawDreamsRem.minClusterSize))
         : legacySemanticConsolidationMinClusterSize,
     maxPerRun:
-      typeof rawDreamsRem.maxPerRun === "number"
+      isFiniteNumber(rawDreamsRem.maxPerRun)
         ? Math.max(0, Math.floor(rawDreamsRem.maxPerRun))
         : legacySemanticConsolidationMaxPerRun,
     minIntervalMs:
-      typeof rawDreamsRem.minIntervalMs === "number"
+      isFiniteNumber(rawDreamsRem.minIntervalMs)
         ? Math.max(0, Math.floor(rawDreamsRem.minIntervalMs))
         : legacyConsolidationMinIntervalMs,
   };
@@ -1040,7 +1040,7 @@ export function parseConfig(
         : legacyDeepSleepEnabled,
     enabledExplicitlySet: dreamsDeepSleepEnabledRaw !== undefined,
     cadenceMs:
-      typeof rawDreamsDeepSleep.cadenceMs === "number"
+      isFiniteNumber(rawDreamsDeepSleep.cadenceMs)
         ? Math.max(0, Math.floor(rawDreamsDeepSleep.cadenceMs))
         : 24 * 3_600_000, // default: 24 h (mirrors nightly governance cron)
     versioningEnabled:
@@ -1048,7 +1048,7 @@ export function parseConfig(
         ? coerceBooleanLike(rawDreamsDeepSleep.versioningEnabled) === true
         : legacyVersioningEnabled,
     versioningMaxPerPage:
-      typeof rawDreamsDeepSleep.versioningMaxPerPage === "number"
+      isFiniteNumber(rawDreamsDeepSleep.versioningMaxPerPage)
         ? Math.max(0, Math.floor(rawDreamsDeepSleep.versioningMaxPerPage))
         : legacyVersioningMaxPerPage,
   };
@@ -1071,7 +1071,7 @@ export function parseConfig(
         ? rawHeartbeat.journalPath.trim()
         : "HEARTBEAT.md",
     maxPreviousRuns:
-      typeof rawHeartbeat.maxPreviousRuns === "number"
+      isFiniteNumber(rawHeartbeat.maxPreviousRuns)
         ? Math.min(20, Math.max(0, Math.floor(rawHeartbeat.maxPreviousRuns)))
         : 5,
     watchFile: rawHeartbeat.watchFile !== false,
@@ -2671,7 +2671,7 @@ export function parseConfig(
         ? cfg.profilingStorageDir
         : path.join(memoryDir, "profiling"),
     profilingMaxTraces:
-      typeof cfg.profilingMaxTraces === "number" && Number.isFinite(cfg.profilingMaxTraces)
+      isFiniteNumber(cfg.profilingMaxTraces)
         ? Math.max(0, cfg.profilingMaxTraces)
         : 100,
     // Extraction stability guards (P0/P1)
@@ -2722,7 +2722,7 @@ export function parseConfig(
     extractionJudgeModel:
       typeof cfg.extractionJudgeModel === "string" ? cfg.extractionJudgeModel : "",
     extractionJudgeBatchSize:
-      typeof cfg.extractionJudgeBatchSize === "number" && Number.isFinite(cfg.extractionJudgeBatchSize)
+      isFiniteNumber(cfg.extractionJudgeBatchSize)
         ? Math.max(1, Math.round(cfg.extractionJudgeBatchSize))
         : 20,
     // Judge LLM timeout (issue #376 follow-up, Studio 2026-10-29; tightened in
@@ -2841,7 +2841,7 @@ export function parseConfig(
     extractionRetryScheduleMs:
       Array.isArray(cfg.extractionRetryScheduleMs) &&
       cfg.extractionRetryScheduleMs.length > 0 &&
-      cfg.extractionRetryScheduleMs.every((n) => typeof n === "number" && Number.isFinite(n) && n > 0)
+      cfg.extractionRetryScheduleMs.every((n) => isFiniteNumber(n) && n > 0)
         ? (cfg.extractionRetryScheduleMs as number[])
         : [60_000, 300_000, 1_800_000, 7_200_000],
     extractionRetryMaxBackoffMs:
@@ -3112,11 +3112,11 @@ export function parseConfig(
     recallPipeline: recallPipelineConfig.pipeline,
     recallMmrEnabled: cfg.recallMmrEnabled !== false,
     recallMmrLambda:
-      typeof cfg.recallMmrLambda === "number" && Number.isFinite(cfg.recallMmrLambda)
+      isFiniteNumber(cfg.recallMmrLambda)
         ? Math.min(1, Math.max(0, cfg.recallMmrLambda))
         : 0.7,
     recallMmrTopN:
-      typeof cfg.recallMmrTopN === "number" && Number.isFinite(cfg.recallMmrTopN)
+      isFiniteNumber(cfg.recallMmrTopN)
         ? Math.max(0, Math.floor(cfg.recallMmrTopN))
         : 40,
     // Issue #564 PR 3: off by default; enable explicitly after bench validation.
@@ -3146,7 +3146,7 @@ export function parseConfig(
     entityAliasesEnabled: cfg.entityAliasesEnabled !== false,
     entitySummaryEnabled: cfg.entitySummaryEnabled !== false,
     entitySynthesisMaxTokens:
-      typeof cfg.entitySynthesisMaxTokens === "number" && Number.isFinite(cfg.entitySynthesisMaxTokens)
+      isFiniteNumber(cfg.entitySynthesisMaxTokens)
         ? (() => {
             const tokens = Math.max(0, Math.floor(cfg.entitySynthesisMaxTokens));
             return tokens === 0 ? 0 : Math.max(10, tokens);
@@ -3518,19 +3518,19 @@ export function parseConfig(
     // Boolean coerced via shared helper (gotcha #36: string "false" is truthy).
     graphEdgeDecayEnabled: coerceBooleanLike(cfg.graphEdgeDecayEnabled) ?? false,
     graphEdgeDecayCadenceMs:
-      typeof cfg.graphEdgeDecayCadenceMs === "number" && Number.isFinite(cfg.graphEdgeDecayCadenceMs)
+      isFiniteNumber(cfg.graphEdgeDecayCadenceMs)
         ? Math.max(60_000, Math.floor(cfg.graphEdgeDecayCadenceMs))
         : 7 * 24 * 60 * 60 * 1000,
     graphEdgeDecayWindowMs:
-      typeof cfg.graphEdgeDecayWindowMs === "number" && Number.isFinite(cfg.graphEdgeDecayWindowMs)
+      isFiniteNumber(cfg.graphEdgeDecayWindowMs)
         ? Math.max(60_000, Math.floor(cfg.graphEdgeDecayWindowMs))
         : 90 * 24 * 60 * 60 * 1000,
     graphEdgeDecayPerWindow:
-      typeof cfg.graphEdgeDecayPerWindow === "number" && Number.isFinite(cfg.graphEdgeDecayPerWindow)
+      isFiniteNumber(cfg.graphEdgeDecayPerWindow)
         ? Math.max(0, Math.min(1, cfg.graphEdgeDecayPerWindow))
         : 0.1,
     graphEdgeDecayFloor:
-      typeof cfg.graphEdgeDecayFloor === "number" && Number.isFinite(cfg.graphEdgeDecayFloor)
+      isFiniteNumber(cfg.graphEdgeDecayFloor)
         ? Math.max(0, Math.min(1, cfg.graphEdgeDecayFloor))
         : 0.1,
     graphEdgeDecayVisibilityThreshold:
@@ -4098,7 +4098,7 @@ function parseBriefingConfig(raw: unknown): import("./types.js").BriefingConfig 
       ? (entry.defaultFormat as "markdown" | "json")
       : "markdown";
   const maxFollowupsRaw =
-    typeof entry.maxFollowups === "number" && Number.isFinite(entry.maxFollowups)
+    isFiniteNumber(entry.maxFollowups)
       ? Math.floor(entry.maxFollowups)
       : 5;
   const maxFollowups = Math.max(0, Math.min(10, maxFollowupsRaw));
