@@ -301,7 +301,10 @@ export function consolidatePreferences(
       statement,
       sourceIds: [mem.frontmatter.id],
       category: mem.frontmatter.category,
-      confidence: mem.frontmatter.confidence ?? 0.7,
+      confidence:
+        mem.frontmatter.confidence !== undefined && Number.isFinite(mem.frontmatter.confidence)
+          ? mem.frontmatter.confidence
+          : 0.7,
       keywords,
     });
     if (preferences.length === maxPreferences) break;
