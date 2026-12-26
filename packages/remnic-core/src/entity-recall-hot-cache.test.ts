@@ -132,6 +132,7 @@ test("currentOnly and unfiltered recalls keep independent warm slots (WB #377)",
   await withDir(async (memoryDir, storage) => {
     const entityRef = await storage.writeEntity("Bob", "person", []);
     await storage.writeMemory("fact", "Bob runs the current deploy.", { source: "test", entityRef });
+    const transcriptEntries: TranscriptEntry[] = [];
     const base = {
       storage,
       config: parseConfig({ memoryDir, workspaceDir: path.join(memoryDir, "workspace") }),
@@ -141,7 +142,7 @@ test("currentOnly and unfiltered recalls keep independent warm slots (WB #377)",
       maxSupportingFacts: 2,
       maxRelatedEntities: 2,
       maxChars: 10_000,
-      transcriptEntries: [] as TranscriptEntry[],
+      transcriptEntries,
     };
     await buildEntityRecallSection({ ...base });
     await buildEntityRecallSection({ ...base, currentOnly: true });
@@ -175,9 +176,13 @@ test("currentOnly and unfiltered recalls keep independent warm slots (WB #377)",
 test("currentOnly filtering all linked evidence abstains like all-unreliable evidence (WB #377)", async () => {
   await withDir(async (memoryDir, storage) => {
     const entityRef = await storage.writeEntity("Bob", "person", ["Bob archived fact."]);
-    const retiring = await storage.writeMemory("fact", "Bob ran the retired deploy.", { source: "test", entityRef });
+    const retiring = await storage.writeMemory("fact", "Bob ran the retired deploy.", {
+      source: "test",
+      entityRef,
+      confidence: 0.9,
+    });
     assert.equal(await storage.updateMemoryFrontmatter(retiring.id, { status: "superseded" }), true);
-    const section = await buildEntityRecallSection({
+    const base = {
       storage,
       config: parseConfig({
         memoryDir,
@@ -191,14 +196,19 @@ test("currentOnly filtering all linked evidence abstains like all-unreliable evi
       maxRelatedEntities: 2,
       maxChars: 10_000,
       transcriptEntries: [],
-    });
+    };
+    const unfiltered = await buildEntityRecallSection(base);
+    assert.ok(unfiltered);
+    assert.match(unfiltered, /retired deploy/, "the ordinary entity section has supporting evidence");
+    assert.match(unfiltered, /archived fact/, "the dependent claim is normally shown");
+    const section = await buildEntityRecallSection({ ...base, currentOnly: true });
     assert.ok(section);
     assert.match(
       section,
       /not reliable enough to state as fact/,
       "an entity whose linked evidence the filter removed abstains instead of showing claims",
     );
-    assert.doesNotMatch(section, /archived fact/, "no claims ride beside the abstention");
+    assert.doesNotMatch(section, /archived fact|retired deploy/, "no claims or snippets ride beside the abstention");
   });
 });
 

@@ -1000,8 +1000,8 @@ export class RecallInternalCoordinator {
             maxChars,
             transcriptEntries,
             originAuthorityEnabled: this.securityCapabilities.originAuthority, untrustedOrigins: this.deps.config.untrustedOrigins,
-            // Historical pins take precedence over the current-status filter in entity hints.
-            currentOnly: options.needCurrentOnly === true && asOfMs === undefined && asOfTsMs === undefined,
+            // as_of overrides current status; as_of_ts only bounds ingestion.
+            currentOnly: options.needCurrentOnly === true && asOfMs === undefined,
             abortSignal: sectionSignal,
           }).catch((err) => {
             // Cancellation is the deadline/abort contract working; let the bounded

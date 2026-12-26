@@ -233,7 +233,7 @@ type RecallFilterOptions = NonNullable<
   Parameters<RecallSearchPipelineDeps["filterSearchResultsForRecall"]>[2]
 >;
 
-test("cold fallback pipeline drops memories created after the as_of_ts anchor", async () => {
+test("cold fallback honors both the ingestion cutoff and current-only status", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-rewind-cold-"));
   try {
     const config = parseConfig({
@@ -241,11 +241,23 @@ test("cold fallback pipeline drops memories created after the as_of_ts anchor", 
       memoryDir,
       workspaceDir: path.join(memoryDir, "workspace"),
       namespaces: false,
+      lifecyclePolicyEnabled: true,
+      lifecycleFilterStaleEnabled: true,
+      temporalSupersessionEnabled: true,
+      temporalSupersessionIncludeInRecall: true,
     });
-    const createdByPath = new Map<string, string>([
-      ["facts/old.md", "2026-07-01T00:00:00.000Z"],
-      ["facts/new.md", "2026-08-15T00:00:00.000Z"],
-    ]);
+    const oldDate = "2026-07-01T00:00:00.000Z";
+    const active = memory("facts/old.md", oldDate);
+    const postAnchor = memory("facts/new.md", "2026-08-15T00:00:00.000Z");
+    const archived = memory("facts/archived-status.md", oldDate);
+    archived.frontmatter.status = "archived";
+    const lifecycleArchived = memory("facts/archived-lifecycle.md", oldDate);
+    lifecycleArchived.frontmatter.lifecycleState = "archived";
+    const retired = memory("facts/retired.md", oldDate);
+    retired.frontmatter.status = "superseded";
+    const memoryByPath = new Map(
+      [active, postAnchor, archived, lifecycleArchived, retired].map((entry) => [entry.path, entry] as const),
+    );
     // SAFETY: partial deps — the recall-safety filter path under test reads
     // only config and readQmdResultMemory through the preloaded map.
     const filterDeps = {
@@ -256,15 +268,13 @@ test("cold fallback pipeline drops memories created after the as_of_ts anchor", 
         _recallNamespaces?: readonly string[],
         _preferredNamespace?: string,
       ) => {
-        const created = createdByPath.get(resultPath);
-        return created ? memory(resultPath, created) : null;
+        return memoryByPath.get(resultPath) ?? null;
       },
     } as RecallSearchPipelineDeps;
     const filterCoordinator = new RecallSearchPipelineCoordinator(filterDeps);
-    const results: QmdSearchResult[] = [
-      { docid: "d1", path: "facts/old.md", score: 1, snippet: "old" },
-      { docid: "d2", path: "facts/new.md", score: 2, snippet: "new" },
-    ];
+    const results: QmdSearchResult[] = [...memoryByPath.keys()].map((path, index) => ({
+      docid: `d${index}`, path, score: 1, snippet: path,
+    }));
     // SAFETY: partial deps — the cold pipeline under test exercises only the
     // query-aware fallback step and delegates filtering to the real safety
     // filter coordinator above.
@@ -308,28 +318,28 @@ test("cold fallback pipeline drops memories created after the as_of_ts anchor", 
     const deps = partialDeps as RecallSearchPipelineDeps;
     const coordinator = new RecallSearchPipelineCoordinator(deps);
 
-    const rewound = await coordinator.applyColdFallbackPipeline({
+    const search: ColdFallbackOptions = {
       prompt: "x",
       recallNamespaces: ["default"],
       recallResultLimit: 5,
       recallMode: "full",
+    };
+    const unanchored = await coordinator.applyColdFallbackPipeline(search);
+    assert.deepEqual(unanchored.map((r) => r.path).sort(), [...memoryByPath.keys()].sort());
+    const rewound = await coordinator.applyColdFallbackPipeline({ ...search, asOfTsMs: ANCHOR_MS });
+    assert.deepEqual(
+      rewound.map((r) => r.path).sort(),
+      [active.path, archived.path, lifecycleArchived.path, retired.path].sort(),
+      "ingestion rewind rejects newer writes but does not itself exclude archived or retired evidence",
+    );
+    const current = await coordinator.applyColdFallbackPipeline({ ...search, needCurrentOnly: true });
+    assert.deepEqual(current.map((r) => r.path).sort(), [active.path, postAnchor.path].sort());
+    const currentRewound = await coordinator.applyColdFallbackPipeline({
+      ...search,
       asOfTsMs: ANCHOR_MS,
+      needCurrentOnly: true,
     });
-    assert.deepEqual(
-      rewound.map((r) => r.path),
-      ["facts/old.md"],
-      "a memory created after the anchor must not leak through the cold fallback",
-    );
-    const unanchored = await coordinator.applyColdFallbackPipeline({
-      prompt: "x",
-      recallNamespaces: ["default"],
-      recallResultLimit: 5,
-      recallMode: "full",
-    });
-    assert.deepEqual(
-      unanchored.map((r) => r.path),
-      ["facts/old.md", "facts/new.md"],
-    );
+    assert.deepEqual(currentRewound.map((r) => r.path), [active.path]);
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }
