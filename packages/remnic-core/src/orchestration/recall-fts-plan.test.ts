@@ -4,15 +4,16 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 
+import { parseConfig } from "../config.js";
 import { rebuildMemoryProjection } from "../maintenance/rebuild-memory-projection.js";
 import {
   __setProjectionReadonlyOpenerForTest,
   getMemoryProjectionPath,
 } from "../memory-projection-store.js";
+import { Orchestrator } from "../orchestrator.js";
 import { parseRecallSearchQuery } from "../recall-tokenization.js";
 import { openBetterSqlite3, type BetterSqlite3Database } from "../runtime/better-sqlite.js";
 import { StorageManager } from "../storage.js";
-import { disposeRecallResources } from "./recall-background-writes.js";
 import {
   __setRecallFtsPlanLimitForTest,
   closeRecallFtsPlans,
@@ -84,10 +85,16 @@ test("a failed busy-timeout setup closes the newly opened database", async (t) =
   assert.equal(searchRecallFtsPaths(dir, query, 48)?.length, 1, "a healthy open can retry");
 });
 
-test("recall resource teardown releases the cached WAL reader", async (t) => {
+test("orchestrator shutdown releases the cached WAL reader", async (t) => {
   const { dir } = await fixture(t);
-  assert.equal(searchRecallFtsPaths(dir, parseRecallSearchQuery("launch"), 48)?.length, 1);
-  await disposeRecallResources({});
+  const orchestrator = new Orchestrator(parseConfig({
+    memoryDir: dir, workspaceDir: path.join(dir, "workspace"), qmdEnabled: false,
+  }));
+  try {
+    assert.equal(searchRecallFtsPaths(dir, parseRecallSearchQuery("launch"), 48)?.length, 1);
+  } finally {
+    await orchestrator.destroy();
+  }
   const writer = openBetterSqlite3(getMemoryProjectionPath(dir));
   try {
     assert.equal(writer.pragma("journal_mode = delete", { simple: true }), "delete");

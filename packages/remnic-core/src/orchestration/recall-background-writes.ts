@@ -1,9 +1,10 @@
 import { log } from "../logger.js";
+import type { Orchestrator } from "../orchestrator.js";
 import { closeRecallFtsPlans } from "./recall-fts-plan.js";
 
-const pendingWritesByOwner = new WeakMap<object, Set<Promise<void>>>();
+const pendingWritesByOwner = new WeakMap<Orchestrator, Set<Promise<void>>>();
 
-export function trackRecallWrite(owner: object, promise: Promise<void>, label: string): void {
+export function trackRecallWrite(owner: Orchestrator, promise: Promise<void>, label: string): void {
   const observed = promise.catch((err) => {
     log.debug(`${label} failed: ${err}`);
   });
@@ -16,7 +17,7 @@ export function trackRecallWrite(owner: object, promise: Promise<void>, label: s
   });
 }
 
-export async function disposeRecallResources(owner: object): Promise<void> {
+export async function disposeRecallResources(owner: Orchestrator): Promise<void> {
   try {
     await drainRecallWrites(owner);
   } finally {
@@ -24,7 +25,7 @@ export async function disposeRecallResources(owner: object): Promise<void> {
   }
 }
 
-async function drainRecallWrites(owner: object): Promise<void> {
+async function drainRecallWrites(owner: Orchestrator): Promise<void> {
   while (true) {
     const pendingWrites = pendingWritesByOwner.get(owner);
     if (!pendingWrites || pendingWrites.size === 0) return;
