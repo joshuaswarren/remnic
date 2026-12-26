@@ -106,7 +106,7 @@ export function contentTokens(text: string): string[] {
  * to answer with it, which is exactly the boundary failure this benchmark
  * scores. The floor requires the fact to share at least two DISTINCTIVE
  * tokens (length >= 4 and not present in > half the other facts of the
- * case set), or one distinctive token plus a number match.
+ * case set).
  */
 export function heuristicCandidateAnswer(
   question: string,

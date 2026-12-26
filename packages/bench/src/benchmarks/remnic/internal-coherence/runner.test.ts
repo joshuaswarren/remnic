@@ -220,9 +220,9 @@ describe("runInternalCoherenceBenchmark", () => {
     });
     const agg = result.results.aggregates;
     // Hallucinating candidate answers every unanswerable probe, so its
-    // boundary rows score 0 on those 8; answerable rows stay 1 by design.
-    // mean = (8 answerable + 0 hallucinated) / 16 = 0.5 was the old
-    // half-average; the house per-task mean is 10/16.
+    // boundary rows score 0 on the 6 unanswerable probes (10 answerable +
+    // 6 unanswerable = 16); answerable rows stay 1 by design. The house
+    // per-task mean is therefore 10/16.
     assert.equal(agg.internal_coherence.mean, 1);
     assert.equal(agg.boundary_awareness.mean, 10 / 16);
   });
