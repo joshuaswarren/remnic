@@ -107,11 +107,14 @@ function escapeSqlLike(value: string): string {
   return value.replace(/[\\%_]/g, (match) => `\\${match}`);
 }
 
+const STRUCTURED_SEARCH_CACHE_LIMIT = 32;
+
 export class LcmArchive {
   private stmtInsertMessage?: Database.Statement<unknown[]>;
   private stmtInsertMessageFts?: Database.Statement<unknown[]>;
   private stmtInsertMessagePart?: Database.Statement<unknown[]>;
   private readonly stmtCache = new Map<string, Database.Statement<unknown[]>>();
+  private readonly structuredSearchCache = new Map<string, Database.Statement<unknown[]>>();
 
   constructor(private readonly db: Database.Database) {}
 
@@ -128,6 +131,25 @@ export class LcmArchive {
       stmt = this.db.prepare(sql);
       this.stmtCache.set(sql, stmt);
     }
+    return stmt;
+  }
+
+  /** Dynamic SQL shapes have their own LRU so churn cannot evict fixed queries. */
+  private preparedStructuredSearch(sql: string): Database.Statement<unknown[]> {
+    const cache = this.structuredSearchCache;
+    const cached = cache.get(sql);
+    if (cached !== undefined) {
+      cache.delete(sql);
+      cache.set(sql, cached);
+      return cached;
+    }
+
+    const stmt = this.db.prepare(sql);
+    if (cache.size >= STRUCTURED_SEARCH_CACHE_LIMIT) {
+      const oldest = cache.keys().next();
+      if (!oldest.done) cache.delete(oldest.value);
+    }
+    cache.set(sql, stmt);
     return stmt;
   }
 
@@ -567,7 +589,7 @@ export class LcmArchive {
     const exactFileScoreParams = [...fileTerms];
     const sqlParams = [...exactFileScoreParams, ...whereParams, cappedLimit];
 
-    const rows = this.prepared(`
+    const rows = this.preparedStructuredSearch(`
       SELECT
         p.id AS part_id,
         p.message_id AS message_id,

@@ -55,34 +55,78 @@ function seedArchive(archive: LcmArchive): void {
   );
 }
 
-test("search prepares its statements once per archive, not once per call", () => {
+test("search reuses warmed scoped, unscoped, and seed-body statement shapes", (t) => {
   const { db, archive } = openArchive();
+  t.after(() => { db.close(); });
   seedArchive(archive);
 
-  // Warm the cache: the first call is allowed to prepare.
-  archive.search("hydrazine", 10, "s1");
+  function searchVariants(): void {
+    assert.ok(archive.search("hydrazine", 10, "s1").length > 0);
+    assert.ok(archive.search("hydrazine", 10).length > 0);
+    assert.ok(archive.search("orbital insertion", 5, "s2").length > 0);
+  }
+
+  searchVariants(); // Warm every scope and IN-list arity used by the measured calls.
+  const counts = countPrepares(db);
+  for (let i = 0; i < 5; i += 1) searchVariants();
+  assert.equal(totalPrepares(counts), 0);
+});
+
+test("searchWithContent reuses each warmed scope without recompiling for new binds", (t) => {
+  const { db, archive } = openArchive();
+  t.after(() => { db.close(); });
+  seedArchive(archive);
+  assert.ok(archive.searchWithContent("orbital", 10, "s1").length > 0);
+  assert.ok(archive.searchWithContent("orbital", 10).length > 0);
 
   const counts = countPrepares(db);
   for (let i = 0; i < 5; i += 1) {
-    archive.search("hydrazine", 10, "s1");
-    archive.search("hydrazine", 10);
-    archive.search("orbital insertion", 5, "s2");
+    assert.ok(archive.searchWithContent("orbital", 10, "s1").length > 0);
+    assert.ok(archive.searchWithContent("orbital", 10).length > 0);
+    // A different session, query and limit use the already-warmed scoped SQL.
+    assert.ok(archive.searchWithContent("orbital insertion", 5, "s2").length > 0);
   }
   assert.equal(totalPrepares(counts), 0);
 });
 
-test("searchWithContent prepares once and shares the statement across scopes", () => {
+test("structured search keeps at most 32 SQL shapes and evicts the least recently used", (t) => {
   const { db, archive } = openArchive();
-  seedArchive(archive);
-  archive.searchWithContent("orbital", 10, "s1");
+  t.after(() => { db.close(); });
+  archive.appendMessage("s1", 0, "user", "updated file0.ts", undefined, [
+    { kind: "file_write", filePath: "file0.ts", payload: {} },
+  ]);
+  assert.equal(archive.getMessageCount("s1"), 1);
+
+  const shapes: { query: string; sessionId?: string }[] = [];
+  for (let n = 1; n <= 12; n += 1) {
+    const files = Array.from({ length: n }, (_, i) => `file${i}.ts`).join(" ");
+    for (const query of [files, `tool execute ${files}`]) {
+      shapes.push({ query }, { query, sessionId: "s1" });
+    }
+  }
+
+  function search({ query, sessionId }: { query: string; sessionId?: string }): void {
+    assert.equal(archive.searchStructuredParts(query, 10, sessionId)[0]?.file_path, "file0.ts");
+  }
 
   const counts = countPrepares(db);
-  for (let i = 0; i < 5; i += 1) {
-    archive.searchWithContent("orbital", 10, "s1");
-    archive.searchWithContent("orbital", 10);
-    archive.searchWithContent("hydrazine", 5, "s2");
-  }
-  assert.equal(totalPrepares(counts), 0);
+  const [hot, cold] = shapes;
+  const newcomer = shapes[32];
+  assert.ok(hot && cold && newcomer);
+  for (const shape of shapes.slice(0, 32)) search(shape);
+  assert.equal(counts.size, 32, "the workload warmed 32 distinct SQL texts");
+
+  counts.clear();
+  search(hot); // The oldest inserted statement is now the most recently used.
+  search(newcomer);
+  assert.equal(totalPrepares(counts), 1);
+
+  counts.clear();
+  search(hot);
+  assert.equal(archive.getMessageCount("s1"), 1, "structured churn leaves the fixed cache alone");
+  assert.equal(totalPrepares(counts), 0, "a cache hit refreshes recency");
+  search(cold);
+  assert.equal(totalPrepares(counts), 1, "the next oldest shape was evicted at the cap");
 });
 
 test("session metadata reads prepare once per archive", () => {
