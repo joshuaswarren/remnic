@@ -8,4 +8,4 @@ Stability: stable
 
 Scores, ranking and result sets are unchanged: the search text is space-separated with no whitespace runs, so " <token> " is present in the padded text exactly when the token was a whole token of the chunk.
 
-Measured on a 500-chunk workspace corpus (matched ABBA, 11 reps): 48.9 ms/query → 26.5 ms/query (1.84×) against the single-normalization implementation, and 73.5 ms/query → 26.9 ms/query (2.73×) against the original implementation.
+Measured on a 500-chunk workspace corpus (matched ABBA, 15 reps): 39.3 ms/query → 22.9 ms/query (1.72×) against the single-normalization implementation, and 59.0 ms/query → 20.5 ms/query (2.88×) against the original implementation.

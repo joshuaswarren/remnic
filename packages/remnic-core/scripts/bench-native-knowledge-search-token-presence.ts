@@ -37,7 +37,12 @@ function parseArgs(): Options {
     const m = /^--(\w+)=(.+)$/.exec(arg);
     if (!m) continue;
     const key = m[1];
-    if (key === "chunks" || key === "reps") opts[key] = Number(m[2]);
+    if (key !== "chunks" && key !== "reps") continue;
+    const value = Number(m[2]);
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new Error(`--${key} must be a positive integer, got "${m[2]}"`);
+    }
+    opts[key] = value;
   }
   return opts;
 }
@@ -148,9 +153,7 @@ function buildCorpus(count: number): NativeKnowledgeChunk[] {
       namespace: "default",
       privacyClass: "normal",
       sourceHash: `hash-${index}`,
-      syncConfigHash: "config-hash",
       mtimeMs: 1_700_000_000_000 + index,
-      deleted: false,
     });
   }
   return chunks;
