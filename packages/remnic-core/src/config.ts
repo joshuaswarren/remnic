@@ -1396,6 +1396,7 @@ export function parseConfig(
                   .filter(Boolean)
                 : [],
               refreshAfterMs: typeof (rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).refreshAfterMs === "number"
+                && Number.isFinite((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).refreshAfterMs as number)
                 && ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).refreshAfterMs as number) >= 0
                 ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).refreshAfterMs as number)
                 : undefined,

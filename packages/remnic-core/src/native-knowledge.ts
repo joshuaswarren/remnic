@@ -576,6 +576,22 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(regex);
 }
 
+function isSubtreeExcludePattern(pattern: string): boolean {
+  // A pattern prunes a whole subtree only when it is written as one:
+  // - ends with a "/**" or "**" tail (e.g. `**/node_modules/**`,
+  //   `notes?/**`, `node_modules/**`), or
+  // - is a single bare segment with no wildcard or slash (a literal
+  //   directory name, e.g. `automation`).
+  // File-scoped patterns (`**/*.log`, `notes?`) match individual files and
+  // must not hide directories - pruning on them could drop indexed
+  // descendants the pattern never meant to exclude.
+  return pattern.endsWith("/**") || pattern.endsWith("**") || (!pattern.includes("*") && !pattern.includes("?") && !pattern.includes("/"));
+}
+
+function compilePruneGlobs(patterns: string[]): RegExp[] {
+  return patterns.filter(isSubtreeExcludePattern).map((pattern) => globToRegExp(pattern));
+}
+
 function compileGlobs(patterns: string[]): RegExp[] {
   return patterns.map((pattern) => globToRegExp(pattern));
 }
@@ -600,7 +616,7 @@ async function listMarkdownFiles(rootDir: string, pruneGlobs?: RegExp[]): Promis
         // a basename suffix (like **/*.log) are file-level and must not
         // hide same-named directories, so they are ignored here.
         const relDir = toPosixRelative(rootDir, fullPath);
-        if (prunes.length > 0 && matchesCompiledGlobs(`${relDir}/`, prunes)) continue;
+        if (prunes.length > 0 && shouldPruneDirectory(prunes, `${relDir}/`)) continue;
         await walk(fullPath);
         continue;
       }
@@ -1324,7 +1340,7 @@ export async function loadPersistedNativeKnowledgeChunks(options: {
   return dedupeNativeKnowledgeChunks(chunks);
 }
 
-let openclawBackgroundSync: Promise<unknown> | null = null;
+const openclawBackgroundSyncs = new Map<string, Promise<unknown>>();
 
 /** Older than this and the next recall trigger a background refresh. */
 const OPENCLAW_REFRESH_AFTER_MS_DEFAULT = 60_000;
@@ -1368,13 +1384,18 @@ async function loadOpenClawWorkspaceArtifacts(options: {
 }
 
 /** Kick a full sync in the background; recall never awaits it. */
+function openclawSyncKey(workspaceDir: string, memoryDir: string): string {
+  return path.resolve(workspaceDir) + "\u0000" + path.resolve(memoryDir);
+}
+
 function kickOpenClawBackgroundSync(options: {
   workspaceDir: string;
   memoryDir: string;
   config: NativeKnowledgeConfig;
 }): void {
-  if (openclawBackgroundSync !== null) return; // one refresh in flight
-  openclawBackgroundSync = syncOpenClawWorkspaceArtifacts({
+  const key = openclawSyncKey(options.workspaceDir, options.memoryDir);
+  if (openclawBackgroundSyncs.has(key)) return; // refresh already in flight
+  const refresh = syncOpenClawWorkspaceArtifacts({
     workspaceDir: options.workspaceDir,
     memoryDir: options.memoryDir,
     config: options.config,
@@ -1384,8 +1405,9 @@ function kickOpenClawBackgroundSync(options: {
       // that fails leaves the previously persisted state serving recall.
     })
     .finally(() => {
-      openclawBackgroundSync = null;
+      openclawBackgroundSyncs.delete(key);
     });
+  openclawBackgroundSyncs.set(key, refresh);
 }
 
 export async function syncOpenClawWorkspaceArtifacts(options: {
@@ -1410,7 +1432,19 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
 
   if (options.mode === "recall") {
     const state = await loadOpenClawWorkspaceState(options.memoryDir, options.config);
+    const coldStart = Object.keys(state.files).length === 0;
     const age = Date.now() - Date.parse(state.updatedAt);
+    if (coldStart) {
+      // No persisted state yet (first run on this workspace): the walk is
+      // the bootstrap. Do it synchronously so the first recall is not
+      // empty, then persist as usual. (issue #4193 review)
+      return syncOpenClawWorkspaceArtifacts({
+        workspaceDir: options.workspaceDir,
+        memoryDir: options.memoryDir,
+        config: options.config,
+        mode: "sync",
+      });
+    }
     if (Number.isNaN(age) || age >= openclawRefreshAfterMs(adapter)) {
       kickOpenClawBackgroundSync(options);
     }
@@ -1418,7 +1452,7 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
   }
 
   const previousState = await loadOpenClawWorkspaceState(options.memoryDir, options.config);
-  const listedFiles = await listMarkdownFiles(options.workspaceDir, compileGlobs(adapter.excludeGlobs));
+  const listedFiles = await listMarkdownFiles(options.workspaceDir, compilePruneGlobs(adapter.excludeGlobs));
   if (listedFiles === null) {
     return {
       statePath,

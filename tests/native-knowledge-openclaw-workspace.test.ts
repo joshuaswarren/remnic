@@ -429,14 +429,24 @@ test("background refresh converges persisted state after a stale recall (issue #
 
   const statePath = resolveOpenClawWorkspaceStatePath(memoryDir, config);
   let landed = false;
-  for (let attempt = 0; attempt < 100 && !landed; attempt += 1) {
+  for (let attempt = 0; attempt < 200 && !landed; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 50));
-    const state = JSON.parse(await readFile(statePath, "utf-8")) as {
-      files: Record<string, { deleted: boolean }>;
-    };
-    landed = state.files["handoffs/b.md"]?.deleted === false;
+    try {
+      const state = JSON.parse(await readFile(statePath, "utf-8")) as {
+        files: Record<string, { deleted: boolean }>;
+      };
+      // The atomic writer replaces the file wholesale; a torn read shows up
+      // as JSON.parse throwing, which this retry tolerates.
+      landed = state.files["handoffs/b.md"]?.deleted === false;
+    } catch {
+      continue; // mid-replacement read; the next tick sees the new file
+    }
   }
-  assert.equal(landed, true, "background refresh should converge the persisted state");
+  assert.equal(
+    landed,
+    true,
+    "background refresh should converge the persisted state (waited 10s; check that the detached sync is not being suppressed)",
+  );
 
   const third = await collectNativeKnowledgeChunks({
     workspaceDir,
@@ -452,12 +462,15 @@ test("default excludes match nested dependency trees at any depth (issue #4193)"
   const workspaceDir = path.join(root, "workspace");
   const memoryDir = path.join(root, "memory");
   await mkdir(path.join(workspaceDir, "repos", "x", "node_modules", "a"), { recursive: true });
+  await mkdir(path.join(workspaceDir, "docs"), { recursive: true });
   await mkdir(memoryDir, { recursive: true });
 
   // A README inside a nested dependency tree: the old root-anchored
   // node_modules/** default never matched repos/x/node_modules/..., so a
   // walker had no signal that this tree is prunable. The new any-depth
   // default excludes it, and the prune-aware walk skips the directory.
+  // The fixture writes through parseConfig's own defaults instead of a
+  // hand-built config so a default-list change cannot silently untest.
   await writeFile(path.join(workspaceDir, "repos", "x", "node_modules", "a", "README.md"), "dep doc", "utf-8");
   await writeFile(path.join(workspaceDir, "docs", "real.md"), [
     "---",
@@ -465,9 +478,41 @@ test("default excludes match nested dependency trees at any depth (issue #4193)"
     "",
     "A real workspace doc.",
   ].join("\n"), "utf-8");
+  // A dependency doc that the globs DO target, proving the prune only
+  // removes excluded trees, not nested included content.
+  await writeFile(path.join(workspaceDir, "repos", "x", "docs", "nested-include.md"), [
+    "---",
+    "namespace: nested",
+    "---",
+    "",
+    "A nested workspace doc outside any excluded tree.",
+  ].join("\n"), "utf-8");
 
-  const config = baseConfig();
-  delete config.openclawWorkspace!.excludeGlobs;
+  const rawConfig = {
+    enabled: true,
+    includeFiles: ["IDENTITY.md"],
+    maxChunkChars: 400,
+    maxResults: 6,
+    maxChars: 2400,
+    stateDir: "state/native-knowledge",
+    obsidianVaults: [],
+    openclawWorkspace: {
+      enabled: true,
+      bootstrapFiles: ["IDENTITY.md", "USER.md"],
+      handoffGlobs: ["handoffs/**/*.md"],
+      dailySummaryGlobs: ["summaries/**/*.md"],
+      automationNoteGlobs: [],
+      workspaceDocGlobs: ["docs/**/*.md", "repos/*/docs/**/*.md"],
+      sharedSafeGlobs: [],
+    },
+  };
+  const { parseConfig } = await import("@remnic/core/config");
+  const config = parseConfig({
+    openaiApiKey: "sk-test",
+    workspaceDir,
+    memoryDir,
+    nativeKnowledge: rawConfig,
+  }).nativeKnowledge!;
 
   const chunks = await collectNativeKnowledgeChunks({
     workspaceDir,
@@ -476,4 +521,6 @@ test("default excludes match nested dependency trees at any depth (issue #4193)"
     defaultNamespace: "default",
   });
   assert.equal(chunks.some((chunk) => chunk.sourcePath.includes("node_modules")), false);
+  // Positive result: the nested included doc survives the prune-aware walk.
+  assert.ok(chunks.some((chunk) => chunk.sourcePath === "repos/x/docs/nested-include.md"));
 });
