@@ -1150,6 +1150,8 @@ test("dynamic client registration: metadata advertises /register, public client 
       }),
     });
     assert.equal(regResp.status, 201, `registration must succeed: ${await regResp.clone().text()}`);
+    // SAFETY: the /register response is a freshly minted client record; the
+    // asserted fields are the ones the test itself drives below.
     const registered = (await regResp.json()) as {
       client_id: string;
       client_id_issued_at: number;
@@ -1178,6 +1180,8 @@ test("dynamic client registration: metadata advertises /register, public client 
     const pendingResp = await fetch(`${h.issuer}/oauth/pending`, {
       headers: { authorization: `Bearer ${OPERATOR_TOKEN}` },
     });
+    // SAFETY: /oauth/pending returns { pending: [{ ref, clientId }] }; the
+    // test asserts the first entry's clientId immediately below.
     const pendingBody = (await pendingResp.json()) as {
       pending: Array<{ ref: string; clientId: string }>;
     };
@@ -1188,6 +1192,8 @@ test("dynamic client registration: metadata advertises /register, public client 
       headers: { authorization: `Bearer ${OPERATOR_TOKEN}` },
     });
     assert.equal(approveResp.status, 200);
+    // SAFETY: the approve endpoint returns { redirect } carrying the code;
+    // parsed on the next line.
     const approveBody = (await approveResp.json()) as { redirect: string };
     const code = new URL(approveBody.redirect).searchParams.get("code") ?? "";
 
@@ -1203,6 +1209,8 @@ test("dynamic client registration: metadata advertises /register, public client 
       }),
     });
     assert.equal(tokenResp.status, 200, `secret-less exchange must succeed: ${await tokenResp.clone().text()}`);
+    // SAFETY: a successful /token exchange returns { access_token }; its
+    // prefix is asserted on the next line.
     const tokens = (await tokenResp.json()) as { access_token: string };
     assert.match(tokens.access_token, /^remnic_ca_/);
 
@@ -1254,6 +1262,8 @@ test("dynamic client registration validation: https-only, single grant, persiste
       response_types: ["code"],
       client_name: "Claude",
       application_type: "web",
+      // SAFETY: this literal deliberately exercises the confidential-client
+      // shape the SDK posts; the registry type is the contract under test.
     } as Parameters<DynamicClientRegistry["register"]>[0]);
     assert.equal(confidential.client_id, "confidential-test-id", "SDK-generated client_id must be honored");
     assert.equal(confidential.client_secret, "generated-secret-value");
