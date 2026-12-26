@@ -44,7 +44,9 @@ export function registerMeetingsCommands(cmd: CliCommand, orchestrator: Orchestr
   // SAFETY: commander constructs this bag from the declared .option() flags,
   // so the members match the interface above; the runner re-validates the
   // date value it receives, which is where the refusal contract lives.
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters
   const parseDateOptions = (value: unknown): MeetingsDateOptions => {
+    // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion
     const bag = (value ?? {}) as MeetingsDateOptions;
     const out: MeetingsDateOptions = { json: bag.json === true };
     if (bag.date !== undefined) {

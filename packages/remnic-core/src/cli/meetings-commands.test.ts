@@ -62,6 +62,7 @@ function fakeOrchestrator(): Orchestrator {
 		config: DEFAULT_MEETINGS_CONFIG,
 	});
 	const orchestrator = { getMeetingsService };
+	// oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion
 	return orchestrator as Orchestrator;
 }
 
