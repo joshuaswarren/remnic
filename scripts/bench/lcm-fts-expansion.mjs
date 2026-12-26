@@ -50,7 +50,7 @@ function timeBatch(run, iterations) {
   return elapsed / iterations;
 }
 
-for (const [shape, linesPerBody, iterations] of [["short", 6, 400], ["tool-output", 1_600, 18]]) {
+for (const [fixture, linesPerBody, iterations] of [["short", 6, 400], ["tool-output", 1_600, 18]]) {
   const bodies = seedBodies(linesPerBody);
   const reference = () => fullSortReference(bodies);
   const bounded = () => extractRareNonQueryTermsFromHitBodies(bodies, query, stopwords);
@@ -63,5 +63,5 @@ for (const [shape, linesPerBody, iterations] of [["short", 6, 400], ["tool-outpu
     : [timeBatch(bounded, iterations), timeBatch(reference, iterations)].reverse());
   const [fullSortMs, boundedMs] = [0, 1].map((column) =>
     samples.map((sample) => sample[column]).sort((a, b) => a - b)[4]);
-  console.log(`| ${shape} | ${bodies.join("").length} | ${fullSortMs.toFixed(4)} | ${boundedMs.toFixed(4)} | ${(fullSortMs / boundedMs).toFixed(2)}x |`);
+  console.log(`| ${fixture} | ${bodies.join("").length} | ${fullSortMs.toFixed(4)} | ${boundedMs.toFixed(4)} | ${(fullSortMs / boundedMs).toFixed(2)}x |`);
 }
