@@ -477,6 +477,15 @@ export interface EngramAccessRecallResponse {
   latencyMs?: number;
   /** Per-section timings from the recall snapshot (see `LastRecallSnapshot.timings`). */
   timings?: Record<string, string>;
+  /**
+   * Advisory evidence-confidence (C_evd) for this packet (issue #17819
+   * PR-B2): a deterministic `0.30*c_gnd + 0.30*c_cov + 0.25*c_rank +
+   * 0.15*c_st` score over the packet's own evidence (grounded scores,
+   * limit coverage, rank discrimination, corpus-version stability), banded
+   * at 0.75/0.45 and failing closed to `ok:false`/score 0 when any signal
+   * is out of bounds. Advisory only — never gates the payload.
+   */
+  evidenceConfidence?: import("./recall-evidence-confidence.js").EvidenceConfidence;
   debug?: {
     snapshot?: LastRecallSnapshot;
     intent?: IntentDebugSnapshot | null;
