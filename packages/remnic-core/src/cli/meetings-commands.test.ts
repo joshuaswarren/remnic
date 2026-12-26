@@ -76,15 +76,17 @@ async function withCapturedIo(run: () => Promise<void>): Promise<{ stderr: strin
 		return true;
 	});
 	const outMock = mock.method(process.stdout, "write", () => true);
+	// process.exitCode is non-configurable on Node 24, so it cannot be swapped
+	// for a spy; capture the code by reading it back after run(), then restore
+	// whatever the harness held so the refusal's 1 never fails the file.
+	const before = process.exitCode;
 	try {
 		await run();
 	} finally {
 		errMock.mock.restore();
 		outMock.mock.restore();
-		// process.exitCode is non-configurable on Node 24, so it cannot be
-		// redefined; the command writes it once, and the tests read the last
-		// code, so reading it after run() is the faithful capture.
 		exitCodes.push(Number(process.exitCode ?? 0));
+		process.exitCode = before;
 	}
 	return { stderr, exitCodes };
 }
