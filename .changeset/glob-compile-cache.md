@@ -17,3 +17,14 @@ Matched ABBA microbenchmark (400 files, 7 families, A/B/A/B interleaved,
 median of 12): 21–26 ms per pass baseline vs ~1.1 ms memoized, a 21–24×
 reduction in glob-layer work per sync/recall pass. Parity asserted in the
 benchmark itself: both variants classify the identical 400/400 matches.
+
+Instance-stability note (reviewed pre-merge): the memo key is the config
+array *instance*, so the cache hits exactly when callers reuse one parsed
+config — which is the production shape. `parseConfig` runs once per
+process/service (`Orchestrator` stores it as `this.config` at construction;
+recall internals reach the same instance through `selfDeps`, which proxies
+live to that field; CLI entrypoints parse once per command). Paths that
+construct a fresh `PluginConfig` per call (new `Orchestrator(...)` in some
+one-shot subcommands) naturally start cold and pay one compile — the same
+cost as today — then warm within that instance. No path pays more than
+baseline.
