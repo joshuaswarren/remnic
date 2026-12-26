@@ -71,7 +71,7 @@ import { assertSafeEntityId } from "./storage/entity-id-safety.js";
 export { normalizeEntityName } from "./entity-id-normalization.js";
 import { isErrnoCode } from "./utils/errno.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
-import { findActiveMemoryById } from "./storage/memory-by-id.js";
+import { findActiveMemoriesByIds, findActiveMemoryById } from "./storage/memory-by-id.js";
 import { getCategoryDir, categoryDirName } from "./utils/category-dir.js";
 import { decodeTimestampScalar, decodeYamlScalar } from "./utils/yaml-scalar.js";
 import { qmdCollectionPathParts, qmdResultPathCandidates } from "./orchestration/qmd-result-resolver.js";
@@ -6638,6 +6638,14 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const cached = this.cachedActiveMemories();
     if (cached === null) return findActiveMemoryById(this, id);
     return this.rememberMemorySnapshot(cached.find((m) => m.frontmatter.id === id) ?? null);
+  }
+
+  /** `getMemoryById` for many ids: one projection read and at most one corpus scan, whatever the id count. */
+  async getMemoriesByIds(ids: readonly string[]): Promise<(MemoryFile | null)[]> {
+    const cached = this.cachedActiveMemories();
+    if (cached === null) return findActiveMemoriesByIds(this, ids);
+    const byId = new Map(cached.map((m) => [m.frontmatter.id, m]));
+    return ids.map((id) => this.rememberMemorySnapshot(byId.get(id) ?? null));
   }
 
   async getMemoryByIdIncludingArchived(id: string): Promise<MemoryFile | null> {

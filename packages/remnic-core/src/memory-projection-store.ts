@@ -928,25 +928,26 @@ export function readProjectedMemoryBrowse(
     let validRowsSeen = 0;
     let scanOffset = 0;
 
+    // The same statement serves every page — only the offset moves.
+    const page = db
+      .prepare(`
+        SELECT
+          memory_id,
+          path_rel,
+          category,
+          status,
+          created_at,
+          updated_at,
+          entity_ref,
+          ${currentSelect.tagsJson},
+          ${currentSelect.previewText}
+        FROM memory_current
+        ${browseWhereSql}
+        ORDER BY ${orderBySql}
+        LIMIT ? OFFSET ?
+      `);
     while (true) {
-      const rows = db
-        .prepare(`
-          SELECT
-            memory_id,
-            path_rel,
-            category,
-            status,
-            created_at,
-            updated_at,
-            entity_ref,
-            ${currentSelect.tagsJson},
-            ${currentSelect.previewText}
-          FROM memory_current
-          ${browseWhereSql}
-          ORDER BY ${orderBySql}
-          LIMIT ? OFFSET ?
-        `)
-        .all(...params, fetchSize, scanOffset) as Array<Record<string, unknown>>;
+      const rows = page.all(...params, fetchSize, scanOffset) as Array<Record<string, unknown>>;
       if (rows.length === 0) break;
       scanOffset += rows.length;
       for (const row of rows) {
