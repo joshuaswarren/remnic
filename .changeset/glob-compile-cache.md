@@ -1,6 +1,6 @@
 ---
 "@remnic/core": patch
-Stability: alpha
+Stability: stable
 ---
 
 perf(core): memoize native-knowledge glob compilation
