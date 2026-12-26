@@ -38,6 +38,21 @@ import {
   type NodeType,
 } from "../packages/remnic-core/src/graph-retrieval.js";
 
+interface ExtractionGraph {
+  nodes: Map<string, RemnicGraphNode>;
+  edges: RemnicGraphEdge[];
+}
+
+interface LegacyAdjacency {
+  outgoing: Map<string, { to: string; weight: number }[]>;
+  outSum: Map<string, number>;
+}
+
+interface CanonicalExtraction {
+  nodes: [string, RemnicGraphNode][];
+  edges: RemnicGraphEdge[];
+}
+
 // ---------------------------------------------------------------------------
 // Verbatim pre-change ports (only names changed to legacy*).
 // ---------------------------------------------------------------------------
@@ -70,7 +85,7 @@ function legacyStripDerivedFromVersion(ref: string): string {
 function legacyExtractGraphEdges(
   memories: readonly MemoryEdgeSource[],
   options: { includeDanglingEdges?: boolean } = {},
-): { nodes: Map<string, RemnicGraphNode>; edges: RemnicGraphEdge[] } {
+): ExtractionGraph {
   const includeDangling = options.includeDanglingEdges === true;
 
   const nodes = new Map<string, RemnicGraphNode>();
@@ -97,17 +112,17 @@ function legacyExtractGraphEdges(
   const entityClaimed = new Set<string>();
   for (const memory of memories) {
     if (!memory?.id) continue;
-    if (typeof memory.entityRef === "string" && memory.entityRef) {
+    if (memory.entityRef) {
       if (memory.entityRef !== memory.id) entityClaimed.add(memory.entityRef);
     }
     if (Array.isArray(memory.entityRefs)) {
       for (const ref of memory.entityRefs) {
-        if (typeof ref === "string" && ref && ref !== memory.id) {
+        if (ref && ref !== memory.id) {
           entityClaimed.add(ref);
         }
       }
     }
-    if (typeof memory.content === "string" && memory.content.length > 0) {
+    if (memory.content) {
       LEGACY_CITATION_REGEX.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = LEGACY_CITATION_REGEX.exec(memory.content)) !== null) {
@@ -135,7 +150,7 @@ function legacyExtractGraphEdges(
       return includeDangling;
     };
 
-    if (typeof memory.supersedes === "string" && memory.supersedes) {
+    if (memory.supersedes) {
       const to = memory.supersedes;
       if (canTargetMemory(to)) {
         if (!nodes.has(to)) addNode(to, "memory");
@@ -145,7 +160,7 @@ function legacyExtractGraphEdges(
 
     if (Array.isArray(memory.lineage)) {
       for (const parent of memory.lineage) {
-        if (typeof parent !== "string" || !parent) continue;
+        if (!parent) continue;
         if (!canTargetMemory(parent)) continue;
         if (!nodes.has(parent)) addNode(parent, "memory");
         addEdge(from, parent, "derived-from");
@@ -154,7 +169,7 @@ function legacyExtractGraphEdges(
 
     if (Array.isArray(memory.derived_from)) {
       for (const raw of memory.derived_from) {
-        if (typeof raw !== "string" || !raw) continue;
+        if (!raw) continue;
         const to = legacyStripDerivedFromVersion(raw);
         if (!to) continue;
         if (!canTargetMemory(to)) continue;
@@ -164,12 +179,12 @@ function legacyExtractGraphEdges(
     }
 
     const entitySet = new Set<string>();
-    if (typeof memory.entityRef === "string" && memory.entityRef) {
+    if (memory.entityRef) {
       entitySet.add(memory.entityRef);
     }
     if (Array.isArray(memory.entityRefs)) {
       for (const ref of memory.entityRefs) {
-        if (typeof ref === "string" && ref) entitySet.add(ref);
+        if (ref) entitySet.add(ref);
       }
     }
     for (const ref of entitySet) {
@@ -179,7 +194,7 @@ function legacyExtractGraphEdges(
       addEdge(from, ref, "mentions");
     }
 
-    if (typeof memory.content === "string" && memory.content.length > 0) {
+    if (memory.content) {
       LEGACY_CITATION_REGEX.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = LEGACY_CITATION_REGEX.exec(memory.content)) !== null) {
@@ -205,13 +220,13 @@ function legacyNormalizeSeedWeights(
 ): Map<string, number> {
   const out = new Map<string, number>();
   if (!input) return out;
-  const entries: Iterable<[string, unknown]> =
+  const entries: Iterable<[string, number]> =
     input instanceof Map
       ? input.entries()
-      : Object.entries(input as Record<string, unknown>);
+      : Object.entries(input);
   for (const [k, v] of entries) {
-    if (typeof k !== "string" || !k) continue;
-    if (typeof v !== "number" || !Number.isFinite(v) || v < 0) continue;
+    if (!k) continue;
+    if (!Number.isFinite(v) || v < 0) continue;
     out.set(k, v);
   }
   return out;
@@ -228,7 +243,7 @@ function legacyBuildSeedVector(
   if (explicitWeights.size > 0) {
     const allowedKeys =
       seedIds.length > 0
-        ? new Set(seedIds.filter((id) => typeof id === "string"))
+        ? new Set(seedIds)
         : null;
     let total = 0;
     for (const [id, w] of explicitWeights) {
@@ -246,7 +261,7 @@ function legacyBuildSeedVector(
 
   const validSeeds = new Set<string>();
   for (const id of seedIds) {
-    if (typeof id === "string" && graph.nodes.has(id)) validSeeds.add(id);
+    if (graph.nodes.has(id)) validSeeds.add(id);
   }
   if (validSeeds.size > 0) {
     const share = 1 / validSeeds.size;
@@ -261,17 +276,14 @@ function legacyBuildSeedVector(
   return seed;
 }
 
-function legacyBuildAdjacency(graph: RemnicGraph): {
-  outgoing: Map<string, { to: string; weight: number }[]>;
-  outSum: Map<string, number>;
-} {
+function legacyBuildAdjacency(graph: RemnicGraph): LegacyAdjacency {
   const outgoing = new Map<string, { to: string; weight: number }[]>();
   const outSum = new Map<string, number>();
   for (const edge of graph.edges) {
-    if (!edge || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
+    if (!edge) continue;
     if (!graph.nodes.has(edge.from) || !graph.nodes.has(edge.to)) continue;
     const weight =
-      typeof edge.weight === "number" && Number.isFinite(edge.weight) && edge.weight > 0
+      edge.weight !== undefined && Number.isFinite(edge.weight) && edge.weight > 0
         ? edge.weight
         : 1;
     let bucket = outgoing.get(edge.from);
@@ -299,16 +311,15 @@ function legacyQueryGraph(
     return { rankedNodes: [], iterations: 0, converged: true };
   }
 
-  let damping = typeof options.damping === "number" ? options.damping : LEGACY_DEFAULT_PPR_DAMPING;
+  let damping = options.damping ?? LEGACY_DEFAULT_PPR_DAMPING;
   if (!Number.isFinite(damping) || damping < 0) damping = 0;
   if (damping >= 1) damping = 1 - 1e-9;
 
   let maxIter =
-    typeof options.iterations === "number" ? Math.floor(options.iterations) : LEGACY_DEFAULT_PPR_ITERATIONS;
+    options.iterations !== undefined ? Math.floor(options.iterations) : LEGACY_DEFAULT_PPR_ITERATIONS;
   if (!Number.isFinite(maxIter) || maxIter < 0) maxIter = 0;
 
-  let tolerance =
-    typeof options.tolerance === "number" ? options.tolerance : LEGACY_DEFAULT_PPR_TOLERANCE;
+  let tolerance = options.tolerance ?? LEGACY_DEFAULT_PPR_TOLERANCE;
   if (!Number.isFinite(tolerance) || tolerance < 0) tolerance = 0;
 
   const seed = legacyBuildSeedVector(graph, seedIds, options);
@@ -321,7 +332,7 @@ function legacyQueryGraph(
       const node = graph.nodes.get(id);
       const w =
         node !== undefined &&
-        typeof node.weight === "number" &&
+        node.weight !== undefined &&
         Number.isFinite(node.weight) &&
         node.weight > 0
           ? node.weight
@@ -395,7 +406,7 @@ function legacyQueryGraph(
 
   const topK = options.topK;
   let trimmed: { id: string; score: number }[];
-  if (typeof topK === "number") {
+  if (topK !== undefined) {
     if (topK <= 0) {
       trimmed = [];
     } else if (topK < ranked.length) {
@@ -442,10 +453,7 @@ function makeMemories(): MemoryEdgeSource[] {
   return memories;
 }
 
-function canonicalizeExtraction(result: {
-  nodes: Map<string, RemnicGraphNode>;
-  edges: RemnicGraphEdge[];
-}): { nodes: [string, RemnicGraphNode][]; edges: RemnicGraphEdge[] } {
+function canonicalizeExtraction(result: ExtractionGraph): CanonicalExtraction {
   return {
     nodes: [...result.nodes.entries()],
     edges: result.edges.map((e) => ({ ...e })),
