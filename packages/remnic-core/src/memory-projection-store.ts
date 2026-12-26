@@ -14,6 +14,7 @@ import type {
   MemoryStatus,
 } from "./types.js";
 import { log } from "./logger.js";
+import { lowercasedMemoryFileContent } from "./memory-projection-content-cache.js";
 import { PROJECTION_ROW_CHANGES_SQL } from "./memory-projection-row-changes.js";
 import { applyProjectionRowUpdate } from "./memory-projection-row-updates.js";
 import { ensureMemoryCurrentCategoryStatusIndex } from "./memory-projection-indexes.js";
@@ -863,11 +864,11 @@ export function readProjectedMemoryBrowse(
         let matches = preview.includes(normalizedQuery) || category.includes(normalizedQuery) ||
           entityRef.includes(normalizedQuery) || tags.includes(normalizedQuery);
         if (!matches) {
-          try {
-            matches = fs.readFileSync(filePath, "utf-8").toLowerCase().includes(normalizedQuery);
-          } catch {
-            matches = false;
-          }
+          // Per-row file read is the hot spot of a query browse — an
+          // mtime/size-verified cache keeps page turns and repeated
+          // queries off the disk.
+          const content = lowercasedMemoryFileContent(filePath);
+          matches = content !== null && content.includes(normalizedQuery);
         }
         if (!matches) continue;
         if (total >= options.offset && pageRows.length < options.limit) {
