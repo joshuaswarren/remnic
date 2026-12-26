@@ -179,3 +179,53 @@ test("a summary longer than the budget is skipped, so an older one can still be 
 
   assert.deepEqual(selectedSummaries.map(({ id }) => id), ["0-7"]);
 });
+
+test("history hydration preserves tie order, session scope and UTF-16 receipt offsets", () => {
+  const db = openBetterSqlite3(":memory:");
+  try {
+    applyLcmSchema(db);
+    const archive = new LcmArchive(db);
+    const dag = new LcmDag(db);
+    archive.appendMessage("history", 15, "user", "last turn");
+    const summary = (id: string, depth: number, start: number, end: number, text: string, sessionId = "history") =>
+      dag.insertNode({
+        id,
+        session_id: sessionId,
+        depth,
+        parent_id: null,
+        summary_text: text,
+        token_count: 1,
+        msg_start: start,
+        msg_end: end,
+        escalation: 0,
+        fallback_reason: null,
+      });
+
+    summary("z-first-rollup", 1, 0, 6, "early 🧪");
+    summary("a-tied-rollup", 1, 0, 6, "same range, second row");
+    summary("covered-leaf", 0, 0, 6, "covered leaf");
+    summary("tail-leaf", 0, 7, 15, "fresh 🌿");
+    summary("beyond-tail", 0, 16, 24, "future leaf");
+    summary("other-session", 2, 0, 6, "different session", "other");
+
+    const config = { freshTailTurns: 8, budgetChars: 10_000 };
+    const result = assembleCompressedHistoryWithTrace(dag, archive, "history", config);
+    assert.deepEqual(
+      result.selectedSummaries.map(({ id }) => id),
+      ["z-first-rollup", "tail-leaf"]
+    );
+    const entryTexts = ["**Early session (turns 0-6)** (depth 1):\nearly 🧪", "**Recent (turns 7-15)**:\nfresh 🌿"];
+    assert.equal(result.text, `## Session History (Compressed)\n\n${entryTexts.join("\n\n")}`);
+    assert.deepEqual(
+      result.selectedSummaries.map(({ entryStart, entryEnd }) => result.text.slice(entryStart, entryEnd)),
+      entryTexts
+    );
+    const limited = assembleCompressedHistoryWithTrace(dag, archive, "history", {
+      ...config,
+      budgetChars: entryTexts[1].length - 1,
+    });
+    assert.deepEqual(limited, { text: "", selectedSummaries: [] });
+  } finally {
+    db.close();
+  }
+});
