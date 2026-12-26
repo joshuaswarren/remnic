@@ -1,0 +1,7 @@
+---
+"@remnic/core": patch
+---
+
+Batched graph-edge ingest: one write-lock acquisition and one `appendFile` per graph-type file instead of one per edge. `GraphIndex.onMemoryWritten` previously ran `appendEdge` once per entity sibling — each call paid `ensureGraphsDir` plus a full `withGraphWriteLock` round-trip (exclusive lock create, heartbeat timer, `assertGraphLockHeld`, open/write/close, owner-checked unlink) and one event emit, so a memory with N entity siblings paid N serialized lock acquisitions on the same file. New exported `appendEdges` groups a batch by graph type, flushes each group in a single locked append, and emits the same `edge-added` events per edge; `onMemoryWritten` builds its sibling fan first and flushes it in one acquisition. `appendEdge` is now a one-edge wrapper over `appendEdges`, so single-edge callers keep identical semantics. Rollback/parity preserved: edges are still recorded in the caller's `appended` list before their flush so `GraphEdgeAppendError` carries them for surgical rollback, file order is unchanged, and the #1904 incremental edge-cache accounting is untouched. Lock-acquisition counts are pinned via `graphAppendStats` in `graph-append-batch.test.ts` (40-edge fan: 1 acquisition vs 40); matched microbenchmark in `scripts/bench-graph-append.ts` (sequential `appendEdge` vs `appendEdges` vs `onMemoryWritten`, byte-identical output asserted).
+
+Stability: stable

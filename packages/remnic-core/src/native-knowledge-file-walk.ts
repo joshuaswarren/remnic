@@ -1,50 +1,10 @@
 import path from "node:path";
 import { readdir, stat } from "node:fs/promises";
+// Share the process-wide compiled-glob cache (#4206) with every native-knowledge caller.
+export { compileGlobs, matchesCompiledGlobs } from "./native-knowledge-globs.js";
 
 function toPosixRelative(rootDir: string, filePath: string): string {
   return path.relative(rootDir, filePath).split(path.sep).join("/");
-}
-
-function globToRegExp(glob: string): RegExp {
-  let regex = "^";
-  for (let index = 0; index < glob.length; index += 1) {
-    const char = glob[index]!;
-    const next = glob[index + 1];
-    if (char === "*") {
-      if (next === "*") {
-        if (glob[index + 2] === "/") {
-          regex += "(?:.*/)?";
-          index += 2;
-        } else {
-          regex += ".*";
-          index += 1;
-        }
-      } else {
-        regex += "[^/]*";
-      }
-      continue;
-    }
-    if (char === "?") {
-      regex += ".";
-      continue;
-    }
-    if (char === "/") {
-      regex += "/";
-      continue;
-    }
-    regex += char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  }
-  regex += "$";
-  return new RegExp(regex);
-}
-
-export function compileGlobs(patterns: string[]): RegExp[] {
-  return patterns.map((pattern) => globToRegExp(pattern));
-}
-
-export function matchesCompiledGlobs(notePath: string, patterns: RegExp[]): boolean {
-  if (patterns.length === 0) return false;
-  return patterns.some((pattern) => pattern.test(notePath));
 }
 
 export async function listMarkdownFiles(rootDir: string, pruneGlobs?: RegExp[]): Promise<string[] | null> {
