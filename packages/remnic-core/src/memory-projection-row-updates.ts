@@ -9,6 +9,7 @@
  * same database meanwhile. It used to wait 5 s inside one event-loop turn and
  * was then dropped without a trace (#4018).
  */
+import type BetterSqlite3 from "better-sqlite3";
 import { log } from "./logger.js";
 import { type BetterSqlite3Database, openBetterSqlite3 } from "./runtime/better-sqlite.js";
 
@@ -28,7 +29,7 @@ export interface ProjectionRowUpdate {
  * `lockedTries`: tries that found it locked, each at most one busy timeout long.
  * `dropped`: updates given up because it stayed locked through every try.
  */
-export const projectionRowUpdateStats = { deferred: 0, lockedTries: 0, dropped: 0 };
+export const projectionRowUpdateStats = { deferred: 0, lockedTries: 0, dropped: 0, preparedStatements: 0 };
 
 interface WaitingUpdates {
   /** The latest update of each row, by memory id. */
@@ -56,11 +57,23 @@ function tryUpdates(dbPath: string, updates: Iterable<ProjectionRowUpdate>): boo
   try {
     const opened = openBetterSqlite3(dbPath, { fileMustExist: true, timeout: PROJECTION_ROW_UPDATE_BUSY_TIMEOUT_MS });
     db = opened;
+    // One prepared statement per SQL text for the whole batch: `prepare` is a
+    // full SQL compile, and a deferred queue replays many updates of a few
+    // shapes in this one transaction.
+    // `ReturnType<typeof prepare>` resolves to the single-argument Statement<[BindParameters]>
+    // branch; the statements here take positional binds, so they are `Statement<unknown[]>`.
+    const statements = new Map<string, BetterSqlite3.Statement<unknown[]>>();
     opened
       .transaction(() => {
         for (const update of updates) {
           try {
-            opened.prepare(update.sql).run(...update.params());
+            let statement = statements.get(update.sql);
+            if (statement === undefined) {
+              statement = opened.prepare(update.sql);
+              statements.set(update.sql, statement);
+              projectionRowUpdateStats.preparedStatements += 1;
+            }
+            statement.run(...update.params());
           } catch (error) {
             // One row that cannot be updated must not undo the others. The write
             // lock is held by now, so only a replaced file is a reason to try again.

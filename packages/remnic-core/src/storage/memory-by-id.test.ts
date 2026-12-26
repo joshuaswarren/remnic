@@ -171,3 +171,105 @@ test("the projection finds a file that is not named after its id, without a full
   assert.equal((await storage.getMemoryById("fact-a"))?.path, path.join(dir, "facts/2026-03-01/imported-note.md"));
   assert.equal(fullReads(), 0);
 });
+
+test("a batch read resolves projected ids in request order without a full read", async (t) => {
+  const { dir, storage, fullReads } = await createStore(t);
+  await writeFact(dir, "facts/2026-03-01/fact-a.md", "fact-a", "alpha");
+  await writeFact(dir, "facts/2026-03-01/fact-b.md", "fact-b", "beta");
+  await writeFact(dir, "facts/2026-03-01/imported-note.md", "fact-c", "odd name");
+  await rebuildMemoryProjection({ memoryDir: dir, dryRun: false });
+
+  const memories = await storage.getMemoriesByIds(["fact-b", "fact-c", "fact-a", "fact-b"]);
+  assert.deepEqual(
+    memories.map((memory) => memory?.content.trim() ?? null),
+    ["beta", "odd name", "alpha", "beta"],
+  );
+  assert.equal(fullReads(), 0);
+});
+
+test("a batch read shares one directory walk and one corpus read across misses", async (t) => {
+  const { dir, storage, fullReads } = await createStore(t);
+  await writeFact(dir, "facts/2026-03-01/fact-a.md", "fact-a", "projected");
+  await rebuildMemoryProjection({ memoryDir: dir, dryRun: false });
+  // Written and renamed after the rebuild: the projection still points at the
+  // old path, so both ids only resolve through the name walk.
+  await writeFact(dir, "facts/2026-03-02/fact-b.md", "fact-b", "moved since the projection");
+  await mkdir(path.join(dir, "facts/2026-03-09"), { recursive: true });
+  await rename(path.join(dir, "facts/2026-03-02/fact-b.md"), path.join(dir, "facts/2026-03-09/fact-b.md"));
+
+  let walks = 0;
+  const walk = storage.findExistingMemoryPaths.bind(storage);
+  storage.findExistingMemoryPaths = async (ids, preferred) => {
+    walks += 1;
+    return walk(ids, preferred);
+  };
+
+  const memories = await storage.getMemoriesByIds(["fact-a", "fact-b", "fact-missing"]);
+  assert.deepEqual(
+    memories.map((memory) => memory?.content.trim() ?? null),
+    ["projected", "moved since the projection", null],
+  );
+  // Per-id reads would have walked once per unresolved id and read the corpus
+  // once per still-missing id; the batch shares both.
+  assert.equal(walks, 1);
+  assert.equal(fullReads(), 1);
+});
+
+test("cold and cached batch lookups both keep the first file with a duplicate ID", async (t) => {
+  const { dir, storage, fullReads } = await createStore(t);
+  const id = "fact-duplicate";
+  // Neither filename matches the ID; no projection exists, so only a corpus scan can resolve it.
+  await writeFact(dir, "facts/2026-03-01/import-a.md", id, "content A");
+  await writeFact(dir, "facts/2026-03-01/import-b.md", id, "content B");
+
+  async function checkParity(reader: StorageManager): Promise<void> {
+    const first = await reader.getMemoryById(id);
+    assert.ok(first);
+    const batch = await reader.getMemoriesByIds([id, "fact-missing", id]);
+    assert.deepEqual(batch.map((memory) => memory?.path ?? null), [first.path, null, first.path]);
+  }
+
+  await checkParity(new StorageManager(dir, undefined, false));
+  // The hot cache stays a miss while the corpus version sentinel is 0 (issue
+  // #1902); ensureDirectories seeds it once, the same path the daemon runs at startup.
+  await storage.ensureDirectories();
+  const corpus = await storage.readAllMemories();
+  assert.equal(corpus.filter((memory) => memory.frontmatter.id === id).length, 2);
+  const scans = fullReads();
+  await checkParity(storage);
+  assert.equal(fullReads(), scans, "the warm batch never falls back to reading the corpus");
+});
+
+test("a cached full read answers a batch lookup without file reads", async (t) => {
+  const { storage } = await createStore(t);
+  const first = await storage.writeMemory("fact", "The first batch member.", { source: "test" });
+  const second = await storage.writeMemory("fact", "The second batch member.", { source: "test" });
+  await storage.readAllMemories();
+  let fileReads = 0;
+  const readOne = storage.readMemoryByPath.bind(storage);
+  storage.readMemoryByPath = async (filePath) => {
+    fileReads += 1;
+    return readOne(filePath);
+  };
+
+  const memories = await storage.getMemoriesByIds([second.id, first.id, "fact-missing", first.id]);
+  assert.deepEqual(
+    memories.map((memory) => memory?.frontmatter.id ?? null),
+    [second.id, first.id, null, first.id],
+  );
+  assert.equal(fileReads, 0);
+});
+
+test("archived and cold memories stay out of a batch lookup by id", async (t) => {
+  const { dir, storage } = await createStore(t);
+  await writeFact(dir, "facts/2026-03-01/fact-a.md", "fact-a", "active");
+  await writeFact(dir, "archive/2026-03-01/fact-old.md", "fact-old", "archived");
+  await writeFact(dir, "cold/facts/2026-03-01/fact-cold.md", "fact-cold", "cold");
+  await rebuildMemoryProjection({ memoryDir: dir, dryRun: false });
+
+  const memories = await storage.getMemoriesByIds(["fact-old", "fact-a", "fact-cold"]);
+  assert.deepEqual(
+    memories.map((memory) => memory?.content.trim() ?? null),
+    [null, "active", null],
+  );
+});

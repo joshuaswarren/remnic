@@ -33,12 +33,14 @@ import type { RecallNavigationConfig } from "./recall-navigation-config.js";
 import type { MemoryFile, RecallDisclosure } from "./types.js";
 
 /** Navigation reads touch only these storage members. */
-export type NavigationStorage = Pick<StorageManagerLike, "dir" | "getMemoryById" | "readMemoriesWindow">;
+export type NavigationStorage = Pick<StorageManagerLike, "dir" | "getMemoryById" | "getMemoriesByIds" | "readMemoriesWindow">;
 
 /** Structural stand-in so this module does not import StorageManager directly. */
 interface StorageManagerLike {
   dir: string;
   getMemoryById(id: string): Promise<MemoryFile | null>;
+  /** Batched by-id reads; storages without it are walked one id at a time. */
+  getMemoriesByIds?(ids: readonly string[]): Promise<(MemoryFile | null)[]>;
   readMemoriesWindow(options?: { maxMemories?: number }): Promise<{ memories: MemoryFile[] }>;
 }
 
@@ -382,12 +384,22 @@ export async function runRecallNavigation(
     if (!selection.ok) {
       return errorResult(request, selection.error, `traverse refused: ${selection.error}`);
     }
+    // Neighbors resolve through the SAME namespace storage: a link pointing
+    // at a memory in another namespace simply is not found here, so a stale
+    // or foreign edge can never leak content across namespaces.
+    // One batched read resolves every neighbor against the projection instead
+    // of opening it once per hop.
+    const neighborIds = selection.neighbors.map((neighbor) => neighbor.targetId);
+    const neighborMemories: (MemoryFile | null)[] = [];
+    const batchedNeighbors = await storage.getMemoriesByIds?.(neighborIds);
+    if (batchedNeighbors === undefined) {
+      for (const id of neighborIds) neighborMemories.push(await storage.getMemoryById(id));
+    } else {
+      neighborMemories.push(...batchedNeighbors);
+    }
     const items: NavigationItem[] = [];
-    for (const neighbor of selection.neighbors) {
-      // Neighbors resolve through the SAME namespace storage: a link pointing
-      // at a memory in another namespace simply is not found here, so a stale
-      // or foreign edge can never leak content across namespaces.
-      const neighborMemory = await storage.getMemoryById(neighbor.targetId);
+    for (const [index, neighbor] of selection.neighbors.entries()) {
+      const neighborMemory = neighborMemories[index];
       if (!neighborMemory) continue;
       items.push(toNavigationItem(shapeMemorySummary(neighborMemory, storage.dir, "chunk"), { linkType: neighbor.linkType }));
     }
