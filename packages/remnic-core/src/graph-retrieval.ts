@@ -568,23 +568,20 @@ export interface ExtractGraphEdgesOptions {
 // after `Source:` is bounded by the terminal `]`.
 const CITATION_REGEX = /\[Source:([^\]\n[]+)\]/gi;
 
-/**
- * Parse `key=value` pairs out of a citation body. Whitespace-tolerant and
- * case-insensitive: keys are normalized to lowercase so callers can do
- * `fields.agent` without worrying about `[Source: Agent=...]` variants.
- */
-function parseCitationFields(body: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const rawPart of body.split(",")) {
-    const part = rawPart.trim();
-    if (!part) continue;
-    const eq = part.indexOf("=");
-    if (eq <= 0) continue;
-    const key = part.slice(0, eq).trim().toLowerCase();
-    const value = part.slice(eq + 1).trim();
-    if (key && value) out[key] = value;
+// Scan backward because the last nonempty agent field wins.
+function parseCitationAgent(body: string): string | undefined {
+  let end = body.length;
+  while (end > 0) {
+    const comma = body.lastIndexOf(",", end - 1);
+    const field = body.slice(comma + 1, end);
+    const eq = field.indexOf("=");
+    if (eq > 0 && field.slice(0, eq).trim().toLowerCase() === "agent") {
+      const agent = field.slice(eq + 1).trim();
+      if (agent) return agent;
+    }
+    end = comma;
   }
-  return out;
+  return undefined;
 }
 
 /**
@@ -693,14 +690,15 @@ export function extractGraphEdges(
         }
       }
     }
-    if (typeof memory.content === "string" && memory.content.length > 0) {
+    const content = memory.content;
+    if (typeof content === "string" && content.length > 0) {
       CITATION_REGEX.lastIndex = 0;
       let match: RegExpExecArray | null;
       let agentIds: string[] | undefined;
-      while ((match = CITATION_REGEX.exec(memory.content)) !== null) {
+      while ((match = CITATION_REGEX.exec(content)) !== null) {
         const body = match[1];
         if (!body) continue;
-        const agent = parseCitationFields(body).agent;
+        const agent = parseCitationAgent(body);
         if (!agent) continue;
         const agentId = `agent:${agent}`;
         (agentIds ??= []).push(agentId);

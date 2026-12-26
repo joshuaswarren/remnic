@@ -67,9 +67,27 @@ test("extractGraphEdges preserves citation match order across a single content",
   );
 });
 
+test("extractGraphEdges reads the body once and uses the last nonempty agent field", () => {
+  let reads = 0;
+  const result = extractGraphEdges([
+    {
+      id: "mem/source",
+      get content() {
+        reads += 1;
+        return "[Source: agent=old, Agent = current=writer, agent= , turn=8, note] [Source: Agent=other]";
+      },
+    },
+  ]);
+  assert.deepEqual(
+    result.edges.map((edge) => edge.to),
+    ["agent:current=writer", "agent:other"],
+  );
+  assert.equal(reads, 1);
+});
+
 test("extractGraphEdges ignores citations without an agent field", () => {
   const memories: MemoryEdgeSource[] = [
-    { id: "mem/no-agent", content: "body [Source: turn=3, model=x]" },
+    { id: "mem/no-agent", content: "body [Source:,turn=3, model=x,]" },
   ];
   const result = extractGraphEdges(memories);
   assert.deepEqual(sortedEdges(result), []);
