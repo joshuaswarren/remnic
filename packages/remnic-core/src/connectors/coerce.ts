@@ -133,3 +133,16 @@ export function coerceBooleanLike(value: unknown, label?: string): boolean | und
   }
   return coerceBool(value, label);
 }
+
+/**
+ * Boundary guard for untyped config JSON: a finite number or nothing.
+ * `Number.isFinite` rejects non-numbers and non-finite values alike, so no
+ * runtime `typeof` is needed here.
+ */
+export function isFiniteNumber(
+  // config JSON arrives untyped; this guard IS the boundary decoder
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters
+  value: unknown,
+): value is number {
+  return Number.isFinite(value);
+}
