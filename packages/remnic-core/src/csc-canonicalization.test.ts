@@ -142,6 +142,39 @@ test("distinct slot values in one cluster keep distinct canonical keys", () => {
   assert.deepEqual(result.clusters[0]!.anchors.objects, ["austin", "dallas"]);
 });
 
+test("numeric prefixes never merge: '10' and '100' keep distinct keys", () => {
+  const result = canonicalizeFactsCsc(
+    [
+      fact("ten", { subject: "alice", predicate: "picked", object: "10" }),
+      fact("hundred", { subject: "alice", predicate: "picked", object: "100" }),
+    ],
+    [vec(0), vec(0.5)],
+    { neighborCount: 1, similarityThreshold: 0.9 },
+  );
+  assert.equal(result.clusters.length, 1);
+  const [ten, hundred] = result.facts;
+  assert.equal(ten!.object, "10");
+  assert.equal(hundred!.object, "100");
+  assert.notEqual(ten!.canonicalKey, hundred!.canonicalKey);
+});
+
+test("an ambiguous abbreviation merges nothing", () => {
+  const result = canonicalizeFactsCsc(
+    [
+      fact("aus", { subject: "alice", predicate: "lives in", object: "aus" }),
+      fact("austin", { subject: "alice", predicate: "lives in", object: "austin" }),
+      fact("australia", { subject: "alice", predicate: "lives in", object: "australia" }),
+    ],
+    [vec(0), vec(0.4), vec(0.8)],
+    { neighborCount: 2, similarityThreshold: 0.9 },
+  );
+  assert.equal(result.clusters.length, 1);
+  const keys = result.facts.map((f) => f.canonicalKey);
+  assert.equal(new Set(keys).size, 3, "aus could mean austin or australia — no merge");
+  assert.equal(result.facts[1]!.object, "austin");
+  assert.equal(result.facts[2]!.object, "australia");
+});
+
 test("a partial claim never gains fields it does not state", () => {
   const result = canonicalizeFactsCsc(
     [

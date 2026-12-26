@@ -20,14 +20,15 @@
  *      deterministic component partition so identical inputs always
  *      produce identical clusters.
  *   4. Each cluster maintains a canonicalization history
- *      Λ = (S, P, O): per field, normalized forms elect canonical
- *      strings in input order, and a later member's field rewrites to
- *      an elected form only when the two are alias forms — one is a
- *      tokenwise abbreviation of the other ("josh warren" ~ "joshua
- *      warren"). A genuinely distinct value elects its own canonical
- *      and keeps a distinct key: cluster membership never merges
- *      different claims. A field a member lacks stays empty — a
- *      partial claim is not the same statement.
+ *      Λ = (S, P, O): per field, distinct normalized forms elect
+ *      canonical strings in first-seen order, and a member's field
+ *      rewrites to an elected form only when it is an unambiguous
+ *      abbreviation of that single form ("josh warren" ~ "joshua
+ *      warren") — a form abbreviating two distinct values merges
+ *      nothing ("aus" before "austin" and "australia"), and pure
+ *      numbers never abbreviate ("10" vs "100"). Distinct slot values
+ *      always keep distinct keys. A field a member lacks stays
+ *      empty — a partial claim is not the same statement.
  *   5. Clusters smaller than `minClusterSize` canonicalize history-free
  *      (each fact keeps its own normalized forms — matching T-MEM's
  *      small-cluster path that skips history-conditioned rewriting).
@@ -91,7 +92,7 @@ export interface CscCluster {
   factIds: string[];
   /** True when the cluster fell below `minClusterSize` — no history applied. */
   historyFree: boolean;
-  /** Elected canonical forms per field, first-seen order; alias forms rewrite to their elected canonical and never register. */
+  /** Elected canonical forms per field, first-seen order; unambiguous abbreviation forms rewrite to their elected canonical and never register. */
   anchors: { subjects: string[]; predicates: string[]; objects: string[] };
 }
 
@@ -133,6 +134,16 @@ function cscNormalize(surface: string): string {
 const CSC_ZERO_NORM_SIMILARITY = -2;
 
 function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
+  // Identical vectors score exactly 1: accumulation can round down to
+  // 0.9999999999999998, which would wrongly reject the pair at
+  // similarityThreshold 1.
+  if (a.length === b.length) {
+    let identical = a.length > 0;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) { identical = false; break; }
+    }
+    if (identical) return 1;
+  }
   // Accumulate on max-scaled components: raw products overflow to
   // Infinity for components like 1e200 (dot/norms NaN out), and tiny
   // magnitudes like 1e-200 underflow the norms to 0, which would read as
@@ -159,6 +170,25 @@ function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
+/** Fail-closed embedding checks shared by both entry points. */
+function validateCscEmbeddings(embeddings: readonly (readonly number[])[]): void {
+  let dim: number | null = null;
+  for (const embedding of embeddings) {
+    if (!Array.isArray(embedding) || embedding.length === 0) {
+      throw new TypeError("csc: every embedding must be a non-empty number array");
+    }
+    if (dim === null) dim = embedding.length;
+    if (embedding.length !== dim) {
+      throw new TypeError("csc: embeddings must share one dimension");
+    }
+    for (const component of embedding) {
+      if (!Number.isFinite(component)) {
+        throw new TypeError("csc: embedding components must be finite numbers");
+      }
+    }
+  }
+}
+
 /**
  * Mutual-kNN edges over `embeddings`: (i, j) with i < j iff j is among i's
  * `neighborCount` nearest neighbors AND i is among j's. Similarity ties
@@ -168,6 +198,10 @@ export function computeCscMutualKnnEdges(
   embeddings: readonly (readonly number[])[],
   neighborCount: number,
 ): Array<[number, number]> {
+  if (!Number.isInteger(neighborCount) || neighborCount < 1) {
+    throw new TypeError(`csc: neighborCount must be an integer >= 1, got ${neighborCount}`);
+  }
+  validateCscEmbeddings(embeddings);
   const n = embeddings.length;
   const k = Math.min(neighborCount, Math.max(0, n - 1));
   if (k === 0) return [];
@@ -191,29 +225,68 @@ export function computeCscMutualKnnEdges(
   return edges;
 }
 
+/** A pure number is a value, not an abbreviation: "10" never stands for "100". */
+const CSC_NUMERIC_TOKEN = /^\d+$/;
+
 /**
- * Two normalized surface forms are aliases when one token sequence is a
- * tokenwise abbreviation of the other: every token of the shorter form is a
- * character prefix of the same-position token of the longer ("josh warren"
+ * `shorter` abbreviates `longer` when every token of `shorter` is a
+ * character prefix of the same-position token of `longer` ("josh warren"
  * ~ "joshua warren", "live in" ~ "lives in", "nyc" ~ "nyc office").
- * Genuinely different values ("austin" vs "dallas") are never aliases, so
- * distinct slot values can never collapse onto one canonical key.
+ * Genuinely different values ("austin" vs "dallas", "10" vs "100") are
+ * never aliases, so distinct slot values can never collapse onto one
+ * canonical key.
  */
-function isAliasForm(a: string, b: string): boolean {
-  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
+function abbreviatesForm(shorter: string, longer: string): boolean {
+  if (shorter === longer || shorter.length > longer.length) return false;
   const shortTokens = shorter.split(" ");
   const longTokens = longer.split(" ");
   if (shortTokens.length > longTokens.length) return false;
-  return shortTokens.every((token, i) => longTokens[i]!.startsWith(token));
+  return shortTokens.every((token, i) => {
+    const longToken = longTokens[i]!;
+    if (!longToken.startsWith(token)) return false;
+    if (token !== longToken && CSC_NUMERIC_TOKEN.test(token)) return false;
+    return true;
+  });
 }
 
-/** Rewrite `form` onto the first elected form it aliases, else register it as a new elected form. */
-function electAliasForm(form: string, elected: string[]): string {
-  for (const canonical of elected) {
-    if (isAliasForm(form, canonical)) return canonical;
+/**
+ * Map each distinct normalized form to its cluster-elected canonical.
+ * A shorter form merges onto a longer one only when that longer is the
+ * UNIQUE form it abbreviates — an ambiguous abbreviation ("aus" standing
+ * before both "austin" and "australia") merges nothing, so ambiguous
+ * short forms keep their own keys instead of absorbing distinct values.
+ * The canonical of a merged class is its first-seen member.
+ */
+function buildCanonicalFieldMap(forms: readonly string[]): Map<string, string> {
+  const parent = new Map<string, string>();
+  for (const form of forms) parent.set(form, form);
+  const find = (x: string): string => {
+    let root = parent.get(x)!;
+    while (parent.get(root) !== root) root = parent.get(root)!;
+    return root;
+  };
+  for (const shorter of forms) {
+    const longers = forms.filter(
+      (longer) => longer !== shorter && abbreviatesForm(shorter, longer),
+    );
+    if (longers.length === 1) {
+      const rShort = find(shorter);
+      const rLong = find(longers[0]!);
+      if (rShort !== rLong) parent.set(rLong, rShort);
+    }
   }
-  elected.push(form);
-  return form;
+  const canonicalByRoot = new Map<string, string>();
+  const map = new Map<string, string>();
+  for (const form of forms) {
+    const root = find(form);
+    let canonical = canonicalByRoot.get(root);
+    if (canonical === undefined) {
+      canonical = form;
+      canonicalByRoot.set(root, canonical);
+    }
+    map.set(form, canonical);
+  }
+  return map;
 }
 
 /**
@@ -246,21 +319,7 @@ export function canonicalizeFactsCsc(
   if (embeddings.length !== facts.length) {
     throw new TypeError(`csc: embeddings.length ${embeddings.length} must equal facts.length ${facts.length}`);
   }
-  let dim: number | null = null;
-  for (const embedding of embeddings) {
-    if (!Array.isArray(embedding) || embedding.length === 0) {
-      throw new TypeError("csc: every embedding must be a non-empty number array");
-    }
-    if (dim === null) dim = embedding.length;
-    if (embedding.length !== dim) {
-      throw new TypeError("csc: embeddings must share one dimension");
-    }
-    for (const component of embedding) {
-      if (!Number.isFinite(component)) {
-        throw new TypeError("csc: embedding components must be finite numbers");
-      }
-    }
-  }
+  validateCscEmbeddings(embeddings);
   for (const fact of facts) {
     if (fact.id !== String(fact.id) || fact.id.length === 0) {
       throw new TypeError("csc: every fact needs a non-empty string id");
@@ -315,14 +374,51 @@ export function canonicalizeFactsCsc(
   }
 
   // Batch-wise canonicalization: facts processed in input order within a
-  // cluster; per field the first nonempty normalized form elects a
-  // canonical string and later ALIAS forms rewrite onto it, while a
-  // distinct value elects its own canonical — the cluster never merges
-  // facts that differ in a real slot value.
+  // cluster; per field, distinct normalized forms elect canonicals and a
+  // member's field rewrites only onto an unambiguous abbreviation target —
+  // the cluster never merges facts that differ in a real slot value.
   const out = new Array<CscCanonicalizedFact>(facts.length);
   for (const [clusterIdx, members] of components.entries()) {
     const historyFree = clusters[clusterIdx]!.historyFree;
-    const elected = { subjects: [] as string[], predicates: [] as string[], objects: [] as string[] };
+    // Pass 1 (conditioned clusters only): collect each field's distinct
+    // normalized forms, then elect canonicals — merges require an
+    // UNAMBIGUOUS abbreviation so distinct values keep distinct keys.
+    // A fact whose normalizer throws is skipped here and degrades below.
+    let fieldMaps: {
+      subjects: Map<string, string>;
+      predicates: Map<string, string>;
+      objects: Map<string, string>;
+    } | null = null;
+    if (!historyFree) {
+      const seen: { subjects: string[]; predicates: string[]; objects: string[] } = {
+        subjects: [],
+        predicates: [],
+        objects: [],
+      };
+      for (const member of members) {
+        const fact = facts[member]!;
+        try {
+          const s = fact.subject === undefined ? "" : normalize(fact.subject);
+          const p = fact.predicate === undefined ? "" : normalize(fact.predicate);
+          const o = fact.object === undefined ? "" : normalize(fact.object);
+          if (s !== "" && !seen.subjects.includes(s)) seen.subjects.push(s);
+          if (p !== "" && !seen.predicates.includes(p)) seen.predicates.push(p);
+          if (o !== "" && !seen.objects.includes(o)) seen.objects.push(o);
+        } catch {
+          // Per-fact fallback applies in pass 2.
+        }
+      }
+      fieldMaps = {
+        subjects: buildCanonicalFieldMap(seen.subjects),
+        predicates: buildCanonicalFieldMap(seen.predicates),
+        objects: buildCanonicalFieldMap(seen.objects),
+      };
+      clusters[clusterIdx]!.anchors = {
+        subjects: [...new Set(fieldMaps.subjects.values())],
+        predicates: [...new Set(fieldMaps.predicates.values())],
+        objects: [...new Set(fieldMaps.objects.values())],
+      };
+    }
     for (const member of members) {
       const fact = facts[member]!;
       try {
@@ -330,13 +426,13 @@ export function canonicalizeFactsCsc(
         let predicate = fact.predicate === undefined ? "" : normalize(fact.predicate);
         let object = fact.object === undefined ? "" : normalize(fact.object);
         const hasStructured = subject !== "" || predicate !== "" || object !== "";
-        if (!historyFree && hasStructured) {
+        if (fieldMaps !== null && hasStructured) {
           // Cluster-conditioned rewrite: a present field maps onto an
           // elected canonical only as an alias form; an absent field stays
           // absent — a partial claim is not the same statement.
-          if (subject !== "") subject = electAliasForm(subject, elected.subjects);
-          if (predicate !== "") predicate = electAliasForm(predicate, elected.predicates);
-          if (object !== "") object = electAliasForm(object, elected.objects);
+          if (subject !== "") subject = fieldMaps.subjects.get(subject) ?? subject;
+          if (predicate !== "") predicate = fieldMaps.predicates.get(predicate) ?? predicate;
+          if (object !== "") object = fieldMaps.objects.get(object) ?? object;
         }
         const canonicalKey = hasStructured
           ? JSON.stringify(["spo", subject, predicate, object])
@@ -369,11 +465,6 @@ export function canonicalizeFactsCsc(
         };
       }
     }
-    clusters[clusterIdx]!.anchors = {
-      subjects: [...elected.subjects],
-      predicates: [...elected.predicates],
-      objects: [...elected.objects],
-    };
   }
 
   return { clusters, facts: out };

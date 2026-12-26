@@ -4055,7 +4055,7 @@ export class RecallInternalCoordinator {
               recallNamespaces,
               retrievalQuery,
               undefined,
-              { asOfMs, asOfTsMs, stateViewActive, needCurrentOnly: options.needCurrentOnly, requestingConnector: options.sourceConnector, dropUnresolved: asOfMs !== undefined || asOfTsMs !== undefined },
+              { asOfMs, asOfTsMs, stateViewActive, needCurrentOnly: options.needCurrentOnly, requestingConnector: options.sourceConnector, dropUnresolved: asOfMs !== undefined || asOfTsMs !== undefined || options.needCurrentOnly === true },
             );
             xrayBranchPoolSize.hot_embedding = Math.max(
               xrayBranchPoolSize.hot_embedding,
@@ -4274,7 +4274,7 @@ export class RecallInternalCoordinator {
               recallNamespaces,
               retrievalQuery,
               undefined,
-              { asOfMs, asOfTsMs, stateViewActive, needCurrentOnly: options.needCurrentOnly, requestingConnector: options.sourceConnector, dropUnresolved: asOfMs !== undefined || asOfTsMs !== undefined },
+              { asOfMs, asOfTsMs, stateViewActive, needCurrentOnly: options.needCurrentOnly, requestingConnector: options.sourceConnector, dropUnresolved: asOfMs !== undefined || asOfTsMs !== undefined || options.needCurrentOnly === true },
             );
             // MMR runs on the pre-truncation pool (see the hot-embedding branch).
             xrayBranchPoolSize.hot_embedding = Math.max(
