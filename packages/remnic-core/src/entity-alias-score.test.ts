@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { prepareAliasQuery, scoreAliasMatch } from "./entity-alias-score.js";
+import {
+  prepareAlias,
+  prepareAliasQuery,
+  scoreAliasMatch,
+  scorePreparedAliasMatch,
+} from "./entity-alias-score.js";
+import { legacyScoreAliasMatch } from "./testing/legacy-entity-alias-score.js";
 
 test("an affix-only alias no longer phrase-matches every query of that kind", () => {
   // The #682 contamination guard refused affix-only evidence through the
@@ -45,4 +51,27 @@ test("a two-word alias keeps the full phrase bonus when its second word is short
   // filtered token count (which would drop "b" and score 9).
   const query = prepareAliasQuery("did you see plan b yet");
   assert.equal(scoreAliasMatch(query, "Plan B"), 10);
+});
+
+test("prepared-alias scoring is identical to the pre-change algorithm across sweeps", () => {
+  const queries = [
+    "say more about ǰones", "Tell me about Alice", "who is person alice", "do I use R for stats",
+    "did you see plan b yet", "person", "Team Sync notes", "érin?",
+    "what about that x", "", "Alice Example Alice Example",
+  ];
+  const aliases = [
+    "Alice Example", "Person", "person", "Person-A1", "R", "Plan B",
+    "Team", "team sync", "", "  ", "Alice", "é x", "x", "Bob Alt1 Person",
+    "ALICE  EXAMPLE!!", "example alice", "J̌ones Lab",
+  ];
+  for (const query of queries) {
+    const prepared = prepareAliasQuery(query);
+    for (const alias of aliases) {
+      assert.equal(
+        scorePreparedAliasMatch(prepared, prepareAlias(alias)),
+        legacyScoreAliasMatch(prepared, alias),
+        `prepared score must equal legacy score for query=${JSON.stringify(query)} alias=${JSON.stringify(alias)}`,
+      );
+    }
+  }
 });

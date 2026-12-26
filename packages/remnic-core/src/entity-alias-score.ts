@@ -16,11 +16,34 @@ export function prepareAliasQuery(query: string): AliasQuery {
   return { normalized, tokens: new Set(tokenize(normalized)) };
 }
 
+/** The alias side of the score, normalized once per index entry instead of
+ * once per (query × alias) pair — the entity index is immutable for a recall,
+ * so callers cache these per index. */
+export interface PreparedAlias {
+  alias: string;
+  normalized: string;
+  tokens: string[];
+}
+
+export function prepareAlias(alias: string): PreparedAlias {
+  const normalized = normalizeEntityText(alias);
+  // tokenize() re-normalizes its input and that second pass is NOT a no-op:
+  // NFC runs before lowercasing, so "J̌" normalizes to decomposed
+  // "ǰ", then lowercases — only the second normalize composes it to
+  // "ǰ". Splitting `normalized` directly would emit the decomposed
+  // token and miss the composed query form.
+  return { alias, normalized, tokens: tokenize(normalized) };
+}
+
 export function scoreAliasMatch(query: AliasQuery, alias: string): number {
-  const normalizedAlias = normalizeEntityText(alias);
+  return scorePreparedAliasMatch(query, prepareAlias(alias));
+}
+
+export function scorePreparedAliasMatch(query: AliasQuery, prepared: PreparedAlias): number {
+  const normalizedAlias = prepared.normalized;
   if (!normalizedAlias) return 0;
   if (query.normalized === normalizedAlias) return 10;
-  const aliasTokens = tokenize(normalizedAlias);
+  const aliasTokens = prepared.tokens;
   // The phrase hit earns its bonus only on distinctive evidence, the same
   // rule the token-overlap path below enforces: an alias made only of
   // generic affix tokens ("person", "team") phrase-matches nearly every
