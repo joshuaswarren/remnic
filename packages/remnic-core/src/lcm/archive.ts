@@ -234,8 +234,8 @@ export class LcmArchive {
 
     const stmt = this.db.prepare(
       limit === undefined
-        ? "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index"
-        : "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index LIMIT ?",
+        ? "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index, id"
+        : "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index, id LIMIT ?",
     );
     // SAFETY: the statement selects the lcm_messages row shape.
     const rows = (

@@ -258,6 +258,97 @@ test("a failed week is retried after the ISO boundary, before the newly due week
   }
 });
 
+test("a succeeded retry clears retryWeekId so later ticks move directly to the due week", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-weekly-cron-"));
+  let now = new Date("2026-03-18T12:00:00.000Z");
+  let fail = true;
+  const done = new Set<string>();
+  const checked: string[] = [];
+  const calls: string[] = [];
+  try {
+    const { handle, timers } = startFor(memoryDir, {
+      now: () => now,
+      weekDone: async (weekId) => {
+        checked.push(weekId);
+        return done.has(weekId);
+      },
+      markWeekDone: async (weekId) => {
+        done.add(weekId);
+      },
+      synthesizeWeekly: async (weekId) => {
+        calls.push(weekId);
+        if (fail) throw new Error("synthesis unavailable");
+      },
+    });
+    await handle.whenIdle();
+    const w1 = previousIsoWeekId(now);
+    assert.deepEqual(calls, [w1]);
+
+    fail = false;
+    now = new Date(now.getTime() + 7 * 86_400_000);
+    const w2 = previousIsoWeekId(now);
+    timers.armed.at(-1)?.fn();
+    await handle.whenIdle();
+    assert.deepEqual(calls, [w1, w1, w2]);
+
+    // If retryWeekId stayed pinned to w1, the next boundary tick would re-check
+    // (and if the marker were absent, re-synthesize) w1 instead of going
+    // straight to w3.
+    done.delete(w1);
+    now = new Date(now.getTime() + 7 * 86_400_000);
+    const w3 = previousIsoWeekId(now);
+    timers.armed.at(-1)?.fn();
+    await handle.whenIdle();
+    assert.deepEqual(checked, [w1, w1, w2, w3]);
+    assert.deepEqual(calls, [w1, w1, w2, w3]);
+    await handle.stop();
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("stop during a catch-up retry does not start the newly due week", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-weekly-cron-"));
+  let now = new Date("2026-03-18T12:00:00.000Z");
+  let fail = true;
+  let releaseRetry: (() => void) | undefined;
+  const retryGate = new Promise<void>((resolve) => {
+    releaseRetry = resolve;
+  });
+  let retryStarted: (() => void) | undefined;
+  const onRetryStart = new Promise<void>((resolve) => {
+    retryStarted = resolve;
+  });
+  const calls: string[] = [];
+  try {
+    const { handle, timers } = startFor(memoryDir, {
+      now: () => now,
+      synthesizeWeekly: async (weekId) => {
+        calls.push(weekId);
+        if (fail) throw new Error("synthesis unavailable");
+        if (calls.length === 2) {
+          retryStarted?.();
+          await retryGate;
+        }
+      },
+    });
+    await handle.whenIdle();
+    const failed = previousIsoWeekId(now);
+
+    fail = false;
+    now = new Date(now.getTime() + 7 * 86_400_000);
+    timers.armed.at(-1)?.fn();
+    await onRetryStart;
+
+    const stopping = handle.stop();
+    releaseRetry?.();
+    await stopping;
+    assert.deepEqual(calls, [failed, failed]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
 test("a later artifact failure does not leave the weekly report marker", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-weekly-cron-"));
   const weekId = previousIsoWeekId(new Date("2026-03-18T12:00:00.000Z"));
