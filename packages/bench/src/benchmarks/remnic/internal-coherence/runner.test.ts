@@ -28,6 +28,10 @@ import type { ResolvedRunBenchmarkOptions } from "../../../types.js";
 // surface is never reached by this deterministic benchmark, so the fake is
 // stubbed and the record is closed with the established idiom cast.
 function baseOptions(): ResolvedRunBenchmarkOptions {
+  // SAFETY: the deterministic runner reads only benchmark/mode and the
+  // candidate override; the adapter members are never invoked, mirroring
+  // the bounded-memory-contracts test helper.
+  // oxlint-disable-next-line anti-slop/no-chained-type-assertions
   return {
     benchmark: internalCoherenceDefinition,
     benchmarkTier: internalCoherenceDefinition.tier,
@@ -47,10 +51,6 @@ function baseOptions(): ResolvedRunBenchmarkOptions {
     remnicConfig: {},
     seed: 0,
     onTaskComplete: () => {},
-    // SAFETY: the deterministic runner reads only benchmark/mode and the
-    // candidate override; the adapter members are never invoked, mirroring
-    // the bounded-memory-contracts test helper this mirrors.
-    // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
   } as unknown as ResolvedRunBenchmarkOptions;
 }
 

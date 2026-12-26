@@ -1221,16 +1221,16 @@ const MISSING_BENCH_RUNTIME_HINT =
  * the bench-side remnicConfigFlagOn contract: absent/false-ish are off,
  * true/"true"/"1"/"yes"/"on" are on, anything else is a named failure).
  */
-// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type -- the record is
-// JSON.parse output of the user's own remnic config; this function is the
-// boundary that gives its flag values their contract.
+// The record is JSON.parse output of the user's own remnic config; this
+// function is the boundary that gives its flag values their contract.
+// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
 function remnicConfigFlagOn(record: Record<string, unknown>, key: string): boolean {
   const value = record[key];
   if (value === undefined || value === null) return false;
   if (value === true) return true;
   if (value === false) return false;
   if (Object.prototype.toString.call(value) === "[object String]") {
-    const normalized = value.trim().toLowerCase();
+    const normalized = String(value).trim().toLowerCase();
     if (["true", "1", "yes", "on"].includes(normalized)) return true;
     if (["false", "0", "no", "off", ""].includes(normalized)) return false;
   }
@@ -1239,9 +1239,9 @@ function remnicConfigFlagOn(record: Record<string, unknown>, key: string): boole
   );
 }
 
-// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type -- the raw
-// config document is parsed, not typed, until each consumer narrows its own
-// keys; remnicConfigFlagOn is that narrowing for the gate flag.
+// The raw config document is parsed, not typed, until each consumer narrows
+// its own keys; remnicConfigFlagOn is that narrowing for the gate flag.
+// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
 function readRawRemnicConfigRecord(): Record<string, unknown> {
   const configPath = resolveConfigPath();
   const raw = fs.existsSync(configPath)
@@ -3699,7 +3699,7 @@ function loadStandaloneConvergeCommandConfig(): PluginConfig {
 }
 
 function parseConvergePluginConfig(value: unknown): PluginConfig | undefined {
-  if (value === null || Object.prototype.toString.call(value) !== "[object Object]" || Array.isArray(value)) return undefined;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
   if (Object.keys(value as Record<string, unknown>).length === 0) return undefined;
   // Present and non-empty config is authoritative. Parse strictly — any invalid value
   // (unknown key, bad policy, malformed/nested structure) MUST surface as an error,
@@ -4068,7 +4068,7 @@ function parseOpenclawPluginState(
 }
 
 function readOpenclawHooksPolicy(value: unknown): Record<string, unknown> {
-  return value && Object.prototype.toString.call(value) === "[object Object]" && !Array.isArray(value)
+  return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
 }
@@ -11724,11 +11724,7 @@ async function cmdOpenclawInstall(opts: OpenclawInstallOptions): Promise<void> {
     const dryRunEntries = dryRunPlugins.entries as Record<string, unknown> | undefined;
     const entrySummary = dryRunEntries
       ? Object.keys(dryRunEntries).map((k) => {
-          // display-only dry-run summary over a plugin document whose shape the
-          // writer owns; the summary narrows just the two printed keys.
-          // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
           const cfg = (dryRunEntries[k] as Record<string, unknown>)?.config as Record<string, unknown> | undefined;
-          // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
           const hooks = (dryRunEntries[k] as Record<string, unknown>)?.hooks as Record<string, unknown> | undefined;
           return `  ${k}: { hooks: { allowConversationAccess: ${hooks?.allowConversationAccess ?? "(unset)"} }, config: { memoryDir: ${cfg?.memoryDir ?? "(unset)"}, ... } }`;
         }).join("\n")
