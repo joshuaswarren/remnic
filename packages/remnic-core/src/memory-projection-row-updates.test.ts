@@ -137,6 +137,30 @@ test("updates that arrive while others wait are queued without a try of their ow
   assert.equal(projectionRowUpdateStats.dropped, before.dropped);
 });
 
+test("a queued batch compiles one statement per SQL shape, not one per update", async (t) => {
+  const { memoryDir, ids, lock, row } = await projectionWithThreeMemories(t);
+  const [first, second, third] = ids;
+  const before = { ...projectionRowUpdateStats };
+  const holder = lock();
+  try {
+    markProjectedMemoryPathInvalid(memoryDir, first);
+    updateProjectedMemoryPath(memoryDir, second, "cold/facts/second.md");
+    markProjectedMemoryPathInvalid(memoryDir, third);
+  } finally {
+    release(holder);
+  }
+
+  await whenProjectionRowUpdatesSettled();
+  assert.equal(
+    projectionRowUpdateStats.preparedStatements,
+    before.preparedStatements + 2,
+    "three updates of two SQL shapes share two compiled statements",
+  );
+  assert.equal(row(first).path_valid, 0);
+  assert.deepEqual(row(second), { path_rel: "cold/facts/second.md", path_valid: 1 });
+  assert.equal(row(third).path_valid, 0);
+});
+
 test("an update whose file a rebuild replaces right after it was opened lands in the new file", async (t) => {
   const { memoryDir, ids: [id], row } = await projectionWithThreeMemories(t);
   __setProjectionRowUpdateRetryDelaysForTest([5, 5]);
