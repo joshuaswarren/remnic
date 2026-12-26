@@ -201,6 +201,8 @@ Off unless the recall sends `watercooler: true`. With it, the response also has 
 
 The other projects are read with the caller's own `memory_search` at `scope: "all"`, so it returns only what the caller could already search, and a token that may not call `memory_search` gets none. The patterns are computed for each request under that request's own token: they are not part of the recall that concurrent identical callers share, not stored for idempotent replay, and not served from the HTTP recall response cache. If the search cannot run or takes longer than 3 seconds, `watercooler.unavailable` says why and the recall is returned as usual.
 
+`npm run verify:watercooler-staging` checks the path end to end: it boots an ephemeral staging instance, seeds a home repo and three adjacent repos, and fails unless a fuzzy watercooler recall reports only discoveries that are really stored in the adjacent repos, with a warm recall under a second.
+
 Recall response fields:
 
 - `results` — each memory includes `source` and `scope`. The source defaults to its store-relative path or ID.
