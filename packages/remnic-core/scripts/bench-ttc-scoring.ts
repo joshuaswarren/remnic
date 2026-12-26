@@ -229,7 +229,7 @@ function run(arm: "rescan" | "shared"): Timed {
   return { ms: [], out };
 }
 
-const arms: Record<"rescan" | "shared", Timed> = { rescan: run("rescan"), shared: run("shared") };
+const arms = { rescan: run("rescan"), shared: run("shared") };
 
 for (let rep = 0; rep < opts.reps; rep += 1) {
   // ABBA: rescan, shared, shared, rescan — drift lands on both arms evenly.
