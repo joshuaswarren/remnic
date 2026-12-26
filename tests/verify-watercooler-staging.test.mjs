@@ -77,13 +77,33 @@ test("a home member, a missing memory, or text without the shared terms is not v
 
 test("no patterns, or a watercooler that could not run, verify nothing", async () => {
   let reads = 0;
-  const options = { home: HOME, readMemory: async () => (reads += 1, LESSON) };
+  const options = {
+    home: HOME,
+    readMemory: async () => {
+      reads += 1;
+      return LESSON;
+    },
+  };
   assert.deepEqual(await verifyDiscoveries({ patterns: [] }, options), []);
   assert.deepEqual(
     await verifyDiscoveries({ patterns: [], unavailable: "the search took longer than 3000 ms" }, options),
     []
   );
+  // An unavailable watercooler cannot back its claims even when it lists patterns.
+  assert.deepEqual(
+    await verifyDiscoveries(
+      { patterns: [pattern("project-payments", "project-checkout")], unavailable: "the search took longer than 3000 ms" },
+      options
+    ),
+    []
+  );
   assert.equal(reads, 0);
+});
+
+test("a pattern with no members verifies nothing, so an empty list cannot be a span", async () => {
+  const empty = { ...pattern("project-payments", "project-checkout"), members: [] };
+  const [found] = await verifyDiscoveries({ patterns: [empty] }, { home: HOME, readMemory: storedLesson });
+  assert.equal(found.verified, false);
 });
 
 test("the stage seeds three adjacent repos beside the home repo, and the query is fuzzy", () => {
@@ -128,9 +148,9 @@ test("the report logs each verified discovery and the latency against the budget
     projectsSeen: 0,
     discoveries: [],
     latencyMs: { cold: 1200, warm: [1200], p50: 1200 },
-    failures: ["no verified pattern spans two adjacent repos"],
+    failures: ["no verified pattern spans all 3 adjacent repos"],
   }).join("\n");
-  assert.match(failed, /FAIL\n  no verified pattern spans two adjacent repos/);
+  assert.match(failed, /FAIL\n {2}no verified pattern spans all 3 adjacent repos/);
   assert.doesNotMatch(failed, /PASS/);
 });
 
@@ -140,9 +160,12 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
   assert.equal(report.ok, true);
   assert.equal(report.projectsSeen, STAGE.adjacent.length);
   const crossRepo = report.discoveries.filter(
-    (discovery) => discovery.verified && discovery.projects.length >= 2
+    (discovery) =>
+      discovery.verified &&
+      new Set(discovery.members.filter((member) => member.verified).map((member) => member.namespace)).size
+        >= STAGE.adjacent.length
   );
-  assert.ok(crossRepo.length >= 1, "a verified pattern spanning at least two adjacent repos");
+  assert.ok(crossRepo.length >= 1, "a verified pattern spanning all three adjacent repos");
   for (const discovery of crossRepo) {
     assert.ok(discovery.touchesThisRecall === false);
     for (const member of discovery.members) {

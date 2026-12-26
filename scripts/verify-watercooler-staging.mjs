@@ -11,7 +11,7 @@
  *
  * Exit 1 with every failed check: a missing or unavailable watercooler, fewer
  * than three adjacent repos seen, an unverified member, no verified pattern
- * spanning two adjacent repos, a `watercooler` field on a recall that did not
+ * spanning all adjacent repos, a `watercooler` field on a recall that did not
  * ask for one, or a warm recall whose p50 reaches 1 s.
  */
 import { randomBytes } from "node:crypto";
@@ -57,6 +57,8 @@ export const STAGE = Object.freeze({
  * null when the repo holds no such memory.
  */
 export async function verifyDiscoveries(watercooler, { home, readMemory }) {
+  // An unavailable watercooler cannot back any claim: verify nothing, not even patterns it lists.
+  if (watercooler.unavailable !== undefined) return [];
   const discoveries = [];
   for (const { sharedTerms, projects, touchesThisRecall, members } of watercooler.patterns ?? []) {
     const checked = [];
@@ -76,7 +78,8 @@ export async function verifyDiscoveries(watercooler, { home, readMemory }) {
       projects,
       touchesThisRecall,
       members: checked,
-      verified: checked.every((member) => member.verified),
+      // An empty member list verifies nothing: `every` on [] is vacuously true.
+      verified: checked.length > 0 && checked.every((member) => member.verified),
     });
   }
   return discoveries;
@@ -182,8 +185,14 @@ export async function runWatercoolerStagingVerification() {
     }
     if (Object.hasOwn(plain, "watercooler")) failures.push("a recall without the flag carried a watercooler field");
     const discoveries = await verifyDiscoveries(seen ?? {}, { home: STAGE.home, readMemory: memoryReader(call) });
-    if (!discoveries.some((discovery) => discovery.verified && discovery.projects.length >= 2)) {
-      failures.push("no verified pattern spans two adjacent repos");
+    // The span counts verified members only: the watercooler's own projects list is a claim,
+    // the members are what the repos really store.
+    const spansAllAdjacent = (discovery) =>
+      discovery.verified &&
+      new Set(discovery.members.filter((member) => member.verified).map((member) => member.namespace)).size
+        >= STAGE.adjacent.length;
+    if (!discoveries.some(spansAllAdjacent)) {
+      failures.push(`no verified pattern spans all ${STAGE.adjacent.length} adjacent repos`);
     }
     for (const discovery of discoveries) {
       for (const member of discovery.members) {
@@ -210,6 +219,11 @@ export async function runWatercoolerStagingVerification() {
     await rm(memoryDir, { recursive: true, force: true });
   }
 }
+
+/** Config errors can embed key material picked up from the environment; never print it. */
+const redactKeyMaterial = (text) =>
+  text.replace(/((?:openai|localLlm)[A-Za-z]*ApiKey)["'=:\s]+\S+/gi, "$1=[redacted]")
+    .replace(/sk-[A-Za-z0-9_-]{10,}/g, "[redacted]");
 
 export function renderReport(report) {
   const { latencyMs } = report;
@@ -242,7 +256,7 @@ async function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((error) => {
-    console.error(`watercooler staging: ${error.message}`);
+    console.error(`watercooler staging: ${redactKeyMaterial(error.message)}`);
     process.exitCode = 1;
   });
 }
