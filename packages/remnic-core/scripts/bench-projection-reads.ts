@@ -11,8 +11,9 @@
  *   - `pooled`: `readProjectedMemoryState` + `readProjectedMemoryTimeline` —
  *     one readonly handle per projection file, released with COMMIT and
  *     re-leased with a fresh BEGIN, schema state memoized per handle and
- *     invalidated on `PRAGMA schema_version` moves. The handle reuse also
- *     reuses the compiled statements.
+ *     invalidated on `PRAGMA schema_version` moves, idle handles closed after
+ *     a bounded lifetime (#4197). The handle reuse also reuses the compiled
+ *     statements.
  *
  * Rounds interleave open-close / pooled / pooled / open-close (ABBA) so cache
  * warmth and clock drift land on both sides evenly. Every round asserts the
@@ -32,7 +33,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+
+import { z } from "zod";
 
 import {
   __resetProjectionReadPoolForTest,
@@ -44,13 +47,45 @@ import {
   readProjectedMemoryState,
   readProjectedMemoryTimeline,
 } from "../src/memory-projection-store.js";
-import { openBetterSqlite3, type BetterSqlite3Database } from "../src/runtime/better-sqlite.js";
+import { type BetterSqlite3Database, openBetterSqlite3 } from "../src/runtime/better-sqlite.js";
+import type { MemoryLifecycleEvent, MemoryProjectionCurrentState } from "../src/types.js";
 
 interface Options {
   memories: number;
   reps: number;
   label: string;
 }
+
+/** One bound parameter as the read path passes it to a statement. */
+type BenchBindParameter = null | number | bigint | string;
+
+/** One column value as a read hands back, through either driver. */
+type BenchRowValue = null | number | bigint | string | Uint8Array;
+
+/** One row as a read hands it back, through either driver. */
+interface BenchRow {
+  readonly [column: string]: BenchRowValue;
+}
+
+/** What a write reports, through either driver. */
+interface BenchRunResult {
+  changes: number | bigint;
+  lastInsertRowid: number | bigint;
+}
+
+/** The statement surface the read path touches (`get`, `all`, `run`, `iterate`). */
+interface BenchStatement {
+  get(...params: BenchBindParameter[]): BenchRow | undefined;
+  all(...params: BenchBindParameter[]): BenchRow[];
+  run(...params: BenchBindParameter[]): BenchRunResult;
+  iterate(...params: BenchBindParameter[]): IterableIterator<BenchRow>;
+}
+
+/** A PRAGMA row, for reads that go through `node:sqlite`. */
+type PragmaRow = Record<string, BenchRowValue>;
+
+/** What `pragma(..., { simple: true })` answers: the first column of the first row. */
+type PragmaSimpleValue = BenchRowValue | undefined;
 
 function positiveInt(name: string, value: string | undefined, max: number): number {
   if (value === undefined || value === "") throw new Error(`--${name} needs a value`);
@@ -78,6 +113,11 @@ function parseOptions(argv: string[]): Options {
   return options;
 }
 
+/** One row of `PRAGMA table_info`, pared down to what a column probe reads. */
+const tableInfoRowSchema = z.object({ name: z.string() });
+/** Any row SQLite returns: columns are parsed where they are read. */
+const sqliteRowSchema = z.record(z.unknown());
+
 /**
  * The better-sqlite3 surface the read path touches (`prepare` →
  * get/all/iterate/run, `exec`, `pragma(name, {simple})`, `close`), backed by
@@ -88,7 +128,7 @@ class NodeSqliteAdapter {
   // node:sqlite compiles every prepare; better-sqlite3 keeps a per-connection
   // statement cache — mirror it so the pooled-vs-open-close comparison is
   // faithful to the engine the production path actually runs on.
-  private statements = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
+  private statements = new Map<string, StatementSync>();
 
   constructor(dbPath: string, options?: { readonly?: boolean; fileMustExist?: boolean }) {
     this.db = new DatabaseSync(dbPath, {
@@ -101,7 +141,7 @@ class NodeSqliteAdapter {
     this.db.exec(sql);
   }
 
-  private stmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
+  private stmt(sql: string): StatementSync {
     let stmt = this.statements.get(sql);
     if (!stmt) {
       stmt = this.db.prepare(sql);
@@ -110,23 +150,20 @@ class NodeSqliteAdapter {
     return stmt;
   }
 
-  prepare(sql: string) {
+  prepare(sql: string): BenchStatement {
     const stmt = this.stmt(sql);
     return {
-      get: (...params: unknown[]) => stmt.get(...(params as never[])),
-      all: (...params: unknown[]) => stmt.all(...(params as never[])),
-      run: (...params: unknown[]) => stmt.run(...(params as never[])),
-      iterate: (...params: unknown[]) =>
-        (stmt as unknown as { iterate?: (...p: never[]) => Iterable<unknown> }).iterate
-          ? (stmt as unknown as { iterate: (...p: never[]) => Iterable<unknown> }).iterate(
-              ...(params as never[]),
-            )
-          : stmt.all(...(params as never[])),
+      get: (...params) => stmt.get(...params),
+      all: (...params) => stmt.all(...params),
+      run: (...params) => stmt.run(...params),
+      // node:sqlite has no streaming iterate; the read path uses get/all, so
+      // an array iterator keeps the surface whole without pretending to stream.
+      iterate: (...params) => stmt.all(...params).values(),
     };
   }
 
-  pragma(name: string, options?: { simple?: boolean }): unknown {
-    const rows = this.db.prepare(`PRAGMA ${name}`).all() as Array<Record<string, unknown>>;
+  pragma(name: string, options?: { simple?: boolean }): PragmaSimpleValue | PragmaRow[] {
+    const rows: PragmaRow[] = this.db.prepare(`PRAGMA ${name}`).all();
     if (options?.simple === true) {
       const first = rows[0];
       return first === undefined ? undefined : Object.values(first)[0];
@@ -152,30 +189,39 @@ class NodeSqliteAdapter {
   }
 }
 
-type Opener = (dbPath: string, options?: { readonly?: boolean; fileMustExist?: boolean }) =>
-  BetterSqlite3Database;
+interface OpenerOptions {
+  readonly?: boolean;
+  fileMustExist?: boolean;
+}
 
-function resolveOpener(): { opener: Opener; engine: string } {
+type Opener = (dbPath: string, options?: OpenerOptions) => BetterSqlite3Database;
+
+interface ResolvedOpener {
+  /** Opens the connections both arms read through, on whichever engine loaded. */
+  opener: Opener;
+  engine: string;
+}
+
+const adapterOpener = (dbPath: string, options?: OpenerOptions): BetterSqlite3Database =>
+  // SAFETY: NodeSqliteAdapter implements the read-path subset (prepare, exec,
+  // pragma, transaction, close) that both arms call; the read path touches no
+  // other member of the driver through this opener.
+  new NodeSqliteAdapter(dbPath, options) as never;
+
+function resolveOpener(): ResolvedOpener {
   const probeDir = process.env.REMNIC_BENCH_PROBE_DIR;
   try {
     const probePath = path.join(probeDir ?? os.tmpdir(), `remnic-bench-probe-${process.pid}.sqlite`);
     const probe = openBetterSqlite3(probePath);
     probe.close();
     rmSync(probePath, { force: true });
-    return { opener: openBetterSqlite3 as Opener, engine: "better-sqlite3" };
+    return { opener: openBetterSqlite3, engine: "better-sqlite3" };
   } catch {
-    return {
-      opener: ((dbPath, options) => new NodeSqliteAdapter(dbPath, options)) as unknown as Opener,
-      engine: "node:sqlite (better-sqlite3 binding unavailable)",
-    };
+    return { opener: adapterOpener, engine: "node:sqlite (better-sqlite3 binding unavailable)" };
   }
 }
 
-async function seedProjection(
-  opener: Opener,
-  memoryDir: string,
-  memories: number,
-): Promise<string[]> {
+async function seedProjection(opener: Opener, memoryDir: string, memories: number): Promise<string[]> {
   const dbPath = getMemoryProjectionPath(memoryDir);
   mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = opener(dbPath);
@@ -187,13 +233,13 @@ async function seedProjection(
          memory_id, category, status, lifecycle_state, path_rel, created_at, updated_at,
          entity_ref, source, confidence, confidence_tier, memory_kind,
          access_count, last_accessed, tags_json, preview_text, private_record
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const insertEvent = db.prepare(
       `INSERT INTO memory_timeline (
          event_id, memory_id, event_type, timestamp, event_order, actor,
          reason_code, rule_version, related_memory_ids_json, before_json, after_json, correlation_id
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     db.exec("BEGIN");
     try {
@@ -201,23 +247,42 @@ async function seedProjection(
         const id = `mem-${String(i).padStart(6, "0")}`;
         ids.push(id);
         insertCurrent.run(
-          id, "fact", "active", "current", `facts/${id}.md`,
-          "2026-12-01T00:00:00Z", "2026-12-20T00:00:00Z",
-          "person:narwhal", "test", 0.9, "high", "fact",
-          3, "2026-12-25T00:00:00Z", `["tag-${i % 8}"]`, `preview ${i}`, 0,
+          id,
+          "fact",
+          "active",
+          "current",
+          `facts/${id}.md`,
+          "2026-12-01T00:00:00Z",
+          "2026-12-20T00:00:00Z",
+          "person:narwhal",
+          "test",
+          0.9,
+          "high",
+          "fact",
+          3,
+          "2026-12-25T00:00:00Z",
+          `["tag-${i % 8}"]`,
+          `preview ${i}`,
+          0
         );
         for (let e = 0; e < 6; e++) {
           insertEvent.run(
-            `${id}-ev-${e}`, id, e === 0 ? "created" : "updated",
-            `2026-12-${String(10 + e).padStart(2, "0")}T00:00:00Z`, e,
-            "system", "rule", "v1", "[]",
-            e === 0 ? null : `{"content":"before ${e}"}`, `{"content":"after ${e}"}`,
-            `corr-${i}`,
+            `${id}-ev-${e}`,
+            id,
+            e === 0 ? "created" : "updated",
+            `2026-12-${String(10 + e).padStart(2, "0")}T00:00:00Z`,
+            e,
+            "system",
+            "rule",
+            "v1",
+            "[]",
+            e === 0 ? null : `{"content":"before ${e}"}`,
+            `{"content":"after ${e}"}`,
+            `corr-${i}`
           );
         }
       }
-      db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('rebuiltAt', ?)")
-        .run("2026-12-26T00:00:00Z");
+      db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('rebuiltAt', ?)").run("2026-12-26T00:00:00Z");
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");
@@ -244,7 +309,17 @@ const TIMELINE_SQL = `
   ORDER BY timestamp ASC, event_order ASC
 `;
 
-function openCloseState(opener: Opener, memoryDir: string, memoryId: string) {
+/** Column names of a table, parsed from `PRAGMA table_info` rows. */
+function columnNames(db: BetterSqlite3Database, table: string): Set<string> {
+  const names = new Set<string>();
+  for (const row of db.prepare(`PRAGMA table_info(${table})`).all()) {
+    const parsed = tableInfoRowSchema.safeParse(row);
+    if (parsed.success) names.add(parsed.data.name);
+  }
+  return names;
+}
+
+function openCloseState(opener: Opener, memoryDir: string, memoryId: string): MemoryProjectionCurrentState | null {
   const dbPath = getMemoryProjectionPath(memoryDir);
   if (!existsSync(dbPath)) return null;
   const db = opener(dbPath, { readonly: true, fileMustExist: true });
@@ -252,37 +327,32 @@ function openCloseState(opener: Opener, memoryDir: string, memoryId: string) {
     db.exec("BEGIN");
     // memoryCurrentRequiresMigration + memoryCurrentSelectExpressions:
     // two PRAGMA table_info scans per call, as before.
-    const cols1 = new Set(
-      (db.prepare("PRAGMA table_info(memory_current)").all() as Array<{ name?: unknown }>)
-        .map((row) => row.name),
-    );
+    const probed = columnNames(db, "memory_current");
     const migrated =
-      cols1.size > 0 &&
-      (!cols1.has("tags_json") || !cols1.has("preview_text") || !cols1.has("private_record"));
-    const cols2 = new Set(
-      (db.prepare("PRAGMA table_info(memory_current)").all() as Array<{ name?: unknown }>)
-        .map((row) => row.name),
+      probed.size > 0 && (!probed.has("tags_json") || !probed.has("preview_text") || !probed.has("private_record"));
+    const columns = columnNames(db, "memory_current");
+    const tagsExpr = columns.has("tags_json") ? "tags_json" : `'[]' AS tags_json`;
+    const previewExpr = columns.has("preview_text") ? "preview_text" : `'' AS preview_text`;
+    const privateExpr = columns.has("private_record") ? "private_record" : "0 AS private_record";
+    const row = sqliteRowSchema.safeParse(
+      db
+        .prepare(
+          `SELECT memory_id, category, status, lifecycle_state, path_rel, created_at,
+                  updated_at, archived_at, superseded_at, entity_ref, source, confidence,
+                  confidence_tier, memory_kind, access_count, last_accessed,
+                  ${tagsExpr}, ${previewExpr}, ${privateExpr}
+           FROM memory_current WHERE memory_id = ?`
+        )
+        .get(memoryId)
     );
-    const tagsExpr = cols2.has("tags_json") ? "tags_json" : `'[]' AS tags_json`;
-    const previewExpr = cols2.has("preview_text") ? "preview_text" : `'' AS preview_text`;
-    const privateExpr = cols2.has("private_record") ? "private_record" : "0 AS private_record";
-    const row = db
-      .prepare(
-        `SELECT memory_id, category, status, lifecycle_state, path_rel, created_at,
-                updated_at, archived_at, superseded_at, entity_ref, source, confidence,
-                confidence_tier, memory_kind, access_count, last_accessed,
-                ${tagsExpr}, ${previewExpr}, ${privateExpr}
-         FROM memory_current WHERE memory_id = ?`,
-      )
-      .get(memoryId) as Record<string, unknown> | undefined;
     void migrated;
-    return parseCurrentRow(memoryDir, row);
+    return parseCurrentRow(memoryDir, row.success ? row.data : undefined);
   } finally {
     db.close();
   }
 }
 
-function openCloseTimeline(opener: Opener, memoryDir: string, memoryId: string) {
+function openCloseTimeline(opener: Opener, memoryDir: string, memoryId: string): MemoryLifecycleEvent[] | null {
   const dbPath = getMemoryProjectionPath(memoryDir);
   if (!existsSync(dbPath)) return null;
   const db = opener(dbPath, { readonly: true, fileMustExist: true });
@@ -290,25 +360,46 @@ function openCloseTimeline(opener: Opener, memoryDir: string, memoryId: string) 
     db.exec("BEGIN");
     const rows = db
       .prepare(TIMELINE_SQL)
-      .all(memoryId, 50) as Array<Record<string, unknown>>;
+      .all(memoryId, 50)
+      .flatMap((raw) => {
+        const parsed = sqliteRowSchema.safeParse(raw);
+        return parsed.success ? [parsed.data] : [];
+      });
     return rows.length === 0 ? null : parseTimelineRows(rows);
   } finally {
     db.close();
   }
 }
 
-function openCloseDetail(opener: Opener, memoryDir: string, memoryId: string) {
+/** What one arm answers for one memory: its current row and its lifecycle timeline. */
+interface BenchDetail {
+  state: MemoryProjectionCurrentState | null;
+  timeline: MemoryLifecycleEvent[] | null;
+}
+
+function openCloseDetail(opener: Opener, memoryDir: string, memoryId: string): BenchDetail {
   return {
     state: openCloseState(opener, memoryDir, memoryId),
     timeline: openCloseTimeline(opener, memoryDir, memoryId),
   };
 }
 
-function pooledDetail(memoryDir: string, memoryId: string) {
+function pooledDetail(memoryDir: string, memoryId: string): BenchDetail {
   return {
     state: readProjectedMemoryState(memoryDir, memoryId),
     timeline: readProjectedMemoryTimeline(memoryDir, memoryId, 50),
   };
+}
+
+/** Per-arm medians come out of one record keyed by the arm's name. */
+interface ArmTimes {
+  openClose: number[];
+  pooled: number[];
+}
+
+function medianOf(times: number[]): number {
+  const sorted = [...times].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)] ?? 0;
 }
 
 async function main(): Promise<number> {
@@ -318,26 +409,24 @@ async function main(): Promise<number> {
   let restoreOpener: (() => void) | null = null;
   if (engine !== "better-sqlite3") {
     restoreOpener = __setProjectionReadonlyOpenerForTest(
-      (dbPath, o) => new NodeSqliteAdapter(dbPath, o) as unknown as BetterSqlite3Database,
+      (dbPath, poolOptions) =>
+        // SAFETY: the same NodeSqliteAdapter subset as adapterOpener; the pooled
+        // read path only reaches the driver through this opener seam.
+        new NodeSqliteAdapter(dbPath, poolOptions) as never
     );
   }
   try {
     const ids = await seedProjection(opener, memoryDir, options.memories);
-    console.log(
-      `corpus: ${options.memories} memories x 6 timeline events, label=${options.label}, engine=${engine}`,
-    );
+    console.log(`corpus: ${options.memories} memories x 6 timeline events, label=${options.label}, engine=${engine}`);
 
-    const times: Record<"openClose" | "pooled", number[]> = { openClose: [], pooled: [] };
-    let expected: unknown = null;
+    const times: ArmTimes = { openClose: [], pooled: [] };
+    let expected: BenchDetail | null = null;
     for (let rep = 0; rep < options.reps; rep++) {
       for (const arm of ["openClose", "pooled", "pooled", "openClose"] as const) {
         const t0 = performance.now();
-        let got: unknown = null;
+        let got: BenchDetail | null = null;
         for (const id of ids) {
-          got =
-            arm === "openClose"
-              ? openCloseDetail(opener, memoryDir, id)
-              : pooledDetail(memoryDir, id);
+          got = arm === "openClose" ? openCloseDetail(opener, memoryDir, id) : pooledDetail(memoryDir, id);
         }
         times[arm].push(performance.now() - t0);
         if (expected === null) expected = got;
@@ -346,9 +435,8 @@ async function main(): Promise<number> {
         }
       }
     }
-    const median = (xs: number[]) => xs.sort((a, b) => a - b)[Math.floor(xs.length / 2)];
-    const a = median(times.openClose);
-    const b = median(times.pooled);
+    const a = medianOf(times.openClose);
+    const b = medianOf(times.pooled);
     console.log(`open-close: ${a.toFixed(1)} ms median / ${options.memories} detail reads`);
     console.log(`pooled    : ${b.toFixed(1)} ms median / ${options.memories} detail reads`);
     console.log(`speedup   : ${(a / b).toFixed(2)}x`);

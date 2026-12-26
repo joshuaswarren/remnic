@@ -1,20 +1,26 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 
+import { projectionPublishTiming, publishProjection } from "./maintenance/projection-publish.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
+import { createProjectionReadPool } from "./memory-projection-read-pool.js";
+import { stampProjectionBuild } from "./memory-projection-stamp.js";
 import {
   __resetProjectionReadPoolForTest,
   __setProjectionReadonlyOpenerForTest,
   getMemoryProjectionPath,
+  initializeMemoryProjectionDb,
   readProjectedMemoryBrowse,
   readProjectedMemoryState,
   readProjectedMemoryTimeline,
 } from "./memory-projection-store.js";
-import { openBetterSqlite3, type BetterSqlite3Database } from "./runtime/better-sqlite.js";
+import { type BetterSqlite3Database, openBetterSqlite3 } from "./runtime/better-sqlite.js";
 import { StorageManager } from "./storage.js";
 
 // Serialized: the opener seam and the read pool are process-global state.
@@ -75,8 +81,10 @@ test("pooled reads match a cold read and never serve a stale snapshot", SERIAL, 
     assert.ok(cold);
     // The next lease reuses the pooled handle: identical row content.
     assert.deepEqual(readProjectedMemoryState(memoryDir, ids[0]), cold);
-    assert.deepEqual(readProjectedMemoryTimeline(memoryDir, ids[0], 50),
-      readProjectedMemoryTimeline(memoryDir, ids[0], 50));
+    assert.deepEqual(
+      readProjectedMemoryTimeline(memoryDir, ids[0], 50),
+      readProjectedMemoryTimeline(memoryDir, ids[0], 50)
+    );
     const browseA = readProjectedMemoryBrowse(memoryDir, { limit: 10, offset: 0 });
     const browseB = readProjectedMemoryBrowse(memoryDir, { limit: 10, offset: 0 });
     assert.deepEqual(browseB, browseA);
@@ -200,6 +208,117 @@ test("a failed schema-version probe cannot publish a permanently checked-out lea
   } finally {
     restore();
     for (const db of dbs) if (db.open) db.close();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+test("an idle handle closes once its idle lifetime runs out, without a read coming in", SERIAL, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "remnic-projection-pool-idle-"));
+  try {
+    const dbPath = path.join(dir, "projection.sqlite");
+    const seed = openBetterSqlite3(dbPath);
+    seed.exec("CREATE TABLE t(x)");
+    seed.close();
+
+    let opens = 0;
+    const pool = createProjectionReadPool<string>({
+      open: (openPath) => {
+        opens += 1;
+        return openBetterSqlite3(openPath, { readonly: true, fileMustExist: true });
+      },
+      readSchema: () => "schema",
+      onSetupFailure: () => {},
+      maxIdleMs: 50,
+    });
+    const lease = pool.acquire(dbPath, dir);
+    assert.ok(lease);
+    assert.equal(opens, 1);
+    pool.release(lease);
+    assert.equal(lease.db.open, true, "the handle stays open while it is only idle");
+
+    // No read comes in, so the lazy check on acquire cannot do this: the sweeper must.
+    await sleep(300);
+    assert.equal(lease.db.open, false, "the sweeper closed the idle handle");
+
+    const next = pool.acquire(dbPath, dir);
+    assert.ok(next);
+    assert.equal(opens, 2, "the closed handle is not leased again");
+    pool.release(next);
+    pool.clear();
+    assert.equal(next.db.open, false, "a drain closes the idle handle at once");
+  } finally {
+    __resetProjectionReadPoolForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A publish that must leave WAL mode to change the page size loses every try
+ * while an idle pooled handle has the file open (#4197). The drain registered
+ * on the publish path has to close it first, in the same event-loop turn as
+ * the journal switch.
+ */
+test("a publish that changes the page size lands while a pooled reader sits idle", SERIAL, async (t) => {
+  const { memoryDir, storage, ids } = await seededMemoryDir();
+  let opens = 0;
+  const restore = __setProjectionReadonlyOpenerForTest((dbPath, options) => {
+    opens += 1;
+    return openBetterSqlite3(dbPath, options);
+  });
+  // A broken fix must fail fast, not burn the default 30 s wait per publish.
+  const beforeWaitMs = projectionPublishTiming.waitMs;
+  t.after(() => {
+    projectionPublishTiming.waitMs = beforeWaitMs;
+  });
+  projectionPublishTiming.waitMs = 2_000;
+  try {
+    // Warm the pool: one open serves every read, and the handle stays idle open.
+    for (const id of ids) assert.ok(readProjectedMemoryState(memoryDir, id));
+    assert.ok(readProjectedMemoryTimeline(memoryDir, ids[0], 50));
+    assert.equal(opens, 1);
+
+    const livePath = getMemoryProjectionPath(memoryDir);
+    const liveBefore = openBetterSqlite3(livePath, { readonly: true, fileMustExist: true });
+    assert.equal(liveBefore.pragma("journal_mode", { simple: true }), "wal");
+    assert.equal(liveBefore.pragma("page_size", { simple: true }), 4096);
+    liveBefore.close();
+
+    // A staged build of another page size: the publish has to leave WAL mode.
+    const stagedPath = path.join(memoryDir, "manual-staged-8192.sqlite");
+    const staged = openBetterSqlite3(stagedPath);
+    try {
+      staged.pragma("page_size = 8192");
+      initializeMemoryProjectionDb(staged);
+      staged
+        .prepare(
+          `INSERT INTO memory_current (
+             memory_id, category, status, lifecycle_state, path_rel, created_at, updated_at,
+             entity_ref, source, confidence, confidence_tier, memory_kind,
+             access_count, last_accessed, tags_json, preview_text, private_record
+           ) VALUES (?, 'fact', 'active', 'current', ?, '2026-12-01T00:00:00Z', '2026-12-26T00:00:00Z',
+             'person:narwhal', 'test', 0.9, 'high', 'fact', 0, '2026-12-26T00:00:00Z', '[]', 'staged preview', 0)`
+        )
+        .run(ids[0], `facts/${ids[0]}.md`);
+      stampProjectionBuild(staged);
+    } finally {
+      staged.close();
+    }
+
+    const { ino } = statSync(livePath);
+    await publishProjection(stagedPath, livePath);
+    assert.equal(statSync(livePath).ino, ino, "the file was not replaced");
+
+    const live = openBetterSqlite3(livePath, { readonly: true, fileMustExist: true });
+    try {
+      assert.equal(live.pragma("page_size", { simple: true }), 8192, "the staged page size landed");
+    } finally {
+      live.close();
+    }
+
+    // The drained handle is gone; the next read opens the published file fresh.
+    assert.ok(readProjectedMemoryState(memoryDir, ids[0]));
+    assert.equal(opens, 2);
+  } finally {
+    restore();
     await rm(memoryDir, { recursive: true, force: true });
   }
 });

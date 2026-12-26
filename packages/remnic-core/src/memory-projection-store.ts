@@ -15,6 +15,7 @@ import type {
 } from "./types.js";
 import { log } from "./logger.js";
 import { closeProjectionReadHandle, createProjectionReadPool } from "./memory-projection-read-pool.js";
+import { setProjectionReadPoolDrain } from "./maintenance/projection-publish.js";
 import { PROJECTION_ROW_CHANGES_SQL } from "./memory-projection-row-changes.js";
 import { applyProjectionRowUpdate } from "./memory-projection-row-updates.js";
 import { ensureMemoryCurrentCategoryStatusIndex } from "./memory-projection-indexes.js";
@@ -360,7 +361,7 @@ export function __resetProjectionOpenFailureSuppressionForTest(): void {
   projectionOpenFailureLoggedAt.clear();
 }
 
-function logProjectionOpenFailure(memoryDir: string, error: unknown): void {
+function logProjectionOpenFailureDetail(memoryDir: string, detail: string, nativeMismatch: boolean): void {
   const now = Date.now();
   const warnedAt = projectionOpenFailureLoggedAt.get(memoryDir) ?? 0;
   if (now - warnedAt < PROJECTION_OPEN_FAILURE_LOG_INTERVAL_MS) return;
@@ -369,8 +370,6 @@ function logProjectionOpenFailure(memoryDir: string, error: unknown): void {
   // message can embed absolute loader paths; displayErrorDetail returns class +
   // code. This is the DISTINCT signal that was missing before #1829, when a
   // wrong-ABI build collapsed into the same silent null as a missing file.
-  const detail = displayErrorDetail(error);
-  const nativeMismatch = isLikelyBetterSqlite3NativeBindingError(error);
   const detailSuffix = detail ? ` (${detail})` : "";
   const abiSuffix = nativeMismatch
     ? " — native binding built for the wrong Node.js ABI; rebuild better-sqlite3 for this process"
@@ -400,7 +399,11 @@ function openProjectionReadonlyHandle(dbPath: string, memoryDir: string): Better
     return db;
   } catch (error) {
     if (db) closeProjectionReadHandle(db);
-    logProjectionOpenFailure(memoryDir, error);
+    logProjectionOpenFailureDetail(
+      memoryDir,
+      displayErrorDetail(error),
+      isLikelyBetterSqlite3NativeBindingError(error),
+    );
     return null;
   }
 }
@@ -429,8 +432,17 @@ const projectionReadPool = createProjectionReadPool({
         (!columns.has("tags_json") || !columns.has("preview_text") || !columns.has("private_record")),
     };
   },
-  onSetupFailure: logProjectionOpenFailure,
+  onSetupFailure: ({ memoryDir, detail, nativeBindingMismatch }) => {
+    logProjectionOpenFailureDetail(memoryDir, detail, nativeBindingMismatch);
+  },
 });
+
+// A publish that must leave WAL mode (page-size change) cannot switch while any
+// connection, an idle one included, has the file open in WAL. The pool's idle
+// handles would pin it until eviction or exit (#4197), so the publish drains
+// them first. A pin from ANOTHER process cannot be drained from here; the
+// pool's idle lifetime bounds that one instead.
+setProjectionReadPoolDrain(() => projectionReadPool.clear());
 
 /** @internal Test seam: close and forget every pooled readonly handle. */
 export function __resetProjectionReadPoolForTest(): void {
