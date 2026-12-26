@@ -159,7 +159,7 @@ async function parityMd(memoryDir: string, outA: string, outB: string): Promise<
   const manB = JSON.parse(await readFile(path.join(outB, "manifest.json"), "utf-8")) as ExportManifestV1;
   if (JSON.stringify(manA.files) !== JSON.stringify(manB.files)) return "manifest files differ";
   const rels = manA.files.map((f) => f.path);
-  for (let i = 0; i < rels.length; i += Math.max(1, Math.floor(rels.length / 25))) {
+  for (let i = 0; i < rels.length; i += 1) {
     const parts = rels[i].split("/");
     const a = await readFile(path.join(outA, ...parts));
     const b = await readFile(path.join(outB, ...parts));
@@ -221,10 +221,7 @@ try {
       const diff = kind === "json"
         ? await parityJson(outA, outB)
         : await parityMd(memoryDir, outA, outB);
-      if (diff) {
-        console.error(`PARITY FAIL ${kind} rep ${rep}: ${diff}`);
-        process.exit(1);
-      }
+      if (diff) throw new Error(`PARITY FAIL ${kind} rep ${rep}: ${diff}`);
       await rm(outA, { recursive: true, force: true });
       await rm(outB, { recursive: true, force: true });
     }
