@@ -1,6 +1,49 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { prepareAliasQuery, scoreAliasMatch } from "./entity-alias-score.js";
+import { normalizeEntityText } from "./entity-schema.js";
+import { containsPhrase } from "./entity-retrieval-boundaries.js";
+import {
+  prepareAlias,
+  prepareAliasQuery,
+  scoreAliasMatch,
+  scorePreparedAliasMatch,
+  tokenize,
+} from "./entity-alias-score.js";
+import type { AliasQuery } from "./entity-alias-score.js";
+
+// Verbatim pre-change scoring (main @0118b759e) — the sweep below compares
+// the prepared-alias path against this oracle, not against the delegating
+// scoreAliasMatch, so a regression in scorePreparedAliasMatch is caught.
+const LEGACY_AFFIX_TOKENS = new Set<string>([
+  "person", "people", "user", "users", "team", "teams",
+  "project", "projects", "topic", "topics",
+  "org", "orgs", "organization", "organizations", "company", "companies",
+  "place", "places", "tool", "tools", "service", "services",
+  "system", "systems", "agent", "agents", "bot", "bots",
+]);
+
+function legacyScoreAliasMatch(query: AliasQuery, alias: string): number {
+  const normalizedAlias = normalizeEntityText(alias);
+  if (!normalizedAlias) return 0;
+  if (query.normalized === normalizedAlias) return 10;
+  const aliasTokens = tokenize(normalizedAlias);
+  if (
+    containsPhrase(query.normalized, normalizedAlias)
+    && (aliasTokens.length === 0 || aliasTokens.some((token) => !LEGACY_AFFIX_TOKENS.has(token)))
+  ) {
+    return 8 + Math.min(normalizedAlias.split(/\s+/).length, 3);
+  }
+  if (aliasTokens.length === 0) return 0;
+  const overlap = aliasTokens.filter((token) => query.tokens.has(token)).length;
+  if (overlap === 0) return 0;
+  if (aliasTokens.length > 1) {
+    const nonAffixOverlap = aliasTokens.filter(
+      (token) => query.tokens.has(token) && !LEGACY_AFFIX_TOKENS.has(token),
+    ).length;
+    if (nonAffixOverlap === 0) return 0;
+  }
+  return overlap;
+}
 
 test("an affix-only alias no longer phrase-matches every query of that kind", () => {
   // The #682 contamination guard refused affix-only evidence through the
@@ -47,8 +90,7 @@ test("a two-word alias keeps the full phrase bonus when its second word is short
   assert.equal(scoreAliasMatch(query, "Plan B"), 10);
 });
 
-test("prepared-alias scoring is identical to per-pair scoring across sweeps", async () => {
-  const { prepareAlias, scorePreparedAliasMatch } = await import("./entity-alias-score.js");
+test("prepared-alias scoring is identical to the pre-change algorithm across sweeps", () => {
   const queries = [
     "Tell me about Alice", "who is person alice", "do I use R for stats",
     "did you see plan b yet", "person", "Team Sync notes", "érin?",
@@ -64,8 +106,8 @@ test("prepared-alias scoring is identical to per-pair scoring across sweeps", as
     for (const alias of aliases) {
       assert.equal(
         scorePreparedAliasMatch(prepared, prepareAlias(alias)),
-        scoreAliasMatch(prepared, alias),
-        `prepared score must equal per-pair score for query=${JSON.stringify(query)} alias=${JSON.stringify(alias)}`,
+        legacyScoreAliasMatch(prepared, alias),
+        `prepared score must equal legacy score for query=${JSON.stringify(query)} alias=${JSON.stringify(alias)}`,
       );
     }
   }
