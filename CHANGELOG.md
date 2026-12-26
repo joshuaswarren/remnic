@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- The Omi connector keeps paging a day when the Developer API returns a short or empty page while more conversations exist, following the API's `X-Omi-Has-More`, `X-Omi-Next-Offset`, and `X-Omi-List-Truncated` response headers. A day with enough transcript volume to hit the API's per-page read budget previously synced as only its most recent conversations; re-sync affected days (`remnic wearables sync --source omi --date <day>`, or `--days <n>`) to pull the rest.
+
 ## [v10.0.262] — 2026-12-25
 
 ### Added
