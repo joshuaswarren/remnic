@@ -50,6 +50,7 @@ function baseOptions(): ResolvedRunBenchmarkOptions {
     // SAFETY: the deterministic runner reads only benchmark/mode and the
     // candidate override; the adapter members are never invoked, mirroring
     // the bounded-memory-contracts test helper this mirrors.
+    // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
   } as unknown as ResolvedRunBenchmarkOptions;
 }
 
@@ -273,22 +274,29 @@ describe("runInternalCoherenceBenchmark", () => {
   it("the default-off gate refuses absent, false, and string forms", async () => {
     // Absent and false resolve off: the execution dispatcher refuses by name.
     for (const remnicConfig of [undefined, {}, { internalCoherenceBenchEnabled: false }]) {
+      // SAFETY: the gate fires before any system or adapter member is touched,
+      // so the unverifiable harness members are never dereferenced here.
+      // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-conditional-empty-object-spread
+      const options = {
+        system: {} as never,
+        remnicConfig,
+      } as unknown as RunBenchmarkOptions;
       await assert.rejects(
-        runBenchmark("internal-coherence", {
-          system: {} as never,
-          ...(remnicConfig !== undefined ? { remnicConfig } : {}),
-        } as unknown as RunBenchmarkOptions),
+        runBenchmark("internal-coherence", options),
         /is gated by internalCoherenceBenchEnabled/,
       );
     }
     // Boolean-like string forms coerce instead of silently reading as false:
     // the run must succeed outright — a refusal for the gate reason or any
     // other reason both fail this test, so the coercion is what is pinned.
-    const result = await runBenchmark("internal-coherence", {
-      system: {} as never,
-      remnicConfig: { internalCoherenceBenchEnabled: "true" },
-    } as unknown as RunBenchmarkOptions);
-    assert.ok(result, "the string form must run, not refuse for any reason");
+      // SAFETY: only benchmark/mode and the remnicConfig flag are read on the
+      // opened-gate path; the stub system satisfies every touched member.
+      // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+      const result = await runBenchmark("internal-coherence", {
+        system: {} as never,
+        remnicConfig: { internalCoherenceBenchEnabled: "true" },
+      } as unknown as RunBenchmarkOptions);
+      assert.ok(result, "the string form must run, not refuse for any reason");
   });
 
   it("quick mode runs the smoke fixture", async () => {

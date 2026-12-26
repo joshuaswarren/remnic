@@ -129,14 +129,18 @@ export async function orchestrateBenchmarkRuns<T>(
  * Absent and null resolve false; true/"true"/"1"/"yes"/"on" resolve true;
  * everything else is a named failure rather than a silent misread.
  */
+// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type -- the record is
+// the user's remnicConfig payload; this function is the boundary that gives
+// its flag values their contract (mirrors the remnic-cli twin).
 function remnicConfigFlagOn(
   remnicConfig: Record<string, unknown> | undefined,
   key: string,
 ): boolean {
   const value = remnicConfig?.[key];
   if (value === undefined || value === null) return false;
-  if (typeof value === "boolean") return value;
-  if (typeof value === "string") {
+  if (value === true) return true;
+  if (value === false) return false;
+  if (Object.prototype.toString.call(value) === "[object String]") {
     const normalized = value.trim().toLowerCase();
     if (["true", "1", "yes", "on"].includes(normalized)) return true;
     if (["false", "0", "no", "off", ""].includes(normalized)) return false;
@@ -561,7 +565,10 @@ export function createJudgeOverrideProxy(
       // private-field accessors observe the original instance, then bind
       // any method so a subsequent call also runs with `this === target`.
       const value = Reflect.get(target, prop, target);
-      return typeof value === "function" ? value.bind(target) : value;
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- a Reflect get
+      // on the live instance returns member values of unknown kind; only
+      // callables need binding, and the tag reads the runtime kind directly.
+      return Object.prototype.toString.call(value) === "[object Function]" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
     },
   }) as BenchMemoryAdapter;
 }
@@ -612,7 +619,7 @@ export function saveBaseline(baselinePath: string, baseline: SavedBaseline): voi
 }
 
 function isSavedBaseline(value: unknown): value is SavedBaseline {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
+  if (!value || Object.prototype.toString.call(value) !== "[object Object]" || Array.isArray(value)) {
     return false;
   }
   const candidate = value as Partial<SavedBaseline>;

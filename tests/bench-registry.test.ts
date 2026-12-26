@@ -46,6 +46,7 @@ test("listBenchmarks exposes the published and remnic benchmark catalog from @re
       "assistant-synthesis",
       "buffer-surprise-trigger",
       "contradiction-detection",
+      "internal-coherence",
       "retention-aged-dataset",
       "memcorrect-v1",
       "bounded-memory-contracts",
