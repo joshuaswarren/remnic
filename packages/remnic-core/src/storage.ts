@@ -103,7 +103,7 @@ import {
   type HotCacheReuseSource,
 } from "./storage/hot-cache-validation.js";
 import { TimeSlice } from "./time-slice.js";
-import { unchangedMemory } from "./unchanged-memory-reads.js";
+import { hadSettled, unchangedMemory } from "./unchanged-memory-reads.js";
 import {
   attachInFlightReader,
   beginCoalescedScan,
@@ -4793,6 +4793,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // original read-through shape.
     const normalizedBatchSize = this.normalizeMemoryReadBatchSize(batchSize ?? 1000);
     const memories: MemoryFile[] = [];
+    type PhasedBatchEntry =
+      | { kind: "reused"; memory: MemoryFile }
+      | { kind: "raw"; raw: string | null };
     for (let i = 0; i < filePaths.length; i += normalizedBatchSize) {
       // Per batch: the parse phase is as long as the walk on a large corpus, and
       // an abandoned caller must not keep paying for it (issue #2307).
@@ -4804,34 +4807,35 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         const beforeReadAt = Date.now();
         const befores = await Promise.all(batch.map((fullPath) => stat(fullPath).catch(() => null)));
         const raws = await Promise.all(
-          batch.map(async (fullPath) => {
+          batch.map(async (fullPath): Promise<PhasedBatchEntry> => {
             if (reuse && snapshot) {
               const reused = await reuseUnchangedMemory(fullPath, reuse, snapshot);
-              if (reused) return { reused: reused as unknown as MemoryFile, stat: null };
+              if (reused) return { kind: "reused", memory: reused };
             }
             if (options?.reuseUnchanged) {
               const unchanged = await unchangedMemory(this, fullPath);
-              if (unchanged) return { reused: unchanged as unknown as MemoryFile, stat: null };
+              if (unchanged) return { kind: "reused", memory: unchanged };
             }
             try {
               const raw = await readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir);
-              return { raw, stat: null };
+              return { kind: "raw", raw };
             } catch (err) {
               if (err instanceof SecureStoreLockedError) throw err;
-              return { raw: null, stat: null };
+              return { kind: "raw", raw: null };
             }
           }),
         );
         const afters = await Promise.all(batch.map((fullPath) => stat(fullPath).catch(() => null)));
         for (let k = 0; k < batch.length; k++) {
           const got = raws[k];
-          if ("reused" in got) {
-            results.push(got.reused as MemoryFile | null);
+          if (!got) continue;
+          if (got.kind === "reused") {
+            results.push(got.memory);
             continue;
           }
           const before = befores[k];
           const after = afters[k];
-          if (!got.raw || !before || !after) continue;
+          if (got.raw === null || !before || !after) continue;
           if (!(before.mtimeMs === after.mtimeMs && before.size === after.size)) continue;
           // Mirror readWithStableStat's before-entry construction: settledRead
           // rides on the entry (COS-825 round 4), and a straddled read is retried
@@ -4853,6 +4857,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
           } satisfies MemoryFile;
           results.push(options?.retainRaw === false ? memory : rememberRawFrontmatter(memory, got.raw));
         }
+        for (const memory of results) {
+          if (memory !== null) memories.push(memory);
+        }
+        continue;
       } else {
         const results = await Promise.all(
           batch.map(async (fullPath) => {
@@ -4891,9 +4899,6 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
           if (memory !== null) memories.push(memory);
         }
         continue;
-      }
-      for (const memory of results) {
-        if (memory !== null) memories.push(memory);
       }
     }
     // Once more after the loop: a signal that fired during the LAST batch's await
