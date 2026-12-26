@@ -1,8 +1,6 @@
-import path from "node:path";
 import { raceAbort, throwIfAborted } from "../abort-error.js";
 import { type CapabilitySet, resolveIndexingCapabilities, resolveQmdCapabilities } from "../capabilities.js";
 import { log } from "../logger.js";
-import { isProjectedMemoryPathValid, openProjectionReadonly } from "../memory-projection-store.js";
 import { buildQmdRecallCacheKey, getCachedQmdRecall, setCachedQmdRecall } from "../qmd-recall-cache.js";
 import { emitRecallTiming } from "../recall-attempt-timing.js";
 import {
@@ -17,6 +15,7 @@ import type { QmdSearchResult, RecallPlanMode } from "../types.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 import { sleepAbortable } from "../utils/sleep.js";
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
+import { searchRecallFtsPaths } from "./recall-fts-plan.js";
 import type { QueryAwarePrefilter, RecallInvocationOptions } from "./orchestrator-helpers.js";
 import type { RecallInternalDeps } from "./recall-internal-deps.js";
 import { fetchQmdMemoryResultsWithRecognitionSwap } from "./recall-recognition-search.js";
@@ -97,52 +96,13 @@ interface Candidates {
  */
 async function projectedPaths(dir: string, query: RecallSearchQuery, signal: AbortSignal): Promise<string[]> {
   for (const waitMs of LOCKED_PROJECTION_WAITS_MS) {
-    const paths = searchProjection(dir, query);
+    const paths = searchRecallFtsPaths(dir, query, MAX_LOCAL_CANDIDATES);
     if (paths) return paths;
     await sleepAbortable(waitMs, signal);
   }
-  const paths = searchProjection(dir, query);
+  const paths = searchRecallFtsPaths(dir, query, MAX_LOCAL_CANDIDATES);
   if (!paths) log.debug("Recall projection stayed locked, using the local window");
   return paths ?? [];
-}
-
-/** Null when another connection has the projection locked. Every other failure is an empty result. */
-function searchProjection(dir: string, query: RecallSearchQuery): string[] | null {
-  const db = openProjectionReadonly(dir);
-  if (!db) return [];
-  try {
-    db.pragma("busy_timeout = 0");
-    // A projection built before the FTS migration has no recall_fts table; fall through to the
-    // non-FTS lexical window instead of failing the whole recall (live regression #3843).
-    const hasFts = db
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='recall_fts'")
-      .get();
-    if (!hasFts) return [];
-    const search = db.prepare<[string, number], { path_rel: string }>(`
-      SELECT m.path_rel FROM recall_fts f JOIN memory_current m ON m.rowid = f.rowid
-      WHERE recall_fts MATCH ? AND m.path_valid = 1 AND m.private_record = 0 LIMIT ?
-    `);
-    const quote = (text: string) => `"${text.replaceAll('"', '""')}"`;
-    const groups = query.termGroups.map(group => `(${group.map(quote).join(" OR ")})`);
-    // Quoted phrases go to FTS verbatim and come first; prose terms still widen the set.
-    const rows = query.phrases.length
-      ? search.all(query.phrases.map(quote).join(" OR "), MAX_LOCAL_CANDIDATES) : [];
-    if (groups.length) {
-      let matches = search.all(groups.join(" AND "), MAX_LOCAL_CANDIDATES);
-      if (!matches.length && groups.length > 1) matches = search.all(groups.join(" OR "), MAX_LOCAL_CANDIDATES);
-      rows.push(...matches);
-    }
-    return [...new Set(rows.map(row => row.path_rel))].slice(0, MAX_LOCAL_CANDIDATES)
-      .filter(relative => isProjectedMemoryPathValid(dir, relative))
-      .map(relative => path.resolve(dir, relative));
-  } catch (error) {
-    // SQLITE_BUSY, or SQLITE_BUSY_RECOVERY while another connection sets up the WAL.
-    if (error instanceof Error && "code" in error && String(error.code).startsWith("SQLITE_BUSY")) return null;
-    log.debug(`Recall projection unavailable, using the local window: ${error}`);
-    return [];
-  } finally {
-    db.close();
-  }
 }
 
 async function localCandidates(
