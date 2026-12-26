@@ -1133,16 +1133,11 @@ export class RecallSearchPipelineCoordinator {
       stateViewActive?: boolean;
     },
   ): QmdSearchResult[] {
-    // #1952 state-aware recall views. A superseded row is admitted only
-    // when its successor SURVIVES this filter — a successor rejected by
-    // the connector/lifecycle/validity/dedicated-surface/status gates
-    // must never anchor (or spend a result slot on) its superseded row.
-    // #2859: anchors are namespace-qualified and include the successor
-    // `supersedes` back-pointer (see StateViewAnchorTracker); superseded
-    // rows defer admission to the post-pass fixpoint.
-    // WB #377: needCurrentOnly suppresses state-view admission at this
-    // gate too — a state view exists to render superseded chains, which
-    // the flag excludes.
+    // #1952 state-aware recall views: a superseded row is admitted only when its
+    // successor SURVIVES this filter. #2859: anchors are namespace-qualified with
+    // the `supersedes` back-pointer (StateViewAnchorTracker); superseded rows defer
+    // to the post-pass fixpoint.
+    // WB #377: needCurrentOnly suppresses state-view admission (views render superseded chains).
     const needCurrentOnly = options?.needCurrentOnly === true;
     const stateViewActive = options?.stateViewActive === true && !needCurrentOnly;
     const stateViewAnchors = stateViewActive ? new StateViewAnchorTracker() : null;
@@ -1265,21 +1260,13 @@ export class RecallSearchPipelineCoordinator {
           // allowLifecycleFiltered=true to include archived/retired
           // candidates, but superseded memories must still be filtered
           // unless temporalSupersessionIncludeInRecall is set.
-          // #1952: an active state view ADMITS the superseded row when its
-          // successor also survives this filter — history never renders
-          // unanchored, and a successor rejected by any gate here can
-          // never anchor. Admission defers to the post-pass fixpoint.
-          // Skipped entirely when `as_of` is active (above branch);
-          // isValidAsOf stays the authoritative historical gate.
+          // #1952: an active state view ADMITS the superseded row when its successor
+          // also survives this filter — history never renders unanchored. `as_of`
+          // skips this gate entirely; isValidAsOf stays authoritative.
           shouldFilterSupersededFromRecall(memory.frontmatter, {
-            // WB #377: needCurrentOnly forces the status check itself —
-            // a superseded row drops even when the supersession
-            // capability is disabled.
+            // WB #377: needCurrentOnly forces the status check (even with the capability off) and overrides audit include-in-recall.
             enabled: lifecycleCaps.temporalSupersession || needCurrentOnly,
-            // WB #377: needCurrentOnly overrides the audit include-in-recall
-            // opt-in — superseded rows never enter the packet.
-            includeInRecall:
-              this.deps.config.temporalSupersessionIncludeInRecall && !needCurrentOnly,
+            includeInRecall: this.deps.config.temporalSupersessionIncludeInRecall && !needCurrentOnly,
           })
         ) {
           if (stateViewActive) {
