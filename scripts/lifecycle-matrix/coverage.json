@@ -119,6 +119,7 @@
     "packages/remnic-core/src/orchestration/recall-background-writes.ts",
     "packages/remnic-core/src/orchestration/recall-cache-warmup.ts",
     "packages/remnic-core/src/orchestration/recall-entry.ts",
+    "packages/remnic-core/src/orchestration/recall-fts-plan.ts",
     "packages/remnic-core/src/orchestration/recall-interactive.ts",
     "packages/remnic-core/src/orchestration/recall-internal-deps.ts",
     "packages/remnic-core/src/orchestration/recall-internal.ts",
