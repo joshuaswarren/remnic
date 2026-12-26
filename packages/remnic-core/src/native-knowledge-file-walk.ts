@@ -1,11 +1,30 @@
 import path from "node:path";
-import { readdir, stat } from "node:fs/promises";
+import { lstat, readdir, stat } from "node:fs/promises";
 // Share the process-wide compiled-glob cache (#4206) with every native-knowledge caller.
 import { compileGlobs, matchesCompiledGlobs } from "./native-knowledge-globs.js";
 export { compileGlobs, matchesCompiledGlobs };
 
 function toPosixRelative(rootDir: string, filePath: string): string {
   return path.relative(rootDir, filePath).split(path.sep).join("/");
+}
+
+interface WorkspaceFileRevision {
+  stamp: string;
+  mtimeMs: number;
+}
+
+/** Identify the content and metadata stored together in a workspace snapshot. */
+export async function readWorkspaceFileRevision(filePath: string): Promise<WorkspaceFileRevision | null> {
+  const info = await lstat(filePath, { bigint: true }).catch(() => null);
+  if (!info?.isFile()) return null;
+  return {
+    stamp: `${info.dev}:${info.ino}:${info.size}:${info.ctimeNs}:${info.mtimeNs}`,
+    mtimeMs: Number(info.mtimeNs) / 1_000_000,
+  };
+}
+
+export function isSubtreeExcludePattern(pattern: string): boolean {
+  return pattern.endsWith("**") || (!pattern.includes("*") && !pattern.includes("?") && !pattern.includes("/"));
 }
 
 export async function listMarkdownFiles(rootDir: string, pruneGlobs?: readonly RegExp[]): Promise<string[] | null> {

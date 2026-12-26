@@ -3,8 +3,9 @@ import path from "node:path";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { log } from "./logger.js";
 import { writeJsonFileAtomic } from "./json-store.js";
+import { mapInBatches } from "./map-in-batches.js";
 import { isRecord } from "./store-contract.js";
-import { compileGlobs, listMarkdownFiles, matchesCompiledGlobs, resolveFileCandidates } from "./native-knowledge-file-walk.js";
+import { compileGlobs, isSubtreeExcludePattern, listMarkdownFiles, matchesCompiledGlobs, readWorkspaceFileRevision, resolveFileCandidates } from "./native-knowledge-file-walk.js";
 import type {
   NativeKnowledgeConfig,
   NativeKnowledgeObsidianVaultConfig,
@@ -99,6 +100,7 @@ interface OpenClawWorkspaceFileState {
   agent?: string;
   sourceHash: string;
   syncConfigHash: string;
+  fileStamp?: string;
   mtimeMs: number;
   deleted: boolean;
   deletedAt?: string;
@@ -1208,94 +1210,8 @@ const openclawBackgroundSync = new Map<string, {
   result: Promise<OpenClawWorkspaceSyncResult>;
 }>();
 
-type OpenClawWorkspaceGrant = Pick<OpenClawWorkspaceFileState, "namespace" | "privacyClass">;
-
-/**
- * Re-derive one snapshot document's current access policy without walking the
- * workspace: an unchanged mtime proves the indexed grant still matches the
- * document on disk, and only drifted documents are re-read. A missing or
- * unreadable document returns null so recall can fail closed instead of
- * serving a grant it cannot confirm (issue #4196 review).
- */
-async function verifyOpenClawWorkspaceGrant(options: {
-  workspaceDir: string;
-  file: OpenClawWorkspaceFileState;
-  sharedSafeGlobs: string[];
-}): Promise<OpenClawWorkspaceGrant | null> {
-  const absPath = path.join(options.workspaceDir, options.file.sourcePath);
-  const info = await stat(absPath).catch(() => null);
-  if (info?.isFile() && info.mtimeMs === options.file.mtimeMs) {
-    return { namespace: options.file.namespace, privacyClass: options.file.privacyClass };
-  }
-  const content = await readFile(absPath, "utf-8").catch(() => null);
-  if (content === null) return null;
-  const metadata = deriveOpenClawArtifactMetadata({
-    sourcePath: options.file.sourcePath,
-    parsed: parseFrontmatter(content),
-    sharedSafeGlobs: options.sharedSafeGlobs,
-  });
-  return { namespace: metadata.namespace, privacyClass: metadata.privacyClass };
-}
-
-/**
- * Serve a workspace snapshot only under each document's CURRENT namespace and
- * privacyClass, evaluated against the caller's recall scope before any chunk
- * is emitted. Reclassified documents are withheld on the same warm recall
- * that still serves ordinary content changes fast, and a detected policy
- * drift reports back so the caller schedules the background refresh. Chunks
- * leave this function carrying the verified policy, never the persisted one.
- */
-async function serveOpenClawWorkspaceSnapshot(options: {
-  workspaceDir: string;
-  statePath: string;
-  state: OpenClawWorkspaceSyncState;
-  sharedSafeGlobs: string[];
-  recallNamespaces?: string[];
-  defaultNamespace: string;
-}): Promise<{ result: OpenClawWorkspaceSyncResult; policyDrift: boolean }> {
-  const activeChunks: NativeKnowledgeChunk[] = [];
-  let policyDrift = false;
-  for (const file of Object.values(options.state.files)) {
-    if (file.deleted) continue;
-    // The persisted grant already fails this caller's scope, so it cannot
-    // widen access; skip its verification I/O and keep it excluded.
-    if (!isChunkAllowedForRecall(file, options.recallNamespaces, options.defaultNamespace)) continue;
-    const grant = await verifyOpenClawWorkspaceGrant({
-      workspaceDir: options.workspaceDir,
-      file,
-      sharedSafeGlobs: options.sharedSafeGlobs,
-    });
-    if (grant === null) {
-      // Unverifiable grant: the document is gone or unreadable, so its
-      // chunks stay out of recall until a refresh re-indexes it.
-      policyDrift = true;
-      continue;
-    }
-    if (
-      (file.namespace ?? undefined) !== (grant.namespace ?? undefined) ||
-      (file.privacyClass ?? undefined) !== (grant.privacyClass ?? undefined)
-    ) {
-      policyDrift = true;
-    }
-    if (!isChunkAllowedForRecall(grant, options.recallNamespaces, options.defaultNamespace)) continue;
-    activeChunks.push(
-      ...file.chunks.map((chunk) => ({
-        ...chunk,
-        namespace: grant.namespace,
-        privacyClass: grant.privacyClass,
-      })),
-    );
-  }
-  return {
-    result: {
-      statePath: options.statePath,
-      touchedFiles: 0,
-      deletedFiles: 0,
-      chunkCount: activeChunks.length,
-      activeChunks,
-    },
-    policyDrift,
-  };
+function workspaceSnapshotResult(statePath: string, activeChunks: NativeKnowledgeChunk[] = []): OpenClawWorkspaceSyncResult {
+  return { statePath, touchedFiles: 0, deletedFiles: 0, chunkCount: activeChunks.length, activeChunks };
 }
 
 export async function syncOpenClawWorkspaceArtifacts(options: {
@@ -1304,15 +1220,12 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
   config: NativeKnowledgeConfig;
   /** Recall waits for the initial sync, then serves snapshots and refreshes stale ones in the background. */
   mode?: "sync" | "recall";
-  /** Caller scope for the recall-mode policy re-check; full syncs recompute policy from disk instead. */
   recallNamespaces?: string[];
   defaultNamespace?: string;
 }): Promise<OpenClawWorkspaceSyncResult> {
   const adapter = options.config.openclawWorkspace;
   const statePath = resolveOpenClawWorkspaceStatePath(options.memoryDir, options.config);
-  if (!adapter?.enabled) {
-    return { statePath, touchedFiles: 0, deletedFiles: 0, chunkCount: 0, activeChunks: [] };
-  }
+  if (!adapter?.enabled) return workspaceSnapshotResult(statePath);
 
   // A snapshot made under different exclusions or sharing rules must not serve recall.
   const { refreshAfterMs, ...indexConfig } = adapter;
@@ -1325,26 +1238,26 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
     const maxAge = refreshAfterMs !== undefined && Number.isFinite(refreshAfterMs) && refreshAfterMs >= 0
       ? refreshAfterMs
       : 60_000;
-    // Even a fresh snapshot is served only after its grants are re-checked
-    // against the documents' current frontmatter policy (issue #4196
-    // review): the configKey cannot see a document reclassifying itself.
-    const served = await serveOpenClawWorkspaceSnapshot({
-      workspaceDir: options.workspaceDir,
-      statePath,
-      state: snapshot,
-      sharedSafeGlobs: adapter.sharedSafeGlobs,
-      recallNamespaces: options.recallNamespaces,
-      defaultNamespace: options.defaultNamespace ?? "default",
-    });
-    if (Date.now() - Date.parse(snapshot.updatedAt) < maxAge && !served.policyDrift) {
-      return served.result;
+    const visible = Object.values(snapshot.files).filter((file) => !file.deleted &&
+      isChunkAllowedForRecall(file, options.recallNamespaces, options.defaultNamespace ?? "default"));
+    const revisions = await mapInBatches(visible, (file) =>
+      readWorkspaceFileRevision(path.join(options.workspaceDir, file.sourcePath)));
+    const activeChunks: NativeKnowledgeChunk[] = [];
+    let changed = false;
+    for (const [i, file] of visible.entries()) {
+      const revision = revisions[i];
+      // Content and its grant must come from the same revision. Do not attach
+      // a new namespace/privacy class to bytes saved under an older policy.
+      if (!revision || revision.stamp !== file.fileStamp) changed = true;
+      else activeChunks.push(...file.chunks);
     }
-    const sync = runOpenClawWorkspaceSync(statePath, configKey, () =>
-      refreshOpenClawWorkspaceArtifacts(options, statePath, adapter, configKey, state));
-    void sync.catch((error) => {
-      log.warn(`native knowledge: openclaw workspace background refresh failed: ${String(error)}`);
-    });
-    return served.result;
+    const isFresh = Date.now() - Date.parse(snapshot.updatedAt) < maxAge;
+    if (changed || !isFresh) {
+      void runOpenClawWorkspaceSync(statePath, configKey, () =>
+        refreshOpenClawWorkspaceArtifacts(options, statePath, adapter, configKey, state))
+        .catch((error) => log.warn(`native knowledge: openclaw workspace background refresh failed: ${String(error)}`));
+    }
+    return workspaceSnapshotResult(statePath, activeChunks);
   }
 
   return runOpenClawWorkspaceSync(statePath, configKey, () =>
@@ -1369,51 +1282,19 @@ function runOpenClawWorkspaceSync(
   return result;
 }
 
-function isSubtreeExcludePattern(pattern: string): boolean {
-  // Subtree-shaped: ends with "/**" or "**", or a literal bare segment with
-  // no wildcard and no slash (a directory name). Everything else is
-  // file-scoped and must not hide directories.
-  return pattern.endsWith("/**") || pattern.endsWith("**") || (!pattern.includes("*") && !pattern.includes("?") && !pattern.includes("/"));
-}
-
 async function refreshOpenClawWorkspaceArtifacts(
-  options: {
-    workspaceDir: string;
-    config: NativeKnowledgeConfig;
-    recallNamespaces?: string[];
-    defaultNamespace?: string;
-  },
+  options: { workspaceDir: string; config: NativeKnowledgeConfig },
   statePath: string,
   adapter: NativeKnowledgeOpenClawWorkspaceConfig,
   configKey: string,
   previousState: OpenClawWorkspaceSyncState | null,
 ): Promise<OpenClawWorkspaceSyncResult> {
-  // Only patterns written as subtree excludes may prune directories
-  // during the walk (issue #4196 review): file-scoped patterns such as
-  // `notes?` or `**/*.log` match individual files, and pruning on them
-  // would tombstone indexed descendants the pattern never excluded.
-  // Only subtree-shaped patterns may prune directories during the walk;
-  // every file-scoped pattern still filters candidates below (w12 round 2).
+  // Only subtree patterns may prune during the walk. File-scoped patterns
+  // still filter candidates below without hiding their descendants.
   const allExcludes = compileGlobs(adapter.excludeGlobs);
   const walkPrunes = adapter.excludeGlobs.filter(isSubtreeExcludePattern);
   const listedFiles = await listMarkdownFiles(options.workspaceDir, compileGlobs(walkPrunes));
-  if (listedFiles === null) {
-    // The workspace root is missing or unreadable, so no persisted grant is
-    // verifiable; every document fails closed instead of serving from the
-    // last good listing.
-    if (!previousState || previousState.configKey !== configKey) {
-      return { statePath, touchedFiles: 0, deletedFiles: 0, chunkCount: 0, activeChunks: [] };
-    }
-    const served = await serveOpenClawWorkspaceSnapshot({
-      workspaceDir: options.workspaceDir,
-      statePath,
-      state: previousState,
-      sharedSafeGlobs: adapter.sharedSafeGlobs,
-      recallNamespaces: options.recallNamespaces,
-      defaultNamespace: options.defaultNamespace ?? "default",
-    });
-    return served.result;
-  }
+  if (listedFiles === null) return workspaceSnapshotResult(statePath);
 
   const previousFiles = previousState?.files ?? {};
   const candidates = resolveFileCandidates({
@@ -1432,10 +1313,10 @@ async function refreshOpenClawWorkspaceArtifacts(
 
   for (const candidate of candidates) {
     const absPath = path.join(options.workspaceDir, candidate.sourcePath);
+    const info = await readWorkspaceFileRevision(absPath);
+    if (!info) continue;
     const content = await readFile(absPath, "utf-8").catch(() => null);
-    if (content === null) continue;
-    const info = await stat(absPath).catch(() => null);
-    if (!info?.isFile()) continue;
+    if (content === null || (await readWorkspaceFileRevision(absPath))?.stamp !== info.stamp) continue;
 
     const sourceHash = createHash("sha256").update(content).digest("hex");
     const parsed = parseFrontmatter(content);
@@ -1462,6 +1343,7 @@ async function refreshOpenClawWorkspaceArtifacts(
     ) {
       nextFiles[candidate.sourcePath] = {
         ...previous,
+        fileStamp: info.stamp,
         deleted: false,
         deletedAt: undefined,
       };
@@ -1493,6 +1375,7 @@ async function refreshOpenClawWorkspaceArtifacts(
       agent: metadata.agent,
       sourceHash,
       syncConfigHash,
+      fileStamp: info.stamp,
       mtimeMs: info.mtimeMs,
       deleted: false,
       chunks,
@@ -1761,9 +1644,7 @@ export async function collectNativeKnowledgeChunks(options: {
 
   if (options.memoryDir && options.config.openclawWorkspace?.enabled) {
     throwIfNativeKnowledgeAborted(options.abortSignal);
-    // Serve an existing snapshot without waiting for a stale-state refresh.
-    // The caller scope drives the snapshot's grant re-check, so reclassified
-    // documents are withheld before chunks reach the scope filter below.
+    // Serve only unchanged documents from the snapshot while refresh runs.
     const syncResult = await syncOpenClawWorkspaceArtifacts({
       workspaceDir: options.workspaceDir,
       memoryDir: options.memoryDir,

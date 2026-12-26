@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { on } from "node:events";
 import { watch } from "node:fs";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { parseConfig } from "@remnic/core/config";
 import {
   collectNativeKnowledgeChunks,
@@ -518,11 +518,21 @@ test("warm recall withholds a document whose frontmatter revokes privacy (issue 
   const options = { workspaceDir, memoryDir, config };
   const scope = { recallNamespaces: ["default", "team"], defaultNamespace: "default" };
 
-  await writeDoc(workspaceDir, "private-note.md", ["title: Private", "namespace: team"]);
+  const original = path.join(workspaceDir, "docs", "private-note.md");
+  const replacement = path.join(workspaceDir, "docs", "replacement.md");
+  const timestamp = new Date("2026-08-01T00:00:00.000Z");
+  await writeDoc(workspaceDir, "private-note.md", ["title: Private", "namespace: team", "privacyClass: public "]);
+  await utimes(original, timestamp, timestamp);
+  const originalStat = await stat(original);
   const warmUp = await collectNativeKnowledgeChunks({ ...options, ...scope });
   assert.ok(warmUp.some((chunk) => chunk.sourcePath === "docs/private-note.md"));
 
-  await writeDoc(workspaceDir, "private-note.md", ["title: Private", "namespace: team", "privacyClass: private"]);
+  await writeDoc(workspaceDir, "replacement.md", ["title: Private", "namespace: team", "privacyClass: private"]);
+  await utimes(replacement, timestamp, timestamp);
+  await rename(replacement, original);
+  const replacedStat = await stat(original);
+  assert.equal(replacedStat.mtimeMs, originalStat.mtimeMs);
+  assert.equal(replacedStat.size, originalStat.size);
 
   const revoked = await collectNativeKnowledgeChunks({ ...options, ...scope });
   assert.equal(
