@@ -25,6 +25,7 @@ import {
 import { applyCarriedMemorySnippets, type CarriedMemorySnippet } from "./entity-mention-carry.js";
 import { ENTITY_ABSTENTION, withReliableClaims } from "./entity-claim-confidence.js";
 import { calibratedConfidence } from "./memory-worth.js";
+import { shouldFilterSupersededFromRecall } from "./temporal-supersession.js";
 import {
   entityMentionCacheGeneration,
   entityMentionIdentity,
@@ -72,6 +73,14 @@ export interface BuildEntityRecallSectionOptions {
   maxChars: number;
   transcriptEntries: TranscriptEntry[];
   originAuthorityEnabled?: boolean; untrustedOrigins?: readonly string[];
+  /**
+   * WB #377 `needCurrentOnly`, gated at the call site: when true, superseded
+   * memories are excluded from the linked memory snippets, and the mention
+   * index is scoped apart so the filtered corpus never leaks into or out of
+   * an unfiltered recall. The `as_of`/`as_of_ts` pins stay authoritative —
+   * callers must not set this when a pin is active.
+   */
+  currentOnly?: boolean;
   /**
    * Cancels the build at its next checkpoint (issue #2291).  Entity recall reads
    * every entity and memory file across the recalled namespaces, which is
@@ -379,11 +388,18 @@ async function linkMemorySnippets(
   entities: ReadonlyMap<string, EntityMentionIndexEntry>,
   memories: readonly MemoryFile[],
   abortSignal?: AbortSignal,
+  currentOnly = false,
 ): Promise<void> {
   let scanned = 0;
   for (const memory of memories) {
     scanned += 1;
     await yieldEntityRecallScanEvery(scanned, abortSignal);
+    if (
+      currentOnly &&
+      shouldFilterSupersededFromRecall(memory.frontmatter, { enabled: true, includeInRecall: false })
+    ) {
+      continue;
+    }
     const entry = entities.get(memory.frontmatter.entityRef ?? "");
     if (!entry) continue;
     const snippet = await readMemorySnippet(memory);
@@ -408,15 +424,23 @@ async function withCurrentMemorySnippets(
   candidates: EntityCandidate[],
   storages: StorageManager[],
   abortSignal?: AbortSignal,
+  currentOnly = false,
 ): Promise<EntityCandidate[]> {
   const current = candidates.map((candidate) => ({
     ...candidate,
     entry: { ...candidate.entry, memorySnippets: [], memorySnippetOrigins: undefined, memorySnippetConfidences: undefined },
   }));
   const memories = await Promise.all(storages.map((storage) => storage.readAllMemories({ abortSignal })));
-  await linkMemorySnippets(new Map(current.map(({ entry }) => [entry.canonicalId, entry])), memories.flat(), abortSignal);
+  await linkMemorySnippets(
+    new Map(current.map(({ entry }) => [entry.canonicalId, entry])),
+    memories.flat(),
+    abortSignal,
+    currentOnly,
+  );
   return current;
 }
+
+const CURRENT_ONLY_INDEX_MODE = "current-only";
 
 async function buildEntityMentionIndex(
   storage: StorageManager,
@@ -427,6 +451,7 @@ async function buildEntityMentionIndex(
   resolvedStorages?: StorageManager[],
   abortSignal?: AbortSignal,
   carrySnippets?: CarriedMemorySnippets,
+  currentOnly = false,
 ): Promise<EntityMentionIndex> {
   checkEntityRecallAbort(abortSignal);
   const storages = resolvedStorages ?? await resolveEntityIndexStorages(
@@ -516,7 +541,7 @@ async function buildEntityMentionIndex(
     ? applyCarriedMemorySnippets(entities.values(), carrySnippets)
     : false;
   if (!carrySnippets) {
-    await linkMemorySnippets(entities, memories, abortSignal);
+    await linkMemorySnippets(entities, memories, abortSignal, currentOnly);
   }
   // Each remaining phase is another synchronous pass over the whole index
   // (alias map, native-chunk merge, sort, two full serializations). Yield between
@@ -570,7 +595,12 @@ async function buildEntityMentionIndex(
       // stamped identity claims. Only a full memory rescan may stamp a
       // cold-servable identity; a carried build's sidecar must stay absent.
       carrySnippets ? undefined : mentionIdentityBefore,
-      entityMentionScopeKey(recallNamespaces, storages, nativeEntityIndexRevision(nativeChunks)),
+      entityMentionScopeKey(
+        recallNamespaces,
+        storages,
+        nativeEntityIndexRevision(nativeChunks),
+        currentOnly ? CURRENT_ONLY_INDEX_MODE : "",
+      ),
     );
   }
   if (pendingSnippetReconcile) index.pendingSnippetReconcile = true;
@@ -1027,7 +1057,13 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
   // no-op when native knowledge is disabled.
   const nativeChunks = await readNativeChunks(options.config, options.recallNamespaces, options.abortSignal);
   checkEntityRecallAbort(options.abortSignal);
-  const scopeKey = entityMentionScopeKey(options.recallNamespaces, indexStorages, nativeEntityIndexRevision(nativeChunks));
+  const currentOnly = options.currentOnly === true;
+  const scopeKey = entityMentionScopeKey(
+    options.recallNamespaces,
+    indexStorages,
+    nativeEntityIndexRevision(nativeChunks),
+    currentOnly ? CURRENT_ONLY_INDEX_MODE : "",
+  );
   // A warm slot for this exact scope already holds an index at least as
   // fresh as the persisted file; run the fast no-candidate absence check on
   // it instead of rereading the index JSON on every recall (issue #3529).
@@ -1077,6 +1113,8 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
       nativeChunks,
       indexStorages,
       signal,
+      undefined,
+      currentOnly,
     ),
     rebuildEntities: (previous, signal) => buildEntityMentionIndex(
       options.storage,
@@ -1087,6 +1125,7 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
       indexStorages,
       signal,
       carriedMemorySnippets(previous),
+      currentOnly,
     ),
   });
   // Candidate resolution is another synchronous pass over every entity and alias,
@@ -1131,7 +1170,7 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
   // Compared with `index`, because a rebuild may have finished since this recall was given the old one.
   const drifted = gateClaims && peekWarmEntityMentionIndex<EntityMentionIndex>(scopeKey, () => entityMentionIdentity(indexStorages)) !== index;
   const rankedCandidates = drifted
-    ? await withCurrentMemorySnippets(topCandidates, indexStorages, options.abortSignal)
+    ? await withCurrentMemorySnippets(topCandidates, indexStorages, options.abortSignal, currentOnly)
     : topCandidates;
   const enriched = await Promise.all(
     rankedCandidates.map(async (ranked) => {

@@ -459,6 +459,7 @@ export function entityMentionScopeKey(
   namespaces: readonly string[] | undefined,
   storages: readonly ScopedStorage[],
   nativeRevision: string,
+  mode = "",
 ): string {
   const namespaceKey = deduped(namespaces ?? []).join("\u001f");
   const storageKey = storages
@@ -469,7 +470,10 @@ export function entityMentionScopeKey(
       return `${path.resolve(storage.dir)}\u001d${storage.secureStoreKeyFingerprint?.() ?? storage.hotCacheKeyId?.() ?? ""}\u001d${JSON.stringify(aliases)}`;
     })
     .join("\u001f");
-  return `${namespaceKey}\u001e${storageKey}\u001e${nativeRevision}`;
+  // `mode` rides as a fourth segment so corpora filtered differently never
+  // share a warm slot or a persisted cold-serve; dirsInScope/scopeFamily only
+  // read the first two segments, so their parsing is unchanged.
+  return `${namespaceKey}\u001e${storageKey}\u001e${nativeRevision}${mode ? `\u001e${mode}` : ""}`;
 }
 
 export function entityMentionIdentity(storages: readonly ScopedStorage[]): EntityMentionIdentity {

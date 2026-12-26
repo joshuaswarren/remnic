@@ -334,6 +334,29 @@ function buildCanonicalFieldMap(forms: readonly string[]): Map<string, string> {
 }
 
 /**
+ * The single-fact fallback (T-MEM batch-failure path): keep raw forms when a
+ * fact's normalizer fails — emitted once, whether the failure was cached in
+ * the election pass or thrown live below.
+ */
+function rawFallbackFact(fact: CscFact, clusterIndex: number): CscCanonicalizedFact {
+  const subject = fact.subject ?? "";
+  const predicate = fact.predicate ?? "";
+  const object = fact.object ?? "";
+  const hasStructured = subject !== "" || predicate !== "" || object !== "";
+  return {
+    id: fact.id,
+    clusterIndex,
+    subject,
+    predicate,
+    object,
+    canonicalKey: hasStructured
+      ? JSON.stringify(["spo", subject, predicate, object])
+      : JSON.stringify(["raw", fact.content]),
+    canonicalizationApplied: false,
+  };
+}
+
+/**
  * Canonicalize a batch of facts conditioned on their mutual-kNN clusters.
  * Throws on malformed input; per-fact failures degrade to the raw fields.
  */
@@ -433,6 +456,14 @@ export function canonicalizeFactsCsc(
       predicates: Map<string, string>;
       objects: Map<string, string>;
     } | null = null;
+    // Per-member normalize outcomes from the election pass: `null` marks a
+    // fact whose normalizer threw, so the output pass never re-calls a
+    // normalizer that already failed (a repeat call could throw again — or
+    // worse, succeed with a value the canonical election never saw).
+    const normalizedFields = new Map<
+      number,
+      { subject: string; predicate: string; object: string } | null
+    >();
     if (!historyFree) {
       const seen = {
         subjects: new Set<string>(),
@@ -448,8 +479,9 @@ export function canonicalizeFactsCsc(
           if (s !== "") seen.subjects.add(s);
           if (p !== "") seen.predicates.add(p);
           if (o !== "") seen.objects.add(o);
+          normalizedFields.set(member, { subject: s, predicate: p, object: o });
         } catch {
-          // Per-fact fallback applies in pass 2.
+          normalizedFields.set(member, null);
         }
       }
       fieldMaps = {
@@ -465,10 +497,15 @@ export function canonicalizeFactsCsc(
     }
     for (const member of members) {
       const fact = facts[member]!;
+      const cached = normalizedFields.get(member);
+      if (cached === null) {
+        out[member] = rawFallbackFact(fact, clusterIdx);
+        continue;
+      }
       try {
-        let subject = fact.subject === undefined ? "" : normalize(fact.subject);
-        let predicate = fact.predicate === undefined ? "" : normalize(fact.predicate);
-        let object = fact.object === undefined ? "" : normalize(fact.object);
+        let subject = cached ? cached.subject : fact.subject === undefined ? "" : normalize(fact.subject);
+        let predicate = cached ? cached.predicate : fact.predicate === undefined ? "" : normalize(fact.predicate);
+        let object = cached ? cached.object : fact.object === undefined ? "" : normalize(fact.object);
         const hasStructured = subject !== "" || predicate !== "" || object !== "";
         if (fieldMaps !== null && hasStructured) {
           // Cluster-conditioned rewrite: a present field maps onto an
@@ -491,22 +528,7 @@ export function canonicalizeFactsCsc(
           canonicalizationApplied: true,
         };
       } catch {
-        // Single-fact fallback (T-MEM batch-failure path): keep raw forms.
-        const subject = fact.subject ?? "";
-        const predicate = fact.predicate ?? "";
-        const object = fact.object ?? "";
-        const hasStructured = subject !== "" || predicate !== "" || object !== "";
-        out[member] = {
-          id: fact.id,
-          clusterIndex: clusterIdx,
-          subject,
-          predicate,
-          object,
-          canonicalKey: hasStructured
-            ? JSON.stringify(["spo", subject, predicate, object])
-            : JSON.stringify(["raw", fact.content]),
-          canonicalizationApplied: false,
-        };
+        out[member] = rawFallbackFact(fact, clusterIdx);
       }
     }
   }

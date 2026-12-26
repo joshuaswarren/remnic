@@ -90,6 +90,43 @@ test("an entity file edit invalidates by listing snapshot even without a version
   });
 });
 
+test("currentOnly drops superseded memory snippets without narrowing the unfiltered slot (WB #377)", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const entityRef = await storage.writeEntity("Bob", "person", []);
+    await storage.writeMemory("fact", "Bob runs the current deploy.", { source: "test", entityRef });
+    await storage.writeMemory("fact", "Bob ran the retired deploy.", {
+      source: "test",
+      entityRef,
+      status: "superseded",
+    });
+    const transcriptEntries: TranscriptEntry[] = [];
+    const base = {
+      storage,
+      config: parseConfig({ memoryDir, workspaceDir: path.join(memoryDir, "workspace") }),
+      query: "What is the deployment note for Bob?",
+      recentTurns: 0,
+      maxHints: 2,
+      maxSupportingFacts: 2,
+      maxRelatedEntities: 2,
+      maxChars: 10_000,
+      transcriptEntries,
+    };
+    const unfiltered = await buildEntityRecallSection({ ...base });
+    assert.ok(unfiltered, "the unfiltered section builds");
+    assert.match(unfiltered, /retired deploy/, "the unfiltered corpus still carries history");
+    const filtered = await buildEntityRecallSection({ ...base, currentOnly: true });
+    assert.ok(filtered, "the filtered section builds");
+    assert.match(filtered, /current deploy/, "the active snippet still links");
+    assert.doesNotMatch(filtered, /retired deploy/, "the superseded snippet stays out");
+    const unfilteredAgain = await buildEntityRecallSection({ ...base });
+    assert.match(
+      unfilteredAgain!,
+      /retired deploy/,
+      "the filtered build must not narrow the unfiltered slot",
+    );
+  });
+});
+
 test("a long memory still yields the exact 180-unit snippet (COS-825 pre-slice pin)", async () => {
   await withDir(async (memoryDir, storage) => {
     const entityRef = await storage.writeEntity("Bob", "person", []);
