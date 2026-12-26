@@ -14,6 +14,7 @@ import type {
   MemoryStatus,
 } from "./types.js";
 import { log } from "./logger.js";
+import { closeProjectionReadHandle, createProjectionReadPool } from "./memory-projection-read-pool.js";
 import { PROJECTION_ROW_CHANGES_SQL } from "./memory-projection-row-changes.js";
 import { applyProjectionRowUpdate } from "./memory-projection-row-updates.js";
 import { ensureMemoryCurrentCategoryStatusIndex } from "./memory-projection-indexes.js";
@@ -156,10 +157,15 @@ function migrateProjectionSchemaIfNeeded(memoryDir: string): void {
   }
 }
 
-function selectExpressionsFromColumns(columns: Set<string>): {
-  tagsJson: string; previewText: string; hasPathValid: boolean;
-  privateRecord: string; hasPrivateRecord: boolean;
-} {
+interface MemoryCurrentSelectExpressions {
+  tagsJson: string;
+  previewText: string;
+  hasPathValid: boolean;
+  privateRecord: string;
+  hasPrivateRecord: boolean;
+}
+
+function selectExpressionsFromColumns(columns: Set<string>): MemoryCurrentSelectExpressions {
   return {
     tagsJson: columns.has("tags_json") ? "tags_json" : `'[]' AS tags_json`,
     previewText: columns.has("preview_text") ? "preview_text" : `'' AS preview_text`, hasPathValid: columns.has("path_valid"),
@@ -168,10 +174,7 @@ function selectExpressionsFromColumns(columns: Set<string>): {
   };
 }
 
-export function memoryCurrentSelectExpressions(db: BetterSqlite3Database): {
-  tagsJson: string; previewText: string; hasPathValid: boolean;
-  privateRecord: string; hasPrivateRecord: boolean;
-} {
+export function memoryCurrentSelectExpressions(db: BetterSqlite3Database): MemoryCurrentSelectExpressions {
   return selectExpressionsFromColumns(listTableColumns(db, "memory_current"));
 }
 
@@ -385,13 +388,18 @@ export function openProjectionReadonly(memoryDir: string): BetterSqlite3Database
   // the same silent null, hiding native-binding mismatches behind 17-27s
   // full-corpus scans on every memory list.
   if (!fs.existsSync(dbPath)) return null;
+  return openProjectionReadonlyHandle(dbPath, memoryDir);
+}
+
+function openProjectionReadonlyHandle(dbPath: string, memoryDir: string): BetterSqlite3Database | null {
+  let db: BetterSqlite3Database | undefined;
   try {
-    const db = projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
-    // One transaction for the whole read, so that a rebuild published in between cannot mix into it.
-    // This takes no lock yet. Closing the connection ends it.
+    db = projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
+    // Use one snapshot for the whole read. BEGIN itself takes no lock.
     db.exec("BEGIN");
     return db;
   } catch (error) {
+    if (db) closeProjectionReadHandle(db);
     logProjectionOpenFailure(memoryDir, error);
     return null;
   }
@@ -410,179 +418,23 @@ export function releaseProjectionRead(db: BetterSqlite3Database): boolean {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// Read lease pool
-//
-// Every timeline/browse/state query used to open a fresh readonly connection:
-// stat, native open (schema load + a fresh statement cache), BEGIN, query,
-// close — then two PRAGMA table_info scans on top (the migration check and the
-// column probe inside memoryCurrentSelectExpressions). On a read-heavy page
-// that fixed cost dominates the query itself. The pool keeps one readonly
-// handle per projection file and re-leases it:
-//
-//   - Reuse is gated on the file signature `ino:size:mtime:ctime` (the census
-//     convention in memory-projection-batch.ts). A rebuild that publishes by
-//     rename lands a new inode, so the old handle is closed and reopened — a
-//     pooled connection can never pin a deleted file.
-//   - Every lease ends its read transaction on release and starts a fresh
-//     `BEGIN` on the next acquire, so each query still sees the latest
-//     committed build (the same snapshot semantics as open/query/close) and
-//     non-WAL writers are never held between reads.
-//   - Schema shape (column set, select expressions, migration flag) is memoized
-//     per handle and invalidated whenever `PRAGMA schema_version` moves, which
-//     sqlite bumps on any in-place schema change.
-//   - better-sqlite3 caches prepared statements per Database, so reusing the
-//     handle also reuses the compiled queries.
-//
-// Long-lived readers (readStateChunks pauses, probeProjectionHealth) keep
-// `openProjectionReadonly`: a handle held across a yield must not be leased to
-// a second reader.
-// ---------------------------------------------------------------------------
-
-interface ProjectionReadPoolEntry {
-  key: string;
-  signature: string;
-  db: BetterSqlite3Database;
-  checkedOut: boolean;
-}
-
-interface PooledSchemaInfo {
-  schemaVersion: number | bigint | null;
-  select: ReturnType<typeof selectExpressionsFromColumns>;
-  needsMigration: boolean;
-}
-
-const PROJECTION_READ_POOL_MAX_ENTRIES = 8;
-const projectionReadPool = new Map<string, ProjectionReadPoolEntry>();
-const pooledSchema = new WeakMap<BetterSqlite3Database, PooledSchemaInfo>();
-
-function projectionReadSignature(dbPath: string): string | null {
-  try {
-    const stat = fs.statSync(dbPath);
-    return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-  } catch {
-    return null;
-  }
-}
-
-function openProjectionReadonlyHandle(dbPath: string, memoryDir: string): BetterSqlite3Database | null {
-  try {
-    const db = projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
-    db.exec("BEGIN");
-    return db;
-  } catch (error) {
-    logProjectionOpenFailure(memoryDir, error);
-    return null;
-  }
-}
-
-function dropPooledProjectionRead(key: string, entry: ProjectionReadPoolEntry): void {
-  projectionReadPool.delete(key);
-  try {
-    entry.db.close();
-  } catch {
-    // already closed
-  }
-}
-
-/**
- * Lease the pooled readonly handle for `memoryDir`'s projection, or a fresh
- * single-use handle when the pooled one is checked out. Null mirrors
- * `openProjectionReadonly`: absent file or an open that must surface as a log.
- */
-function leaseProjectionReadonly(
-  memoryDir: string,
-): { db: BetterSqlite3Database; entry: ProjectionReadPoolEntry | null } | null {
-  const dbPath = getMemoryProjectionPath(memoryDir);
-  const signature = projectionReadSignature(dbPath);
-  if (!signature) return null; // missing file — the quiet cold-install case
-
-  const key = path.resolve(dbPath);
-  const pooled = projectionReadPool.get(key);
-  if (pooled && pooled.signature !== signature) {
-    dropPooledProjectionRead(key, pooled);
-  } else if (pooled && !pooled.checkedOut) {
-    try {
-      // Release already ended the previous snapshot with COMMIT, so the
-      // handle sits outside a transaction; a fresh BEGIN opens the next
-      // snapshot — same freshness as open/query/close, without the native
-      // open. (COMMIT here would throw "no transaction is active" and the
-      // catch would drop the handle, reopening on every other lease.)
-      pooled.db.exec("BEGIN");
-      const version = pooled.db.pragma("schema_version", { simple: true }) as number | bigint;
-      if (version !== pooledSchema.get(pooled.db)?.schemaVersion) {
-        pooledSchema.delete(pooled.db);
-        pooledSchemaInfo(pooled.db).schemaVersion = version;
-      }
-      pooled.checkedOut = true;
-      return { db: pooled.db, entry: pooled };
-    } catch {
-      dropPooledProjectionRead(key, pooled);
-    }
-  } else if (pooled?.checkedOut) {
-    // A second reader while the pool handle is held (nested lease): fall back
-    // to a dedicated connection so the two never share a transaction.
-    const db = openProjectionReadonlyHandle(dbPath, memoryDir);
-    return db ? { db, entry: null } : null;
-  }
-  const db = openProjectionReadonlyHandle(dbPath, memoryDir);
-  if (!db) return null;
-  const entry: ProjectionReadPoolEntry = { key, signature, db, checkedOut: true };
-  if (projectionReadPool.size >= PROJECTION_READ_POOL_MAX_ENTRIES) {
-    for (const [evictKey, evictEntry] of projectionReadPool) {
-      if (!evictEntry.checkedOut) {
-        dropPooledProjectionRead(evictKey, evictEntry);
-        break;
-      }
-    }
-  }
-  projectionReadPool.set(key, entry);
-  const info = pooledSchemaInfo(db);
-  info.schemaVersion = db.pragma("schema_version", { simple: true }) as number | bigint;
-  return { db, entry };
-}
-
-function releaseProjectionReadonlyLease(lease: {
-  db: BetterSqlite3Database;
-  entry: ProjectionReadPoolEntry | null;
-}): void {
-  if (!lease.entry) {
-    try {
-      lease.db.close();
-    } catch {
-      // already closed
-    }
-    return;
-  }
-  try {
-    lease.db.exec("COMMIT");
-    lease.entry.checkedOut = false;
-  } catch {
-    dropPooledProjectionRead(lease.entry.key, lease.entry);
-  }
-}
-
-/** Column set + derived read state, memoized per open handle. */
-function pooledSchemaInfo(db: BetterSqlite3Database): PooledSchemaInfo {
-  let info = pooledSchema.get(db);
-  if (info) return info;
-  const columns = listTableColumns(db, "memory_current");
-  info = {
-    schemaVersion: null,
-    select: selectExpressionsFromColumns(columns),
-    needsMigration:
-      columns.size > 0 &&
-      (!columns.has("tags_json") || !columns.has("preview_text") || !columns.has("private_record")),
-  };
-  pooledSchema.set(db, info);
-  return info;
-}
+const projectionReadPool = createProjectionReadPool({
+  open: openProjectionReadonlyHandle,
+  readSchema(db) {
+    const columns = listTableColumns(db, "memory_current");
+    return {
+      select: selectExpressionsFromColumns(columns),
+      needsMigration:
+        columns.size > 0 &&
+        (!columns.has("tags_json") || !columns.has("preview_text") || !columns.has("private_record")),
+    };
+  },
+  onSetupFailure: logProjectionOpenFailure,
+});
 
 /** @internal Test seam: close and forget every pooled readonly handle. */
 export function __resetProjectionReadPoolForTest(): void {
-  for (const [key, entry] of [...projectionReadPool]) {
-    dropPooledProjectionRead(key, entry);
-  }
+  projectionReadPool.clear();
 }
 
 export type ProjectionHealthState = "absent" | "openable" | "present-but-invalid" | "unopenable";
@@ -723,24 +575,17 @@ export function updateProjectedMemoryPath(
 
 function withProjectionReadonly<T>(
   memoryDir: string,
-  reader: (db: BetterSqlite3Database) => T,
+  reader: (db: BetterSqlite3Database, select: MemoryCurrentSelectExpressions) => T,
 ): T | null {
-  const lease = leaseProjectionReadonly(memoryDir);
+  const lease = projectionReadPool.acquire(getMemoryProjectionPath(memoryDir), memoryDir);
   if (!lease) return null;
-
-  let needsMigration = false;
   try {
-    needsMigration = lease.entry
-      ? pooledSchemaInfo(lease.db).needsMigration
-      : memoryCurrentRequiresMigration(lease.db);
-    return reader(lease.db);
+    return reader(lease.db, lease.schema.select);
   } catch {
     return null;
   } finally {
-    releaseProjectionReadonlyLease(lease);
-    if (needsMigration) {
-      migrateProjectionSchemaIfNeeded(memoryDir);
-    }
+    projectionReadPool.release(lease);
+    if (lease.schema.needsMigration) migrateProjectionSchemaIfNeeded(memoryDir);
   }
 }
 
@@ -896,8 +741,7 @@ export function readProjectedMemoryState(
   memoryDir: string,
   memoryId: string,
 ): MemoryProjectionCurrentState | null {
-  return withProjectionReadonly(memoryDir, (db) => {
-    const currentSelect = pooledSchemaInfo(db).select;
+  return withProjectionReadonly(memoryDir, (db, currentSelect) => {
     const row = db
       .prepare(
         `
@@ -971,9 +815,8 @@ export function readProjectedMemoryBrowse(
   memoryDir: string,
   options: ProjectedMemoryBrowseOptions,
 ): ProjectedMemoryBrowsePage | null {
-  return withProjectionReadonly(memoryDir, (db) => {
+  return withProjectionReadonly(memoryDir, (db, currentSelect) => {
     const normalizedQuery = options.query?.trim().toLowerCase() ?? "";
-    const currentSelect = pooledSchemaInfo(db).select;
     if ((options.excludeTags?.length ?? 0) > 0 && currentSelect.tagsJson.startsWith("'[]'"))
       throw new Error("tag exclusions require tags_json");
     if (options.excludePrivateRecords && !currentSelect.hasPrivateRecord)

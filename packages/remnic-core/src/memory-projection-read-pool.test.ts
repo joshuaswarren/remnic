@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -13,7 +14,7 @@ import {
   readProjectedMemoryState,
   readProjectedMemoryTimeline,
 } from "./memory-projection-store.js";
-import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
+import { openBetterSqlite3, type BetterSqlite3Database } from "./runtime/better-sqlite.js";
 import { StorageManager } from "./storage.js";
 
 // Serialized: the opener seam and the read pool are process-global state.
@@ -105,17 +106,100 @@ test("pooled reads match a cold read and never serve a stale snapshot", SERIAL, 
   }
 });
 
-test("a deleted projection file drops the pooled handle instead of pinning it", SERIAL, async () => {
+test("a missing projection signature closes the idle pooled handle", SERIAL, async (t) => {
   const { memoryDir, ids } = await seededMemoryDir();
+  const dbs: BetterSqlite3Database[] = [];
+  const restore = __setProjectionReadonlyOpenerForTest((dbPath, options) => {
+    const db = openBetterSqlite3(dbPath, options);
+    dbs.push(db);
+    return db;
+  });
   try {
-    assert.ok(readProjectedMemoryState(memoryDir, ids[0])); // pools the handle
-    await rm(getMemoryProjectionPath(memoryDir), { force: true });
-    // Same pooled handle would keep reading the deleted inode forever; the
-    // signature check must close it and report the file absent.
-    assert.equal(readProjectedMemoryState(memoryDir, ids[0]), null);
-    assert.equal(readProjectedMemoryBrowse(memoryDir, { limit: 5, offset: 0 }), null);
+    assert.ok(readProjectedMemoryState(memoryDir, ids[0]));
+    assert.equal(dbs[0]?.open, true);
+
+    const dbPath = getMemoryProjectionPath(memoryDir);
+    const statSync = fs.statSync;
+    // Simulate unlink during lookup without requiring unlink of an open file on Windows.
+    const missing = t.mock.method(fs, "statSync", (...args: Parameters<typeof statSync>) => {
+      if (args[0] === dbPath) throw Object.assign(new Error("removed projection"), { code: "ENOENT" });
+      return statSync(...args);
+    });
+    try {
+      assert.equal(readProjectedMemoryState(memoryDir, ids[0]), null);
+      assert.equal(readProjectedMemoryBrowse(memoryDir, { limit: 5, offset: 0 }), null);
+      assert.equal(dbs[0]?.open, false, "the idle handle must not pin the missing file");
+      assert.equal(dbs.length, 1, "absence must not try to open the file");
+    } finally {
+      missing.mock.restore();
+    }
+
+    assert.ok(readProjectedMemoryState(memoryDir, ids[0]));
+    assert.equal(dbs.length, 2, "a projection at the same path gets a fresh handle");
   } finally {
-    __resetProjectionReadPoolForTest();
+    restore();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a failed BEGIN closes the fresh handle and the next read can retry", SERIAL, async () => {
+  const { memoryDir, ids } = await seededMemoryDir();
+  const dbs: BetterSqlite3Database[] = [];
+  const restore = __setProjectionReadonlyOpenerForTest((dbPath, options) => {
+    const db = openBetterSqlite3(dbPath, options);
+    dbs.push(db);
+    if (dbs.length === 1) {
+      const exec = db.exec.bind(db);
+      db.exec = (sql) => {
+        if (sql === "BEGIN") throw new Error("injected BEGIN failure");
+        return exec(sql);
+      };
+    }
+    return db;
+  });
+  try {
+    assert.equal(readProjectedMemoryState(memoryDir, ids[0]), null);
+    assert.equal(dbs.length, 1);
+    assert.equal(dbs[0]?.open, false);
+
+    assert.ok(readProjectedMemoryState(memoryDir, ids[0]));
+    assert.ok(readProjectedMemoryState(memoryDir, ids[0]));
+    assert.equal(dbs.length, 2, "a successful retry is pooled");
+    assert.equal(dbs[1]?.inTransaction, false);
+  } finally {
+    restore();
+    for (const db of dbs) if (db.open) db.close();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a failed schema-version probe cannot publish a permanently checked-out lease", SERIAL, async () => {
+  const { memoryDir, ids } = await seededMemoryDir();
+  const dbs: BetterSqlite3Database[] = [];
+  const restore = __setProjectionReadonlyOpenerForTest((dbPath, options) => {
+    const db = openBetterSqlite3(dbPath, options);
+    dbs.push(db);
+    if (dbs.length === 1) {
+      const pragma = db.pragma.bind(db);
+      db.pragma = (source, settings) => {
+        if (source === "schema_version") throw new Error("injected schema-version failure");
+        return pragma(source, settings);
+      };
+    }
+    return db;
+  });
+  try {
+    assert.equal(readProjectedMemoryState(memoryDir, ids[0]), null);
+    assert.equal(dbs.length, 1);
+    assert.equal(dbs[0]?.open, false);
+
+    assert.ok(readProjectedMemoryState(memoryDir, ids[0]));
+    assert.ok(readProjectedMemoryBrowse(memoryDir, { limit: 5, offset: 0 }));
+    assert.equal(dbs.length, 2, "subsequent reads share one healthy lease");
+    assert.equal(dbs[1]?.inTransaction, false);
+  } finally {
+    restore();
+    for (const db of dbs) if (db.open) db.close();
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
