@@ -39,6 +39,23 @@ interface Options {
   label: string;
 }
 
+interface BenchSearchHit {
+  id: string;
+  score: number;
+  fields: string[];
+}
+
+interface BenchRoundResult {
+  total: number;
+  ids: string[];
+  found: BenchSearchHit[];
+}
+
+interface BenchTimings {
+  walk: number[];
+  cached: number[];
+}
+
 function positiveInt(name: string, value: string | undefined, max: number): number {
   if (value === undefined || value === "") throw new Error(`--${name} needs a value`);
   const parsed = Number(value);
@@ -89,7 +106,7 @@ function seedRecord(i: number): TrustZoneRecord {
 // cache before each public call, reproducing the pre-PR fresh read+parse+
 // validate per call. Outputs — including the scored search hits — feed the
 // same equality check.
-async function walkRound(memoryDir: string): Promise<unknown> {
+async function walkRound(memoryDir: string): Promise<BenchRoundResult> {
   __resetTrustZoneEntryCacheForTest();
   const listed = await listTrustZoneRecords({ memoryDir, limit: 25 });
   __resetTrustZoneEntryCacheForTest();
@@ -101,7 +118,7 @@ async function walkRound(memoryDir: string): Promise<unknown> {
   };
 }
 
-async function cachedRound(memoryDir: string): Promise<unknown> {
+async function cachedRound(memoryDir: string): Promise<BenchRoundResult> {
   const listed = await listTrustZoneRecords({ memoryDir, limit: 25 });
   const found = await searchTrustZoneRecords({ memoryDir, query: "payment maru searchable", maxResults: 25 });
   return {
@@ -109,6 +126,30 @@ async function cachedRound(memoryDir: string): Promise<unknown> {
     ids: listed.allRecords.map((record) => record.recordId),
     found: found.map((hit) => ({ id: hit.record.recordId, score: hit.score, fields: hit.matchedFields })),
   };
+}
+
+// Hit scores carry a wall-clock recency term (scoreTrustZoneRecord ages each
+// record against Date.now()), and the arms run milliseconds apart, so exact
+// equality never holds. Ids, matched fields, and scores within 1e-6 still
+// prove both arms read the same records.
+function assertSameRoundOutput(got: BenchRoundResult, reference: BenchRoundResult, arm: string): void {
+  if (got.total !== reference.total || JSON.stringify(got.ids) !== JSON.stringify(reference.ids)) {
+    throw new Error(`${arm} listing diverged from reference`);
+  }
+  if (got.found.length !== reference.found.length) {
+    throw new Error(`${arm} search diverged from reference`);
+  }
+  for (let i = 0; i < got.found.length; i++) {
+    const hit = got.found[i];
+    const ref = reference.found[i];
+    if (
+      hit.id !== ref.id ||
+      JSON.stringify(hit.fields) !== JSON.stringify(ref.fields) ||
+      Math.abs(hit.score - ref.score) > 1e-6
+    ) {
+      throw new Error(`${arm} search diverged from reference`);
+    }
+  }
 }
 
 async function main(): Promise<number> {
@@ -120,17 +161,15 @@ async function main(): Promise<number> {
     }
     console.log(`corpus: ${options.records} trust-zone records, label=${options.label}`);
 
-    const times: Record<"walk" | "cached", number[]> = { walk: [], cached: [] };
-    let expected: unknown = null;
+    const times: BenchTimings = { walk: [], cached: [] };
+    let reference: BenchRoundResult | null = null;
     for (let rep = 0; rep < options.reps; rep++) {
       for (const arm of ["walk", "cached", "cached", "walk"] as const) {
         const t0 = performance.now();
         const got = arm === "walk" ? await walkRound(memoryDir) : await cachedRound(memoryDir);
         times[arm].push(performance.now() - t0);
-        if (expected === null) expected = got;
-        if (JSON.stringify(got) !== JSON.stringify(expected)) {
-          throw new Error(`${arm} output diverged from reference`);
-        }
+        if (reference === null) reference = got;
+        else assertSameRoundOutput(got, reference, arm);
       }
     }
     const median = (xs: number[]) => xs.sort((a, b) => a - b)[Math.floor(xs.length / 2)];

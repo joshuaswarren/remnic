@@ -7,7 +7,9 @@ import test from "node:test";
 import { setJsonStoreReadTestHooks } from "./json-store.js";
 import {
   __resetTrustZoneEntryCacheForTest,
+  __setTrustZoneEntryCacheLimitForTest,
   __setTrustZoneEntryReadObserverForTest,
+  __trustZoneEntryCacheSnapshotForTest,
   getTrustZoneStoreStatus,
   listTrustZoneRecords,
   recordTrustZoneRecord,
@@ -202,4 +204,98 @@ test("mutating a returned record cannot contaminate later cached reads", SERIAL,
     __resetTrustZoneEntryCacheForTest();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("over-cap walks evict other-store entries first and re-read only the evicted files", SERIAL, async () => {
+  const { dir: storeA } = await seededDir(4);
+  const { dir: storeB } = await seededDir(3);
+  const restoreLimit = __setTrustZoneEntryCacheLimitForTest(5);
+  try {
+    let reads = 0;
+    const restoreReader = __setTrustZoneEntryReadObserverForTest(() => { reads += 1; });
+    try {
+      const aCold = await listTrustZoneRecords({ memoryDir: storeA, limit: 100 });
+      assert.equal(aCold.total, 4);
+      assert.equal(reads, 4);
+      const aPaths = aCold.records.map((entry) => entry.filePath).sort();
+      assert.deepEqual(
+        __trustZoneEntryCacheSnapshotForTest().keys,
+        aPaths,
+        "a cold walk caches the store in walk order",
+      );
+
+      const bCold = await listTrustZoneRecords({ memoryDir: storeB, limit: 100 });
+      assert.equal(bCold.total, 3);
+      assert.equal(reads, 7);
+      const bPaths = bCold.records.map((entry) => entry.filePath).sort();
+      const afterB = __trustZoneEntryCacheSnapshotForTest();
+      assert.equal(afterB.limit, 5);
+      assert.deepEqual(
+        afterB.keys,
+        [...aPaths.slice(2), ...bPaths],
+        "over the cap the other store's two least-recently-used entries go first; this walk's entries stay",
+      );
+
+      const bWarm = await listTrustZoneRecords({ memoryDir: storeB, limit: 100 });
+      assert.equal(bWarm.total, 3);
+      assert.equal(reads, 7, "a warm walk over its own cached entries reads nothing");
+
+      const aWarm = await listTrustZoneRecords({ memoryDir: storeA, limit: 100 });
+      assert.equal(aWarm.total, 4, "evicted entries never drop records from a walk's result");
+      assert.equal(reads, 9, "only the two evicted A files are re-read");
+      const afterA = __trustZoneEntryCacheSnapshotForTest();
+      assert.deepEqual(
+        afterA.keys,
+        [bPaths[2], ...aPaths],
+        "hits refreshed A to most-recently-used; the two least-recently-used B entries are evicted",
+      );
+      assert.ok(afterA.keys.length <= afterA.limit, "the cap holds after every walk");
+    } finally {
+      restoreReader();
+    }
+  } finally {
+    restoreLimit();
+    __resetTrustZoneEntryCacheForTest();
+    await rm(storeA, { recursive: true, force: true });
+    await rm(storeB, { recursive: true, force: true });
+  }
+});
+
+test("a store larger than the cap stays bounded and re-reads only the evicted files", SERIAL, async () => {
+  const { dir } = await seededDir(8);
+  const restoreLimit = __setTrustZoneEntryCacheLimitForTest(5);
+  try {
+    let reads = 0;
+    const restoreReader = __setTrustZoneEntryReadObserverForTest(() => { reads += 1; });
+    try {
+      const cold = await listTrustZoneRecords({ memoryDir: dir, limit: 100 });
+      assert.equal(cold.total, 8, "every record is returned no matter the cache bound");
+      assert.equal(reads, 8);
+      const paths = cold.records.map((entry) => entry.filePath).sort();
+      const afterCold = __trustZoneEntryCacheSnapshotForTest();
+      assert.ok(afterCold.keys.length <= afterCold.limit, "a cold walk over a big store is capped");
+      assert.deepEqual(afterCold.keys, paths.slice(3), "the five most recently walked files stay cached");
+
+      const warm = await listTrustZoneRecords({ memoryDir: dir, limit: 100 });
+      assert.equal(warm.total, 8);
+      assert.equal(reads, 11, "the warm walk re-reads only the three evicted files");
+      assert.deepEqual(
+        __trustZoneEntryCacheSnapshotForTest().keys,
+        paths.slice(3),
+        "the same five live files survive a warm walk",
+      );
+    } finally {
+      restoreReader();
+    }
+  } finally {
+    restoreLimit();
+    __resetTrustZoneEntryCacheForTest();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("entry cache bound defaults to 4096 and the limit seam restores it", SERIAL, async () => {
+  const snapshot = __trustZoneEntryCacheSnapshotForTest();
+  assert.equal(snapshot.limit, 4096, "the production bound is 4096 live entries");
+  assert.deepEqual(snapshot.keys, [], "the reset seam leaves the cache empty");
 });
