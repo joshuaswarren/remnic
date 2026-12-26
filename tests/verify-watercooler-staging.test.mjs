@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   LATENCY_BUDGET_MS,
   STAGE,
+  redactKeyMaterial,
   renderReport,
   runWatercoolerStagingVerification,
   verifyDiscoveries,
@@ -104,6 +105,14 @@ test("a pattern with no members verifies nothing, so an empty list cannot be a s
   const empty = { ...pattern("project-payments", "project-checkout"), members: [] };
   const [found] = await verifyDiscoveries({ patterns: [empty] }, { home: HOME, readMemory: storedLesson });
   assert.equal(found.verified, false);
+});
+
+test("an error message reaches the log without the api-key material it carries", () => {
+  const redacted = redactKeyMaterial(
+    'invalid openaiApiKey=sk-abcdefghijklmnopqrstuvwxyz and localLlmApiKey: "hunter2", plus sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ bare'
+  );
+  assert.equal(redacted, "invalid openaiApiKey=[redacted] and localLlmApiKey=[redacted] plus [redacted] bare");
+  assert.equal(redactKeyMaterial("the search index sync did not complete"), "the search index sync did not complete");
 });
 
 test("the stage seeds three adjacent repos beside the home repo, and the query is fuzzy", () => {

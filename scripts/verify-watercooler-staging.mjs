@@ -186,7 +186,8 @@ export async function runWatercoolerStagingVerification() {
     if (Object.hasOwn(plain, "watercooler")) failures.push("a recall without the flag carried a watercooler field");
     const discoveries = await verifyDiscoveries(seen ?? {}, { home: STAGE.home, readMemory: memoryReader(call) });
     // The span counts verified members only: the watercooler's own projects list is a claim,
-    // the members are what the repos really store.
+    // the members are what the repos really store. A pattern lists at most 4 members, so the
+    // stage cannot grow past four adjacent repos without loosening this.
     const spansAllAdjacent = (discovery) =>
       discovery.verified &&
       new Set(discovery.members.filter((member) => member.verified).map((member) => member.namespace)).size
@@ -221,7 +222,7 @@ export async function runWatercoolerStagingVerification() {
 }
 
 /** Config errors can embed key material picked up from the environment; never print it. */
-const redactKeyMaterial = (text) =>
+export const redactKeyMaterial = (text) =>
   text.replace(/((?:openai|localLlm)[A-Za-z]*ApiKey)["'=:\s]+\S+/gi, "$1=[redacted]")
     .replace(/sk-[A-Za-z0-9_-]{10,}/g, "[redacted]");
 
