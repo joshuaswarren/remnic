@@ -24,18 +24,32 @@ export interface SummaryNode {
 export const ORPHAN_NODES_SQL =
   "SELECT * FROM lcm_summary_nodes WHERE session_id = ? AND depth = ? AND parent_id IS NULL ORDER BY msg_start";
 
+/**
+ * Summary-node write statements are prepared once per LcmDag and reused for
+ * every insert/setParent call. Before this change each summary node compiled
+ * its node and FTS inserts again, so a compaction pass over hundreds of
+ * batches recompiled the same SQL hundreds of times. Prepare counts are
+ * pinned in lcm-append-prepared.test.ts.
+ */
+const INSERT_NODE_SQL = `
+  INSERT INTO lcm_summary_nodes (id, session_id, depth, parent_id, summary_text, token_count, msg_start, msg_end, escalation, fallback_reason, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`;
+const INSERT_NODE_FTS_SQL = "INSERT INTO lcm_summaries_fts (rowid, summary_text) VALUES (?, ?)";
+const SET_PARENT_SQL = "UPDATE lcm_summary_nodes SET parent_id = ? WHERE id = ?";
+
 export class LcmDag {
+  private stmtInsertNode?: Database.Statement<unknown[]>;
+  private stmtInsertNodeFts?: Database.Statement<unknown[]>;
+  private stmtSetParent?: Database.Statement<unknown[]>;
+
   constructor(private readonly db: Database.Database) {}
 
   /** Insert a summary node with its search row, and link `childIds` to it, in one transaction. */
   insertNode(node: Omit<SummaryNode, "created_at">, childIds: string[] = []): void {
     const now = new Date().toISOString();
     this.db.transaction(() => {
-      const { lastInsertRowid } = this.db
-        .prepare(`
-          INSERT INTO lcm_summary_nodes (id, session_id, depth, parent_id, summary_text, token_count, msg_start, msg_end, escalation, fallback_reason, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
+      const { lastInsertRowid } = (this.stmtInsertNode ??= this.db.prepare(INSERT_NODE_SQL))
         .run(
           node.id,
           node.session_id,
@@ -49,8 +63,7 @@ export class LcmDag {
           node.fallback_reason ?? null,
           now,
         );
-      this.db
-        .prepare("INSERT INTO lcm_summaries_fts (rowid, summary_text) VALUES (?, ?)")
+      (this.stmtInsertNodeFts ??= this.db.prepare(INSERT_NODE_FTS_SQL))
         .run(lastInsertRowid, node.summary_text);
       if (childIds.length > 0) this.setParent(childIds, node.id);
     })();
@@ -196,9 +209,7 @@ export class LcmDag {
 
   /** Set parent_id for a list of child node IDs. */
   setParent(childIds: string[], parentId: string): void {
-    const stmt = this.db.prepare(
-      "UPDATE lcm_summary_nodes SET parent_id = ? WHERE id = ?",
-    );
+    const stmt = (this.stmtSetParent ??= this.db.prepare(SET_PARENT_SQL));
     const txn = this.db.transaction(() => {
       for (const childId of childIds) {
         stmt.run(parentId, childId);
