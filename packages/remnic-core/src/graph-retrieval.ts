@@ -407,11 +407,11 @@ export function queryGraph(
 
   let converged = false;
   let iter = 0;
-  // `next` is double-buffered: each iteration clears the previous rank map
-  // (swapped in below) instead of allocating a fresh Map per round.
-  let next = new Map<string, number>();
+  // A fresh Map per round wins over clearing+swapping a reused one: clear()
+  // on a populated OrderedHashMap plus the swap's write barrier costs more
+  // than young-gen allocation for string-keyed maps (ABBA-measured).
   for (; iter < maxIter; iter++) {
-    next.clear();
+    const next = new Map<string, number>();
 
     // Sum of rank on dangling nodes (no outgoing edges) — redistribute
     // proportional to the seed vector to conserve probability mass.
@@ -444,9 +444,7 @@ export function queryGraph(
       delta += Math.abs((next.get(id) ?? 0) - (rank.get(id) ?? 0));
     }
 
-    const swapped = rank;
     rank = next;
-    next = swapped;
     if (delta < tolerance) {
       converged = true;
       iter += 1; // record that this iteration completed

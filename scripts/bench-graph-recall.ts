@@ -11,9 +11,9 @@
  *      them in the authored-by pass — one `CITATION_REGEX` scan per
  *      content instead of two, and one `parseCitationFields` per match
  *      instead of two.
- *   2. `queryGraph` double-buffers the `next` rank map across power
- *      iterations (clear + swap) instead of allocating a fresh Map per
- *      round.
+ *   2. `queryGraph` allocates a fresh `next` rank map per power
+ *      iteration; an earlier clear+swap double-buffer regressed 4/4 ABBA
+ *      runs (0.55x-0.95x) and was reverted.
  *
  * The `legacy*` functions below are verbatim ports of the pre-change
  * implementations so both arms run in one process. Each ABBA round

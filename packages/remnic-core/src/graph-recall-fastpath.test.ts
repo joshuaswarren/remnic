@@ -18,9 +18,8 @@ import {
  *     tests pin the observable output for the cases a shared scan could
  *     break: per-record isolation, match ordering, agent-less citations,
  *     and self-agent citations.
- *   - `queryGraph` double-buffers its `next` rank map instead of
- *     allocating per iteration. Sequential calls must be byte-identical
- *     and stale entries must never leak across the buffer swap.
+ *   - `queryGraph` iterates rank maps with a fresh `next` per round.
+ *     Sequential calls must be byte-identical.
  */
 
 function sortedEdges(result: ReturnType<typeof extractGraphEdges>) {
