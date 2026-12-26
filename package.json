@@ -1,6 +1,6 @@
 {
   "name": "remnic-workspace",
-  "version": "10.0.271",
+  "version": "10.0.272",
   "private": true,
   "packageManager": "pnpm@10.32.1",
   "type": "module",
@@ -1626,6 +1626,7 @@
     "plugin:inspect:runtime": "node scripts/pnpm.mjs --filter @remnic/plugin-openclaw run plugin:inspect:runtime",
     "scan:openclaw-plugin": "node scripts/openclaw-plugin-security-scan.mjs packages/plugin-openclaw",
     "verify:openclaw-clawpack": "node scripts/verify-openclaw-clawpack.mjs",
+    "verify:watercooler-staging": "NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--conditions=remnic-source\" tsx scripts/verify-watercooler-staging.mjs",
     "bench:list": "node scripts/run-bench-cli.mjs list",
     "bench:run": "node scripts/run-bench-cli.mjs run",
     "bench:compare": "node scripts/run-bench-cli.mjs compare",
