@@ -61,6 +61,19 @@ export const estimateTokens = estimateTokenCount;
 
 const PUBLIC_LCM_SEARCH_LIMIT = 100;
 
+// ORDER BY the FTS5 rank column sorts every archive-wide match before the
+// session filter. Score only in-session hits instead, using the same global
+// BM25 statistics and rowid order for ties. Keep one MATCH cursor so SQLite
+// doesn't restart the FTS query for each message in the session.
+const SESSION_FTS_TOP_HITS = `
+  FROM lcm_messages_fts f
+  CROSS JOIN lcm_messages m ON m.id = f.rowid
+  WHERE lcm_messages_fts MATCH ?
+    AND m.session_id = ?
+  ORDER BY rank, f.rowid
+  LIMIT ?
+`;
+
 /**
  * The restart-resume walk visits every archived chat, one id at a time. It runs on the main thread at LCM init,
  * so each step has to be short: one seek finds the following id, one seek finds where its depth-0 summaries end,
@@ -391,13 +404,8 @@ export class LcmArchive {
 
       if (sessionId) {
         sql = `
-          SELECT m.id, m.turn_index, m.role, m.content, m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-            AND m.session_id = ?
-          ORDER BY rank
-          LIMIT ?
+          SELECT m.id, m.turn_index, m.role, m.content, m.session_id, bm25(lcm_messages_fts) AS rank
+          ${SESSION_FTS_TOP_HITS}
         `;
         params.push(sessionId, cappedLimit);
       } else if (sessionPrefix) {
@@ -487,13 +495,8 @@ export class LcmArchive {
     if (sessionId) {
       sql = `
           SELECT m.id, m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
-                 m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-            AND m.session_id = ?
-          ORDER BY rank
-          LIMIT ?
+                 m.session_id, bm25(lcm_messages_fts) AS rank
+          ${SESSION_FTS_TOP_HITS}
         `;
       params.push(sessionId, limit);
     } else if (sessionPrefix) {
