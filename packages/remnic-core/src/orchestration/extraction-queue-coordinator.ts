@@ -54,9 +54,8 @@ export interface ExtractionQueueEnqueueOptions {
    * Backlog/drain task: preferred up to `concurrency - FOREGROUND_FLOOR`
    * concurrent slots whenever foreground work is also queued, so large
    * claimed backlogs fill each call's prompt budget while live sessions
-   * keep a guaranteed floor share. The last slot is kept open for a
-   * fail-closed flush: a backlog task never fills it even with no
-   * foreground work queued.
+   * keep a guaranteed floor share. A parallel serving daemon reserves
+   * the last slot for a fail-closed flush. Standalone workers do not.
    */
   backlog?: boolean;
 }
@@ -116,6 +115,7 @@ export class ExtractionQueueCoordinator {
   private activeBacklog = 0;
   private activeForeground = 0;
   private lastStartedBacklog = false;
+  private dedicatedDrainWorker = false;
   /**
    * Slots kept available for foreground (non-backlog) tasks while backlog
    * work also waits. A floor of one keeps live sessions extracting even at
@@ -141,6 +141,12 @@ export class ExtractionQueueCoordinator {
   constructor(concurrency = 2, maxQueueDepth = 256) {
     this.concurrency = Number.isInteger(concurrency) && concurrency >= 1 ? concurrency : 1;
     this.maxQueueDepth = Number.isInteger(maxQueueDepth) && maxQueueDepth >= 1 ? maxQueueDepth : 256;
+  }
+
+  /** Only for remnic-worker, which has no listener or fail-closed flushes.
+   * The serving daemon must keep its foreground reservation. */
+  useDedicatedDrainWorkerSlots(): void {
+    this.dedicatedDrainWorker = true;
   }
 
   /** Current queue depth (idle-wait + test seam). */
@@ -396,16 +402,16 @@ export class ExtractionQueueCoordinator {
     // Lane bias: foreground keeps a floor of FOREGROUND_FLOOR slots while
     // backlog work also waits, so a claimed backlog can never crowd live
     // sessions out entirely; backlog tasks then fill every remaining slot.
-    // Backlog never holds the last slot, so a fail-closed flush always
+    // On a parallel serving daemon backlog never holds the last slot, so a fail-closed flush always
     // finds either a free slot or a foreground victim and never preempts an
     // armed drain call. (A pick-time-only cap leaks: backlog armed to the
-    // full count stays armed when the foreground task finishes.) Either
-    // lane may still use all slots when the other has work to fill them.
+    // full count stays armed when the foreground task finishes.) The
+    // standalone worker has no such flush and can use the last slot.
     if (this.activeForeground < ExtractionQueueCoordinator.FOREGROUND_FLOOR) {
       const foreground = this.takeFirstMatching((entry) => entry.backlog !== true);
       if (foreground) return foreground;
     }
-    if (this.activeBacklog < Math.max(this.concurrency - 1, 1)) {
+    if (this.dedicatedDrainWorker || this.activeBacklog < Math.max(this.concurrency - 1, 1)) {
       const backlog = this.takeFirstMatching((entry) => entry.backlog === true);
       if (backlog) return backlog;
     }

@@ -34,6 +34,7 @@ export interface AddTurnsBoundedHost {
   readonly ingress: BufferIngressCounters;
   enqueueMutation<T>(work: () => Promise<T>): Promise<T>;
   loadUnlocked(): Promise<void>;
+  reclaimClaimedEntry(exclude: ReadonlySet<string>): Promise<boolean>;
   readonly pendingBudget: PendingCharBudget;
   peekEntry(bufferKey: string): BufferEntryState | null;
   recordTurnUnlocked(bufferKey: string, turn: BufferTurn): Promise<AddTurnMutationResult>;
@@ -81,10 +82,14 @@ export async function addTurnsBoundedWithAdmissionKey(
       ),
     ];
     const count = Object.keys(entries).length;
-    const requiredEvictions = Math.max(0, count + newKeys.length - host.maxSessionEntries);
+    let requiredEvictions = Math.max(0, count + newKeys.length - host.maxSessionEntries);
     if (requiredEvictions > 0) {
       const target = Math.max(0, host.maxSessionEntries - newKeys.length);
       const evicted = selectEvictedBufferKeys(entries, newKeys, target, EVICTION_HOOKS);
+      if (newKeys.length > 0 && evicted.length < requiredEvictions &&
+          await host.reclaimClaimedEntry(new Set(batches.map((batch) => batch.bufferKey)))) {
+        requiredEvictions -= 1;
+      }
       if (newKeys.length > 0 && evicted.length < requiredEvictions) {
         onRefused?.({ reason: "session_entry_cap", maxSessionEntries: host.maxSessionEntries });
         return host.ingress.refuseAll(additions);

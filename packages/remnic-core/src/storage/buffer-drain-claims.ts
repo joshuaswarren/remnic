@@ -72,7 +72,7 @@ import { HandInMemo } from "./buffer-drain-handin-memo.js";
 import { INBOX_LISTING_PARSE_LIMIT, INBOX_SUFFIX, INBOX_UNREADABLE_BYTES, readInboxRecords, type InboxRecord } from "./buffer-drain-inbox.js";
 import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, foldRecords, remainderOutsideInbox, serializeClaimBody, sweepDrainedRecords } from "./buffer-drain-body.js";
 import { readDrainClaimTotals, type DrainClaimTotals } from "./drain-claim-totals.js";
-import { bufferTurnDigest, subtractBufferTurns, type DrainedTurnSets, type DrainTombstone } from "../buffer-turn-helpers.js";
+import { bufferTurnDigest, subtractBufferTurns, subtractBufferTurnsByMarkers, type DrainedTurnSets, type DrainTombstone } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
 import { isErrnoCode } from "../utils/errno.js";
 import { withHeldFileLock } from "../utils/serialize-mutations.js";
@@ -184,6 +184,10 @@ function isLeaseExpired(lease: DrainLease, now = Date.now()): boolean {
   const heartbeat = Date.parse(lease.heartbeatAt);
   return !Number.isFinite(heartbeat) || now - heartbeat > lease.leaseMs;
 }
+
+// Legacy claims parse their turn arrays as unknown. Never count a malformed
+// element as evidence that a live copy can be forgotten.
+const coverageTurnSchema = z.object({ role: z.string(), content: z.string(), timestamp: z.string() });
 
 const claimBodySchema = z.object({
   key: z.string().min(1),
@@ -427,6 +431,32 @@ export class BufferDrainClaims {
   /** Sync existence check for hot-path gates (`SmartBuffer.isSessionClaimed`). */
   isClaimed(key: string): boolean {
     return existsSync(this.fileFor(key));
+  }
+
+  /** A separate worker can take ownership without this process ever saving
+   * the key again. Prove coverage from one durable body, never a count or
+   * mere file existence. Ignore inbox-only matches and skip large bodies on
+   * the admission path: false negatives just leave backpressure in place. */
+  async coversLiveEntry(key: string, entry: BufferEntryState): Promise<boolean> {
+    const claim = await withHeldFileLock(
+      this.lockFileFor(key),
+      { staleMs: CLAIM_LOCK_STALE_MS, maxWaitMs: 50 },
+      async (acquired) => {
+        if (!acquired) return null;
+        const size = await this.bytesOf(this.fileFor(key));
+        return size > 0 && size <= 1024 * 1024 ? this.readClaimBody(key) : null;
+      },
+    );
+    if (claim?.key !== key) return false;
+    const covered = (live: BufferTurn[], pending: BufferTurn[], drained: DrainTombstone[]) => {
+      if (live.length === 0) return true;
+      if (pending.some((turn) => !coverageTurnSchema.safeParse(turn).success)) return false;
+      if (drained.some((marker) => !Number.isSafeInteger(marker?.n) || marker.n < 1)) return false;
+      const markers = pending.map((turn) => ({ g: bufferTurnDigest(turn), n: 1 }));
+      return subtractBufferTurnsByMarkers(live, [...drained, ...markers]).length === 0;
+    };
+    return covered(entry.turns, claim.entry.turns, claim.drained ?? []) &&
+      covered(entry.retainedTurns ?? [], claim.entry.retainedTurns ?? [], claim.drainedRetained ?? []);
   }
 
   /** Test + CLI seam: the lease file path for direct inspection. */
