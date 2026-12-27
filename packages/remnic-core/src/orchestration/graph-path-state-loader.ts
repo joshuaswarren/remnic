@@ -1,4 +1,4 @@
-import type { Dir, Dirent, Stats } from "node:fs";
+import type { Dirent, Stats } from "node:fs";
 import type { MemoryFile } from "../types.js";
 import type { StorageManager } from "../index.js";
 import { lstat, opendir, realpath } from "node:fs/promises";
@@ -15,6 +15,7 @@ interface ArchivePathIndexUnavailable {
   unavailable: "oversized";
 }
 type ArchivePathIndexResult = ArchivePathIndex | ArchivePathIndexUnavailable;
+type ArchiveDirectory = AsyncIterable<Pick<Dirent, "name" | "isSymbolicLink" | "isDirectory" | "isFile">>;
 
 function isArchivePathIndexUnavailable(index: ArchivePathIndexResult): index is ArchivePathIndexUnavailable {
   return "unavailable" in index;
@@ -35,7 +36,7 @@ export class GraphPathStateLoader {
   private archivePathIndexBuilds = new Map<string, Promise<ArchivePathIndexResult | null>>();
   private archiveLstat: (filePath: string) => Promise<Stats> = lstat;
   private archiveRealpath: (filePath: string) => Promise<string> = realpath;
-  private openArchiveDirectory: (directoryPath: string) => Promise<Dir> = opendir;
+  private openArchiveDirectory: (directoryPath: string) => Promise<ArchiveDirectory> = opendir;
   async readNode(
     storage: StorageManager,
     nodeId: string,
@@ -225,6 +226,7 @@ export class GraphPathStateLoader {
     }
     const pending = [canonicalArchiveRoot];
     const batch: string[] = [];
+    let indexedPathCount = 0;
     const indexBatch = async (): Promise<void> => {
       const canonicalPaths = await Promise.all(batch.map(async (entryPath) => {
         try {
@@ -245,6 +247,7 @@ export class GraphPathStateLoader {
         const paths = pathsByBasename.get(basename);
         if (paths) paths.push(canonical);
         else pathsByBasename.set(basename, [canonical]);
+        indexedPathCount += 1;
       }
       batch.length = 0;
     };
@@ -280,7 +283,7 @@ export class GraphPathStateLoader {
       ) {
         continue;
       }
-      let directory: Dir;
+      let directory: ArchiveDirectory;
       try {
         directory = await this.openArchiveDirectory(canonicalCurrent);
       } catch (error) {
@@ -300,8 +303,17 @@ export class GraphPathStateLoader {
             continue;
           }
           if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+          if (indexedPathCount >= MAX_ARCHIVE_INDEX_ENTRIES) {
+            return { version, unavailable: "oversized" };
+          }
+          // Reserve only the remaining slots; missing or escaped paths free theirs on flush.
           batch.push(entryPath);
-          if (batch.length === ARCHIVE_REALPATH_BATCH_SIZE) await indexBatch();
+          if (
+            batch.length === ARCHIVE_REALPATH_BATCH_SIZE ||
+            indexedPathCount + batch.length >= MAX_ARCHIVE_INDEX_ENTRIES
+          ) {
+            await indexBatch();
+          }
         }
         if (batch.length > 0) await indexBatch();
       } catch {
