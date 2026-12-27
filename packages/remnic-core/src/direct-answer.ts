@@ -351,11 +351,18 @@ function countTokenOverlap(queryTokens: Set<string>, valueTokens: ReadonlySet<st
 // it verbatim), so its token set is shared rather than re-normalized every
 // query — the same norm-reuse pattern as embedding-cosine.ts. Insertion-ordered
 // LRU: a hit refreshes, the oldest entry goes first, bounded so a large corpus
-// cannot pin the map.
+// cannot pin the map. The cache keys hold plaintext searchable memory text, so
+// it is registered in ALL_CACHE_LAYERS as the "searchable-token-sets" layer:
+// locking the store (setSecureStoreKey(null) → forgetAllForDir) must release
+// those references per the plaintext-removal contract. Content-based keys keep
+// every surviving entry valid, so between locks LRU — not invalidation — is
+// what bounds retention.
 const SEARCHABLE_TOKEN_CACHE_LIMIT = 1024;
 const searchableTokenCache = new Map<string, ReadonlySet<string>>();
 
-function searchableTokenSet(searchable: string): ReadonlySet<string> {
+/** Token set for a candidate's searchable text, shared across recalls (the
+ *  "searchable-token-sets" cache layer; see the cache comment above). */
+export function searchableTokenSet(searchable: string): ReadonlySet<string> {
   const hit = searchableTokenCache.get(searchable);
   if (hit !== undefined) {
     searchableTokenCache.delete(searchable);
@@ -364,10 +371,22 @@ function searchableTokenSet(searchable: string): ReadonlySet<string> {
   }
   const tokens = normalizeRecallTokenSet(searchable);
   if (searchableTokenCache.size >= SEARCHABLE_TOKEN_CACHE_LIMIT) {
-    searchableTokenCache.delete(searchableTokenCache.keys().next().value as string);
+    const oldest = searchableTokenCache.keys().next();
+    if (!oldest.done) searchableTokenCache.delete(oldest.value);
   }
   searchableTokenCache.set(searchable, tokens);
   return tokens;
+}
+
+/** Drop every retained searchable text + token set (lock path: the
+ *  plaintext-removal contract requires the references released). */
+export function clearSearchableTokenCache(): void {
+  searchableTokenCache.clear();
+}
+
+/** Whether any searchable text is currently retained by the token cache. */
+export function hasSearchableTokenCacheEntries(): boolean {
+  return searchableTokenCache.size > 0;
 }
 
 /**

@@ -48,8 +48,18 @@ function makeCandidates(n: number, chars: number, seedBase: number): DirectAnswe
     memory: {
       path: `mem/${seedBase + i}.md`,
       content: content(seedBase + i + 1, chars),
-      frontmatter: { id: `m${seedBase + i}`, status: "active", tags: ["bench", "recall"] },
-    } as MemoryFile,
+      frontmatter: {
+        id: `m${seedBase + i}`,
+        category: "fact",
+        created: "2026-01-01T00:00:00.000Z",
+        updated: "2026-01-01T00:00:00.000Z",
+        source: "bench",
+        confidence: 0.9,
+        confidenceTier: "explicit",
+        status: "active",
+        tags: ["bench", "recall"],
+      },
+    },
     trustZone: "trusted",
     taxonomyBucket: "general",
     importanceScore: 5,
@@ -67,10 +77,36 @@ const CONFIG = {
 
 const QUERY = "release window review standup";
 
-function timeCall(fn: typeof isDirectAnswerEligible, candidates: DirectAnswerCandidate[]): number {
+/** One timed call: elapsed ms AND the verdict, so parity is checked per rep
+ *  (the verdicts themselves must never be measured on and then dropped). */
+interface TimedCall {
+  ms: number;
+  verdict: string;
+}
+
+/** Named contract for the two-arm timing result. */
+interface ArmTimings {
+  legacy: number;
+  live: number;
+  speedup: number;
+}
+
+/** Named contract for the distinct-corpus per-arm legs. */
+interface ColdLegs {
+  legacy: number[];
+  live: number[];
+}
+
+function timeCall(fn: typeof isDirectAnswerEligible, candidates: DirectAnswerCandidate[]): TimedCall {
   const started = performance.now();
   const verdict = fn({ query: QUERY, candidates, config: CONFIG });
-  return performance.now() - started + (verdict.eligible ? 0 : 0);
+  return { ms: performance.now() - started, verdict: JSON.stringify(verdict) };
+}
+
+function assertVerdictsMatch(first: TimedCall, second: TimedCall, label: string): void {
+  if (first.verdict !== second.verdict) {
+    throw new Error(`verdict mismatch (${label}): first=${first.verdict} second=${second.verdict}`);
+  }
 }
 
 function median(values: number[]): number {
@@ -78,31 +114,24 @@ function median(values: number[]): number {
   return sorted[Math.floor(sorted.length / 2)]!;
 }
 
-function abba(candidates: DirectAnswerCandidate[], reps: number): { legacy: number; live: number; speedup: number } {
+function abba(candidates: DirectAnswerCandidate[], reps: number): ArmTimings {
   const legacyLegs: number[] = [];
   const liveLegs: number[] = [];
   for (let rep = 0; rep < reps; rep += 1) {
     const first = rep % 2 === 0 ? timeCall(legacyIsDirectAnswerEligible, candidates) : timeCall(isDirectAnswerEligible, candidates);
     const second = rep % 2 === 0 ? timeCall(isDirectAnswerEligible, candidates) : timeCall(legacyIsDirectAnswerEligible, candidates);
+    assertVerdictsMatch(first, second, `abba rep ${rep}`);
     if (rep % 2 === 0) {
-      legacyLegs.push(first);
-      liveLegs.push(second);
+      legacyLegs.push(first.ms);
+      liveLegs.push(second.ms);
     } else {
-      liveLegs.push(first);
-      legacyLegs.push(second);
+      liveLegs.push(first.ms);
+      legacyLegs.push(second.ms);
     }
   }
   const legacy = median(legacyLegs);
   const live = median(liveLegs);
   return { legacy, live, speedup: legacy / live };
-}
-
-function parity(candidates: DirectAnswerCandidate[]): void {
-  const a = isDirectAnswerEligible({ query: QUERY, candidates, config: CONFIG });
-  const b = legacyIsDirectAnswerEligible({ query: QUERY, candidates, config: CONFIG });
-  if (JSON.stringify(a) !== JSON.stringify(b)) {
-    throw new Error(`verdict mismatch: live=${JSON.stringify(a)} legacy=${JSON.stringify(b)}`);
-  }
 }
 
 const opts: Options = { candidates: 500, chars: 800, reps: 10 };
@@ -114,18 +143,18 @@ for (const arg of process.argv.slice(2)) {
 const repeatCorpus = makeCandidates(opts.candidates, opts.chars, 0);
 const distinctCorpus = () => makeCandidates(opts.candidates, opts.chars, (1 + Math.floor(Math.random() * 1e9)) % 1e9);
 
-parity(repeatCorpus);
-for (let i = 0; i < 3; i += 1) abba(repeatCorpus, 2); // warm both arms
+for (let i = 0; i < 3; i += 1) abba(repeatCorpus, 2); // warm both arms (verdicts asserted per pair inside abba)
 
 const repeat = abba(repeatCorpus, opts.reps);
-const cold: { legacy: number[]; live: number[] } = { legacy: [], live: [] };
+const cold: ColdLegs = { legacy: [], live: [] };
 for (let rep = 0; rep < opts.reps; rep += 1) {
   const corpus = distinctCorpus();
   const first = rep % 2 === 0 ? timeCall(legacyIsDirectAnswerEligible, corpus) : timeCall(isDirectAnswerEligible, corpus);
   const second = rep % 2 === 0 ? timeCall(isDirectAnswerEligible, corpus) : timeCall(legacyIsDirectAnswerEligible, corpus);
+  assertVerdictsMatch(first, second, `distinct rep ${rep}`);
   // the distinct arm measures the *second* call on fresh text for each side
-  (rep % 2 === 0 ? cold.legacy : cold.live).push(first);
-  (rep % 2 === 0 ? cold.live : cold.legacy).push(second);
+  (rep % 2 === 0 ? cold.legacy : cold.live).push(first.ms);
+  (rep % 2 === 0 ? cold.live : cold.legacy).push(second.ms);
 }
 const distinct = { legacy: median(cold.legacy), live: median(cold.live) };
 
