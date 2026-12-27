@@ -5,6 +5,14 @@
 > or a command anyone can re-run. Results the audit could *not* establish are recorded in
 > [`honest_negative_results`](#honest_negative_results) instead of being dropped or spun.
 
+## Claim
+
+On the measured synthetic corpora — 2,000 / 5,000 / 10,000 memories, one run per
+cell — the maintenance pair scans were quadratic before #4044 and are flat after
+it: governance near-duplicates at 10,000 memories went from 184.5 s to 0.9 s and
+the sparse-tag contradiction scan from 30.07 s to 0.12 s, with identical output
+pairs on both sides (71 / 198 / 416 governance pairs; 2 / 7 / 7 scan candidates).
+
 ## Scope
 
 One day of forensic auditing (2026-12-24, UTC) over remnic's background work: the
