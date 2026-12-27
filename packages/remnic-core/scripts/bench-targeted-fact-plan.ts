@@ -126,12 +126,12 @@ function hasMoneyOrPercent(content: string): boolean {
 }
 
 function hasPopulationGrowthRateFact(content: string): boolean {
-  return /\b(?:k|r)\s*=\s*0?\.\d+\b/i.test(content) ||
-    /\bgrowth rate\s*(?:is|of|=|:)?\s*0?\.\d+\b/i.test(content);
+  return /\b(?:k|r)\s{0,8}=\s{0,8}0?\.\d+\b/i.test(content) ||
+    /\bgrowth rate\s{0,8}(?:is|of|=|:)?\s{0,8}0?\.\d+\b/i.test(content);
 }
 
 function hasProjectDurationFact(content: string): boolean {
-  return /\b(?:March\s+1|March\s+15|two weeks?|14\s+days?|daily work|detection pipeline|ready for testing|project deadline|TF-IDF|content-based filtering|Sprint\s+2|beta release|February\s+25|internal users?|internal testing|early November|135\s+days?|constrained optimization|Lagrange multipliers?|gradient vector|directional derivative)\b/i.test(
+  return /\b(?:March\s{1,8}1|March\s{1,8}15|two weeks?|14\s{1,8}days?|daily work|detection pipeline|ready for testing|project deadline|TF-IDF|content-based filtering|Sprint\s{1,8}2|beta release|February\s{1,8}25|internal users?|internal testing|early November|135\s{1,8}days?|constrained optimization|Lagrange multipliers?|gradient vector|directional derivative)\b/i.test(
     content,
   );
 }
@@ -149,7 +149,7 @@ function hasStreetAddress(content: string): boolean {
 }
 
 function hasTutoringGoalDurationFact(content: string): boolean {
-  return /\b(?:twice weekly|tutoring sessions?|sessions? starting|March\s+20|June\s+1|80%|80\s+percent|math scores?)\b/i.test(
+  return /\b(?:twice weekly|tutoring sessions?|sessions? starting|March\s{1,8}20|June\s{1,8}1|80%|80\s{1,8}percent|math scores?)\b/i.test(
     content,
   );
 }
@@ -176,7 +176,7 @@ function isAccessoryBudgetOnlyText(normalizedContent: string): boolean {
 function isAddressEvidenceText(content: string, normalizedQuery: string): boolean {
   const normalizedContent = content.toLowerCase();
   if (!hasStreetAddress(content)) return false;
-  if (/\bwhere\s+(?:do\s+)?i\s+live\b/.test(normalizedQuery)) {
+  if (/\bwhere\s{1,8}(?:do\s{1,8})?i\s{1,8}live\b/.test(normalizedQuery)) {
     return /\b(?:my place|home|apartment|where i live|i live|address)\b/.test(
       normalizedContent,
     );
@@ -187,7 +187,7 @@ function isAddressEvidenceText(content: string, normalizedQuery: string): boolea
 }
 
 function isAddressQuery(normalizedQuery: string): boolean {
-  return /\b(?:address|where\s+(?:do\s+)?i\s+live|where\s+my\s+place\s+is|my place|home address)\b/.test(
+  return /\b(?:address|where\s{1,8}(?:do\s{1,8})?i\s{1,8}live|where\s{1,8}my\s{1,8}place\s{1,8}is|my place|home address)\b/.test(
     normalizedQuery,
   ) &&
     /\b(?:what|where|mention(?:ed)?|address|live)\b/.test(normalizedQuery);
@@ -284,7 +284,7 @@ function isCryptoFeeTotalQuery(normalizedQuery: string): boolean {
 }
 
 function isGameCachingAuthenticationToolCountEvidenceText(normalizedContent: string): boolean {
-  const hasToolCue = /\b(?:redis\s*6\.2|redis|phaser\s*3\.55|phaser|node\.?js|express(?:\.js)?|jwt|jsonwebtoken|docker)\b/.test(
+  const hasToolCue = /\b(?:redis\s{0,8}6\.2|redis|phaser\s{0,8}3\.55|phaser|node\.?js|express(?:\.js)?|jwt|jsonwebtoken|docker)\b/.test(
     normalizedContent,
   );
   if (!hasToolCue) return false;
@@ -323,7 +323,7 @@ function isGeometryTypeCountEvidenceText(normalizedContent: string): boolean {
 
 function isGeometryTypeCountQuery(normalizedQuery: string): boolean {
   return /\bhow many\b/.test(normalizedQuery) &&
-    /\b(?:different\s+)?types?\s+of\s+geometr(?:y|ies)\b/.test(normalizedQuery) &&
+    /\b(?:different\s{1,8})?types?\s{1,8}of\s{1,8}geometr(?:y|ies)\b/.test(normalizedQuery) &&
     /\b(?:parallel lines?|triangle angle sums?|angle sums?|euclidean|hyperbolic|spherical)\b/.test(
       normalizedQuery,
     );
@@ -333,7 +333,7 @@ function isMvpDeadlineEvidenceText(normalizedContent: string): boolean {
   return /\b(?:mvp|development period|started coding|start(?:ed)? development|begin coding|coding)\b/.test(
     normalizedContent,
   ) &&
-    /\b(?:may\s+1(?:,\s*2024)?|june\s+12(?:,\s*2024)?|6 weeks?|six weeks?|development deadline)\b/.test(
+    /\b(?:may\s{1,8}1(?:,\s{0,8}2024)?|june\s{1,8}12(?:,\s{0,8}2024)?|6 weeks?|six weeks?|development deadline)\b/.test(
       normalizedContent,
     );
 }
@@ -351,7 +351,7 @@ function isPopulationGrowthRateEvidenceText(normalizedContent: string): boolean 
   return /\b(?:population growth model|population model|exponential growth model|logistic growth model|growth model)\b/.test(
     normalizedContent,
   ) || /\bpopulation growth\b/.test(normalizedContent) &&
-    /\b(?:growth rate|k\s*=|r\s*=)\b/.test(normalizedContent);
+    /\b(?:growth rate|k\s{0,8}=|r\s{0,8}=)\b/.test(normalizedContent);
 }
 
 function isPopulationGrowthRateQuery(normalizedQuery: string): boolean {
@@ -489,7 +489,7 @@ function isTripEquipmentSavingsTotalQuery(normalizedQuery: string): boolean {
 
 function isTutoringGoalDurationEvidenceText(normalizedContent: string): boolean {
   return hasTutoringGoalDurationFact(normalizedContent) &&
-    /\b(?:tutoring|sessions?|math scores?|80%|80\s+percent|march\s+20|june\s+1)\b/.test(
+    /\b(?:tutoring|sessions?|math scores?|80%|80\s{1,8}percent|march\s{1,8}20|june\s{1,8}1)\b/.test(
       normalizedContent,
     );
 }
@@ -643,7 +643,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     if (/\b(?:started coding|start(?:ed)? development|begin coding|coding)\b/.test(content)) {
       score += 18;
     }
-    if (/\b(?:may\s+1|june\s+12|6 weeks?|six weeks?|42\s+days?)\b/.test(content)) {
+    if (/\b(?:may\s{1,8}1|june\s{1,8}12|6 weeks?|six weeks?|42\s{1,8}days?)\b/.test(content)) {
       score += 24;
     }
   }
@@ -670,7 +670,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
   if (isTutoringGoalDurationQuery(normalizedQuery)) {
     if (isTutoringGoalDurationEvidenceText(content)) score += 42;
     if (/\b(?:twice weekly|tutoring sessions?|sessions?)\b/.test(content)) score += 18;
-    if (/\b(?:march\s+20|june\s+1|80%|80\s+percent|math scores?)\b/.test(content)) {
+    if (/\b(?:march\s{1,8}20|june\s{1,8}1|80%|80\s{1,8}percent|math scores?)\b/.test(content)) {
       score += 18;
     }
     if (/\b(?:starting|goal|by|reach|improve)\b/.test(content)) score += 10;
@@ -917,13 +917,13 @@ function isTargetedFactEvidence(content: string, query: string): boolean {
   }
 
   if (/\b(?:daily work|time passed|detection model|detection pipeline|ready for testing|project deadline|mvp|development deadline)\b/.test(normalizedQuery)) {
-    return /\b(?:march\s+1|march\s+15|two weeks?|14\s+days?|daily work|detection pipeline|ready for testing|project deadline|mvp|started coding|start(?:ed)? development|may\s+1|june\s+12|6 weeks?|six weeks?)\b/.test(
+    return /\b(?:march\s{1,8}1|march\s{1,8}15|two weeks?|14\s{1,8}days?|daily work|detection pipeline|ready for testing|project deadline|mvp|started coding|start(?:ed)? development|may\s{1,8}1|june\s{1,8}12|6 weeks?|six weeks?)\b/.test(
       normalizedContent,
     );
   }
 
   if (/\b(?:tf-?idf|beta release|internal testing|content-based filtering)\b/.test(normalizedQuery)) {
-    return /\b(?:tf-?idf|content-based filtering|sprint\s+2|beta release|february\s+25|internal users?|internal testing|early november|135\s+days?)\b/.test(
+    return /\b(?:tf-?idf|content-based filtering|sprint\s{1,8}2|beta release|february\s{1,8}25|internal users?|internal testing|early november|135\s{1,8}days?)\b/.test(
       normalizedContent,
     );
   }
@@ -956,7 +956,7 @@ function splitEvidenceSegments(content: string): string[] {
   return segments;
 }
 
-const STREET_ADDRESS_PATTERN = /\b\d{1,6}\s+[A-Z][A-Za-z0-9'.-]*(?:\s+[A-Z][A-Za-z0-9'.-]*){0,4}\s+(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Drive|Dr\.?|Lane|Ln\.?|Boulevard|Blvd\.?|Way|Court|Ct\.?|Place|Pl\.?)\b/g;
+const STREET_ADDRESS_PATTERN = /\b\d{1,6}\s{1,8}[A-Z][A-Za-z0-9'.-]*(?:\s{1,8}[A-Z][A-Za-z0-9'.-]*){0,4}\s{1,8}(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Drive|Dr\.?|Lane|Ln\.?|Boulevard|Blvd\.?|Way|Court|Ct\.?|Place|Pl\.?)\b/g;
 
 // ---------- new arm (shipped code, names prefixed) ----------
 
@@ -1197,7 +1197,7 @@ function newScoreTargetedFactEvidence(item: EvidencePackItem, plan: TargetedFact
     if (/\b(?:started coding|start(?:ed)? development|begin coding|coding)\b/.test(content)) {
       score += 18;
     }
-    if (/\b(?:may\s+1|june\s+12|6 weeks?|six weeks?|42\s+days?)\b/.test(content)) {
+    if (/\b(?:may\s{1,8}1|june\s{1,8}12|6 weeks?|six weeks?|42\s{1,8}days?)\b/.test(content)) {
       score += 24;
     }
   }
@@ -1224,7 +1224,7 @@ function newScoreTargetedFactEvidence(item: EvidencePackItem, plan: TargetedFact
   if (plan.isTutoringGoalDuration) {
     if (isTutoringGoalDurationEvidenceText(content)) score += 42;
     if (/\b(?:twice weekly|tutoring sessions?|sessions?)\b/.test(content)) score += 18;
-    if (/\b(?:march\s+20|june\s+1|80%|80\s+percent|math scores?)\b/.test(content)) {
+    if (/\b(?:march\s{1,8}20|june\s{1,8}1|80%|80\s{1,8}percent|math scores?)\b/.test(content)) {
       score += 18;
     }
     if (/\b(?:starting|goal|by|reach|improve)\b/.test(content)) score += 10;
@@ -1471,13 +1471,13 @@ function newIsTargetedFactEvidence(content: string, plan: TargetedFactQueryPlan)
   }
 
   if (plan.isDailyWork) {
-    return /\b(?:march\s+1|march\s+15|two weeks?|14\s+days?|daily work|detection pipeline|ready for testing|project deadline|mvp|started coding|start(?:ed)? development|may\s+1|june\s+12|6 weeks?|six weeks?)\b/.test(
+    return /\b(?:march\s{1,8}1|march\s{1,8}15|two weeks?|14\s{1,8}days?|daily work|detection pipeline|ready for testing|project deadline|mvp|started coding|start(?:ed)? development|may\s{1,8}1|june\s{1,8}12|6 weeks?|six weeks?)\b/.test(
       normalizedContent,
     );
   }
 
   if (plan.isTfIdf) {
-    return /\b(?:tf-?idf|content-based filtering|sprint\s+2|beta release|february\s+25|internal users?|internal testing|early november|135\s+days?)\b/.test(
+    return /\b(?:tf-?idf|content-based filtering|sprint\s{1,8}2|beta release|february\s{1,8}25|internal users?|internal testing|early november|135\s{1,8}days?)\b/.test(
       normalizedContent,
     );
   }

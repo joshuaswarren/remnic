@@ -21,7 +21,7 @@ export function extractNumericCueTokens(text: string): string[] {
 }
 
 export function isAddressQuery(normalizedQuery: string): boolean {
-  return /\b(?:address|where\s+(?:do\s+)?i\s+live|where\s+my\s+place\s+is|my place|home address)\b/.test(
+  return /\b(?:address|where\s{1,8}(?:do\s{1,8})?i\s{1,8}live|where\s{1,8}my\s{1,8}place\s{1,8}is|my place|home address)\b/.test(
     normalizedQuery,
   ) &&
     /\b(?:what|where|mention(?:ed)?|address|live)\b/.test(normalizedQuery);
@@ -45,7 +45,7 @@ export function isGameCachingAuthenticationToolCountQuery(normalizedQuery: strin
 
 export function isGeometryTypeCountQuery(normalizedQuery: string): boolean {
   return /\bhow many\b/.test(normalizedQuery) &&
-    /\b(?:different\s+)?types?\s+of\s+geometr(?:y|ies)\b/.test(normalizedQuery) &&
+    /\b(?:different\s{1,8})?types?\s{1,8}of\s{1,8}geometr(?:y|ies)\b/.test(normalizedQuery) &&
     /\b(?:parallel lines?|triangle angle sums?|angle sums?|euclidean|hyperbolic|spherical)\b/.test(
       normalizedQuery,
     );
