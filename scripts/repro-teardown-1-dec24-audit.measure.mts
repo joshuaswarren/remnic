@@ -98,14 +98,28 @@ const { findSemanticDuplicatePairs, normalizeContent, compareCanonicalPreference
 // receipts stand without it.
 let generatePairs: ScanModule["generatePairs"] | null = null;
 let scanSkip = "";
+// The loader's messages carry the checkout's absolute path; receipts stay machine-independent.
+const repoRoot = new URL("../", import.meta.url).pathname;
+const loaderMessage = (error: Error): string => error.message.split("\n")[0].replaceAll(repoRoot, "");
 try {
   ({ generatePairs } = await import("../packages/remnic-core/src/contradiction/contradiction-scan.js"));
+  // A missing named export does not throw here; it would skip with an empty
+  // receipt and exit 0. A moved export is a moved fix shape, so it fails.
+  if (!generatePairs) {
+    fail("contradiction-scan.ts no longer exports generatePairs — the #4044 tag-pass shape moved; update teardown #1 receipts");
+  }
 } catch (error) {
-  // The loader's message carries the checkout's absolute path; receipts stay machine-independent.
-  const repoRoot = new URL("../", import.meta.url).pathname;
-  const reason = (error instanceof Error ? (error.message ?? "") : String(error)).split("\n")[0].replaceAll(repoRoot, "");
+  const failure = error instanceof Error ? error : new Error(String(error));
+  const message = loaderMessage(failure);
+  const code = "code" in failure ? failure.code : undefined;
+  // Only a missing external package is a skip: a checkout without an install.
+  // A missing relative module, a syntax error or anything else means the
+  // scan's shape moved under the script, and that is a verification failure.
+  if (code !== "ERR_MODULE_NOT_FOUND" || !message.includes("Cannot find package ")) {
+    fail(`the contradiction scan failed to load (${message}) — the #4044 tag-pass shape may have moved; update teardown #1 receipts`);
+  }
   scanSkip =
-    `SKIP contradiction tag pass: generatePairs did not load (${reason});` +
+    `SKIP contradiction tag pass: generatePairs did not load (${message});` +
     " its module graph imports the repo's dependencies — install them (or set REMNIC_TSX_BIN) and the tag-pass rows return";
 }
 
