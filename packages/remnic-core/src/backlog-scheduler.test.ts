@@ -1297,6 +1297,26 @@ test("claims past the concurrency bound keep their turn, in page order", async (
   }
 });
 
+test("a single drain slot alternates disk-only work with a queue of capped sessions", async () => {
+  const state: StubState = {
+    counts: new Map(["a", "b", "c"].map((key) => [key, { turns: 4, retainedTurns: 0 }])),
+    claimed: new Set(["spill-1", "spill-2"]),
+    claimTurns: new Map([["spill-1", 3], ["spill-2", 2]]),
+    claimedThisRun: new Set(), outcomes: [], drained: [],
+  };
+  const scheduler = new BacklogScheduler({
+    ...makeDeps(state, new ExtractionQueueCoordinator(1)), maxTurnsPerSession: () => 4,
+  }, { pollMs: 3_600_000 });
+  scheduler.start();
+  try {
+    await scheduler.tickForTest();
+    await scheduler.settleForTest();
+    assert.deepEqual(state.drained.map(({ key }) => key), ["a", "spill-1", "b", "spill-2", "c"]);
+  } finally {
+    await scheduler.stop();
+  }
+});
+
 test("a live session at its per-session turn cap drains ahead of an older claim backlog", async () => {
   const queue = new ExtractionQueueCoordinator(1);
   const claimKeys: string[] = [];

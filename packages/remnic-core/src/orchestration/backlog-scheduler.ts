@@ -151,8 +151,8 @@ export class BacklogScheduler {
   private bySize: string[] = [];
   private entryPressure = false;
   private fifoNext = false;
-  /** Whether a live session goes before the next claim. */
-  private liveNext = false;
+  /** Undefined until the first submission: a capped session gets first chance. */
+  private liveNext: boolean | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking = false;
   private stopped = true;
@@ -345,16 +345,14 @@ export class BacklogScheduler {
   }
 
   /**
-   * The next candidate. A live session at its turn cap refuses captures, so it
-   * goes first. Otherwise claims and live sessions alternate: with one slot, a
-   * fixed order would let one side starve the other.
+   * Alternate even under sustained cap pressure: the claim page also holds
+   * disk-only observe segments. Within the live lane capped sessions go first.
    */
-  private takeCandidate(): { key: string; needsClaim: boolean; capped?: boolean } | undefined {
-    const capped = this.cappedLive.shift();
-    if (capped !== undefined) return { key: capped, needsClaim: true, capped: true };
-    const liveTurn = this.claimPage.length === 0 || (this.liveNext && this.live.size > 0);
-    const key = liveTurn ? this.takeLive() : this.claimPage.shift();
-    return key === undefined ? undefined : { key, needsClaim: liveTurn };
+  private takeCandidate(): { key: string; needsClaim: boolean; capped: boolean } | undefined {
+    const hasCapped = this.cappedLive.length > 0;
+    const liveTurn = this.claimPage.length === 0 || ((this.liveNext ?? hasCapped) && (hasCapped || this.live.size > 0));
+    const key = liveTurn ? (this.cappedLive.shift() ?? this.takeLive()) : this.claimPage.shift();
+    return key === undefined ? undefined : { key, needsClaim: liveTurn, capped: liveTurn && hasCapped };
   }
 
   /** Submission bound: the queue's own concurrency limit, read with the
