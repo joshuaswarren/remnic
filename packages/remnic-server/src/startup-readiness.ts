@@ -123,13 +123,6 @@ export async function completeStartupReadiness(options: {
     );
     return "overridden";
   }
-  if (options.skipWarmup?.()) {
-    options.openGate();
-    options.state.ready = true;
-    info("Standalone init gate opened without search warm-up (search intentionally disabled)");
-    return "search-disabled";
-  }
-
   let removeDeferredShutdownListener: () => void = () => undefined;
   const deferredShutdown = new Promise<"shutdown">((resolve) => {
     if (options.shutdownSignal?.aborted) {
@@ -150,7 +143,8 @@ export async function completeStartupReadiness(options: {
   } catch (err) {
     if (options.shutdownSignal?.aborted) return "cancelled";
     options.state.lastError = err instanceof Error ? err.name : typeof err;
-    warn(`Standalone deferred initialization failed; warm-up retries will continue: ${err}`);
+    warn(`Standalone initialization failed; readiness gate remains closed: ${err}`);
+    return "cancelled";
   } finally {
     removeDeferredShutdownListener();
   }

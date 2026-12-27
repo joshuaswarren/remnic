@@ -811,12 +811,19 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
   // is misbehaving (issue #2209).
   initLogger(undefined, config.debug);
   log.debug(`debug logging enabled from config (${resolvedConfigPath.source})`);
-  const orchestrator = new Orchestrator(config);
-  await orchestrator.initialize();
-
-  // Start the HTTP server immediately so health checks, MCP handshakes,
-  // and liveness probes can connect while deferred init is still running.
   const readiness: StartupReadinessState = { ready: false, warmupAttempts: 0, lastError: null, degraded: false };
+  const orchestrator = new Orchestrator(config);
+  // Start initialization without awaiting it: the QMD probe/collection pass
+  // can take tens of seconds, and the listener must already be bound so
+  // clients receive retryable 503s instead of connection refusals or a later
+  // token-drop 401. initializationReady remains rejection-visible to the
+  // readiness gate; the catches here only mark the promises handled.
+  const initialization = orchestrator.initialize();
+  const initializationReady = initialization.then(() => orchestrator.deferredReady);
+  initializationReady.catch(() => undefined);
+  void initialization.catch((err) => {
+    log.error(`orchestrator initialization failed; readiness gate remains closed: ${err}`);
+  });
 
   const authToken = parsedServerConfig.authToken ?? readCompatEnv("REMNIC_AUTH_TOKEN", "ENGRAM_AUTH_TOKEN") ?? "";
 
@@ -828,7 +835,7 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
   // OAuth facade (ChatGPT developer-mode apps): file block < REMNIC_OAUTH_* env.
   // Parsed strictly — invalid values abort startup with a precise message.
   const oauthConfig = applyOAuthEnvOverrides((serverConfig as { oauth?: unknown }).oauth);
-  const oauthRequestHandler = buildOAuthRequestHandler(oauthConfig);
+  const oauthRequestHandler = buildOAuthRequestHandler(oauthConfig, { readiness: () => readiness });
   const supportPassportRuntime = createSupportPassportServerRuntime(
     orchestrator, config, oauthRequestHandler,
     { reviewDeckEnabled: parsedServerConfig.adminConsoleMemoryReviewEnabled },
@@ -864,6 +871,7 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     citationsAutoDetect: config.citationsAutoDetect,
     emitLegacyTools: config.emitLegacyTools,
     mcpToolProfile: config.mcpToolProfile,
+    mcpSessionStorePath: path.join(config.memoryDir, ".mcp-sessions.json"),
     externalRequestHandler: supportPassportRuntime.externalRequestHandler,
     ...(oauthConfig.enabled
       ? {
@@ -879,7 +887,13 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
   let port: number;
   let backlogScheduler: BacklogScheduler | undefined;
   try {
-    ({ host, port } = await httpServer.start()); if (parsedServerConfig.backlogDrainEnabled) orchestrator.maintenanceScheduler.armCompoundingWeeklyCron(); logListenerBound(host, port);
+    ({ host, port } = await httpServer.start());
+    logListenerBound(host, port);
+    // Keep startServer's initialized-service contract, but hold this await
+    // AFTER the bind: clients can connect during the slow QMD phase and
+    // receive retryable 503s instead of a refused connection.
+    await initialization;
+    if (parsedServerConfig.backlogDrainEnabled) orchestrator.maintenanceScheduler.armCompoundingWeeklyCron();
     // server.backlogDrainEnabled=false defers draining to remnic-worker (#3867).
     backlogScheduler = parsedServerConfig.backlogDrainEnabled ? startBacklogScheduler(orchestrator) : undefined
   } catch (err) {
@@ -887,9 +901,10 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     throw err;
   }
 
-  // Fire-and-forget: wait for deferred init (QMD probe, collection setup,
-  // warmup) then check QMD availability and retry if needed. This does NOT
-  // block the server listener — connections are accepted immediately above.
+  // Fire-and-forget: wait for initialization/deferred init (QMD probe,
+  // collection setup, warmup) then check QMD availability and retry if
+  // needed. This does NOT block the server listener — connections are
+  // accepted immediately above and gated with retryable 503s until ready.
   // An AbortController allows the shutdown handler to cancel pending retries.
   const startupSyncAbort = new AbortController();
   const readinessAbort = new AbortController();
@@ -899,7 +914,7 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
   // corpus update via the full sync.
   const { ensureSearchReady, ensureStartupSync } = createStartupSyncEnsurers(orchestrator);
   const readinessTask = completeStartupReadiness({
-    deferredReady: orchestrator.deferredReady,
+    deferredReady: initializationReady,
     warmup: (signal) => runStartupSearchWarmup({
       signal,
       isAvailable: () => orchestrator.qmd.isAvailable(),

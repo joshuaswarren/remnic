@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { z } from "zod";
 
+import { Orchestrator } from "@remnic/core";
 import { startServer, type ServerResult } from "./index.js";
 import { completeStartupReadiness, createStartupSyncEnsurers } from "./startup-readiness.js";
 
@@ -124,10 +125,24 @@ async function waitForState(
   }
 }
 
+async function reserveFreePort(): Promise<number> {
+  const { promise, resolve, reject } = Promise.withResolvers<number>();
+  const probe = createServer();
+  probe.once("error", reject);
+  probe.listen(0, "127.0.0.1", () => {
+    const address = probe.address();
+    if (address && typeof address === "object") probe.close(() => resolve(address.port));
+    else probe.close(() => reject(new Error("no address")));
+  });
+  return promise;
+}
+
 async function bootServerWithFakeSearch(options: {
   fake: FakeSearchService;
   namespacesEnabled: boolean;
   migrateDefaultNamespace?: boolean;
+  startDeadlineMs?: number;
+  port?: number;
 }): Promise<{ result: ServerResult; cleanup: () => Promise<void> }> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-readiness-3253-"));
   const memoryDir = path.join(dir, "memory");
@@ -160,13 +175,15 @@ async function bootServerWithFakeSearch(options: {
       },
       server: {
         host: "127.0.0.1",
+        port: options.port,
         authToken: "test-token",
       },
     }),
     "utf8",
   );
   const result = await withTestDeadline(
-    startServer({ configPath, authToken: "test-token", allowEphemeralPort: true }),
+    startServer({ configPath, authToken: "test-token", allowEphemeralPort: options.port === undefined }),
+    options.startDeadlineMs,
   );
   return {
     result,
@@ -222,6 +239,55 @@ async function testReadinessWarmupUsesResolvedCollection(options: {
     await fake.close();
   }
 }
+
+test("the listener binds before orchestrator initialization and MCP gets retryable 503", async () => {
+  const fake = await startFakeSearchService();
+  const originalInitialize = Orchestrator.prototype.initialize;
+  const initialization = Promise.withResolvers<void>();
+  Orchestrator.prototype.initialize = function (this: Orchestrator) {
+    return initialization.promise.then(() => originalInitialize.call(this));
+  };
+  const port = await reserveFreePort();
+  let boot: { result: ServerResult; cleanup: () => Promise<void> } | undefined;
+  let bootPromise: Promise<{ result: ServerResult; cleanup: () => Promise<void> }> | undefined;
+  try {
+    bootPromise = bootServerWithFakeSearch({
+      fake,
+      namespacesEnabled: false,
+      port,
+    });
+    await waitForState(async () => {
+      try {
+        const probe = await fetch(`http://127.0.0.1:${port}/mcp`, {
+          method: "POST",
+          headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+        });
+        await probe.text();
+        return probe.status === 503;
+      } catch {
+        return false;
+      }
+    }, "listener to answer MCP while initialization is pending", 15_000);
+    const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "POST",
+      headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    assert.equal(response.status, 503);
+    assert.ok(response.headers.get("retry-after"), "startup 503 must carry Retry-After");
+    const body = (await response.json()) as { code?: string };
+    assert.equal(body.code, "not_ready");
+    initialization.resolve();
+    boot = await bootPromise;
+  } finally {
+    initialization.resolve();
+    if (!boot && bootPromise) boot = await bootPromise.catch(() => undefined);
+    await boot?.cleanup();
+    Orchestrator.prototype.initialize = originalInitialize;
+    await fake.close();
+  }
+});
 
 test("readiness warm-up searches the migrated default namespace's suffixed collection (#3253)", async () => {
   await testReadinessWarmupUsesResolvedCollection({
@@ -421,4 +487,23 @@ test("an unverified collection ensure opens the gate degraded, never warmed (wAQ
   assert.equal(gateOpens, 1, "the gate opens once, degraded");
   assert.equal(state.degraded, true, "an unknown collection state counts as degraded");
   assert.equal(state.ready, true);
+});
+
+test("initialization failure keeps the readiness gate closed instead of warming uninitialized state", async () => {
+  const state = { ready: false, warmupAttempts: 0, lastError: null as string | null, degraded: false };
+  let warmupCalls = 0;
+  const outcome = await completeStartupReadiness({
+    deferredReady: Promise.reject(new Error("storage init failed")),
+    warmup: async () => {
+      warmupCalls += 1;
+    },
+    state,
+    openGate: () => {
+      state.ready = true;
+    },
+  });
+  assert.equal(outcome, "cancelled");
+  assert.equal(state.ready, false);
+  assert.equal(warmupCalls, 0);
+  assert.equal(state.lastError, "Error");
 });

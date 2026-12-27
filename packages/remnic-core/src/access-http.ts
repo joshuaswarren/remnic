@@ -295,6 +295,14 @@ function codingContextFromProjectTag(projectTag: string): {
   };
 }
 
+class TokenStoreUnavailableError extends Error {
+  constructor(cause: unknown) {
+    super("token store temporarily unavailable");
+    this.name = "TokenStoreUnavailableError";
+    this.cause = cause;
+  }
+}
+
 export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   protected readonly service: EngramAccessService;
   private readonly host: string;
@@ -391,6 +399,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       sessionDeltaVisible: this.service.sessionDeltaSurfaceVisible,
       chatVisible: this.service.configRef?.chat?.enabled === true,
       correctionVisible: this.service.correctionSurfaceVisible,
+      sessionStorePath: options.mcpSessionStorePath,
     });
   }
 
@@ -435,6 +444,14 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           }
           if (err instanceof EngramAccessForbiddenError) {
             this.respondJson(res, 403, { error: err.message, code: "forbidden" });
+            return;
+          }
+          if (err instanceof TokenStoreUnavailableError) {
+            res.setHeader("retry-after", "5");
+            this.respondJson(res, 503, {
+              error: "temporarily_unavailable",
+              code: "token_store_unavailable",
+            });
             return;
           }
           if (err instanceof CorrectionContractError) {
@@ -784,6 +801,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     if (req.method === "GET" && (pathname === "/engram/v1/live" || pathname === "/engram/v1/health")) {
       const { ready, warmupAttempts, lastError } = this.readiness();
       if (!ready) {
+        res.setHeader("retry-after", "5");
         this.respondJson(res, 503, {
           ok: false, ready: false, warmupAttempts, lastError: lastError ?? null, code: "not_ready",
         });
@@ -809,6 +827,22 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         authorized,
         tokenAuthorized,
       })) return;
+    }
+
+    // Startup is transient unavailability, never an authentication failure:
+    // a valid bearer token must not receive 401 while storage/search are
+    // still warming (clients such as Claude drop OAuth credentials on 401).
+    if (!this.readiness().ready) {
+      const { warmupAttempts, lastError } = this.readiness();
+      res.setHeader("retry-after", "5");
+      this.respondJson(res, 503, {
+        error: "temporarily_unavailable",
+        code: "not_ready",
+        ready: false,
+        warmupAttempts,
+        lastError: lastError ?? null,
+      });
+      return;
     }
 
     if (!this.isAuthorized(req, pathname)) {
@@ -3734,8 +3768,8 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
    * Static operator tokens (`authToken`/`authTokens`) and the string-token
    * getter carry no capabilities ⇒ unrestricted. Dynamic entry-based tokens
    * capture connector identity and capabilities. A corrupt or unreadable
-   * token store returns null rather than propagating an error — provenance
-   * must never block an already-authenticated request.
+   * token store is surfaced as retryable unavailability rather than
+   * mistaken for an invalid bearer credential.
    */
   private computeMatchedEntry(
     req: IncomingMessage,
@@ -3803,8 +3837,10 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           if (!this.timingSafeStringEqual(token, entry.token)) continue;
           return { token: entry.token, connector: entry.connector, capabilities: entry.capabilities };
         }
-      } catch {
-        // Corrupt or unreadable tokens.json — no match.
+      } catch (err) {
+        // A reload/read failure is not evidence the bearer credential is
+        // invalid; OAuth clients treat 401 as a command to discard it.
+        throw new TokenStoreUnavailableError(err);
       }
       return null;
     }

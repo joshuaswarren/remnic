@@ -109,6 +109,32 @@ function makeToolRequest(name: string, args: Record<string, unknown> = {}): Reco
     },
   };
 }
+test("MCP session client info survives a clean server restart", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-mcp-session-restart-"));
+  t.after(async () => rm(dir, { recursive: true, force: true }));
+  const sessionStorePath = path.join(dir, "mcp-sessions.json");
+  const clientInfo = { name: "claude-ai", version: "test" };
+
+  const first = new EngramMcpServer(makeMockService(), { sessionStorePath });
+  await first.handleRequest({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-06-18", clientInfo },
+  }, { correlationId: "restart-test-init" });
+  const sessionId = first.popInitSessionId("restart-test-init");
+  assert.ok(sessionId, "initialize must allocate a session id");
+  assert.deepEqual(first.getClientInfo(sessionId), clientInfo);
+
+  const second = new EngramMcpServer(makeMockService(), { sessionStorePath });
+  await second.handleRequest({ jsonrpc: "2.0", id: 2, method: "ping" });
+  assert.deepEqual(
+    second.getClientInfo(sessionId),
+    clientInfo,
+    "a replacement server process must recover the session's client info",
+  );
+});
+
 test("MCP reports buffer admission refusal as retryable and does not return success", async () => {
   let attempts = 0;
   const refusal = new Error("buffer at session-entry cap");

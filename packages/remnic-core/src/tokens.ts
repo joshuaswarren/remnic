@@ -30,6 +30,8 @@ export interface TokenEntry {
    * unrestricted mint), so a new token can never silently gain full access.
    */
   capabilities?: TokenCapabilities;
+  /** OAuth refresh token bound to this connector entry; never accepted as a bearer access token. */
+  refreshToken?: string;
 }
 
 export interface TokenStore {
@@ -122,6 +124,9 @@ function validateTokenEntry(raw: unknown, index: number): TokenEntry {
   const capabilities = entry.capabilities !== undefined
     ? normalizeCapabilities(entry.capabilities)
     : undefined;
+  if (entry.refreshToken !== undefined && (typeof entry.refreshToken !== "string" || entry.refreshToken.length === 0)) {
+    throw new Error(`invalid token entry at index ${index}: refreshToken must be a non-empty string`);
+  }
   return {
     token: entry.token,
     connector: entry.connector,
@@ -130,6 +135,7 @@ function validateTokenEntry(raw: unknown, index: number): TokenEntry {
         ? entry.createdAt
         : new Date(0).toISOString(),
     ...(capabilities ? { capabilities } : {}),
+    ...(entry.refreshToken !== undefined ? { refreshToken: entry.refreshToken } : {}),
   };
 }
 

@@ -7,7 +7,8 @@ import {
   MCP_ADMIN_OPS_TOOLS,
   MCP_GIT_CONTEXT_SCHEMA_PROPS_IGNORED,
 } from "./access-mcp-admin-tools.js";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 // Importing access-operations registers the pilot boundary operations
 // (memory_get / memory_search / memory_store) as a side effect; callTool
@@ -439,6 +440,15 @@ async function getMcpServerVersion(): Promise<string> {
   }
 }
 
+type McpSessionClientInfo = { name: string; version?: string };
+
+function isMcpSessionClientInfo(value: unknown): value is McpSessionClientInfo {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.name === "string" &&
+    (record.version === undefined || typeof record.version === "string");
+}
+
 export class EngramMcpServer {
   private readonly frames = new McpFrameReader();
   /** The form of the first frame on this connection. Replies use the same form. */
@@ -455,7 +465,10 @@ export class EngramMcpServer {
    * metadata. Subsequent requests from the same client include this header,
    * allowing per-session clientInfo lookup without cross-session leaks.
    */
-  private clientInfoBySession = new Map<string, { name: string; version?: string }>();
+  private clientInfoBySession = new Map<string, McpSessionClientInfo>();
+  private readonly sessionStorePath?: string;
+  private sessionStoreLoad?: Promise<void>;
+  private sessionStoreWriteQueue: Promise<void> = Promise.resolve();
   /**
    * Session IDs generated during initialize, keyed by caller-supplied correlation
    * ID (unique per HTTP request) to avoid collisions when multiple clients send
@@ -525,8 +538,10 @@ export class EngramMcpServer {
       sessionDeltaVisible?: boolean;
       correctionVisible?: boolean;
       chatVisible?: boolean;
+      sessionStorePath?: string;
     } = {}
   ) {
+    this.sessionStorePath = options.sessionStorePath;
     this.citationsEnabled = options.citationsEnabled === true;
     this.citationsAutoDetect = options.citationsAutoDetect !== false;
     this.emitLegacyTools = options.emitLegacyTools !== false;
@@ -2173,6 +2188,59 @@ export class EngramMcpServer {
     // chatgpt_memory_inspector) are left untouched.
     this.tools = applyToolOutputSchemas(this.tools, CANONICAL_MCP_PREFIX, LEGACY_MCP_PREFIX);
   }
+  private async ensureSessionStoreLoaded(): Promise<void> {
+    const storePath = this.sessionStorePath;
+    if (!storePath) return;
+    this.sessionStoreLoad ??= (async () => {
+      let raw: string;
+      try {
+        raw = await readFile(storePath, "utf8");
+      } catch (err) {
+        if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) {
+          log.warn(`MCP session store unreadable; starting with in-memory sessions only: ${err}`);
+        }
+        return;
+      }
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || !("sessions" in parsed)) return;
+        const sessions = parsed.sessions;
+        if (!sessions || typeof sessions !== "object" || Array.isArray(sessions)) return;
+        for (const [sessionId, info] of Object.entries(sessions)) {
+          if (isMcpSessionClientInfo(info) && this.clientInfoBySession.size < 1000) {
+            this.clientInfoBySession.set(sessionId, { name: info.name, version: info.version });
+          }
+        }
+      } catch (err) {
+        log.warn(`MCP session store invalid; starting with in-memory sessions only: ${err}`);
+      }
+    })();
+    await this.sessionStoreLoad;
+  }
+
+  private async persistSessionStore(): Promise<void> {
+    if (!this.sessionStorePath) return;
+    const storePath = this.sessionStorePath;
+    const write = this.sessionStoreWriteQueue.then(async () => {
+      const tempPath = `${storePath}.${randomUUID()}.tmp`;
+      await mkdir(path.dirname(storePath), { recursive: true });
+      await writeFile(
+        tempPath,
+        JSON.stringify({ version: 1, sessions: Object.fromEntries(this.clientInfoBySession) }, null, 2),
+        { encoding: "utf8", mode: 0o600 },
+      );
+      await rename(tempPath, storePath);
+    });
+    this.sessionStoreWriteQueue = write.catch(() => undefined);
+    try {
+      await write;
+    } catch (err) {
+      // shortcut: session metadata is reconstructible client state, not a
+      // credential or memory record; losing it must not fail initialize.
+      log.warn(`MCP session store persist failed; continuing with in-memory sessions: ${err}`);
+    }
+  }
+
   /** Get clientInfo for a specific MCP session. Returns undefined for non-MCP requests. */
   getClientInfo(sessionId?: string): { name: string; version?: string } | undefined {
     if (sessionId) {
@@ -2187,6 +2255,7 @@ export class EngramMcpServer {
     return sid;
   }
   async handleRequest(request: JsonRpcRequest, options?: McpRequestOptions): Promise<Record<string, unknown> | null> {
+    await this.ensureSessionStoreLoaded();
     const id = request.id ?? null;
     const method = request.method ?? "";
 
@@ -2224,6 +2293,7 @@ export class EngramMcpServer {
           const firstKey = this.clientInfoBySession.keys().next().value;
           if (firstKey) this.clientInfoBySession.delete(firstKey);
         }
+        await this.persistSessionStore();
       }
       const version = await getMcpServerVersion();
       // Store session ID keyed by correlation ID (unique per HTTP request) so
