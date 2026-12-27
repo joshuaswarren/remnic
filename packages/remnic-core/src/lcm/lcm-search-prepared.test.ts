@@ -137,10 +137,10 @@ test("structured recall preserves ranking, ties, payloads, and session boundarie
       (message_id, ordinal, kind, payload, tool_name, file_path, created_at)
     VALUES (?, ?, 'tool_result', ?, 'Bash', ?, '2026-01-01')
   `);
-  const exact = archive.appendMessage("a", 0, "assistant", "Exact file", 1);
-  const first = archive.appendMessage("a", 4, "user", "First at turn four", 1);
-  const second = archive.appendMessage("a", 4, "assistant", "Second at turn four", 1);
-  const other = archive.appendMessage("b", 9, "assistant", "Another session", 1);
+  const exact = archive.appendMessage("a", 0, "assistant", "Exact file");
+  const first = archive.appendMessage("a", 4, "user", "First at turn four");
+  const second = archive.appendMessage("a", 4, "assistant", "Second at turn four");
+  const other = archive.appendMessage("b", 9, "assistant", "Another session");
   insert.run(second, 0, "second", "vendor/src/a_b.ts");
   insert.run(exact, 0, "exact", "src/a_b.ts");
   insert.run(first, 1, "next part", "vendor/src/a_b.ts");
