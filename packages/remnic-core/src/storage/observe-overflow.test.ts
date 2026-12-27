@@ -324,6 +324,55 @@ test("overflow: an extend whose tail lock was reclaimed lands in a fresh segment
   assert.deepEqual((await claims.list()).map((c) => c.turnCount), [1, 1]);
 });
 
+for (const total of [1, 3]) {
+  test(`overflow: ${total} turns survive a failed admission save and replay with a free slot`, async (t) => {
+    const dir = await mkTempMemoryDir("spill-receipt");
+    t.after(() => cleanupDir(dir));
+    const durable = new StorageManager(dir);
+    const config = makeLifecycleConfig(dir, { bufferMaxSessions: 1, bufferMaxTurnsPerSession: 2 });
+    let fail = true;
+    const owner = new SmartBuffer(config, {
+      loadBuffer: () => durable.loadBuffer(),
+      saveBuffer: (state) => durable.saveBuffer(state),
+      saveBufferSession: (key, entry) => durable.saveBufferSession(key, entry),
+      deleteBufferSession: (key) => durable.deleteBufferSession(key),
+      bufferDrainClaims: () => durable.bufferDrainClaims(),
+      async saveBufferAdmissionIdempotency(state) {
+        if (fail) throw new Error("admission save failed");
+        await durable.saveBufferAdmissionIdempotency(state);
+      },
+    });
+    const batch = [{ bufferKey: session, turns: Array.from({ length: total }, () => item) }];
+    const admit = (buffer: SmartBuffer) => buffer.addTurnsBoundedForObserveReplay(batch, "restart-key");
+    assert.deepEqual(await admit(owner), []);
+    await assert.rejects(owner.flushPendingSave({ throwOnFailure: true }), /admission save failed/);
+    const fresh = new StorageManager(dir);
+    const claims = fresh.bufferDrainClaims();
+    const pending = await claims.list();
+    assert.equal(pending.reduce((n, claim) => n + claim.turnCount, 0), total);
+    if (total === 1) {
+      const [{ key }] = pending;
+      const lease = { ownerId: "worker", pid: process.pid, host: hostname(), leaseMs: 60_000 };
+      const now = new Date().toISOString();
+      assert.equal(await claims.adopt(key, { ...lease, acquiredAt: now, heartbeatAt: now }), "adopted");
+      const claim = await claims.load(key);
+      assert.ok(claim);
+      await claims.writeEntry(key, lease.ownerId, { ...claim.entry, turns: [] }, claim.entry);
+      assert.equal(await claims.ack(key, lease.ownerId), "acked");
+    }
+    const retry = new SmartBuffer(makeLifecycleConfig(dir), fresh);
+    assert.equal(await admit(retry), "duplicate");
+    assert.equal(retry.getTurns(session).length, 0);
+    assert.equal((await claims.list()).reduce((n, claim) => n + claim.turnCount, 0), total === 1 ? 0 : total);
+    await retry.flushPendingSave({ throwOnFailure: true });
+    assert.equal((await fresh.loadBuffer()).admissionIdempotency?.["restart-key"], total);
+    assert.equal(await claims.spillReceipt("restart-key").recover(), undefined);
+    fail = false;
+    await owner.flushPendingSave({ throwOnFailure: true });
+    assert.equal(await admit(new SmartBuffer(config, new StorageManager(dir))), "duplicate");
+  });
+}
+
 test("overflow: a storage error cannot publish a receipt; a concurrent retry commits only once", async () => {
   const memoryDir = await mkTempMemoryDir("spill-error");
   try {
@@ -336,6 +385,7 @@ test("overflow: a storage error cannot publish a receipt; a concurrent retry com
       bufferDrainClaims: () => broken
         ? {
             coversLiveEntry: (key, entry) => durable.bufferDrainClaims().coversLiveEntry(key, entry),
+            spillReceipt: (key) => durable.bufferDrainClaims().spillReceipt(key),
             async spillObserve() { throw new Error("write failed"); },
           }
         : durable.bufferDrainClaims(),

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { link, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { z } from "zod";
 import { log } from "../logger.js";
 import { isErrnoCode } from "../utils/errno.js";
 import { type HeldFileLockController, withHeldFileLock } from "../utils/serialize-mutations.js";
@@ -96,11 +97,71 @@ export async function observeBatchPending(dir: string, key: string): Promise<boo
   });
 }
 
+const receiptSchema = z.object({ batch: z.uuid(), turns: z.number().int().positive() });
+
+/** A scoped key must survive both claim retirement and a failed or deferred ring save.
+ * The link points to the batch marker before any claim is written. Only a published
+ * batch counts. No client key, session name or turn content goes in this file. */
+export class SpillReceipt {
+  private readonly file: string;
+  private batch?: string;
+
+  constructor(private readonly dir: string, key: string) {
+    this.file = path.join(dir, `${bufferSessionFileName(key)}.spill`);
+  }
+
+  async reserve(staging: string, batch: string): Promise<void> {
+    await link(staging, this.file);
+    this.batch = batch;
+  }
+
+  private async read() {
+    try {
+      return receiptSchema.parse(JSON.parse(await readFile(this.file, "utf8")));
+    } catch (error) {
+      if (isErrnoCode(error, "ENOENT")) return undefined;
+      throw error;
+    }
+  }
+
+  async recover(): Promise<number | undefined> {
+    const record = await this.read();
+    if (!record) return undefined;
+    const { batch, turns } = record;
+    this.batch = batch;
+    const key = `observe-overflow:${batch}:0`;
+    if (!await observeBatchPending(this.dir, key)) return turns;
+    const marker = path.join(this.dir, `${batch}.pending`);
+    const acquired = await withHeldFileLock(marker, PUBLICATION_LOCK, async (held) => {
+      if (!held || (await this.read())?.batch !== batch) return false;
+      const staging = path.join(this.dir, `${batch}.staging`);
+      const aborted = path.join(this.dir, `${batch}.aborted`);
+      if (await modifiedAt(staging) !== undefined) {
+        if (await modifiedAt(path.join(this.dir, bufferSessionFileName(key))) !== undefined) {
+          await unlink(staging);
+          return true;
+        }
+        await rename(staging, aborted);
+      }
+      if (await modifiedAt(aborted) === undefined) return true;
+      await this.forget();
+      return undefined;
+    });
+    if (acquired === false) throw new Error("observe publication still in progress; retry admission");
+    return acquired ? turns : undefined;
+  }
+
+  async forget(): Promise<void> {
+    if (this.batch && (await this.read())?.batch === this.batch) await rm(this.file, { force: true });
+  }
+}
+
 async function publishBatch(
   dir: string,
   additions: readonly Addition[],
   limit: number,
   create: (claim: DrainClaimFile) => Promise<void>,
+  receipt?: SpillReceipt,
 ): Promise<void> {
   const batch = randomUUID();
   const marker = path.join(dir, `${batch}.pending`);
@@ -108,9 +169,10 @@ async function publishBatch(
   const aborted = path.join(dir, `${batch}.aborted`);
   await withHeldFileLock(marker, PUBLICATION_LOCK, async (acquired, lock) => {
     if (!acquired) throw new Error("cannot stage observe overflow batch");
-    await writeFile(staging, "", { flag: "wx" });
+    await writeFile(staging, receipt ? JSON.stringify({ batch, turns: additions.length }) : "", { flag: "wx" });
     let count = 0;
     try {
+      await receipt?.reserve(staging, batch);
       for (const { session, turns, last } of segments(additions, limit)) {
         await create({
           key: `observe-overflow:${batch}:${last ? 0 : ++count}`,
@@ -130,6 +192,7 @@ async function publishBatch(
         throw failure;
       }
       try {
+        await receipt?.forget();
         for (let i = 0; i <= count; i++) {
           const body = path.join(dir, bufferSessionFileName(`observe-overflow:${batch}:${i}`));
           await rm(body, { force: true });
@@ -159,8 +222,10 @@ export class ObserveOverflow {
     create: (claim: DrainClaimFile) => Promise<void>,
     extend: (tail: Tail, session: string, turns: BufferTurn[]) => Promise<boolean>,
     dir: string,
+    receipt?: SpillReceipt,
   ): Promise<void> {
     const limit = Math.min(maxTurns, MAX_SEGMENT_TURNS);
+    if (receipt && additions.length) return publishBatch(dir, additions, limit, create, receipt);
     const first = segments(additions, limit).next();
     if (first.done) return;
     const { session, turns, bytes } = first.value;

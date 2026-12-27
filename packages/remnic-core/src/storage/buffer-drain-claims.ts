@@ -48,7 +48,7 @@ import path from "node:path";
 
 import { bufferSessionFileName, type BufferFileIo } from "./buffer-session-files.js";
 import { HandInMemo } from "./buffer-drain-handin-memo.js";
-import { cancelObserveExtension, ObserveOverflow, observeBatchPending, replaceObserveTail } from "./observe-overflow.js";
+import { cancelObserveExtension, ObserveOverflow, observeBatchPending, replaceObserveTail, SpillReceipt } from "./observe-overflow.js";
 import { INBOX_LISTING_PARSE_LIMIT, INBOX_SUFFIX, INBOX_UNREADABLE_BYTES, readInboxRecords, type InboxRecord } from "./buffer-drain-inbox.js";
 import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, foldRecords, remainderOutsideInbox, serializeClaimBody, sweepDrainedRecords } from "./buffer-drain-body.js";
 import { readDrainClaimTotals, type DrainClaimTotals } from "./drain-claim-totals.js";
@@ -344,12 +344,13 @@ export class BufferDrainClaims {
   private readonly handIns = new HandInMemo();
   private readonly overflow = new ObserveOverflow();
 
-  /** Publish through the same secure, atomic writer as normal drain progress.
-   * A busy or already adopted tail is sealed: start a new segment instead
-   * of waiting for extraction or racing a progress write. */
+  spillReceipt(key: string): SpillReceipt {
+    return new SpillReceipt(this.dir, key);
+  }
   async spillObserve(
     additions: readonly { bufferKey: string; turn: BufferTurn }[],
     maxTurns: number,
+    receipt?: SpillReceipt,
   ): Promise<void> {
     await this.overflow.spill(
       additions, maxTurns,
@@ -371,7 +372,7 @@ export class BufferDrainClaims {
           return true;
         },
       ),
-      this.dir,
+      this.dir, receipt,
     );
   }
 

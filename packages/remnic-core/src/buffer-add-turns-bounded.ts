@@ -57,6 +57,15 @@ export async function addTurnsBoundedWithAdmissionKey(
     if (admissionKey && hasBufferedAdmissionIdempotencyKey(host.state, admissionKey)) {
       return "duplicate" as const;
     }
+    const receipt = admissionKey ? host.storage.bufferDrainClaims?.().spillReceipt(admissionKey) : undefined;
+    if (receipt && admissionKey) {
+      const recovered = await receipt.recover();
+      if (recovered !== undefined) {
+        recordBufferedAdmissionIdempotencyKey(host.state, admissionKey, recovered);
+        host.persistence.markAdmissionIdempotencyDirty(receipt);
+        return "duplicate" as const;
+      }
+    }
     const additions: Array<{ bufferKey: string; turn: BufferTurn }> = [];
     for (const batch of batches) {
       for (const turn of batch.turns) {
@@ -76,10 +85,10 @@ export async function addTurnsBoundedWithAdmissionKey(
       }
       // Under the same mutation lock as duplicate lookup. Never publish the
       // admission receipt (or count success) before the last durable write.
-      await claims.spillObserve(additions, maxTurnsPerSession);
+      await claims.spillObserve(additions, maxTurnsPerSession, receipt);
       if (admissionKey) {
         recordBufferedAdmissionIdempotencyKey(host.state, admissionKey, additions.length);
-        host.persistence.markAdmissionIdempotencyDirty();
+        host.persistence.markAdmissionIdempotencyDirty(receipt);
       }
       for (const { turn } of additions) host.ingress.noteSpilledTurn(turn);
       return []; // The backlog scheduler owns extraction, not the live trigger queue.
