@@ -130,7 +130,7 @@ export class SpillReceipt {
     const { batch, turns } = record;
     this.batch = batch;
     const key = `observe-overflow:${batch}:0`;
-    if (!await observeBatchPending(this.dir, key)) return turns;
+    // Rollback can remove both fences after the first read. Recheck ownership under the publisher lock.
     const marker = path.join(this.dir, `${batch}.pending`);
     const acquired = await withHeldFileLock(marker, PUBLICATION_LOCK, async (held) => {
       if (!held || (await this.read())?.batch !== batch) return false;

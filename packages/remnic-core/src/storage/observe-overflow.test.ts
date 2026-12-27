@@ -324,6 +324,24 @@ test("overflow: an extend whose tail lock was reclaimed lands in a fresh segment
   assert.deepEqual((await claims.list()).map((c) => c.turnCount), [1, 1]);
 });
 
+test("overflow: a retry cannot acknowledge an unfinished or rolled back keyed batch", async (t) => {
+  const dir = await mkTempMemoryDir("spill-rollback");
+  t.after(() => cleanupDir(dir));
+  const claims = new StorageManager(dir).bufferDrainClaims();
+  const overflow = new ObserveOverflow();
+  const drain = path.join(dir, "state", "buffer", "drain");
+  const key = "retry-after-rollback";
+  const batch = [{ bufferKey: session, turn: item }];
+  await assert.rejects(overflow.spill(batch, 1, async () => {
+    await assert.rejects(claims.spillReceipt(key).recover(), /publication still in progress/);
+    throw new Error("body write interrupted");
+  }, async () => false, drain, claims.spillReceipt(key)), /body write interrupted/);
+  assert.equal(await claims.spillReceipt(key).recover(), undefined);
+  await claims.spillObserve(batch, 1, claims.spillReceipt(key));
+  assert.equal(await claims.spillReceipt(key).recover(), 1);
+  assert.equal((await claims.list()).length, 1);
+});
+
 for (const total of [1, 3]) {
   test(`overflow: ${total} turns survive a failed admission save and replay with a free slot`, async (t) => {
     const dir = await mkTempMemoryDir("spill-receipt");
