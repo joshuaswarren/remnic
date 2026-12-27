@@ -401,6 +401,22 @@ test("runSpreadingActivationSync is bit-identical to reference across random gra
   }
 });
 
+test("empty competitor selection still clamps negative activation unless inhibition is disabled", () => {
+  const edges: GraphEdge[] = [
+    { from: "s", to: "a", type: "causal", weight: -2, label: "because", ts: "2026-01-01T00:00:00.000Z" },
+    { from: "s", to: "b", type: "causal", weight: -1, label: "because", ts: "2026-01-01T00:00:00.000Z" },
+  ];
+  const adj = buildActivationAdjacency(edges, 0, () => false)!;
+  const indexed = buildIndexedActivationAdjacency(edges, 0, () => false)!;
+  for (const lateralInhibitionTopM of [Number.NaN, 0.5, -2, 0]) {
+    const opts = {
+      seeds: ["s"], steps: 1, decay: 0.7, floor: 0, iterations: 0, recordPaths: false,
+      lateralInhibitionEnabled: true, lateralInhibitionBeta: 0.15, lateralInhibitionTopM,
+    };
+    assert.deepEqual(runSpreadingActivationSync(indexed, opts), referenceSpreadingActivation(adj, opts));
+  }
+});
+
 test("runSpreadingActivationSync excludes out-degree-0 seeds reached via directed causal edges", () => {
   const edges: GraphEdge[] = [
     { from: "seed-a.md", to: "mid.md", type: "causal", weight: 1, label: "because", ts: "2026-01-01T00:00:00.000Z" },

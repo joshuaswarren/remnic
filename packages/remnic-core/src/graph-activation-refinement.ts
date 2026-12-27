@@ -272,7 +272,6 @@ function applyLateralInhibitionToArray(
   if (beta === 0 || topM === 0 || candCount <= 1) return;
   const { top: topScores, descending } = selectTopScores(candScores, topM);
   const topLen = topScores.length;
-  if (topLen === 0) return;
 
   for (let idx = 0; idx < candCount; idx += 1) {
     const u = candScores[idx]!;
