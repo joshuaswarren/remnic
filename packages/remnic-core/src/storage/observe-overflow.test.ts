@@ -3,6 +3,7 @@ import test from "node:test";
 import { hostname, tmpdir } from "node:os";
 import { appendFile, mkdir, readFile, readdir, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { z } from "zod";
 import { SmartBuffer } from "../buffer.js";
 import { StorageManager } from "../storage.js";
 import { cleanupDir, makeLifecycleConfig, mkTempMemoryDir } from "../testing/orchestrator-lite.js";
@@ -189,8 +190,12 @@ test("overflow: restart discovers segments left behind a crashed publisher's sta
   const store = new StorageManager(dir).bufferDrainClaims();
   await store.spillObserve([{ bufferKey: session, turn: item }, { bufferKey: session, turn: item }], 1);
   const [{ key }] = await store.list();
-  const marker = path.join(dir, "state", "buffer", "drain", `${key.split(":")[1]}.pending`);
-  // Recreate the disk image after the final write but before lock release.
+  const drain = path.join(dir, "state", "buffer", "drain");
+  const batch = key.split(":")[1];
+  const marker = path.join(drain, `${batch}.pending`);
+  const staging = path.join(drain, `${batch}.staging`);
+  // Crash after the last body reaches disk, before either marker is removed.
+  await writeFile(staging, "");
   await writeFile(marker, `1234 abandoned-owner ${new Date().toISOString()}\n`);
   const restarted = new StorageManager(dir).bufferDrainClaims();
   assert.deepEqual((await restarted.listPage(undefined, 10)).entries, []);
@@ -199,6 +204,41 @@ test("overflow: restart discovers segments left behind a crashed publisher's sta
   await utimes(marker, stale, stale);
   assert.deepEqual((await restarted.listPage(undefined, 10)).entries.map((c) => c.turnCount), [1, 1]);
   assert.equal((await restarted.load(key))?.entry.turns[0].content, item.content);
+  assert.ok(!(await readdir(drain)).includes(`${batch}.staging`));
+});
+
+test("overflow: stale discovery cannot adopt a prefix and a recovered commit survives writer resumption", async (t) => {
+  const dir = await mkTempMemoryDir("spill-recovery-race");
+  t.after(() => cleanupDir(dir));
+  const drain = path.join(dir, "buffer", "drain");
+  const io = {
+    read: (file: string) => readFile(file, "utf8"),
+    append: (file: string, text: string) => appendFile(file, text),
+    write: (file: string, text: string) => writeFile(file, text),
+  };
+  const worker = new BufferDrainClaims(dir, io);
+  let writes = 0;
+  const writer = new BufferDrainClaims(dir, {
+    ...io,
+    write: async (file, text) => {
+      await writeFile(file, text);
+      if (++writes === 1) {
+        const { key } = z.object({ key: z.string() }).parse(JSON.parse(text));
+        const marker = path.join(drain, `${key.split(":")[1]}.pending`);
+        const stale = new Date(Date.now() - 180_000);
+        await utimes(marker, stale, stale);
+        const now = new Date().toISOString();
+        assert.equal(await worker.adopt(key, {
+          ownerId: "worker", pid: process.pid, host: hostname(), acquiredAt: now, heartbeatAt: now, leaseMs: 60_000,
+        }), "busy");
+        assert.equal(await worker.load(key), null);
+      } else {
+        assert.deepEqual((await worker.list()).map((c) => c.turnCount), [1, 1]);
+      }
+    },
+  });
+  await writer.spillObserve([item, item].map((turn) => ({ bufferKey: session, turn })), 1);
+  assert.deepEqual((await worker.list()).map((c) => c.turnCount), [1, 1]);
 });
 
 test("overflow: an aborted batch stays invisible even after its publication marker goes stale", async (t) => {

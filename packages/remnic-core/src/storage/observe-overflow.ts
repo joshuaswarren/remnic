@@ -26,7 +26,7 @@ function* segments(additions: readonly Addition[], limit: number) {
   for (const { bufferKey, turn } of additions) {
     const size = Buffer.byteLength(JSON.stringify(turn)) + 1;
     if (turns.length && (session !== bufferKey || turns.length >= limit || bytes + size > MAX_SEGMENT_BYTES)) {
-      yield { session, turns, bytes };
+      yield { session, turns, bytes, last: false };
       turns = [];
       bytes = 0;
     }
@@ -34,7 +34,7 @@ function* segments(additions: readonly Addition[], limit: number) {
     turns.push(turn);
     bytes += size;
   }
-  if (turns.length) yield { session, turns, bytes };
+  if (turns.length) yield { session, turns, bytes, last: true };
 }
 
 // Adoption must invalidate the rename source even if the writer paused after refresh.
@@ -61,25 +61,39 @@ export async function replaceObserveTail(
   }
 }
 
-// Default to aborted before the first body exists. A stale heartbeat can
-// reveal a committed batch, never an unfinished or failed one.
+async function modifiedAt(file: string): Promise<number | undefined> {
+  try {
+    return (await stat(file)).mtimeMs;
+  } catch (error) {
+    if (!isErrnoCode(error, "ENOENT")) throw error;
+    return undefined;
+  }
+}
+
+// Segment zero is written LAST. Its atomic installation proves the entire
+// batch made it to disk. Recovery and rollback compete for the same staging file.
 export async function observeBatchPending(dir: string, key: string): Promise<boolean> {
   const batch = /^observe-overflow:([a-f0-9-]{36}):\d+$/.exec(key)?.[1];
   if (!batch) return false;
-  try {
-    await stat(path.join(dir, `${batch}.aborted`));
-    return true;
-  } catch (error) {
-    if (!isErrnoCode(error, "ENOENT")) throw error;
+  const prefix = path.join(dir, batch);
+  const marker = `${prefix}.pending`;
+  const staging = `${prefix}.staging`;
+  const aborted = `${prefix}.aborted`;
+  const heartbeat = await modifiedAt(marker);
+  if (heartbeat !== undefined && Date.now() - heartbeat < PUBLICATION_LOCK.staleMs) return true;
+  const started = await modifiedAt(staging);
+  if (await modifiedAt(aborted) !== undefined) return true;
+  if (started === undefined && heartbeat === undefined) return false;
+  if (started !== undefined) {
+    if (heartbeat === undefined && Date.now() - started < PUBLICATION_LOCK.staleMs) return true;
+    const last = path.join(dir, bufferSessionFileName(`observe-overflow:${batch}:0`));
+    if (await modifiedAt(last) === undefined) return true;
   }
-  const marker = path.join(dir, `${batch}.pending`);
-  try {
-    if (Date.now() - (await stat(marker)).mtimeMs < PUBLICATION_LOCK.staleMs) return true;
-    return await withHeldFileLock(marker, PUBLICATION_LOCK, async (acquired) => !acquired);
-  } catch (error) {
-    if (isErrnoCode(error, "ENOENT")) return false;
-    throw error;
-  }
+  return withHeldFileLock(marker, PUBLICATION_LOCK, async (acquired) => {
+    if (!acquired) return true;
+    if (started !== undefined) await rm(staging, { force: true });
+    return await modifiedAt(aborted) !== undefined;
+  });
 }
 
 async function publishBatch(
@@ -90,30 +104,38 @@ async function publishBatch(
 ): Promise<void> {
   const batch = randomUUID();
   const marker = path.join(dir, `${batch}.pending`);
-  const fence = path.join(dir, `${batch}.aborted`);
+  const staging = path.join(dir, `${batch}.staging`);
+  const aborted = path.join(dir, `${batch}.aborted`);
   await withHeldFileLock(marker, PUBLICATION_LOCK, async (acquired, lock) => {
     if (!acquired) throw new Error("cannot stage observe overflow batch");
-    await writeFile(fence, "", { flag: "wx" });
+    await writeFile(staging, "", { flag: "wx" });
     let count = 0;
     try {
-      for (const { session, turns } of segments(additions, limit)) {
+      for (const { session, turns, last } of segments(additions, limit)) {
         await create({
-          key: `observe-overflow:${batch}:${count++}`,
+          key: `observe-overflow:${batch}:${last ? 0 : ++count}`,
           overflowSessionKey: session,
           entry: { turns, extractionCount: 0, lastExtractionAt: null },
           claimedAt: new Date().toISOString(),
         });
       }
       if (!await lock.refresh()) throw new Error("lost observe overflow publication lock");
-      await unlink(fence);
+      await unlink(staging);
     } catch (error) {
       try {
-        for (let i = 0; i < count; i++) {
+        await rename(staging, aborted);
+      } catch (failure) {
+        // Recovery already published the last segment. Never erase a worker's claim.
+        if (isErrnoCode(failure, "ENOENT") && await modifiedAt(aborted) === undefined) return;
+        throw failure;
+      }
+      try {
+        for (let i = 0; i <= count; i++) {
           const body = path.join(dir, bufferSessionFileName(`observe-overflow:${batch}:${i}`));
           await rm(body, { force: true });
           await rm(`${body}.count`, { force: true });
         }
-        await unlink(fence);
+        await unlink(aborted);
       } catch (cleanupError) {
         log.warn(`observe overflow: batch ${batch} remains fenced after rollback failed: ${String(cleanupError)}`);
       }

@@ -10,7 +10,7 @@
  * rename or an observe spill creates the body. A `.lease.json` sidecar
  * identifies the worker. The `.count` cache is valid only while body size
  * and mtime match. An overflow extension uses `.extend` until publication.
- * A batch's `.aborted` marker blocks adoption even after heartbeat loss.
+ * A `.staging` batch needs its final body to recover. `.aborted` never publishes.
  *
  * A hand-in appends a newline-prefixed `{ id, key, ...entry }` record to
  * `.inbox.jsonl`. Readers fold those records over the body. Compaction,
@@ -746,14 +746,14 @@ export class BufferDrainClaims {
    * unlinking it. A lease whose owner died is taken over in the same call.
    */
   async adopt(key: string, lease: DrainLease): Promise<AdoptOutcome> {
-    if (!this.isClaimed(key) || await observeBatchPending(this.dir, key)) return "busy";
+    if (!this.isClaimed(key)) return "busy";
     return await withHeldFileLock(
       this.lockFileFor(key),
       { staleMs: CLAIM_LOCK_STALE_MS, maxWaitMs: CLAIM_LOCK_MAX_WAIT_MS },
       async (acquired) => {
         if (!acquired) return "busy";
+        if (!this.isClaimed(key) || await observeBatchPending(this.dir, key)) return "busy";
         if (key.startsWith("observe-overflow:")) await cancelObserveExtension(this.fileFor(key));
-        if (!this.isClaimed(key)) return "busy";
         const existing = await this.readLease(key);
         if (existing?.ownerId === lease.ownerId && existing.pid === lease.pid && existing.host === lease.host) {
           // Reuse the token only from the same process identity.
