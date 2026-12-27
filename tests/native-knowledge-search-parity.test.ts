@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import { searchNativeKnowledge, type NativeKnowledgeChunk } from "@remnic/core/native-knowledge";
 import { legacySearchNativeKnowledge } from "../packages/remnic-core/src/testing/legacy-native-knowledge-search.js";
+import { legacySearchNativeKnowledge as legacySingleNormalizationSearchNativeKnowledge } from "../packages/remnic-core/src/testing/legacy-native-knowledge-search-single-normalization.js";
 
 const CHUNK_KINDS: NativeKnowledgeChunk["sourceKind"][] = [
   "handoff",
@@ -111,16 +112,34 @@ const QUERIES = [
   "nonexistent token",
 ];
 
+function assertParity(options: {
+  query: string;
+  chunks: NativeKnowledgeChunk[];
+  maxResults: number;
+  label: string;
+}): void {
+  const live = searchNativeKnowledge(options);
+  assert.deepEqual(
+    live,
+    legacySearchNativeKnowledge(options),
+    `live and the pre-change implementation diverged for ${options.label}`,
+  );
+  assert.deepEqual(
+    live,
+    legacySingleNormalizationSearchNativeKnowledge(options),
+    `live and the single-normalization implementation diverged for ${options.label}`,
+  );
+}
+
 test("searchNativeKnowledge matches the pre-change implementation on every fixture", () => {
   for (const query of QUERIES) {
     for (const maxResults of [1, 5, 50]) {
-      const live = searchNativeKnowledge({ query, chunks: CORPUS, maxResults });
-      const legacy = legacySearchNativeKnowledge({ query, chunks: CORPUS, maxResults });
-      assert.deepEqual(
-        live,
-        legacy,
-        `live and legacy diverged for query ${JSON.stringify(query)} at maxResults=${maxResults}`,
-      );
+      assertParity({
+        query,
+        chunks: CORPUS,
+        maxResults,
+        label: `query ${JSON.stringify(query)} at maxResults=${maxResults}`,
+      });
     }
   }
 });
@@ -128,13 +147,12 @@ test("searchNativeKnowledge matches the pre-change implementation on every fixtu
 test("searchNativeKnowledge matches the pre-change implementation on a per-chunk basis", () => {
   for (const query of QUERIES) {
     for (const candidate of CORPUS) {
-      const live = searchNativeKnowledge({ query, chunks: [candidate], maxResults: 10 });
-      const legacy = legacySearchNativeKnowledge({ query, chunks: [candidate], maxResults: 10 });
-      assert.deepEqual(
-        live,
-        legacy,
-        `live and legacy diverged for chunk ${candidate.chunkId} and query ${JSON.stringify(query)}`,
-      );
+      assertParity({
+        query,
+        chunks: [candidate],
+        maxResults: 10,
+        label: `chunk ${candidate.chunkId} and query ${JSON.stringify(query)}`,
+      });
     }
   }
 });
@@ -150,8 +168,6 @@ test("searchNativeKnowledge matches the pre-change implementation across every s
     }),
   );
   for (const query of QUERIES) {
-    const live = searchNativeKnowledge({ query, chunks: corpus, maxResults: 8 });
-    const legacy = legacySearchNativeKnowledge({ query, chunks: corpus, maxResults: 8 });
-    assert.deepEqual(live, legacy, `live and legacy diverged for query ${JSON.stringify(query)}`);
+    assertParity({ query, chunks: corpus, maxResults: 8, label: `query ${JSON.stringify(query)}` });
   }
 });

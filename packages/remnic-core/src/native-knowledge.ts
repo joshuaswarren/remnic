@@ -1689,6 +1689,11 @@ export function searchNativeKnowledge(options: {
   // splitting on " " yields the same tokens as the previous `split(/\s+/)`.
   const queryTokens = new Set(normalizedQuery.split(" ").filter((token) => token.length >= 2));
   if (!normalizedQuery || queryTokens.size === 0 || options.maxResults <= 0) return [];
+  // Space-delimited needles: a query token is present in a chunk when the
+  // padded chunk text contains " <token> ", which is the same test the
+  // previous per-chunk token set answered — without splitting and hashing
+  // every token of every chunk.
+  const queryNeedles = Array.from(queryTokens, (token) => ` ${token} `);
   const temporalQuery = /\b(today|yesterday|recent|latest|current|next|handoff|summary)\b/i.test(options.query);
   const now = Date.now();
 
@@ -1723,10 +1728,10 @@ export function searchNativeKnowledge(options: {
       for (const backlink of chunk.backlinks ?? []) normalizeField(backlink);
 
       const normalizedContent = normalizedFields.join(" ");
-      const contentTokens = new Set(normalizedContent.split(" ").filter((token) => token.length >= 2));
+      const paddedContent = ` ${normalizedContent} `;
       let overlap = 0;
-      for (const token of queryTokens) {
-        if (contentTokens.has(token)) overlap += 1;
+      for (const needle of queryNeedles) {
+        if (paddedContent.includes(needle)) overlap += 1;
       }
       if (overlap === 0 && !normalizedContent.includes(normalizedQuery)) return null;
       const kindBoost =
