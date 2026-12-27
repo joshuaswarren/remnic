@@ -242,33 +242,29 @@ export function internIndexedNode(indexed: IndexedActivationAdjacency, node: str
   return id;
 }
 
+export const ACTIVATION_EDGE_BLOCK_SIZE = 1_024;
+
 /**
- * Lazily materialize one node's incident edges into the shared flat buffers.
- * Callers must check `indexed.nodeEdgeStart[nodeId] === -1` before invoking.
- * Returns false if `deadlineExpired` fires mid-hub, leaving `nodeEdgeStart`
- * and `edgeLen` untouched so a subsequent call can finish it cleanly.
+ * Fill consecutive blocks at the unpublished tail of the flat buffers. BFS can
+ * score each block immediately, but only a complete slice is visible to later
+ * traversals. On timeout the next materialization can reuse the same tail.
  */
-export function materializeIndexedNode(
+export function materializeIndexedEdgeBlock(
   indexed: IndexedActivationAdjacency,
   nodeId: number,
-  deadlineExpired?: () => boolean,
-): boolean {
+  edges: readonly GraphEdge[],
+  offset: number,
+): void {
   const node = indexed.idToNode[nodeId]!;
-  const edges = indexed.adj.get(node);
-  if (!edges || edges.length === 0) {
-    indexed.nodeEdgeStart[nodeId] = 0;
-    indexed.nodeEdgeEnd[nodeId] = 0;
-    return true;
-  }
-  const len = edges.length;
   const start = indexed.edgeLen;
-  ensureEdgeBufferCapacity(indexed, start + len);
+  const end = Math.min(offset + ACTIVATION_EDGE_BLOCK_SIZE, edges.length);
+  // Reserve once: buffer growth copies only the published prefix.
+  if (offset === 0) ensureEdgeBufferCapacity(indexed, start + edges.length);
   const targets = indexed.edgeTargets;
   const weights = indexed.edgeWeights;
   const confs = indexed.edgeConfs;
   const types = indexed.edgeTypes;
-  for (let i = 0; i < len; i += 1) {
-    if ((i & 1023) === 1023 && deadlineExpired?.()) return false;
+  for (let i = offset; i < end; i += 1) {
     const edge = edges[i]!;
     const neighbor = edge.to === node ? edge.from : edge.to;
     const pos = start + i;
@@ -277,9 +273,25 @@ export function materializeIndexedNode(
     confs[pos] = readEdgeConfidence(edge);
     types[pos] = edge.type === "entity" ? 0 : edge.type === "time" ? 1 : 2;
   }
-  indexed.nodeEdgeStart[nodeId] = start;
-  indexed.nodeEdgeEnd[nodeId] = start + len;
-  indexed.edgeLen = start + len;
+  if (end === edges.length) {
+    indexed.nodeEdgeStart[nodeId] = start;
+    indexed.nodeEdgeEnd[nodeId] = start + end;
+    indexed.edgeLen = start + end;
+  }
+}
+
+/** PageRank needs the whole slice before it can normalize a node's outflow. */
+export function materializeIndexedNode(
+  indexed: IndexedActivationAdjacency,
+  nodeId: number,
+  deadlineExpired?: () => boolean,
+): boolean {
+  const edges = indexed.adj.get(indexed.idToNode[nodeId]!) ?? [];
+  materializeIndexedEdgeBlock(indexed, nodeId, edges, 0);
+  for (let offset = ACTIVATION_EDGE_BLOCK_SIZE; offset < edges.length; offset += ACTIVATION_EDGE_BLOCK_SIZE) {
+    if (deadlineExpired?.()) return false;
+    materializeIndexedEdgeBlock(indexed, nodeId, edges, offset);
+  }
   return true;
 }
 

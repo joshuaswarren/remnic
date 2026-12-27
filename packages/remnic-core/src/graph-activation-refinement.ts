@@ -1,7 +1,9 @@
 import { readEdgeConfidence } from "./graph-edge-reinforcement.js";
 import type { ActivationPath, GraphEdge, GraphType } from "./graph.js";
 import {
+  ACTIVATION_EDGE_BLOCK_SIZE,
   internIndexedNode,
+  materializeIndexedEdgeBlock,
   materializeIndexedNode,
   type ActivationScratchpad,
   type IndexedActivationAdjacency,
@@ -212,8 +214,9 @@ function selectTopScores(
     };
   }
 
-  const k = Math.min(n, Number.isFinite(topM) ? Math.trunc(topM) : n);
-  if (k <= 0) return { top: [], descending: true };
+  // slice(0, NaN) selects nothing, whereas +Infinity includes every score.
+  const k = Math.min(n, Math.trunc(topM));
+  if (Number.isNaN(k) || k <= 0) return { top: [], descending: true };
 
   const iter: Iterable<number> = isArray ? source : source.values();
   if (k <= LINEAR_TOP_M_CUTOFF) {
@@ -442,25 +445,23 @@ export function runSpreadingActivationSync(
       for (let f = 0; f < sNodes.length; f += 1) {
         const nodeId = sNodes[f]!;
         const activation = sActs[f]!;
-        if (indexed.nodeEdgeStart[nodeId] === -1) {
-          if (!materializeIndexedNode(indexed, nodeId, deadlineExpired)) return finalizeScores();
-        }
-        const eStart = indexed.nodeEdgeStart[nodeId]!;
-        const eEnd = indexed.nodeEdgeEnd[nodeId]!;
-        if (eStart === eEnd) continue;
-
-        const edgeTargets = indexed.edgeTargets;
-        const edgeWeights = indexed.edgeWeights;
-        const edgeConfs = indexed.edgeConfs;
-        const edgeTypes = indexed.edgeTypes;
-        const { seedGen, candGen, candSlot, reachedMaskGen, reachedMask, frontierGen, frontierSlot } = scratch;
+        const cachedStart = indexed.nodeEdgeStart[nodeId]!;
+        const coldEdges = cachedStart === -1 ? indexed.adj.get(idToNode[nodeId]!) : undefined;
+        const eStart = coldEdges ? indexed.edgeLen : cachedStart;
+        const eEnd = coldEdges ? eStart + coldEdges.length : indexed.nodeEdgeEnd[nodeId]!;
+        if (eStart < 0 || eStart === eEnd) continue;
         const nodeName = recordPaths ? idToNode[nodeId]! : "";
 
         for (let pos = eStart, i = 0; pos < eEnd; pos += 1, i += 1) {
-          if ((i & 1023) === 0 && deadlineExpired()) return finalizeScores();
-          const conf = edgeConfs[pos]!;
+          if (i % ACTIVATION_EDGE_BLOCK_SIZE === 0) {
+            if (deadlineExpired()) return finalizeScores();
+            if (coldEdges) materializeIndexedEdgeBlock(indexed, nodeId, coldEdges, i);
+          }
+          // Read through the current buffers: interning a block can grow them.
+          const { seedGen, candGen, candSlot, reachedMaskGen, reachedMask, frontierGen, frontierSlot } = scratch;
+          const conf = indexed.edgeConfs[pos]!;
           if (conf < floor) continue;
-          const neighborId = edgeTargets[pos]!;
+          const neighborId = indexed.edgeTargets[pos]!;
           if (useBitmask) {
             if (reachedMaskGen[neighborId] === gen && (reachedMask[neighborId]! & seedBit) !== 0) {
               continue;
@@ -474,8 +475,8 @@ export function runSpreadingActivationSync(
             continue;
           }
 
-          const score = activation * edgeWeights[pos]! * conf * decay;
-          const typeCode = edgeTypes[pos]!;
+          const score = activation * indexed.edgeWeights[pos]! * conf * decay;
+          const typeCode = indexed.edgeTypes[pos]!;
 
           let slot: number;
           if (candGen[neighborId] === gen) {

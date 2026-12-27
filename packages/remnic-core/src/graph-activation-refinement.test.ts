@@ -338,7 +338,7 @@ test("applyLateralInhibition matches reference across topM cutoffs, ties, negati
     scores.set(`n${i}`, val);
   }
 
-  for (const topM of [0, 1, 5, 64, 65, 120, 300, -3, Number.POSITIVE_INFINITY]) {
+  for (const topM of [0, 1, 5, 64, 65, 120, 300, -3, Number.POSITIVE_INFINITY, Number.NaN]) {
     for (const beta of [0, 0.15, 0.5]) {
       const actual = applyLateralInhibition(scores, { beta, topM });
       const expected = referenceLateralInhibition(scores, { beta, topM });
@@ -454,6 +454,61 @@ test("materializeIndexedNode aborts cleanly mid-hub on deadline and succeeds on 
   assert.equal(completedRetry, true);
   assert.equal(indexed.nodeEdgeStart[hubId], 0);
   assert.equal(indexed.nodeEdgeEnd[hubId], 3_000);
+});
+
+test("GraphIndex scores each completed cold hub block on deadline-limited retries", async (t) => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-graph-hub-deadline-"));
+  try {
+    const edges: GraphEdge[] = Array.from({ length: 5_000 }, (_, i) => ({
+      from: "hub.md",
+      to: `leaf${i}.md`,
+      type: "entity",
+      weight: 1 - i / 10_000,
+      label: "hub",
+      ts: "2026-01-01T00:00:00.000Z",
+    }));
+    await appendEdges(memoryDir, edges);
+    const graph = new GraphIndex(memoryDir, {
+      multiGraphMemoryEnabled: true,
+      entityGraphEnabled: true,
+      timeGraphEnabled: false,
+      causalGraphEnabled: false,
+      maxGraphTraversalSteps: 1,
+      graphActivationDecay: 0.7,
+      maxEntityGraphEdgesPerMemory: 20,
+      graphTraversalConfidenceFloor: 0,
+      graphTraversalPageRankIterations: 0,
+      graphLateralInhibitionEnabled: true,
+      graphLateralInhibitionBeta: 0.15,
+      graphLateralInhibitionTopM: Number.NaN,
+    });
+    // Warm the edge cache and adjacency without touching the hub's flat slice.
+    await graph.spreadingActivation(["unrelated.md"]);
+    const now = Date.now();
+    let remaining = 0;
+    t.mock.method(Date, "now", () => remaining-- > 0 ? now : now + 100);
+    const expected = referenceSpreadingActivation(buildActivationAdjacency(edges, 0, () => false)!, {
+      seeds: ["hub.md"], steps: 1, decay: 0.7, floor: 0, iterations: 0,
+      lateralInhibitionEnabled: false, lateralInhibitionBeta: 0, lateralInhibitionTopM: 0,
+      recordPaths: true,
+    });
+    for (const blocks of [1, 1, 2, 3, 4]) {
+      // Two load guards, the cache TTL and hop check, then one check per edge block.
+      remaining = 4 + blocks;
+      const results = await graph.spreadingActivation(["hub.md"], 1, {
+        deadlineAtMs: now + 50, recordPaths: true,
+      });
+      assert.equal(results.length, blocks * 1_024);
+      assert.deepEqual(results, expected.slice(0, results.length));
+    }
+    // An interrupted slice must not look complete. NaN topM selects no competitors.
+    assert.deepEqual(await graph.spreadingActivation(["hub.md"], 1, { recordPaths: true }), expected);
+    remaining = 5;
+    const warm = await graph.spreadingActivation(["hub.md"], 1, { deadlineAtMs: now + 50, recordPaths: true });
+    assert.deepEqual(warm, expected.slice(0, 1_024));
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
 });
 
 test("GraphIndex.spreadingActivation stays coherent across incremental onMemoryWritten appends", async () => {
