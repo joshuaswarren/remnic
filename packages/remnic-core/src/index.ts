@@ -1062,7 +1062,7 @@ export {
 
 export {
   buildTokenEntry,
-  commitTokenEntry, rotateRefreshToken,
+  commitTokenEntry, rollbackTokenEntry, rotateRefreshToken,
   generateToken,
   listTokens,
   revokeToken,

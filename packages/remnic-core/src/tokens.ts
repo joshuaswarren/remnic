@@ -297,7 +297,17 @@ export function commitTokenEntry(entry: TokenEntry, tokensPath?: string): () => 
     replaceConnectorToken(store, entry, tokensPath);
     return previous;
   });
-  return () => withTokenStoreLock(tokensPath, () => {
+  return () => rollbackTokenEntry(connector, token, prior, tokensPath);
+}
+
+export function rollbackTokenEntry(
+  connector: string,
+  token: string,
+  prior: TokenEntry | undefined,
+  tokensPath?: string,
+): void {
+  if (prior && prior.connector !== connector) throw new Error("Token rollback connector mismatch");
+  withTokenStoreLock(tokensPath, () => {
     const { store } = readTokenStore(tokensPath);
     const index = store.tokens.findIndex((item) => item.connector === connector && item.token === token);
     if (index < 0) return;
