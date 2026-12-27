@@ -5,6 +5,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { OAuthErrorResponseSchema, OAuthTokensSchema } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { openBetterSqlite3 } from "@remnic/core/runtime/better-sqlite";
 
 import {
   EngramAccessHttpServer,
@@ -20,6 +22,7 @@ import {
   OAuthState,
   parseOAuthConfig,
   applyOAuthEnvOverrides,
+  type OAuthConfigInput,
   type ParsedOAuthConfig,
 } from "./oauth.js";
 
@@ -116,9 +119,15 @@ interface Harness {
 }
 
 /** Boot the access server with the OAuth facade wired exactly like startServer(). */
-async function startHarness(overrides?: Partial<Record<string, unknown>>): Promise<Harness> {
+async function startHarness(
+  overrides?: OAuthConfigInput,
+  deps?: {
+    tokensPath?: string;
+    readiness?: () => { ready: boolean; warmupAttempts: number; lastError?: string | null };
+  },
+): Promise<Harness> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-oauth-"));
-  const tokensPath = path.join(dir, "tokens.json");
+  const tokensPath = deps?.tokensPath ?? path.join(dir, "tokens.json");
   const port = await reserveFreePort();
   const issuer = `http://127.0.0.1:${port}`;
   const config = parseOAuthConfig({
@@ -139,8 +148,10 @@ async function startHarness(overrides?: Partial<Record<string, unknown>>): Promi
     // chatgpt-connector tokens pinned to /mcp.
     authTokenEntriesGetter: () => getAllValidTokenEntriesCached(tokensPath),
     tokenPathPolicy: (connector, pathname) => !isOAuthConnector(connector) || pathname === "/mcp",
+    readiness: deps?.readiness,
+    mcpSessionStorePath: path.join(path.dirname(tokensPath), "mcp-sessions.json"),
     adminConsoleEnabled: false,
-    externalRequestHandler: buildOAuthRequestHandler(config, { tokensPath }),
+    externalRequestHandler: buildOAuthRequestHandler(config, { tokensPath, readiness: deps?.readiness }),
     resourceMetadataUrl: `${issuer}/.well-known/oauth-protected-resource/mcp`,
   });
   await server.start();
@@ -156,11 +167,11 @@ async function startHarness(overrides?: Partial<Record<string, unknown>>): Promi
   };
 }
 
-/** Run the authorize → approve → token exchange flow, returning the access token. */
-async function completeOAuthFlow(
+/** Run the authorize → approve → token exchange flow, returning the token response. */
+async function completeOAuthFlowDetailed(
   h: Harness,
   opts?: { resource?: string; redirectUri?: string; expectPrefix?: RegExp },
-): Promise<string> {
+): Promise<{ access_token: string; refresh_token?: string; token_type: string }> {
   const REDIRECT_URI = opts?.redirectUri ?? DEFAULT_REDIRECT_URI;
   const { verifier, challenge } = pkcePair();
   const authorizeUrl = new URL("/authorize", h.issuer);
@@ -221,14 +232,22 @@ async function completeOAuthFlow(
     }),
   });
   assert.equal(tokenResp.status, 200, `token exchange must succeed: ${await tokenResp.clone().text()}`);
-  const tokens = (await tokenResp.json()) as { access_token: string; token_type: string };
+  const tokens = OAuthTokensSchema.parse(await tokenResp.json());
   assert.equal(tokens.token_type, "Bearer");
   assert.match(
     tokens.access_token,
     opts?.expectPrefix ?? /^remnic_cg_/,
     "access token must carry the linked app's connector prefix",
   );
-  return tokens.access_token;
+  return tokens;
+}
+
+/** Run the authorize → approve → token exchange flow, returning the access token. */
+async function completeOAuthFlow(
+  h: Harness,
+  opts?: { resource?: string; redirectUri?: string; expectPrefix?: RegExp },
+): Promise<string> {
+  return (await completeOAuthFlowDetailed(h, opts)).access_token;
 }
 
 async function mcpInitialize(h: Harness, accessToken: string): Promise<Response> {
@@ -268,7 +287,7 @@ test("OAuth discovery documents are served unauthenticated and truthful", async 
     assert.deepEqual(asBody.code_challenge_methods_supported, ["S256"]);
     // Truthfully narrowed: only the single configured method + grant.
     assert.deepEqual(asBody.token_endpoint_auth_methods_supported, ["client_secret_post"]);
-    assert.deepEqual(asBody.grant_types_supported, ["authorization_code"]);
+    assert.deepEqual(asBody.grant_types_supported, ["authorization_code", "refresh_token"]);
     assert.equal(asBody.registration_endpoint, undefined, "DCR must not be advertised");
 
     // 401 challenge advertises the resource metadata URL (RFC 9728).
@@ -305,6 +324,156 @@ test("full OAuth flow: authorize → CLI-style approve → token → authenticat
     assert.equal(tools.status, 200);
     const toolsBody = (await tools.json()) as { result: { tools: Array<{ name: string }> } };
     assert.equal(toolsBody.result.tools.length > 0, true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+function exchangeRefreshToken(h: Harness, refreshToken: string, clientId = CLIENT_ID) {
+  return fetch(`${h.issuer}/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: clientId,
+      client_secret: CLIENT_SECRET,
+    }),
+  });
+}
+
+test("a busy refresh transaction returns retryable 503 without consuming the grant", async (t) => {
+  const h = await startHarness();
+  t.after(h.cleanup);
+  const issued = await completeOAuthFlowDetailed(h);
+  assert.ok(issued.refresh_token);
+  const lock = openBetterSqlite3(`${h.tokensPath}-write-lock`);
+  try {
+    lock.exec("BEGIN IMMEDIATE");
+    const busy = await exchangeRefreshToken(h, issued.refresh_token);
+    assert.equal(busy.status, 503);
+    assert.ok(busy.headers.get("retry-after"));
+    assert.equal(OAuthErrorResponseSchema.parse(await busy.json()).error, "temporarily_unavailable");
+  } finally {
+    lock.close();
+  }
+  assert.equal((await exchangeRefreshToken(h, issued.refresh_token)).status, 200);
+});
+
+test("OAuth access/refresh tokens and MCP sessions survive a clean server restart", async (t) => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oauth-restart-"));
+  const tokensPath = path.join(stateDir, "tokens.json");
+  t.after(async () => rm(stateDir, { recursive: true, force: true }));
+
+  const first = await startHarness(undefined, { tokensPath });
+  t.after(first.cleanup);
+  const issued = await completeOAuthFlowDetailed(first, {
+    redirectUri: CLAUDE_REDIRECT_URI,
+    expectPrefix: /^remnic_ca_/,
+  });
+  assert.ok(issued.refresh_token, "authorization-code exchange must issue a durable refresh token");
+  const initial = await mcpInitialize(first, issued.access_token);
+  assert.equal(initial.status, 200);
+  assert.equal(
+    (await mcpInitialize(first, issued.refresh_token)).status,
+    401,
+    "refresh tokens must never authenticate as MCP bearer tokens",
+  );
+  const sessionId = initial.headers.get("mcp-session-id");
+  assert.ok(sessionId, "initialize must assign a session id before restart");
+  await first.server.stop();
+
+  const differentClient = await startHarness({ clientId: "replacement-client" }, { tokensPath });
+  t.after(differentClient.cleanup);
+  const rejected = await exchangeRefreshToken(differentClient, issued.refresh_token, "replacement-client");
+  assert.equal(rejected.status, 400);
+  assert.equal(OAuthErrorResponseSchema.parse(await rejected.json()).error, "invalid_grant");
+  await differentClient.server.stop();
+
+  const second = await startHarness(undefined, { tokensPath });
+  t.after(second.cleanup);
+  const reused = await fetch(`${second.issuer}/mcp`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${issued.access_token}`,
+      "content-type": "application/json",
+      "mcp-session-id": sessionId,
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+  });
+  assert.equal(reused.status, 200, "access token and MCP session must remain valid across restart");
+
+  const refresh = await exchangeRefreshToken(second, issued.refresh_token);
+  assert.equal(refresh.status, 200, `refresh exchange must succeed: ${await refresh.clone().text()}`);
+  const rotated = OAuthTokensSchema.parse(await refresh.json());
+  assert.ok(rotated.refresh_token, "refresh exchange must rotate to another durable refresh token");
+  assert.notEqual(rotated.refresh_token, issued.refresh_token);
+  assert.equal((await mcpInitialize(second, rotated.access_token)).status, 200);
+  const replayedRefresh = await exchangeRefreshToken(second, issued.refresh_token);
+  assert.equal(replayedRefresh.status, 400, "a rotated refresh token must be single-use");
+  await second.server.stop();
+
+  const third = await startHarness(undefined, { tokensPath });
+  t.after(third.cleanup);
+  assert.equal(
+    (await mcpInitialize(third, rotated.access_token)).status,
+    200,
+    "rotated access token must survive another restart",
+  );
+  const refreshAfterRestart = await exchangeRefreshToken(third, rotated.refresh_token);
+  assert.equal(refreshAfterRestart.status, 200, "rotated refresh token must survive restart");
+  const latest = OAuthTokensSchema.parse(await refreshAfterRestart.json());
+  assert.ok(latest.refresh_token);
+  assert.equal(revokeToken("claude-ai", tokensPath), true);
+  const revoked = await exchangeRefreshToken(third, latest.refresh_token);
+  assert.equal(revoked.status, 400);
+  assert.equal(OAuthErrorResponseSchema.parse(await revoked.json()).error, "invalid_grant");
+});
+
+test("startup gate answers MCP with retryable 503 before bearer authentication", async () => {
+  const h = await startHarness(undefined, {
+    readiness: () => ({ ready: false, warmupAttempts: 1, lastError: "TimeoutError" }),
+  });
+  try {
+    const oauthToken = generateToken("claude-ai", h.tokensPath).token;
+    for (const token of [oauthToken, "not-a-real-token"]) {
+      const response = await mcpInitialize(h, token);
+      assert.equal(response.status, 503, "startup must never turn a transient unavailable state into a token-drop 401");
+      assert.ok(response.headers.get("retry-after"), "startup 503 must carry Retry-After");
+      assert.partialDeepStrictEqual(await response.json(), { code: "not_ready", error: "temporarily_unavailable" });
+    }
+    const tokenResponse = await fetch(`${h.issuer}/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "anything" }),
+    });
+    assert.equal(tokenResponse.status, 503, "token endpoint must defer refresh validation while startup is incomplete");
+    assert.ok(tokenResponse.headers.get("retry-after"));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("token store reload failure answers retryable 503, never a token-drop 401", async () => {
+  const h = await startHarness();
+  try {
+    const oauthToken = generateToken("claude-ai", h.tokensPath).token;
+    await writeFile(h.tokensPath, "{not-json", "utf8");
+    const response = await mcpInitialize(h, oauthToken);
+    assert.equal(response.status, 503);
+    assert.ok(response.headers.get("retry-after"), "token-store 503 must carry Retry-After");
+    assert.partialDeepStrictEqual(await response.json(), {
+      code: "token_store_unavailable", error: "temporarily_unavailable",
+    });
+    const tokenResponse = await fetch(`${h.issuer}/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: oauthToken }),
+    });
+    assert.equal(tokenResponse.status, 503, "token endpoint must not turn token-store failure into a terminal OAuth error");
+    assert.ok(tokenResponse.headers.get("retry-after"));
+    const tokenBody = OAuthErrorResponseSchema.parse(await tokenResponse.json());
+    assert.equal(tokenBody.error, "temporarily_unavailable");
   } finally {
     await h.cleanup();
   }
@@ -542,7 +711,7 @@ test("setup mode (empty redirectUris): discovery live, every authorization refus
   }
 });
 
-test("token endpoint rejections: wrong secret, wrong verifier, code reuse, refresh grant", async () => {
+test("token endpoint rejections: wrong secret, wrong verifier, code reuse, unknown refresh token", async () => {
   const h = await startHarness();
   try {
     // Set up an approved code via the normal flow, but do the exchange manually.
@@ -622,7 +791,7 @@ test("token endpoint rejections: wrong secret, wrong verifier, code reuse, refre
     assert.equal(replay.status, 400);
     assert.equal(((await replay.json()) as { error?: string }).error, "invalid_grant");
 
-    // Refresh grant is not supported.
+    // Unknown refresh tokens are invalid grants.
     const refresh = await exchange({
       grant_type: "refresh_token",
       refresh_token: "whatever",
@@ -630,7 +799,7 @@ test("token endpoint rejections: wrong secret, wrong verifier, code reuse, refre
       client_secret: CLIENT_SECRET,
     });
     assert.equal(refresh.status, 400);
-    assert.equal(((await refresh.json()) as { error?: string }).error, "unsupported_grant_type");
+    assert.equal(OAuthErrorResponseSchema.parse(await refresh.json()).error, "invalid_grant");
   } finally {
     await h.cleanup();
   }
@@ -958,7 +1127,7 @@ test("OAuthState.reviveCode: a persist failure can un-burn the code so the excha
   );
 });
 
-test("token exchange: persist failure returns 500 and preserves the code; retry after recovery succeeds once", async () => {
+test("token exchange: store failures return retryable 503 and preserve the code for one successful exchange", async () => {
   // tokensPath lives in a read-only directory, so token-store LOAD (file
   // absent → empty) works but the WRITE fails with EACCES — forcing the
   // real catch in exchangeAuthorizationCode without breaking reads.
@@ -1026,19 +1195,24 @@ test("token exchange: persist failure returns 500 and preserves the code; retry 
         }),
       });
 
-    // Persist fails → 500 server_error, no token minted.
-    const failed = await exchange();
-    assert.equal(failed.status, 500);
-    assert.equal(((await failed.json()) as { error?: string }).error, "server_error");
-    assert.deepEqual([...getAllValidTokenEntriesCached(tokensPath)], [], "no token may be persisted on failure");
-
-    // Recover: restore write permission so the token store can persist.
+    const expectRetryable = async () => {
+      const failed = await exchange();
+      assert.equal(failed.status, 503);
+      assert.ok(failed.headers.get("retry-after"));
+      assert.equal(OAuthErrorResponseSchema.parse(await failed.json()).error, "temporarily_unavailable");
+    };
+    await expectRetryable();
     await chmod(roDir, 0o755);
+    // A warm cache passes the availability probe, but commit must still read the damaged store.
+    assert.deepEqual([...getAllValidTokenEntriesCached(tokensPath)], [], "no token may be persisted on failure");
+    await writeFile(tokensPath, "{");
+    await expectRetryable();
+    await rm(tokensPath);
     const ok = await exchange();
     assert.equal(ok.status, 200, `retry must succeed after recovery: ${await ok.clone().text()}`);
     assert.match(((await ok.json()) as { access_token: string }).access_token, /^remnic_cg_/);
 
-    // Single-use preserved: a third attempt with the now-spent code fails.
+    // Single-use preserved: replaying the now-spent code fails.
     const replay = await exchange();
     assert.equal(replay.status, 400);
     assert.equal(((await replay.json()) as { error?: string }).error, "invalid_grant");
