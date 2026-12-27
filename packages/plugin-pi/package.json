@@ -1,6 +1,6 @@
 {
   "name": "@remnic/plugin-pi",
-  "version": "10.0.274",
+  "version": "10.0.275",
   "description": "Remnic memory extension for Pi Coding Agent",
   "type": "module",
   "main": "dist/index.js",
