@@ -77,7 +77,6 @@ interface SeededRepo extends RepoPlan {
 
 interface CliOptions {
   url?: string;
-  token?: string;
   repos: number;
   latencyBudgetMs: number;
   query: string;
@@ -100,7 +99,8 @@ function parsePositiveInteger(flag: string, value: string | undefined): number {
   return parsed;
 }
 
-export function parseArgs(argv: readonly string[]): CliOptions {
+export function parseArgs(argv: readonly string[]) {
+  let token: string | undefined;
   const options: CliOptions = {
     repos: MIN_SEED_REPOS,
     latencyBudgetMs: LATENCY_BUDGET_MS,
@@ -128,7 +128,10 @@ export function parseArgs(argv: readonly string[]): CliOptions {
         break;
       }
       case "--token":
-        options.token = requireValue(flag, value);
+        token = requireValue(flag, value);
+        if (!/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
+          throw new Error("--token needs a valid bearer token");
+        }
         index += 1;
         break;
       case "--repos":
@@ -162,16 +165,16 @@ export function parseArgs(argv: readonly string[]): CliOptions {
   if (options.repos < MIN_SEED_REPOS) {
     throw new Error(`--repos must be at least ${MIN_SEED_REPOS}`);
   }
-  if (options.url !== undefined && options.token === undefined) {
+  if (options.url !== undefined && token === undefined) {
     throw new Error("--token is required with --url");
   }
   if (options.url !== undefined && options.homeNamespace === undefined) {
     throw new Error("--home-namespace is required with --url so the adjacency check has a home project");
   }
-  if (options.url === undefined && options.token !== undefined) {
+  if (options.url === undefined && token !== undefined) {
     throw new Error("--token is only valid with --url");
   }
-  return options;
+  return { options, token };
 }
 
 // ---------------------------------------------------------------------------
@@ -612,7 +615,7 @@ export function renderReport(report: WatercoolerStagingReport): string[] {
 export async function runWatercoolerStagingVerification(
   argv: readonly string[] = []
 ): Promise<WatercoolerStagingReport> {
-  const options = parseArgs(argv);
+  const { options, token: cliToken } = parseArgs(argv);
   const log = new CheckLog();
   const external = options.url !== undefined;
   let stagingRoot: string | null = null;
@@ -625,7 +628,7 @@ export async function runWatercoolerStagingVerification(
 
     if (external) {
       baseUrl = options.url!;
-      token = options.token!;
+      token = cliToken!;
       log.record("external-staging-target", true, `verifying deployed staging at ${baseUrl}; seeding skipped`);
     } else {
       stagingRoot = await mkdtemp(path.join(tmpdir(), "remnic-watercooler-staging-"));
@@ -663,7 +666,7 @@ export async function runWatercoolerStagingVerification(
             stored.status !== "stored"
           ) {
             seedWritesOk = false;
-            console.log(`      seed ${repo.slug}: HTTP ${write.status} ${redactHome(write.raw.slice(0, 200))}`);
+            console.log(`      seed ${repo.slug}: HTTP ${write.status}, write not stored`);
           } else {
             repo.memoryIds.push(stored.memoryId);
             repo.namespace ??= stored.namespace;

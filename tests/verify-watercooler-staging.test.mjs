@@ -124,15 +124,27 @@ test("the stage seeds at least three repos with a fuzzy query quoted nowhere ver
 });
 
 test("parseArgs validates the staging target and seed-set shape", () => {
-  assert.deepEqual(parseArgs([]).repos, 3);
-  assert.equal(parseArgs(["--repos", "4"]).repos, 4);
+  assert.equal(parseArgs([]).options.repos, 3);
+  assert.equal(parseArgs(["--repos", "4"]).options.repos, 4);
   assert.throws(() => parseArgs(["--repos", "2"]), /at least 3/);
   assert.throws(() => parseArgs(["--url", "http://127.0.0.1:1"]), /--token is required/);
   assert.throws(() => parseArgs(["--url", "http://127.0.0.1:1", "--token", "t"]), /--home-namespace is required/);
   assert.throws(() => parseArgs(["--token", "t"]), /only valid with --url/);
   assert.throws(() => parseArgs(["--format"]), /unknown flag/);
   assert.throws(() => parseArgs(["--url", "file:///tmp/staging"]), /HTTP\(S\) base URL/);
-  const external = parseArgs(["--url", "http://127.0.0.1:1/", "--token", "t", "--home-namespace", "project-x"]);
+  assert.throws(
+    () =>
+      parseArgs(["--url", "http://127.0.0.1:1", "--token", "fixture-token\ninvalid", "--home-namespace", "project-x"]),
+    /^Error: --token needs a valid bearer token$/
+  );
+  const { options: external } = parseArgs([
+    "--url",
+    "http://127.0.0.1:1/",
+    "--token",
+    "t",
+    "--home-namespace",
+    "project-x",
+  ]);
   assert.equal(external.url, "http://127.0.0.1:1");
   assert.equal(external.homeNamespace, "project-x");
 });
