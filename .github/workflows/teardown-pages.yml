@@ -1,6 +1,7 @@
 name: Teardown site
 
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - 'teardowns/**'
@@ -33,12 +34,12 @@ jobs:
       - run: python -m pip install mkdocs==1.6.1
       - run: mkdocs build --strict --site-dir "$RUNNER_TEMP/pages/teardowns"
       - uses: actions/upload-pages-artifact@v4
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         with:
           path: ${{ runner.temp }}/pages
 
   deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     permissions:
