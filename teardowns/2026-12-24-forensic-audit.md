@@ -79,7 +79,9 @@ partitions by category, drops memories under six tokens and checks entity
 compatibility), so the candidate enumeration visits each pair and skips it as an exact
 copy — an isolated loop model counts ~2.0M pairs at 2,000 memories and ~50.0M at
 10,000. Those are model counts, not timings of repository code; no timing receipt is
-claimed for that shape.
+claimed for that shape. The repro script does count that enumeration on repository
+code (2026-12-27): the index lists 1,999,000 and 49,995,000 candidates there, every one
+skipped as an exact copy.
 
 ### Other receipts worth keeping
 
@@ -149,6 +151,16 @@ because a teardown without its negatives oversells the method.
    quadratic passes, so re-running the original measurement on current `main` cannot
    reproduce 184.5 s — it measures sub-second cells. The repro script therefore re-times
    the *post-fix* pass and checks the growth shape instead of chasing the dead numbers.
+   *Addendum, 2026-12-27 (the fixed-budget count):* the repro script's first generator
+   was itself quadratic-shaped after the fix. It drew bodies from a fixed 9,000-word
+   vocabulary, so look-alikes grew denser with the store, and it chained its near-copies
+   (every 12th memory copied memory i−12, which is itself every 12th), so all multiples
+   of 12 formed one growing clique. On that corpus the post-fix index still enumerated
+   24,865 → 170,647 → 718,070 pairs at 2,000 / 5,000 / 10,000 (28.88x; 1.4% of the
+   universe at 10,000), and the first script's wall-clock gate passed it at 10.75x. A
+   work count does not. The script now counts work instead of time, gates on a
+   density-constant corpus with unchained copies (13,052 → 32,527 → 65,730, 5.04x), and
+   reports the first generator's corpus as this negative.
 2. **Single-run methodology.** Every cell was one run on a busy 6-core host: no repeats,
    no variance, no CI-stable baseline. #4044 itself says to "read the ratio and not the
    absolute times". The absolute values are receipts of *shape* (quadratic vs flat), not
@@ -174,7 +186,8 @@ because a teardown without its negatives oversells the method.
 8. **The audit did not finish its own backlog.** 13 of 29 issues were still open at
    refactor time (2026-12-25), including the data-loss-shaped encrypted-backup
    corruption (#4069). A one-day audit clears its findings slowly; the ledger, not the
-   teardown, is the memory.
+   teardown, is the memory. The repro script re-derives this split from the ledger table
+   above and reports any live drift since as a receipt (#4069 closed the same night).
 
 ## Reproduce
 
@@ -183,17 +196,31 @@ because a teardown without its negatives oversells the method.
 ```
 
 The script reproduces the audit steps against the current tree and prints one
-`[receipt]` line per step:
+`[receipt]` line per step. It runs repository code without an install: through `tsx`
+when the repo has one (`node_modules/.bin/tsx`, or `REMNIC_TSX_BIN`), otherwise through
+Node's built-in TypeScript support (Node >= 22.15, probed first). With neither, the
+measurement skips loudly.
 
-1. Environment receipt (date, HEAD, node version).
-2. Recount the audit ledger through `gh` (29 issues created 2026-12-24; open/closed
-   split). Skips loudly when `gh` is unavailable or unauthenticated.
+1. Environment receipt (date, HEAD, node version, runner).
+2. Recount the audit ledger twice. Live, through `gh` (issues created 2026-12-24;
+   open/closed split). Snapshot, from the ledger table above (29 issues, 13 open /
+   16 closed, audit range #4039..#4108 — the state at refactor time). A state that
+   moved since the snapshot is a drift receipt, never a failure. Skips loudly when
+   `gh` is unavailable or unauthenticated (`REMNIC_SKIP_LEDGER=1` forces the skip).
 3. Verify the fix markers still exist in source: the once-per-tokenization candidate
    index in `maintenance/semantic-duplicate-candidates.ts` and the once-per-memory tag
    sets in `contradiction/contradiction-scan.ts`.
-4. Re-time the post-fix governance near-duplicate pass at the audit's scales
-   (2,000 / 5,000 / 10,000 synthetic memories) and check the growth shape. Needs `tsx`
-   (`node_modules/.bin/tsx`, or set `REMNIC_TSX_BIN`); skips loudly otherwise.
+4. Run the fixed-budget ablation (`scripts/repro-teardown-1-dec24-audit.measure.mts`):
+   seeded synthetic corpora at the audit's scales (2,000 / 5,000 / 10,000), counting
+   work instead of timing it — the every-pair count of the #4042 shape (n(n−1)/2, the
+   model figure above) against the pairs the #4044 candidate index actually enumerates,
+   for the governance near-duplicate pass and the contradiction tag pass, with
+   every-pair references checking output identity. Three shapes: a density-constant
+   corpus (gated on near-linear growth), the first generator's corpus (reported, see
+   negative #1), and the look-alike worst case. Wall-clock is printed as context only.
+5. Re-derive each of the eight `honest_negative_results` below as a receipt, from the
+   snapshot table and the live ledger, and fail if the draft stops citing a figure the
+   receipts restate.
 
 Honesty note: the script reproduces the audit's *method*, not its numbers. The audit's
 exact corpus generator is not preserved, so the script plants deterministic near-copies
@@ -204,5 +231,5 @@ Steps that need network auth or an installed toolchain skip with a receipt inste
 failing, so the script is safe to run cold. Exit status reflects verification failures
 only.
 
-Sample output from the refactor run (2026-12-25) is committed in
+Sample output from the finalized script (2026-12-27) is committed in
 `teardowns/2026-12-24-forensic-audit.receipts.log` alongside this document.

@@ -1,6 +1,6 @@
 {
   "name": "@remnic/bench",
-  "version": "10.0.279",
+  "version": "10.0.281",
   "description": "Retrieval latency ladder benchmarks + CI regression gates for @remnic/core",
   "type": "module",
   "main": "./dist/index.js",

@@ -1,12 +1,44 @@
-[receipt] teardown #1 repro start — 2026-12-25T14:41:43Z
-[receipt] git HEAD: 8436c1207
+[receipt] teardown #1 repro start — 2026-12-27T13:37:06Z
+[receipt] git HEAD: 106044733
 [receipt] node: v24.24.0
-[receipt] ledger: 29 issues filed 2026-12-24: 13 open, 16 closed (audit range #4039..#4108: 29)
 [receipt] ledger source: gh issue list -R joshuaswarren/remnic --search 'created:2026-12-24 in:body'
 [receipt] fix markers present: once-per-memory tokenization + tag sets, candidate index in both passes
-[receipt] measurement: SCALE 2000 ms=123.8 pairs=166
-[receipt] measurement: SCALE 5000 ms=467.5 pairs=416
-[receipt] measurement: SCALE 10000 ms=1330.9 pairs=833
-[receipt] measurement: RATIO 10000/2000 = 10.75x
-[receipt] measurement: SHAPE OK
-[receipt] teardown #1 repro complete — receipts above; numbers are shape receipts, not magnitude (see honest_negative_results)
+[receipt] runner: native Node TypeScript, no install (>= 22.15)
+[receipt] ablation table (fixed budget: seeded synthetic corpora at the audit's scales; work counts, not wall-clock). Columns: every-pair pairs = n(n-1)/2, the #4042 shape (model count); indexed = pairs the #4044 candidate index enumerates on the same corpus; output = shipped pass against the every-pair reference
+[receipt] ablation | governance near-duplicates | sparse | n=2,000 | every-pair pairs 1,999,000 (model) | indexed 13,052 (category-partitioned) / 50,025 (unpartitioned) | reduction 153x | pairs 166, every-pair reference identical
+[receipt] timing (informational, one run per cell) | governance near-duplicates | sparse | n=2,000 | 150.6 ms | pairs=166
+[receipt] ablation | governance near-duplicates | sparse | n=5,000 | every-pair pairs 12,497,500 (model) | indexed 32,527 (category-partitioned) / 125,099 (unpartitioned) | reduction 384x | pairs 416, every-pair reference checked at 2,000 only
+[receipt] timing (informational, one run per cell) | governance near-duplicates | sparse | n=5,000 | 425.7 ms | pairs=416
+[receipt] ablation | governance near-duplicates | sparse | n=10,000 | every-pair pairs 49,995,000 (model) | indexed 65,730 (category-partitioned) / 252,254 (unpartitioned) | reduction 761x | pairs 833, every-pair reference checked at 2,000 only
+[receipt] timing (informational, one run per cell) | governance near-duplicates | sparse | n=10,000 | 805.0 ms | pairs=833
+[receipt] ablation shape | governance, sparse: indexed growth 10000/2000 = 5.04x against every-pair 25.01x (gate < 15x) — post-fix shape OK
+[receipt] ablation | governance near-duplicates | dense (first generator: fixed vocabulary, chained copies) | n=2,000 | every-pair pairs 1,999,000 (model) | indexed 24,865 (category-partitioned) / 56,501 (unpartitioned) | reduction 80x | pairs 166, every-pair reference identical
+[receipt] timing (informational, one run per cell) | governance near-duplicates | dense (first generator: fixed vocabulary, chained copies) | n=2,000 | 122.2 ms | pairs=166
+[receipt] ablation | governance near-duplicates | dense (first generator: fixed vocabulary, chained copies) | n=5,000 | every-pair pairs 12,497,500 (model) | indexed 170,647 (category-partitioned) / 414,344 (unpartitioned) | reduction 73x | pairs 416, every-pair reference checked at 2,000 only
+[receipt] timing (informational, one run per cell) | governance near-duplicates | dense (first generator: fixed vocabulary, chained copies) | n=5,000 | 550.0 ms | pairs=416
+[receipt] ablation | governance near-duplicates | dense (first generator: fixed vocabulary, chained copies) | n=10,000 | every-pair pairs 49,995,000 (model) | indexed 718,070 (category-partitioned) / 1,790,860 (unpartitioned) | reduction 70x | pairs 833, every-pair reference checked at 2,000 only
+[receipt] timing (informational, one run per cell) | governance near-duplicates | dense (first generator: fixed vocabulary, chained copies) | n=10,000 | 1712.9 ms | pairs=833
+[receipt] ablation shape | governance, dense (first generator: fixed vocabulary, chained copies): indexed growth 10000/2000 = 28.88x — quadratic-shaped: a fixed vocabulary makes look-alikes denser as the store grows and the chained copies form one growing clique; reported, not gated (honest_negative_results #1)
+[receipt] ablation | governance near-duplicates | look-alike worst case | n=2,000 | every-pair pairs 1,999,000 (model) | indexed 1,999,000 | reduction 1.00x | pairs 0 (checked at 2,000), exact copies left to the exact-duplicate rule
+[receipt] ablation | governance near-duplicates | look-alike worst case | n=10,000 | every-pair pairs 49,995,000 (model) | indexed 49,995,000 | reduction 1.00x | pairs 0 (checked at 2,000), exact copies left to the exact-duplicate rule
+[receipt] worst-case model counts match honest_negative_results #1: 1,999,000 (~2.0M) at 2,000 and 49,995,000 (~50.0M) at 10,000, every one enumerated by the index and skipped as an exact copy
+[receipt] ablation | contradiction scan, sparse tags | audit-shaped | n=2,000 | every-pair pairs 1,999,000 (model) | indexed 1,163 | reduction 1719x | queued 1195 (entity strategy + tag pass), every-pair reference identical
+[receipt] timing (informational, one run per cell) | contradiction scan, sparse tags | n=2,000 | 13.4 ms | queued=1195
+[receipt] ablation | contradiction scan, sparse tags | audit-shaped | n=5,000 | every-pair pairs 12,497,500 (model) | indexed 3,017 | reduction 4142x | queued 3218 (entity strategy + tag pass), every-pair reference identical
+[receipt] timing (informational, one run per cell) | contradiction scan, sparse tags | n=5,000 | 20.9 ms | queued=3218
+[receipt] ablation | contradiction scan, sparse tags | audit-shaped | n=10,000 | every-pair pairs 49,995,000 (model) | indexed 6,218 | reduction 8040x | queued 6959 (entity strategy + tag pass), every-pair reference identical
+[receipt] timing (informational, one run per cell) | contradiction scan, sparse tags | n=10,000 | 57.6 ms | queued=6959
+[receipt] ablation shape | contradiction scan, sparse tags: indexed growth 10000/2000 = 5.35x against every-pair 25.01x (gate < 15x) — post-fix shape OK
+[receipt] ledger (snapshot, refactor time 2026-12-25): 29 issues, 13 open / 16 closed (audit range #4039..#4108) — from 2026-12-24-forensic-audit.md
+[receipt] honest_negative_results: 8 items parsed; each re-derived below with snapshot and live states
+[receipt] ledger (live): 29 issues filed 2026-12-24 — 12 open / 17 closed (audit range #4039..#4108), via gh issue list
+[receipt] ledger drift since snapshot (a receipt, not a failure — the ledger, not the teardown, is the memory): #4069 open -> closed (2026-12-25T23:07:06Z)
+[receipt] negative #1: the pre-fix headline (184.5 s at 10,000) is not reproducible by design — #4044 removed the quadratic scans. 10,000 cell, fixed budget: the index enumerates 65,730 of 49,995,000 pairs on the density-constant corpus (shipped pass 805 ms here, informational) and 718,070 on the first generator's corpus (fixed vocabulary, chained copies), which stays quadratic-shaped (28.88x; 24,865 → 170,647 → 718,070). Scoped on purpose: the look-alike worst case still enumerates every pair (49,995,000 at 10,000) and returns none
+[receipt] negative #2: single-run methodology — one run per cell, no repeats, no variance; read the ratio, not the absolute times: indexed 10000/2000 = 5.04x (governance) and 5.35x (tag pass) on density-constant corpora against every-pair 25.01x
+[receipt] negative #3: synthetic corpora only — generated with a seeded LCG (seed 20261224); their category and tag distributions match no real memory directory, and no transfer to production stores is claimed
+[receipt] negative #4: two of the day's 29 findings were not remnic defects — #4085 (cross-spawn CVE in the lockfile) snapshot closed (closed live; body cites "Dependabot critical alert"); #4103 (transformers 5.25 dropped warmup_ratio) snapshot closed (closed live; body cites "install-and-run review on #3901")
+[receipt] negative #5: two flaky tests observed once each, not reproduced on demand — #4071 snapshot open (open live), #4090 snapshot open (open live); this script does not attempt a reproduction
+[receipt] negative #6: the fix did not clear the ledger — #4043 (per-run costs left) snapshot open (open live); #4054 snapshot closed (closed live), the four further quadratic-shaped costs found after #4044
+[receipt] negative #7: not everything filed was measured — #4084 snapshot closed (closed live), #4093 snapshot closed (closed live); receipts of mechanism, not of production magnitude
+[receipt] negative #8: the audit did not finish its backlog — 13 of 29 issues open in the snapshot (refactor time 2026-12-25), including the data-loss-shaped encrypted-backup corruption #4069 (snapshot open, closed live)
+[receipt] teardown #1 repro complete — receipts above; work counts are fixed-budget receipts, wall-clock is context only (see honest_negative_results)
