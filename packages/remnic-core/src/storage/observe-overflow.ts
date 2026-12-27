@@ -97,13 +97,63 @@ export async function observeBatchPending(dir: string, key: string): Promise<boo
   });
 }
 
-const receiptSchema = z.object({ batch: z.uuid(), turns: z.number().int().positive() });
+const receiptSchema = z.object({
+  batch: z.uuid(),
+  turns: z.number().int().positive(),
+  receipt: z.string().regex(/^s-[a-f0-9]{64}\.json\.spill$/).optional(),
+});
+
+async function readRecord(file: string) {
+  try {
+    const raw = await readFile(file, "utf8");
+    return raw ? receiptSchema.parse(JSON.parse(raw)) : undefined;
+  } catch (error) {
+    if (isErrnoCode(error, "ENOENT")) return undefined;
+    throw error;
+  }
+}
+
+async function forgetReceipt(file: string, batch: string): Promise<void> {
+  if ((await readRecord(file))?.batch === batch) await rm(file, { force: true });
+}
+
+/** Only the publisher moves a manifest to .aborted after it stops writing.
+ * Remove the contiguous prefix backwards so a crash always leaves a discoverable prefix. */
+async function finishRollback(dir: string, batch: string): Promise<void> {
+  const aborted = path.join(dir, `${batch}.aborted`);
+  const record = await readRecord(aborted);
+  if (record?.batch !== batch) return;
+  const body = (i: number) => path.join(dir, bufferSessionFileName(`observe-overflow:${batch}:${i}`));
+  let last = 0;
+  while (last + 1 < record.turns && await modifiedAt(body(last + 1)) !== undefined) last++;
+  for (let i = last; i >= 0; i--) {
+    await rm(`${body(i)}.count`, { force: true });
+    await rm(body(i), { force: true });
+  }
+  if (record.receipt) await forgetReceipt(path.join(dir, record.receipt), batch);
+  await rm(aborted, { force: true });
+}
+
+export async function resumeObserveRollbacks(dir: string, names: readonly string[]): Promise<void> {
+  for (const name of names) {
+    if (!name.endsWith(".aborted")) continue;
+    const batch = name.slice(0, -".aborted".length);
+    if (!z.uuid().safeParse(batch).success) continue;
+    try {
+      await withHeldFileLock(path.join(dir, `${batch}.pending`), PUBLICATION_LOCK, async (held) => {
+        if (held) await finishRollback(dir, batch);
+      });
+    } catch (error) {
+      log.warn(`observe overflow: batch ${batch} remains fenced after rollback failed: ${String(error)}`);
+    }
+  }
+}
 
 /** A scoped key must survive both claim retirement and a failed or deferred ring save.
  * The link points to the batch marker before any claim is written. Only a published
  * batch counts. No client key, session name or turn content goes in this file. */
 export class SpillReceipt {
-  private readonly file: string;
+  readonly file: string;
   private batch?: string;
 
   constructor(private readonly dir: string, key: string) {
@@ -115,17 +165,8 @@ export class SpillReceipt {
     this.batch = batch;
   }
 
-  private async read() {
-    try {
-      return receiptSchema.parse(JSON.parse(await readFile(this.file, "utf8")));
-    } catch (error) {
-      if (isErrnoCode(error, "ENOENT")) return undefined;
-      throw error;
-    }
-  }
-
   async recover(): Promise<number | undefined> {
-    const record = await this.read();
+    const record = await readRecord(this.file);
     if (!record) return undefined;
     const { batch, turns } = record;
     this.batch = batch;
@@ -133,17 +174,21 @@ export class SpillReceipt {
     // Rollback can remove both fences after the first read. Recheck ownership under the publisher lock.
     const marker = path.join(this.dir, `${batch}.pending`);
     const acquired = await withHeldFileLock(marker, PUBLICATION_LOCK, async (held) => {
-      if (!held || (await this.read())?.batch !== batch) return false;
+      if (!held || (await readRecord(this.file))?.batch !== batch) return false;
       const staging = path.join(this.dir, `${batch}.staging`);
       const aborted = path.join(this.dir, `${batch}.aborted`);
-      if (await modifiedAt(staging) !== undefined) {
-        if (await modifiedAt(path.join(this.dir, bufferSessionFileName(key))) !== undefined) {
-          await unlink(staging);
-          return true;
-        }
-        await rename(staging, aborted);
+      if (await modifiedAt(aborted) !== undefined) {
+        await finishRollback(this.dir, batch);
+        await this.forget();
+        return undefined;
       }
-      if (await modifiedAt(aborted) === undefined) return true;
+      if (await modifiedAt(staging) === undefined) return true;
+      if (await modifiedAt(path.join(this.dir, bufferSessionFileName(key))) !== undefined) {
+        await unlink(staging);
+        return true;
+      }
+      // A stalled publisher might resume. Only it may replace this fence with a cleanup manifest.
+      await writeFile(aborted, "", { flag: "wx" });
       await this.forget();
       return undefined;
     });
@@ -152,7 +197,7 @@ export class SpillReceipt {
   }
 
   async forget(): Promise<void> {
-    if (this.batch && (await this.read())?.batch === this.batch) await rm(this.file, { force: true });
+    if (this.batch) await forgetReceipt(this.file, this.batch);
   }
 }
 
@@ -169,7 +214,8 @@ async function publishBatch(
   const aborted = path.join(dir, `${batch}.aborted`);
   await withHeldFileLock(marker, PUBLICATION_LOCK, async (acquired, lock) => {
     if (!acquired) throw new Error("cannot stage observe overflow batch");
-    await writeFile(staging, receipt ? JSON.stringify({ batch, turns: additions.length }) : "", { flag: "wx" });
+    const record = { batch, turns: additions.length, receipt: receipt && path.basename(receipt.file) };
+    await writeFile(staging, JSON.stringify(record), { flag: "wx" });
     let count = 0;
     try {
       await receipt?.reserve(staging, batch);
@@ -192,13 +238,7 @@ async function publishBatch(
         throw failure;
       }
       try {
-        await receipt?.forget();
-        for (let i = 0; i <= count; i++) {
-          const body = path.join(dir, bufferSessionFileName(`observe-overflow:${batch}:${i}`));
-          await rm(body, { force: true });
-          await rm(`${body}.count`, { force: true });
-        }
-        await unlink(aborted);
+        await finishRollback(dir, batch);
       } catch (cleanupError) {
         log.warn(`observe overflow: batch ${batch} remains fenced after rollback failed: ${String(cleanupError)}`);
       }

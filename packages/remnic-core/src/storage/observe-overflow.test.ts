@@ -177,10 +177,15 @@ test("overflow: neither lock loss nor failed cleanup publishes a rejected prefix
     },
   });
   const batch = [item, item, item].map((turn) => ({ bufferKey: session, turn }));
-  await assert.rejects(writer.spillObserve(batch, 1), /last segment failed/);
+  const key = "rejected-prefix";
+  await assert.rejects(writer.spillObserve(batch, 1, writer.spillReceipt(key)), /last segment failed/);
   assert.deepEqual((await reader.listPage(undefined, 8)).entries, []);
-  await reader.spillObserve(batch, 1);
+  assert.ok((await readdir(drain)).some((name) => name.endsWith(".spill")));
+  await rm(`${first}.count`, { recursive: true });
   const restarted = new BufferDrainClaims(dir, io);
+  assert.deepEqual(await restarted.list(), []);
+  assert.deepEqual((await readdir(drain)).filter((name) => /\.(aborted|spill|json|count)$/.test(name)), []);
+  await restarted.spillObserve(batch, 1, restarted.spillReceipt(key));
   assert.deepEqual((await restarted.list()).map((claim) => claim.turnCount), [1, 1, 1]);
 });
 
@@ -322,6 +327,18 @@ test("overflow: an extend whose tail lock was reclaimed lands in a fresh segment
   // The reclaimed tail keeps its one occurrence; the batch never touches it
   // and instead persists as its own segment.
   assert.deepEqual((await claims.list()).map((c) => c.turnCount), [1, 1]);
+});
+
+test("overflow: a competing publisher cannot forget the first publisher's receipt", async (t) => {
+  const dir = await mkTempMemoryDir("spill-contender");
+  t.after(() => cleanupDir(dir));
+  const claims = new StorageManager(dir).bufferDrainClaims();
+  const key = "shared";
+  const batch = [{ bufferKey: session, turn: item }];
+  await claims.spillObserve(batch, 1, claims.spillReceipt(key));
+  await assert.rejects(claims.spillObserve(batch, 1, claims.spillReceipt(key)), { code: "EEXIST" });
+  assert.equal(await claims.spillReceipt(key).recover(), 1);
+  assert.equal((await claims.list()).length, 1);
 });
 
 test("overflow: a retry cannot acknowledge an unfinished or rolled back keyed batch", async (t) => {

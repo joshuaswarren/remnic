@@ -48,7 +48,7 @@ import path from "node:path";
 
 import { bufferSessionFileName, type BufferFileIo } from "./buffer-session-files.js";
 import { HandInMemo } from "./buffer-drain-handin-memo.js";
-import { cancelObserveExtension, ObserveOverflow, observeBatchPending, replaceObserveTail, SpillReceipt } from "./observe-overflow.js";
+import { cancelObserveExtension, ObserveOverflow, observeBatchPending, replaceObserveTail, resumeObserveRollbacks, SpillReceipt } from "./observe-overflow.js";
 import { INBOX_LISTING_PARSE_LIMIT, INBOX_SUFFIX, INBOX_UNREADABLE_BYTES, readInboxRecords, type InboxRecord } from "./buffer-drain-inbox.js";
 import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, foldRecords, remainderOutsideInbox, serializeClaimBody, sweepDrainedRecords } from "./buffer-drain-body.js";
 import { readDrainClaimTotals, type DrainClaimTotals } from "./drain-claim-totals.js";
@@ -1056,7 +1056,9 @@ export class BufferDrainClaims {
   /** Claim body file names in the drain directory (no leases, inboxes, summaries or locks). */
   private async claimNames(): Promise<string[] | null> {
     try {
-      return (await readdir(this.dir)).filter((name) => name.endsWith(".json") && !name.endsWith(".lease.json")).sort();
+      const names = await readdir(this.dir);
+      await resumeObserveRollbacks(this.dir, names);
+      return names.filter((name) => name.endsWith(".json") && !name.endsWith(".lease.json")).sort();
     } catch (err) {
       // SAFETY: readdir rejects with NodeJS system errors; only the ENOENT
       // (no claims directory yet) case maps to an empty listing.
