@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { log } from "./logger.js";
 import { throwIfAborted } from "./abort-error.js";
 import { scanSignals } from "./signal.js";
@@ -687,6 +688,9 @@ export class SmartBuffer {
   private async recordTurnUnlocked(bufferKey: string, turn: BufferTurn): Promise<AddTurnMutationResult> {
     await this.loadUnlocked();
     const entry = this.entryFor(bufferKey);
+    const generation = entry.turns[0]?.claimGeneration ??
+      (entry.turns.length === 0 && this.isSessionClaimed(bufferKey) ? randomUUID() : undefined);
+    if (generation !== undefined) turn = { ...turn, claimGeneration: generation };
     const signal = scanSignals(turn.content, this.config.highSignalPatterns);
     // #3444: observe BEFORE the push so a lazily rebuilt digest memo cannot
     // see the current turn (it must only flag turns already in the entry).

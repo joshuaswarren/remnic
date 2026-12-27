@@ -53,6 +53,8 @@ export interface BufferTurn extends SourceConnectorProvenance, BufferTurnOwner, 
    * cap-pressure eviction.
    */
   acceptedCapture?: boolean;
+  /** A new live window after handover must not match an older claim's identical occurrences. */
+  claimGeneration?: string;
   /**
    * COS-825 replay marker: a recovered skipped turn being re-ingested. Like
    * acceptedCapture it routes the queue through the current-policy

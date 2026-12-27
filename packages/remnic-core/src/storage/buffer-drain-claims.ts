@@ -438,9 +438,15 @@ export class BufferDrainClaims {
    * mere file existence. Ignore inbox-only matches and skip large bodies on
    * the admission path: false negatives just leave backpressure in place. */
   async coversLiveEntry(key: string, entry: BufferEntryState): Promise<boolean> {
-    const size = await this.bytesOf(this.fileFor(key));
-    if (size <= 0 || size > 1024 * 1024) return false;
-    const claim = await this.readClaimBody(key);
+    const claim = await withHeldFileLock(
+      this.lockFileFor(key),
+      { staleMs: CLAIM_LOCK_STALE_MS, maxWaitMs: 50 },
+      async (acquired) => {
+        if (!acquired) return null;
+        const size = await this.bytesOf(this.fileFor(key));
+        return size > 0 && size <= 1024 * 1024 ? this.readClaimBody(key) : null;
+      },
+    );
     if (claim?.key !== key) return false;
     const covered = (live: BufferTurn[], pending: BufferTurn[], drained: DrainTombstone[]) => {
       if (live.length === 0) return true;

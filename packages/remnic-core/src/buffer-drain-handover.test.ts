@@ -160,6 +160,47 @@ for (const phase of ["pending", "partial", "acked"] as const) {
   });
 }
 
+test("admission leaves a mirror in place while the worker owns the mutation lock", async (t) => {
+  const h = makeHarness();
+  t.after(h.cleanup);
+  const original = turn("busy");
+  await h.buffer.addTurn("sess-1", original);
+  assert.equal(await h.claims.claimFromSessionFile("sess-1", h.lease), "claimed");
+  const lock = path.join(h.stateDir, "buffer", "drain", `${bufferSessionFileName("sess-1")}.lock`);
+  writeFileSync(lock, "active worker\n");
+  assert.equal(await h.claims.coversLiveEntry("sess-1", entry([original])), false);
+});
+
+for (const wal of [false, true]) {
+  for (const acked of [false, true]) {
+    test(`identical new captures survive mirror reclamation (wal=${wal}, acked=${acked})`, async (t) => {
+      const h = makeHarness(wal);
+      t.after(h.cleanup);
+      const server = new SmartBuffer({ ...makeConfig(), bufferMaxSessions: 2, bufferSaveDebounceMs: 60_000 }, h.storage);
+      const original = { ...turn("same occurrence text"), acceptedCapture: true };
+      const batch = [{ bufferKey: "sess-1", turns: [original] }];
+      assert.ok(await server.addTurnsBoundedForObserveReplay(batch, "first"));
+      await server.flushPendingSave({ throwOnFailure: true });
+      assert.equal(await h.claims.claimFromSessionFile("sess-1", h.lease), "claimed");
+      if (acked) {
+        await h.claims.writeEntry("sess-1", h.lease.ownerId, entry([]), entry([original]));
+        assert.equal(await h.claims.ack("sess-1", h.lease.ownerId), "acked");
+      }
+      assert.ok(await server.addTurnBounded("other", turn("other", "other")));
+      await server.flushPendingSave({ throwOnFailure: true });
+      assert.equal(await h.claims.claimFromSessionFile("other", h.lease), "claimed");
+      const repeat = [{ bufferKey: "sess-1", turns: [original, original] }];
+      assert.ok(Array.isArray(await server.addTurnsBoundedForObserveReplay(repeat, "second")));
+      await server.flushPendingSave({ throwOnFailure: true });
+      assert.equal(await server.addTurnsBoundedForObserveReplay(repeat, "second"), "duplicate");
+      const pending = acked
+        ? (await h.storage.loadBuffer()).entries?.["sess-1"]
+        : (await h.claims.load("sess-1"))?.entry;
+      assert.deepEqual(pending?.turns.map((t) => t.content), Array(acked ? 2 : 3).fill(original.content));
+    });
+  }
+}
+
 test("WAL handover frees a stale slot without partially admitting a mixed-key batch", async () => {
   const h = makeHarness(true);
   try {

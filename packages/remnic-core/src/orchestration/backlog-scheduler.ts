@@ -144,6 +144,7 @@ export class BacklogScheduler {
   private claimCursor: string | undefined;
   /** Listed claims that did not have their turn yet. */
   private claimPage: string[] = [];
+  private submissionsDuringScan?: Set<string>;
   private cappedLive: string[] = [];
   /** Insertion order survives refreshes. A size pick cannot starve an older live key. */
   private readonly live = new Set<string>();
@@ -287,18 +288,20 @@ export class BacklogScheduler {
    */
   private async discoverCandidates(): Promise<void> {
     if (this.claimPage.length === 0) {
-      const pageLimit = Math.max(this.submissionLimit() * 4, 16);
-      // A busy key can settle while the listing is in progress. Don't put
-      // that stale listing back into the rotation after a successful ack.
-      const running = new Set(this.inFlight.keys());
-      const resumed = this.claimCursor !== undefined;
-      let page = await this.deps.claims.listPage(this.claimCursor, pageLimit);
-      // The end of the directory: start the next round now, not one poll later.
-      if (page.entries.length === 0 && page.nextCursor === undefined && resumed) {
-        page = await this.deps.claims.listPage(undefined, pageLimit);
+      const running = this.submissionsDuringScan = new Set(this.inFlight.keys());
+      try {
+        const pageLimit = Math.max(this.submissionLimit() * 4, 16);
+        let page = await this.deps.claims.listPage(this.claimCursor, pageLimit);
+        if (page.entries.length === 0 && page.nextCursor === undefined && this.claimCursor !== undefined) {
+          page = await this.deps.claims.listPage(undefined, pageLimit);
+        }
+        this.claimCursor = page.nextCursor;
+        this.claimPage = page.entries.map((listed) => listed.key).filter((key) => !running.has(key));
+      } catch (err) {
+        log.warn(`backlog drain: claim discovery failed; retrying next poll: ${String(err)}`);
+      } finally {
+        this.submissionsDuringScan = undefined;
       }
-      this.claimCursor = page.nextCursor;
-      this.claimPage = page.entries.map((listed) => listed.key).filter((key) => !running.has(key));
     }
     await this.refreshLive();
   }
@@ -307,7 +310,8 @@ export class BacklogScheduler {
     const turnCap = this.deps.maxTurnsPerSession?.() ?? Number.POSITIVE_INFINITY;
     const capped: string[] = [];
     const pending = new Map<string, number>();
-    for (const [key, counts] of await this.deps.liveBufferCounts()) {
+    const entries = await this.deps.liveBufferCounts();
+    for (const [key, counts] of entries) {
       const held = counts.turns + counts.retainedTurns;
       if (held <= 0 || this.deps.claims.isClaimed(key)) continue;
       if (held >= turnCap) capped.push(key);
@@ -320,7 +324,7 @@ export class BacklogScheduler {
     // budget left, prefer likely single-window completions on alternate live
     // picks. FIFO on the other picks protects large and mid-sized sessions.
     const limit = this.deps.maxSessions?.() ?? Number.POSITIVE_INFINITY;
-    this.entryPressure = pending.size + capped.length >= limit * 0.8;
+    this.entryPressure = entries.size >= limit * 0.8;
     if (!this.entryPressure) this.fifoNext = false;
     const direction = this.entryPressure ? 1 : -1;
     this.bySize = [...this.live].sort((a, b) => direction * (pending.get(a)! - pending.get(b)!)).reverse();
@@ -411,6 +415,7 @@ export class BacklogScheduler {
     const controller = new AbortController();
     const { promise: settled, resolve: settle } = Promise.withResolvers<void>();
     this.inFlight.set(key, { controller, settled });
+    this.submissionsDuringScan?.add(key);
     try {
       if (!(await this.claimForSubmit(key, needsClaim, this.options.ownerId))) return;
       // Stopped between the claim decision and the task: leave the claim
