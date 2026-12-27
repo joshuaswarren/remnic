@@ -46,6 +46,7 @@ test("verifyDiscoveries verifies the exact namespace and path the pattern report
     await verifyDiscoveries(
       { patterns: [pattern("project-payments", "project-checkout")], projectsSeen: 2 },
       {
+        homeProject: "project-home",
         readMemory: (namespace, path) => {
           paths.push([namespace, path]);
           return storedLesson(namespace, path);
@@ -63,6 +64,7 @@ test("verifyDiscoveries verifies the exact namespace and path the pattern report
 test("verifyDiscoveries trusts nothing the watercooler cannot prove in stored memory", async () => {
   let reads = 0;
   const options = {
+    homeProject: "project-home",
     readMemory: (namespace) => {
       reads += 1;
       // Only project-payments carries the lesson; any other read proves nothing.
@@ -80,7 +82,10 @@ test("verifyDiscoveries trusts nothing the watercooler cannot prove in stored me
   // A member missing from the store is not verified.
   const [missing] = await verifyDiscoveries(
     { patterns: [pattern("project-payments", "project-checkout")] },
-    { readMemory: (namespace) => Promise.resolve(namespace === "project-payments" ? LESSON : null) }
+    {
+      ...options,
+      readMemory: (namespace) => Promise.resolve(namespace === "project-payments" ? LESSON : null),
+    }
   );
   assert.equal(missing.members.find((m) => m.namespace === "project-checkout").verified, false);
   assert.match(missing.members.find((m) => m.namespace === "project-checkout").problems[0], /not verified/);
@@ -89,6 +94,7 @@ test("verifyDiscoveries trusts nothing the watercooler cannot prove in stored me
 test("verifyDiscoveries reports nothing for an unavailable watercooler without reading memory", async () => {
   let reads = 0;
   const options = {
+    homeProject: "project-home",
     readMemory: () => {
       reads += 1;
       return Promise.resolve(LESSON);
@@ -149,9 +155,19 @@ test("parseArgs validates the staging target and seed-set shape", () => {
   assert.equal(external.homeNamespace, "project-x");
 });
 
+test("deployed staging requires HTTPS outside loopback", () => {
+  const args = ["--token", "fixture-token", "--home-namespace", "project-home"];
+  for (const url of ["http://staging.example.invalid", "http://127.staging.example.invalid"]) {
+    assert.throws(() => parseArgs(["--url", url, ...args]), /requires HTTPS outside loopback/);
+  }
+  for (const url of ["https://staging.example.invalid", "http://localhost", "http://127.0.0.2", "http://[::1]"]) {
+    assert.equal(parseArgs(["--url", url, ...args]).options.url, url);
+  }
+});
+
 test("deployed staging verifies browsed discoveries and rejects failed warm recalls", async (t) => {
   const stored = { id: "0", path: "/memories/0.md", content: LESSON };
-  let discovery = pattern("project-payments", "project-checkout");
+  let patterns = [pattern("project-payments", "project-checkout")];
   let flagged = 0;
   let failWarm = false;
   const server = createServer(async (request, response) => {
@@ -165,7 +181,7 @@ test("deployed staging verifies browsed discoveries and rejects failed warm reca
       else if (++flagged > 1 && failWarm) {
         response.statusCode = 503;
         response.end(JSON.stringify({ error: "unavailable" }));
-      } else response.end(JSON.stringify({ watercooler: { patterns: [discovery] } }));
+      } else response.end(JSON.stringify({ watercooler: { patterns } }));
     } else if (route.pathname === "/engram/v1/memories") {
       const memories = route.searchParams.get("offset") === "1" ? [stored] : [{ id: "x", path: "/other/0.md" }];
       response.end(JSON.stringify({ namespace, total: 2, memories }));
@@ -194,12 +210,21 @@ test("deployed staging verifies browsed discoveries and rejects failed warm reca
   assert.deepEqual(passed.failures, []);
   assert.match(passed.checks.find((check) => check.name === "discovery-verified")?.detail, /remote disk check skipped/);
 
-  discovery = pattern("project-payments");
+  const homePattern = pattern("project-home", "project-payments");
+  homePattern.members[0].namespace = "fixture-project-home-branch-main";
+  patterns.push(homePattern);
+  const leaked = await runWatercoolerStagingVerification(args);
+  assert.equal(leaked.ok, false);
+  assert.match(leaked.failures.join("\n"), /discovery-verified/);
+  assert.equal(leaked.checks.find((check) => check.name === "adjacent-repo-discovery")?.passed, true);
+  assert.match(leaked.discoveries[1].members[0].problems.join("; "), /home project/);
+
+  patterns = [pattern("project-payments")];
   const single = await runWatercoolerStagingVerification(args);
   assert.equal(single.ok, false);
   assert.match(single.failures.join("\n"), /adjacent-repo-discovery/);
 
-  discovery = pattern("project-payments", "project-checkout");
+  patterns = [pattern("project-payments", "project-checkout")];
   flagged = 0;
   failWarm = true;
   const failed = await runWatercoolerStagingVerification(args);

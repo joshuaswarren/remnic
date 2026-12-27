@@ -208,7 +208,8 @@ Each measured recall round trip must take less than 1,000 ms by default.
 
 Use `--repos 4` to test four repos.
 For deployed staging, pass `--url`, `--token`, and `--home-namespace` with an already seeded corpus.
-That mode verifies through HTTP and skips the local file check.
+Use HTTPS for remote targets. Plain HTTP is allowed on loopback only.
+Deployed mode skips the local file check.
 
 Recall response fields:
 

@@ -18,6 +18,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { isIPv4 } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -122,6 +123,14 @@ export function parseArgs(argv: readonly string[]) {
           url.hash
         ) {
           throw new Error("--url needs an HTTP(S) base URL without credentials, query, or fragment");
+        }
+        if (
+          url.protocol === "http:" &&
+          url.hostname !== "localhost" &&
+          url.hostname !== "[::1]" &&
+          !(isIPv4(url.hostname) && url.hostname.startsWith("127."))
+        ) {
+          throw new Error("--url requires HTTPS outside loopback");
         }
         options.url = url.href.replace(/\/+$/, "");
         index += 1;
@@ -444,7 +453,7 @@ function sharedTermsIn(terms: readonly string[], text: string): number {
  */
 export async function verifyDiscoveries(
   watercooler: WatercoolerDiscovery,
-  { readMemory }: { readMemory: MemoryReader }
+  { readMemory, homeProject }: { readMemory: MemoryReader; homeProject: string | null }
 ): Promise<VerifiedDiscovery[]> {
   if (watercooler.unavailable !== undefined) return [];
   const discoveries: VerifiedDiscovery[] = [];
@@ -452,11 +461,18 @@ export async function verifyDiscoveries(
     const members: VerifiedMember[] = [];
     for (const member of pattern.members ?? []) {
       const problems: string[] = [];
-      const stored = await readMemory(member.namespace, member.path);
-      if (stored === null) {
-        problems.push("is not verified against its repo store");
-      } else if (sharedTermsIn(pattern.sharedTerms, stored) < MIN_SHARED_TERMS) {
-        problems.push(`stored text carries fewer than ${MIN_SHARED_TERMS} of the shared terms`);
+      const project = watercoolerProjectKey(member.namespace);
+      if (project === null || project !== member.project) {
+        problems.push("reported project does not match its namespace");
+      } else if (project === homeProject) {
+        problems.push("belongs to the home project");
+      } else {
+        const stored = await readMemory(member.namespace, member.path);
+        if (stored === null) {
+          problems.push("is not verified against its repo store");
+        } else if (sharedTermsIn(pattern.sharedTerms, stored) < MIN_SHARED_TERMS) {
+          problems.push(`stored text carries fewer than ${MIN_SHARED_TERMS} of the shared terms`);
+        }
       }
       members.push({ ...member, verified: problems.length === 0, problems });
     }
@@ -529,16 +545,6 @@ function memoryReader(
 function percentile50(values: readonly number[]): number {
   const sorted = [...values].sort((left, right) => left - right);
   return sorted[Math.floor(sorted.length / 2)] ?? 0;
-}
-
-function adjacentProjectsFor(discovery: VerifiedDiscovery, homeProject: string): Set<string> {
-  const projects = new Set<string>();
-  for (const member of discovery.members) {
-    const project = watercoolerProjectKey(member.namespace);
-    if (project === null || project === homeProject || project !== member.project) return new Set();
-    projects.add(project);
-  }
-  return projects;
 }
 
 /** Config errors can embed key material picked up from the environment; never print it. */
@@ -780,12 +786,12 @@ export async function runWatercoolerStagingVerification(
     );
 
     const readMemory = memoryReader(call, staging?.memoryDir);
-    const discoveries = discovery ? await verifyDiscoveries(discovery, { readMemory }) : [];
-    const homeProject = watercoolerProjectKey(homeNamespace ?? "");
+    const homeProject = watercoolerProjectKey(homeNamespace);
+    const discoveries = discovery ? await verifyDiscoveries(discovery, { readMemory, homeProject }) : [];
     const spanning = homeProject
       ? discoveries.flatMap((item) => {
           if (!item.verified) return [];
-          const adjacent = adjacentProjectsFor(item, homeProject);
+          const adjacent = new Set(item.members.map((member) => member.project));
           return adjacent.size >= 2 || (adjacent.size === 1 && item.touchesThisRecall)
             ? [[...adjacent].sort().join("+")]
             : [];
