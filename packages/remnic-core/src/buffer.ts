@@ -518,6 +518,7 @@ export class SmartBuffer {
       get pendingBudget() {
         return self.pendingBudget;
       },
+      storage: self.storage,
       get state() {
         return self.state;
       },

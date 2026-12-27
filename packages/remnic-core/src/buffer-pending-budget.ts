@@ -69,7 +69,7 @@ export class PendingCharBudget {
   ) {}
 
   /** True (and warned) when admitting `incoming` would pass the budget. Reserves nothing. */
-  refuses(state: BufferState, incoming: readonly BufferTurn[]): boolean {
+  refuses(state: BufferState, incoming: readonly BufferTurn[], warn = true): boolean {
     let added = 0;
     for (const turn of incoming) added += turnChars(turn);
     const stale = this.clock() - this.countedAtMs >= RECOUNT_INTERVAL_MS;
@@ -78,7 +78,7 @@ export class PendingCharBudget {
       this.countedAtMs = this.clock();
     }
     if (this.estimate + added > this.maxChars) {
-      log.warn(`buffer: capture refused, buffered backlog is at the size limit (${this.maxChars} characters)`);
+      if (warn) log.warn(`buffer: capture refused, buffered backlog is at the size limit (${this.maxChars} characters)`);
       return true;
     }
     return false;

@@ -19,7 +19,8 @@ export interface BufferStorage {
   deleteBufferSession?(key: string): Promise<void>;
   /** Sync claim check for the extraction gate; omitted when the backend has no drain-claim store. */
   isBufferSessionClaimed?(key: string): boolean;
-  bufferDrainClaims?(): Pick<BufferDrainClaims, "coversLiveEntry">;
+  /** File and WAL stores share the same claim store for handover and overflow. */
+  bufferDrainClaims?(): Pick<BufferDrainClaims, "coversLiveEntry" | "spillObserve">;
   /** Optional surprise-telemetry sink; older storage and test doubles omit it. */
   appendBufferSurpriseEvents?(events: BufferSurpriseEvent[]): Promise<number>;
   /** Persist observe-buffer idempotency metadata (#3368 production path). */
