@@ -226,7 +226,6 @@ export class GraphPathStateLoader {
     }
     const pending = [canonicalArchiveRoot];
     const batch: string[] = [];
-    let indexedPathCount = 0;
     const indexBatch = async (): Promise<void> => {
       const canonicalPaths = await Promise.all(batch.map(async (entryPath) => {
         try {
@@ -247,7 +246,6 @@ export class GraphPathStateLoader {
         const paths = pathsByBasename.get(basename);
         if (paths) paths.push(canonical);
         else pathsByBasename.set(basename, [canonical]);
-        indexedPathCount += 1;
       }
       batch.length = 0;
     };
@@ -303,15 +301,8 @@ export class GraphPathStateLoader {
             continue;
           }
           if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
-          if (indexedPathCount >= MAX_ARCHIVE_INDEX_ENTRIES) {
-            return { version, unavailable: "oversized" };
-          }
-          // Reserve only the remaining slots; missing or escaped paths free theirs on flush.
           batch.push(entryPath);
-          if (
-            batch.length === ARCHIVE_REALPATH_BATCH_SIZE ||
-            indexedPathCount + batch.length >= MAX_ARCHIVE_INDEX_ENTRIES
-          ) {
+          if (batch.length === ARCHIVE_REALPATH_BATCH_SIZE) {
             await indexBatch();
           }
         }
