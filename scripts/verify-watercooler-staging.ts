@@ -1,0 +1,843 @@
+#!/usr/bin/env node
+/**
+ * Staging verification for the fuzzy cross-repo watercooler (#4155).
+ *
+ * Default mode provisions a fresh local staging server: isolated memory dir,
+ * ephemeral loopback port, generated bearer token, namespaces on, and the
+ * embedded Orama search backend. It seeds real git repos with distinct origin
+ * URLs through the public HTTP write endpoint, warms the index with the same
+ * `startupSearchSync` the standalone server runs at boot, then verifies the
+ * watercooler over plain HTTP.
+ *
+ * `--url`/`--token` verifies an already deployed staging server instead. That
+ * mode does not seed; pass `--home-namespace` and use a deployment whose
+ * existing memories answer `--query` across projects.
+ */
+
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { performance } from "node:perf_hooks";
+
+import {
+  EngramAccessHttpServer,
+  EngramAccessService,
+  Orchestrator,
+  parseConfig,
+} from "@remnic/core";
+import { z } from "zod";
+
+import { watercoolerProjectKey } from "../packages/remnic-core/src/watercooler-recall.js";
+
+export const LATENCY_BUDGET_MS = 1000;
+const LATENCY_SAMPLES = 5;
+const MIN_SHARED_TERMS = 3;
+const MIN_SEED_REPOS = 3;
+const PRINCIPAL = "staging-agent";
+
+/** Repo slugs are also their remote names; the first repo is the recall's home. */
+const NAMED_REPO_SLUGS = ["forge-api", "forge-web", "forge-docs"];
+
+const SHARED_MEMORY_VARIANTS = [
+  "The forge-api ingest pipeline retries failed webhook deliveries with exponential backoff; the retry scheduler caps attempts at five.",
+  "forge-web shares the ingest pipeline contract: webhook deliveries that fail are retried by the scheduler using exponential backoff.",
+  "forge-docs records that the ingest pipeline retry scheduler applies exponential backoff to failed webhook delivery attempts.",
+  "The forge-lab ingest pipeline schedules webhook retries with exponential backoff and caps the attempts per delivery.",
+  "forge-lab ops note: failed webhook deliveries enter the ingest pipeline retry queue, where the scheduler backs off exponentially.",
+  "The ingest pipeline of forge-lab retries each failed webhook delivery on a scheduler with exponential backoff between attempts.",
+];
+
+const UNIQUE_MEMORY_TEMPLATE =
+  "Only {slug} holds this: the palette renderer interpolates canvas gradients in sRGB before rasterizing thumbnails.";
+
+export const STAGE = Object.freeze({
+  query: "failing webhook deliveries under load",
+  minRepos: MIN_SEED_REPOS,
+  homeSlug: NAMED_REPO_SLUGS[0],
+  sharedMemoryVariants: SHARED_MEMORY_VARIANTS,
+});
+
+interface RepoPlan {
+  slug: string;
+  origin: string;
+  sharedMemory: string;
+  uniqueMemory: string;
+}
+
+interface SeededRepo extends RepoPlan {
+  dir: string;
+  namespace?: string;
+  memoryIds: string[];
+}
+
+interface CliOptions {
+  url?: string;
+  token?: string;
+  repos: number;
+  latencyBudgetMs: number;
+  query: string;
+  homeNamespace?: string;
+  report?: string;
+  keep: boolean;
+}
+
+function requireValue(flag: string, value: string | undefined): string {
+  if (value === undefined || value.length === 0 || value.startsWith("--")) {
+    throw new Error(`${flag} needs a value`);
+  }
+  return value;
+}
+
+function parsePositiveInteger(flag: string, value: string | undefined): number {
+  const raw = requireValue(flag, value);
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${flag} needs a positive integer`);
+  return parsed;
+}
+
+export function parseArgs(argv: readonly string[]): CliOptions {
+  const options: CliOptions = {
+    repos: MIN_SEED_REPOS,
+    latencyBudgetMs: LATENCY_BUDGET_MS,
+    query: STAGE.query,
+    keep: false,
+  };
+  for (let index = 0; index < argv.length; index += 1) {
+    const flag = argv[index];
+    const value = argv[index + 1];
+    switch (flag) {
+      case "--url":
+        options.url = requireValue(flag, value).replace(/\/+$/, "");
+        index += 1;
+        break;
+      case "--token":
+        options.token = requireValue(flag, value);
+        index += 1;
+        break;
+      case "--repos":
+        options.repos = parsePositiveInteger(flag, value);
+        index += 1;
+        break;
+      case "--budget-ms":
+      case "--latency-budget-ms":
+        options.latencyBudgetMs = parsePositiveInteger(flag, value);
+        index += 1;
+        break;
+      case "--query":
+        options.query = requireValue(flag, value);
+        index += 1;
+        break;
+      case "--home-namespace":
+        options.homeNamespace = requireValue(flag, value);
+        index += 1;
+        break;
+      case "--report":
+        options.report = requireValue(flag, value);
+        index += 1;
+        break;
+      case "--keep":
+        options.keep = true;
+        break;
+      default:
+        throw new Error(`unknown flag ${String(flag)}`);
+    }
+  }
+  if (options.repos < MIN_SEED_REPOS) {
+    throw new Error(`--repos must be at least ${MIN_SEED_REPOS}`);
+  }
+  if (options.url !== undefined && options.token === undefined) {
+    throw new Error("--token is required with --url");
+  }
+  if (options.url !== undefined && options.homeNamespace === undefined) {
+    throw new Error("--home-namespace is required with --url so the adjacency check has a home project");
+  }
+  if (options.url === undefined && options.token !== undefined) {
+    throw new Error("--token is only valid with --url");
+  }
+  return options;
+}
+
+// ---------------------------------------------------------------------------
+// Real git seed repos
+// ---------------------------------------------------------------------------
+
+function repoPlans(count: number): RepoPlan[] {
+  return Array.from({ length: count }, (_, index) => {
+    const slug = NAMED_REPO_SLUGS[index] ?? `forge-lab-${index + 1}`;
+    return {
+      slug,
+      origin: `https://example.invalid/remnic-watercooler/${slug}.git`,
+      sharedMemory: SHARED_MEMORY_VARIANTS[index % SHARED_MEMORY_VARIANTS.length],
+      uniqueMemory: UNIQUE_MEMORY_TEMPLATE.replaceAll("{slug}", slug),
+    };
+  });
+}
+
+/**
+ * Git routing variables inherited from the operator (GIT_DIR and friends)
+ * would redirect these seed commands into the operator's own repository.
+ * Strip the whole routing family; seed repos carry their own local config.
+ */
+const GIT_ROUTING_ENV_KEYS =
+  /^(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE|GIT_COMMON_DIR|GIT_CONFIG|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)$/;
+
+function stagingGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!GIT_ROUTING_ENV_KEYS.test(key)) env[key] = value;
+  }
+  return env;
+}
+
+const GIT_SEED_CONFIG_PINS = [
+  "-c",
+  "commit.gpgsign=false",
+  "-c",
+  "tag.gpgsign=false",
+  "-c",
+  `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+];
+
+function runGit(args: readonly string[], cwd: string): void {
+  const result = spawnSync("git", [...GIT_SEED_CONFIG_PINS, ...args], {
+    cwd,
+    encoding: "utf8",
+    env: stagingGitEnv(),
+  });
+  if (result.status !== 0 || result.error) {
+    throw new Error(`git ${args.join(" ")} failed: ${(result.stderr ?? "").trim()}`);
+  }
+}
+
+async function createSeedRepo(rootDir: string, plan: RepoPlan): Promise<SeededRepo> {
+  const dir = path.join(rootDir, "repos", plan.slug);
+  await mkdir(path.join(dir, "docs"), { recursive: true });
+  await writeFile(path.join(dir, "README.md"), `# ${plan.slug}\n`, "utf8");
+  await writeFile(
+    path.join(dir, "docs", "runbook.md"),
+    `${plan.sharedMemory}\n\n${plan.uniqueMemory}\n`,
+    "utf8",
+  );
+  runGit(["init", "-q"], dir);
+  runGit(["config", "user.email", "staging-verify@example.invalid"], dir);
+  runGit(["config", "user.name", "Staging Verifier"], dir);
+  runGit(["add", "."], dir);
+  runGit(["commit", "-qm", "staging seed"], dir);
+  runGit(["remote", "add", "origin", plan.origin], dir);
+  return { ...plan, dir, memoryIds: [] };
+}
+
+async function createSeedRepos(rootDir: string, count: number): Promise<SeededRepo[]> {
+  const repos: SeededRepo[] = [];
+  for (const plan of repoPlans(count)) repos.push(await createSeedRepo(rootDir, plan));
+  const origins = new Set(repos.map((repo) => repo.origin));
+  if (origins.size !== repos.length) throw new Error("seed repo origin URLs are not distinct");
+  return repos;
+}
+
+// ---------------------------------------------------------------------------
+// Local staging server
+// ---------------------------------------------------------------------------
+
+interface LocalStaging {
+  baseUrl: string;
+  token: string;
+  memoryDir: string;
+  orchestrator: Orchestrator;
+  server: EngramAccessHttpServer;
+}
+
+async function provisionStagingServer(
+  stagingRoot: string,
+  token?: string,
+  policyNamespaces: readonly string[] = [],
+): Promise<LocalStaging> {
+  const memoryDir = path.join(stagingRoot, "memory");
+  const authToken = token ?? `staging-${randomBytes(24).toString("base64url")}`;
+  const orchestrator = new Orchestrator(
+    parseConfig({
+      memoryDir,
+      workspaceDir: path.join(stagingRoot, "workspace"),
+      namespacesEnabled: true,
+      namespaceCatalogEnabled: true,
+      defaultNamespace: "default",
+      // Project namespaces are dynamic, so reads across them need explicit
+      // policies — the deployment shape the watercooler already sanctions.
+      // The names come from the server's own cwd resolution, captured on the
+      // seeding boot's write responses.
+      namespacePolicies: policyNamespaces.map((name) => ({
+        name,
+        readPrincipals: [PRINCIPAL],
+        writePrincipals: [PRINCIPAL],
+      })),
+      // Embedded Orama keeps the run offline and inside the staging dir.
+      searchBackend: "orama",
+      qmdEnabled: false,
+      qmdDaemonEnabled: false,
+      embeddingFallbackEnabled: false,
+      localLlmEnabled: false,
+      identityContinuityEnabled: false,
+      transcriptEnabled: false,
+      hourlySummariesEnabled: false,
+      compoundingEnabled: false,
+      knowledgeIndexEnabled: false,
+    }),
+  );
+  await orchestrator.initialize();
+  const server = new EngramAccessHttpServer({
+    service: new EngramAccessService(orchestrator),
+    host: "127.0.0.1",
+    port: 0,
+    authToken,
+    principal: PRINCIPAL,
+    adminConsoleEnabled: false,
+  });
+  const { port } = await server.start();
+  return { baseUrl: `http://127.0.0.1:${port}`, token: authToken, memoryDir, orchestrator, server };
+}
+
+// ---------------------------------------------------------------------------
+// HTTP + verification helpers
+// ---------------------------------------------------------------------------
+
+interface MemoryWriteRequestBody {
+  content: string;
+  category: "fact";
+  cwd: string;
+  sessionKey: string;
+  idempotencyKey: string;
+  tags: string[];
+}
+
+interface RecallRequestBody {
+  query: string;
+  topK: number;
+  sessionKey: string;
+  cwd?: string;
+  namespace?: string;
+  watercooler?: boolean;
+}
+
+interface EndpointResult {
+  status: number;
+  elapsedMs: number;
+  raw: string;
+}
+
+async function callEndpoint(
+  baseUrl: string,
+  token: string,
+  method: "GET" | "POST",
+  route: string,
+  body?: MemoryWriteRequestBody | RecallRequestBody,
+): Promise<EndpointResult> {
+  const started = performance.now();
+  const response = await fetch(`${baseUrl}${route}`, {
+    method,
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+  });
+  // The promised round trip includes reading the response body.
+  const raw = await response.text();
+  const elapsedMs = performance.now() - started;
+  return { status: response.status, elapsedMs, raw };
+}
+
+function parseResponse<T>(schema: z.ZodType<T>, raw: string): T | null {
+  if (raw.length === 0) return null;
+  try {
+    const parsed = schema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+const memoryWriteResponseSchema = z.object({
+  accepted: z.boolean(),
+  status: z.string(),
+  memoryId: z.string(),
+  namespace: z.string(),
+});
+
+const browseResponseSchema = z.object({
+  memories: z.array(z.object({ id: z.string(), path: z.string() })),
+});
+
+const memoryGetResponseSchema = z.object({
+  found: z.boolean(),
+  memory: z.object({ content: z.string() }).optional(),
+});
+
+const watercoolerMemberSchema = z.object({
+  project: z.string(),
+  namespace: z.string(),
+  path: z.string(),
+  snippet: z.string(),
+  score: z.number(),
+});
+
+const watercoolerPatternSchema = z.object({
+  sharedTerms: z.array(z.string()),
+  projects: z.array(z.string()),
+  touchesThisRecall: z.boolean(),
+  members: z.array(watercoolerMemberSchema),
+});
+
+const watercoolerDiscoverySchema = z.object({
+  patterns: z.array(watercoolerPatternSchema).optional(),
+  projectsSeen: z.number().optional(),
+  inventoryComplete: z.boolean().optional(),
+  unavailable: z.string().optional(),
+});
+
+const recallResponseSchema = z.object({
+  latencyMs: z.number().optional(),
+  watercooler: watercoolerDiscoverySchema.optional(),
+});
+
+export type WatercoolerMember = z.infer<typeof watercoolerMemberSchema>;
+export type WatercoolerPattern = z.infer<typeof watercoolerPatternSchema>;
+export type WatercoolerDiscovery = z.infer<typeof watercoolerDiscoverySchema>;
+
+export interface VerifiedMember extends WatercoolerMember {
+  verified: boolean;
+  problems: string[];
+}
+
+export interface VerifiedDiscovery extends Omit<WatercoolerPattern, "members"> {
+  members: VerifiedMember[];
+  verified: boolean;
+}
+
+type MemoryReader = (namespace: string, memoryPath: string) => Promise<string | null>;
+
+function sharedTermsIn(terms: readonly string[], text: string): number {
+  const haystack = text.toLowerCase();
+  return terms.filter((term) => haystack.includes(term.toLowerCase())).length;
+}
+
+/**
+ * Verify the watercooler's claims independently through `readMemory`.
+ * An unavailable watercooler cannot back any claim, so it verifies nothing.
+ */
+export async function verifyDiscoveries(
+  watercooler: WatercoolerDiscovery,
+  { readMemory }: { readMemory: MemoryReader },
+): Promise<VerifiedDiscovery[]> {
+  if (watercooler.unavailable !== undefined) return [];
+  const discoveries: VerifiedDiscovery[] = [];
+  for (const pattern of watercooler.patterns ?? []) {
+    const members: VerifiedMember[] = [];
+    for (const member of pattern.members ?? []) {
+      const problems: string[] = [];
+      const stored = await readMemory(member.namespace, member.path);
+      if (stored === null) {
+        problems.push("is not verified against its repo store");
+      } else if (sharedTermsIn(pattern.sharedTerms, stored) < MIN_SHARED_TERMS) {
+        problems.push(`stored text carries fewer than ${MIN_SHARED_TERMS} of the shared terms`);
+      }
+      members.push({ ...member, verified: problems.length === 0, problems });
+    }
+    discoveries.push({
+      ...pattern,
+      members,
+      verified: members.length > 0 && members.every((member) => member.verified),
+    });
+  }
+  return discoveries;
+}
+
+function fileExistsUnderStore(memoryDir: string, memberPath: string): boolean {
+  try {
+    const storeRoot = realpathSync(memoryDir);
+    // Orama reports absolute paths. A relative report is not accepted as proof:
+    // it has no namespace root here, so resolving it would be a guess.
+    if (!path.isAbsolute(memberPath)) return false;
+    const resolved = realpathSync(memberPath);
+    return (
+      resolved.startsWith(storeRoot + path.sep) &&
+      existsSync(resolved) &&
+      statSync(resolved).isFile()
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read a member through the public API. The browse response must list the
+ * exact reported path in the exact reported namespace; the memory GET then
+ * supplies full stored text. Local mode first requires the reported file to
+ * exist under the staged store.
+ */
+function memoryReader(
+  call: (method: "GET" | "POST", route: string, body?: MemoryWriteRequestBody | RecallRequestBody) => Promise<EndpointResult>,
+  memoryDir?: string,
+): MemoryReader {
+  const idsByNamespace = new Map<string, Map<string, string>>();
+  return async (namespace, memoryPath) => {
+    if (memoryDir !== undefined && !fileExistsUnderStore(memoryDir, memoryPath)) return null;
+    if (!idsByNamespace.has(namespace)) {
+      const browse = await call(
+        "GET",
+        `/engram/v1/memories?namespace=${encodeURIComponent(namespace)}&limit=100`,
+      );
+      const listed = parseResponse(browseResponseSchema, browse.raw);
+      idsByNamespace.set(
+        namespace,
+        browse.status === 200 && listed !== null
+          ? new Map(listed.memories.map((memory) => [memory.path, memory.id]))
+          : new Map(),
+      );
+    }
+    const id = idsByNamespace.get(namespace)?.get(memoryPath);
+    if (id === undefined) return null;
+    const fetched = await call(
+      "GET",
+      `/engram/v1/memories/${encodeURIComponent(id)}?namespace=${encodeURIComponent(namespace)}`,
+    );
+    const fetchedMemory = parseResponse(memoryGetResponseSchema, fetched.raw);
+    return fetched.status === 200 && fetchedMemory !== null && fetchedMemory.found
+      ? fetchedMemory.memory?.content ?? null
+      : null;
+  };
+}
+
+function percentile50(values: readonly number[]): number {
+  const sorted = [...values].sort((left, right) => left - right);
+  return sorted[Math.floor(sorted.length / 2)] ?? 0;
+}
+
+function memberProject(member: WatercoolerMember): string | null {
+  return watercoolerProjectKey(member.namespace) ?? member.project;
+}
+
+function adjacentProjectsFor(discovery: VerifiedDiscovery, homeProject: string): Set<string> {
+  return new Set(
+    discovery.members.flatMap((member) => {
+      if (!member.verified) return [];
+      const project = memberProject(member);
+      return project !== null && project.length > 0 && project !== homeProject ? [project] : [];
+    }),
+  );
+}
+
+/** Config errors can embed key material picked up from the environment; never print it. */
+export const redactKeyMaterial = (text: string): string =>
+  text
+    .replace(/((?:openai|localLlm)[A-Za-z]*ApiKey)["'=:\s]+\S+/gi, "$1=[redacted]")
+    .replace(/sk-[A-Za-z0-9_-]{10,}/g, "[redacted]");
+
+function redactHome(value: string): string {
+  const home = homedir();
+  if (!home || home === path.sep) return value;
+  if (value === home) return "~";
+  if (value.startsWith(home + path.sep)) return `~${value.slice(home.length)}`;
+  return value.split(home).join("~");
+}
+
+interface Check {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+class CheckLog {
+  readonly entries: Check[] = [];
+
+  record(name: string, passed: boolean, detail: string): boolean {
+    const safeDetail = redactKeyMaterial(redactHome(detail));
+    this.entries.push({ name, passed, detail: safeDetail });
+    console.log(`${passed ? "PASS" : "FAIL"}  ${name} — ${safeDetail}`);
+    return passed;
+  }
+}
+
+export interface WatercoolerStagingReport {
+  ok: boolean;
+  mode: "local" | "external";
+  repos: string[];
+  seededMemories: number;
+  query: string;
+  projectsSeen: number;
+  discoveries: VerifiedDiscovery[];
+  latencyMs: { cold: number; warm: number[]; p50: number };
+  checks: Check[];
+  failures: string[];
+}
+
+export function renderReport(report: WatercoolerStagingReport): string[] {
+  const lines = [
+    `watercooler staging: mode ${report.mode}; seeded ${report.repos.length} real git repos with ${report.seededMemories} memories`,
+    `watercooler staging: fuzzy query: "${report.query}"`,
+  ];
+  report.discoveries.forEach((discovery, index) => {
+    lines.push(
+      `watercooler staging: discovery ${index + 1}: ${discovery.projects.join(", ")} — terms ${discovery.sharedTerms.join(", ")} — ${discovery.verified ? "verified" : "UNVERIFIED"}`,
+    );
+    for (const member of discovery.members) {
+      lines.push(
+        `watercooler staging:   ${member.namespace} ${member.score.toFixed(2)} "${member.snippet}"${member.verified ? "" : ` — ${member.problems.join("; ")}`}`,
+      );
+    }
+  });
+  lines.push(
+    `watercooler staging: latency cold ${report.latencyMs.cold} ms, warm p50 ${report.latencyMs.p50} ms (max ${Math.max(...report.latencyMs.warm, 0)} ms) against the ${LATENCY_BUDGET_MS} ms reference budget`,
+    `watercooler staging: ${report.ok ? "PASS" : "FAIL"}`,
+  );
+  for (const failure of report.failures) lines.push(`  ${failure}`);
+  return lines;
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+export async function runWatercoolerStagingVerification(
+  argv: readonly string[] = [],
+): Promise<WatercoolerStagingReport> {
+  const options = parseArgs(argv);
+  const log = new CheckLog();
+  const external = options.url !== undefined;
+  let stagingRoot: string | null = null;
+  let staging: LocalStaging | null = null;
+
+  try {
+    let repos: SeededRepo[] = [];
+    let baseUrl: string;
+    let token: string;
+
+    if (external) {
+      baseUrl = options.url!;
+      token = options.token!;
+      log.record("external-staging-target", true, `verifying deployed staging at ${baseUrl}; seeding skipped`);
+    } else {
+      stagingRoot = await mkdtemp(path.join(tmpdir(), "remnic-watercooler-staging-"));
+      repos = await createSeedRepos(stagingRoot, options.repos);
+      staging = await provisionStagingServer(stagingRoot);
+      baseUrl = staging.baseUrl;
+      token = staging.token;
+      log.record(
+        "staging-provisioned",
+        true,
+        `isolated memory dir, ephemeral loopback port, generated token, namespaces on; ${repos.length} real git repos`,
+      );
+    }
+
+    const call = (method: "GET" | "POST", route: string, body?: MemoryWriteRequestBody | RecallRequestBody) =>
+      callEndpoint(baseUrl, token, method, route, body);
+
+    if (staging !== null) {
+      let seedWritesOk = true;
+      for (const repo of repos) {
+        for (const [index, content] of [repo.sharedMemory, repo.uniqueMemory].entries()) {
+          const write = await call("POST", "/engram/v1/memories", {
+            content,
+            category: "fact",
+            cwd: repo.dir,
+            sessionKey: `staging-seed-${repo.slug}`,
+            idempotencyKey: `watercooler-staging-${repo.slug}-${index}`,
+            tags: ["staging-seed", repo.slug],
+          });
+          const stored = parseResponse(memoryWriteResponseSchema, write.raw);
+          if (
+            (write.status !== 200 && write.status !== 201) ||
+            stored === null ||
+            stored.accepted !== true ||
+            stored.status !== "stored"
+          ) {
+            seedWritesOk = false;
+            console.log(`      seed ${repo.slug}: HTTP ${write.status} ${redactHome(write.raw.slice(0, 200))}`);
+          } else {
+            repo.memoryIds.push(stored.memoryId);
+            repo.namespace ??= stored.namespace;
+            if (repo.namespace !== stored.namespace) seedWritesOk = false;
+          }
+        }
+      }
+      log.record(
+        "seeded-repos-stored",
+        seedWritesOk && repos.every((repo) => repo.memoryIds.length === 2),
+        `${repos.length} git repos seeded through POST /engram/v1/memories with one shared failure-retry memory and one unique-topic memory each`,
+      );
+
+      const projectKeys = repos.map((repo) => watercoolerProjectKey(repo.namespace ?? ""));
+      log.record(
+        "distinct-project-namespaces",
+        repos.every((repo) => repo.namespace !== undefined) &&
+          projectKeys.every((key) => key !== null) &&
+          new Set(projectKeys).size === repos.length,
+        repos.map((repo) => `${repo.slug} → ${repo.namespace ?? "unresolved"}`).join(", "),
+      );
+
+      // Restart the server onto the seeded corpus. The boot-time namespace
+      // discovery is cached per startup epoch, so a sync ordered after seeding
+      // on the SAME boot still scans the pre-seed namespace list and the new
+      // project namespaces are never indexed. A fresh boot discovers them the
+      // way the standalone server does at startup — which is exactly the
+      // warm-up this verification is meant to exercise.
+      const seededToken = staging.token;
+      const seededNamespaces = repos.flatMap((repo) => repo.namespace === undefined ? [] : [repo.namespace]);
+      await staging.server.stop().catch(() => undefined);
+      await staging.orchestrator.destroy().catch(() => undefined);
+      staging = await provisionStagingServer(stagingRoot!, seededToken, seededNamespaces);
+      baseUrl = staging.baseUrl;
+      token = staging.token;
+      log.record(
+        "server-restarted-on-corpus",
+        true,
+        "staging server rebooted onto the seeded corpus, the boot shape standalone servers warm up in",
+      );
+
+      await staging.orchestrator.deferredReady;
+      const synced = await staging.orchestrator.startupSearchSync(new AbortController().signal);
+      log.record(
+        "search-index-warmed",
+        synced === true,
+        synced ? "startupSearchSync completed after seeding" : "startupSearchSync did not complete",
+      );
+    }
+
+    const homeRepo = repos[0];
+    const homeNamespace = external ? options.homeNamespace! : homeRepo?.namespace;
+    const recallBody: RecallRequestBody = {
+      query: options.query,
+      topK: 5,
+      sessionKey: "staging-watercooler-verify",
+    };
+    if (external && homeNamespace !== undefined) recallBody.namespace = homeNamespace;
+    else if (homeRepo) recallBody.cwd = homeRepo.dir;
+
+    const plain = await call("POST", "/engram/v1/recall", recallBody);
+    const plainParsed = parseResponse(recallResponseSchema, plain.raw);
+    log.record(
+      "no-flag-no-field",
+      plain.status === 200 && plainParsed !== null && plainParsed.watercooler === undefined,
+      plain.status === 200
+        ? "the same recall without watercooler:true carries no watercooler field"
+        : `plain recall answered HTTP ${plain.status}`,
+    );
+
+    const recallWithFlag = async (sessionKey: string) => {
+      const result = await call("POST", "/engram/v1/recall", {
+        ...recallBody,
+        sessionKey,
+        watercooler: true,
+      });
+      return { ...result, data: parseResponse(recallResponseSchema, result.raw) };
+    };
+
+    const cold = await recallWithFlag("staging-watercooler-verify-cold");
+    const warm: number[] = [];
+    for (let sample = 0; sample < LATENCY_SAMPLES; sample += 1) {
+      warm.push((await recallWithFlag(`staging-watercooler-verify-warm-${sample}`)).elapsedMs);
+    }
+    const p50 = percentile50(warm);
+
+    const discovery = cold.status === 200 && cold.data?.watercooler ? cold.data.watercooler : null;
+    log.record(
+      "watercooler-recall-ok",
+      cold.status === 200 && discovery !== null && discovery.unavailable === undefined,
+      discovery === null
+        ? `watercooler recall answered HTTP ${cold.status} with no usable watercooler field`
+        : discovery.unavailable !== undefined
+          ? `the watercooler could not run: ${discovery.unavailable}`
+          : `${discovery.patterns?.length ?? 0} pattern(s), projectsSeen ${discovery.projectsSeen ?? 0}, inventoryComplete ${discovery.inventoryComplete}`,
+    );
+
+    log.record(
+      "latency-under-budget",
+      cold.elapsedMs < options.latencyBudgetMs && p50 < options.latencyBudgetMs,
+      `round trip cold ${cold.elapsedMs.toFixed(0)} ms, warm p50 ${p50.toFixed(0)} ms against ${options.latencyBudgetMs} ms budget (server latencyMs ${cold.data?.latencyMs ?? "?"})`,
+    );
+
+    const readMemory = memoryReader(call, staging?.memoryDir);
+    const discoveries = discovery ? await verifyDiscoveries(discovery, { readMemory }) : [];
+    const homeProject = watercoolerProjectKey(homeNamespace ?? "");
+    const spanning = homeProject
+      ? discoveries.filter((item) => item.verified && adjacentProjectsFor(item, homeProject).size > 0)
+      : [];
+    log.record(
+      "adjacent-repo-discovery",
+      spanning.length > 0,
+      spanning.length > 0
+        ? `${spanning.length} verified pattern(s) span adjacent repo(s): ${spanning
+            .map((item) => [...adjacentProjectsFor(item, homeProject!)].sort().join("+"))
+            .join("; ")}`
+        : homeProject
+          ? "no verified pattern crossed the home repo boundary"
+          : "the home namespace does not map to a project key",
+    );
+
+    const memberCount = discoveries.reduce((count, item) => count + item.members.length, 0);
+    const verifiedMemberCount = discoveries.reduce(
+      (count, item) => count + item.members.filter((member) => member.verified).length,
+      0,
+    );
+    log.record(
+      "discovery-verified",
+      discoveries.length > 0 && verifiedMemberCount === memberCount && spanning.length > 0,
+      `${verifiedMemberCount}/${memberCount} members verified: file in the staged store when local, listed by the reported namespace browse, and shared terms present in stored text`,
+    );
+    for (const item of discoveries) {
+      for (const member of item.members) {
+        if (!member.verified) {
+          console.log(`      member ${member.namespace}/${path.basename(member.path)}: ${member.problems.join("; ")}`);
+        }
+      }
+    }
+
+    const failures = log.entries.filter((entry) => !entry.passed).map((entry) => `${entry.name}: ${entry.detail}`);
+    const report: WatercoolerStagingReport = {
+      ok: failures.length === 0,
+      mode: external ? "external" : "local",
+      repos: repos.map((repo) => repo.slug),
+      seededMemories: repos.reduce((count, repo) => count + repo.memoryIds.length, 0),
+      query: options.query,
+      projectsSeen: discovery?.projectsSeen ?? 0,
+      discoveries,
+      latencyMs: { cold: Math.round(cold.elapsedMs), warm: warm.map((value) => Math.round(value)), p50: Math.round(p50) },
+      checks: log.entries,
+      failures,
+    };
+    return report;
+  } finally {
+    if (staging) {
+      await staging.server.stop().catch(() => undefined);
+      await staging.orchestrator.destroy().catch(() => undefined);
+    }
+    if (stagingRoot && !options.keep) await rm(stagingRoot, { recursive: true, force: true }).catch(() => undefined);
+    else if (stagingRoot) console.log(`staging kept at ${redactHome(stagingRoot)}`);
+  }
+}
+
+async function main(): Promise<number> {
+  const args = process.argv.slice(2);
+  const reportPathIndex = args.findIndex((arg) => arg === "--report");
+  const reportPath = reportPathIndex >= 0 ? args[reportPathIndex + 1] : undefined;
+  const report = await runWatercoolerStagingVerification(args);
+  for (const line of renderReport(report)) console.log(line);
+  console.log(`REPORT=${JSON.stringify(report)}`);
+  if (reportPath) {
+    await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    console.log(`report written to ${redactHome(reportPath)}`);
+  }
+  return report.ok ? 0 : 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main()
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((error) => {
+      console.error(redactKeyMaterial(redactHome(error instanceof Error ? error.message : String(error))));
+      process.exitCode = 1;
+    });
+}

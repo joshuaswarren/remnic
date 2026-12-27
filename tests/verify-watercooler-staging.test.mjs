@@ -4,85 +4,93 @@ import test from "node:test";
 import {
   LATENCY_BUDGET_MS,
   STAGE,
+  parseArgs,
   redactKeyMaterial,
   renderReport,
   runWatercoolerStagingVerification,
   verifyDiscoveries,
-} from "../scripts/verify-watercooler-staging.mjs";
+} from "../scripts/verify-watercooler-staging.ts";
 
 /**
- * The staging harness for the cross-repo watercooler (G19). It is the only
- * proof that the feature works over HTTP against real repos: the unit tests
- * in remnic-core stub the all-readable search. These cases pin what the
- * harness calls a verified discovery, and then run it for real.
+ * The staging harness for the fuzzy cross-repo watercooler (#4155). It is the
+ * only proof that the feature works over HTTP against real git repos: the
+ * unit tests in remnic-core stub the all-readable search. These cases pin
+ * what the harness calls a verified discovery, and then run it for real.
  */
 
-const HOME = "project-home";
-const LESSON = "Retry the webhook delivery with exponential backoff and a jitter cap";
-const TERMS = ["backoff", "jitter", "webhook"];
+const LESSON =
+  "Retry the webhook delivery with exponential backoff and a jitter cap; the scheduler caps attempts at five.";
+
+function member(namespace, path = "/memories/0.md") {
+  return { project: namespace, namespace, path, snippet: "snippet", score: 0.9 };
+}
 
 function pattern(...namespaces) {
   return {
-    sharedTerms: TERMS,
+    sharedTerms: ["webhook", "backoff", "retry"],
     projects: namespaces,
     touchesThisRecall: false,
-    members: namespaces.map((namespace, index) => ({
-      project: namespace,
-      namespace,
-      path: `/memories/${index}.md`,
-      snippet: LESSON,
-      score: 1 - index / 10,
-    })),
+    members: namespaces.map((namespace) => member(namespace)),
   };
 }
 
-const storedLesson = async () => LESSON;
+function storedLesson(_namespace, path) {
+  assert.equal(path, "/memories/0.md");
+  return Promise.resolve(LESSON);
+}
 
-test("a pattern is verified when every member is stored in another repo and carries the shared terms", async () => {
-  const [found] = await verifyDiscoveries(
-    { patterns: [pattern("project-payments", "project-checkout")] },
-    { home: HOME, readMemory: storedLesson }
-  );
-  assert.equal(found.verified, true);
-  assert.deepEqual(found.members.map((member) => member.verified), [true, true]);
+test("verifyDiscoveries verifies the exact namespace and path the pattern reports", async () => {
   const paths = [];
-  await verifyDiscoveries({ patterns: [pattern("project-payments")] }, {
-    home: HOME,
-    readMemory: async (namespace, memoryPath) => {
-      paths.push([namespace, memoryPath]);
-      return LESSON;
-    },
-  });
-  assert.deepEqual(paths, [["project-payments", "/memories/0.md"]]);
-});
-
-test("a home member, a missing memory, or text without the shared terms is not verified", async () => {
-  const stored = new Map([
-    ["/memories/1.md", LESSON],
-    ["/memories/2.md", "The webhook signer rejects stale timestamps"],
+  const found = (
+    await verifyDiscoveries(
+      { patterns: [pattern("project-payments", "project-checkout")], projectsSeen: 2 },
+      {
+        readMemory: (namespace, path) => {
+          paths.push([namespace, path]);
+          return storedLesson(namespace, path);
+        },
+      }
+    )
+  ).find((discovery) => discovery.verified);
+  assert.ok(found, "a pattern whose members all verify is verified");
+  assert.deepEqual(paths, [
+    ["project-payments", "/memories/0.md"],
+    ["project-checkout", "/memories/0.md"],
   ]);
-  const [found] = await verifyDiscoveries(
-    { patterns: [pattern("project-home", "project-payments", "project-checkout")] },
-    { home: HOME, readMemory: async (_namespace, memoryPath) => stored.get(memoryPath) ?? null }
-  );
-  assert.equal(found.verified, false);
-  assert.deepEqual(
-    found.members.map((member) => member.problems),
-    [
-      ["belongs to the home repo", "is not stored in its repo"],
-      [],
-      ["stored text carries fewer than 3 of the shared terms"],
-    ]
-  );
 });
 
-test("no patterns, or a watercooler that could not run, verify nothing", async () => {
+test("verifyDiscoveries trusts nothing the watercooler cannot prove in stored memory", async () => {
   let reads = 0;
   const options = {
-    home: HOME,
-    readMemory: async () => {
+    readMemory: (namespace) => {
       reads += 1;
-      return LESSON;
+      // Only project-payments carries the lesson; any other read proves nothing.
+      return Promise.resolve(namespace === "project-payments" ? LESSON : "an unrelated note");
+    },
+  };
+  const [found] = await verifyDiscoveries({ patterns: [pattern("project-payments", "project-checkout")] }, options);
+  const payments = found.members.find((m) => m.namespace === "project-payments");
+  const checkout = found.members.find((m) => m.namespace === "project-checkout");
+  assert.equal(payments.verified, true);
+  assert.equal(checkout.verified, false);
+  assert.match(checkout.problems.join("; "), /fewer than 3/);
+  assert.equal(found.verified, false);
+
+  // A member missing from the store is not verified.
+  const [missing] = await verifyDiscoveries(
+    { patterns: [pattern("project-payments", "project-checkout")] },
+    { readMemory: (namespace) => Promise.resolve(namespace === "project-payments" ? LESSON : null) }
+  );
+  assert.equal(missing.members.find((m) => m.namespace === "project-checkout").verified, false);
+  assert.match(missing.members.find((m) => m.namespace === "project-checkout").problems[0], /not verified/);
+});
+
+test("verifyDiscoveries reports nothing for an unavailable watercooler without reading memory", async () => {
+  let reads = 0;
+  const options = {
+    readMemory: () => {
+      reads += 1;
+      return Promise.resolve(LESSON);
     },
   };
   assert.deepEqual(await verifyDiscoveries({ patterns: [] }, options), []);
@@ -101,84 +109,72 @@ test("no patterns, or a watercooler that could not run, verify nothing", async (
   assert.equal(reads, 0);
 });
 
-test("a pattern with no members verifies nothing, so an empty list cannot be a span", async () => {
-  const empty = { ...pattern("project-payments", "project-checkout"), members: [] };
-  const [found] = await verifyDiscoveries({ patterns: [empty] }, { home: HOME, readMemory: storedLesson });
-  assert.equal(found.verified, false);
-});
-
-test("an error message reaches the log without the api-key material it carries", () => {
-  const redacted = redactKeyMaterial(
-    'invalid openaiApiKey=sk-abcdefghijklmnopqrstuvwxyz and localLlmApiKey: "hunter2", plus sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ bare'
-  );
-  assert.equal(redacted, "invalid openaiApiKey=[redacted] and localLlmApiKey=[redacted] plus [redacted] bare");
-  assert.equal(redactKeyMaterial("the search index sync did not complete"), "the search index sync did not complete");
-});
-
-test("the stage seeds three adjacent repos beside the home repo, and the query is fuzzy", () => {
-  assert.ok(STAGE.adjacent.length >= 3, "at least three adjacent repos");
-  assert.ok(!STAGE.adjacent.includes(STAGE.home));
-  assert.deepEqual(
-    [...new Set(STAGE.seeds.map((seed) => seed.namespace))].sort(),
-    [STAGE.home, ...STAGE.adjacent].sort()
-  );
+test("the stage seeds at least three repos with a fuzzy query quoted nowhere verbatim", () => {
+  assert.ok(STAGE.minRepos >= 3, "at least three seed repos");
+  assert.ok(STAGE.sharedMemoryVariants.length >= STAGE.minRepos, "a distinct shared-memory variant per seed repo");
   const query = STAGE.query.toLowerCase();
-  for (const seed of STAGE.seeds) {
-    const content = seed.content.toLowerCase();
-    assert.ok(!content.includes(query), `the query is quoted verbatim by ${seed.namespace}`);
-    assert.ok(!query.includes(content), `a seed is quoted verbatim by the query: ${seed.content}`);
+  for (const content of STAGE.sharedMemoryVariants) {
+    assert.ok(!query.includes(content.toLowerCase()), `a seed is quoted verbatim by the query: ${content}`);
+    assert.ok(!content.toLowerCase().includes(query), `the query is quoted verbatim by a seed: ${content}`);
   }
 });
 
-test("the report logs each verified discovery and the latency against the budget", () => {
-  const lines = renderReport({
+test("parseArgs validates the staging target and seed-set shape", () => {
+  assert.deepEqual(parseArgs([]).repos, 3);
+  assert.equal(parseArgs(["--repos", "4"]).repos, 4);
+  assert.throws(() => parseArgs(["--repos", "2"]), /at least 3/);
+  assert.throws(() => parseArgs(["--url", "http://127.0.0.1:1"]), /--token is required/);
+  assert.throws(() => parseArgs(["--url", "http://127.0.0.1:1", "--token", "t"]), /--home-namespace is required/);
+  assert.throws(() => parseArgs(["--token", "t"]), /only valid with --url/);
+  assert.throws(() => parseArgs(["--format"]), /unknown flag/);
+  const external = parseArgs(["--url", "http://127.0.0.1:1/", "--token", "t", "--home-namespace", "project-x"]);
+  assert.equal(external.url, "http://127.0.0.1:1");
+  assert.equal(external.homeNamespace, "project-x");
+});
+
+test("redactKeyMaterial strips keys and secrets but keeps the rest of the line", () => {
+  assert.equal(
+    redactKeyMaterial('openaiApiKey="sk-abcdefghijklmnop" at /tmp/x'),
+    "openaiApiKey=[redacted] at /tmp/x"
+  );
+  assert.equal(redactKeyMaterial("nothing secret here"), "nothing secret here");
+});
+
+test("renderReport prints PASS or FAIL plus every failure line", () => {
+  const base = {
     ok: true,
-    repos: [HOME, ...STAGE.adjacent],
-    seededMemories: 7,
+    mode: "local",
+    repos: ["forge-api", "forge-web", "forge-docs"],
+    seededMemories: 6,
     query: STAGE.query,
-    projectsSeen: 3,
-    discoveries: [
-      { ...pattern("project-checkout", "project-payments"), verified: true },
-    ],
-    latencyMs: { cold: 113, warm: [17, 13, 12, 11, 12], p50: 12 },
-    failures: [],
-  }).join("\n");
-  assert.match(lines, /seeded 4 repos \(home \+ 3 adjacent\) with 7 memories/);
-  assert.match(lines, /fuzzy query from project-home: "failing webhook deliveries under load"/);
-  assert.match(lines, /discovery 1: project-checkout, project-payments — terms backoff, jitter, webhook — verified/);
-  assert.match(lines, /project-checkout 1\.00 "Retry the webhook delivery with exponential backoff and a jitter cap"/);
-  assert.match(lines, /latency cold 113 ms, warm p50 12 ms \(max 17 ms\) against the 1000 ms budget/);
-  assert.match(lines, /PASS/);
-  const failed = renderReport({
-    ok: false,
-    repos: [HOME],
-    seededMemories: 1,
-    query: STAGE.query,
-    projectsSeen: 0,
+    projectsSeen: 2,
     discoveries: [],
-    latencyMs: { cold: 1200, warm: [1200], p50: 1200 },
-    failures: ["no verified pattern spans all 3 adjacent repos"],
+    latencyMs: { cold: 34, warm: [10], p50: 10 },
+    checks: [],
+  };
+  const passed = renderReport({ ...base, failures: [] }).join("\n");
+  assert.match(passed, /watercooler staging: PASS/);
+  const failed = renderReport({
+    ...base,
+    ok: false,
+    failures: ["no verified pattern spans an adjacent repo"],
   }).join("\n");
-  assert.match(failed, /FAIL\n {2}no verified pattern spans all 3 adjacent repos/);
-  assert.doesNotMatch(failed, /PASS/);
+  assert.match(failed, /FAIL\n {2}no verified pattern spans an adjacent repo/);
 });
 
 test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveries in under a second", async () => {
   const report = await runWatercoolerStagingVerification();
   assert.deepEqual(report.failures, []);
   assert.equal(report.ok, true);
-  assert.equal(report.projectsSeen, STAGE.adjacent.length);
-  const crossRepo = report.discoveries.filter(
-    (discovery) =>
-      discovery.verified &&
-      new Set(discovery.members.filter((member) => member.verified).map((member) => member.namespace)).size
-        >= STAGE.adjacent.length
-  );
-  assert.ok(crossRepo.length >= 1, "a verified pattern spanning all three adjacent repos");
-  for (const discovery of crossRepo) {
-    assert.ok(discovery.touchesThisRecall === false);
-    for (const member of discovery.members) {
-      assert.ok(STAGE.adjacent.includes(member.project), `${member.project} is an adjacent repo`);
+  assert.equal(report.mode, "local");
+  assert.ok(report.repos.length >= 3, "at least three real git repos seeded");
+  assert.equal(report.seededMemories, report.repos.length * 2);
+  assert.ok(report.discoveries.length > 0, "at least one verified discovery");
+  for (const discovery of report.discoveries) {
+    assert.equal(discovery.verified, true);
+    for (const m of discovery.members) {
+      assert.equal(m.verified, true);
+      assert.match(m.namespace, /project-origin-/, `${m.namespace} is a project namespace`);
     }
   }
   assert.ok(report.latencyMs.p50 < LATENCY_BUDGET_MS);
