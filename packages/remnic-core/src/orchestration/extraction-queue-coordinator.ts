@@ -115,6 +115,7 @@ export class ExtractionQueueCoordinator {
   /** Running tasks per lane — the backlog share and the foreground floor. */
   private activeBacklog = 0;
   private activeForeground = 0;
+  private lastStartedBacklog = false;
   /**
    * Slots kept available for foreground (non-backlog) tasks while backlog
    * work also waits. A floor of one keeps live sessions extracting even at
@@ -124,7 +125,7 @@ export class ExtractionQueueCoordinator {
   /** Resolves the processor's park while a new task arrives mid-drain. */
   private wake?: () => void;
   /**
-   * Max entries the FIFO may hold before new non-front tasks are refused
+   * Normal FIFO depth before new tasks are refused
    * (config `extractionQueueMaxDepth`, #10689). Concurrency bounds workers,
    * not depth: when arrivals outpace the drain rate (a slow LLM) every
    * waiting entry's closure keeps its turn payload alive, so an unbounded
@@ -165,10 +166,14 @@ export class ExtractionQueueCoordinator {
    */
   enqueue(task: ExtractionQueueTask, options?: ExtractionQueueEnqueueOptions): boolean {
     if (!this.accepting) return false;
-    // Depth bound (#10689): refuse non-front tasks past the cap. Front tasks
-    // (fail-closed flushes, preemptions) always admit — they are the work
-    // that drains the queue, so shedding them would deadlock the bound.
-    if (!options?.front && this.queue.length >= this.maxQueueDepth) {
+    // At capacity, let the first claim-backed task in without evicting accepted
+    // work. Otherwise continuous live traffic can monopolize admission before
+    // the worker's lane bias can help. The additional slot is never available
+    // to ordinary work; front flushes retain their existing bypass.
+    const full = this.queue.length >= this.maxQueueDepth;
+    const needsRecoverySlot =
+      full && options?.backlog === true && !this.queue.some((entry) => entry.backlog === true);
+    if (!options?.front && full && !needsRecoverySlot) {
       this.fullDrops += 1;
       const now = Date.now();
       if (now - this.lastFullWarnMs >= 60_000) {
@@ -382,6 +387,12 @@ export class ExtractionQueueCoordinator {
       const front = this.takeFirstMatching((entry) => entry.front === true);
       if (front) return front;
     }
+    // With only one worker, a fixed foreground floor starves claims as long
+    // as live work waits. Alternate runnable lanes without ever idling a slot.
+    if (this.concurrency === 1 && !this.lastStartedBacklog) {
+      const backlog = this.takeFirstMatching((entry) => entry.backlog === true);
+      if (backlog) return backlog;
+    }
     // Lane bias: foreground keeps a floor of FOREGROUND_FLOOR slots while
     // backlog work also waits, so a claimed backlog can never crowd live
     // sessions out entirely; backlog tasks then fill every remaining slot.
@@ -409,6 +420,7 @@ export class ExtractionQueueCoordinator {
       if (entry.key !== undefined && (this.activeKeys.has(entry.key) || this.reservedKeys.has(entry.key))) continue;
       this.queue.splice(index, 1);
       if (entry.key !== undefined) this.activeKeys.add(entry.key);
+      this.lastStartedBacklog = entry.backlog === true;
       if (entry.backlog === true) this.activeBacklog += 1;
       else this.activeForeground += 1;
       return entry;
