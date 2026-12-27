@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { type EngramAccessService, EngramAccessHttpServer } from "@remnic/core";
 import { RemoteSearchBackend } from "@remnic/core/search/remote-backend";
@@ -369,9 +370,10 @@ test("remote search failures report degradation instead of a healthy empty resul
 test("intentionally disabled search opens readiness without a warm-up", async () => {
   const readiness = { ready: false, warmupAttempts: 0 };
   let warmupCalls = 0;
+  const deferredReady = Promise.withResolvers<void>();
 
-  const outcome = await completeStartupReadiness({
-    deferredReady: Promise.withResolvers<void>().promise,
+  const readinessTask = completeStartupReadiness({
+    deferredReady: deferredReady.promise,
     warmup: async () => {
       warmupCalls += 1;
     },
@@ -382,7 +384,11 @@ test("intentionally disabled search opens readiness without a warm-up", async ()
     },
   });
 
-  assert.equal(outcome, "search-disabled");
+  await setImmediate();
+  assert.equal(readiness.ready, false, "disabled search still waits for initialization");
+
+  deferredReady.resolve();
+  assert.equal(await readinessTask, "search-disabled");
   assert.equal(warmupCalls, 0);
   assert.deepEqual(readiness, {
     ready: true,

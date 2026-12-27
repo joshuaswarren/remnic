@@ -8,7 +8,11 @@ import { z } from "zod";
 
 import { Orchestrator } from "@remnic/core";
 import { startServer, type ServerResult } from "./index.js";
-import { completeStartupReadiness, createStartupSyncEnsurers } from "./startup-readiness.js";
+import {
+  completeStartupReadiness,
+  createStartupSyncEnsurers,
+  type StartupReadinessState,
+} from "./startup-readiness.js";
 
 /**
  * Regression for #3253: the standalone readiness warm-up must search the
@@ -130,9 +134,9 @@ async function reserveFreePort(): Promise<number> {
   const probe = createServer();
   probe.once("error", reject);
   probe.listen(0, "127.0.0.1", () => {
-    const address = probe.address();
-    if (address && typeof address === "object") probe.close(() => resolve(address.port));
-    else probe.close(() => reject(new Error("no address")));
+    const address = z.object({ port: z.number().int().positive() }).safeParse(probe.address());
+    if (address.success) probe.close(() => resolve(address.data.port));
+    else probe.close(() => reject(new Error("no TCP address")));
   });
   return promise;
 }
@@ -276,8 +280,7 @@ test("the listener binds before orchestrator initialization and MCP gets retryab
     });
     assert.equal(response.status, 503);
     assert.ok(response.headers.get("retry-after"), "startup 503 must carry Retry-After");
-    const body = (await response.json()) as { code?: string };
-    assert.equal(body.code, "not_ready");
+    assert.partialDeepStrictEqual(await response.json(), { code: "not_ready" });
     initialization.resolve();
     boot = await bootPromise;
   } finally {
@@ -490,7 +493,7 @@ test("an unverified collection ensure opens the gate degraded, never warmed (wAQ
 });
 
 test("initialization failure keeps the readiness gate closed instead of warming uninitialized state", async () => {
-  const state = { ready: false, warmupAttempts: 0, lastError: null as string | null, degraded: false };
+  const state: StartupReadinessState = { ready: false, warmupAttempts: 0, lastError: null, degraded: false };
   let warmupCalls = 0;
   const outcome = await completeStartupReadiness({
     deferredReady: Promise.reject(new Error("storage init failed")),
