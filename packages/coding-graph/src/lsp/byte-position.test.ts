@@ -36,6 +36,18 @@ test("positionToByteOffset: negative and non-finite character clamp to the line 
   assert.equal(positionToByteOffset(CONTENT, { line: 1, character: Number.NaN }, MAP), 6);
 });
 
+test("positionToByteOffset: character walk stops at the clamped line's terminator", () => {
+  // {line:-1} clamps to line 0 ("function a() {}", 15 bytes). character 25
+  // used to keep walking across the \n and return byte 25 — inside
+  // `function b`, which could persist a wrong CALLS edge. The walk must
+  // stop at the terminator so the offset stays inside the clamped line.
+  const TWO = "function a() {}\nfunction b() {}";
+  assert.equal(positionToByteOffset(TWO, { line: -1, character: 25 }, buildLineOffsetMap(TWO)), 15);
+  // Same discipline on CRLF: stop at the CR instead of walking into "cd".
+  const CRLF = "ab\r\ncd";
+  assert.equal(positionToByteOffset(CRLF, { line: 0, character: 9 }, buildLineOffsetMap(CRLF)), 2);
+});
+
 test("positionToByteOffset: valid positions are unchanged", () => {
   assert.equal(positionToByteOffset(CONTENT, { line: 2, character: 3 }, MAP), 15);
 });

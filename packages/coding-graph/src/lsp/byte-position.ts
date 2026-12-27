@@ -149,6 +149,11 @@ export function positionToByteOffset(
   let byteOffset = lineByteStart;
   for (let i = strIdx; i < content.length && charCount < charTarget; i++) {
     const code = content.charCodeAt(i);
+    // A clamped position resolves inside its own line: stop at the line
+    // terminator instead of walking into the next line's text. Otherwise
+    // { line: -1, character: 25 } on "function a() {}\nfunction b() {}"
+    // clamps to line 0 yet returns byte 25 — inside `function b`.
+    if (code === 10 || code === 13) break;
     const nextCode = i + 1 < content.length ? content.charCodeAt(i + 1) : 0;
     byteOffset += utf8ByteLength(code, nextCode);
     if (isHighSurrogate(code, nextCode)) {

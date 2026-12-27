@@ -361,6 +361,75 @@ test("executor: definition returns empty → unresolved", async () => {
   assert.equal(result.unresolved, 1);
 });
 
+test("executor: malformed-only reply is indeterminate — reconciliation suppressed", async () => {
+  // coderabbit Major on #4185: an OK reply whose locations are all
+  // malformed on the wire (range: null) maps to no node and used to be
+  // counted unresolved with the batch still marked exhaustive, so
+  // reconciliation deleted the call site's valid prior edge. Only an
+  // EMPTY reply is a definitive not-found; a reply carrying locations is
+  // indeterminate and must suppress reconciliation.
+  const requests = planLspUpgrades(
+    [makeCallSite("src/a.ts", "target", 0, "a.caller")],
+    { maxRequests: 100 },
+  ).requests;
+
+  // SAFETY: range:null is intentionally not LspLocation — definition()
+  // casts the wire reply straight to LspLocation[] (see the
+  // mapLocationToNode malformed-shapes test above).
+  // oxlint-disable-next-line anti-slop/no-chained-type-assertions
+  const malformedOnly = [{ uri: "file:///src/a.ts", range: null }] as unknown as LspLocation[];
+  // SAFETY: the mock implements only the executor's three touchpoints
+  // (definition/didOpen/dispose); the executor never calls the rest of
+  // LspClient, so the partial literal cannot overlap-check.
+  // oxlint-disable-next-line anti-slop/no-chained-type-assertions
+  const client = {
+    definition: async () => ({ ok: true as const, locations: malformedOnly }),
+    didOpen: () => {},
+    dispose: async () => {},
+  } as unknown as LspClient;
+
+  const reconciled: string[] = [];
+  const result = await executeLspResolution(requests, {
+    client,
+    nodeLocator: () => "mod.target",
+    applyUpgrades: async () => {},
+    reconcileLspEdges: (filePath) => reconciled.push(filePath),
+    warmupRetryDelayMs: 0,
+  });
+
+  assert.equal(result.unresolved, 1);
+  assert.deepEqual(reconciled, [], "malformed-only reply must suppress reconciliation");
+});
+
+test("executor: empty reply stays definitive — reconciliation still runs", async () => {
+  const requests = planLspUpgrades(
+    [makeCallSite("src/a.ts", "missing", 0, "a.caller")],
+    { maxRequests: 100 },
+  ).requests;
+
+  // SAFETY: the mock implements only the executor's three touchpoints
+  // (definition/didOpen/dispose); the executor never calls the rest of
+  // LspClient, so the partial literal cannot overlap-check.
+  // oxlint-disable-next-line anti-slop/no-chained-type-assertions
+  const client = {
+    definition: async () => ({ ok: true as const, locations: [] }),
+    didOpen: () => {},
+    dispose: async () => {},
+  } as unknown as LspClient;
+
+  const reconciled: string[] = [];
+  const result = await executeLspResolution(requests, {
+    client,
+    nodeLocator: () => null,
+    applyUpgrades: async () => {},
+    reconcileLspEdges: (filePath) => reconciled.push(filePath),
+    warmupRetryDelayMs: 0,
+  });
+
+  assert.equal(result.unresolved, 1);
+  assert.deepEqual(reconciled, ["src/a.ts"]);
+});
+
 // ──────────────────────────────────────────────────────────────────────────
 // Warm-up retry (issue #1933): tsserver answers pre-project-load definition
 // requests with [] instead of an error. An empty result before the server

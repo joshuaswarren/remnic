@@ -403,6 +403,15 @@ export async function executeLspResolution(
         nodeLocator,
       );
       if (dstQName === null) {
+        // An OK reply that maps to no node is NOT a definitive not-found:
+        // every location was skipped (malformed wire shape, unindexed
+        // target), so nothing was verified. Only an EMPTY reply is
+        // definitive. Suppress reconciliation for the batch — deleting the
+        // prior edge off an indeterminate reply would retire a valid edge
+        // (coderabbit Major on #4185; same hazard class as #1914).
+        if (defResult.locations.length > 0) {
+          batchExhaustive = false;
+        }
         unresolved++;
         continue;
       }
