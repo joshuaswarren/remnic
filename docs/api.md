@@ -209,6 +209,8 @@ Each measured recall round trip must take less than 1,000 ms by default.
 Use `--repos 4` to test four repos.
 For deployed staging, pass `--url`, `--token`, and `--home-namespace` with an already seeded corpus.
 Use HTTPS for remote targets. Plain HTTP is allowed on loopback only.
+The token needs the `recall`, `memory_search`, `memory_list`, and `memory_get` operations.
+The corpus must answer `--query`. Pass `--query` when its memories do not match the default, `failing webhook deliveries under load`.
 Deployed mode skips the local file check.
 
 Recall response fields:
