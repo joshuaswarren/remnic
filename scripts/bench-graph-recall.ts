@@ -4,20 +4,9 @@
  * (`extractGraphEdges` + `queryGraph` in
  * `packages/remnic-core/src/graph-retrieval.ts`).
  *
- * The PR under test makes two per-recall improvements:
- *
- *   1. `extractGraphEdges` collects each memory's `[Source: agent=...]`
- *      citation agent ids during the entity-claim pre-scan and replays
- *      them in the authored-by pass — one `CITATION_REGEX` scan per
- *      content instead of two, and one `parseCitationFields` per match
- *      instead of two.
- *   2. `queryGraph` allocates a fresh `next` rank map per power
- *      iteration; an earlier clear+swap double-buffer regressed 4/4 ABBA
- *      runs (0.55x-0.95x) and was reverted.
- *
- * The `legacy*` functions below are verbatim ports of the pre-change
- * implementations so both arms run in one process. Each ABBA round
- * asserts deep-equal output before timing; reported numbers are medians.
+ * `extractGraphEdges` collects citation agent ids during the entity-claim
+ * pre-scan and replays them in the authored-by pass. `queryGraph` is an
+ * unchanged control. Both arms must agree before timing begins.
  *
  * Run:  pnpm exec tsx scripts/bench-graph-recall.ts
  */
@@ -37,6 +26,7 @@ import {
   type EdgeType,
   type NodeType,
 } from "../packages/remnic-core/src/graph-retrieval.js";
+import { optionalString } from "../packages/remnic-core/src/store-contract.js";
 
 interface ExtractionGraph {
   nodes: Map<string, RemnicGraphNode>;
@@ -54,7 +44,7 @@ interface CanonicalExtraction {
 }
 
 // ---------------------------------------------------------------------------
-// Verbatim pre-change ports (only names changed to legacy*).
+// Pre-change algorithms on the validated synthetic corpus below.
 // ---------------------------------------------------------------------------
 
 const LEGACY_CITATION_REGEX = /\[Source:([^\]\n[]+)\]/gi;
@@ -449,6 +439,12 @@ function makeMemories(): MemoryEdgeSource[] {
       entityRefs: i % 3 === 0 ? [`org:org-${i % 25}`, `project:proj-${i % 15}`] : undefined,
       content: `${filler} ${citations} ${filler.slice(0, 512)}`,
     });
+  }
+  // The timed legacy port uses truthiness checks on prevalidated strings.
+  for (const memory of memories) {
+    for (const field of Object.values(memory).flat()) {
+      if (field !== undefined) assert.ok(optionalString(field));
+    }
   }
   return memories;
 }

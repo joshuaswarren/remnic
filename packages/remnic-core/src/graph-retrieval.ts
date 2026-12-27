@@ -19,6 +19,8 @@
  * edge semantics.
  */
 
+import { optionalString } from "./store-contract.js";
+
 // ---------------------------------------------------------------------------
 // Node & edge type enums
 // ---------------------------------------------------------------------------
@@ -690,8 +692,8 @@ export function extractGraphEdges(
         }
       }
     }
-    const content = memory.content;
-    if (typeof content === "string" && content.length > 0) {
+    const content = optionalString(memory.content);
+    if (content) {
       CITATION_REGEX.lastIndex = 0;
       let match: RegExpExecArray | null;
       let agentIds: string[] | undefined;
