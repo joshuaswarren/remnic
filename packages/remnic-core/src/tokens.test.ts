@@ -11,6 +11,7 @@ import {
   generateToken,
   getAllValidTokenEntriesCached,
   getAllValidTokensCached,
+  listTokens,
   loadTokenStore,
   revokeToken,
   rotateRefreshToken,
@@ -48,6 +49,7 @@ test("rotation preserves the matching grant's restrictions and ignores unrelated
   const other = { ...buildTokenEntry("chatgpt"), refreshToken: "other" };
   const current = { ...buildTokenEntry("claude-ai", capabilities), refreshToken: "current" };
   saveTokenStore({ tokens: [other, current] }, tokensPath);
+  assert.doesNotMatch(JSON.stringify(listTokens(tokensPath)), /refreshToken/);
   const rotated = rotateRefreshToken((token) => token === "current", "next", tokensPath);
   assert.ok(rotated);
   assert.equal(rotated.connector, current.connector);

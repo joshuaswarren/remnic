@@ -3029,14 +3029,16 @@ test("the first resumed MCP recall enforces the recovered adapter namespace", as
     version: 1, sessions: { resumed: { name: "codex-mcp-client" } },
   }));
   const calls: EngramAccessRecallRequest[] = [];
-  // SAFETY: this route reads configRef and invokes only recall on the service.
-  const service = {
-    configRef: parseConfig({ memoryDir: dir, namespacesEnabled: true, defaultNamespace: "default" }),
-    recall: async (request: EngramAccessRecallRequest) => {
-      calls.push(request);
-      return { context: "recovered" };
-    },
-  } as EngramAccessService;
+  const service = quotaStubService();
+  const config = parseConfig({ memoryDir: dir, namespacesEnabled: true, defaultNamespace: "default" });
+  Reflect.set(service, "orchestrator", { config });
+  service.recall = async (request) => {
+    calls.push(request);
+    return {
+      query: request.query, namespace: request.namespace ?? config.defaultNamespace, context: "recovered",
+      count: 0, memoryIds: [], results: [], fallbackUsed: false, sourcesUsed: [], disclosure: "chunk",
+    };
+  };
   const server = new EngramAccessHttpServer({
     service, port: 0, mcpSessionStorePath, adminConsoleEnabled: false,
     authTokenEntriesGetter: () => [{ token: "scoped", capabilities: { version: 1, namespaces: ["codex"] } }],
@@ -3051,7 +3053,11 @@ test("the first resumed MCP recall enforces the recovered adapter namespace", as
       params: { name: "remnic.recall", arguments: { query: "test" } },
     }),
   });
-  assert.equal((await recall("resumed")).status, 200);
+  const resumed = await recall("resumed");
+  assert.equal(resumed.status, 200);
+  assert.partialDeepStrictEqual(await resumed.json(), {
+    result: { isError: false, structuredContent: { context: "recovered" } },
+  });
   assert.equal((await recall("unknown")).status, 403);
   assert.deepEqual(calls.map((call) => call.namespace), ["codex"]);
 });

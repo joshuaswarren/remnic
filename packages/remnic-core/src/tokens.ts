@@ -35,6 +35,7 @@ export interface TokenEntry {
   capabilities?: TokenCapabilities;
   /** OAuth refresh token bound to this connector entry; never accepted as a bearer access token. */
   refreshToken?: string;
+  refreshClientId?: string;
 }
 
 export interface TokenStore {
@@ -116,6 +117,7 @@ const tokenEntrySchema = z.object({
   createdAt: nonEmptyString.catch(new Date(0).toISOString()),
   capabilities: z.unknown().optional(),
   refreshToken: nonEmptyString.optional(),
+  refreshClientId: nonEmptyString.optional(),
 });
 
 function validateTokenEntry(raw: unknown, index: number): TokenEntry {
@@ -286,35 +288,39 @@ function replaceConnectorToken(store: TokenStore, entry: TokenEntry, tokensPath?
   writeTokenStore(store, tokensPath);
 }
 
-/**
- * Persist a pre-built TokenEntry into the store, replacing any existing
- * entry for the same connector. Used together with buildTokenEntry() when
- * the caller wants to defer the save until after a dependent write succeeds.
- *
- * For transactional rollback, callers should snapshot the full store via
- * loadTokenStore() BEFORE calling commitTokenEntry() and restore it with
- * saveTokenStore() on failure. A full-store snapshot handles partial writes
- * of tokens.json atomically — single-entry restore via the return value is
- * insufficient because if this function throws during saveTokenStore, the
- * return statement never executes (UXJI/UXJT fix).
- */
-export function commitTokenEntry(entry: TokenEntry, tokensPath?: string): void {
-  withTokenStoreLock(tokensPath, () => {
-    replaceConnectorToken(readTokenStore(tokensPath).store, entry, tokensPath);
+/** Rollback owns only the token installed here, never later changes to this or other grants. */
+export function commitTokenEntry(entry: TokenEntry, tokensPath?: string): () => void {
+  const { connector, token } = entry;
+  const prior = withTokenStoreLock(tokensPath, () => {
+    const { store } = readTokenStore(tokensPath);
+    const previous = store.tokens.find((candidate) => candidate.connector === connector);
+    replaceConnectorToken(store, entry, tokensPath);
+    return previous;
+  });
+  return () => withTokenStoreLock(tokensPath, () => {
+    const { store } = readTokenStore(tokensPath);
+    const index = store.tokens.findIndex((item) => item.connector === connector && item.token === token);
+    if (index < 0) return;
+    if (prior) store.tokens[index] = prior;
+    else store.tokens.splice(index, 1);
+    writeTokenStore(store, tokensPath);
   });
 }
 
 export function rotateRefreshToken(
-  matches: (credential: string) => boolean,
+  matches: (credential: string, clientId?: string) => boolean,
   nextRefreshToken: string,
   tokensPath?: string,
 ): TokenEntry | undefined {
   return withTokenStoreLock(tokensPath, () => {
     const { store } = readTokenStore(tokensPath);
-    const existing = store.tokens.find((entry) => entry.refreshToken !== undefined && matches(entry.refreshToken));
+    const existing = store.tokens.find((entry) =>
+      entry.refreshToken !== undefined && matches(entry.refreshToken, entry.refreshClientId),
+    );
     if (!existing) return undefined;
     const replacement = buildTokenEntry(existing.connector, existing.capabilities);
     replacement.refreshToken = nextRefreshToken;
+    if (existing.refreshClientId) replacement.refreshClientId = existing.refreshClientId;
     replaceConnectorToken(store, replacement, tokensPath);
     return replacement;
   });
@@ -331,7 +337,7 @@ export function generateToken(
 }
 
 export function listTokens(tokensPath?: string): TokenEntry[] {
-  return loadTokenStore(tokensPath).tokens;
+  return loadTokenStore(tokensPath).tokens.map(({ refreshToken, refreshClientId, ...listed }) => listed);
 }
 
 export function revokeToken(connector: string, tokensPath?: string): boolean {

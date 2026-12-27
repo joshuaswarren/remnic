@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { OAuthErrorResponseSchema, OAuthTokensSchema } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { openBetterSqlite3 } from "@remnic/core/runtime/better-sqlite";
 
 import {
   EngramAccessHttpServer,
@@ -328,18 +329,36 @@ test("full OAuth flow: authorize → CLI-style approve → token → authenticat
   }
 });
 
-function exchangeRefreshToken(h: Harness, refreshToken: string) {
+function exchangeRefreshToken(h: Harness, refreshToken: string, clientId = CLIENT_ID) {
   return fetch(`${h.issuer}/token`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       grant_type: "refresh_token",
       refresh_token: refreshToken,
-      client_id: CLIENT_ID,
+      client_id: clientId,
       client_secret: CLIENT_SECRET,
     }),
   });
 }
+
+test("a busy refresh transaction returns retryable 503 without consuming the grant", async (t) => {
+  const h = await startHarness();
+  t.after(h.cleanup);
+  const issued = await completeOAuthFlowDetailed(h);
+  assert.ok(issued.refresh_token);
+  const lock = openBetterSqlite3(`${h.tokensPath}-write-lock`);
+  try {
+    lock.exec("BEGIN IMMEDIATE");
+    const busy = await exchangeRefreshToken(h, issued.refresh_token);
+    assert.equal(busy.status, 503);
+    assert.ok(busy.headers.get("retry-after"));
+    assert.equal(OAuthErrorResponseSchema.parse(await busy.json()).error, "temporarily_unavailable");
+  } finally {
+    lock.close();
+  }
+  assert.equal((await exchangeRefreshToken(h, issued.refresh_token)).status, 200);
+});
 
 test("OAuth access/refresh tokens and MCP sessions survive a clean server restart", async (t) => {
   const stateDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oauth-restart-"));
@@ -363,6 +382,13 @@ test("OAuth access/refresh tokens and MCP sessions survive a clean server restar
   const sessionId = initial.headers.get("mcp-session-id");
   assert.ok(sessionId, "initialize must assign a session id before restart");
   await first.server.stop();
+
+  const differentClient = await startHarness({ clientId: "replacement-client" }, { tokensPath });
+  t.after(differentClient.cleanup);
+  const rejected = await exchangeRefreshToken(differentClient, issued.refresh_token, "replacement-client");
+  assert.equal(rejected.status, 400);
+  assert.equal(OAuthErrorResponseSchema.parse(await rejected.json()).error, "invalid_grant");
+  await differentClient.server.stop();
 
   const second = await startHarness(undefined, { tokensPath });
   t.after(second.cleanup);

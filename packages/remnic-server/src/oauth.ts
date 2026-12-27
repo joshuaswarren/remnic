@@ -60,18 +60,18 @@ import {
   InvalidGrantError,
   InvalidTokenError,
   ServerError,
+  TemporarilyUnavailableError,
 } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthServerProvider, AuthorizationParams } from "@modelcontextprotocol/sdk/server/auth/provider.js";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
-import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { OAuthErrorResponseSchema, type OAuthClientInformationFull, type OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import {
   buildTokenEntry,
   commitTokenEntry,
   rotateRefreshToken,
   type TokenEntry,
   getAllValidTokensCached,
-  loadTokenStore,
   log,
   OAUTH_APP_CONNECTOR_PREFIX,
 } from "@remnic/core";
@@ -841,6 +841,7 @@ class RemnicOAuthProvider implements OAuthServerProvider {
     const tokenEntry = {
       ...buildTokenEntry(connectorId),
       refreshToken: newOAuthRefreshToken(),
+      refreshClientId: client.client_id,
     };
     try {
       commitTokenEntry(tokenEntry, this.tokensPath);
@@ -862,13 +863,13 @@ class RemnicOAuthProvider implements OAuthServerProvider {
   }
 
   async exchangeRefreshToken(
-    _client: OAuthClientInformationFull,
+    client: OAuthClientInformationFull,
     refreshToken: string,
   ): Promise<OAuthTokens> {
     let replacement: TokenEntry | undefined;
     try {
       replacement = rotateRefreshToken(
-        (credential) => timingSafeStringEqual(credential, refreshToken),
+        (credential, clientId) => clientId === client.client_id && timingSafeStringEqual(credential, refreshToken),
         newOAuthRefreshToken(),
         this.tokensPath,
       );
@@ -876,7 +877,7 @@ class RemnicOAuthProvider implements OAuthServerProvider {
       log.warn(
         `OAuth refresh token rotation persist failed: ${err instanceof Error ? err.message : String(err)}`,
       );
-      throw new ServerError("failed to persist the rotated token; retry the refresh exchange");
+      throw new TemporarilyUnavailableError("failed to persist the rotated token; retry the refresh exchange");
     }
     if (!replacement) throw new InvalidGrantError("refresh token is invalid or expired");
     return {
@@ -955,7 +956,17 @@ export function buildOAuthApp(
 
   // SDK handlers own the protocol-critical endpoints.
   app.use("/authorize", authorizationHandler({ provider }));
-  app.use("/token", tokenHandler({ provider }));
+  app.use("/token", (_req, res, next) => {
+    // The SDK maps all non-ServerError OAuth errors to 400, including transient store failures.
+    const json = res.json.bind(res);
+    res.json = (body) => {
+      if (res.statusCode === 400 && OAuthErrorResponseSchema.safeParse(body).data?.error === "temporarily_unavailable") {
+        res.status(503).set("Retry-After", "5");
+      }
+      return json(body);
+    };
+    next();
+  }, tokenHandler({ provider }));
   app.use(mcpAuthMetadataRouter({ oauthMetadata, resourceServerUrl, resourceName: "Remnic" }));
 
   // Alias: serve the protected-resource document at the bare well-known
@@ -1123,13 +1134,14 @@ export function buildOAuthRequestHandler(
     const owned = exactPaths.has(pathname) || bundle.ownedPathPrefixes.some((prefix) => pathname.startsWith(prefix));
     if (!owned) return Promise.resolve(false);
     if (pathname === "/token") {
+      const starting = deps?.readiness?.().ready === false;
       let tokenStoreAvailable = true;
       try {
-        loadTokenStore(deps?.tokensPath);
+        // The SDK has not applied endpoint limits yet. Rotation revalidates under the lock.
+        if (!starting) getAllValidTokensCached(deps?.tokensPath);
       } catch {
         tokenStoreAvailable = false;
       }
-      const starting = deps?.readiness?.().ready === false;
       if (starting || !tokenStoreAvailable) {
         res.writeHead(503, {
           "content-type": "application/json; charset=utf-8",
