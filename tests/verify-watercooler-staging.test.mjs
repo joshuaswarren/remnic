@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import test from "node:test";
 
 import {
@@ -101,7 +102,10 @@ test("verifyDiscoveries reports nothing for an unavailable watercooler without r
   // An unavailable watercooler cannot back its claims even when it lists patterns.
   assert.deepEqual(
     await verifyDiscoveries(
-      { patterns: [pattern("project-payments", "project-checkout")], unavailable: "the search took longer than 3000 ms" },
+      {
+        patterns: [pattern("project-payments", "project-checkout")],
+        unavailable: "the search took longer than 3000 ms",
+      },
       options
     ),
     []
@@ -127,16 +131,73 @@ test("parseArgs validates the staging target and seed-set shape", () => {
   assert.throws(() => parseArgs(["--url", "http://127.0.0.1:1", "--token", "t"]), /--home-namespace is required/);
   assert.throws(() => parseArgs(["--token", "t"]), /only valid with --url/);
   assert.throws(() => parseArgs(["--format"]), /unknown flag/);
+  assert.throws(() => parseArgs(["--url", "file:///tmp/staging"]), /HTTP\(S\) base URL/);
   const external = parseArgs(["--url", "http://127.0.0.1:1/", "--token", "t", "--home-namespace", "project-x"]);
   assert.equal(external.url, "http://127.0.0.1:1");
   assert.equal(external.homeNamespace, "project-x");
 });
 
-test("redactKeyMaterial strips keys and secrets but keeps the rest of the line", () => {
-  assert.equal(
-    redactKeyMaterial('openaiApiKey="sk-abcdefghijklmnop" at /tmp/x'),
-    "openaiApiKey=[redacted] at /tmp/x"
+test("deployed staging verifies browsed discoveries and rejects failed warm recalls", async (t) => {
+  const stored = { id: "0", path: "/memories/0.md", content: LESSON };
+  let discovery = pattern("project-payments", "project-checkout");
+  let flagged = 0;
+  let failWarm = false;
+  const server = createServer(async (request, response) => {
+    const route = new URL(request.url, "http://localhost");
+    const namespace = route.searchParams.get("namespace");
+    response.setHeader("content-type", "application/json");
+    if (route.pathname === "/engram/v1/recall") {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      if (!JSON.parse(body).watercooler) response.end(JSON.stringify({ latencyMs: 1 }));
+      else if (++flagged > 1 && failWarm) {
+        response.statusCode = 503;
+        response.end(JSON.stringify({ error: "unavailable" }));
+      } else response.end(JSON.stringify({ watercooler: { patterns: [discovery] } }));
+    } else if (route.pathname === "/engram/v1/memories") {
+      const memories = route.searchParams.get("offset") === "1" ? [stored] : [{ id: "x", path: "/other/0.md" }];
+      response.end(JSON.stringify({ namespace, total: 2, memories }));
+    } else {
+      response.end(JSON.stringify({ namespace, found: true, memory: stored }));
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(
+    () =>
+      new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections();
+      })
   );
+
+  const args = [
+    "--url",
+    `http://127.0.0.1:${server.address().port}`,
+    "--token",
+    "test-token",
+    "--home-namespace",
+    "project-home",
+  ];
+  const passed = await runWatercoolerStagingVerification(args);
+  assert.deepEqual(passed.failures, []);
+  assert.match(passed.checks.find((check) => check.name === "discovery-verified")?.detail, /remote disk check skipped/);
+
+  discovery = pattern("project-payments");
+  const single = await runWatercoolerStagingVerification(args);
+  assert.equal(single.ok, false);
+  assert.match(single.failures.join("\n"), /adjacent-repo-discovery/);
+
+  discovery = pattern("project-payments", "project-checkout");
+  flagged = 0;
+  failWarm = true;
+  const failed = await runWatercoolerStagingVerification(args);
+  assert.equal(failed.discoveries[0]?.verified, true);
+  assert.equal(failed.ok, false);
+  assert.match(failed.failures.join("\n"), /warm.*HTTP 503/);
+});
+
+test("redactKeyMaterial strips keys and secrets but keeps the rest of the line", () => {
+  assert.equal(redactKeyMaterial('openaiApiKey="sk-abcdefghijklmnop" at /tmp/x'), "openaiApiKey=[redacted] at /tmp/x");
   assert.equal(redactKeyMaterial("nothing secret here"), "nothing secret here");
 });
 
