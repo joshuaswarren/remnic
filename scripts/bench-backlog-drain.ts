@@ -7,6 +7,10 @@
  *
  *   node_modules/.bin/tsx scripts/bench-backlog-drain.ts [--seconds 60] [--concurrency 1] [--stuck 16]
  *
+ * --worker runs with the standalone worker's slot policy. --pressure fills
+ * the live session cap with a mix of one-turn and 48-turn sessions. Compare
+ * completed claims as well as model throughput: a partial drain isn't a slot.
+ *
  * The backlog has the shape that stalled a deployment in December 2026:
  *   - The first claim page holds only sessions whose first batch the model
  *     cannot parse. The batches behind it are fine.
@@ -55,6 +59,8 @@ const { values } = parseArgs({
     seconds: { type: "string", default: "60" },
     concurrency: { type: "string", default: "1" },
     stuck: { type: "string", default: String(FIRST_PAGE) },
+    worker: { type: "boolean", default: false },
+    pressure: { type: "boolean", default: false },
   },
 });
 const seconds = Number(values.seconds);
@@ -64,8 +70,8 @@ if (!(seconds > 0) || !Number.isInteger(concurrency) || concurrency < 1 || !(stu
   throw new Error("--seconds must be positive, --concurrency a positive integer and --stuck zero or more");
 }
 
-function sessionTurns(key: string, stuck: boolean): BufferTurn[] {
-  return Array.from({ length: TURNS_PER_SESSION }, (_, index) => {
+function sessionTurns(key: string, stuck: boolean, length: number): BufferTurn[] {
+  return Array.from({ length }, (_, index) => {
     const head = `${stuck && index === 0 ? STUCK_MARK : "turn"} ${index} of ${key}. `;
     return {
       role: index % 2 === 0 ? "user" : "assistant",
@@ -107,12 +113,13 @@ try {
       extractionPromptMaxChars: BATCH_CHARS,
       extractionRetryScheduleMs: [RETRY_BASE_MS, RETRY_BASE_MS, RETRY_BASE_MS],
       extractionBreakerCooldownMs: BREAKER_COOLDOWN_MS,
-      bufferMaxSessions: 4_000,
+      bufferMaxSessions: values.pressure ? LIVE_SESSIONS + 1 : 4_000,
       localLlmEnabled: true,
       localLlmModel: "bench-model",
     })
   );
   stubExtraction(orchestrator, modelReply);
+  if (values.worker) orchestrator.extractionQueueCoordinator.useDedicatedDrainWorkerSlots();
 
   // Claims are listed by file name, so the first names are the first page.
   const claimKeys = Array.from({ length: CLAIMS }, (_, index) => `claimed-${index}`).sort((left, right) =>
@@ -120,9 +127,12 @@ try {
   );
   const liveKeys = Array.from({ length: LIVE_SESSIONS }, (_, index) => `live-${index}`);
   const claims = orchestrator.storage.bufferDrainClaims();
+  let total = 0;
   for (const [index, key] of [...claimKeys, ...liveKeys].entries()) {
+    const length = values.pressure && index >= CLAIMS ? (index % 4 === 0 ? 1 : 48) : TURNS_PER_SESSION;
+    total += length;
     await orchestrator.storage.saveBufferSession(key, {
-      turns: sessionTurns(key, index < stuckSessions),
+      turns: sessionTurns(key, index < stuckSessions, length),
       lastExtractionAt: null,
       extractionCount: 0,
     });
@@ -139,7 +149,6 @@ try {
     });
   }
 
-  const total = (CLAIMS + LIVE_SESSIONS) * TURNS_PER_SESSION;
   const scheduler = wireBacklogScheduler(orchestrator, {
     pollMs: POLL_MS,
     retryBaseMs: RETRY_BASE_MS,
@@ -151,6 +160,8 @@ try {
   const elapsed = (performance.now() - startedMs) / 1_000;
   const extracted = new Set(good.flat().map((turn) => `${turn.sessionKey} ${turn.timestamp}`));
   const sessions = new Set(good.flat().map((turn) => turn.sessionKey));
+  const sessionsDrained = scheduler.snapshot().counters.processed;
+  const modelCalls = good.length + failedCalls;
   await scheduler.stop();
   console.log(
     JSON.stringify({
@@ -162,7 +173,8 @@ try {
       turnsPerSecond: Number((extracted.size / elapsed).toFixed(2)),
       sessionsReached: sessions.size,
       liveSessionsReached: liveKeys.filter((key) => sessions.has(key)).length,
-      modelCalls: good.length + failedCalls,
+      sessionsDrained,
+      modelCalls,
       failedCalls,
     })
   );

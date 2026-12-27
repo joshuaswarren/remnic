@@ -487,6 +487,9 @@ export class SmartBuffer {
       if (this.peekEntry(bufferKey) === null) {
         this.makeRoomForEntryUnlocked();
         if (Object.keys(this.state.entries ?? {}).length >= this.maxSessionEntries) {
+          await this.persistence.reclaimClaimedEntry(this.storage, this.state, new Set());
+        }
+        if (Object.keys(this.state.entries ?? {}).length >= this.maxSessionEntries) {
           log.warn(`buffer[${bufferKey}]: durable capture refused at the session-entry cap (${this.maxSessionEntries})`);
           return this.ingress.refuseOne(turn);
         }
@@ -525,6 +528,7 @@ export class SmartBuffer {
       },
       enqueueMutation: (work) => self.enqueueMutation(work),
       loadUnlocked: () => self.loadUnlocked(),
+      reclaimClaimedEntry: (exclude) => self.persistence.reclaimClaimedEntry(self.storage, self.state, exclude),
       peekEntry: (bufferKey) => self.peekEntry(bufferKey),
       recordTurnUnlocked: (bufferKey, turn) => self.recordTurnUnlocked(bufferKey, turn),
       completeAddTurnOutcome: (bufferKey, turn, mutation) =>
@@ -561,7 +565,9 @@ export class SmartBuffer {
       await this.loadUnlocked();
       if (
         this.peekEntry(bufferKey) === null &&
-        !canAdmitNewEntryUnlocked(this.state.entries ?? {}, bufferKey, this.maxSessionEntries, EVICTION_HOOKS)
+        !canAdmitNewEntryUnlocked(this.state.entries ?? {}, bufferKey, this.maxSessionEntries, EVICTION_HOOKS) &&
+        (!(await this.persistence.reclaimClaimedEntry(this.storage, this.state, new Set())) ||
+          !canAdmitNewEntryUnlocked(this.state.entries ?? {}, bufferKey, this.maxSessionEntries, EVICTION_HOOKS))
       ) {
         throw this.ingress.refuseThrow(turn, new BufferAdmissionRefusedError(bufferKey, this.maxSessionEntries));
       }

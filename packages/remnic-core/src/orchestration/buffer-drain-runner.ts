@@ -14,6 +14,7 @@ import type { BufferDrainClaims, DrainLease } from "../storage/buffer-drain-clai
 import type { BufferEntryState, BufferState, BufferTurn, PluginConfig } from "../types.js";
 import { ExtractionDrain, SLICE_ENDED_REASON } from "./extraction-drain.js";
 import type { ExtractionRunResult } from "./extraction-run.js";
+import { withDrainFactLockBudget } from "./fact-dedup-window.js";
 import { selfDeps } from "./self-deps.js";
 import { TurnIngestionCoordinator, type TurnIngestionDeps } from "./turn-ingestion.js";
 
@@ -336,7 +337,7 @@ function buildClaimExecution(
           headerConnector(sourceConnector)
         ).conversation.length;
       },
-      runExtraction: (turns, runOptions) => isolatedRun.runExtraction(turns, runOptions),
+      runExtraction: (turns, runOptions) => withDrainFactLockBudget(() => isolatedRun.runExtraction(turns, runOptions)),
       getStorage: () => ingestionDeps.getStorage(),
       buffer: claimBuffer,
     },
