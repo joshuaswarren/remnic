@@ -47,7 +47,10 @@ function makeCandidates(n: number, chars: number, seedBase: number): DirectAnswe
   return Array.from({ length: n }, (_, i) => ({
     memory: {
       path: `mem/${seedBase + i}.md`,
-      content: content(seedBase + i + 1, chars),
+      // The id token makes every candidate's searchable text unique — across
+      // candidates and across reps — so the distinct arm is genuinely cold even
+      // when --chars is small enough that the word stream would collide.
+      content: `m${seedBase + i} ${content(seedBase + i + 1, chars)}`,
       frontmatter: {
         id: `m${seedBase + i}`,
         category: "fact",

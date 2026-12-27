@@ -65,6 +65,14 @@ export interface DirectAnswerInput {
    * `entityRef` are allowed through regardless.
    */
   queryEntityRefs?: string[];
+  /**
+   * Internal: the searchable-token cache generation observed when the recall
+   * started (see getSearchableTokenCacheGeneration).  An insert made from an
+   * older generation is skipped — a store lock cleared the cache while this
+   * recall's reads were in flight, and its pre-lock plaintext must not be
+   * re-retained (plaintext-removal contract).
+   */
+  tokenCacheGeneration?: number;
 }
 
 export type DirectAnswerReason =
@@ -359,10 +367,21 @@ function countTokenOverlap(queryTokens: Set<string>, valueTokens: ReadonlySet<st
 // what bounds retention.
 const SEARCHABLE_TOKEN_CACHE_LIMIT = 1024;
 const searchableTokenCache = new Map<string, ReadonlySet<string>>();
+let searchableTokenCacheGeneration = 0;
+
+/** The current token-cache generation; every clear increments it.  Read it
+ *  before starting an awaited recall and hand it back as `tokenCacheGeneration`
+ *  so a lock that lands mid-recall cannot be undone by a late cache insert. */
+export function getSearchableTokenCacheGeneration(): number {
+  return searchableTokenCacheGeneration;
+}
 
 /** Token set for a candidate's searchable text, shared across recalls (the
- *  "searchable-token-sets" cache layer; see the cache comment above). */
-export function searchableTokenSet(searchable: string): ReadonlySet<string> {
+ *  "searchable-token-sets" cache layer; see the cache comment above).  When
+ *  `generation` names a generation older than the current one, the computed
+ *  set is returned but NOT retained: the cache was cleared (lock/purge) while
+ *  the caller's reads were in flight. */
+export function searchableTokenSet(searchable: string, generation?: number): ReadonlySet<string> {
   const hit = searchableTokenCache.get(searchable);
   if (hit !== undefined) {
     searchableTokenCache.delete(searchable);
@@ -370,17 +389,22 @@ export function searchableTokenSet(searchable: string): ReadonlySet<string> {
     return hit;
   }
   const tokens = normalizeRecallTokenSet(searchable);
-  if (searchableTokenCache.size >= SEARCHABLE_TOKEN_CACHE_LIMIT) {
-    const oldest = searchableTokenCache.keys().next();
-    if (!oldest.done) searchableTokenCache.delete(oldest.value);
+  if (generation === undefined || generation === searchableTokenCacheGeneration) {
+    if (searchableTokenCache.size >= SEARCHABLE_TOKEN_CACHE_LIMIT) {
+      const oldest = searchableTokenCache.keys().next();
+      if (!oldest.done) searchableTokenCache.delete(oldest.value);
+    }
+    searchableTokenCache.set(searchable, tokens);
   }
-  searchableTokenCache.set(searchable, tokens);
   return tokens;
 }
 
 /** Drop every retained searchable text + token set (lock path: the
- *  plaintext-removal contract requires the references released). */
+ *  plaintext-removal contract requires the references released).  Bumps the
+ *  generation so in-flight recalls that started before the clear do not
+ *  reinsert their pre-lock text. */
 export function clearSearchableTokenCache(): void {
+  searchableTokenCacheGeneration += 1;
   searchableTokenCache.clear();
 }
 
@@ -403,7 +427,7 @@ export function hasSearchableTokenCacheEntries(): boolean {
  *   7. otherwise → "eligible"
  */
 export function isDirectAnswerEligible(input: DirectAnswerInput): DirectAnswerResult {
-  const { query, candidates, config, queryEntityRefs } = input;
+  const { query, candidates, config, queryEntityRefs, tokenCacheGeneration } = input;
 
   if (!config.enabled) {
     return {
@@ -481,7 +505,7 @@ export function isDirectAnswerEligible(input: DirectAnswerInput): DirectAnswerRe
   const requiredUnicodeTokens = requiredSegmentableUnicodeTokens(queryTokens);
   const scored: ScoredCandidate[] = working.map((candidate) => {
     const searchable = `${candidate.memory.frontmatter.tags?.join(" ") ?? ""} ${candidate.memory.content}`.trim();
-    const searchableTokens = searchableTokenSet(searchable);
+    const searchableTokens = searchableTokenSet(searchable, tokenCacheGeneration);
     // The min-token-length-1 set is only consulted when a mixed-script token is
     // missing from the default set; Latin-only recalls never pay for it.
     let requiredTokens: ReadonlySet<string> | undefined;
