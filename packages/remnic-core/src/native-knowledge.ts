@@ -5,7 +5,7 @@ import { log } from "./logger.js";
 import { writeJsonFileAtomic } from "./json-store.js";
 import { mapInBatches } from "./map-in-batches.js";
 import { isRecord, optionalString } from "./store-contract.js";
-import { compileGlobs, isSubtreeExcludePattern, listMarkdownFiles, matchesCompiledGlobs, readWorkspaceFileRevision, resolveFileCandidates } from "./native-knowledge-file-walk.js";
+import { compileGlobs, listMarkdownFiles, matchesCompiledGlobs, readWorkspaceFileRevision, resolveFileCandidates } from "./native-knowledge-file-walk.js";
 import type {
   NativeKnowledgeConfig,
   NativeKnowledgeObsidianVaultConfig,
@@ -1285,11 +1285,8 @@ async function refreshOpenClawWorkspaceArtifacts(
   configKey: string,
   previousState: OpenClawWorkspaceSyncState | null,
 ): Promise<OpenClawWorkspaceSyncResult> {
-  // Only subtree patterns may prune during the walk. File-scoped patterns
-  // still filter candidates below without hiding their descendants.
   const allExcludes = compileGlobs(adapter.excludeGlobs);
-  const walkPrunes = adapter.excludeGlobs.filter(isSubtreeExcludePattern);
-  const listedFiles = await listMarkdownFiles(options.workspaceDir, compileGlobs(walkPrunes));
+  const listedFiles = await listMarkdownFiles(options.workspaceDir, adapter);
   if (listedFiles === null) return workspaceSnapshotResult(statePath);
 
   const previousFiles = previousState?.files ?? {};
