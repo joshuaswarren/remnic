@@ -13,7 +13,7 @@
 import test from "node:test";
 import { execFileSync } from "node:child_process";
 import { installConnector } from "../../packages/remnic-core/src/connectors/index.ts";
-import { buildTokenEntry, commitTokenEntry, rotateRefreshToken } from "@remnic/core/tokens";
+import { buildTokenEntry, commitTokenEntry, loadTokenStore, rotateRefreshToken } from "@remnic/core/tokens";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -56,8 +56,10 @@ test("hermes connector has expected capabilities", () => {
 test("installConnector issues a token for an HTTP connector", () => {
   withTempHome((home) => {
     assert.equal(installConnector({ connectorId: "replit", config: {} }).status, "installed");
-    const store = JSON.parse(fs.readFileSync(path.join(home, ".remnic", "tokens.json"), "utf8"));
-    assert.partialDeepStrictEqual(store, { tokens: [{ connector: "replit" }] });
+    const { tokens } = loadTokenStore(path.join(home, ".remnic", "tokens.json"));
+    assert.equal(tokens.length, 1);
+    assert.equal(tokens[0].connector, "replit");
+    assert.match(tokens[0].token, /^remnic_rl_/);
   });
 });
 

@@ -1127,7 +1127,7 @@ test("OAuthState.reviveCode: a persist failure can un-burn the code so the excha
   );
 });
 
-test("token exchange: persist failure returns 500 and preserves the code; retry after recovery succeeds once", async () => {
+test("token exchange: store failures return retryable 503 and preserve the code for one successful exchange", async () => {
   // tokensPath lives in a read-only directory, so token-store LOAD (file
   // absent → empty) works but the WRITE fails with EACCES — forcing the
   // real catch in exchangeAuthorizationCode without breaking reads.
@@ -1195,19 +1195,24 @@ test("token exchange: persist failure returns 500 and preserves the code; retry 
         }),
       });
 
-    // Persist fails → 500 server_error, no token minted.
-    const failed = await exchange();
-    assert.equal(failed.status, 500);
-    assert.equal(((await failed.json()) as { error?: string }).error, "server_error");
-    assert.deepEqual([...getAllValidTokenEntriesCached(tokensPath)], [], "no token may be persisted on failure");
-
-    // Recover: restore write permission so the token store can persist.
+    const expectRetryable = async () => {
+      const failed = await exchange();
+      assert.equal(failed.status, 503);
+      assert.ok(failed.headers.get("retry-after"));
+      assert.equal(OAuthErrorResponseSchema.parse(await failed.json()).error, "temporarily_unavailable");
+    };
+    await expectRetryable();
     await chmod(roDir, 0o755);
+    // A warm cache passes the availability probe, but commit must still read the damaged store.
+    assert.deepEqual([...getAllValidTokenEntriesCached(tokensPath)], [], "no token may be persisted on failure");
+    await writeFile(tokensPath, "{");
+    await expectRetryable();
+    await rm(tokensPath);
     const ok = await exchange();
     assert.equal(ok.status, 200, `retry must succeed after recovery: ${await ok.clone().text()}`);
     assert.match(((await ok.json()) as { access_token: string }).access_token, /^remnic_cg_/);
 
-    // Single-use preserved: a third attempt with the now-spent code fails.
+    // Single-use preserved: replaying the now-spent code fails.
     const replay = await exchange();
     assert.equal(replay.status, 400);
     assert.equal(((await replay.json()) as { error?: string }).error, "invalid_grant");

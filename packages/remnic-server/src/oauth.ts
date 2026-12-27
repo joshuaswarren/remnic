@@ -59,7 +59,6 @@ import { createOAuthMetadata, mcpAuthMetadataRouter } from "@modelcontextprotoco
 import {
   InvalidGrantError,
   InvalidTokenError,
-  ServerError,
   TemporarilyUnavailableError,
 } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthServerProvider, AuthorizationParams } from "@modelcontextprotocol/sdk/server/auth/provider.js";
@@ -852,7 +851,7 @@ class RemnicOAuthProvider implements OAuthServerProvider {
           err instanceof Error ? err.message : String(err)
         }`,
       );
-      throw new ServerError("failed to persist the issued token; retry the exchange");
+      throw new TemporarilyUnavailableError("failed to persist the issued token; retry the exchange");
     }
     log.info(`OAuth token issued for connector "${connectorId}" (client=${client.client_id})`);
     return {
