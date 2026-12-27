@@ -53,7 +53,7 @@ receipt are not allowed here. Include the full ledger of issues/PRs the audit fi
 
 ### Other receipts worth keeping
 
-- [#{{issue}}]({{link}}) — {{verbatim quote or number}}.
+- {{Link to the issue and quote the observed result.}}
 
 ## honest_negative_results
 
@@ -69,9 +69,10 @@ audit did not clear. A teardown without its negatives oversells the method.}}
 ./scripts/repro-teardown-{{N}}-{{slug}}.sh
 ```
 
-{{The script that re-runs the audit steps, what each step does, and what it skips loudly
-when tooling is missing. One `[receipt]` line per step; exit status reflects verification
-failures only.}}
+{{Link to the reproduce script and give the command, required tools, and working
+directory. Describe what the script checks and what it skips. Print one `[receipt]`
+line per step and exit nonzero if verification fails. See the
+[maintenance audit example](./2026-12-24-forensic-audit.md#reproduce).}}
 
-{{Sample output from the publish run is committed in
-`teardowns/{{YYYY-MM-DD}}-{{slug}}.receipts.log` alongside this document.}}
+{{Link to the raw output from the publish run. Keep the log alongside this document.
+Remove secrets and identifying details before you commit it.}}

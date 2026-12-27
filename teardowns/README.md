@@ -1,11 +1,10 @@
 # Teardowns
 
-Raw-receipt teardowns: forensic audits of remnic subsystems, refactored into a
-repeatable template so the next teardown starts from a form, not a blank page.
+Raw-receipt teardowns are forensic audits of remnic subsystems. Read them on the
+[public teardown site](https://joshuaswarren.github.io/remnic/teardowns/).
 
-House rule this template serves (AGENTS.md): the currency is a durable receipt — a
-merged PR, a passing test run, command output, a linked GitHub issue. No receipt, no
-credit.
+The rule is simple: every claim needs a durable receipt — a merged PR, a passing
+test run, command output, or a linked issue. No receipt, no credit.
 
 ## The template
 
@@ -40,6 +39,11 @@ that re-runs the audit steps:
 - Optional steps (network, toolchain) skip loudly with a receipt instead of failing.
 - Exit status reflects verification failures only.
 - Machine-independent: no absolute home paths, no machine names, `~`/`$HOME` in examples.
+
+## Preview the site
+
+From the repository root, run `uvx --from mkdocs==1.6.1 mkdocs serve`.
+Open <http://127.0.0.1:8000/remnic/teardowns/>.
 
 ## Index
 
