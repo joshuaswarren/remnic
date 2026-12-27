@@ -196,10 +196,16 @@ because a teardown without its negatives oversells the method.
 ```
 
 The script reproduces the audit steps against the current tree and prints one
-`[receipt]` line per step. It runs repository code without an install: through `tsx`
-when the repo has one (`node_modules/.bin/tsx`, or `REMNIC_TSX_BIN`), otherwise through
-Node's built-in TypeScript support (Node >= 22.15, probed first). With neither, the
-measurement skips loudly.
+`[receipt]` line per step. It runs repository code through `tsx` when the repo has one
+(`node_modules/.bin/tsx`, or `REMNIC_TSX_BIN`), otherwise through Node's built-in
+TypeScript support (Node >= 22.15, probed first). Without an install the governance
+pass, the candidate index and the ledger receipts still run: none of them imports
+anything beyond Node. The contradiction scan's module graph imports the repo's
+dependencies (`zod` first), so its tag-pass rows skip loudly, naming the missing
+package, until they are installed; with them the same run adds rows of indexed
+1,163 → 3,017 → 6,218 candidates at the audit's scales, 5.35x, output-identical to
+the every-pair reference at all three scales. With neither runner, the measurement
+skips loudly.
 
 1. Environment receipt (date, HEAD, node version, runner).
 2. Recount the audit ledger twice. Live, through `gh` (issues created 2026-12-24;
@@ -215,9 +221,10 @@ measurement skips loudly.
    work instead of timing it — the every-pair count of the #4042 shape (n(n−1)/2, the
    model figure above) against the pairs the #4044 candidate index actually enumerates,
    for the governance near-duplicate pass and the contradiction tag pass, with
-   every-pair references checking output identity. Three shapes: a density-constant
-   corpus (gated on near-linear growth), the first generator's corpus (reported, see
-   negative #1), and the look-alike worst case. Wall-clock is printed as context only.
+   every-pair references checking output identity. Three governance shapes: a
+   density-constant corpus (gated on near-linear growth), the first generator's corpus
+   (reported, see negative #1), and the look-alike worst case. Wall-clock is printed
+   as context only.
 5. Re-derive each of the eight `honest_negative_results` below as a receipt, from the
    snapshot table and the live ledger, and fail if the draft stops citing a figure the
    receipts restate.

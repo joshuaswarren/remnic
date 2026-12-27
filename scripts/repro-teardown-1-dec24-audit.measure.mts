@@ -3,11 +3,14 @@
 // teardowns/2026-12-24-forensic-audit.md (its Method, Receipts, and required
 // honest_negative_results sections).
 //
-// Runs repository code without an install: under tsx, or under Node's
-// built-in TypeScript support (>= 22.15) when the shell sets
-// REMNIC_NATIVE_TS=1. In native mode a resolve hook below maps the
-// repository's `.js` import specifiers onto the `.ts` sources, so the
+// Runs under tsx, or under Node's built-in TypeScript support (>= 22.15) when
+// the shell sets REMNIC_NATIVE_TS=1. In native mode a resolve hook below maps
+// the repository's `.js` import specifiers onto the `.ts` sources, so the
 // repository modules are imported dynamically — after the hook is in place.
+// The governance pass and the candidate index import nothing beyond Node, so
+// they run on a checkout with no install at all. The contradiction scan's
+// module graph imports the repo's dependencies (zod first), so its tag-pass
+// rows need an install and skip loudly without one.
 //
 // Fixed budget: the corpora are seeded and the scales are the audit's, so the
 // ablation rows are work counts (the every-pair model count, candidate
@@ -78,17 +81,33 @@ type ScanModule = typeof import("../packages/remnic-core/src/contradiction/contr
 
 let governance: GovernanceModule;
 let buildJaccardCandidateIndex: IndexModule["buildJaccardCandidateIndex"];
-let generatePairs: ScanModule["generatePairs"];
 try {
   governance = await import("../packages/remnic-core/src/maintenance/semantic-duplicate-candidates.js");
   ({ buildJaccardCandidateIndex } = await import("../packages/remnic-core/src/utils/jaccard-candidate-index.js"));
-  ({ generatePairs } = await import("../packages/remnic-core/src/contradiction/contradiction-scan.js"));
 } catch (error) {
   fail(
-    `repository modules failed to load (${error instanceof Error ? error.message : String(error)}) — the #4044 fix shape may have moved; update teardown #1 receipts`,
+    `the governance pass and the candidate index failed to load (${error instanceof Error ? error.message : String(error)})` +
+      " — neither imports anything beyond Node, so the #4044 fix shape may have moved; update teardown #1 receipts",
   );
 }
 const { findSemanticDuplicatePairs, normalizeContent, compareCanonicalPreference } = governance;
+
+// The scan's module graph reaches the repo's dependencies, so on a checkout
+// without an install it does not load. That is a skip with a receipt, not a
+// verification failure: the governance rows, the worst case and the ledger
+// receipts stand without it.
+let generatePairs: ScanModule["generatePairs"] | null = null;
+let scanSkip = "";
+try {
+  ({ generatePairs } = await import("../packages/remnic-core/src/contradiction/contradiction-scan.js"));
+} catch (error) {
+  // The loader's message carries the checkout's absolute path; receipts stay machine-independent.
+  const repoRoot = new URL("../", import.meta.url).pathname;
+  const reason = (error instanceof Error ? (error.message ?? "") : String(error)).split("\n")[0].replaceAll(repoRoot, "");
+  scanSkip =
+    `SKIP contradiction tag pass: generatePairs did not load (${reason});` +
+    " its module graph imports the repo's dependencies — install them (or set REMNIC_TSX_BIN) and the tag-pass rows return";
+}
 
 // ── Corpora (synthetic, seeded — honest_negative_results #3) ────────────────
 
@@ -474,52 +493,60 @@ receipt(
 
 const TOPIC_OVERLAP_FLOOR = 0.4; // the contradictionScan default
 const UNCAPPED = Number.MAX_SAFE_INTEGER;
-const scanIndexed = new Map<number, number>();
-
-for (const n of AUDIT_SCALES) {
-  const corpus = makeTagCorpus(n);
-  const universe = pairUniverse(n);
-  const ordered = [...corpus].sort((left, right) => left.frontmatter.id.localeCompare(right.frontmatter.id));
-  const lowered = ordered.map((memory) => new Set((memory.frontmatter.tags ?? []).map((tag) => tag.toLowerCase())));
-  const index: CandidateIndex = buildJaccardCandidateIndex(lowered, TOPIC_OVERLAP_FLOOR);
-  let indexed = 0;
-  for (let at = 0; at < lowered.length; at += 1) indexed += index.after(at).length;
-  scanIndexed.set(n, indexed);
-  const reference = everyPairScan(corpus, TOPIC_OVERLAP_FLOOR, UNCAPPED);
-  const started = performance.now();
-  const result = await generatePairs(
-    asMemories(corpus),
-    () => undefined,
-    { enabled: true, topicOverlapFloor: TOPIC_OVERLAP_FLOOR, maxPairsPerRun: UNCAPPED, cooldownDays: 30 },
-    undefined,
-    new Map(),
+let scanGrowth: number | null = null;
+if (generatePairs) {
+  const scanIndexed = new Map<number, number>();
+  for (const n of AUDIT_SCALES) {
+    const corpus = makeTagCorpus(n);
+    const universe = pairUniverse(n);
+    const ordered = [...corpus].sort((left, right) => left.frontmatter.id.localeCompare(right.frontmatter.id));
+    const lowered = ordered.map((memory) => new Set((memory.frontmatter.tags ?? []).map((tag) => tag.toLowerCase())));
+    const index: CandidateIndex = buildJaccardCandidateIndex(lowered, TOPIC_OVERLAP_FLOOR);
+    let indexed = 0;
+    for (let at = 0; at < lowered.length; at += 1) indexed += index.after(at).length;
+    scanIndexed.set(n, indexed);
+    const reference = everyPairScan(corpus, TOPIC_OVERLAP_FLOOR, UNCAPPED);
+    const started = performance.now();
+    const result = await generatePairs(
+      asMemories(corpus),
+      () => undefined,
+      { enabled: true, topicOverlapFloor: TOPIC_OVERLAP_FLOOR, maxPairsPerRun: UNCAPPED, cooldownDays: 30 },
+      undefined,
+      new Map(),
+    );
+    const ms = performance.now() - started;
+    const shipped = result.pairs.map((pair) => [pair.idA, pair.idB].sort().join("|")).sort();
+    if (JSON.stringify(shipped) !== JSON.stringify(reference)) {
+      fail(
+        `output identity broke at n=${n}: the every-pair tag reference queued ${reference.length} candidates and the indexed scan ${shipped.length}` +
+          " — the #4044 contract changed; update teardown #1 receipts",
+      );
+    }
+    receipt(
+      `ablation | contradiction scan, sparse tags | audit-shaped | n=${fmt(n)} | every-pair pairs ${fmt(universe)} (model)` +
+        ` | indexed ${fmt(indexed)} | reduction ${(universe / Math.max(indexed, 1)).toFixed(0)}x` +
+        ` | queued ${shipped.length} (entity strategy + tag pass), every-pair reference identical`,
+    );
+    receipt(
+      `timing (informational, one run per cell) | contradiction scan, sparse tags | n=${fmt(n)} | ${ms.toFixed(1)} ms | queued=${shipped.length}`,
+    );
+  }
+  scanGrowth = (scanIndexed.get(2000) ?? 0) > 0 ? (scanIndexed.get(10000) ?? 0) / (scanIndexed.get(2000) ?? 1) : 0;
+  cited(
+    `indexed ${fmt(scanIndexed.get(2000) ?? 0)} → ${fmt(scanIndexed.get(5000) ?? 0)} → ${fmt(scanIndexed.get(10000) ?? 0)} candidates` +
+      ` at the audit's scales, ${scanGrowth.toFixed(2)}x`,
   );
-  const ms = performance.now() - started;
-  const shipped = result.pairs.map((pair) => [pair.idA, pair.idB].sort().join("|")).sort();
-  if (JSON.stringify(shipped) !== JSON.stringify(reference)) {
+  if (scanGrowth >= 15) {
     fail(
-      `output identity broke at n=${n}: the every-pair tag reference queued ${reference.length} candidates and the indexed scan ${shipped.length}` +
-        " — the #4044 contract changed; update teardown #1 receipts",
+      `SHAPE FAIL: tag-indexed growth 10000/2000 = ${scanGrowth.toFixed(2)}x looks quadratic (>= 15; pure pair scans grow ~${EVERY_PAIR_GROWTH.toFixed(0)}x)`,
     );
   }
   receipt(
-    `ablation | contradiction scan, sparse tags | audit-shaped | n=${fmt(n)} | every-pair pairs ${fmt(universe)} (model)` +
-      ` | indexed ${fmt(indexed)} | reduction ${(universe / Math.max(indexed, 1)).toFixed(0)}x` +
-      ` | queued ${shipped.length} (entity strategy + tag pass), every-pair reference identical`,
+    `ablation shape | contradiction scan, sparse tags: indexed growth 10000/2000 = ${scanGrowth.toFixed(2)}x against every-pair ${EVERY_PAIR_GROWTH.toFixed(2)}x (gate < 15x) — post-fix shape OK`,
   );
-  receipt(
-    `timing (informational, one run per cell) | contradiction scan, sparse tags | n=${fmt(n)} | ${ms.toFixed(1)} ms | queued=${shipped.length}`,
-  );
+} else {
+  receipt(scanSkip);
 }
-const scanGrowth = (scanIndexed.get(2000) ?? 0) > 0 ? (scanIndexed.get(10000) ?? 0) / (scanIndexed.get(2000) ?? 1) : 0;
-if (scanGrowth >= 15) {
-  fail(
-    `SHAPE FAIL: tag-indexed growth 10000/2000 = ${scanGrowth.toFixed(2)}x looks quadratic (>= 15; pure pair scans grow ~${EVERY_PAIR_GROWTH.toFixed(0)}x)`,
-  );
-}
-receipt(
-  `ablation shape | contradiction scan, sparse tags: indexed growth 10000/2000 = ${scanGrowth.toFixed(2)}x against every-pair ${EVERY_PAIR_GROWTH.toFixed(2)}x (gate < 15x) — post-fix shape OK`,
-);
 
 // ── The snapshot ledger and honest_negative_results, re-derived from the draft
 
@@ -635,8 +662,9 @@ receipt(
 );
 receipt(
   `negative #2: single-run methodology — one run per cell, no repeats, no variance; read the ratio, not the absolute times:` +
-    ` indexed 10000/2000 = ${sparseGrowth.toFixed(2)}x (governance) and ${scanGrowth.toFixed(2)}x (tag pass) on density-constant corpora` +
-    ` against every-pair ${EVERY_PAIR_GROWTH.toFixed(2)}x`,
+    ` indexed 10000/2000 = ${sparseGrowth.toFixed(2)}x (governance)` +
+    (scanGrowth === null ? " (tag pass skipped: no install)" : ` and ${scanGrowth.toFixed(2)}x (tag pass)`) +
+    ` on density-constant corpora against every-pair ${EVERY_PAIR_GROWTH.toFixed(2)}x`,
 );
 receipt(
   "negative #3: synthetic corpora only — generated with a seeded LCG (seed 20261224); their category and tag distributions" +
