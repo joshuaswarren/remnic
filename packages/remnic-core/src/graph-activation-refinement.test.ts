@@ -316,17 +316,15 @@ test("applyPageRankRefinement mid-iteration deadline keeps the last completed it
   const expectedAfterOne = new Map(base);
   referencePageRankRefinement(expectedAfterOne, adj, { iterations: 1, floor: 0, damping: 0.85 });
 
-  // 3 nodes in outflow + 1 iter-0 header + 3 nodes in iter-0 = 7 checks in time;
-  // check 8 (iter-1 header) expires, so exactly 1 completed iteration must persist.
-  let checks = 0;
-  t.mock.method(Date, "now", () => {
-    checks += 1;
-    return checks <= 7 ? 100 : 200;
-  });
-
-  const actual = new Map(base);
-  applyPageRankRefinement(actual, adj, { iterations: 5, floor: 0, damping: 0.85, deadlineAtMs: 150 });
-  assert.deepEqual([...actual.entries()], [...expectedAfterOne.entries()]);
+  // Expire at the second iteration's header or after its first row.
+  let remaining = 0;
+  t.mock.method(Date, "now", () => remaining-- > 0 ? 100 : 200);
+  for (const checks of [7, 9]) {
+    remaining = checks;
+    const actual = new Map(base);
+    applyPageRankRefinement(actual, adj, { iterations: 5, floor: 0, damping: 0.85, deadlineAtMs: 150 });
+    assert.deepEqual([...actual.entries()], [...expectedAfterOne.entries()]);
+  }
 });
 
 test("applyLateralInhibition matches reference across topM cutoffs, ties, negative values, and NaN", () => {
@@ -414,6 +412,21 @@ test("empty competitor selection still clamps negative activation unless inhibit
       lateralInhibitionEnabled: true, lateralInhibitionBeta: 0.15, lateralInhibitionTopM,
     };
     assert.deepEqual(runSpreadingActivationSync(indexed, opts), referenceSpreadingActivation(adj, opts));
+  }
+});
+
+test("a zero-confidence negative edge preserves positive score zero and negative provenance zero", () => {
+  const edges: GraphEdge[] = [
+    { from: "s", to: "a", type: "causal", weight: -1, confidence: 0, label: "because", ts: "2026-01-01T00:00:00.000Z" },
+  ];
+  const indexed = buildIndexedActivationAdjacency(edges, 0, () => false)!;
+  for (let call = 0; call < 2; call += 1) {
+    const [result] = runSpreadingActivationSync(indexed, {
+      seeds: ["s"], steps: 1, decay: 0.7, floor: 0, iterations: 0, recordPaths: false,
+      lateralInhibitionEnabled: false, lateralInhibitionBeta: 0, lateralInhibitionTopM: 0,
+    });
+    assert.equal(result?.score, 0);
+    assert.equal(result?.decayedWeight, -0);
   }
 });
 

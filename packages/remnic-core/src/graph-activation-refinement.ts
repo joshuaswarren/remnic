@@ -523,7 +523,8 @@ export function runSpreadingActivationSync(
             candGen[neighborId] = gen;
             candSlot[neighborId] = slot;
             candNodeIds.push(neighborId);
-            candScores.push(score);
+            // Accumulate from +0 as in the Map traversal; provenance retains the raw sign.
+            candScores.push(0 + score);
             candProvSeedIdx.push(s);
             candProvHop.push(nextHop);
             candProvWeight.push(score);
