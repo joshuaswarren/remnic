@@ -10,9 +10,12 @@
 # failures only.
 #
 # The measurement lives beside this script in
-# scripts/repro-teardown-1-dec24-audit.measure.mts. It runs repository code without an
-# install: through tsx when the repo has one, otherwise through Node's built-in
-# TypeScript support (Node >= 22.15, probed first).
+# scripts/repro-teardown-1-dec24-audit.measure.mts. It runs repository code through tsx
+# when the repo has one, otherwise through Node's built-in TypeScript support (Node
+# >= 22.15, probed first). Without an install the governance pass and the candidate
+# index still run (neither imports anything beyond Node); the contradiction scan's
+# module graph imports the repo's dependencies, so its tag-pass rows skip loudly
+# until they are installed.
 #
 # Usage: ./scripts/repro-teardown-1-dec24-audit.sh
 #
