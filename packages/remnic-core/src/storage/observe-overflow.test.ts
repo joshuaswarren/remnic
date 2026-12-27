@@ -329,6 +329,31 @@ test("overflow: an extend whose tail lock was reclaimed lands in a fresh segment
   assert.deepEqual((await claims.list()).map((c) => c.turnCount), [1, 1]);
 });
 
+test("overflow: a dead publisher's uncommitted prefix is reclaimed before a keyed retry", async (t) => {
+  const dir = await mkTempMemoryDir("spill-dead-publisher");
+  t.after(() => cleanupDir(dir));
+  const claims = new StorageManager(dir).bufferDrainClaims();
+  const additions = [item, item].map((turn) => ({ bufferKey: session, turn }));
+  await claims.spillObserve(additions, 1);
+  const [{ key }] = await claims.list();
+  const batch = key.split(":")[1];
+  const drain = path.join(dir, "state", "buffer", "drain");
+  const staging = path.join(drain, `${batch}.staging`);
+  const receipt = claims.spillReceipt("dead-publisher");
+  await claims.release(`observe-overflow:${batch}:0`);
+  const record = { batch, turns: 2, receipt: path.basename(receipt.file) };
+  await writeFile(staging, JSON.stringify({ ...record, publisher: { host: hostname(), pid: process.pid } }));
+  await receipt.reserve(staging, batch);
+  await assert.rejects(receipt.recover(), /publication still in progress/);
+  assert.deepEqual(await claims.list(), []);
+  await writeFile(staging, JSON.stringify({ ...record, publisher: { host: hostname(), pid: 2_147_483_647 } }));
+  const restarted = new StorageManager(dir).bufferDrainClaims();
+  assert.equal(await restarted.spillReceipt("dead-publisher").recover(), undefined);
+  assert.deepEqual((await readdir(drain)).filter((name) => /\.(staging|aborted|spill|json|count)$/.test(name)), []);
+  await restarted.spillObserve(additions, 1, restarted.spillReceipt("dead-publisher"));
+  assert.deepEqual((await restarted.list()).map((c) => c.turnCount), [1, 1]);
+});
+
 test("overflow: a competing publisher cannot forget the first publisher's receipt", async (t) => {
   const dir = await mkTempMemoryDir("spill-contender");
   t.after(() => cleanupDir(dir));

@@ -48,7 +48,10 @@ import path from "node:path";
 
 import { bufferSessionFileName, type BufferFileIo } from "./buffer-session-files.js";
 import { HandInMemo } from "./buffer-drain-handin-memo.js";
-import { cancelObserveExtension, ObserveOverflow, observeBatchPending, replaceObserveTail, resumeObserveRollbacks, SpillReceipt } from "./observe-overflow.js";
+import {
+  cancelObserveExtension, isOwnerAlive, ObserveOverflow, observeBatchPending,
+  replaceObserveTail, resumeObserveRollbacks, SpillReceipt,
+} from "./observe-overflow.js";
 import { INBOX_LISTING_PARSE_LIMIT, INBOX_SUFFIX, INBOX_UNREADABLE_BYTES, readInboxRecords, type InboxRecord } from "./buffer-drain-inbox.js";
 import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, foldRecords, remainderOutsideInbox, serializeClaimBody, sweepDrainedRecords } from "./buffer-drain-body.js";
 import { readDrainClaimTotals, type DrainClaimTotals } from "./drain-claim-totals.js";
@@ -143,23 +146,6 @@ const CLAIM_LOCK_MAX_WAIT_MS = 120_000;
 
 function emptyEntry(): BufferEntryState {
   return { turns: [], lastExtractionAt: null, extractionCount: 0 };
-}
-
-/**
- * Is the lease owner still running? Only decidable on the owner's host; a
- * lease from another host counts as alive (its expiry decides).
- */
-function isOwnerAlive(lease: DrainLease): boolean {
-  if (lease.host !== hostname()) return true;
-  if (!Number.isInteger(lease.pid) || lease.pid <= 0) return true;
-  try {
-    process.kill(lease.pid, 0);
-    return true;
-  } catch (err) {
-    // EPERM: the process exists but belongs to another user.
-    // SAFETY: the value comes from this module's own write path; the shape is checked above.
-    return (err as NodeJS.ErrnoException)?.code === "EPERM";
-  }
 }
 
 function isLeaseExpired(lease: DrainLease, now = Date.now()): boolean {

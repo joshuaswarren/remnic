@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { link, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { log } from "../logger.js";
@@ -97,9 +98,21 @@ export async function observeBatchPending(dir: string, key: string): Promise<boo
   });
 }
 
+/** Only the local host can prove the owner exited. */
+export function isOwnerAlive(owner: { host: string; pid: number }): boolean {
+  if (owner.host !== hostname() || !Number.isInteger(owner.pid) || owner.pid <= 0) return true;
+  try {
+    process.kill(owner.pid, 0);
+    return true;
+  } catch (error) {
+    return !isErrnoCode(error, "ESRCH");
+  }
+}
+
 const receiptSchema = z.object({
   batch: z.uuid(),
   turns: z.number().int().positive(),
+  publisher: z.object({ host: z.string(), pid: z.number().int().positive() }).optional(),
   receipt: z.string().regex(/^s-[a-f0-9]{64}\.json\.spill$/).optional(),
 });
 
@@ -117,7 +130,7 @@ async function forgetReceipt(file: string, batch: string): Promise<void> {
   if ((await readRecord(file))?.batch === batch) await rm(file, { force: true });
 }
 
-/** Only the publisher moves a manifest to .aborted after it stops writing.
+/** Rollback starts only after the publisher stops writing.
  * Remove the contiguous prefix backwards so a crash always leaves a discoverable prefix. */
 async function finishRollback(dir: string, batch: string): Promise<void> {
   const aborted = path.join(dir, `${batch}.aborted`);
@@ -187,9 +200,9 @@ export class SpillReceipt {
         await unlink(staging);
         return true;
       }
-      // A stalled publisher might resume. Only it may replace this fence with a cleanup manifest.
-      await writeFile(aborted, "", { flag: "wx" });
-      await this.forget();
+      if (!record.publisher || isOwnerAlive(record.publisher)) return false;
+      await rename(staging, aborted);
+      await finishRollback(this.dir, batch);
       return undefined;
     });
     if (acquired === false) throw new Error("observe publication still in progress; retry admission");
@@ -214,7 +227,11 @@ async function publishBatch(
   const aborted = path.join(dir, `${batch}.aborted`);
   await withHeldFileLock(marker, PUBLICATION_LOCK, async (acquired, lock) => {
     if (!acquired) throw new Error("cannot stage observe overflow batch");
-    const record = { batch, turns: additions.length, receipt: receipt && path.basename(receipt.file) };
+    const record = {
+      batch, turns: additions.length,
+      publisher: { host: hostname(), pid: process.pid },
+      receipt: receipt ? path.basename(receipt.file) : undefined,
+    };
     await writeFile(staging, JSON.stringify(record), { flag: "wx" });
     let count = 0;
     try {
