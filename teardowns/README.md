@@ -56,6 +56,36 @@ Open <http://127.0.0.1:8000/remnic/teardowns/>.
 
 Teardown #3: [the graph-recall PageRank kernel](./candidate-3-graph-pagerank.md).
 
+## Publishing a weekly teardown (one step)
+
+The weekly cadence is: audit → fill the form → one publish command.
+
+1. Start the week's file from the form. This substitutes the date, the next teardown
+   number from the index below, and the slug:
+
+   ```bash
+   ./scripts/publish-teardown.sh --new <slug>
+   ```
+
+   Write the audit into `teardowns/<YYYY-MM-DD>-<slug>.md`, add its repro script
+   `scripts/repro-teardown-<n>-<slug>.sh` (`chmod +x`), and commit its sample run
+   output to `teardowns/<YYYY-MM-DD>-<slug>.receipts.log`.
+
+2. Publish — one command validates every required section (Claim, Scope, Audit log,
+   Method, Receipts, `honest_negative_results`, Reproduce), refuses leftover template
+   markers, checks the repro script exists and is executable, adds the index row,
+   commits the teardown + repro script + receipts log + index on a non-main branch,
+   pushes the branch, and opens the PR with `gh`:
+
+   ```bash
+   ./scripts/publish-teardown.sh teardowns/<YYYY-MM-DD>-<slug>.md
+   ```
+
+   `--check` runs the validation and prints the index row without touching files or
+   git; `--no-push` stops after the local commit. A missing or unauthenticated `gh`
+   skips the PR step loudly — the branch is still pushed — the same way the repro
+   scripts skip missing tooling.
+
 ## Index
 
 | # | Date | Teardown | Repro script |
