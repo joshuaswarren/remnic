@@ -5,6 +5,12 @@
 > or a command anyone can re-run. Results the audit could *not* establish are recorded in
 > [`honest_negative_results`](#honest_negative_results) instead of being dropped or spun.
 
+## Claim
+
+At 10,000 synthetic memories, #4044 reduced governance scan time from
+184.5 s to 0.9 s and sparse-tag contradiction scan time from 30.07 s to 0.12 s.
+The before and after runs returned the same pairs at all three measured sizes.
+
 ## Scope
 
 One day of forensic auditing (2026-12-24, UTC) over remnic's background work: the
@@ -40,7 +46,9 @@ Deliverables of the original audit:
 
 ## Receipts
 
-### The headline: pair scans were quadratic on the measured corpora, and are not anymore on them
+[Raw reproduction log](./2026-12-24-forensic-audit.receipts.log)
+
+### Pair scan timings before and after #4044
 
 #4042 measured, on synthetic corpora, one run each, on a busy 6-core host (verbatim):
 
@@ -190,6 +198,9 @@ because a teardown without its negatives oversells the method.
    above and reports any live drift since as a receipt (#4069 closed the same night).
 
 ## Reproduce
+
+[View the reproduce script](https://github.com/joshuaswarren/remnic/blob/main/scripts/repro-teardown-1-dec24-audit.sh).
+Run it from the root of a Remnic checkout:
 
 ```bash
 ./scripts/repro-teardown-1-dec24-audit.sh
