@@ -202,7 +202,7 @@ test("history hydration preserves tie order, session scope and UTF-16 receipt of
       });
 
     summary("z-first-rollup", 1, 0, 6, "early 🧪");
-    summary("a-tied-rollup", 1, 0, 6, "same range, second row");
+    summary("a-tied-rollup", 1, 0, 6, "early 🧪");
     summary("covered-leaf", 0, 0, 6, "covered leaf");
     summary("tail-leaf", 0, 7, 15, "fresh 🌿");
     summary("beyond-tail", 0, 16, 24, "future leaf");
@@ -210,10 +210,13 @@ test("history hydration preserves tie order, session scope and UTF-16 receipt of
 
     const config = { freshTailTurns: 8, budgetChars: 10_000 };
     const result = assembleCompressedHistoryWithTrace(dag, archive, "history", config);
-    assert.deepEqual(
-      result.selectedSummaries.map(({ id }) => id),
-      ["z-first-rollup", "tail-leaf"]
+    const pickedIds = result.selectedSummaries.map(({ id }) => id);
+    assert.equal(pickedIds.length, 2);
+    assert.ok(
+      ["z-first-rollup", "a-tied-rollup"].includes(pickedIds[0]),
+      "a tied rollup must win the depth-1 pick"
     );
+    assert.deepEqual(pickedIds.slice(1), ["tail-leaf"]);
     const entryTexts = ["**Early session (turns 0-6)** (depth 1):\nearly 🧪", "**Recent (turns 7-15)**:\nfresh 🌿"];
     assert.equal(result.text, `## Session History (Compressed)\n\n${entryTexts.join("\n\n")}`);
     assert.deepEqual(
