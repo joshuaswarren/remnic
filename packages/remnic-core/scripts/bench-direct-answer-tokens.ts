@@ -144,18 +144,16 @@ for (const arg of process.argv.slice(2)) {
 }
 
 const repeatCorpus = makeCandidates(opts.candidates, opts.chars, 0);
-const distinctCorpus = () => makeCandidates(opts.candidates, opts.chars, (1 + Math.floor(Math.random() * 1e9)) % 1e9);
 
 for (let i = 0; i < 3; i += 1) abba(repeatCorpus, 2); // warm both arms (verdicts asserted per pair inside abba)
 
 const repeat = abba(repeatCorpus, opts.reps);
 const cold: ColdLegs = { legacy: [], live: [] };
 for (let rep = 0; rep < opts.reps; rep += 1) {
-  const corpus = distinctCorpus();
+  const corpus = makeCandidates(opts.candidates, opts.chars, (rep + 1) * opts.candidates);
   const first = rep % 2 === 0 ? timeCall(legacyIsDirectAnswerEligible, corpus) : timeCall(isDirectAnswerEligible, corpus);
   const second = rep % 2 === 0 ? timeCall(isDirectAnswerEligible, corpus) : timeCall(legacyIsDirectAnswerEligible, corpus);
   assertVerdictsMatch(first, second, `distinct rep ${rep}`);
-  // the distinct arm measures the *second* call on fresh text for each side
   (rep % 2 === 0 ? cold.legacy : cold.live).push(first.ms);
   (rep % 2 === 0 ? cold.live : cold.legacy).push(second.ms);
 }
