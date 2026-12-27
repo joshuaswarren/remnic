@@ -3021,6 +3021,41 @@ test("HTTP authTokenEntriesGetter is authoritative: scope policy binds connector
   }
 });
 
+test("the first resumed MCP recall enforces the recovered adapter namespace", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-resume-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const mcpSessionStorePath = path.join(dir, "sessions.json");
+  await writeFile(mcpSessionStorePath, JSON.stringify({
+    version: 1, sessions: { resumed: { name: "codex-mcp-client" } },
+  }));
+  const calls: EngramAccessRecallRequest[] = [];
+  // SAFETY: this route reads configRef and invokes only recall on the service.
+  const service = {
+    configRef: parseConfig({ memoryDir: dir, namespacesEnabled: true, defaultNamespace: "default" }),
+    recall: async (request: EngramAccessRecallRequest) => {
+      calls.push(request);
+      return { context: "recovered" };
+    },
+  } as EngramAccessService;
+  const server = new EngramAccessHttpServer({
+    service, port: 0, mcpSessionStorePath, adminConsoleEnabled: false,
+    authTokenEntriesGetter: () => [{ token: "scoped", capabilities: { version: 1, namespaces: ["codex"] } }],
+  });
+  const { port } = await server.start();
+  t.after(async () => { await server.stop(); });
+  const recall = (sessionId: string) => fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: "POST",
+    headers: { authorization: "Bearer scoped", "content-type": "application/json", "mcp-session-id": sessionId },
+    body: JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "remnic.recall", arguments: { query: "test" } },
+    }),
+  });
+  assert.equal((await recall("resumed")).status, 200);
+  assert.equal((await recall("unknown")).status, 403);
+  assert.deepEqual(calls.map((call) => call.namespace), ["codex"]);
+});
+
 test("HTTP scoped-token namespace allow-list is enforced on every namespace route (issue #1837 bypass fix)", async () => {
   // A scoped token may touch ONLY ns_a. The server default tenant is "default"
   // (≠ ns_a), so OMITTING ?namespace= must NOT silently fall through to the

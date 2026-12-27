@@ -7,8 +7,10 @@ import {
   MCP_ADMIN_OPS_TOOLS,
   MCP_GIT_CONTEXT_SCHEMA_PROPS_IGNORED,
 } from "./access-mcp-admin-tools.js";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import path from "node:path";
+import { readFile } from "node:fs/promises";
+import { z } from "zod";
+import { writeFileAtomically } from "./maintenance/atomic-file.js";
+import { isNotFoundError } from "./utils/errno.js";
 import type { Readable, Writable } from "node:stream";
 // Importing access-operations registers the pilot boundary operations
 // (memory_get / memory_search / memory_store) as a side effect; callTool
@@ -440,14 +442,9 @@ async function getMcpServerVersion(): Promise<string> {
   }
 }
 
-type McpSessionClientInfo = { name: string; version?: string };
-
-function isMcpSessionClientInfo(value: unknown): value is McpSessionClientInfo {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return typeof record.name === "string" &&
-    (record.version === undefined || typeof record.version === "string");
-}
+const sessionClientInfo = z.object({ name: z.string(), version: z.string().optional() });
+type McpSessionClientInfo = z.infer<typeof sessionClientInfo>;
+const sessionStore = z.object({ sessions: z.record(z.string(), sessionClientInfo.optional().catch(undefined)) });
 
 export class EngramMcpServer {
   private readonly frames = new McpFrameReader();
@@ -2188,7 +2185,8 @@ export class EngramMcpServer {
     // chatgpt_memory_inspector) are left untouched.
     this.tools = applyToolOutputSchemas(this.tools, CANONICAL_MCP_PREFIX, LEGACY_MCP_PREFIX);
   }
-  private async ensureSessionStoreLoaded(): Promise<void> {
+
+  async ensureSessionStoreLoaded(): Promise<void> {
     const storePath = this.sessionStorePath;
     if (!storePath) return;
     this.sessionStoreLoad ??= (async () => {
@@ -2196,20 +2194,16 @@ export class EngramMcpServer {
       try {
         raw = await readFile(storePath, "utf8");
       } catch (err) {
-        if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) {
+        if (!isNotFoundError(err)) {
           log.warn(`MCP session store unreadable; starting with in-memory sessions only: ${err}`);
         }
         return;
       }
       try {
-        const parsed: unknown = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object" || !("sessions" in parsed)) return;
-        const sessions = parsed.sessions;
-        if (!sessions || typeof sessions !== "object" || Array.isArray(sessions)) return;
+        const { sessions } = sessionStore.parse(JSON.parse(raw));
         for (const [sessionId, info] of Object.entries(sessions)) {
-          if (isMcpSessionClientInfo(info) && this.clientInfoBySession.size < 1000) {
-            this.clientInfoBySession.set(sessionId, { name: info.name, version: info.version });
-          }
+          if (this.clientInfoBySession.size >= 1000) break;
+          if (info) this.clientInfoBySession.set(sessionId, info);
         }
       } catch (err) {
         log.warn(`MCP session store invalid; starting with in-memory sessions only: ${err}`);
@@ -2221,24 +2215,14 @@ export class EngramMcpServer {
   private async persistSessionStore(): Promise<void> {
     if (!this.sessionStorePath) return;
     const storePath = this.sessionStorePath;
-    const write = this.sessionStoreWriteQueue.then(async () => {
-      const tempPath = `${storePath}.${randomUUID()}.tmp`;
-      await mkdir(path.dirname(storePath), { recursive: true });
-      await writeFile(
-        tempPath,
-        JSON.stringify({ version: 1, sessions: Object.fromEntries(this.clientInfoBySession) }, null, 2),
-        { encoding: "utf8", mode: 0o600 },
-      );
-      await rename(tempPath, storePath);
-    });
-    this.sessionStoreWriteQueue = write.catch(() => undefined);
-    try {
-      await write;
-    } catch (err) {
-      // shortcut: session metadata is reconstructible client state, not a
-      // credential or memory record; losing it must not fail initialize.
+    this.sessionStoreWriteQueue = this.sessionStoreWriteQueue.then(async () => {
+      const sessions = Object.fromEntries(this.clientInfoBySession);
+      await writeFileAtomically(storePath, JSON.stringify({ version: 1, sessions }), undefined, 0o600);
+    }).catch((err) => {
+      // Session metadata is reconstructible; a failed write must not fail initialize.
       log.warn(`MCP session store persist failed; continuing with in-memory sessions: ${err}`);
-    }
+    });
+    await this.sessionStoreWriteQueue;
   }
 
   /** Get clientInfo for a specific MCP session. Returns undefined for non-MCP requests. */
@@ -2738,7 +2722,7 @@ export class EngramMcpServer {
         if (guidance.length > 0) {
           return {
             ...response,
-            context: (((response as Record<string, unknown>).context as string) ?? "") + guidance,
+            context: (response.context ?? "") + guidance,
             citations,
           };
         }

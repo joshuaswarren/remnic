@@ -233,24 +233,11 @@ function parseMemorySort(raw: string | null): "updated_desc" | "updated_asc" | "
   throw new HttpError(400, "sort must be one of updated_desc|updated_asc|created_desc|created_asc", "invalid_sort");
 }
 
-/**
- * Decode a `:peerId` URL path segment, converting malformed percent-encoded
- * input (e.g., `%E0%A4%A`) into a 400 client error rather than letting
- * `URIError` bubble up as a 500 `internal_error`.
- */
-function decodePeerIdSegment(raw: string): string {
+function decodeIdSegment(raw: string, field: "peerId" | "missionId"): string {
   try {
     return decodeURIComponent(raw);
   } catch {
-    throw new EngramAccessInputError("peerId path segment is not valid percent-encoded input");
-  }
-}
-
-function decodeRelayMissionIdSegment(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    throw new EngramAccessInputError("missionId path segment is not valid percent-encoded input");
+    throw new EngramAccessInputError(`${field} path segment is not valid percent-encoded input`);
   }
 }
 
@@ -293,14 +280,6 @@ function codingContextFromProjectTag(projectTag: string): {
     rootPath: projectId,
     defaultBranch: null,
   };
-}
-
-class TokenStoreUnavailableError extends Error {
-  constructor(cause: unknown) {
-    super("token store temporarily unavailable");
-    this.name = "TokenStoreUnavailableError";
-    this.cause = cause;
-  }
 }
 
 export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
@@ -433,6 +412,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           }
           log.debug(`engram access HTTP request failed [${correlationId}]: ${err}`);
           if (err instanceof HttpError) {
+            if (err.status === 503) res.setHeader("retry-after", "5");
             const payload: Record<string, unknown> = { error: err.message, code: err.code };
             if (err.details) payload.details = err.details;
             this.respondJson(res, err.status, payload);
@@ -444,14 +424,6 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           }
           if (err instanceof EngramAccessForbiddenError) {
             this.respondJson(res, 403, { error: err.message, code: "forbidden" });
-            return;
-          }
-          if (err instanceof TokenStoreUnavailableError) {
-            res.setHeader("retry-after", "5");
-            this.respondJson(res, 503, {
-              error: "temporarily_unavailable",
-              code: "token_store_unavailable",
-            });
             return;
           }
           if (err instanceof CorrectionContractError) {
@@ -829,18 +801,12 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       })) return;
     }
 
-    // Startup is transient unavailability, never an authentication failure:
-    // a valid bearer token must not receive 401 while storage/search are
-    // still warming (clients such as Claude drop OAuth credentials on 401).
-    if (!this.readiness().ready) {
-      const { warmupAttempts, lastError } = this.readiness();
+    // OAuth clients may discard credentials on 401; signal transient startup before the bearer gate.
+    const { ready, warmupAttempts, lastError } = this.readiness();
+    if (!ready) {
       res.setHeader("retry-after", "5");
       this.respondJson(res, 503, {
-        error: "temporarily_unavailable",
-        code: "not_ready",
-        ready: false,
-        warmupAttempts,
-        lastError: lastError ?? null,
+        error: "temporarily_unavailable", code: "not_ready", ready, warmupAttempts, lastError: lastError ?? null,
       });
       return;
     }
@@ -867,6 +833,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     // stays bound across every await (issue #1850 round 7).
     const caps = this.resolveTokenCapabilities(req, pathname);
     await tokenCapabilityStore.run(caps, async () => {
+      if (req.headers["mcp-session-id"]) await this.mcpServer.ensureSessionStoreLoaded();
       await this.dispatchAuthorizedRequest(req, res, parsed, pathname, correlationId, abortSignal);
     });
   }
@@ -1754,7 +1721,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     // memories, recall logs, or production state.
     const relayEventMatch = /^\/engram\/v1\/relay\/missions\/([^/]+)\/events$/.exec(pathname);
     if (req.method === "POST" && relayEventMatch) {
-      const missionId = decodeRelayMissionIdSegment(relayEventMatch[1] ?? "");
+      const missionId = decodeIdSegment(relayEventMatch[1] ?? "", "missionId");
       const body = await this.readJsonBody(req);
       const unexpectedFields = Object.keys(body).filter(
         (key) => key !== "namespace" && key !== "event",
@@ -1813,7 +1780,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
 
     const relayMissionMatch = /^\/engram\/v1\/relay\/missions\/([^/]+)$/.exec(pathname);
     if (req.method === "GET" && relayMissionMatch) {
-      const missionId = decodeRelayMissionIdSegment(relayMissionMatch[1] ?? "");
+      const missionId = decodeIdSegment(relayMissionMatch[1] ?? "", "missionId");
       rejectBlankRelayNamespace(parsed.searchParams.get("namespace"));
       const namespace = this.resolveNamespace(
         req,
@@ -2736,7 +2703,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       }
       const op = getOperation("peer_profile_get"); // boundary dispatch (issue #1525)
       if (!op) throw new EngramAccessInputError("access-boundary: operation not registered: peer_profile_get");
-      const peerId = decodePeerIdSegment(peerProfileMatch[1] ?? "");
+      const peerId = decodeIdSegment(peerProfileMatch[1] ?? "", "peerId");
       // SAFETY: the registered peer_profile_get handler returns { result } from the service.
       const output = (await op.run({ id: peerId }, {
         service: this.service,
@@ -2753,7 +2720,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
 
     const peerIdMatch = /^\/engram\/v1\/peers\/([^/]+)$/.exec(pathname);
     if (peerIdMatch) {
-      const peerId = decodePeerIdSegment(peerIdMatch[1] ?? "");
+      const peerId = decodeIdSegment(peerIdMatch[1] ?? "", "peerId");
 
       if (req.method === "GET") {
         const op = getOperation("peer_get"); // boundary dispatch (issue #1525)
@@ -3838,9 +3805,9 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           return { token: entry.token, connector: entry.connector, capabilities: entry.capabilities };
         }
       } catch (err) {
-        // A reload/read failure is not evidence the bearer credential is
-        // invalid; OAuth clients treat 401 as a command to discard it.
-        throw new TokenStoreUnavailableError(err);
+        const unavailable = new HttpError(503, "temporarily_unavailable", "token_store_unavailable");
+        unavailable.cause = err;
+        throw unavailable;
       }
       return null;
     }

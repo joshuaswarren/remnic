@@ -7,7 +7,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -109,6 +109,25 @@ function makeToolRequest(name: string, args: Record<string, unknown> = {}): Reco
     },
   };
 }
+
+test("failed MCP session writes leave no temp file and the next initialize persists", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-mcp-write-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sessionStorePath = path.join(dir, "sessions.json");
+  await mkdir(sessionStorePath);
+  const server = new EngramMcpServer(makeMockService(), { sessionStorePath });
+  const initialize = (id: number) => server.handleRequest({
+    jsonrpc: "2.0", id, method: "initialize",
+    params: { protocolVersion: "2025-06-18", clientInfo: { name: "codex-mcp-client" } },
+  }, { correlationId: String(id) });
+  await initialize(1);
+  assert.ok(server.popInitSessionId("1"));
+  assert.deepEqual(await readdir(dir), ["sessions.json"]);
+  await rm(sessionStorePath, { recursive: true });
+  await initialize(2);
+  assert.deepEqual(await readdir(dir), ["sessions.json"]);
+});
+
 test("MCP session client info survives a clean server restart", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-mcp-session-restart-"));
   t.after(async () => rm(dir, { recursive: true, force: true }));
