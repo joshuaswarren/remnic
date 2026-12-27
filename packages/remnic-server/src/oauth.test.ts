@@ -5,6 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { OAuthErrorResponseSchema, OAuthTokensSchema } from "@modelcontextprotocol/sdk/shared/auth.js";
 
 import {
   EngramAccessHttpServer,
@@ -20,6 +21,7 @@ import {
   OAuthState,
   parseOAuthConfig,
   applyOAuthEnvOverrides,
+  type OAuthConfigInput,
   type ParsedOAuthConfig,
 } from "./oauth.js";
 
@@ -117,7 +119,7 @@ interface Harness {
 
 /** Boot the access server with the OAuth facade wired exactly like startServer(). */
 async function startHarness(
-  overrides?: Partial<Record<string, unknown>>,
+  overrides?: OAuthConfigInput,
   deps?: {
     tokensPath?: string;
     readiness?: () => { ready: boolean; warmupAttempts: number; lastError?: string | null };
@@ -229,7 +231,7 @@ async function completeOAuthFlowDetailed(
     }),
   });
   assert.equal(tokenResp.status, 200, `token exchange must succeed: ${await tokenResp.clone().text()}`);
-  const tokens = (await tokenResp.json()) as { access_token: string; refresh_token?: string; token_type: string };
+  const tokens = OAuthTokensSchema.parse(await tokenResp.json());
   assert.equal(tokens.token_type, "Bearer");
   assert.match(
     tokens.access_token,
@@ -326,6 +328,19 @@ test("full OAuth flow: authorize → CLI-style approve → token → authenticat
   }
 });
 
+function exchangeRefreshToken(h: Harness, refreshToken: string) {
+  return fetch(`${h.issuer}/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: CLIENT_ID,
+      client_secret: CLIENT_SECRET,
+    }),
+  });
+}
+
 test("OAuth access/refresh tokens and MCP sessions survive a clean server restart", async (t) => {
   const stateDir = await mkdtemp(path.join(os.tmpdir(), "remnic-oauth-restart-"));
   const tokensPath = path.join(stateDir, "tokens.json");
@@ -337,11 +352,11 @@ test("OAuth access/refresh tokens and MCP sessions survive a clean server restar
     redirectUri: CLAUDE_REDIRECT_URI,
     expectPrefix: /^remnic_ca_/,
   });
-  assert.equal(typeof issued.refresh_token, "string", "authorization-code exchange must issue a durable refresh token");
+  assert.ok(issued.refresh_token, "authorization-code exchange must issue a durable refresh token");
   const initial = await mcpInitialize(first, issued.access_token);
   assert.equal(initial.status, 200);
   assert.equal(
-    (await mcpInitialize(first, issued.refresh_token ?? "")).status,
+    (await mcpInitialize(first, issued.refresh_token)).status,
     401,
     "refresh tokens must never authenticate as MCP bearer tokens",
   );
@@ -362,31 +377,13 @@ test("OAuth access/refresh tokens and MCP sessions survive a clean server restar
   });
   assert.equal(reused.status, 200, "access token and MCP session must remain valid across restart");
 
-  const refresh = await fetch(`${second.issuer}/token`, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: issued.refresh_token ?? "",
-      client_id: CLIENT_ID,
-      client_secret: CLIENT_SECRET,
-    }),
-  });
+  const refresh = await exchangeRefreshToken(second, issued.refresh_token);
   assert.equal(refresh.status, 200, `refresh exchange must succeed: ${await refresh.clone().text()}`);
-  const rotated = (await refresh.json()) as { access_token: string; refresh_token?: string };
-  assert.equal(typeof rotated.refresh_token, "string", "refresh exchange must rotate to another durable refresh token");
+  const rotated = OAuthTokensSchema.parse(await refresh.json());
+  assert.ok(rotated.refresh_token, "refresh exchange must rotate to another durable refresh token");
   assert.notEqual(rotated.refresh_token, issued.refresh_token);
   assert.equal((await mcpInitialize(second, rotated.access_token)).status, 200);
-  const replayedRefresh = await fetch(`${second.issuer}/token`, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: issued.refresh_token ?? "",
-      client_id: CLIENT_ID,
-      client_secret: CLIENT_SECRET,
-    }),
-  });
+  const replayedRefresh = await exchangeRefreshToken(second, issued.refresh_token);
   assert.equal(replayedRefresh.status, 400, "a rotated refresh token must be single-use");
   await second.server.stop();
 
@@ -397,17 +394,14 @@ test("OAuth access/refresh tokens and MCP sessions survive a clean server restar
     200,
     "rotated access token must survive another restart",
   );
-  const refreshAfterRestart = await fetch(`${third.issuer}/token`, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: rotated.refresh_token ?? "",
-      client_id: CLIENT_ID,
-      client_secret: CLIENT_SECRET,
-    }),
-  });
+  const refreshAfterRestart = await exchangeRefreshToken(third, rotated.refresh_token);
   assert.equal(refreshAfterRestart.status, 200, "rotated refresh token must survive restart");
+  const latest = OAuthTokensSchema.parse(await refreshAfterRestart.json());
+  assert.ok(latest.refresh_token);
+  assert.equal(revokeToken("claude-ai", tokensPath), true);
+  const revoked = await exchangeRefreshToken(third, latest.refresh_token);
+  assert.equal(revoked.status, 400);
+  assert.equal(OAuthErrorResponseSchema.parse(await revoked.json()).error, "invalid_grant");
 });
 
 test("startup gate answers MCP with retryable 503 before bearer authentication", async () => {
@@ -420,10 +414,7 @@ test("startup gate answers MCP with retryable 503 before bearer authentication",
       const response = await mcpInitialize(h, token);
       assert.equal(response.status, 503, "startup must never turn a transient unavailable state into a token-drop 401");
       assert.ok(response.headers.get("retry-after"), "startup 503 must carry Retry-After");
-      const body = (await response.json()) as { error?: string; code?: string };
-      assert.equal(body.code, "not_ready");
-      assert.notEqual(body.error, "invalid_token");
-      assert.notEqual(body.code, "unauthorized");
+      assert.partialDeepStrictEqual(await response.json(), { code: "not_ready", error: "temporarily_unavailable" });
     }
     const tokenResponse = await fetch(`${h.issuer}/token`, {
       method: "POST",
@@ -445,9 +436,9 @@ test("token store reload failure answers retryable 503, never a token-drop 401",
     const response = await mcpInitialize(h, oauthToken);
     assert.equal(response.status, 503);
     assert.ok(response.headers.get("retry-after"), "token-store 503 must carry Retry-After");
-    const body = (await response.json()) as { error?: string; code?: string };
-    assert.equal(body.code, "token_store_unavailable");
-    assert.notEqual(body.error, "invalid_token");
+    assert.partialDeepStrictEqual(await response.json(), {
+      code: "token_store_unavailable", error: "temporarily_unavailable",
+    });
     const tokenResponse = await fetch(`${h.issuer}/token`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -455,7 +446,7 @@ test("token store reload failure answers retryable 503, never a token-drop 401",
     });
     assert.equal(tokenResponse.status, 503, "token endpoint must not turn token-store failure into a terminal OAuth error");
     assert.ok(tokenResponse.headers.get("retry-after"));
-    const tokenBody = (await tokenResponse.json()) as { error?: string };
+    const tokenBody = OAuthErrorResponseSchema.parse(await tokenResponse.json());
     assert.equal(tokenBody.error, "temporarily_unavailable");
   } finally {
     await h.cleanup();
@@ -782,7 +773,7 @@ test("token endpoint rejections: wrong secret, wrong verifier, code reuse, unkno
       client_secret: CLIENT_SECRET,
     });
     assert.equal(refresh.status, 400);
-    assert.equal(((await refresh.json()) as { error?: string }).error, "invalid_grant");
+    assert.equal(OAuthErrorResponseSchema.parse(await refresh.json()).error, "invalid_grant");
   } finally {
     await h.cleanup();
   }

@@ -68,6 +68,8 @@ import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextproto
 import {
   buildTokenEntry,
   commitTokenEntry,
+  rotateRefreshToken,
+  type TokenEntry,
   getAllValidTokensCached,
   loadTokenStore,
   log,
@@ -863,27 +865,20 @@ class RemnicOAuthProvider implements OAuthServerProvider {
     _client: OAuthClientInformationFull,
     refreshToken: string,
   ): Promise<OAuthTokens> {
-    const existing = loadTokenStore(this.tokensPath).tokens.find((entry) =>
-      typeof entry.refreshToken === "string" && timingSafeStringEqual(entry.refreshToken, refreshToken),
-    );
-    if (!existing) {
-      throw new InvalidGrantError("refresh token is invalid or expired");
-    }
-    // Rotate both credentials on every refresh. The replacement is committed
-    // atomically through the same tokens.json store as the original grant, so
-    // a daemon restart cannot strand Claude with an in-memory-only token.
-    const replacement = {
-      ...buildTokenEntry(existing.connector, existing.capabilities),
-      refreshToken: newOAuthRefreshToken(),
-    };
+    let replacement: TokenEntry | undefined;
     try {
-      commitTokenEntry(replacement, this.tokensPath);
+      replacement = rotateRefreshToken(
+        (credential) => timingSafeStringEqual(credential, refreshToken),
+        newOAuthRefreshToken(),
+        this.tokensPath,
+      );
     } catch (err) {
       log.warn(
         `OAuth refresh token rotation persist failed: ${err instanceof Error ? err.message : String(err)}`,
       );
       throw new ServerError("failed to persist the rotated token; retry the refresh exchange");
     }
+    if (!replacement) throw new InvalidGrantError("refresh token is invalid or expired");
     return {
       access_token: replacement.token,
       token_type: "Bearer",

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { runSqlInSecondProcess } from "./testing/second-sqlite-process.js";
 import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,7 @@ import {
   getAllValidTokensCached,
   loadTokenStore,
   revokeToken,
+  rotateRefreshToken,
   saveTokenStore,
 } from "./tokens.js";
 
@@ -19,6 +21,44 @@ async function makeTempTokenPath(): Promise<{ dir: string; tokensPath: string }>
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-tokens-"));
   return { dir, tokensPath: path.join(dir, "tokens.json") };
 }
+
+test("CLI revocation and refresh both honor another process's token transaction", async (t) => {
+  const { dir, tokensPath } = await makeTempTokenPath();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const original = { ...buildTokenEntry("claude-ai"), refreshToken: "current" };
+  commitTokenEntry(original, tokensPath);
+  const refresh = () => rotateRefreshToken((token) => token === "current", "next", tokensPath);
+  const holder = await runSqlInSecondProcess(`${tokensPath}-write-lock`, "BEGIN IMMEDIATE");
+  try {
+    assert.throws(() => revokeToken(original.connector, tokensPath), /locked/);
+    assert.throws(refresh, /locked/);
+    assert.deepEqual(loadTokenStore(tokensPath).tokens, [original]);
+  } finally {
+    await holder.release();
+  }
+  assert.equal(revokeToken(original.connector, tokensPath), true);
+  assert.equal(refresh(), undefined);
+  assert.deepEqual(loadTokenStore(tokensPath).tokens, []);
+});
+
+test("rotation preserves the matching grant's restrictions and ignores unrelated entries", async (t) => {
+  const { dir, tokensPath } = await makeTempTokenPath();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const capabilities = { version: 1 as const, namespaces: ["codex"] };
+  const other = { ...buildTokenEntry("chatgpt"), refreshToken: "other" };
+  const current = { ...buildTokenEntry("claude-ai", capabilities), refreshToken: "current" };
+  saveTokenStore({ tokens: [other, current] }, tokensPath);
+  const rotated = rotateRefreshToken((token) => token === "current", "next", tokensPath);
+  assert.ok(rotated);
+  assert.equal(rotated.connector, current.connector);
+  assert.notEqual(rotated.token, current.token);
+  assert.equal(rotated.refreshToken, "next");
+  assert.deepEqual(rotated.capabilities, capabilities);
+  assert.deepEqual(loadTokenStore(tokensPath).tokens, [other, rotated]);
+  assert.equal(rotateRefreshToken((token) => token === "current", "replay", tokensPath), undefined);
+  assert.throws(() => saveTokenStore({ tokens: [{ ...current, refreshToken: "" }] }, tokensPath), /refreshToken/);
+  assert.deepEqual(loadTokenStore(tokensPath).tokens, [other, rotated]);
+});
 
 test("token mutations reject corrupt stores without overwriting them", async () => {
   const { dir, tokensPath } = await makeTempTokenPath();
