@@ -24,6 +24,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import * as nodeModule from "node:module";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 import type { MemoryFile } from "../packages/remnic-core/src/types.js";
 
 // The shell probes for registerHooks (Node >= 22.15) before it chooses native
@@ -98,8 +99,10 @@ const { findSemanticDuplicatePairs, normalizeContent, compareCanonicalPreference
 // receipts stand without it.
 let generatePairs: ScanModule["generatePairs"] | null = null;
 let scanSkip = "";
-// The loader's messages carry the checkout's absolute path; receipts stay machine-independent.
-const repoRoot = new URL("../", import.meta.url).pathname;
+// The loader's messages carry the checkout's absolute path; receipts stay
+// machine-independent. fileURLToPath, not URL.pathname: the pathname is
+// percent-encoded, so a checkout under a path with a space would survive.
+const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const loaderMessage = (error: Error): string => error.message.split("\n")[0].replaceAll(repoRoot, "");
 try {
   ({ generatePairs } = await import("../packages/remnic-core/src/contradiction/contradiction-scan.js"));
@@ -118,9 +121,11 @@ try {
   if (code !== "ERR_MODULE_NOT_FOUND" || !message.includes("Cannot find package ")) {
     fail(`the contradiction scan failed to load (${message}) — the #4044 tag-pass shape may have moved; update teardown #1 receipts`);
   }
+  // Only an install restores these rows: an external tsx changes the runner,
+  // not package resolution, so the seam is deliberately not named here.
   scanSkip =
     `SKIP contradiction tag pass: generatePairs did not load (${message});` +
-    " its module graph imports the repo's dependencies — install them (or set REMNIC_TSX_BIN) and the tag-pass rows return";
+    " its module graph imports the repo's dependencies — install them (pnpm install) and the tag-pass rows return";
 }
 
 // ── Corpora (synthetic, seeded — honest_negative_results #3) ────────────────
