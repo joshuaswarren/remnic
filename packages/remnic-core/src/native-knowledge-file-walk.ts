@@ -1,5 +1,6 @@
 import path from "node:path";
 import { lstat, readdir, stat } from "node:fs/promises";
+import type { NativeKnowledgeOpenClawWorkspaceConfig } from "./native-knowledge-workspace-config.js";
 // Share the process-wide compiled-glob cache (#4206) with every native-knowledge caller.
 import { compileGlobs, matchesCompiledGlobs } from "./native-knowledge-globs.js";
 export { compileGlobs, matchesCompiledGlobs };
@@ -23,31 +24,51 @@ export async function readWorkspaceFileRevision(filePath: string): Promise<Works
   };
 }
 
-export function isSubtreeExcludePattern(pattern: string): boolean {
+function isSubtreeExcludePattern(pattern: string): boolean {
   return pattern.endsWith("**") || (!pattern.includes("*") && !pattern.includes("?") && !pattern.includes("/"));
 }
 
-export async function listMarkdownFiles(rootDir: string, pruneGlobs?: readonly RegExp[]): Promise<string[] | null> {
+function workspaceDirectoryFilter(adapter: NativeKnowledgeOpenClawWorkspaceConfig) {
+  const excludes = compileGlobs(adapter.excludeGlobs.filter(isSubtreeExcludePattern));
+  const files = adapter.bootstrapFiles.map((file) => file.replace(/\\/g, "/"));
+  const prefixes: string[] = [];
+  for (const glob of [
+    ...adapter.handoffGlobs,
+    ...adapter.dailySummaryGlobs,
+    ...adapter.automationNoteGlobs,
+    ...adapter.workspaceDocGlobs,
+  ]) {
+    const wildcard = glob.search(/[?*]/);
+    if (wildcard < 0) files.push(glob);
+    else prefixes.push(glob.slice(0, wildcard));
+  }
+
+  // Globs are anchored at the workspace root. Before the first wildcard the
+  // path is literal; after it, leave all matching to resolveFileCandidates.
+  // A leading wildcard (including the default **/) permits every subtree.
+  const unrestricted = prefixes.includes("");
+  return (relativeDir: string) => {
+    if (matchesCompiledGlobs(`${relativeDir}/`, excludes)) return false;
+    if (unrestricted) return true;
+    const dir = `${relativeDir.replace(/\\/g, "/")}/`;
+    return files.some((file) => file.startsWith(dir))
+      || prefixes.some((prefix) => prefix.startsWith(dir) || dir.startsWith(prefix));
+  };
+}
+
+export async function listMarkdownFiles(rootDir: string, workspace?: NativeKnowledgeOpenClawWorkspaceConfig): Promise<string[] | null> {
   const results: string[] = [];
-  const prunes = pruneGlobs ?? [];
+  const shouldDescend = workspace && workspaceDirectoryFilter(workspace);
   async function walk(currentDir: string): Promise<void> {
     const entries = await readdir(currentDir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
-        // Prune excluded trees during the walk (issue #4193): a directory
-        // that an exclude glob matches is never descended into, so a large
-        // dependency tree cannot enter the listing at all. Only anchored
-        // patterns (matching a directory segment path) prune; patterns with
-        // a basename suffix (like **/*.log) are file-level and must not
-        // hide same-named directories, so they are ignored here.
-        const relDir = toPosixRelative(rootDir, fullPath);
-        if (prunes.length > 0 && matchesCompiledGlobs(`${relDir}/`, prunes)) continue;
+        const fullPath = path.join(currentDir, entry.name);
+        if (shouldDescend && !shouldDescend(toPosixRelative(rootDir, fullPath))) continue;
         await walk(fullPath);
-        continue;
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+        results.push(toPosixRelative(rootDir, path.join(currentDir, entry.name)));
       }
-      if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
-      results.push(toPosixRelative(rootDir, fullPath));
     }
   }
   const rootInfo = await stat(rootDir).catch(() => null);
