@@ -1,5 +1,5 @@
 // node --conditions=remnic-source --import tsx scripts/bench/lcm-queue-dispatch.ts <baseline-checkout>
-// Baseline and current checkouts need dependencies installed from the same lockfile.
+// The baseline checkout only needs its queue.ts source; the runner needs tsx on PATH.
 import assert from "node:assert/strict";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
