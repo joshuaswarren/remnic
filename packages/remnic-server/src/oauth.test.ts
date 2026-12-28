@@ -1439,11 +1439,74 @@ test("registry reads both earlier public and confidential registration formats w
     response_types: ["code"],
   };
   const incomplete = { ...original, client_id: "incomplete", token_endpoint_auth_method: "client_secret_post" };
-  await writeFile(regPath, JSON.stringify({ clients: [original, incomplete, confidential] }), { mode: 0o600 });
+  const missingRedirects = { client_id: "missing-redirects" };
+  const clients = [original, incomplete, missingRedirects, confidential];
+  await writeFile(regPath, JSON.stringify({ clients }), { mode: 0o600 });
   const registry = new DynamicClientRegistry(regPath, [CLAUDE_REDIRECT_URI]);
   assert.equal(registry.getClient(original.client_id)?.token_endpoint_auth_method, "none");
   assert.equal(registry.getClient(incomplete.client_id), undefined);
   assert.deepEqual(registry.getClient(confidential.client_id), confidential);
+  assert.equal(registry.getClient(missingRedirects.client_id), undefined);
+  assert.ok(registry.register({ redirect_uris: [CLAUDE_REDIRECT_URI] }).client_id);
+});
+
+test("registry rejects malformed redirects and checks admission before normalizing grants", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-dcr-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const regPath = path.join(dir, "oauth-clients.json");
+  const registry = new DynamicClientRegistry(regPath, [CLAUDE_REDIRECT_URI]);
+  for (const value of [undefined, null, CLAUDE_REDIRECT_URI]) {
+    const input = { redirect_uris: [CLAUDE_REDIRECT_URI] };
+    Reflect.set(input, "redirect_uris", value);
+    assert.throws(() => registry.register(input), /redirect_uris must/);
+  }
+  const invalidGrants = { grant_types: ["refresh_token"] };
+  assert.throws(() => registry.register({ redirect_uris: [OTHER_REDIRECT_URI], ...invalidGrants }), /not configured/);
+  await writeFile(regPath, "invalid");
+  const unavailable = new DynamicClientRegistry(regPath, [CLAUDE_REDIRECT_URI]);
+  assert.throws(() => unavailable.register({ redirect_uris: [CLAUDE_REDIRECT_URI], ...invalidGrants }), /unavailable/);
+});
+
+test("only the operator can free a registration slot without disrupting other clients", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-dcr-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const regPath = path.join(dir, "oauth-clients.json");
+  const clients = Array.from({ length: 49 }, (_, i) => ({
+    client_id: `unused-${i}`,
+    redirect_uris: [CLAUDE_REDIRECT_URI],
+  }));
+  await writeFile(regPath, JSON.stringify({ clients }), { mode: 0o600 });
+  const h = await startHarness(undefined, { tokensPath: path.join(dir, "tokens.json") });
+  t.after(h.cleanup);
+  const response = await registerClient(h, {
+    token_endpoint_auth_method: "client_secret_post",
+    grant_types: ["authorization_code", "refresh_token"],
+  });
+  assert.equal(response.status, 201);
+  const client = OAuthClientInformationFullSchema.parse(await response.json());
+  const issued = await completeOAuthFlowDetailed(h, {
+    client,
+    redirectUri: CLAUDE_REDIRECT_URI,
+    expectPrefix: /^remnic_ca_/,
+  });
+  assert.ok(issued.refresh_token);
+  const remove = (id: string, token?: string) => fetch(`${h.issuer}/oauth/clients/${id}`, {
+    method: "DELETE",
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+  });
+  assert.equal((await remove("unused-0")).status, 401);
+  assert.equal((await remove("unused-0", issued.access_token)).status, 401);
+  assert.equal((await remove(CLIENT_ID, OPERATOR_TOKEN)).status, 404);
+  assert.equal((await registerClient(h, {})).status, 400);
+  assert.equal((await remove("unused-0", OPERATOR_TOKEN)).status, 204);
+  assert.equal((await remove("unused-0", OPERATOR_TOKEN)).status, 404);
+  assert.equal((await registerClient(h, {})).status, 201);
+  assert.equal((await registerClient(h, {})).status, 400);
+  const reloaded = new DynamicClientRegistry(regPath, [CLAUDE_REDIRECT_URI]);
+  assert.equal(reloaded.getClient("unused-0"), undefined);
+  assert.deepEqual(reloaded.getClient(client.client_id), client);
+  const refresh = await exchangeRefreshToken(h, issued.refresh_token, client.client_id, client.client_secret);
+  assert.equal(refresh.status, 200);
 });
 
 test("the dynamic registry bounds registrations and publishes only successful writes", async (t) => {
@@ -1456,6 +1519,14 @@ test("the dynamic registry bounds registrations and publishes only successful wr
   assert.throws(() => registry.register({ ...metadata, client_id: "uncommitted" }));
   assert.equal(registry.getClient("uncommitted"), undefined);
   await rm(regPath, { recursive: true });
-  for (let i = 0; i < 50; i++) registry.register(metadata);
+  const first = registry.register(metadata);
+  for (let i = 1; i < 50; i++) registry.register(metadata);
   assert.throws(() => registry.register(metadata), /limit reached/);
+  assert.throws(() => registry.register({ ...metadata, grant_types: ["refresh_token"] }), /limit reached/);
+  const reloaded = new DynamicClientRegistry(regPath, [CLAUDE_REDIRECT_URI]);
+  await rm(regPath);
+  await mkdir(regPath);
+  assert.throws(() => reloaded.remove(first.client_id));
+  assert.deepEqual(reloaded.getClient(first.client_id), first);
+  assert.throws(() => reloaded.register(metadata), /limit reached/);
 });

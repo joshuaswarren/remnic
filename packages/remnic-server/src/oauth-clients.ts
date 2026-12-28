@@ -12,9 +12,8 @@ import type { ParsedOAuthConfig } from "./oauth.js";
 /**
  * Upper bound on dynamically registered clients. `/register` is a public
  * unauthenticated endpoint; without a cap a remote peer could fill the
- * registrations file indefinitely. A cap overflow simply refuses new
- * registrations (deleting the registrations file resets the registry;
- * tokens already issued keep working).
+ * registrations file indefinitely. Operators can free individual slots
+ * via DELETE /oauth/clients/:clientId without revoking issued access tokens.
  */
 const MAX_DYNAMIC_CLIENTS = 50;
 
@@ -39,7 +38,7 @@ export class DynamicClientRegistry {
         const parsed = OAuthClientInformationFullSchema.safeParse(entry);
         if (!parsed.success || !parsed.data.client_id) continue;
         try {
-          const client = this.normalize(parsed.data);
+          const client = this.normalize(parsed.data, this.validateRedirects(parsed.data));
           this.clients.set(client.client_id, client);
         } catch (error) {
           // Never turn a malformed confidential record into a public client.
@@ -54,9 +53,9 @@ export class DynamicClientRegistry {
     }
   }
 
-  private normalize(input: RegistrationInput): OAuthClientInformationFull {
+  private validateRedirects(input: RegistrationInput): string[] {
     const uris = input.redirect_uris;
-    if (uris.length === 0 || uris.length > 5) {
+    if (!Array.isArray(uris) || uris.length === 0 || uris.length > 5) {
       throw new InvalidClientMetadataError("redirect_uris must contain between 1 and 5 URIs");
     }
     for (const uri of uris) {
@@ -65,6 +64,10 @@ export class DynamicClientRegistry {
         throw new InvalidClientMetadataError("only https redirect URIs are accepted");
       }
     }
+    return uris;
+  }
+
+  private normalize(input: RegistrationInput, uris: string[]): OAuthClientInformationFull {
     const grants = input.grant_types ?? ["authorization_code"];
     if (
       !grants.includes("authorization_code") ||
@@ -84,7 +87,7 @@ export class DynamicClientRegistry {
       throw new InvalidClientMetadataError("confidential registration requires a client secret");
     }
 
-    // The SDK supplies the ID and confidential secret. Persist only the
+    // The SDK supplies the confidential secret. Persist only the
     // fields used for client authentication, consent and grant selection.
     const client: OAuthClientInformationFull = {
       client_id: input.client_id ?? `dyn-${randomBytes(16).toString("hex")}`,
@@ -103,8 +106,8 @@ export class DynamicClientRegistry {
   }
 
   register(input: RegistrationInput): OAuthClientInformationFull {
-    const client = this.normalize(input);
-    if (!client.redirect_uris.every((uri) => this.redirectUris.includes(uri))) {
+    const uris = this.validateRedirects(input);
+    if (!uris.every((uri) => this.redirectUris.includes(uri))) {
       throw new InvalidClientMetadataError("redirect URI is not configured for this server");
     }
     if (this.clients.size >= MAX_DYNAMIC_CLIENTS) {
@@ -112,8 +115,22 @@ export class DynamicClientRegistry {
     }
     if (!this.writable) throw new TemporarilyUnavailableError("client registry unavailable");
 
-    // Do not publish a client in memory until its credentials are durable.
-    const body = JSON.stringify({ clients: [...this.clients.values(), client] }, null, 2) + "\n";
+    const client = this.normalize(input, uris);
+    this.persist([...this.clients.values(), client]);
+    this.clients.set(client.client_id, client);
+    return client;
+  }
+
+  remove(clientId: string): boolean {
+    if (!this.writable) throw new TemporarilyUnavailableError("client registry unavailable");
+    if (!this.clients.has(clientId)) return false;
+    this.persist([...this.clients.values()].filter((client) => client.client_id !== clientId));
+    return this.clients.delete(clientId);
+  }
+
+  // Publish changes in memory only after the replacement file is durable.
+  private persist(clients: OAuthClientInformationFull[]): void {
+    const body = JSON.stringify({ clients }, null, 2) + "\n";
     fs.mkdirSync(path.dirname(this.registrationsPath), { recursive: true, mode: 0o700 });
     const tmp = `${this.registrationsPath}.${randomBytes(16).toString("hex")}.tmp`;
     try {
@@ -123,8 +140,6 @@ export class DynamicClientRegistry {
       fs.rmSync(tmp, { force: true });
       throw error;
     }
-    this.clients.set(client.client_id, client);
-    return client;
   }
 
   getClient(clientId: string): OAuthClientInformationFull | undefined {
@@ -134,8 +149,12 @@ export class DynamicClientRegistry {
   }
 }
 
+export interface OAuthClientsStore extends OAuthRegisteredClientsStore {
+  removeDynamicClient(clientId: string): boolean;
+}
+
 /** The configured client always takes precedence over registrations on disk. */
-export function createOAuthClientsStore(config: ParsedOAuthConfig, tokensPath?: string): OAuthRegisteredClientsStore {
+export function createOAuthClientsStore(config: ParsedOAuthConfig, tokensPath?: string): OAuthClientsStore {
   const dynamic = new DynamicClientRegistry(
     path.join(path.dirname(tokensPath ?? defaultTokensPath()), "oauth-clients.json"),
     config.redirectUris,
@@ -152,5 +171,6 @@ export function createOAuthClientsStore(config: ParsedOAuthConfig, tokensPath?: 
   return {
     getClient: (id) => id === configured.client_id ? configured : dynamic.getClient(id),
     registerClient: (input) => dynamic.register(input),
+    removeDynamicClient: (id) => id !== configured.client_id && dynamic.remove(id),
   };
 }

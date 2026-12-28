@@ -64,7 +64,6 @@ import {
   TemporarilyUnavailableError,
 } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthServerProvider, AuthorizationParams } from "@modelcontextprotocol/sdk/server/auth/provider.js";
-import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { OAuthErrorResponseSchema, type OAuthClientInformationFull, type OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import {
@@ -76,7 +75,7 @@ import {
   log,
   OAUTH_APP_CONNECTOR_PREFIX,
 } from "@remnic/core";
-import { createOAuthClientsStore } from "./oauth-clients.js";
+import { createOAuthClientsStore, type OAuthClientsStore } from "./oauth-clients.js";
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -748,7 +747,7 @@ Open a terminal on the Remnic host and run:</p>
 class RemnicOAuthProvider implements OAuthServerProvider {
   private readonly config: ParsedOAuthConfig;
   private readonly state: OAuthState;
-  readonly clientsStore: OAuthRegisteredClientsStore;
+  readonly clientsStore: OAuthClientsStore;
   /** Token-store override for tests; production uses the default path. */
   private readonly tokensPath?: string;
 
@@ -903,7 +902,7 @@ export interface OAuthAppBundle {
  * `/.well-known/oauth-authorization-server`,
  * `/.well-known/oauth-protected-resource/mcp`.
  * Remnic-owned: `/oauth/authorize/poll` (public, secret-gated),
- * `/oauth/pending[...]` (operator-only), plus a bare
+ * `/oauth/pending[...]` and `/oauth/clients/:clientId` (operator-only), plus a bare
  * `/.well-known/oauth-protected-resource` alias for clients that do not
  * implement RFC 9728 path insertion.
  *
@@ -1000,7 +999,12 @@ export function buildOAuthApp(
     registerLimiter,
     // clientSecretExpirySeconds: 0 — a confidential connector registration
     // must not silently expire after the SDK default of 30 days.
-    clientRegistrationHandler({ clientsStore: provider.clientsStore, clientSecretExpirySeconds: 0 }),
+    // Let the registry mint IDs only after its admission checks pass.
+    clientRegistrationHandler({
+      clientsStore: provider.clientsStore,
+      clientSecretExpirySeconds: 0,
+      clientIdGeneration: false,
+    }),
   );
 
   // ── Poll endpoint (public; gated by txn id + pollSecret) ──────────────
@@ -1030,6 +1034,19 @@ export function buildOAuthApp(
     res.status(401).json({ error: "unauthorized", error_description: "operator authentication required" });
     return false;
   }
+
+  app.delete("/oauth/clients/:clientId", operatorDecisionLimiter, (req: Request, res: Response) => {
+    if (!operatorGuard(req, res)) return;
+    try {
+      if (!provider.clientsStore.removeDynamicClient(req.params.clientId)) {
+        res.status(404).json({ error: "not_found", error_description: "unknown dynamic client" });
+        return;
+      }
+      res.status(204).end();
+    } catch {
+      res.status(503).json({ error: "temporarily_unavailable", error_description: "client registry unavailable" });
+    }
+  });
 
   app.get("/oauth/pending", operatorReadLimiter, (req: Request, res: Response) => {
     if (!operatorGuard(req, res)) return;
