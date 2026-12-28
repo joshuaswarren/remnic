@@ -26,7 +26,8 @@ const stamps = ["20260101T000000Z", "20260102T000000Z", "20260103T000000Z", "202
 test("only the newest backups stay, and nothing that is not a backup is touched", async (t) => {
   const base = await tempDir(t);
   const root = path.join(base, "backups");
-  for (const stamp of stamps) await backup(root, stamp);
+  // The last one is a further backup from the same second.
+  for (const stamp of [...stamps, "20260104T000000Z-1"]) await backup(root, stamp);
   await mkdir(path.join(root, "my-notes"));
   await writeFile(path.join(root, "20260101T000000Z.txt"), "a file, not a backup folder");
   const outside = path.join(base, "outside");
@@ -34,8 +35,8 @@ test("only the newest backups stay, and nothing that is not a backup is touched"
   await writeFile(path.join(outside, "keep.md"), "x");
   await symlink(outside, path.join(root, "20250101T000000Z"));
 
-  assert.equal(await pruneStampedBackups(root, 2), 2);
-  assert.deepEqual((await readdir(root)).sort(), ["20250101T000000Z", "20260101T000000Z.txt", "20260103T000000Z", "20260104T000000Z", "my-notes"]);
+  assert.equal(await pruneStampedBackups(root, 2), 3);
+  assert.deepEqual((await readdir(root)).sort(), ["20250101T000000Z", "20260101T000000Z.txt", "20260104T000000Z", "20260104T000000Z-1", "my-notes"]);
   assert.deepEqual(await readdir(outside), ["keep.md"]);
   assert.equal(await pruneStampedBackups(root, 2), 0);
 });

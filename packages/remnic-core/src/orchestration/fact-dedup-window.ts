@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import { serializeMutations, withHeldFileLock } from "../utils/serialize-mutations.js";
 // Import from the real modules, NOT the ../index.js barrel: a barrel edge
@@ -106,6 +107,16 @@ export async function confirmActiveFactDuplicate(
 
 export type FactDedupWindowOutcome<T> = { suppressed: true } | { suppressed: false; result: T };
 
+// A slow cross-process commit can take longer than the foreground's 2s
+// acquisition bound. Give a claim's already-generated batch four extra
+// acquisition attempts TOTAL, not per fact. Scope to the async run so a
+// concurrent live capture never inherits the drain's patience.
+const drainWait = new AsyncLocalStorage<{ retries: number }>();
+
+export function withDrainFactLockBudget<T>(run: () => Promise<T>): Promise<T> {
+  return drainWait.run({ retries: 4 }, run);
+}
+
 /**
  * Run `write` inside the per-dir fact-dedup window: recheck `recheck` (the
  * SAME confirm used at persist time, now under the lock) and suppress as a
@@ -118,19 +129,27 @@ export async function persistUnderFactDedupWindow<T>(
   recheck: () => Promise<boolean>,
   write: () => Promise<T>,
 ): Promise<FactDedupWindowOutcome<T>> {
-  return serializeMutations(`fact-dedup:${storageDir}`, () =>
-    withHeldFileLock(
-      path.join(storageDir, "fact-dedup.lock"),
-      // Bounded: the window holds one corpus confirm + one memory write, not a
-      // scan-length lock (catalog round 5 adoption note).
-      { staleMs: 5_000, maxWaitMs: 2_000, pollMs: 50 },
-      async (acquired) => {
-        if (!acquired) {
-          throw new Error(`fact write skipped: fact-dedup.lock not acquired (${storageDir})`);
-        }
-        if (await recheck()) return { suppressed: true };
-        return { suppressed: false, result: await write() };
-      },
-    ),
-  );
+  const budget = drainWait.getStore();
+  for (;;) {
+    // Rejoin the local queue at the tail between attempts. Only a timed-out
+    // acquisition can retry; never replay a recheck, write or I/O error.
+    const outcome = await serializeMutations(`fact-dedup:${storageDir}`, () =>
+      withHeldFileLock<FactDedupWindowOutcome<T> | null>(
+        path.join(storageDir, "fact-dedup.lock"),
+        { staleMs: 5_000, maxWaitMs: 2_000, pollMs: 50 },
+        async (acquired, lock) => {
+          if (!acquired) {
+            if (lock.failure === "timeout" && budget && budget.retries > 0) {
+              budget.retries -= 1;
+              return null;
+            }
+            throw new Error(`fact write skipped: fact-dedup.lock not acquired (${storageDir})`);
+          }
+          if (await recheck()) return { suppressed: true };
+          return { suppressed: false, result: await write() };
+        },
+      ),
+    );
+    if (outcome !== null) return outcome;
+  }
 }

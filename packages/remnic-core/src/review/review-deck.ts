@@ -149,8 +149,8 @@ export function compareReviewDeckRows(a: ReviewDeckSourceRow, b: ReviewDeckSourc
   const aBlocked = a.blockedBy && a.blockedBy.length > 0 ? 0 : 1;
   const bBlocked = b.blockedBy && b.blockedBy.length > 0 ? 0 : 1;
   if (aBlocked !== bBlocked) return aBlocked - bBlocked;
-  const aConfidence = a.confidence ?? 0.5;
-  const bConfidence = b.confidence ?? 0.5;
+  const aConfidence = reviewDeckConfidence(a);
+  const bConfidence = reviewDeckConfidence(b);
   if (aConfidence !== bConfidence) return aConfidence < bConfidence ? -1 : 1;
   if (a.created !== b.created) return a.created < b.created ? -1 : 1;
   if (a.itemId !== b.itemId) return a.itemId < b.itemId ? -1 : 1;
@@ -211,9 +211,15 @@ export function buildReviewDeckPage(
   };
 }
 
+function reviewDeckConfidence(row: Pick<ReviewDeckSourceRow, "confidence">): number {
+  const raw = row.confidence;
+  if (raw === undefined || !Number.isFinite(raw)) return 0.5;
+  return Number(Math.min(1, Math.max(0, raw)).toFixed(6));
+}
+
 function reviewDeckSortKey(row: ReviewDeckSourceRow): string {
   const blocked = row.blockedBy && row.blockedBy.length > 0 ? "0" : "1";
-  return `${blocked}\t${(row.confidence ?? 0.5).toFixed(6)}\t${row.created}\t${row.itemId}`;
+  return `${blocked}\t${reviewDeckConfidence(row).toFixed(6)}\t${row.created}\t${row.itemId}`;
 }
 
 function reviewReasonLabel(reason: string): string {

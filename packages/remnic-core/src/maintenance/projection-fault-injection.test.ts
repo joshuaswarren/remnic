@@ -1,5 +1,5 @@
 /**
- * Faults injected into the memory projection: a publish that fails, a writer
+ * Faults injected into the memory projection: a publish that is locked out, a writer
  * that dies inside a transaction, a file cut short by a partial write, and a
  * write lock that another process keeps.
  *
@@ -8,7 +8,7 @@
  * caller throw, or stay broken after the next rebuild.
  */
 import assert from "node:assert/strict";
-import fsSync, { type PathLike } from "node:fs";
+import { existsSync, type PathLike } from "node:fs";
 import fs, { mkdir, readdir, stat, truncate, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
@@ -25,6 +25,8 @@ import {
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { runSqlInSecondProcess } from "../testing/second-sqlite-process.js";
 import { withTempDir } from "../testing/tmp-dir.js";
+import { projectionBackupRoot } from "./backup-retention.js";
+import { projectionPublishTiming } from "./projection-publish.js";
 import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 
 const IDS = ["fact-a", "fact-b", "fact-c"];
@@ -78,37 +80,73 @@ function visibleEntityRefs(memoryDir: string): Array<string | undefined> | null 
   return batch && IDS.map((id) => batch.states.get(id)?.entityRef);
 }
 
-test("a publish that fails at the rename keeps the live projection and leaves no staged file", async (t) => {
+test("a publish that is locked out for its whole wait keeps the live projection and leaves nothing behind", async (t) => {
+  const { waitMs } = projectionPublishTiming;
+  t.after(() => {
+    projectionPublishTiming.waitMs = waitMs;
+  });
   await withProjection(async (memoryDir, dbPath) => {
     await writeFact(memoryDir, "fact-d");
-    // The publish may rename with either call, so both fail for the projection's path.
-    const refuse = (to: PathLike) => {
-      if (to === dbPath) throw Object.assign(new Error("EIO: i/o error, rename"), { code: "EIO" });
-    };
-    const rename: (from: PathLike, to: PathLike) => Promise<void> = fs.rename;
-    const renameSync: (from: PathLike, to: PathLike) => void = fsSync.renameSync;
-    t.mock.method(fs, "rename", async (from: PathLike, to: PathLike) => {
-      refuse(to);
-      return rename(from, to);
-    });
-    t.mock.method(fsSync, "renameSync", (from: PathLike, to: PathLike) => {
-      refuse(to);
-      renameSync(from, to);
-    });
-    syncBuiltinESMExports();
-    t.after(() => {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-    });
-
-    await assert.rejects(rebuildMemoryProjection({ memoryDir, dryRun: false }), { code: "EIO" });
+    const holder = await runSqlInSecondProcess(dbPath, "BEGIN IMMEDIATE");
+    projectionPublishTiming.waitMs = 200;
+    try {
+      await assert.rejects(rebuildMemoryProjection({ memoryDir, dryRun: false }), /stayed locked/);
+    } finally {
+      await holder.release();
+    }
 
     assert.deepEqual(rows(dbPath, "memory_id"), { values: IDS, integrity: "ok" }, "the live projection is the one from before");
     const staged = (await readdir(path.dirname(dbPath))).filter((name) => name.includes(".tmp-"));
     assert.deepEqual(staged, [], "the staged file is removed");
+    const backups = projectionBackupRoot(memoryDir);
+    assert.deepEqual(existsSync(backups) ? await readdir(backups) : [], [], "a rebuild that failed leaves no backup");
 
-    t.mock.restoreAll();
+    projectionPublishTiming.waitMs = waitMs;
+    const now = new Date("2026-03-01T00:00:00.250Z");
+    const { backupPath } = await rebuildMemoryProjection({ memoryDir, dryRun: false, now });
+    assert.ok(backupPath);
+    const later = await runSqlInSecondProcess(dbPath, "BEGIN IMMEDIATE");
+    projectionPublishTiming.waitMs = 200;
+    try {
+      const sameSecond = new Date("2026-03-01T00:00:00.750Z");
+      await assert.rejects(rebuildMemoryProjection({ memoryDir, dryRun: false, now: sameSecond }), /stayed locked/);
+    } finally {
+      await later.release();
+    }
+    const first = { values: IDS, integrity: "ok" };
+    assert.deepEqual(rows(backupPath, "memory_id"), first, "the backup of a rebuild from the same second is as it was");
+    assert.deepEqual(await readdir(backups), ["20260301T000000Z"], "the rebuild that failed removed its own backup");
+    assert.deepEqual(rows(dbPath, "memory_id"), { values: [...IDS, "fact-d"], integrity: "ok" });
+
+    projectionPublishTiming.waitMs = waitMs;
+    const again = await rebuildMemoryProjection({ memoryDir, dryRun: false, now });
+    assert.ok(again.backupPath);
+    assert.deepEqual(rows(again.backupPath, "memory_id").values, [...IDS, "fact-d"]);
+    assert.deepEqual(rows(backupPath, "memory_id"), first, "each rebuild from that second has its own backup");
+    assert.deepEqual((await readdir(backups)).sort(), ["20260301T000000Z", "20260301T000000Z-1"]);
+  });
+});
+
+test("a failed backup probe discards the staged projection and leaves the live database readable", async (t) => {
+  await withProjection(async (memoryDir, dbPath) => {
+    await writeFact(memoryDir, "fact-d");
+    const statBeforeFault = fs.stat;
+    t.mock.method(fs, "stat", async (file: PathLike) => {
+      if (file === dbPath && (await readdir(path.dirname(dbPath))).some((name) => name.includes(".tmp-"))) {
+        throw Object.assign(new Error("EIO: i/o error, stat"), { code: "EIO" });
+      }
+      return statBeforeFault(file);
+    });
     syncBuiltinESMExports();
+    try {
+      await assert.rejects(rebuildMemoryProjection({ memoryDir, dryRun: false }), { code: "EIO" });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    assert.deepEqual(rows(dbPath, "memory_id"), { values: IDS, integrity: "ok" });
+    assert.deepEqual((await readdir(path.dirname(dbPath))).filter((name) => name.includes(".tmp-")), []);
     await rebuildMemoryProjection({ memoryDir, dryRun: false });
     assert.deepEqual(rows(dbPath, "memory_id"), { values: [...IDS, "fact-d"], integrity: "ok" });
   });
@@ -138,23 +176,26 @@ test("a writer killed inside a transaction never shows its rows, and the next wr
   });
 });
 
-test("a connection opened before a rebuild cannot damage the rebuilt projection", async () => {
+test("a connection opened before a rebuild writes to the rebuilt projection and does not damage it", async () => {
   await withProjection(async (memoryDir, dbPath) => {
-    // Opened before the rebuild and first used after it, so it holds the file that was replaced.
+    // Opened before the rebuild and first used after it.
     const early = openBetterSqlite3(dbPath, { fileMustExist: true });
     try {
       await writeFact(memoryDir, "fact-d");
       await rebuildMemoryProjection({ memoryDir, dryRun: false });
+      // The other process leaves a `-wal` that belongs to the rebuilt projection.
+      const other = await runSqlInSecondProcess(dbPath, "UPDATE memory_current SET path_valid = 0 WHERE memory_id = 'fact-d'");
       try {
-        early.exec("UPDATE memory_current SET entity_ref = 'person-ghost', preview_text = hex(randomblob(40000))");
-      } catch {
-        // SQLite may refuse the write. It may also accept it into the replaced file. Both leave the new file alone.
+        early.exec("UPDATE memory_current SET entity_ref = 'person-late', preview_text = hex(randomblob(40000)) WHERE memory_id = 'fact-a'");
+      } finally {
+        await other.release();
       }
     } finally {
       early.close();
     }
 
-    assert.deepEqual(rows(dbPath, "entity_ref"), { values: [ENTITY, ENTITY, ENTITY, ENTITY], integrity: "ok" });
+    assert.deepEqual(rows(dbPath, "entity_ref"), { values: ["person-late", ENTITY, ENTITY, ENTITY], integrity: "ok" });
+    assert.deepEqual(rows(dbPath, "path_valid").values, [1, 1, 1, 0], "both commits are kept");
   });
 });
 
@@ -186,7 +227,7 @@ test("an entity rename gives up within its retries while another process holds t
     } finally {
       await holder.release();
     }
-    // Four tries of 100 ms with 100 ms between them. Without that bound each try waits SQLite's default of 5 s.
+    // Forty tries of 20 ms with 100 ms between them. Without that bound each try waits SQLite's default of 5 s.
     const waited = performance.now() - started;
     assert.ok(waited < 10_000, `gave up after ${Math.round(waited)} ms`);
     assert.deepEqual(rows(dbPath, "entity_ref").values, [ENTITY, ENTITY, ENTITY], "a rename that failed changed nothing");

@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v10.0.273] — 2026-12-26
+
+### Fixed
+
+- The Omi connector keeps paging a day when the Developer API returns a short or empty page while more conversations exist, following the API's `X-Omi-Has-More`, `X-Omi-Next-Offset`, and `X-Omi-List-Truncated` response headers. A day with enough transcript volume to hit the API's per-page read budget previously synced as only its most recent conversations; re-sync affected days (`remnic wearables sync --source omi --date <day>`, or `--days <n>`) to pull the rest.
+
+## [v10.0.262] — 2026-12-25
+
+### Added
+
+- Opt-in counterfactual recall holdout (per-call `holdoutRate`, 0.10 to 0.15, on `recall` over MCP or HTTP): that share of a session's injectable `fact` memories is left out, the first `memory_outcome` of the session is credited to the memories it had and the ones it was denied, and a memory that does no better injected than withheld after 8 outcomes on each side is demoted to `stale`. Off unless the caller asks.
+- Opt-in watercooler recall discovery (per-call `watercooler: true` on `recall` over MCP or HTTP): the response also lists patterns that recur in other projects the caller may already search. The recalled context and results are unchanged, and project isolation is unchanged without the flag.
+
 ## [v10.0.243] — 2026-12-23
 
 ### Added

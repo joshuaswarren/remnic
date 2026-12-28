@@ -151,8 +151,10 @@ function hasLineageLink(seed: MemoryFile, evidence: MemoryFile): boolean {
  *  - lineage descent either way is derivation, not corroboration;
  *  - when both rows carry session anchors, the SAME session that wrote the
  *    seed cannot corroborate it;
- *  - without session anchors, provenance identity falls back to the source
- *    string — identical provenance is never independent.
+ *  - when only one row carries an anchor, the session test cannot run: the
+ *    unanchored row may be that very session, so independence is unprovable;
+ *  - only when NEITHER row carries an anchor does provenance identity fall
+ *    back to the source string — identical provenance is never independent.
  */
 function isIndependentProvenance(seed: MemoryFile, evidence: MemoryFile): boolean {
   if (hasLineageLink(seed, evidence)) return false;
@@ -160,6 +162,12 @@ function isIndependentProvenance(seed: MemoryFile, evidence: MemoryFile): boolea
   const evidenceSession = sessionAnchor(evidence.frontmatter);
   if (seedSession !== undefined && evidenceSession !== undefined) {
     return seedSession !== evidenceSession;
+  }
+  if (seedSession !== undefined || evidenceSession !== undefined) {
+    // A different source label does not prove a different session: one
+    // session can stamp "observe" on one row and leave the next unanchored
+    // "import", and that is exactly the echo this gate exists to reject.
+    return false;
   }
   return evidence.frontmatter.source !== seed.frontmatter.source;
 }

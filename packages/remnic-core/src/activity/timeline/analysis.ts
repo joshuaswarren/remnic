@@ -116,8 +116,16 @@ function evidenceKeyOf(observation: TimelineObservation): string {
 
 function sortObservations(observations: readonly TimelineObservation[]): TimelineObservation[] {
   return [...observations].sort((a, b) => {
-    const time = Date.parse(a.capturedAtUtc) - Date.parse(b.capturedAtUtc);
-    if (time !== 0) return time;
+    const aMs = Date.parse(a.capturedAtUtc);
+    const bMs = Date.parse(b.capturedAtUtc);
+    const aParsed = Number.isFinite(aMs);
+    const bParsed = Number.isFinite(bMs);
+    // An unparseable capturedAtUtc makes the time difference NaN, and NaN is
+    // not a total comparator result — engine sorts then order the malformed
+    // row arbitrarily and batches shift run to run. Malformed rows sort last
+    // deterministically instead, and evidenceKeyOf keeps their raw string.
+    if (aParsed !== bParsed) return aParsed ? -1 : 1;
+    if (aParsed && aMs !== bMs) return aMs - bMs;
     if (a.contentHash !== b.contentHash) return a.contentHash < b.contentHash ? -1 : 1;
     return a.id - b.id;
   });

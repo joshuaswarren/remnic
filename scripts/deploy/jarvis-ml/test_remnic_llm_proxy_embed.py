@@ -382,6 +382,16 @@ class EmbedPoolTest(unittest.TestCase):
             self.assertEqual(resp.status, 200)
         self.assertEqual(_Embedder.hits[0][1]["model"], "embeddinggemma-300m")
 
+    def test_embed_extra_cannot_replace_input(self):
+        self._write_pool({
+            "enabled": True, "model": "embeddinggemma-300m", "dimensions": 768,
+            "members": [{"url": self.base_a, "extra": {"input": ["other", "text"], "truncate": True}}],
+        })
+        with self._post(["first", "second"]) as resp:
+            self.assertEqual(resp.status, 200)
+        self.assertEqual([payload["input"] for _, payload in _Embedder.hits], [["first", "second"]])
+        self.assertTrue(_Embedder.hits[0][1]["truncate"])
+
     def test_non_object_extra_refuses_the_pool(self):
         self._write_pool({
             "enabled": True, "model": "embeddinggemma-300m",
@@ -533,6 +543,7 @@ class EnvFloatConfigTest(unittest.TestCase):
     KNOBS = {
         "POOL_MAX_INFLIGHT": ("MAX_POOL_INFLIGHT", 2, True),
         "RECALL_MAX_POOL_INFLIGHT": ("MAX_RECALL_POOL_INFLIGHT", 4, True),
+        "GENERAL_MAX_POOL_INFLIGHT": ("MAX_GENERAL_POOL_INFLIGHT", 2, True),
         "EMBED_MEMBER_SLOTS": ("EMBED_MEMBER_SLOTS", 8, True),
         "POOL_FAIL_COOLDOWN_S": ("FAIL_COOLDOWN_S", 30.0, True),
         "EMBED_TIMEOUT_S": ("EMBED_TIMEOUT_S", 3.0, False),

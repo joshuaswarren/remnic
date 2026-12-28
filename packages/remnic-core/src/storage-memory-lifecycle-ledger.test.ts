@@ -37,6 +37,8 @@ import {
   readProjectionLifecycleLedgerHighWater,
 } from "./maintenance/projection-support.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
+import { getMemoryProjectionPath } from "./memory-projection-store.js";
+import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
 
 function lifecycleEvent(
   eventId: string,
@@ -1362,6 +1364,44 @@ test("getMemoryTimeline fallback emits below-threshold ledger lag telemetry with
       assert.match(telemetry, /current_ledger_events=2/);
       assert.match(telemetry, /delta_events=1/);
       assert.match(telemetry, /fallback_action=full-ledger-scan/);
+    });
+  } finally {
+    resetLogger();
+    __resetProjectionFallbackWarnSuppressionForTest();
+  }
+});
+
+test("cached ledger lag is not used for a newer projection build, also when its pages are still in the -wal (#3978)", async () => {
+  const debug: string[] = [];
+  initLogger({ info() {}, warn() {}, error() {}, debug: (message) => debug.push(message) }, true);
+  const lagTelemetry = async (storage: StorageManager) => {
+    debug.length = 0;
+    __resetProjectionFallbackWarnSuppressionForTest();
+    await storage.getMemoryTimeline("memory-target", 5);
+    return /projected_events=\d+/.exec(debug.find((message) => message.includes("storage.getMemoryTimeline")) ?? "")?.[0];
+  };
+  try {
+    const projected = lifecycleEvent("projected-1", "memory-existing", "2026-01-01T00:00:00.000Z");
+    const appended = lifecycleEvent("current-1", "memory-target", "2026-01-02T00:00:00.000Z");
+    await withStaleLifecycleProjection([projected], [appended], async (storage, memoryDir) => {
+      const dbPath = getMemoryProjectionPath(memoryDir);
+      const publisher = openBetterSqlite3(dbPath);
+      try {
+        publisher.pragma("wal_autocheckpoint = 0");
+        assert.equal(await lagTelemetry(storage), "projected_events=1");
+        const before = await stat(dbPath);
+        publisher.exec(`
+          BEGIN;
+          UPDATE meta SET value = 'the next build' WHERE key = 'buildId';
+          UPDATE meta SET value = '7' WHERE key = 'projectedLifecycleLedgerEventCount';
+          COMMIT;
+        `);
+        const after = await stat(dbPath);
+        assert.deepEqual([after.size, after.mtimeMs], [before.size, before.mtimeMs], "the file does not show the commit");
+        assert.equal(await lagTelemetry(storage), "projected_events=7");
+      } finally {
+        publisher.close();
+      }
     });
   } finally {
     resetLogger();

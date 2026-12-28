@@ -168,10 +168,11 @@ function procedureTitle(content: string): string {
   return (idx === -1 ? text : text.slice(0, idx)).trim();
 }
 
+/** Keeps the letters of every script: without them, unrelated procedures in Russian or Japanese get one merge key. */
 function normalizePhrase(s: string): string {
   return s
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
     .trim();
 }
 

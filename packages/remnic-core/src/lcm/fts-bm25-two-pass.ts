@@ -10,6 +10,7 @@
 export const FTS_BM25_TWO_PASS_SEED_HITS = 4;
 
 const DEFAULT_MAX_EXPANSION_TERMS = 8;
+const MAX_BOUNDED_EXPANSION_TERMS = 32;
 const MIN_EXPANSION_TERM_LENGTH = 3;
 const SECOND_PASS_SCORE_FACTOR = 0.9;
 
@@ -25,14 +26,23 @@ export type FtsRankedHit = FtsRankedHitKey & {
   rank: number;
 };
 
+/**
+ * Everything that cannot be part of a search word, in any script. `\w` is ASCII-only: it cuts
+ * "caféine" into "caf"+"ine", words the index does not hold, and leaves nothing of a Russian or
+ * Hindi query. Combining marks stay, because FTS5 splits a quoted word the way it split the text.
+ */
+export const FTS_NON_WORD = /[^\p{L}\p{M}\p{N}_\s]/gu;
+
 function tokenizeExpansionTerms(text: string): string[] {
-  // \w is ASCII-only and would split "caféine" into "caf"+"ine" — terms that
-  // never match the indexed word. Letters/numbers from every script count.
   return text
-    .replace(/[^\p{L}\p{N}_\s]/gu, " ")
+    .replace(FTS_NON_WORD, " ")
     .split(/\s+/)
     .map((w) => w.toLowerCase())
     .filter((w) => w.length >= MIN_EXPANSION_TERM_LENGTH);
+}
+
+function compareExpansionTerms(a: string, b: string): number {
+  return b.length - a.length || a.localeCompare(b);
 }
 
 /**
@@ -45,8 +55,8 @@ export function extractRareNonQueryTermsFromHitBodies(
   stopwords: ReadonlySet<string>,
   options: { maxTerms?: number } = {},
 ): string[] {
-  const maxTerms = options.maxTerms ?? DEFAULT_MAX_EXPANSION_TERMS;
-  if (bodies.length === 0 || maxTerms <= 0) return [];
+  const maxTerms = Math.trunc(options.maxTerms ?? DEFAULT_MAX_EXPANSION_TERMS);
+  if (bodies.length === 0 || !(maxTerms > 0)) return [];
 
   const docFreq = new Map<string, number>();
   for (const body of bodies) {
@@ -59,12 +69,32 @@ export function extractRareNonQueryTermsFromHitBodies(
     }
   }
 
-  const rare = [...docFreq.entries()]
-    .filter(([, df]) => df === 1)
-    .map(([term]) => term)
-    .sort((a, b) => b.length - a.length || a.localeCompare(b));
+  // The live FTS path only asks for eight terms. Keep a bounded list instead
+  // of sorting every distinct log/file identifier in the seed messages.
+  const best: string[] = [];
+  const bounded = maxTerms <= MAX_BOUNDED_EXPANSION_TERMS;
+  for (const [term, df] of docFreq) {
+    if (df !== 1) continue;
+    if (!bounded) {
+      best.push(term);
+      continue;
+    }
 
-  return rare.slice(0, maxTerms);
+    if (best.length === maxTerms && compareExpansionTerms(term, best[maxTerms - 1]!) >= 0) {
+      continue;
+    }
+    let lo = 0;
+    let hi = best.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      // Insert after collation ties, just like the stable full sort.
+      if (compareExpansionTerms(term, best[mid]!) < 0) hi = mid;
+      else lo = mid + 1;
+    }
+    best.splice(lo, 0, term);
+    if (best.length > maxTerms) best.pop();
+  }
+  return bounded ? best : best.sort(compareExpansionTerms).slice(0, maxTerms);
 }
 
 /** Build an FTS5 OR query for the expansion pass (quoted tokens). */

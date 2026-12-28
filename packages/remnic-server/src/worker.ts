@@ -81,6 +81,7 @@ export async function startWorker(options?: { configPath?: string }): Promise<Wo
   log.debug(`debug logging enabled from config (${resolvedConfigPath.source})`);
 
   const orchestrator = new Orchestrator(config);
+  orchestrator.extractionQueueCoordinator.useDedicatedDrainWorkerSlots();
   await orchestrator.initialize();
   orchestrator.maintenanceScheduler.armCompoundingWeeklyCron();
   const scheduler: BacklogScheduler = startBacklogScheduler(orchestrator);

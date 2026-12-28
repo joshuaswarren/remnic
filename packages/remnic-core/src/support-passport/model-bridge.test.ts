@@ -209,12 +209,14 @@ test("an unclaimed model job expires without relying on the caller's wrapper", a
   }
 });
 
-test("an unacknowledged leased job becomes available to another worker", async () => {
+test("an unacknowledged leased job becomes available to another worker", async (t) => {
   const bridge = new SupportPassportModelBridge({ claimAckTimeoutMs: 20 });
   const server = await startBridgeServer(bridge);
   const controller = new AbortController();
   try {
     await announceWorker(server.origin);
+    // Leases end only when the test says so, however slow the requests are.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const resultPromise = bridge.route.invoke(messages, {
       temperature: 0,
       maxTokens: 500,
@@ -227,14 +229,14 @@ test("an unacknowledged leased job becomes available to another worker", async (
       fetch(`${server.origin}${SUPPORT_PASSPORT_MODEL_JOB_PATH}`, {
         method: "POST",
         headers: { authorization: "Bearer owner-token", "content-type": "application/json" },
-        body: JSON.stringify({ timeoutMs: 100, claimLease: true }),
+        body: JSON.stringify({ timeoutMs: 0, claimLease: true }),
       });
     const firstResponse = await poll();
     assert.equal(firstResponse.status, 200);
     const first = (await firstResponse.json()) as { id: string; claimId: string; claimAckTimeoutMs: number };
     assert.equal(first.claimAckTimeoutMs, 20);
 
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    t.mock.timers.tick(20);
     const secondResponse = await poll();
     assert.equal(secondResponse.status, 200);
     const second = (await secondResponse.json()) as { id: string; claimId: string };
@@ -272,12 +274,14 @@ test("an unacknowledged leased job becomes available to another worker", async (
   }
 });
 
-test("an acknowledged leased job is requeued when its worker stops renewing", async () => {
+test("an acknowledged leased job is requeued when its worker stops renewing", async (t) => {
   const bridge = new SupportPassportModelBridge({ claimAckTimeoutMs: 100, executionLeaseTimeoutMs: 30 });
   const server = await startBridgeServer(bridge);
   const controller = new AbortController();
   try {
     await announceWorker(server.origin);
+    // Leases end only when the test says so, however slow the requests are.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const resultPromise = bridge.route.invoke(messages, {
       temperature: 0,
       maxTokens: 500,
@@ -290,7 +294,7 @@ test("an acknowledged leased job is requeued when its worker stops renewing", as
       fetch(`${server.origin}${SUPPORT_PASSPORT_MODEL_JOB_PATH}`, {
         method: "POST",
         headers: { authorization: "Bearer owner-token", "content-type": "application/json" },
-        body: JSON.stringify({ timeoutMs: 100, claimLease: true }),
+        body: JSON.stringify({ timeoutMs: 0, claimLease: true }),
       });
     const firstResponse = await poll();
     assert.equal(firstResponse.status, 200);
@@ -308,7 +312,7 @@ test("an acknowledged leased job is requeued when its worker stops renewing", as
     });
     assert.equal(acknowledgement.status, 204);
 
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    t.mock.timers.tick(30);
     const secondResponse = await poll();
     assert.equal(secondResponse.status, 200);
     const second = (await secondResponse.json()) as { id: string; claimId: string };

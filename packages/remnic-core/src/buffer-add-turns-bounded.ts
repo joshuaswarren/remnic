@@ -7,7 +7,7 @@ import {
 } from "./buffer-admission-idempotency.js";
 import { refuseOverCapBatch, resolveMaxTurnsPerSession } from "./buffer-session-cap.js";
 import type { PendingCharBudget } from "./buffer-pending-budget.js";
-import type { BufferSessionPersistence } from "./buffer-persistence.js";
+import type { BufferSessionPersistence, BufferStorage } from "./buffer-persistence.js";
 import type { BufferIngressCounters } from "./buffer-ingress-counters.js";
 import type { AddTurnMutationResult, AddTurnOutcome } from "./buffer-types.js";
 import { EVICTION_HOOKS, withoutRawPayload } from "./buffer-turn-helpers.js";
@@ -31,9 +31,11 @@ export interface AddTurnsBoundedHost {
   readonly maxSessionEntries: number;
   get state(): BufferState;
   readonly persistence: BufferSessionPersistence;
+  readonly storage: BufferStorage;
   readonly ingress: BufferIngressCounters;
   enqueueMutation<T>(work: () => Promise<T>): Promise<T>;
   loadUnlocked(): Promise<void>;
+  reclaimClaimedEntry(exclude: ReadonlySet<string>): Promise<boolean>;
   readonly pendingBudget: PendingCharBudget;
   peekEntry(bufferKey: string): BufferEntryState | null;
   recordTurnUnlocked(bufferKey: string, turn: BufferTurn): Promise<AddTurnMutationResult>;
@@ -55,6 +57,15 @@ export async function addTurnsBoundedWithAdmissionKey(
     if (admissionKey && hasBufferedAdmissionIdempotencyKey(host.state, admissionKey)) {
       return "duplicate" as const;
     }
+    const receipt = admissionKey ? host.storage.bufferDrainClaims?.().spillReceipt(admissionKey) : undefined;
+    if (receipt && admissionKey) {
+      const recovered = await receipt.recover();
+      if (recovered !== undefined) {
+        recordBufferedAdmissionIdempotencyKey(host.state, admissionKey, recovered);
+        host.persistence.markAdmissionIdempotencyDirty(receipt);
+        return "duplicate" as const;
+      }
+    }
     const additions: Array<{ bufferKey: string; turn: BufferTurn }> = [];
     for (const batch of batches) {
       for (const turn of batch.turns) {
@@ -63,14 +74,31 @@ export async function addTurnsBoundedWithAdmissionKey(
     }
 
     const maxTurnsPerSession = resolveMaxTurnsPerSession(host.config.bufferMaxTurnsPerSession);
-    const overCapKey = refuseOverCapBatch((key) => host.peekEntry(key) ?? null, batches, maxTurnsPerSession);
+    // Only the observe path has already pinned the authorized capture scope.
+    // Claim-backed stores can durably accept it without a live buffer slot.
+    const canSpill = !!host.storage.bufferDrainClaims && additions.every(({ turn }) => turn.acceptedCapture === true);
+    const overflow = async (reason: BoundedAdmissionRefusal): Promise<null | []> => {
+      const claims = canSpill && host.storage.bufferDrainClaims?.();
+      if (!claims) {
+        onRefused?.(reason);
+        return host.ingress.refuseAll(additions);
+      }
+      // Under the same mutation lock as duplicate lookup. Never publish the
+      // admission receipt (or count success) before the last durable write.
+      await claims.spillObserve(additions, maxTurnsPerSession, receipt);
+      if (admissionKey) {
+        recordBufferedAdmissionIdempotencyKey(host.state, admissionKey, additions.length);
+        host.persistence.markAdmissionIdempotencyDirty(receipt);
+      }
+      for (const { turn } of additions) host.ingress.noteSpilledTurn(turn);
+      return []; // The backlog scheduler owns extraction, not the live trigger queue.
+    };
+    const overCapKey = refuseOverCapBatch((key) => host.peekEntry(key), batches, maxTurnsPerSession, !canSpill);
     if (overCapKey !== null) {
-      onRefused?.({ reason: "session_turn_cap", bufferKey: overCapKey, maxTurnsPerSession });
-      return host.ingress.refuseAll(additions);
+      return overflow({ reason: "session_turn_cap", bufferKey: overCapKey, maxTurnsPerSession });
     }
-    if (host.pendingBudget.refuses(host.state, additions.map(({ turn }) => turn))) {
-      onRefused?.({ reason: "pending_size_cap", maxPendingChars: host.pendingBudget.maxChars });
-      return host.ingress.refuseAll(additions);
+    if (host.pendingBudget.refuses(host.state, additions.map(({ turn }) => turn), !canSpill)) {
+      return overflow({ reason: "pending_size_cap", maxPendingChars: host.pendingBudget.maxChars });
     }
     const entries = host.state.entries ?? {};
     const newKeys = [
@@ -81,13 +109,16 @@ export async function addTurnsBoundedWithAdmissionKey(
       ),
     ];
     const count = Object.keys(entries).length;
-    const requiredEvictions = Math.max(0, count + newKeys.length - host.maxSessionEntries);
+    let requiredEvictions = Math.max(0, count + newKeys.length - host.maxSessionEntries);
     if (requiredEvictions > 0) {
       const target = Math.max(0, host.maxSessionEntries - newKeys.length);
       const evicted = selectEvictedBufferKeys(entries, newKeys, target, EVICTION_HOOKS);
+      if (newKeys.length > 0 && evicted.length < requiredEvictions &&
+          await host.reclaimClaimedEntry(new Set(batches.map((batch) => batch.bufferKey)))) {
+        requiredEvictions -= 1;
+      }
       if (newKeys.length > 0 && evicted.length < requiredEvictions) {
-        onRefused?.({ reason: "session_entry_cap", maxSessionEntries: host.maxSessionEntries });
-        return host.ingress.refuseAll(additions);
+        return overflow({ reason: "session_entry_cap", maxSessionEntries: host.maxSessionEntries });
       }
       for (const key of evicted) delete entries[key];
       host.persistence.markEvicted(evicted);

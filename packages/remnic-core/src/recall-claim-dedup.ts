@@ -91,14 +91,15 @@ export function computeClaimSimilarity(
   for (const token of smaller) {
     if (larger.has(token)) intersection += 1;
   }
+  return similarityFromOverlap(tokensA.size, tokensB.size, intersection);
+}
+
+/** Containment only applies to comparable-length paraphrases, not a short claim embedded in a log. */
+function similarityFromOverlap(sizeA: number, sizeB: number, intersection: number): number {
   if (intersection === 0) return 0;
-  const union = tokensA.size + tokensB.size - intersection;
-  const jaccard = intersection / union;
-  // Containment check only for comparable-length paraphrases where one copy
-  // adds a brief qualifier or tag suffix onto the same core claim (>= 4 tokens),
-  // never when a long audit log or episode embeds a short decision quote.
-  const minSize = smaller.size;
-  const comparableLength = larger.size <= smaller.size * 1.6;
+  const jaccard = intersection / (sizeA + sizeB - intersection);
+  const minSize = Math.min(sizeA, sizeB);
+  const comparableLength = Math.max(sizeA, sizeB) <= minSize * 1.6;
   const containment = minSize >= 4 && comparableLength ? intersection / minSize : 0;
   return Math.max(jaccard, containment * 0.92);
 }
@@ -181,6 +182,7 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
 
   interface ClaimGroup {
     representative: T;
+    audit: boolean;
     key: string;
     tokens: Set<string>;
     size: number;
@@ -192,39 +194,96 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
   const canStillMatter = (candidate: T): boolean =>
     groups.length < limit || groups.some((group) => shouldReplaceRepresentative(group.representative, candidate));
 
+  const groupsByKey = new Map<string, Set<number>>();
+  const groupsByToken = new Map<string, Set<number>>();
+  const indexGroup = (ordinal: number, key: string, tokens: Set<string>): void => {
+    let byKey = groupsByKey.get(key);
+    if (!byKey) groupsByKey.set(key, (byKey = new Set()));
+    byKey.add(ordinal);
+    for (const token of tokens) {
+      let byToken = groupsByToken.get(token);
+      if (!byToken) groupsByToken.set(token, (byToken = new Set()));
+      byToken.add(ordinal);
+    }
+  };
+  const unindexGroup = (ordinal: number, key: string, tokens: Set<string>): void => {
+    groupsByKey.get(key)?.delete(ordinal);
+    for (const token of tokens) groupsByToken.get(token)?.delete(ordinal);
+  };
+  const overlaps: number[] = [];
+  const touched: number[] = [];
+  let saturatedHits = 0;
+  let indexDisabled = false;
+
+  /** Each token occurs once per set, so each posting contributes exactly one shared token. */
+  const collectHits = (key: string, tokens: Set<string>): void => {
+    if (tokens.size >= 3) {
+      for (const token of tokens) {
+        const postings = groupsByToken.get(token);
+        if (!postings) continue;
+        for (const ordinal of postings) {
+          if (overlaps[ordinal] === 0) touched.push(ordinal);
+          overlaps[ordinal]! += 1;
+        }
+      }
+    }
+    const exact = groupsByKey.get(key);
+    if (exact) {
+      for (const ordinal of exact) {
+        if (overlaps[ordinal] === 0) touched.push(ordinal);
+      }
+    }
+  };
+
   for (const candidate of candidates) {
     if (!canStillMatter(candidate)) continue;
     const snippet = candidate.snippet ?? "";
     const key = canonicalClaimKey(snippet);
     const tokens = canonicalClaimTokens(snippet);
 
-    let matchedGroup: ClaimGroup | undefined;
-    const eligibleForDedup = tokens.size >= 3 || key.length >= 16;
-    if (eligibleForDedup) {
-      const candidateIsAudit = isAuditRecordCandidate(candidate);
-      for (const group of groups) {
-        if (isAuditRecordCandidate(group.representative) !== candidateIsAudit) {
-          continue;
-        }
-        if (preserveTransitions && isTransitionPair(group.representative, candidate)) {
-          continue;
-        }
-        if (
-          group.key === key ||
-          (tokens.size >= 3 &&
-            group.tokens.size >= 3 &&
-            computeClaimSimilarity(group.tokens, tokens) >= threshold)
-        ) {
-          matchedGroup = group;
-          break;
-        }
+    const candidateIsAudit = isAuditRecordCandidate(candidate);
+    let matchedOrdinal = groups.length;
+    if (tokens.size >= 3 || key.length >= 16) {
+      const indexed = !indexDisabled;
+      if (indexed) {
+        collectHits(key, tokens);
+        saturatedHits = touched.length * 2 > groups.length ? saturatedHits + 1 : 0;
+        indexDisabled = saturatedHits >= 32;
       }
+      const count = indexed ? touched.length : groups.length;
+      for (let i = 0; i < count; i += 1) {
+        const ordinal = indexed ? touched[i]! : i;
+        let intersection = 0;
+        if (indexed) {
+          intersection = overlaps[ordinal]!;
+          overlaps[ordinal] = 0;
+          if (ordinal >= matchedOrdinal) continue;
+        }
+        const group = groups[ordinal]!;
+        if (group.audit !== candidateIsAudit) continue;
+        if (preserveTransitions && isTransitionPair(group.representative, candidate)) continue;
+        if (group.key !== key) {
+          if (tokens.size < 3 || group.tokens.size < 3) continue;
+          const similarity = indexed
+            ? similarityFromOverlap(group.tokens.size, tokens.size, intersection)
+            : computeClaimSimilarity(group.tokens, tokens);
+          if (similarity < threshold) continue;
+        }
+        matchedOrdinal = ordinal;
+        if (!indexed) break;
+      }
+      touched.length = 0;
     }
 
-    if (!matchedGroup) {
+    if (matchedOrdinal === groups.length) {
       if (groups.length >= limit) continue;
+      if (!indexDisabled) {
+        indexGroup(groups.length, key, tokens);
+        overlaps.push(0);
+      }
       groups.push({
         representative: candidate,
+        audit: candidateIsAudit,
         key,
         tokens,
         size: 1,
@@ -232,12 +291,15 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
       continue;
     }
 
+    const matchedGroup = groups[matchedOrdinal]!;
     matchedGroup.size += 1;
     collapsedCount += 1;
     if (shouldReplaceRepresentative(matchedGroup.representative, candidate)) {
+      if (!indexDisabled) unindexGroup(matchedOrdinal, matchedGroup.key, matchedGroup.tokens);
       matchedGroup.representative = candidate;
       matchedGroup.key = key;
       matchedGroup.tokens = tokens;
+      if (!indexDisabled) indexGroup(matchedOrdinal, key, tokens);
     }
   }
 

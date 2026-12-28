@@ -178,6 +178,9 @@ test("a second manager with another key does not get what the first one read aft
     announce(storage);
     const second = await other.readAllEntityFiles();
     assert.notStrictEqual(byName(second, "Alice"), byName(first, "Alice"));
+    // Same sync-setter background migration as the test below: settle it so
+    // the teardown rm never races its writes.
+    await other.drainEntityCanonicalIdMigration();
   });
 });
 
@@ -187,5 +190,9 @@ test("another encryption key never gets entities read under the first one", asyn
     storage.setSecureStoreKey(Buffer.alloc(32, 7), false);
     const second = await storage.readAllEntityFiles();
     assert.notStrictEqual(byName(second, "Alice"), byName(first, "Alice"));
+    // The sync setter kicks off the canonical-id migration fire-and-forget
+    // (storage.setSecureStoreKey); settle it so withStore's teardown rm never
+    // races its writes (the CI ENOTEMPTY flake on this temp dir).
+    await storage.drainEntityCanonicalIdMigration();
   });
 });

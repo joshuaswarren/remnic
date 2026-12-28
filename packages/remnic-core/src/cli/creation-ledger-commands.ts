@@ -21,6 +21,7 @@ import type { CommitmentLedgerEntry } from "../commitment-ledger.js";
 import type { WorkProductLedgerEntry } from "../work-product-ledger.js";
 import type { ResumeBundle } from "../resume-bundles.js";
 import { resolveCreationMemoryCapabilities, resolveObjectiveStateCapabilities, resolvePresentationCapabilities, resolveRecallAuxiliaryCapabilities } from "../capabilities.js";
+import { parseIntegerOption } from "./strict-numeric-option.js";
 import {
   runResumeBundleStatusCliCommand,
   runResumeBundleRecordCliCommand,
@@ -329,16 +330,22 @@ cmd
   .action(async (...args: unknown[]) => {
     const query = typeof args[0] === "string" ? args[0] : "";
     const options = (args[1] ?? {}) as Record<string, unknown>;
-    const maxResults = typeof options.maxResults === "string"
-      ? Number.parseInt(options.maxResults, 10)
-      : 3;
+    let maxResults: number | undefined;
+    try {
+      // parseInt truncates ("3junk" -> 3) and a NaN fell back to 3 silently
+      maxResults = parseIntegerOption(options.maxResults, "--max-results", { min: 1 });
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+      return;
+    }
     const results = await runWorkProductRecallSearchCliCommand({
       memoryDir: orchestrator.config.memoryDir,
       workProductLedgerDir: orchestrator.config.workProductLedgerDir,
       creationMemoryEnabled: resolveCreationMemoryCapabilities(orchestrator.config).creationMemory,
       workProductRecallEnabled: resolveRecallAuxiliaryCapabilities(orchestrator.config).workProductRecall,
       query,
-      maxResults: Number.isFinite(maxResults) ? maxResults : 3,
+      maxResults: maxResults ?? 3,
       sessionKey: typeof options.sessionKey === "string" ? options.sessionKey : undefined,
     });
     console.log(JSON.stringify(results, null, 2));

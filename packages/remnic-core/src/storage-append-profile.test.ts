@@ -46,6 +46,53 @@ test("concurrent appendToProfile bullets both survive the shared profile read-mo
   }
 });
 
+test("appendToProfile keeps distinct bullets in any script and still drops a repeated one", async () => {
+  const { storage, cleanup } = await makeStorage();
+  try {
+    const bullets = [
+      "Предпочитает короткие ответы",
+      "Любит Python",
+      "Не любит Python",
+      "朝はコーヒーを飲む",
+      "夜は本を読む",
+      "يفضل العمل في الصباح",
+    ];
+    for (const bullet of bullets) await storage.appendToProfile([bullet]);
+    await storage.appendToProfile(["предпочитает короткие ответы!"]);
+
+    const profile = await storage.readProfile();
+    assert.deepEqual(
+      profile.split("\n").filter((line) => line.startsWith("- ")),
+      bullets.map((bullet) => `- ${bullet}`),
+    );
+  } finally {
+    await cleanup();
+  }
+});
+
+test("appendToProfile saves a reversed preference that contains the old one", async () => {
+  const { storage, cleanup } = await makeStorage();
+  try {
+    const bullets = [
+      "Prefers dark mode in every editor",
+      "No longer prefers dark mode in every editor",
+      "Любит получать подробные ответы",
+      "Больше не любит получать подробные ответы",
+      "Prefers ответы на русском языке",
+      "No longer prefers ответы на русском языке",
+    ];
+    for (const bullet of bullets) await storage.appendToProfile([bullet]);
+
+    const profile = await storage.readProfile();
+    assert.deepEqual(
+      profile.split("\n").filter((line) => line.startsWith("- ")),
+      bullets.map((bullet) => `- ${bullet}`),
+    );
+  } finally {
+    await cleanup();
+  }
+});
+
 test("appendToProfile fails closed when a cross-process peer holds profile.md.lock", async () => {
   const { storage, cleanup } = await makeStorage();
   const peer = new StorageManager(storage["baseDir"]);

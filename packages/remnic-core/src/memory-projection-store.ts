@@ -14,6 +14,8 @@ import type {
   MemoryStatus,
 } from "./types.js";
 import { log } from "./logger.js";
+import { lowercasedMemoryFileContent } from "./memory-projection-content-cache.js";
+import { PROJECTION_ROW_CHANGES_SQL } from "./memory-projection-row-changes.js";
 import { applyProjectionRowUpdate } from "./memory-projection-row-updates.js";
 import { ensureMemoryCurrentCategoryStatusIndex } from "./memory-projection-indexes.js";
 import {
@@ -49,6 +51,19 @@ export interface ProjectedMemoryBrowsePage {
   total: number;
   memories: ProjectedMemoryBrowseRow[];
 }
+
+/** The columns the browse select list projects from `memory_current`. */
+type ProjectedCurrentRow = {
+  memory_id: string;
+  path_rel: string;
+  category: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  entity_ref: string | null;
+  tags_json: string | null;
+  preview_text: string | null;
+};
 
 export interface ProjectedEntityMentionRow {
   memoryId: string;
@@ -131,6 +146,7 @@ function migrateMemoryCurrentTable(db: BetterSqlite3Database): void {
   if (!columns.has("preview_text")) db.exec(`ALTER TABLE memory_current ADD COLUMN preview_text TEXT NOT NULL DEFAULT ''`);
   if (!columns.has("private_record")) db.exec(`ALTER TABLE memory_current ADD COLUMN private_record INTEGER NOT NULL DEFAULT 0; UPDATE memory_current SET private_record = 1 WHERE tags_json LIKE '%support-passport-%'`);
   ensureMemoryCurrentCategoryStatusIndex(db);
+  db.exec(PROJECTION_ROW_CHANGES_SQL);
 }
 
 function memoryCurrentRequiresMigration(db: BetterSqlite3Database): boolean {
@@ -376,11 +392,28 @@ export function openProjectionReadonly(memoryDir: string): BetterSqlite3Database
   // full-corpus scans on every memory list.
   if (!fs.existsSync(dbPath)) return null;
   try {
-    return projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
+    const db = projectionReadonlyOpener(dbPath, { readonly: true, fileMustExist: true });
+    // One transaction for the whole read, so that a rebuild published in between cannot mix into it.
+    // This takes no lock yet. Closing the connection ends it.
+    db.exec("BEGIN");
+    return db;
   } catch (error) {
     logProjectionOpenFailure(memoryDir, error);
     return null;
   }
+}
+
+/**
+ * Let writers in while a long read pauses. Outside WAL mode an open read makes
+ * every writer wait, so it ends here and starts again. True when it did: the
+ * rows after the pause can then be from a newer build. In WAL mode nobody
+ * waits for a reader, and the read goes on with the content it started with.
+ * Call it after the first statement, when the mode is known without a wait.
+ */
+export function releaseProjectionRead(db: BetterSqlite3Database): boolean {
+  if (db.pragma("journal_mode", { simple: true }) === "wal") return false;
+  db.exec("COMMIT; BEGIN");
+  return true;
 }
 
 export type ProjectionHealthState = "absent" | "openable" | "present-but-invalid" | "unopenable";
@@ -844,11 +877,11 @@ export function readProjectedMemoryBrowse(
         let matches = preview.includes(normalizedQuery) || category.includes(normalizedQuery) ||
           entityRef.includes(normalizedQuery) || tags.includes(normalizedQuery);
         if (!matches) {
-          try {
-            matches = fs.readFileSync(filePath, "utf-8").toLowerCase().includes(normalizedQuery);
-          } catch {
-            matches = false;
-          }
+          // Per-row file read is the hot spot of a query browse — an
+          // mtime/size-verified cache keeps page turns and repeated
+          // queries off the disk.
+          const content = lowercasedMemoryFileContent(filePath);
+          matches = content !== null && content.includes(normalizedQuery);
         }
         if (!matches) continue;
         if (total >= options.offset && pageRows.length < options.limit) {
@@ -909,25 +942,27 @@ export function readProjectedMemoryBrowse(
     let validRowsSeen = 0;
     let scanOffset = 0;
 
+    // The same statement serves every page — only the offset moves.
+    const page = db
+      .prepare(`
+        SELECT
+          memory_id,
+          path_rel,
+          category,
+          status,
+          created_at,
+          updated_at,
+          entity_ref,
+          ${currentSelect.tagsJson},
+          ${currentSelect.previewText}
+        FROM memory_current
+        ${browseWhereSql}
+        ORDER BY ${orderBySql}
+        LIMIT ? OFFSET ?
+      `);
     while (true) {
-      const rows = db
-        .prepare(`
-          SELECT
-            memory_id,
-            path_rel,
-            category,
-            status,
-            created_at,
-            updated_at,
-            entity_ref,
-            ${currentSelect.tagsJson},
-            ${currentSelect.previewText}
-          FROM memory_current
-          ${browseWhereSql}
-          ORDER BY ${orderBySql}
-          LIMIT ? OFFSET ?
-        `)
-        .all(...params, fetchSize, scanOffset) as Array<Record<string, unknown>>;
+      // SAFETY: the prepared select above projects exactly these memory_current columns.
+      const rows = page.all(...[...params, fetchSize, scanOffset]) as ProjectedCurrentRow[];
       if (rows.length === 0) break;
       scanOffset += rows.length;
       for (const row of rows) {

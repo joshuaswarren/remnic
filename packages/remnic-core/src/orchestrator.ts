@@ -95,6 +95,7 @@ import { extractTopics } from "./topics.js";
 import { TranscriptManager } from "./transcript.js";
 import { HourlySummarizer } from "./summarizer.js";
 import { LocalLlmClient } from "./local-llm.js";
+import { extractionModelFor } from "./local-llm-extraction-lane.js";
 import {
   FallbackLlmClient,
   fallbackLlmRuntimeContextFromConfig,
@@ -3130,7 +3131,7 @@ export class Orchestrator {
       registry: this.modelRegistry,
       localExtractionActive:
         this.config.modelSource !== "gateway" && resolveLocalLlmCapabilities(this.config).localLlm,
-      model: this.config.localLlmModel,
+      model: extractionModelFor(this.config),
       maxContext: this.config.localLlmMaxContext,
       callMaxChars: this.config.extractionCallMaxChars,
     });

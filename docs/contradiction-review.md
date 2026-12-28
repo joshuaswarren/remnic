@@ -8,7 +8,7 @@ Write-time temporal supersession (issue #448) only catches contradictions when b
 
 The contradiction scan closes this gap by:
 
-1. **Pairing** active memories with similar content (shared entity refs or overlapping topic tokens)
+1. **Pairing** active memories with similar content (shared entity refs or overlapping topic tokens). Entity refs pair by their trimmed value — `"Alice"` and `"Alice  "` are one entity, and a ref that is empty after trimming is no ref at all, the same rule the walk's `shareEntityRef` check applies. A pair whose trimmed refs match is entity-paired and never re-walked by the topic pass.
 2. **Judging** each pair with an LLM-as-judge classifier
 3. **Queuing** contradicting pairs for user review
 4. **Resolving** through existing temporal-supersession machinery

@@ -33,6 +33,18 @@ Remnic's `localLlmUrl` and `localLlmFastUrl` point here. One proxy, three rules:
    family (PRIORITY_OPERATIONS to override) gets first claim on freed slots:
    ordinary callers hold back while a priority caller is queued, so queued
    extraction drains ahead of summary work.
+   Dedicated extraction lane: when GENERAL_POOL_FILE is set, POOL_FILE serves
+   the extraction family only and every other non-recall chat call (summary,
+   consolidation, unlabelled) goes to the general pool. Each lane has its own
+   slots, queue and failure cooldowns in this proxy, so a long or oversized
+   general prompt, or a busy answer it draws, cannot take an extraction slot
+   or cool the extraction lane down here. That is proxy-side isolation only:
+   when both files name the same upstream, that server must really have at
+   least the two slot counts combined (or reserve them per lane itself), or
+   a general request can still delay extraction inside the server. The
+   general pool must resolve to the trained pool's model (the policy below)
+   and must be a different file; a general pool that is missing, disabled or
+   refused fails 503 immediately and never spills onto the extraction lane.
    Trained-model-only policy (Joshua, 2026-11-06): memory-writing paths stay
    on the trained pool; recall-side local LLM ops may use the recall pool.
    If RECALL_POOL_FILE is unset/disabled, recall ops get 503 immediately (no
@@ -84,6 +96,9 @@ MINIMAX = "https://api.minimax.io"
 POOL_FILE = os.environ.get("POOL_FILE", "")
 RECALL_POOL_FILE = os.environ.get("RECALL_POOL_FILE", "")
 EMBED_POOL_FILE = os.environ.get("EMBED_POOL_FILE", "")
+# Optional. Set: POOL_FILE becomes the dedicated extraction lane and the rest
+# of the non-recall chat traffic uses this pool. Unset: one shared pool.
+GENERAL_POOL_FILE = os.environ.get("GENERAL_POOL_FILE", "")
 
 CANCEL_POLL = 0.1  # downstream liveness poll cadence; bounds cancel latency and watcher join
 BUSY_STATUSES = {429, 500, 502, 503}  # engine busy/unavailable: wait and retry, never fall back
@@ -121,6 +136,7 @@ def _env_number(name, default, zero_ok=False):
 
 MAX_POOL_INFLIGHT = _env_number("POOL_MAX_INFLIGHT", 2)  # Studio chat requests in flight at once
 MAX_RECALL_POOL_INFLIGHT = _env_number("RECALL_MAX_POOL_INFLIGHT", 4)
+MAX_GENERAL_POOL_INFLIGHT = _env_number("GENERAL_MAX_POOL_INFLIGHT", 2)
 FAIL_COOLDOWN_S = _env_number("POOL_FAIL_COOLDOWN_S", 30.0, zero_ok=True)  # a failing target is skipped this long
 EMBED_TIMEOUT_S = _env_number("EMBED_TIMEOUT_S", 3.0)  # per-member embed attempt; timeout fails over
 EMBED_DEADLINE_S = _env_number("EMBED_DEADLINE_S", 30.0)  # total embed budget; under the daemon's ~60 s query budget
@@ -151,6 +167,11 @@ _health = {
     "recall_last_busy_unix": 0.0,
     "extraction_last_503_unix": 0.0,
     "recall_last_503_unix": 0.0,
+    "general_in_flight": 0,
+    "general_pool_active": 0,
+    "general_busy_waits_total": 0,
+    "general_last_busy_unix": 0.0,
+    "general_last_503_unix": 0.0,
     "embed_in_flight": 0,
     "embed_last_503_unix": 0.0,
 }
@@ -191,6 +212,20 @@ def is_priority_operation(headers) -> bool:
     if override:
         return op in {part.strip() for part in override.split(",") if part.strip()}
     return op.startswith("extraction")
+
+
+def chat_lane(headers) -> str:
+    """The lane a chat call runs in: "recall", "extraction" or "general".
+
+    Without GENERAL_POOL_FILE every non-recall call shares the extraction
+    pool. With it, only the extraction family stays there; a call without
+    an operation header is not known to be extraction and goes general.
+    """
+    if should_use_recall_pool(headers):
+        return "recall"
+    if GENERAL_POOL_FILE and not is_priority_operation(headers):
+        return "general"
+    return "extraction"
 
 
 class CallerDisconnected(Exception):
@@ -436,7 +471,10 @@ def read_pool_file(env_name, path):
         return None, f"the file {env_name} names is not valid JSON"
     if not isinstance(pool, dict):
         return None, f"the file {env_name} names must hold a JSON object"
-    if not pool.get("enabled"):
+    enabled = pool.get("enabled", False)
+    if not isinstance(enabled, bool):
+        return None, f"the pool {env_name} names: enabled must be a boolean"
+    if not enabled:
         return None, f"the pool {env_name} names is not enabled"
     if not (pool.get("base") or pool.get("targets") or pool.get("members")):
         return None, f"the pool {env_name} names lists no base, targets or members"
@@ -445,6 +483,45 @@ def read_pool_file(env_name, path):
 
 def load_pool():
     return read_pool_file("POOL_FILE", POOL_FILE)[0]
+
+
+def load_general_pool():
+    """The general-lane pool, or (None, reason) when it must not be used.
+
+    Refused when it is the file of another lane (no isolation: the extraction,
+    recall or embed pool, also through a symlink or a second path) or when
+    it does not resolve to the trained pool's model (trained-model-only
+    policy). Both pools are resolved the way calls are routed, so a model
+    named only on targets counts, and a general pool naming no model is
+    refused: its calls would otherwise run on whatever model the caller sent.
+    The reason keeps the "pool missing or disabled" wording the caller treats
+    as a terminal configuration error, not as saturation.
+    """
+    # Slots, cooldowns and waiters are kept per pool file path, so a second
+    # path to another lane's file would send both lanes to one upstream with
+    # two separate sets of limits.
+    for lane, other_file in (("extraction", POOL_FILE), ("recall", RECALL_POOL_FILE), ("embed", EMBED_POOL_FILE)):
+        if not other_file:
+            continue
+        try:
+            if os.path.samefile(GENERAL_POOL_FILE, other_file):
+                return None, f"GENERAL_POOL_FILE is the {lane} pool file"
+        except OSError:
+            pass  # a missing file is reported by the load below
+    pool, problem = read_pool_file("GENERAL_POOL_FILE", GENERAL_POOL_FILE)
+    if pool is None:
+        return None, f"file unreadable or not enabled: {problem}"
+    targets, refuse_reason = pool_targets(pool, MAX_GENERAL_POOL_INFLIGHT)
+    if targets is None:
+        return None, refuse_reason
+    trained_targets, _ = pool_targets(load_pool(), MAX_POOL_INFLIGHT)
+    trained = trained_targets[0]["model"] if trained_targets else None
+    if not trained:
+        return None, "the trained pool resolves to no model to hold the general pool to"
+    # pool_targets leaves every target of a pool on that pool's one model.
+    if targets[0]["model"] != trained:
+        return None, "general pool does not resolve to the trained pool's model"
+    return pool, None
 
 
 def _host_of(url):
@@ -732,17 +809,18 @@ def _acquire_target(pool_file, targets, downstream, deadline, queue_label, prior
                     if still_up:
                         return target, sem
                     sem.release()
-            wake = min(deadline, time.monotonic() + CANCEL_POLL)
+            if _caller_eof(downstream, CANCEL_POLL):
+                raise CallerDisconnected(f"downstream caller disconnected while queued for {queue_label}")
+            # Bound the retry wait by the cancel cadence and the earliest wake
+            # (cooldown end or deadline); a readable-but-not-EOF caller socket
+            # makes the poll return instantly and would otherwise spin the CPU.
+            wake = deadline
             with _lock:
                 for t in targets:
                     until = _target_down_until.get((pool_file, t["base"]), 0.0)
                     if until > now:
                         wake = min(wake, until)
-            if _caller_eof(downstream, max(0.0, wake - time.monotonic())):
-                raise CallerDisconnected(f"downstream caller disconnected while queued for {queue_label}")
-            # Queued bytes can make select return early without a disconnect.
-            if (remaining := wake - time.monotonic()) > 0:
-                time.sleep(remaining)
+            time.sleep(min(CANCEL_POLL, max(0.0, wake - now)))
     finally:
         if priority:
             with _lock:
@@ -824,17 +902,23 @@ def embed_pieces(inputs, max_tokens):
 
 
 def merge_embed_answers(answers):
-    """One embeddings answer from the checked answers to a batch's consecutive parts."""
+    """Merge checked batch parts, or return None if their vector widths disagree."""
     parsed = [json.loads(data) for data in answers]
     rows, usage = [], {}
+    widths = set()
     for answer in parsed:
         start = len(rows)
         for position, row in enumerate(answer["data"]):
-            rows.append({**row, "index": start + row.get("index", position)})
+            vector = row["embedding"]
+            widths.add(len(base64.b64decode(vector)) // 4 if isinstance(vector, str) else len(vector))
+            index = row.get("index")
+            rows.append({**row, "index": start + (index if type(index) is int else position)})
         counts = answer.get("usage")
         for name, count in (counts if isinstance(counts, dict) else {}).items():
             if type(count) is int:
                 usage[name] = usage.get(name, 0) + count
+    if len(widths) != 1:
+        return None
     return json.dumps({**parsed[0], "data": rows, "usage": usage}).encode()
 
 
@@ -850,6 +934,9 @@ def pool_problems():
         if pool:
             _targets, problem = embed_targets(pool) if field == "embed_pool" else pool_targets(pool, slots)
         problems[field] = problem
+    if GENERAL_POOL_FILE:
+        # Refused for more than its own file's contents: see load_general_pool.
+        problems["general_pool"] = load_general_pool()[1]
     return problems
 
 
@@ -858,6 +945,7 @@ def warn_unusable_pools():
     routes = {
         "pool": "chat completions",
         "recall_pool": "recall-marked chat completions",
+        "general_pool": "chat completions outside the extraction and recall lanes",
         "embed_pool": "POST /v1/embeddings",
     }
     for field, problem in pool_problems().items():
@@ -876,7 +964,7 @@ def _decode_vector(text):
 
 def _embed_rows_ok(data, expected_dims, expected_count, allow_base64=False):
     """True only for a well-formed embedding batch: an object with a `data`
-    list of exactly one nonempty vector per input, with matching dimensions.
+    list of exactly one vector per input, each matching the expected dims.
     A vector may be base64 text only when the caller asked for that."""
     try:
         parsed = json.loads(data)
@@ -887,21 +975,13 @@ def _embed_rows_ok(data, expected_dims, expected_count, allow_base64=False):
     rows = parsed.get("data")
     if not isinstance(rows, list) or len(rows) != expected_count:
         return False
-    seen_indices = set()
-    for position, row in enumerate(rows):
-        if not isinstance(row, dict):
-            return False
-        index = row.get("index", position)
-        if type(index) is not int or not 0 <= index < expected_count or index in seen_indices:
-            return False
-        seen_indices.add(index)
-        vector = row.get("embedding")
+    for row in rows:
+        vector = row.get("embedding") if isinstance(row, dict) else None
         if allow_base64 and isinstance(vector, str):
             vector = _decode_vector(vector)
-        if not isinstance(vector, list) or not vector:
+        if not isinstance(vector, list):
             return False
-        expected_dims = expected_dims or len(vector)
-        if len(vector) != expected_dims:
+        if expected_dims and len(vector) != expected_dims:
             return False
         try:
             components_ok = all(
@@ -1042,7 +1122,7 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     _health[busy_waits_field] += 1
                     _health[last_busy_field] = time.time()
-                if _caller_eof(self.connection):
+                if _caller_eof(self.connection, CANCEL_POLL):
                     raise CallerDisconnected(disconnect_label)
         finally:
             with _lock:
@@ -1085,7 +1165,10 @@ class Handler(BaseHTTPRequestHandler):
             if status != 200:
                 return status, data
             answers.append(data)
-        return 200, answers[0] if len(answers) == 1 else merge_embed_answers(answers)
+        merged = answers[0] if len(answers) == 1 else merge_embed_answers(answers)
+        if merged is None:
+            return 502, json.dumps({"error": "embed batch parts returned inconsistent dimensions"}).encode()
+        return 200, merged
 
     def _embed_piece(self, payload, targets, expected_dims, expected_count, deadline):
         """One embeddings call to one member, with short-timeout failover.
@@ -1123,6 +1206,7 @@ class Handler(BaseHTTPRequestHandler):
                     auth = "Bearer " + target["key"] if target.get("key") else None
                     body = {**payload,
                             **target["extra"],
+                            "input": payload["input"],
                             "model": target["model"] or payload.get("model")}
                     with _lock:
                         _target_in_flight[target_key] = _target_in_flight.get(target_key, 0) + 1
@@ -1170,14 +1254,17 @@ class Handler(BaseHTTPRequestHandler):
                     with _lock:
                         _health["embed_last_503_unix"] = time.time()
                     return 503, json.dumps({"error": "embed pool members unavailable; no fallback"}).encode()
-                if _caller_eof(self.connection):
+                if _caller_eof(self.connection, CANCEL_POLL):
                     raise CallerDisconnected("downstream caller disconnected while waiting for embed pool")
         finally:
             with _lock:
                 _health["embed_in_flight"] -= 1
 
     def _route_chat(self, payload):
-        recall_op = should_use_recall_pool(self.headers)
+        lane = chat_lane(self.headers)
+        if lane == "general":
+            return self._chat_via_general_pool(payload)
+        recall_op = lane == "recall"
         recall_pool, recall_problem = (
             read_pool_file("RECALL_POOL_FILE", RECALL_POOL_FILE) if recall_op else (None, None)
         )
@@ -1225,6 +1312,36 @@ class Handler(BaseHTTPRequestHandler):
             busy_error="trained model busy beyond deadline; no fallback",
             disconnect_label="downstream caller disconnected while waiting for trained model",
             priority=is_priority_operation(self.headers),
+        )
+
+    def _chat_via_general_pool(self, payload):
+        """Non-extraction, non-recall chat on its own pool; never the extraction lane."""
+        pool, refuse_reason = load_general_pool()
+        if pool is None:
+            # Fail fast: spilling onto the extraction pool is the contention
+            # this lane split removes.
+            with _lock:
+                _health["general_last_503_unix"] = time.time()
+            return 503, json.dumps({
+                "error": (
+                    f"general pool missing or disabled ({refuse_reason}); general ops "
+                    "must not use the dedicated extraction pool (no fallback)"
+                ),
+            }).encode()
+        return self._chat_via_pool(
+            payload,
+            pool,
+            pool_file=GENERAL_POOL_FILE,
+            default_slots=MAX_GENERAL_POOL_INFLIGHT,
+            in_flight_field="general_in_flight",
+            active_field="general_pool_active",
+            busy_waits_field="general_busy_waits_total",
+            last_busy_field="general_last_busy_unix",
+            last_503_field="general_last_503_unix",
+            queue_label="general pool",
+            missing_error="general pool missing or disabled",
+            busy_error="general pool busy beyond deadline; no fallback",
+            disconnect_label="downstream caller disconnected while waiting for general pool",
         )
 
     def _forward(self, method):
@@ -1290,6 +1407,9 @@ class Handler(BaseHTTPRequestHandler):
                     "priority_queued": _priority_waiters.get(POOL_FILE, 0),
                     "pool": pool_health_public(load_pool(), POOL_FILE),
                     "recall_pool": pool_health_public(load_recall_pool(), RECALL_POOL_FILE),
+                    "extraction_lane_dedicated": bool(GENERAL_POOL_FILE),
+                    "general_pool": pool_health_public(
+                        load_general_pool()[0] if GENERAL_POOL_FILE else None, GENERAL_POOL_FILE),
                     "embed_pool": pool_health_public(load_embed_pool(), EMBED_POOL_FILE),
                     "pool_problems": pool_problems(),
                 }

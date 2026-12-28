@@ -1,0 +1,52 @@
+# Teardowns
+
+Raw-receipt teardowns are forensic audits of remnic subsystems. Read them on the
+[public teardown site](https://joshuaswarren.github.io/remnic/teardowns/).
+
+The rule is simple: every claim needs a durable receipt — a merged PR, a passing
+test run, command output, or a linked issue. No receipt, no credit.
+
+## The template
+
+The form is [`TEMPLATE.md`](./TEMPLATE.md). Every teardown is one markdown file named
+`YYYY-MM-DD-<slug>.md` with these sections:
+
+1. **Header** — what was audited, when, and a pointer to the template. Every claim
+   carries a receipt.
+2. **Claim** — one or two testable sentences: the single statement the teardown makes,
+   with the numbers that carry it. If a sentence has no receipt in Receipts, it does
+   not belong in the teardown.
+3. **Scope** — the surface the audit covered, and its deliverables.
+4. **Audit log** — the primary sources: issues, PRs, log excerpts, and the re-run
+   script. This is what future readers cite.
+5. **Method** — what the audit actually did, step by step, so the repro script and the
+   text cannot drift apart.
+6. **Receipts** — verbatim measured tables and quotes, each with a link. Narrative
+   claims without a receipt are not allowed here.
+7. **`honest_negative_results`** — REQUIRED, with exactly this heading. What the audit
+   could not establish, hypotheses falsified, non-reproductions, findings that turned
+   out to be external, and backlog the audit did not clear. A teardown without its
+   negatives oversells the method.
+8. **Reproduce** — the script that re-runs the audit steps, what each step does, and
+   what it skips loudly when tooling is missing.
+
+## The repro script
+
+Each teardown ships `scripts/repro-teardown-<n>-<slug>.sh` (shell) or `.py` (python)
+that re-runs the audit steps:
+
+- One `[receipt]` line per step, so the output is itself evidence.
+- Optional steps (network, toolchain) skip loudly with a receipt instead of failing.
+- Exit status reflects verification failures only.
+- Machine-independent: no absolute home paths, no machine names, `~`/`$HOME` in examples.
+
+## Preview the site
+
+From the repository root, run `uvx --from mkdocs==1.6.1 mkdocs serve`.
+Open <http://127.0.0.1:8000/remnic/teardowns/>.
+
+## Index
+
+| # | Date | Teardown | Repro script |
+| --- | --- | --- | --- |
+| 1 | 2026-12-24 | [Forensic audit of background maintenance cost](./2026-12-24-forensic-audit.md) | `scripts/repro-teardown-1-dec24-audit.sh` |

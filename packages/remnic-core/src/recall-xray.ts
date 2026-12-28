@@ -103,6 +103,12 @@ export interface RecallXrayScoreDecomposition {
   tierPrior?: number;
   /** Additive boost from `reinforcement_count` frontmatter (issue #687 PR 3/4). */
   reinforcementBoost?: number;
+  /**
+   * True only when `final` was captured from the retrieval pipeline; a
+   * defaulted `final: 0` on an aligned/injected row carries no marker, so
+   * consumers can tell a real zero score from missing evidence (#17819).
+   */
+  scoreCaptured?: boolean;
   final: number;
 }
 
@@ -753,6 +759,11 @@ function cloneScoreDecomposition(
   const out: RecallXrayScoreDecomposition = {
     final: finiteNumber(value.final) ?? 0,
   };
+  // `false` is the meaningful state: it marks a defaulted final with no
+  // captured score; absent means the marker predates this normalizer.
+  if (value.scoreCaptured === true || value.scoreCaptured === false) {
+    out.scoreCaptured = value.scoreCaptured;
+  }
   const vector = finiteNumber(value.vector);
   if (vector !== undefined) out.vector = vector;
   const bm25 = finiteNumber(value.bm25);

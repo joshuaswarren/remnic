@@ -28,6 +28,7 @@ import { resolveScopePlan } from "./scopes/scope-plan.js";
 import type { Orchestrator, RecallInvocationOptions } from "./orchestrator.js";
 import { createRecallCorpusVersionCapture, mergeRecallCorpusVersions } from "./access-recall-corpus-versions.js";
 import { decideDisclosureEscalation } from "./recall-disclosure-escalation.js";
+import { evidenceConfidenceFromPacket, matchReturnedEvidence } from "./recall-evidence-confidence.js";
 import { assembleRecallResponse } from "./access-recall-response.js";
 import { coerceIncludedMemories, type LastRecallSnapshot } from "./recall-state.js";
 import type { IncludedMemory } from "./included-memories.js";
@@ -222,16 +223,12 @@ export class AccessRecallSurface {
     rawExcerptsSuppressed?: boolean;
   }): Promise<EngramAccessRecallResponse> {
     const memoryIds = options.snapshot.results.map((result) => result.memoryId);
-    const includedMemories = options.snapshot.results.map((result) => ({
-      id: result.memoryId,
-      path: result.path,
-    }));
+    const includedMemories = options.snapshot.results.map(
+      ({ memoryId: id, path }) => ({ id, path }));
     const namespace = options.snapshot.namespace
       ? this.deps.resolveNamespace(options.snapshot.namespace)
       : this.deps.orchestrator.config.defaultNamespace;
-    const sourcesUsed = Array.from(
-      new Set(options.snapshot.results.map((result) => result.servedBy)),
-    );
+    const sourcesUsed = Array.from(new Set(options.snapshot.results.map((r) => r.servedBy)));
     const snapshotForSerialization: LastRecallSnapshot = {
       sessionKey: options.sessionKey ?? "",
       recordedAt: new Date(options.snapshot.capturedAt).toISOString(),
@@ -303,6 +300,10 @@ export class AccessRecallSurface {
       storageCorpusVersionsAtRecallStart: options.storageCorpusVersionsAtRecallStart,
       latencyMs: snapshotForSerialization.latencyMs,
       timings: snapshotForSerialization.timings,
+      evidenceConfidence: evidenceConfidenceFromPacket({
+        results: matchReturnedEvidence(options.snapshot.results, new Set(results.map((r) => r.id))),
+        appliedResultLimit: options.snapshot.appliedResultLimit,
+        storageCorpusVersions: options.storageCorpusVersionsAtRecallStart }),
     };
   }
 

@@ -22,7 +22,8 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { rm, writeFile, readFile, mkdir, stat, readdir } from "node:fs/promises";
+import fsPromises, { chmod, rm, writeFile, readFile, mkdir, stat, readdir } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 
@@ -295,28 +296,80 @@ test("encrypted format-v2 capsule restores from passphrase without source keyrin
   }
 });
 
-test("exportCapsule with encrypt=true removes plaintext archive when encryption fails", async () => {
+test("a refused encrypted export writes nothing and keeps an earlier capsule of the same name", async () => {
   const srcDir = await makeTempDir();
   const outDir = await makeTempDir();
   try {
     await makeMemoryDir(srcDir);
+    const options = { name: "locked-capsule", root: srcDir, outDir, pluginVersion: "0.0.0-test" };
+    const encryptedExport = () =>
+      exportCapsule({ ...options, encrypt: true, memoryDir: srcDir, now: 1_700_000_000_700 });
 
-    await assert.rejects(
-      async () =>
-        exportCapsule({
-          name: "locked-capsule",
-          root: srcDir,
-          outDir,
-          pluginVersion: "0.0.0-test",
-          encrypt: true,
-          memoryDir: srcDir,
-          now: 1_700_000_000_700,
-        }),
-      /Secure-store is locked/,
-    );
+    await assert.rejects(encryptedExport(), /Secure-store is locked/);
+    assert.deepEqual(await readdir(outDir), []);
 
-    const files = await readdir(outDir);
-    assert.equal(files.some((name) => name.endsWith(".capsule.json.gz")), false);
+    const earlier = await exportCapsule({ ...options, now: 1_600_000_000_000 });
+    const readEarlier = () => Promise.all([readFile(earlier.archivePath), readFile(earlier.manifestPath)]);
+    const before = await readEarlier();
+    await assert.rejects(encryptedExport(), /Secure-store is locked/);
+    assert.deepEqual(await readEarlier(), before);
+    assert.equal((await readdir(outDir)).length, 2);
+  } finally {
+    keyring.lockAll();
+    await rm(srcDir, { recursive: true, force: true });
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+test("an export whose archive write fails keeps the earlier archive and manifest", async (t) => {
+  const srcDir = await makeTempDir();
+  const outDir = await makeTempDir();
+  try {
+    await makeMemoryDir(srcDir);
+    await initAndUnlockStore(srcDir);
+    for (const encrypt of [true, false]) {
+      const options = { name: `failed-${encrypt}`, root: srcDir, outDir, pluginVersion: "0.0.0-test", encrypt, memoryDir: srcDir };
+      const earlier = await exportCapsule({ ...options, now: 1_600_000_000_000 });
+      const archive = await readFile(earlier.archivePath);
+      const manifest = await readFile(earlier.manifestPath);
+      const names = await readdir(outDir);
+
+      const realRename = fsPromises.rename;
+      const mocked = t.mock.method(fsPromises, "rename", async (from: string, to: string) => {
+        if (to === earlier.archivePath) throw new Error("injected archive failure");
+        await realRename(from, to);
+      });
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(exportCapsule({ ...options, now: 1_700_000_000_000 }), /injected archive failure/);
+      } finally {
+        mocked.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.deepEqual(await readFile(earlier.archivePath), archive);
+      assert.deepEqual(await readFile(earlier.manifestPath), manifest);
+      assert.deepEqual(await readdir(outDir), names);
+    }
+  } finally {
+    keyring.lockAll();
+    await rm(srcDir, { recursive: true, force: true });
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+test("an export that replaces private files keeps them private", { skip: process.platform === "win32" }, async () => {
+  const srcDir = await makeTempDir();
+  const outDir = await makeTempDir();
+  try {
+    await makeMemoryDir(srcDir);
+    await initAndUnlockStore(srcDir);
+    for (const encrypt of [true, false]) {
+      const options = { name: `private-${encrypt}`, root: srcDir, outDir, pluginVersion: "0.0.0-test", encrypt, memoryDir: srcDir };
+      const { archivePath, manifestPath } = await exportCapsule(options);
+      for (const file of [archivePath, manifestPath]) await chmod(file, 0o600);
+      await exportCapsule(options);
+      for (const file of [archivePath, manifestPath]) assert.equal((await stat(file)).mode & 0o777, 0o600, file);
+    }
   } finally {
     keyring.lockAll();
     await rm(srcDir, { recursive: true, force: true });
