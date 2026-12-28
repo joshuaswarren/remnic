@@ -532,7 +532,7 @@ export class SmartBuffer {
       loadUnlocked: () => self.loadUnlocked(),
       reclaimClaimedEntry: (exclude) => self.persistence.reclaimClaimedEntry(self.storage, self.state, exclude),
       peekEntry: (bufferKey) => self.peekEntry(bufferKey),
-      recordTurnUnlocked: (bufferKey, turn) => self.recordTurnUnlocked(bufferKey, turn),
+      recordTurnUnlocked: (key, turn, capacityChecked) => self.recordTurnUnlocked(key, turn, capacityChecked),
       completeAddTurnOutcome: (bufferKey, turn, mutation) =>
         self.completeAddTurnOutcome(bufferKey, turn, mutation),
     };
@@ -686,7 +686,7 @@ export class SmartBuffer {
     return extractionTurns ? { decision, extractionTurns } : { decision };
   }
 
-  private async recordTurnUnlocked(bufferKey: string, turn: BufferTurn): Promise<AddTurnMutationResult> {
+  private async recordTurnUnlocked(bufferKey: string, turn: BufferTurn, capacityChecked = false): Promise<AddTurnMutationResult> {
     await this.loadUnlocked();
     const entry = this.entryFor(bufferKey);
     const generation = entry.turns[0]?.claimGeneration ??
@@ -709,7 +709,7 @@ export class SmartBuffer {
     const turnCountInWindow = entry.turns.length;
 
     this.persistence.markDirty(bufferKey);
-    this.pruneEntries([bufferKey]);
+    if (!capacityChecked) this.pruneEntries([bufferKey]);
     if (decision === "keep_buffering" && this.config.bufferSaveDebounceMs > 0) {
       // Steady-state buffering: coalesce the whole-state serialize onto a
       // trailing-edge timer (issue #1909) instead of rewriting per turn.

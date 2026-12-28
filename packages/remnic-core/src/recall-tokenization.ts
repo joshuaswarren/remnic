@@ -328,6 +328,26 @@ function collapseForPhraseMatch(value: string): string {
   return value.toLowerCase().normalize("NFC").replace(/\s+/g, " ");
 }
 
+function countProseOverlap(tokens: string[], text: string): number {
+  const remaining = new Set(tokens);
+  // With ASCII and no apostrophes, surface normalization acts independently on
+  // each word. Hyphens are already token boundaries. Fold each distinct word
+  // once, without rebuilding the whole document and tokenizing it again.
+  if (/[^\x00-\x7f]|'/.test(text)) {
+    return countRecallTokenOverlap(remaining, normalizeRecallSurface(text));
+  }
+  const words = new Set(text.toLowerCase().match(/[a-z0-9]+/g));
+  const total = remaining.size;
+  for (const word of words) {
+    const token = normalizeEnglishWord(word);
+    if (token.length >= 3 && !DEFAULT_RECALL_STOP_WORD_SET.has(token)) {
+      remaining.delete(token);
+      if (!remaining.size) break;
+    }
+  }
+  return total - remaining.size;
+}
+
 /**
  * Lexical score of `text` in [0, 1]. A verbatim quoted phrase (case- and
  * whitespace-insensitive) is a full match; otherwise the share of query tokens
@@ -340,9 +360,7 @@ export function scoreRecallSearchText(query: RecallSearchQuery, text: string): n
   }
   const total = query.tokens.length + query.phraseTokens.length;
   if (total === 0) return 0;
-  const prose = query.tokens.length > 0
-    ? countRecallTokenOverlap(new Set(query.tokens), normalizeRecallSurface(text))
-    : 0;
+  const prose = query.tokens.length > 0 ? countProseOverlap(query.tokens, text) : 0;
   const raw = query.phraseTokens.length > 0 ? countRecallTokenOverlap(new Set(query.phraseTokens), text) : 0;
   const score = (prose + raw) / total;
   return query.phrases.length > 0 ? Math.min(score, PARTIAL_PHRASE_SCORE) : score;
