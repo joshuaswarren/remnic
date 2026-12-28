@@ -122,8 +122,15 @@ export function positionToByteOffset(
   position: { line: number; character: number },
   map: LineOffsetMap,
 ): number {
-  const lineIdx = Math.min(position.line, map.lineStarts.length - 1);
-  const lineByteStart = map.lineStarts[lineIdx];
+  // LSP replies are wire data: a negative, fractional or non-finite line
+  // would index lineStarts out of range and return `undefined` typed as a
+  // byte offset. Clamp to a real line — matching utf16ToByte's `<= 0 → 0`
+  // floor — so every position lands on a defined byte offset.
+  const lineIdx =
+    position.line >= 0
+      ? Math.min(Math.floor(position.line), map.lineStarts.length - 1)
+      : 0;
+  const lineByteStart = map.lineStarts[lineIdx] ?? 0;
 
   // Find the string index where the line starts (byte offset == lineByteStart).
   let strIdx = 0;
@@ -137,10 +144,16 @@ export function positionToByteOffset(
   }
 
   // Walk from the line start, counting UTF-16 code units until position.character.
+  const charTarget = position.character >= 0 ? position.character : 0;
   let charCount = 0;
   let byteOffset = lineByteStart;
-  for (let i = strIdx; i < content.length && charCount < position.character; i++) {
+  for (let i = strIdx; i < content.length && charCount < charTarget; i++) {
     const code = content.charCodeAt(i);
+    // A clamped position resolves inside its own line: stop at the line
+    // terminator instead of walking into the next line's text. Otherwise
+    // { line: -1, character: 25 } on "function a() {}\nfunction b() {}"
+    // clamps to line 0 yet returns byte 25 — inside `function b`.
+    if (code === 10 || code === 13) break;
     const nextCode = i + 1 < content.length ? content.charCodeAt(i + 1) : 0;
     byteOffset += utf8ByteLength(code, nextCode);
     if (isHighSurrogate(code, nextCode)) {
