@@ -18,6 +18,9 @@ import {
 } from "./observe-flow.js";
 import type { PiContextSnapshot } from "./index.js";
 
+// Keep the pre-enrichment identity for pending lookups without adding fields to the wire body.
+export const ORIGINAL_MESSAGE = Symbol("originalMessage");
+
 export async function observeMessagesForSession(
   session: PiContextSnapshot,
   client: RemnicClient,
@@ -40,7 +43,7 @@ export async function observeMessagesForSession(
   const pendingHashes = new Set<string>();
   // Suppress only hashes a drain on THIS daemon would deliver — an entry bound
   // to another destination never reaches this daemon and must not skip capture here (#3504 review).
-  const outboxPending = outbox ? await outbox.pendingHashes(config?.remnicDaemonUrl) : null;
+  const outboxPending = outbox ? await outbox.pendingHashes(config?.remnicDaemonUrl) : new Set<string>();
   let parseSliceStart = Date.now();
   for (const raw of rawMessages) {
     // A large tail must not freeze the main thread (#14859): yield whenever
@@ -56,13 +59,29 @@ export async function observeMessagesForSession(
     if (hash && (observedHashes.has(hash) || pendingHashes.has(hash))) continue;
     // Already durably queued for replay — never re-send it live under a fresh
     // (different) request identity, or the daemon would ingest it twice.
-    if (outboxPending?.has(hash ?? "")) continue;
+    if (hash && outboxPending.has(hash)) continue;
+    if (outboxPending.size && raw instanceof Object && ORIGINAL_MESSAGE in raw) {
+      const liveHash = observedMessageDedupeKey({ ...message, rawContent: raw[ORIGINAL_MESSAGE] }, session.sessionKey);
+      if (liveHash && outboxPending.has(liveHash)) continue;
+    }
     if (hash) pendingHashes.add(hash);
     messages.push(message);
     messageHashes.push(hash);
     rawByMessage.push(raw);
   }
-  if (messages.length === 0) return;
+  const drain = async () => {
+    if (!outbox || !config) return;
+    const replay = startObserveOutboxDrain(
+      session, client, config, outbox, observedHashes, liveObservedReplayKeys, forceAttempt,
+      sessionStates && ((key) => sessionStates.get(key)),
+    );
+    if (forceAttempt) await replay;
+  };
+  if (messages.length === 0) {
+    // Shutdown may find only queued messages. Replay their original requests, not enriched copies.
+    if (forceAttempt && outboxPending.size) await drain();
+    return;
+  }
   // Bound oversized raw bodies BEFORE the first send (#3381 item 11): the
   // daemon dedupes on an idempotency key hashed over the exact body, so the
   // live body, the persisted outbox entry and its later replay must stay
@@ -120,11 +139,7 @@ export async function observeMessagesForSession(
     // daemon was refusing work. It runs in the background with its own error
     // handling, so it can neither delay this hook nor turn a delivered live turn
     // into a failed (and re-queued) one.
-    if (outbox && config) {
-      const drain = startObserveOutboxDrain(session, client, config, outbox, observedHashes, liveObservedReplayKeys, forceAttempt === true, sessionStates && ((key) => sessionStates.get(key)));
-      // Shutdown is the last chance before teardown: wait for one bounded pass (it never rejects).
-      if (forceAttempt) await drain;
-    }
+    await drain();
   } catch (err) {
     if (config && err instanceof Error && isDaemonUnreachableError(err)) client.markUnreachable(config.daemonCooldownMs);
     if (!outbox || !config) {
