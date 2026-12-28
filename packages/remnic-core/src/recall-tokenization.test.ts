@@ -65,6 +65,24 @@ test("quoted words still match verbatim and prose still folds in a mixed query",
   assert.equal(scoreRecallSearchText(query, "Colour\nCentre"), 1);
 });
 
+test("bridged n-grams come before ordinary and mixed words, respecting stop words", () => {
+  const tokens = normalizeRecallTokenSet("abc 東 京 api漢字123 東 西", ["京"]);
+  assert.deepEqual([...tokens], ["東", "東京", "西", "東西", "abc", "api", "漢", "字", "漢字", "123"]);
+});
+
+test("a bridge keeps its long component words and a leading mark does not hide the unmarked run", () => {
+  const tokens = normalizeRecallTokenSet("start 東京都市区 京 end \u0301東京大阪市");
+  assert.ok(tokens.has("東京都市区京"));
+  assert.ok(tokens.has("東京都市区"));
+  assert.ok(tokens.has("\u0301東京大阪市"));
+  assert.ok(tokens.has("東京大阪市"));
+});
+
+test("combining marks stay with their script when a mixed word changes scripts", () => {
+  const tokens = normalizeRecallTokenSet("api\u0338𠀀\u0301db", [], { minTokenLength: 2 });
+  assert.deepEqual([...tokens], ["api\u0338", "𠀀", "\u0301", "𠀀\u0301", "db"]);
+});
+
 test("a caller cannot change the shared stop words", () => {
   normalizeRecallTokenSet("lantern", ["lantern"]);
   assert.deepEqual([...normalizeRecallTokenSet("the lantern")], ["lantern"]);

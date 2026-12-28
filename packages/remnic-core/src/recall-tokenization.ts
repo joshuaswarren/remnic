@@ -54,30 +54,38 @@ function addUnsegmentableRecallSegment(tokens: Set<string>, segment: string, sto
   }
 }
 
-function isUnsegmentableRecallToken(token: string): boolean {
-  const chars = [...token].filter((ch) => /[\p{L}\p{N}\p{M}]/u.test(ch) || isUnsegmentableRecallChar(ch));
-  return (
-    chars.length > 0 &&
-    chars.some(isUnsegmentableRecallChar) &&
-    chars.every((ch) => isUnsegmentableRecallChar(ch) || isRecallCombiningMark(ch))
-  );
-}
-
-function addBridgedUnsegmentableRecallSegments(tokens: Set<string>, cleaned: string, stopWords: ReadonlySet<string>): void {
+function addMixedRecallToken(tokens: Set<string>, token: string, minLength: number, stopWords: ReadonlySet<string>): void {
   let segment = "";
-  const flushSegment = () => {
-    addUnsegmentableRecallSegment(tokens, segment, stopWords);
+  let unsegmentable = false;
+  const flush = () => {
+    if (unsegmentable) addUnsegmentableRecallSegment(tokens, segment, stopWords);
+    else if (shouldKeepRecallToken(segment, minLength, stopWords)) tokens.add(segment);
     segment = "";
   };
+  for (const ch of token) {
+    const next: boolean = isUnsegmentableRecallChar(ch) || (unsegmentable && isRecallCombiningMark(ch));
+    if (segment && next !== unsegmentable) flush();
+    unsegmentable = next;
+    segment += ch;
+  }
+  flush();
+}
 
-  for (const token of cleaned.split(/\s+/)) {
-    if (isUnsegmentableRecallToken(token)) {
-      segment += token;
-    } else {
-      flushSegment();
+function addBridgedUnsegmentableRecallSegments(tokens: Set<string>, words: string[], stopWords: ReadonlySet<string>): void {
+  let segment = "";
+  for (const word of words) {
+    // Cleaned words contain only letters, numbers, marks and the two long-vowel marks.
+    if (
+      isUnsegmentableRecallChar(word) &&
+      [...word].every((ch) => isUnsegmentableRecallChar(ch) || isRecallCombiningMark(ch))
+    ) {
+      segment += word;
+    } else if (segment) {
+      addUnsegmentableRecallSegment(tokens, segment, stopWords);
+      segment = "";
     }
   }
-  flushSegment();
+  if (segment) addUnsegmentableRecallSegment(tokens, segment, stopWords);
 }
 
 export function normalizeRecallTokenSet(
@@ -95,49 +103,15 @@ export function normalizeRecallTokenSet(
   if (cleaned.length === 0) return new Set();
 
   const tokens = new Set<string>();
-  if (!isUnsegmentableRecallChar(cleaned)) {
-    for (const token of cleaned.split(/\s+/)) {
-      if (shouldKeepRecallToken(token, minTokenLength, stopWords)) tokens.add(token);
-    }
-    return tokens;
-  }
-  addBridgedUnsegmentableRecallSegments(tokens, cleaned, stopWords);
-  for (const token of cleaned.split(/\s+/)) {
-    if (!token) continue;
-    if ([...token].some(isUnsegmentableRecallChar)) {
-      let segment = "";
-      let unsegmentableSegment = "";
-      const flushSegment = () => {
-        if (shouldKeepRecallToken(segment, minTokenLength, stopWords)) {
-          tokens.add(segment);
-        }
-        segment = "";
-      };
-      const flushUnsegmentableSegment = () => {
-        addUnsegmentableRecallSegment(tokens, unsegmentableSegment, stopWords);
-        unsegmentableSegment = "";
-      };
-      for (const ch of token) {
-        if (!/[\p{L}\p{N}\p{M}]/u.test(ch) && !isUnsegmentableRecallChar(ch)) continue;
-        if (isUnsegmentableRecallChar(ch)) {
-          flushSegment();
-          unsegmentableSegment += ch;
-        } else if (isRecallCombiningMark(ch)) {
-          if (unsegmentableSegment.length > 0) {
-            unsegmentableSegment += ch;
-          } else {
-            segment += ch;
-          }
-        } else {
-          flushUnsegmentableSegment();
-          segment += ch;
-        }
-      }
-      flushUnsegmentableSegment();
-      flushSegment();
-      continue;
-    }
-    if (shouldKeepRecallToken(token, minTokenLength, stopWords)) {
+  const words = cleaned.split(" ");
+  const hasUnsegmentable = isUnsegmentableRecallChar(cleaned);
+  if (hasUnsegmentable) addBridgedUnsegmentableRecallSegments(tokens, words, stopWords);
+  for (const token of words) {
+    if (hasUnsegmentable && isUnsegmentableRecallChar(token)) {
+      // A whole word already in the bridge has all its n-grams. Leading marks split off below.
+      if (tokens.has(token) && !/^\p{M}/u.test(token)) continue;
+      addMixedRecallToken(tokens, token, minTokenLength, stopWords);
+    } else if (shouldKeepRecallToken(token, minTokenLength, stopWords)) {
       tokens.add(token);
     }
   }
