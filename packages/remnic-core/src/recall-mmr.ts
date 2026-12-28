@@ -345,33 +345,23 @@ function cosineSimilarity(
 
 export function normalizeTokens(text: string): Set<string> {
   if (!text) return new Set();
-  // Unicode-aware normalization. We lowercase and replace any character that
-  // is NOT a Unicode letter or number with a space, then split on whitespace.
-  // This preserves non-Latin scripts (Cyrillic, Greek, Hebrew, Arabic, etc.)
-  // so the Jaccard fallback still detects near-duplicates in multilingual
-  // snippets. Without this fix, `[^a-z0-9]+` strips all non-ASCII and two
-  // identical Chinese/Japanese/Cyrillic snippets both collapse to the empty
-  // set, returning similarity 0 and letting duplicates dominate recall.
-  const cleaned = text
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim();
-  if (cleaned.length === 0) {
-    // CJK fallback: scripts like Chinese/Japanese/Korean do not use word
-    // breaks, so after the Unicode strip the above split-on-whitespace yields
-    // one big token. The Latin-style split is a bad match for these scripts;
-    // use per-codepoint character tokens instead, which approximates a
-    // unigram shingle and is accurate enough for near-duplicate detection.
+  // Match the same letter/number runs directly, without constructing a
+  // separator-normalized copy and then splitting it again for every result.
+  const lower = text.toLowerCase();
+  const words = lower.match(/[\p{L}\p{N}]+/gu);
+  if (!words) {
+    // Symbol-only snippets still compare by non-whitespace codepoint.
     const chars = new Set<string>();
-    for (const ch of text.toLowerCase()) {
-      if (/\s/.test(ch)) continue;
-      chars.add(ch);
+    for (const ch of lower) {
+      if (!/\s/.test(ch)) chars.add(ch);
     }
     return chars;
   }
+  // Most snippets need no per-word script checks.
+  if (!hasUnsegmentableScript(lower)) return new Set(words);
+
   const tokens = new Set<string>();
-  for (const token of cleaned.split(/\s+/)) {
-    if (!token) continue;
+  for (const token of words) {
     // A single "token" that is actually a run of CJK codepoints (no spaces in
     // the source) should still be split into per-character tokens so the
     // Jaccard overlap works. Latin/Cyrillic/etc. keep their word-level tokens.
