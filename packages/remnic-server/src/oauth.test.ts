@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import fs from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -1507,6 +1508,25 @@ test("only the operator can free a registration slot without disrupting other cl
   assert.deepEqual(reloaded.getClient(client.client_id), client);
   const refresh = await exchangeRefreshToken(h, issued.refresh_token, client.client_id, client.client_secret);
   assert.equal(refresh.status, 200);
+});
+
+test("registry keeps a renamed deletion when directory sync is unsupported", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-dcr-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const regPath = path.join(dir, "oauth-clients.json");
+  const registry = new DynamicClientRegistry(regPath, [CLAUDE_REDIRECT_URI]);
+  const client = registry.register({ redirect_uris: [CLAUDE_REDIRECT_URI] });
+  const sync = fs.fsyncSync;
+  let attempted = false;
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    if (!fs.fstatSync(fd).isDirectory()) return sync(fd);
+    attempted = true;
+    throw new Error("directory fsync unsupported");
+  });
+  assert.equal(registry.remove(client.client_id), true);
+  assert.equal(attempted, true);
+  assert.equal(registry.getClient(client.client_id), undefined);
+  assert.equal(new DynamicClientRegistry(regPath, [CLAUDE_REDIRECT_URI]).getClient(client.client_id), undefined);
 });
 
 test("the dynamic registry bounds registrations and publishes only successful writes", async (t) => {

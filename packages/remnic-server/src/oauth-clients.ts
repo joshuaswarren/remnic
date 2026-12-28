@@ -128,10 +128,11 @@ export class DynamicClientRegistry {
     return this.clients.delete(clientId);
   }
 
-  // Publish changes in memory only after the replacement file is durable.
+  // Publish changes in memory only after the atomic replacement succeeds.
   private persist(clients: OAuthClientInformationFull[]): void {
     const body = JSON.stringify({ clients }, null, 2) + "\n";
-    fs.mkdirSync(path.dirname(this.registrationsPath), { recursive: true, mode: 0o700 });
+    const dir = path.dirname(this.registrationsPath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmp = `${this.registrationsPath}.${randomBytes(16).toString("hex")}.tmp`;
     try {
       fs.writeFileSync(tmp, body, { flag: "wx", mode: 0o600, flush: true });
@@ -139,6 +140,18 @@ export class DynamicClientRegistry {
     } catch (error) {
       fs.rmSync(tmp, { force: true });
       throw error;
+    }
+    // As in the token store, sync the rename where supported. The file has
+    // already changed, so a directory error must not prevent the map update.
+    try {
+      const fd = fs.openSync(dir, "r");
+      try {
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // Not all platforms support opening and syncing a directory.
     }
   }
 
