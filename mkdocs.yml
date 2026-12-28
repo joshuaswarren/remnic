@@ -1,0 +1,8 @@
+site_name: Remnic teardowns
+site_url: https://joshuaswarren.github.io/remnic/teardowns/
+docs_dir: teardowns
+repo_url: https://github.com/joshuaswarren/remnic
+edit_uri: edit/main/teardowns/
+validation:
+  links:
+    anchors: warn

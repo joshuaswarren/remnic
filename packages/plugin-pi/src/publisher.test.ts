@@ -5,7 +5,7 @@ import os from "node:os";
 import path, { win32 } from "node:path";
 import test from "node:test";
 
-import { type PublishContext, loadTokenStore, saveTokenStore } from "@remnic/core";
+import { type PublishContext, loadTokenStore, revokeToken, saveTokenStore } from "@remnic/core";
 
 import {
   OmpMemoryExtensionPublisher,
@@ -31,6 +31,7 @@ class InterferedFailingPiPublisher extends PiMemoryExtensionPublisher {
   async renderInstructions(ctx: PublishContext): Promise<string> {
     await super.renderInstructions(ctx);
     fs.writeFileSync(this.unrelatedPath, "user-managed content\n");
+    assert.ok(revokeToken("pi"));
     throw new Error("readme write failed");
   }
 }
@@ -183,7 +184,7 @@ test("Pi publisher restores prior extension files and token-store entry when pub
   assert.equal(piToken?.token, "old-token");
 });
 
-test("Pi publisher rollback preserves unrelated files in a newly created extension root", async (t) => {
+test("Pi publisher rollback preserves unrelated files and a concurrent token revocation", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "remnic-pi-publisher-rollback-root-test-"));
   const home = path.join(root, "home");
   const piAgentHome = path.join(root, "pi-agent");
@@ -214,12 +215,13 @@ test("Pi publisher rollback preserves unrelated files in a newly created extensi
       publisher.publish({
         config: { memoryDir: path.join(root, "memory") },
         skillsRoot: path.join(root, "memory", "skills"),
-        rollbackTokenEntry: null,
+        rollbackTokenEntry: { connector: "pi", token: "old-token", createdAt: "2026-05-09T00:00:00.000Z" },
         log: { info: () => undefined, warn: () => undefined, error: () => undefined },
       }),
     /readme write failed/
   );
 
+  assert.deepEqual(loadTokenStore().tokens, []);
   assert.equal(fs.readFileSync(unrelatedPath, "utf8"), "user-managed content\n");
   assert.equal(fs.existsSync(path.join(extensionRoot, "remnic.config.json")), false);
   assert.equal(fs.existsSync(path.join(extensionRoot, "index.ts")), false);

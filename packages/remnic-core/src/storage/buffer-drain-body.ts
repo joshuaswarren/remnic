@@ -63,6 +63,7 @@ export function* serializeClaimBody(claim: DrainClaimFile, foldedRecords?: strin
     yield "]";
   }
   yield `},"claimedAt":${JSON.stringify(claim.claimedAt)}`;
+  if (claim.overflowSessionKey !== undefined) yield `,"overflowSessionKey":${JSON.stringify(claim.overflowSessionKey)}`;
   for (const [name, turns] of [["drained", claim.drained], ["drainedRetained", claim.drainedRetained], ["movedTurns", claim.movedTurns]] as const) {
     if (!turns || turns.length === 0) continue;
     yield `,"${name}":[`;

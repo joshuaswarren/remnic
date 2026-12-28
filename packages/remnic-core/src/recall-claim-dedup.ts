@@ -192,6 +192,40 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
   const canStillMatter = (candidate: T): boolean =>
     groups.length < limit || groups.some((group) => shouldReplaceRepresentative(group.representative, candidate));
 
+  // Inverted indexes: canonical claim key -> group ordinals and
+  // token -> group ordinals. `threshold` is clamped to >= 0.5 above, so a
+  // candidate/group pair sharing zero tokens reaches a similarity of 0
+  // and can never match — the group scan can skip every unmarked pair
+  // with one flag read instead of the audit/transition/similarity suite.
+  // The scan still walks `groups` in order, so first-match-wins is
+  // identical to the unindexed pass. Entries move when a representative
+  // replacement rewrites the group's key and tokens.
+  const groupsByKey = new Map<string, Set<number>>();
+  const groupsByToken = new Map<string, Set<number>>();
+  const indexGroup = (ordinal: number, key: string, tokens: Set<string>): void => {
+    let byKey = groupsByKey.get(key);
+    if (!byKey) groupsByKey.set(key, (byKey = new Set()));
+    byKey.add(ordinal);
+    for (const token of tokens) {
+      let byToken = groupsByToken.get(token);
+      if (!byToken) groupsByToken.set(token, (byToken = new Set()));
+      byToken.add(ordinal);
+    }
+  };
+  const unindexGroup = (ordinal: number, key: string, tokens: Set<string>): void => {
+    groupsByKey.get(key)?.delete(ordinal);
+    for (const token of tokens) groupsByToken.get(token)?.delete(ordinal);
+  };
+  // Per-candidate hit flags, epoch-stamped so no clearing pass is needed.
+  let hitMarks = new Uint32Array(0);
+  let hitEpoch = 0;
+  // Degenerate vocabularies (every token in most claims) give posting
+  // lists the size of `groups` itself — marking then costs the scan it
+  // was meant to skip. After 32 straight saturated candidates, drop the
+  // index and run the plain ordered scan; the results are identical.
+  let saturatedHits = 0;
+  let indexDisabled = false;
+
   for (const candidate of candidates) {
     if (!canStillMatter(candidate)) continue;
     const snippet = candidate.snippet ?? "";
@@ -199,10 +233,33 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
     const tokens = canonicalClaimTokens(snippet);
 
     let matchedGroup: ClaimGroup | undefined;
+    let matchedOrdinal = -1;
     const eligibleForDedup = tokens.size >= 3 || key.length >= 16;
     if (eligibleForDedup) {
+      const useMarks = !indexDisabled;
+      let hitCount = 0;
+      if (useMarks) {
+        if (hitMarks.length < groups.length) hitMarks = new Uint32Array(groups.length);
+        hitEpoch += 1;
+        const mark = (ordinal: number): void => {
+          if (hitMarks[ordinal] !== hitEpoch) {
+            hitMarks[ordinal] = hitEpoch;
+            hitCount += 1;
+          }
+        };
+        for (const ordinal of groupsByKey.get(key) ?? []) mark(ordinal);
+        if (tokens.size >= 3) {
+          for (const token of tokens) {
+            for (const ordinal of groupsByToken.get(token) ?? []) mark(ordinal);
+          }
+        }
+        saturatedHits = hitCount * 2 > groups.length ? saturatedHits + 1 : 0;
+        indexDisabled = saturatedHits >= 32;
+      }
       const candidateIsAudit = isAuditRecordCandidate(candidate);
-      for (const group of groups) {
+      for (let ordinal = 0; (!useMarks || hitCount > 0) && ordinal < groups.length; ordinal += 1) {
+        if (useMarks && hitMarks[ordinal] !== hitEpoch) continue;
+        const group = groups[ordinal]!;
         if (isAuditRecordCandidate(group.representative) !== candidateIsAudit) {
           continue;
         }
@@ -216,6 +273,7 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
             computeClaimSimilarity(group.tokens, tokens) >= threshold)
         ) {
           matchedGroup = group;
+          matchedOrdinal = ordinal;
           break;
         }
       }
@@ -223,6 +281,7 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
 
     if (!matchedGroup) {
       if (groups.length >= limit) continue;
+      if (!indexDisabled) indexGroup(groups.length, key, tokens);
       groups.push({
         representative: candidate,
         key,
@@ -235,9 +294,11 @@ export function deduplicateRecallCandidatesByClaim<T extends ClaimDedupCandidate
     matchedGroup.size += 1;
     collapsedCount += 1;
     if (shouldReplaceRepresentative(matchedGroup.representative, candidate)) {
+      if (!indexDisabled) unindexGroup(matchedOrdinal, matchedGroup.key, matchedGroup.tokens);
       matchedGroup.representative = candidate;
       matchedGroup.key = key;
       matchedGroup.tokens = tokens;
+      if (!indexDisabled) indexGroup(matchedOrdinal, key, tokens);
     }
   }
 

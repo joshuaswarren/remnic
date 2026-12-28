@@ -66,6 +66,8 @@ export interface BacklogSchedulerDeps {
    *  refuses new captures, so discovery lists it before the claim page.
    *  Optional: without it, discovery keeps plain claim-page-first order. */
   maxTurnsPerSession?(): number;
+  /** Distinct session limit. Near it, draining entire keys matters more than clearing turns. */
+  maxSessions?(): number;
 }
 
 export interface BacklogSchedulerOptions {
@@ -142,11 +144,15 @@ export class BacklogScheduler {
   private claimCursor: string | undefined;
   /** Listed claims that did not have their turn yet. */
   private claimPage: string[] = [];
-  /** Live sessions at their turn cap, then the other live sessions, largest first. */
+  private submissionsDuringScan?: Set<string>;
   private cappedLive: string[] = [];
-  private live: string[] = [];
-  /** Whether a live session goes before the next claim. */
-  private liveNext = false;
+  /** Insertion order survives refreshes. A size pick cannot starve an older live key. */
+  private readonly live = new Set<string>();
+  private bySize: string[] = [];
+  private entryPressure = false;
+  private fifoNext = false;
+  /** Undefined until the first submission: a capped session gets first chance. */
+  private liveNext: boolean | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking = false;
   private stopped = true;
@@ -259,9 +265,9 @@ export class BacklogScheduler {
       // into a detached timer callback: it would be an unhandled rejection
       // that terminates the server. Log, skip this pass, retry next poll.
       try {
-        // Busy slots refill from the lists when a drain settles, so new live sessions must reach them now.
-        if (this.submissionBlocked()) await this.refreshLive();
-        else await this.discoverCandidates();
+        // Settlements refill slots immediately. Under sustained live traffic
+        // there may never be a poll with a free slot to fetch the next page.
+        await this.discoverCandidates();
       } catch (err) {
         log.warn(
           `backlog drain: discovery failed; retrying next poll: ${err instanceof Error ? err.message : String(err)}`
@@ -282,15 +288,20 @@ export class BacklogScheduler {
    */
   private async discoverCandidates(): Promise<void> {
     if (this.claimPage.length === 0) {
-      const pageLimit = Math.max(this.submissionLimit() * 4, 16);
-      const resumed = this.claimCursor !== undefined;
-      let page = await this.deps.claims.listPage(this.claimCursor, pageLimit);
-      // The end of the directory: start the next round now, not one poll later.
-      if (page.entries.length === 0 && page.nextCursor === undefined && resumed) {
-        page = await this.deps.claims.listPage(undefined, pageLimit);
+      const running = this.submissionsDuringScan = new Set(this.inFlight.keys());
+      try {
+        const pageLimit = Math.max(this.submissionLimit() * 4, 16);
+        let page = await this.deps.claims.listPage(this.claimCursor, pageLimit);
+        if (page.entries.length === 0 && page.nextCursor === undefined && this.claimCursor !== undefined) {
+          page = await this.deps.claims.listPage(undefined, pageLimit);
+        }
+        this.claimCursor = page.nextCursor;
+        this.claimPage = page.entries.map((listed) => listed.key).filter((key) => !running.has(key));
+      } catch (err) {
+        log.warn(`backlog drain: claim discovery failed; retrying next poll: ${String(err)}`);
+      } finally {
+        this.submissionsDuringScan = undefined;
       }
-      this.claimCursor = page.nextCursor;
-      this.claimPage = page.entries.map((listed) => listed.key);
     }
     await this.refreshLive();
   }
@@ -298,29 +309,50 @@ export class BacklogScheduler {
   private async refreshLive(): Promise<void> {
     const turnCap = this.deps.maxTurnsPerSession?.() ?? Number.POSITIVE_INFINITY;
     const capped: string[] = [];
-    const live: { key: string; held: number }[] = [];
-    for (const [key, counts] of await this.deps.liveBufferCounts()) {
+    const pending = new Map<string, number>();
+    const entries = await this.deps.liveBufferCounts();
+    for (const [key, counts] of entries) {
       const held = counts.turns + counts.retainedTurns;
       if (held <= 0 || this.deps.claims.isClaimed(key)) continue;
       if (held >= turnCap) capped.push(key);
-      else live.push({ key, held });
+      else pending.set(key, held);
     }
     this.cappedLive = capped;
-    // Largest first: that frees the most buffer per claim.
-    this.live = live.sort((left, right) => right.held - left.held).map((entry) => entry.key);
+    for (const key of this.live) if (!pending.has(key)) this.live.delete(key);
+    for (const key of pending.keys()) this.live.add(key);
+    // Normally reclaim the most turns. With less than a fifth of the entry
+    // budget left, prefer likely single-window completions on alternate live
+    // picks. FIFO on the other picks protects large and mid-sized sessions.
+    const limit = this.deps.maxSessions?.() ?? Number.POSITIVE_INFINITY;
+    this.entryPressure = entries.size >= limit * 0.8;
+    if (!this.entryPressure) this.fifoNext = false;
+    const direction = this.entryPressure ? 1 : -1;
+    this.bySize = [...this.live].sort((a, b) => direction * (pending.get(a)! - pending.get(b)!)).reverse();
+  }
+
+  private takeLive(): string | undefined {
+    if (this.fifoNext) {
+      const oldest = this.live.values().next().value;
+      if (oldest !== undefined) this.live.delete(oldest);
+      return oldest;
+    }
+    // A previous FIFO pick can also appear in the size ordering.
+    while (this.bySize.length > 0) {
+      const key = this.bySize.pop()!;
+      if (this.live.delete(key)) return key;
+    }
+    return undefined;
   }
 
   /**
-   * The next candidate. A live session at its turn cap refuses captures, so it
-   * goes first. Otherwise claims and live sessions alternate: with one slot, a
-   * fixed order would let one side starve the other.
+   * Alternate even under sustained cap pressure: the claim page also holds
+   * disk-only observe segments. Within the live lane capped sessions go first.
    */
-  private takeCandidate(): { key: string; needsClaim: boolean } | undefined {
-    const capped = this.cappedLive.shift();
-    if (capped !== undefined) return { key: capped, needsClaim: true };
-    const liveTurn = this.claimPage.length === 0 || (this.liveNext && this.live.length > 0);
-    const key = liveTurn ? this.live.shift() : this.claimPage.shift();
-    return key === undefined ? undefined : { key, needsClaim: liveTurn };
+  private takeCandidate(): { key: string; needsClaim: boolean; capped: boolean } | undefined {
+    const hasCapped = this.cappedLive.length > 0;
+    const liveTurn = this.claimPage.length === 0 || ((this.liveNext ?? hasCapped) && (hasCapped || this.live.size > 0));
+    const key = liveTurn ? (this.cappedLive.shift() ?? this.takeLive()) : this.claimPage.shift();
+    return key === undefined ? undefined : { key, needsClaim: liveTurn, capped: liveTurn && hasCapped };
   }
 
   /** Submission bound: the queue's own concurrency limit, read with the
@@ -358,6 +390,7 @@ export class BacklogScheduler {
       if (candidate.needsClaim) {
         if (!this.deps.queue.tryReserveKey(candidate.key)) continue;
         this.reserved.add(candidate.key);
+        if (this.entryPressure && !candidate.capped) this.fifoNext = !this.fifoNext;
       }
       this.liveNext = !candidate.needsClaim;
       void this.submit(candidate.key, candidate.needsClaim);
@@ -380,6 +413,7 @@ export class BacklogScheduler {
     const controller = new AbortController();
     const { promise: settled, resolve: settle } = Promise.withResolvers<void>();
     this.inFlight.set(key, { controller, settled });
+    this.submissionsDuringScan?.add(key);
     try {
       if (!(await this.claimForSubmit(key, needsClaim, this.options.ownerId))) return;
       // Stopped between the claim decision and the task: leave the claim
@@ -579,6 +613,7 @@ export function wireBacklogScheduler(
       // claim-backed drain accumulate toward the same threshold).
       breakerSnapshot: () => orchestrator.getExtractionResilienceStatus().breaker,
       maxTurnsPerSession: () => resolveMaxTurnsPerSession(orchestrator.config.bufferMaxTurnsPerSession),
+      maxSessions: () => orchestrator.config.bufferMaxSessions,
     },
     options
   );

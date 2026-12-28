@@ -8,7 +8,13 @@ import test from "node:test";
 
 const execFileAsync = promisify(execFile);
 
-test("openclaw plugin security scan expands quoted tilde paths", async () => {
+for (const filename of ["skill-scanner-test.js", "scanner-test.mjs"]) {
+  test(`openclaw plugin security scan loads ${filename} via quoted tilde paths`, () =>
+    scanWithTildePaths(filename),
+  );
+}
+
+async function scanWithTildePaths(filename) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "remnic-openclaw-scan-"));
   const home = path.join(root, "home");
   const openclawDir = path.join(home, "openclaw");
@@ -18,7 +24,7 @@ test("openclaw plugin security scan expands quoted tilde paths", async () => {
   await fs.mkdir(pluginDir, { recursive: true });
   await fs.writeFile(path.join(openclawDir, "package.json"), JSON.stringify({ version: "test" }));
   await fs.writeFile(
-    path.join(distDir, "skill-scanner-test.js"),
+    path.join(distDir, filename),
     [
       "export async function scanDirectoryWithSummary(dir) {",
       "  return { scannedFiles: dir, critical: 0, warn: 0, findings: [] };",
@@ -45,7 +51,7 @@ test("openclaw plugin security scan expands quoted tilde paths", async () => {
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
-});
+}
 
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

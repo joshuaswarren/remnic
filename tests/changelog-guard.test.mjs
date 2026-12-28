@@ -70,11 +70,14 @@ Intro text.
   assert.deepEqual(verdict.invalidNew, [7]);
 });
 
-test("changelog guard workflow runs from the trusted target context", async () => {
+test("changelog guard workflow runs read-only on pull_request without checking out PR code", async () => {
   const workflow = await readFile(".github/workflows/changelog-guard.yml", "utf8");
 
-  assert.match(workflow, /\non:\n  pull_request_target:/);
-  assert.doesNotMatch(workflow, /\n  pull_request:\n/);
+  // GitHub blocks pull_request_target on public repositories by default (#4160).
+  assert.match(workflow, /\non:\n  pull_request:\n/);
+  assert.doesNotMatch(workflow, /\n  pull_request_target:/);
+  assert.match(workflow, /\npermissions:\n  contents: read\n  pull-requests: read\n\njobs:/);
+  assert.doesNotMatch(workflow, /: write\b/);
   assert.doesNotMatch(workflow, /actions\/checkout/);
 });
 

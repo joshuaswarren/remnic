@@ -98,6 +98,13 @@ const DEFAULT_DIVERSITY_SAMPLE_SIZE = 10;
 export function applyMmrToCandidates<C extends MmrCandidate>(
   opts: ApplyMmrOptions<C>,
 ): C[] {
+  return selectMmrCandidates(opts, createSimilarity());
+}
+
+function selectMmrCandidates<C extends MmrCandidate>(
+  opts: ApplyMmrOptions<C>,
+  similarity: Similarity,
+): C[] {
   const candidates = Array.isArray(opts.candidates) ? opts.candidates : [];
   if (candidates.length === 0) return [];
 
@@ -118,7 +125,6 @@ export function applyMmrToCandidates<C extends MmrCandidate>(
   // normalized into [0, 1] across the pool.
   const relevance = computeRelevanceScores(pool, opts.queryEmbedding);
 
-  const similarity = createSimilarity();
   // Highest similarity of each candidate to anything selected so far.
   const maxSimToSelected = new Array<number>(pool.length).fill(0);
 
@@ -144,6 +150,7 @@ export function applyMmrToCandidates<C extends MmrCandidate>(
     if (bestIdx < 0) break;
     selectedIdx.push(bestIdx);
     remaining.delete(bestIdx);
+    if (selectedIdx.length === budget) break;
     for (const idx of remaining) {
       const pairwise = similarity(pool[idx]!, pool[bestIdx]!);
       if (pairwise > maxSimToSelected[idx]!) maxSimToSelected[idx] = pairwise;
@@ -187,6 +194,15 @@ export function summarizeMmrDiversity<C extends MmrCandidate>(
   after: readonly C[],
   sampleSize: number = DEFAULT_DIVERSITY_SAMPLE_SIZE,
 ): MmrDiversityReport {
+  return measureMmrDiversity(before, after, sampleSize, createSimilarity());
+}
+
+function measureMmrDiversity(
+  before: readonly MmrCandidate[],
+  after: readonly MmrCandidate[],
+  sampleSize: number | undefined,
+  similarity: Similarity,
+): MmrDiversityReport {
   const n = clampPositiveInt(sampleSize, DEFAULT_DIVERSITY_SAMPLE_SIZE);
   const beforeSlice = before.slice(0, n);
   const afterSlice = after.slice(0, n);
@@ -198,7 +214,6 @@ export function summarizeMmrDiversity<C extends MmrCandidate>(
   for (let i = 0; i < compareLength; i += 1) {
     if (beforeSlice[i]!.id !== afterSlice[i]!.id) headReorderCount += 1;
   }
-  const similarity = createSimilarity();
   return {
     considered: before.length,
     kept: after.length,
@@ -257,16 +272,36 @@ function computeRelevanceScores<C extends MmrCandidate>(
 
 type Similarity = (a: MmrCandidate, b: MmrCandidate) => number;
 
-/** Candidate similarity for one MMR pass. Each candidate's text is tokenized once, not once per pair. */
+type PackedTokens = { words: Uint32Array; size: number };
+
+/** Share term IDs across a pass and store only nonempty (word index, mask) pairs. */
 function createSimilarity(): Similarity {
-  const tokensByCandidate = new Map<MmrCandidate, Set<string>>();
-  const tokensOf = (candidate: MmrCandidate): Set<string> => {
-    let tokens = tokensByCandidate.get(candidate);
-    if (!tokens) {
-      tokens = normalizeTokens(candidate.content ?? "");
-      tokensByCandidate.set(candidate, tokens);
+  const vocabulary = new Map<string, number>();
+  const tokensByCandidate = new Map<MmrCandidate, PackedTokens>();
+  const tokensOf = (candidate: MmrCandidate): PackedTokens => {
+    const cached = tokensByCandidate.get(candidate);
+    if (cached) return cached;
+
+    const tokens = normalizeTokens(candidate.content ?? "");
+    const masks = new Map<number, number>();
+    for (const token of tokens) {
+      let id = vocabulary.get(token);
+      if (id === undefined) {
+        id = vocabulary.size;
+        vocabulary.set(token, id);
+      }
+      const word = id >>> 5;
+      masks.set(word, (masks.get(word) ?? 0) | (1 << (id & 31)));
     }
-    return tokens;
+    const words = new Uint32Array(masks.size * 2);
+    let offset = 0;
+    for (const word of [...masks.keys()].sort((a, b) => a - b)) {
+      words[offset++] = word;
+      words[offset++] = masks.get(word)!;
+    }
+    const packed = { words, size: tokens.size };
+    tokensByCandidate.set(candidate, packed);
+    return packed;
   };
   return (a, b) => {
     if (
@@ -361,13 +396,26 @@ function hasUnsegmentableScript(token: string): boolean {
   );
 }
 
-function jaccardSimilarity(ta: ReadonlySet<string>, tb: ReadonlySet<string>): number {
-  if (ta.size === 0 && tb.size === 0) return 0;
+function jaccardSimilarity(a: PackedTokens, b: PackedTokens): number {
   let intersection = 0;
-  for (const t of ta) if (tb.has(t)) intersection += 1;
-  const union = ta.size + tb.size - intersection;
-  if (union === 0) return 0;
-  return intersection / union;
+  let i = 0;
+  let j = 0;
+  while (i < a.words.length && j < b.words.length) {
+    const left = a.words[i]!;
+    const right = b.words[j]!;
+    if (left === right) {
+      intersection += popcount(a.words[i + 1]! & b.words[j + 1]!);
+    }
+    if (left <= right) i += 2;
+    if (right <= left) j += 2;
+  }
+  return intersection === 0 ? 0 : intersection / (a.size + b.size - intersection);
+}
+
+function popcount(bits: number): number {
+  bits -= (bits >>> 1) & 0x55555555;
+  bits = (bits & 0x33333333) + ((bits >>> 2) & 0x33333333);
+  return Math.imul((bits + (bits >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
 }
 
 function normalizeFinite(value: number): number {
@@ -564,12 +612,13 @@ export function reorderRecallResultsWithMmr<R extends MmrRecallResult>(
     indexById.set(candidates[i]!.id, i);
   }
 
-  const selectedMmr = applyMmrToCandidates({
+  const similarity = createSimilarity();
+  const selectedMmr = selectMmrCandidates({
     candidates,
     lambda,
     topN,
     budget: results.length,
-  });
+  }, similarity);
 
   const reordered: R[] = [];
   // Parallel array of the *original* candidate objects in the new (post-MMR)
@@ -596,10 +645,11 @@ export function reorderRecallResultsWithMmr<R extends MmrRecallResult>(
     }
   }
 
-  const diversity = summarizeMmrDiversity(
+  const diversity = measureMmrDiversity(
     candidates,
     reorderedCandidates,
     options.diversitySampleSize,
+    similarity,
   );
 
   return { reordered, diversity, lambda };
