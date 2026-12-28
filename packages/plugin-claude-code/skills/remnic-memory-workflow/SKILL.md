@@ -1,6 +1,6 @@
 ---
 name: remnic-memory-workflow
-description: Shared memory workflow for Claude Code agents connected to Remnic — recall before acting, observe during work, remember at the end. Trigger phrases include "what do you remember about", "save this for later", "any context from last time".
+description: Use Remnic across a task — recall before acting, observe during work, remember at the end. Trigger phrases include "pick up where we left off", "any context from last time".
 disable-model-invocation: true
 allowed-tools:
   - remnic_recall
