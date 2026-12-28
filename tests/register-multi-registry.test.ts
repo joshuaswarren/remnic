@@ -40,6 +40,9 @@ import { join, dirname } from "node:path";
 import { createServer } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { clearAuthTokenSecretCache } from "../packages/remnic-core/src/resolve-auth-token.js";
+import { BacklogScheduler } from "@remnic/core/orchestration/backlog-scheduler.js";
+import { Orchestrator } from "@remnic/core/orchestrator";
+import { stubExtraction, singleFactResult } from "../packages/remnic-core/src/testing/orchestrator-lite.js";
 
 // ============================================================================
 // Shared constants — must match src/index.ts
@@ -331,6 +334,63 @@ test("register() calls registerService on every api object, not just the first o
     await awaitPendingMigration();
     restoreRegisterMigrationEnv(previousDisableMigration);
     restoreGlobals(saved);
+  }
+});
+
+test("embedded service drains short sessions at the cap and only its owner stops the drain", async (t) => {
+  const memoryDir = await mkdtemp(join(tmpdir(), "remnic-embedded-drain-"));
+  const saved = saveAndResetGlobals();
+  const previousDisableMigration = disableRegisterMigrationForTest();
+  const owner = buildApi("owner").api;
+  const secondary = buildApi("secondary").api;
+  try {
+    // Load the plugin only after isolating the host registry globals.
+    const { default: plugin } = await import("../src/index.js");
+    const starts = t.mock.method(BacklogScheduler.prototype, "start");
+    const stops = t.mock.method(BacklogScheduler.prototype, "stop");
+    for (const api of [owner, secondary]) {
+      Object.assign(api.pluginConfig, {
+        memoryDir, bufferMaxSessions: 3, triggerMode: "every_n", bufferMaxTurns: 10,
+        extractionMinChars: 0, extractionMinUserTurns: 1,
+      });
+      // The registry fixture implements just the SDK surface used by register().
+      const host = api as unknown as Parameters<typeof plugin.register>[0];
+      plugin.register(host);
+    }
+    await owner._registeredStart?.();
+    await secondary._registeredStart?.();
+    assert.equal(starts.mock.callCount(), 1);
+    const scheduler = starts.mock.calls[0].this;
+    assert.ok(scheduler instanceof BacklogScheduler);
+    await scheduler.tickForTest();
+    await secondary._registeredStop?.();
+    assert.equal(stops.mock.callCount(), 0);
+
+    const orch: unknown = Reflect.get(globalThis, ORCH_KEY);
+    assert.ok(orch instanceof Orchestrator);
+    const calls = stubExtraction(orch, () => singleFactResult("The test project uses blue widgets."));
+    // The default sentinel occupies one slot. Neither short exchange triggers extraction.
+    for (const key of ["agent:main:subagent:one", "agent:main:cron:two"]) {
+      await orch.processTurn("user", "Which widgets does the test project use?", key);
+      await orch.processTurn("assistant", "The test project uses blue widgets.", key);
+      assert.equal(orch.buffer.getTurns(key).length, 2);
+    }
+    await orch.buffer.flushPendingSave({ throwOnFailure: true });
+    const chat = ["user", "Hello again", "agent:main:chat"] as const;
+    await assert.rejects(orch.processTurn(...chat), { name: "BufferAdmissionRefusedError" });
+    await scheduler.tickForTest();
+    await scheduler.settleForTest();
+    assert.equal(calls.length, 1, "subagent reaches the model; cron follows existing core policy");
+    await orch.processTurn(...chat);
+    assert.equal(orch.buffer.getTurns("agent:main:chat").length, 1);
+    await owner._registeredStop?.();
+    assert.equal(stops.mock.callCount(), 1);
+  } finally {
+    await safeStop(owner, secondary);
+    await awaitPendingMigration();
+    restoreRegisterMigrationEnv(previousDisableMigration);
+    restoreGlobals(saved);
+    await rm(memoryDir, { recursive: true, force: true });
   }
 });
 
