@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   OAuthClientInformationFullSchema,
+  type OAuthClientMetadata,
   OAuthErrorResponseSchema,
   OAuthMetadataSchema,
   OAuthTokensSchema,
@@ -21,9 +22,9 @@ import {
   isOAuthConnector,
   revokeToken,
 } from "@remnic/core";
+import { DynamicClientRegistry } from "./oauth-clients.js";
 import {
   buildOAuthRequestHandler,
-  DynamicClientRegistry,
   oauthConnectorIdForRedirect,
   OAuthState,
   parseOAuthConfig,
@@ -229,18 +230,19 @@ async function completeOAuthFlowDetailed(
   assert.ok(code, "redirect must carry the authorization code");
 
   // Public clients send only PKCE; confidential clients also post their secret.
+  const body = new URLSearchParams({
+    grant_type: "authorization_code",
+    code,
+    code_verifier: verifier,
+    redirect_uri: REDIRECT_URI,
+    client_id: client.client_id,
+  });
+  if (client.client_secret) body.set("client_secret", client.client_secret);
+  if (opts?.resource) body.set("resource", opts.resource);
   const tokenResp = await fetch(`${h.issuer}/token`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "authorization_code",
-      code,
-      code_verifier: verifier,
-      redirect_uri: REDIRECT_URI,
-      client_id: client.client_id,
-      ...(client.client_secret ? { client_secret: client.client_secret } : {}),
-      ...(opts?.resource ? { resource: opts.resource } : {}),
-    }),
+    body,
   });
   assert.equal(tokenResp.status, 200, `token exchange must succeed: ${await tokenResp.clone().text()}`);
   const tokens = OAuthTokensSchema.parse(await tokenResp.json());
@@ -1309,7 +1311,7 @@ test("approved transactions survive the pending TTL while the authorization code
   }
 });
 
-function registerClient(h: Harness, metadata: Record<string, unknown>) {
+function registerClient(h: Harness, metadata: Partial<OAuthClientMetadata> & { application_type?: string }) {
   return fetch(`${h.issuer}/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
