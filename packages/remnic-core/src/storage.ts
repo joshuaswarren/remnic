@@ -71,7 +71,7 @@ import { assertSafeEntityId } from "./storage/entity-id-safety.js";
 export { normalizeEntityName } from "./entity-id-normalization.js";
 import { isErrnoCode } from "./utils/errno.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
-import { findActiveMemoryById } from "./storage/memory-by-id.js";
+import { collectFirstMemoryMatches, findActiveMemoriesByIds, findActiveMemoryById } from "./storage/memory-by-id.js";
 import { getCategoryDir, categoryDirName } from "./utils/category-dir.js";
 import { decodeTimestampScalar, decodeYamlScalar } from "./utils/yaml-scalar.js";
 import { qmdCollectionPathParts, qmdResultPathCandidates } from "./orchestration/qmd-result-resolver.js";
@@ -6640,6 +6640,15 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return this.rememberMemorySnapshot(cached.find((m) => m.frontmatter.id === id) ?? null);
   }
 
+  /** `getMemoryById` for many ids: one projection read and at most one corpus scan, whatever the id count. */
+  async getMemoriesByIds(ids: readonly string[]): Promise<(MemoryFile | null)[]> {
+    const cached = this.cachedActiveMemories();
+    if (cached === null) return findActiveMemoriesByIds(this, ids);
+    const byId = new Map<string, MemoryFile>();
+    collectFirstMemoryMatches(cached, new Set(ids), byId);
+    return ids.map((id) => this.rememberMemorySnapshot(byId.get(id) ?? null));
+  }
+
   async getMemoryByIdIncludingArchived(id: string): Promise<MemoryFile | null> {
     const active = await this.getMemoryById(id);
     return active ?? (await this.readAllColdMemories()).find((memory) => memory.frontmatter.id === id) ??
@@ -6697,9 +6706,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return pathsById;
   }
 
-  /**
-   * Check which of the given memory IDs actually exist on disk.
-   */
+  /** Check which of the given memory IDs actually exist on disk. */
   async filterExistingMemoryIds(ids: string[]): Promise<Set<string>> {
     return new Set((await this.findExistingMemoryPaths(ids)).keys());
   }
@@ -6774,10 +6781,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   // Chunking (Phase 2A)
   // ---------------------------------------------------------------------------
 
-  /**
-   * Write a memory chunk with parent reference.
-   * Chunk IDs follow format: {parentId}-chunk-{index}
-   */
+  /** Write a memory chunk with parent reference; chunk ids are {parentId}-chunk-{index}. */
   async writeChunk(
     parentId: string,
     chunkIndex: number,
@@ -6798,10 +6802,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       /** Lifecycle status (issue #1576): pending_review chunks stay out of active recall. */
       status?: import("./types.js").MemoryStatus;
       /**
-       * Tombstone block provenance (issue #1645): when the parent fact was
-       * tombstone-blocked, propagate the tombstone id onto each chunk so an
-       * independently-surfaced chunk (memory_get/x-ray/doctor) reveals the block
-       * and the chunk stays pending_review, never an active resurrection.
+       * Tombstone block provenance (issue #1645): a tombstone-blocked parent propagates
+       * its tombstone id onto each chunk, which stays pending_review — never resurrected.
        */
       blockedBy?: string;
       /** Faithfulness gate verdict (issue #1576), propagated from the parent fact. */

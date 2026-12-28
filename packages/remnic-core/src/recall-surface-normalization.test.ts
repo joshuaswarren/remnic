@@ -25,8 +25,13 @@ test("N2 expands contractions, drops possessives and maps British spellings", ()
   assert.equal(normalizeRecallSurface("O'Brien"), "o'brien");
 });
 
+test("contractions see normalized punctuation, and plain text still gets lexical folding", () => {
+  assert.equal(normalizeRecallSurface("ＷＥ＇ＬＬ test what’s next; I′m ready"), "we will test what is next; i am ready");
+  assert.equal(normalizeRecallSurface("COLOUR-coded soooon"), "color coded soon");
+});
+
 test("N2 caps repeated letters only in ordinary words", () => {
-  assert.equal(normalizeRecallSurface("sooooo cooool"), "soo cool");
+  assert.equal(normalizeRecallSurface("sooo sooooo cooool"), "soo soo cool");
   for (const kept of ["www", "viii", "deadbeefff01", "10000", "PR#3000"]) {
     assert.equal(normalizeRecallSurface(kept), kept.toLowerCase());
   }

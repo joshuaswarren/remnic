@@ -29,6 +29,7 @@ import {
   createStartupSyncEnsurers,
   logListenerBound,
   runStartupSearchWarmup,
+  type StartupReadinessOutcome,
   type StartupReadinessState,
 } from "./startup-readiness.js";
 import { parseAdminConsoleConfig, parseOptionalBoolean, parseOptionalString, type AdminConsoleServerFields, type ParsedAdminConsoleConfig } from "./admin-console-config.js";
@@ -82,7 +83,6 @@ function parseServerPort(value: unknown, source: string): number {
   return port;
 }
 
-
 function parseOptionalNonEmptyString(value: unknown, source: string): string | undefined {
   const parsed = parseOptionalString(value, source);
   if (parsed === undefined) return undefined;
@@ -104,7 +104,6 @@ function parseOptionalPositiveInteger(value: unknown, source: string): number | 
   }
   return parsed;
 }
-
 
 function parseOptionalNonNegativeInteger(value: unknown, source: string): number | undefined {
   if (value === undefined) return undefined;
@@ -164,7 +163,6 @@ export function parseServerConfig(
       ) ?? STARTUP_DEGRADED_AFTER_ATTEMPTS,
   };
 }
-
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -762,6 +760,8 @@ export interface ServerResult {
   httpServer: EngramAccessHttpServer;
   host: string;
   port: number;
+  /** Completes after initialization and warm-up, not merely listener bind or degraded readiness. */
+  startupReadiness: Promise<StartupReadinessOutcome>;
   /** The daemon-owned extraction backlog scheduler (started, draining claims); undefined when server.backlogDrainEnabled is false. */
   backlogScheduler: BacklogScheduler | undefined;
   /** Stop HTTP, cancel startup work, abort deferred init, and destroy the orchestrator. */
@@ -775,13 +775,10 @@ export interface ServerResult {
 export async function startServer(options?: ServerRuntimeOptions): Promise<ServerResult> {
   initLogger();
 
-  // Startup driver-load check (issue #1829): attempt to load the better-sqlite3
-  // native binding under THIS process. A wrong-ABI build previously threw inside
-  // each projection open, was caught, and returned the same silent null as a
-  // missing file — so every memory list fell back to a full-corpus scan with no
-  // visible error. Probe once at startup and log LOUDLY. Do not crash: the
-  // full-corpus fallback still serves, and the projection-open path records the
-  // distinct rate-limited signal + doctor entry on its own.
+  // Startup driver-load check (issue #1829): a wrong-ABI better-sqlite3 build
+  // previously failed projection opens as a silent null (like a missing file),
+  // so memory lists fell back to a full-corpus scan with no visible error.
+  // Probe once and log LOUDLY; do not crash — the fallback still serves.
   const driverProbe = probeBetterSqlite3Driver();
   if (!driverProbe.ok) {
     const detailSuffix = driverProbe.detail ? ` (${driverProbe.detail})` : "";
@@ -804,19 +801,22 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
 
   const config = parseConfig(remnicConfig);
   const codexRunner = getCodexSubscriptionRunnerForOwner(config);
-  // Re-init now that config is known. The call at the top of startServer runs
-  // BEFORE the config file is read, so it could only ever default `debug` to
-  // false — `debug: true` was accepted, documented, and silently inert on the
-  // standalone daemon, which is exactly the flag you reach for when the daemon
-  // is misbehaving (issue #2209).
+  // Re-init now that config is known: the top-of-startServer call runs before
+  // the config is read, which left `debug: true` silently inert (#2209).
   initLogger(undefined, config.debug);
   log.debug(`debug logging enabled from config (${resolvedConfigPath.source})`);
-  const orchestrator = new Orchestrator(config);
-  await orchestrator.initialize();
-
-  // Start the HTTP server immediately so health checks, MCP handshakes,
-  // and liveness probes can connect while deferred init is still running.
   const readiness: StartupReadinessState = { ready: false, warmupAttempts: 0, lastError: null, degraded: false };
+  const orchestrator = new Orchestrator(config);
+  // Start initialization without awaiting it: the QMD probe/collection pass can
+  // take tens of seconds, and the listener must already be bound so clients get
+  // retryable 503s instead of refusals or a later token-drop 401. The catches
+  // only mark the promises handled; initializationReady stays rejection-visible.
+  const initialization = orchestrator.initialize();
+  const initializationReady = initialization.then(() => orchestrator.deferredReady);
+  initializationReady.catch(() => undefined);
+  void initialization.catch((err) => {
+    log.error(`orchestrator initialization failed; readiness gate remains closed: ${err}`);
+  });
 
   const authToken = parsedServerConfig.authToken ?? readCompatEnv("REMNIC_AUTH_TOKEN", "ENGRAM_AUTH_TOKEN") ?? "";
 
@@ -828,7 +828,7 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
   // OAuth facade (ChatGPT developer-mode apps): file block < REMNIC_OAUTH_* env.
   // Parsed strictly — invalid values abort startup with a precise message.
   const oauthConfig = applyOAuthEnvOverrides((serverConfig as { oauth?: unknown }).oauth);
-  const oauthRequestHandler = buildOAuthRequestHandler(oauthConfig);
+  const oauthRequestHandler = buildOAuthRequestHandler(oauthConfig, { readiness: () => readiness });
   const supportPassportRuntime = createSupportPassportServerRuntime(
     orchestrator, config, oauthRequestHandler,
     { reviewDeckEnabled: parsedServerConfig.adminConsoleMemoryReviewEnabled },
@@ -839,11 +839,8 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     port: parsedServerConfig.port,
     authToken: authToken || undefined,
     // Entry-based getter: validation + connector identity from ONE cached
-    // snapshot (see tokens.ts). The path policy pins OAuth-minted tokens
-    // (chatgpt, claude-ai, oauth-app-<host>; see isOAuthConnector) to
-    // the MCP endpoint only — they never
-    // authorize REST/admin routes. All other connector tokens keep full
-    // access, matching pre-OAuth behavior.
+    // snapshot (see tokens.ts). Path policy pins OAuth-minted tokens to the MCP
+    // endpoint only; all other tokens keep full access (pre-OAuth behavior).
     authTokenEntriesGetter: () => getAllValidTokenEntriesCached(),
     tokenPathPolicy: (connector, pathname) => !isOAuthConnector(connector) || pathname === "/mcp",
     readiness: () => readiness,
@@ -864,6 +861,7 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     citationsAutoDetect: config.citationsAutoDetect,
     emitLegacyTools: config.emitLegacyTools,
     mcpToolProfile: config.mcpToolProfile,
+    mcpSessionStorePath: path.join(config.memoryDir, ".mcp-sessions.json"),
     externalRequestHandler: supportPassportRuntime.externalRequestHandler,
     ...(oauthConfig.enabled
       ? {
@@ -879,7 +877,13 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
   let port: number;
   let backlogScheduler: BacklogScheduler | undefined;
   try {
-    ({ host, port } = await httpServer.start()); if (parsedServerConfig.backlogDrainEnabled) orchestrator.maintenanceScheduler.armCompoundingWeeklyCron(); logListenerBound(host, port);
+    ({ host, port } = await httpServer.start());
+    logListenerBound(host, port);
+    // Keep startServer's initialized-service contract, but hold this await
+    // AFTER the bind: clients can connect during the slow QMD phase and
+    // receive retryable 503s instead of a refused connection.
+    await initialization;
+    if (parsedServerConfig.backlogDrainEnabled) orchestrator.maintenanceScheduler.armCompoundingWeeklyCron();
     // server.backlogDrainEnabled=false defers draining to remnic-worker (#3867).
     backlogScheduler = parsedServerConfig.backlogDrainEnabled ? startBacklogScheduler(orchestrator) : undefined
   } catch (err) {
@@ -887,10 +891,9 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     throw err;
   }
 
-  // Fire-and-forget: wait for deferred init (QMD probe, collection setup,
-  // warmup) then check QMD availability and retry if needed. This does NOT
-  // block the server listener — connections are accepted immediately above.
-  // An AbortController allows the shutdown handler to cancel pending retries.
+  // Fire-and-forget: retry the QMD startup sync without blocking the listener,
+  // which is already bound above and gates requests with retryable 503s until
+  // ready; the AbortController lets shutdown cancel pending retries.
   const startupSyncAbort = new AbortController();
   const readinessAbort = new AbortController();
   startEventLoopLagMonitor({ signal: readinessAbort.signal });
@@ -899,7 +902,7 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
   // corpus update via the full sync.
   const { ensureSearchReady, ensureStartupSync } = createStartupSyncEnsurers(orchestrator);
   const readinessTask = completeStartupReadiness({
-    deferredReady: orchestrator.deferredReady,
+    deferredReady: initializationReady,
     warmup: (signal) => runStartupSearchWarmup({
       signal,
       isAvailable: () => orchestrator.qmd.isAvailable(),
@@ -1012,7 +1015,10 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     log.warn(`Deferred init error: ${err}`);
   });
 
-  return { config, service, httpServer, host, port, stop, backlogScheduler, cancelStartupSync: () => startupSyncAbort.abort(), abortDeferredInit: () => orchestrator.abortDeferredInit() };
+  return {
+    config, service, httpServer, host, port, stop, backlogScheduler, startupReadiness: readinessTask,
+    cancelStartupSync: () => startupSyncAbort.abort(), abortDeferredInit: () => orchestrator.abortDeferredInit(),
+  };
 }
 
 const HEALTHCHECK_TIMEOUT_MS = 5_000;

@@ -66,6 +66,30 @@ test("the buffer keeps a turn's text and provenance, not its raw payload", async
   assert.ok(batched.rawContent && batched.parts);
 });
 
+test("an exact-fit replay preserves extraction prefixes, every capture and the admission receipt", async () => {
+  const storage = new MemoryStorage();
+  const config = parseConfig({ bufferMaxSessions: 3, bufferMaxTurns: 2, triggerMode: "every_n" });
+  const buffer = new SmartBuffer(config, storage);
+  const turn = (content: string): BufferTurn => ({
+    role: "user", content, timestamp: "2026-12-23T00:00:00.000Z", acceptedCapture: true,
+  });
+  const batch = [
+    { bufferKey: "a", turns: [turn("one")] },
+    { bufferKey: "b", turns: [turn("two")] },
+    { bufferKey: "a", turns: [turn("three"), turn("four")] },
+  ];
+  const results = await buffer.addTurnsBoundedForObserveReplay(batch, "receipt");
+  assert.ok(Array.isArray(results));
+  assert.deepEqual(results.map(({ outcome }) => outcome.extractionTurns?.map(t => t.content)),
+    [undefined, undefined, ["one", "three"], ["one", "three", "four"]]);
+  await buffer.flushPendingSave();
+  const restored = new SmartBuffer(config, storage);
+  assert.equal(await restored.addTurnsBoundedForObserveReplay(batch, "receipt"), "duplicate");
+  assert.equal(await restored.addTurnsBounded([{ bufferKey: "c", turns: [turn("five")] }]), null);
+  assert.deepEqual(restored.getTurns("a"), [turn("one"), turn("three"), turn("four")]);
+  assert.deepEqual(restored.getTurns("b"), [turn("two")]);
+});
+
 test("a raw payload does not use up the pending-size limit", async () => {
   const buffer = newBuffer(new MemoryStorage(), 100);
   await buffer.addTurnWithOutcome("pi:s1", toolTurn("short text"));

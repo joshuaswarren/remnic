@@ -28,7 +28,7 @@ export const WATERCOOLER_SEARCH_LIMIT = 40;
 /** Longest the search may hold up the recall that asked for it. */
 export const WATERCOOLER_TIMEOUT_MS = 3000;
 const MAX_PATTERNS = 5;
-const MAX_MEMBERS_PER_PATTERN = 4;
+export const MAX_MEMBERS_PER_PATTERN = 4;
 const MAX_SHARED_TERMS = 8;
 const MAX_SNIPPET_CHARS = 280;
 /** Terms two texts must share before they can be one pattern. */

@@ -403,6 +403,15 @@ export async function executeLspResolution(
         nodeLocator,
       );
       if (dstQName === null) {
+        // An OK reply that maps to no node is NOT a definitive not-found:
+        // every location was skipped (malformed wire shape, unindexed
+        // target), so nothing was verified. Only an EMPTY reply is
+        // definitive. Suppress reconciliation for the batch — deleting the
+        // prior edge off an indeterminate reply would retire a valid edge
+        // (coderabbit Major on #4185; same hazard class as #1914).
+        if (defResult.locations.length > 0) {
+          batchExhaustive = false;
+        }
         unresolved++;
         continue;
       }
@@ -488,6 +497,14 @@ export function mapLocationToNode(
   nodeLocator: NodeLocator,
 ): string | null {
   for (const loc of locations) {
+    // definition() casts the wire reply straight to LspLocation[] — a
+    // location without a string uri or a range.start object would throw
+    // inside positionToByteOffset. Skip it like an unindexed file. The
+    // typeof checks ARE the boundary decode of the cast wire shape.
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof
+    if (typeof loc?.uri !== "string" || loc.range?.start === null || typeof loc.range?.start !== "object") {
+      continue;
+    }
     const filePath = normalizeLocationPath(loc.uri, context.workspaceRoot);
 
     // Resolve content for this location's file.

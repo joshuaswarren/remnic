@@ -51,6 +51,8 @@ export class LcmWorkQueue {
   private readonly worker: (sessionId: string) => Promise<void>;
   private readonly hooks: LcmWorkQueueHooks;
   private readonly pending = new Map<string, PendingJob>();
+  /** Same PendingJob objects as `pending`, kept in enqueue order for O(1) dispatch. */
+  private readonly pendingOrder: PendingJob[] = [];
   private readonly inFlightSessions = new Set<string>();
   private inFlight = 0;
   private readonly idleWaiters: Array<() => void> = [];
@@ -69,10 +71,9 @@ export class LcmWorkQueue {
     const now = Date.now();
     const existing = this.pending.get(sessionId);
     if (!existing) {
-      this.pending.set(sessionId, {
-        sessionId,
-        enqueuedAt: now,
-      });
+      const job: PendingJob = { sessionId, enqueuedAt: now };
+      this.pending.set(sessionId, job);
+      this.pendingOrder.push(job);
     }
 
     this.scheduleDrain();
@@ -126,13 +127,16 @@ export class LcmWorkQueue {
   }
 
   private startAvailableJobs(): void {
-    while (this.inFlight < this.concurrency && this.pending.size > 0) {
-      const next = Array.from(this.pending.entries()).find(
-        ([sessionId]) => !this.inFlightSessions.has(sessionId),
-      );
-      if (!next) break;
+    const blocked: PendingJob[] = [];
+    while (this.inFlight < this.concurrency && this.pendingOrder.length > 0) {
+      const job = this.pendingOrder.shift();
+      if (job === undefined) break;
+      const sessionId = job.sessionId;
+      if (this.inFlightSessions.has(sessionId)) {
+        blocked.push(job);
+        continue;
+      }
 
-      const [sessionId, job] = next;
       this.pending.delete(sessionId);
       this.inFlight++;
       this.inFlightSessions.add(sessionId);
@@ -149,6 +153,7 @@ export class LcmWorkQueue {
       void this.runJob(job, startedAt, waitMs);
     }
 
+    if (blocked.length > 0) this.pendingOrder.unshift(...blocked);
     this.resolveIdleWaitersIfNeeded();
   }
 

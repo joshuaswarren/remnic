@@ -186,9 +186,9 @@ test("doctor: OPENAI_API_KEY optionality is scoped to the active runtime mode", 
     "doctor must use the shared core helper to treat CLI-style string false as an explicit standalone OpenAI key opt-out",
   );
   assert.ok(
-    src.includes("resolveEnvVars,") &&
-      src.includes("activeOpenclawConfigHasApiKey = resolveEnvVars(activeOpenclawOpenaiApiKey).trim().length > 0"),
-    "doctor must use the shared core env resolver so Remnic/Engram placeholder fallbacks match runtime config parsing",
+    src.includes("resolveOpenaiApiKey,") &&
+      src.includes("activeOpenclawConfigHasApiKey = !!resolveOpenaiApiKey(activeOpenclawOpenaiApiKey)?.trim()"),
+    "doctor must use the same optional OpenAI key resolver as runtime config parsing",
   );
   assert.ok(
     src.includes("const activeOpenclawOpenaiApiKeyExplicitlyFalse") &&

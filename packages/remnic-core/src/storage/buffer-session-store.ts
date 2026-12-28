@@ -19,6 +19,7 @@ import {
   isEncryptedFile,
   readMaybeEncryptedFileChunks,
   SecureStoreLockedError,
+  writeMaybeEncryptedFile,
   writeMaybeEncryptedFileChunks,
 } from "../secure-store/secure-fs.js";
 import type { BufferDrainClaims, BufferSessionSaveOutcome } from "./buffer-drain-claims.js";
@@ -82,6 +83,8 @@ function bufferFileIo(mgr: BufferSessionStoreHost): BufferFileIo {
   return {
     read: (p) => mgr.readStorageSecureFile(p),
     write: (p, c) => mgr.writeStorageSecureFile(p, c),
+    stage: (p, content, aadFilePath) =>
+      writeMaybeEncryptedFile(p, content, mgr.resolveWriteKey(), { aadFilePath }, mgr.baseDir),
     append: (p, c) => mgr.appendStorageSecureFile(p, c),
     readChunks: (p, onChunk) => readMaybeEncryptedFileChunks(p, mgr._secureStoreKey, mgr.baseDir, onChunk),
     writeChunks: (p, chunks) =>

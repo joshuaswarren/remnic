@@ -13,6 +13,8 @@ import type { ReplicaPeersConfig } from "./replica-peers-config.js";
 import type { ExternalWikiRoot } from "./external-wiki-config.js";
 import type { StateViewResult } from "./recall-state-view.js";
 import type { ContradictionCusumConfig, ContradictionLocalizationConfig, ContradictionScanConfig } from "./contradiction-config.js";
+import type { NativeKnowledgeOpenClawWorkspaceConfig } from "./native-knowledge-workspace-config.js";
+export type { NativeKnowledgeOpenClawWorkspaceConfig };
 import type { GraphPathScoringConfig } from "./graph-path-scoring-config.js"; export type { GraphPathScoringConfig };
 import type { OutcomeBoostConfig } from "./outcome-boost-config.js"; export type { OutcomeBoostConfig };
 export type { ContradictionCusumConfig, ContradictionLocalizationConfig, ContradictionScanConfig } from "./contradiction-config.js";
@@ -254,17 +256,6 @@ export interface NativeKnowledgeObsidianVaultConfig {
   folderRules: NativeKnowledgeFolderRuleConfig[];
   dailyNotePatterns: string[];
   materializeBacklinks: boolean;
-}
-
-export interface NativeKnowledgeOpenClawWorkspaceConfig {
-  enabled: boolean;
-  bootstrapFiles: string[];
-  handoffGlobs: string[];
-  dailySummaryGlobs: string[];
-  automationNoteGlobs: string[];
-  workspaceDocGlobs: string[];
-  excludeGlobs: string[];
-  sharedSafeGlobs: string[];
 }
 
 /**

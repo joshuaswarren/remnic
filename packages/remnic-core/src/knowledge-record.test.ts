@@ -45,6 +45,32 @@ test("a guess is refused: a kind needs evidence, evidence needs a kind, and the 
   assert.match(issues({ content: CLAIM, knowledge: "know_fact", evidence: "seen", tags: ["know_fail"] }).join(), reserved);
 });
 
+test("the parsed envelope re-parses unchanged: the access boundary re-validates transport output", () => {
+  const first = memoryStoreRequestSchema.parse({ content: CLAIM, knowledge: "know_fact", evidence: "import a.gz -> 40 rows", tags: ["importer"] });
+  const second = memoryStoreRequestSchema.safeParse(first);
+  assert.equal(second.success, true);
+  if (second.success) assert.deepEqual(second.data, first);
+});
+
+test("a conflicting explicit kind cannot borrow a composed record's reserved tag", () => {
+  const reserved = /tags: know_fact and know_fail are reserved/;
+  const content = `Verified fact: ${CLAIM}\nEvidence for this verified fact: import a.gz -> 40 rows`;
+  assert.match(issues({ content, knowledge: "know_fail", evidence: "bad magic", tags: ["know_fact"] }).join(), reserved);
+});
+
+test("a folded record needs non-empty claim and evidence values", () => {
+  const reserved = /tags: know_fact and know_fail are reserved/;
+  assert.match(issues({ content: "Verified fact: \nEvidence for this verified fact: seen", tags: ["know_fact"] }).join(), reserved);
+  assert.match(issues({ content: `Verified fact: ${CLAIM}\nEvidence for this verified fact:   `, tags: ["know_fact"] }).join(), reserved);
+});
+
+test("a whitespace-only raw claim is refused before folding, for both kinds", () => {
+  assert.match(issues({ content: "   ", knowledge: "know_fact", evidence: "seen" }).join("\n"), /content: knowledge "know_fact" needs a non-empty claim/);
+  assert.match(issues({ content: " \n\t ", knowledge: "know_fail", evidence: "seen" }).join("\n"), /content: knowledge "know_fail" needs a non-empty claim/);
+  const padded = memoryStoreRequestSchema.parse({ content: `  ${CLAIM}  `, knowledge: "know_fact", evidence: "seen" });
+  assert.equal(padded.content, `Verified fact: ${CLAIM}\nEvidence for this verified fact: seen`);
+});
+
 test("a record sent again with its own tag is the same record", () => {
   const record = { content: CLAIM, knowledge: "know_fail" as const, evidence: "bad magic", tags: ["importer"] };
   const first = memoryStoreRequestSchema.parse(record);

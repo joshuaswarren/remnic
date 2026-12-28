@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import { generateToken, loadTokenStore } from "@remnic/core/tokens";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "../..");
@@ -12,9 +13,6 @@ const TOKENS_SRC = path.join(ROOT, "packages/remnic-core/src/tokens.ts");
 // Use a temp dir so we don't pollute the real tokens.json
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "remnic-token-test-"));
 const tmpTokensPath = path.join(tmpDir, "tokens.json");
-
-// We can't import @remnic/core directly from node:test runner without tsx,
-// so validate the token module exists and has correct structure via source analysis.
 
 test("tokens.ts exports required functions", () => {
   const content = fs.readFileSync(TOKENS_SRC, "utf-8");
@@ -73,24 +71,21 @@ test("tokens.ts generates 24 random bytes (48 hex chars) per token", () => {
   assert.ok(content.includes('.toString("hex")'), "Must encode as hex");
 });
 
-test("tokens.ts removes old token before generating new one for same connector", () => {
-  const content = fs.readFileSync(TOKENS_SRC, "utf-8");
-  assert.ok(
-    content.includes('store.tokens = store.tokens.filter((t) => t.connector !== connector)'),
-    "Must filter out old token before adding new one",
-  );
+test("generating a token replaces only the same connector's previous token", () => {
+  const old = generateToken("codex", tmpTokensPath);
+  const other = generateToken("hermes", tmpTokensPath);
+  const replacement = generateToken("codex", tmpTokensPath);
+  assert.notEqual(replacement.token, old.token);
+  assert.deepEqual(loadTokenStore(tmpTokensPath).tokens, [other, replacement]);
 });
 
-test("tokens.ts handles legacy flat-map token format migration", () => {
-  const content = fs.readFileSync(TOKENS_SRC, "utf-8");
-  assert.ok(
-    content.includes("Migrate legacy flat-map format"),
-    "Must handle legacy { connector: token } format",
-  );
-  assert.ok(
-    content.includes("Auto-migrate legacy flat-map stores in new format"),
-    "Must auto-migrate legacy format to new format",
-  );
+test("loading a legacy flat map migrates the token file without rotating credentials", () => {
+  const legacyPath = path.join(tmpDir, "legacy.json");
+  fs.writeFileSync(legacyPath, JSON.stringify({ codex: "legacy-token" }));
+  const store = loadTokenStore(legacyPath);
+  assert.equal(store.tokens.length, 1);
+  assert.partialDeepStrictEqual(store.tokens[0], { connector: "codex", token: "legacy-token" });
+  assert.deepEqual(JSON.parse(fs.readFileSync(legacyPath, "utf8")), store);
 });
 
 // Cleanup

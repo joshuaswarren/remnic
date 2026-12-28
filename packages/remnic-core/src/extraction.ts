@@ -171,7 +171,6 @@ export class ExtractionEngine {
       });
     } else {
       this.client = null;
-      log.warn("no OpenAI API key — direct OpenAI client disabled; local and gateway fallback paths remain available");
     }
     this.localLlm = localLlm ?? new LocalLlmClient(config, modelRegistry);
     this.fallbackLlm = new FallbackLlmClient(
@@ -1377,13 +1376,16 @@ export class ExtractionEngine {
         detailed.result === null
           ? detailed
           : { failureReason: "empty" as const, attemptedModel: undefined, httpStatus: undefined, errorClass: "empty" };
-      const failureLog = formatExtractionParseFailureLog({
+      let failureLog = formatExtractionParseFailureLog({
         failureReason: parseFailure.failureReason,
         attemptedModel: parseFailure.attemptedModel,
         httpStatus: parseFailure.httpStatus,
         errorClass: parseFailure.errorClass,
         traceId: fallbackTraceId,
       });
+      if (parseFailure.failureReason === "no_models" && !primaryExtractorAttempted && !this.useGatewayModelSource) {
+        failureLog += " — set OPENAI_API_KEY for direct OpenAI extraction or configure a local or gateway model";
+      }
       this.emit({
         kind: "llm_error",
         traceId: fallbackTraceId,
@@ -1944,7 +1946,7 @@ ${CONSOLIDATION_RESPONSE_SCHEMA}`;
 
     // Fall back to OpenAI API
     if (!this.client) {
-      log.warn("profile consolidation skipped — no OpenAI API key and local LLM failed/disabled");
+      log.warn("profile consolidation skipped — no OPENAI_API_KEY and local LLM failed/disabled");
       return null;
     }
 
@@ -2139,7 +2141,7 @@ The goal is to reduce a bloated file to a compact, high-signal set of learned pa
 
     // Fall back to OpenAI API
     if (!this.client) {
-      log.warn("identity consolidation skipped — no OpenAI API key and local LLM failed/disabled");
+      log.warn("identity consolidation skipped — no OPENAI_API_KEY and local LLM failed/disabled");
       return null;
     }
 
@@ -2385,7 +2387,7 @@ Respond with valid JSON matching this schema:
           );
           return normalized;
         }
-        log.warn("contradiction verification skipped — no OpenAI API key and fallback unavailable");
+        log.warn("contradiction verification skipped — no OPENAI_API_KEY and fallback unavailable");
         return null;
       }
 
@@ -2561,7 +2563,7 @@ Respond with valid JSON matching this schema:
           log.debug(`suggested ${normalized.links.length} links via fallback`);
           return normalized;
         }
-        log.warn("link suggestion skipped — no OpenAI API key and fallback unavailable");
+        log.warn("link suggestion skipped — no OPENAI_API_KEY and fallback unavailable");
         return null;
       }
 
@@ -2781,7 +2783,7 @@ Respond with valid JSON matching this schema:
           log.debug(`summarized ${memories.length} memories into ${normalized.keyFacts.length} key facts via fallback`);
           return normalized;
         }
-        log.warn("summarization skipped — no OpenAI API key and fallback unavailable");
+        log.warn("summarization skipped — no OPENAI_API_KEY and fallback unavailable");
         return null;
       }
 

@@ -14,6 +14,7 @@ import type {
   MemoryStatus,
 } from "./types.js";
 import { log } from "./logger.js";
+import { lowercasedMemoryFileContent } from "./memory-projection-content-cache.js";
 import { closeProjectionReadHandle, createProjectionReadPool } from "./memory-projection-read-pool.js";
 import { setProjectionReadPoolDrain } from "./maintenance/projection-publish.js";
 import { PROJECTION_ROW_CHANGES_SQL } from "./memory-projection-row-changes.js";
@@ -52,6 +53,19 @@ export interface ProjectedMemoryBrowsePage {
   total: number;
   memories: ProjectedMemoryBrowseRow[];
 }
+
+/** The columns the browse select list projects from `memory_current`. */
+type ProjectedCurrentRow = {
+  memory_id: string;
+  path_rel: string;
+  category: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  entity_ref: string | null;
+  tags_json: string | null;
+  preview_text: string | null;
+};
 
 export interface ProjectedEntityMentionRow {
   memoryId: string;
@@ -896,11 +910,11 @@ export function readProjectedMemoryBrowse(
         let matches = preview.includes(normalizedQuery) || category.includes(normalizedQuery) ||
           entityRef.includes(normalizedQuery) || tags.includes(normalizedQuery);
         if (!matches) {
-          try {
-            matches = fs.readFileSync(filePath, "utf-8").toLowerCase().includes(normalizedQuery);
-          } catch {
-            matches = false;
-          }
+          // Per-row file read is the hot spot of a query browse — an
+          // mtime/size-verified cache keeps page turns and repeated
+          // queries off the disk.
+          const content = lowercasedMemoryFileContent(filePath);
+          matches = content !== null && content.includes(normalizedQuery);
         }
         if (!matches) continue;
         if (total >= options.offset && pageRows.length < options.limit) {
@@ -961,25 +975,27 @@ export function readProjectedMemoryBrowse(
     let validRowsSeen = 0;
     let scanOffset = 0;
 
+    // The same statement serves every page — only the offset moves.
+    const page = db
+      .prepare(`
+        SELECT
+          memory_id,
+          path_rel,
+          category,
+          status,
+          created_at,
+          updated_at,
+          entity_ref,
+          ${currentSelect.tagsJson},
+          ${currentSelect.previewText}
+        FROM memory_current
+        ${browseWhereSql}
+        ORDER BY ${orderBySql}
+        LIMIT ? OFFSET ?
+      `);
     while (true) {
-      const rows = db
-        .prepare(`
-          SELECT
-            memory_id,
-            path_rel,
-            category,
-            status,
-            created_at,
-            updated_at,
-            entity_ref,
-            ${currentSelect.tagsJson},
-            ${currentSelect.previewText}
-          FROM memory_current
-          ${browseWhereSql}
-          ORDER BY ${orderBySql}
-          LIMIT ? OFFSET ?
-        `)
-        .all(...params, fetchSize, scanOffset) as Array<Record<string, unknown>>;
+      // SAFETY: the prepared select above projects exactly these memory_current columns.
+      const rows = page.all(...[...params, fetchSize, scanOffset]) as ProjectedCurrentRow[];
       if (rows.length === 0) break;
       scanOffset += rows.length;
       for (const row of rows) {

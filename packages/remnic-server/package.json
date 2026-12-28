@@ -1,6 +1,6 @@
 {
   "name": "@remnic/server",
-  "version": "10.0.272",
+  "version": "10.0.301",
   "description": "Standalone Remnic memory server — HTTP + MCP without OpenClaw",
   "type": "module",
   "main": "dist/index.js",
@@ -25,6 +25,7 @@
     "src/backlog-drain-lifecycle.ts",
     "src/event-loop-lag.ts",
     "src/liveness-probe.ts",
+    "src/oauth-clients.ts",
     "src/oauth.ts",
     "src/server-env.ts",
     "src/startup-readiness.ts",

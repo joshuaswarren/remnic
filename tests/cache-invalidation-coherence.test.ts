@@ -23,6 +23,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 
 import { StorageManager } from "@remnic/core/storage";
 import { ALL_CACHE_LAYERS, clearMemoryCache, entityCacheStats } from "@remnic/core/memory-cache";
+import { searchableTokenSet } from "@remnic/core/direct-answer";
 import {
   buildQmdRecallCacheKey,
   getCachedQmdRecall,
@@ -114,6 +115,7 @@ function seedAllLayers(dir: string): void {
       }),
     "qmd-search": (baseDir: string) => setCachedQmdSearch(`qmd-search:${baseDir}`, [{ path: `${baseDir}/facts/h1.md` }]),
     "qmd-recall": (baseDir: string) => setCachedQmdRecall(`qmd-recall:${baseDir}`, { bundle: baseDir }, { maxEntries: 16 }),
+    "searchable-token-sets": (baseDir: string) => searchableTokenSet(`seed text for ${baseDir} alpha beta`),
   };
   for (const layer of ALL_CACHE_LAYERS) {
     const seeder = seederRecordFor(seeders, layer.name);
@@ -177,7 +179,9 @@ function assertCreateScopeCleared(dir: string, mutation: string): void {
   // derived-rule-memories is patched in place + re-keyed by the single-file
   // write path (issue #15477): a create does not evict the rule view, it adds
   // the written memory to it, so a warm store never re-scans the corpus for it.
-  const keptWarm = ["entities", "archive-memories", "qmd-search", "qmd-recall", "derived-rule-memories", "reusable-reads"];
+  // searchable-token-sets is content-keyed (the key IS the searchable text), so
+  // a create cannot stale an entry; it is evicted on memory-mutate and on lock.
+  const keptWarm = ["entities", "archive-memories", "qmd-search", "qmd-recall", "derived-rule-memories", "reusable-reads", "searchable-token-sets"];
   for (const layer of ALL_CACHE_LAYERS) {
     if (layer.name === "hot-memories") continue;
     if (keptWarm.includes(layer.name)) {
@@ -637,6 +641,7 @@ test("fitness: every module-level cache store is registered in ALL_CACHE_LAYERS 
     new URL("../packages/remnic-core/src/memory-cache.ts", import.meta.url),
     new URL("../packages/remnic-core/src/qmd-recall-cache.ts", import.meta.url),
     new URL("../packages/remnic-core/src/storage/fact-hash-index-handover.ts", import.meta.url),
+    new URL("../packages/remnic-core/src/direct-answer.ts", import.meta.url),
   ];
   let moduleLevelStores = 0;
   for (const moduleUrl of cacheModules) {

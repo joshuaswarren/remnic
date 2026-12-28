@@ -16,6 +16,7 @@ import {
   withdrawFactHashIndex,
 } from "./storage/fact-hash-index-handover.js";
 import { clearQmdRecallCache, qmdRecallCacheSize } from "./qmd-recall-cache.js";
+import { clearSearchableTokenCache, hasSearchableTokenCacheEntries } from "./direct-answer.js";
 
 interface CacheEntry {
   memories: Map<string, MemoryFile>; // keyed by file path
@@ -776,6 +777,19 @@ export const ALL_CACHE_LAYERS: readonly MemoryCacheLayer[] = [
     invalidateForDir: () => qmdSearchCache.clear(),
     clearAll: () => qmdSearchCache.clear(),
     hasEntriesFor: () => qmdSearchCache.size > 0,
+  },
+  {
+    // Content-keyed token sets for the direct-answer eligibility gate: a key is
+    // the searchable text itself, so an entry can never go stale and mutations
+    // evict it only for retention, not correctness. It holds plaintext memory
+    // text, so locking MUST clear it (secure-key-change → forgetAllForDir);
+    // between locks LRU bounds retention (limit in direct-answer.ts).
+    name: "searchable-token-sets",
+    scope: "global",
+    evictOn: { "memory-mutate": true, "secure-key-change": true },
+    invalidateForDir: () => clearSearchableTokenCache(),
+    clearAll: () => clearSearchableTokenCache(),
+    hasEntriesFor: () => hasSearchableTokenCacheEntries(),
   },
   {
     name: "qmd-recall",

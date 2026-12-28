@@ -267,11 +267,27 @@ const subject: LifecycleSubject<ExtractionLifecycleState> = {
           "The quota reconciler defers negative balances to manual review.",
           "session-parked"
         );
+        // A disk-only observe must survive beside the parked live entry,
+        // without taking another resident slot on restart.
+        await primary.storage.bufferDrainClaims().spillObserve([{
+          bufferKey: "session-overflow",
+          turn: {
+            sessionKey: "session-overflow", timestamp: new Date().toISOString(),
+            role: "user", content: "The nightly index refresh runs at midnight.",
+            acceptedCapture: true, writeNamespaceOverride: primary.config.defaultNamespace,
+          },
+        }], 64);
         await primary.destroy();
         state.orchestrators.length = 0;
         const second = new Orchestrator(makeHarmonicLifecycleConfig(state.memoryDir, { extraction: { spanMode: "on" } }));
         state.orchestrators.push(second);
         state.restartCalls = stubExtraction(second, (turns) => spanBearingResult(turns));
+        const claims = second.storage.bufferDrainClaims();
+        const page = await claims.listPage(undefined, 10);
+        assert.equal(page.entries.length, 1);
+        const restored = await claims.load(page.entries[0].key);
+        assert.equal(restored?.overflowSessionKey, "session-overflow");
+        assert.equal(restored?.entry.turns[0].content, "The nightly index refresh runs at midnight.");
         // Drain the buffer that survived the restart (state/buffer.json).
         await second.flushSession("session-parked", { reason: "session_end" });
         return;

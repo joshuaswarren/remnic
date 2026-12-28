@@ -16,7 +16,7 @@ export { resolvePluginEntry, type PluginEntryResolverOptions } from "./plugin-en
 // Configuration
 // ---------------------------------------------------------------------------
 
-export { parseConfig, isOpenaiApiKeyDisabled, resolveEnvVars } from "./config.js";
+export { parseConfig, isOpenaiApiKeyDisabled, resolveEnvVars, resolveOpenaiApiKey } from "./config.js";
 export { resolveRemnicConfigRecord } from "./config-record.js";
 export { readCompatEnv } from "./runtime/env.js";
 export { configPathCandidates, discoverConfigPath, type DiscoveredConfigPath } from "./config-discovery.js";
@@ -1062,7 +1062,7 @@ export {
 
 export {
   buildTokenEntry,
-  commitTokenEntry,
+  commitTokenEntry, defaultTokensPath, rollbackTokenEntry, rotateRefreshToken,
   generateToken,
   listTokens,
   revokeToken,
@@ -1459,8 +1459,8 @@ export * from "./maintenance/atomic-file.js";
 // Privacy-safe action-to-outcome trajectory eval (issue #2345)
 export * from "./eval-trajectory.js";
 export * from "./memorax-eval-framework.js";
-export { MemoryControllerCoordinator, chooseAction, computeEvidenceReportHash, controllerConfigHash, evaluateActiveGates, hashControllerState, verifyEvidenceReport } from "./memory-controller.js";
-export type { ActiveContextAdapter, ActiveContextMessage, ActiveContextPlan, MemoryControllerActionFamily, MemoryControllerChoice, MemoryControllerConfig, MemoryControllerDeps, MemoryControllerEvent, MemoryControllerEvidence, MemoryControllerEvidenceReport, MemoryControllerExecutors, MemoryControllerMode, MemoryControllerPairedSeedEvidence, MemoryControllerReceipt, MemoryControllerRecorder, MemoryControllerReportReader, MemoryControllerRunResult, MemoryControllerState } from "./memory-controller.js"; export * from "./recall-navigate.js"; export * from "./recall-navigation.js"; export * from "./recall-navigation-config.js";
+export * from "./active-memory-exports.js";
+export type { ActiveContextMessage } from "./active-memory-exports.js";
 
 // RustScrapling (`rscr ledger`) SHA-256 web-provenance ingestion bridge
 export * from "./rustscrapling-ledger.js";

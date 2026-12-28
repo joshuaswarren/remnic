@@ -67,6 +67,54 @@ const queuedEntry = {
   messageHashes: ["hash-queued-earlier"],
 };
 
+test("a multi-chunk replay resumes at the first unacknowledged chunk across spill and restart", async (t) => {
+  const file = tmpOutboxPath();
+  const config = { ...drainTestConfig(file), observeMaxBytes: 1024, turnRequestTimeoutMs: 5000 };
+  const outbox = new ObserveOutbox(file, { maxEntries: 1 });
+  const messages = ["one", "two", "end"].map((name) => ({ role: "user" as const, content: name.repeat(200) }));
+  await outbox.enqueue({ ...queuedEntry, messages, messageHashes: ["1", "2", "3"] });
+  await outbox.enqueue({ ...queuedEntry, destination: "elsewhere" });
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const keys: string[] = [];
+  globalThis.fetch = async (_url, init) => {
+    keys.push(JSON.parse(String(init?.body)).idempotencyKey);
+    return keys.length === 2 ? new Response("{}", { status: 503 }) : new Response("{}", { status: 202 });
+  };
+  const drain = (queue: ObserveOutbox) =>
+    drainObserveOutbox({ notify: () => {} }, new RemnicClient(config), config, queue, new Set());
+  await drain(outbox);
+  assert.equal(keys.length, 2);
+  assert.deepEqual(await outbox.pendingHashes(config.remnicDaemonUrl), new Set(["1", "2", "3"]));
+  const future = Date.now() + 60_000;
+  t.mock.method(Date, "now", () => future);
+  await drain(new ObserveOutbox(file, { maxEntries: 1 }));
+  assert.equal(keys.length, 4, "retry does not spend the next turn's budget resending the admitted prefix");
+  assert.equal(keys[2], keys[1], "the ambiguous chunk is retried with its original key");
+  assert.equal(new Set(keys).size, 3);
+  assert.equal(await outbox.size(), 1, "only the foreign entry remains");
+});
+
+test("cooldown skips the network, not durable capture of each new turn", async () => {
+  const file = tmpOutboxPath();
+  const config = drainTestConfig(file);
+  const outbox = new ObserveOutbox(file);
+  const client = new RemnicClient(config);
+  client.markUnreachable(60_000);
+  let calls = 0;
+  client.observe = async () => { calls += 1; return {}; };
+  const notifications: string[] = [];
+  const ctx = liveCtx((message) => notifications.push(message));
+  for (const content of ["first", "second", "second"]) {
+    await observeMessages(ctx, client, [{ id: content, role: "user", content }], new Set(), undefined, config, outbox);
+  }
+  assert.equal(calls, 0);
+  assert.deepEqual(notifications, []);
+  const delivered: string[] = [];
+  await new ObserveOutbox(file).drain(async (entry) => { delivered.push(entry.messages[0].content); });
+  assert.deepEqual(delivered, ["first", "second"]);
+});
+
 test("a live observe returns without waiting for a refused queued replay", async (t) => {
   const outboxPath = tmpOutboxPath();
   const config = drainTestConfig(outboxPath);

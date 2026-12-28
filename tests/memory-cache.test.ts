@@ -25,6 +25,7 @@ import {
   setCachedQmdRecall,
 } from "@remnic/core/qmd-recall-cache";
 import type { EntityFile, MemoryFile } from "@remnic/core/types";
+import { searchableTokenSet } from "@remnic/core/direct-answer";
 import { ContentHashIndex } from "../packages/remnic-core/src/storage/content-hash-index.js";
 import { offerFactHashIndex } from "../packages/remnic-core/src/storage/fact-hash-index-handover.js";
 
@@ -310,6 +311,7 @@ const layerSeeders = {
     }),
   "qmd-search": (dir: string) => setCachedQmdSearch(`qmd-search:${dir}`, [{ path: `${dir}/facts/h1.md` }]),
   "qmd-recall": (dir: string) => setCachedQmdRecall(`qmd-recall:${dir}`, { bundle: dir }, { maxEntries: 16 }),
+  "searchable-token-sets": (dir: string) => searchableTokenSet(`seed text for ${dir} alpha beta`),
 };
 
 /** String-keyed lookup over the inferred seeder map; the boundary carries the Record contract. */

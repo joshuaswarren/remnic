@@ -1,6 +1,5 @@
-import type { LcmDag, SummaryNode } from "./dag.js";
+import type { LcmDag, SummaryRange } from "./dag.js";
 import type { LcmArchive } from "./archive.js";
-import { log } from "../logger.js";
 
 export interface LcmRecallConfig {
   freshTailTurns: number;
@@ -48,30 +47,21 @@ export function assembleCompressedHistoryWithTrace(
   const maxTurn = archive.getMaxTurnIndex(sessionId);
   if (maxTurn < 0) return { text: "", selectedSummaries: [] };
 
-  const allNodes = dag.getAllNodes(sessionId);
-  if (allNodes.length === 0) return { text: "", selectedSummaries: [] };
-
   const freshTailStart = Math.max(0, maxTurn - config.freshTailTurns + 1);
-
-  // Collect nodes covering the "old" portion (before fresh tail)
-  const entries = selectBestCoverage(allNodes, 0, freshTailStart - 1).map((node) => ({
+  const nodes = dag.getSelectedHistoryNodes(sessionId, (ranges) => {
+    const old = selectBestCoverage(ranges, 0, freshTailStart - 1);
+    // Depth-zero ranges are already in start order. Include leaves that straddle the tail boundary.
+    const fresh = ranges.filter(
+      (node) => node.depth === 0 && node.msg_end >= freshTailStart && node.msg_end <= maxTurn,
+    );
+    return old.concat(fresh);
+  });
+  const entries = nodes.map((node) => ({
     node,
-    text: `**${formatRangeLabel(node, maxTurn)}** (depth ${node.depth}):\n${node.summary_text}`,
+    text: node.msg_end >= freshTailStart
+      ? `**Recent (turns ${node.msg_start}-${node.msg_end})**:\n${node.summary_text}`
+      : `**${formatRangeLabel(node, maxTurn)}** (depth ${node.depth}):\n${node.summary_text}`,
   }));
-
-  // Collect leaf nodes that overlap with the fresh tail region.
-  // The old section uses deep nodes (depth > 0), so leaf nodes included here
-  // won't duplicate old-section content. Use msg_end >= freshTailStart to
-  // include straddling leaf nodes that partially cover the fresh region.
-  const freshNodes = allNodes
-    .filter(
-      (n) => n.depth === 0 && n.msg_end >= freshTailStart && n.msg_end <= maxTurn,
-    )
-    .sort((a, b) => a.msg_start - b.msg_start);
-
-  for (const node of freshNodes) {
-    entries.push({ node, text: `**Recent (turns ${node.msg_start}-${node.msg_end})**:\n${node.summary_text}` });
-  }
 
   // Spend the budget from the newest entry back, so a tight budget drops old history and not the recent turns.
   // An entry that does not fit is skipped, so a shorter, older one can still use the space.
@@ -109,10 +99,10 @@ export function assembleCompressedHistoryWithTrace(
  * Prefers deeper (more compressed) nodes. Avoids overlapping coverage.
  */
 function selectBestCoverage(
-  allNodes: SummaryNode[],
+  allNodes: SummaryRange[],
   fromTurn: number,
   toTurn: number,
-): SummaryNode[] {
+): SummaryRange[] {
   // Filter to nodes fully contained in the requested range. Straddling nodes
   // would duplicate protected fresh-tail turns while still emitting their full
   // summary text and range label.
@@ -129,7 +119,7 @@ function selectBestCoverage(
   });
 
   // Greedily select non-overlapping nodes, preferring deeper coverage.
-  const selected: SummaryNode[] = [];
+  const selected: SummaryRange[] = [];
   let coveredUpTo = fromTurn - 1;
 
   for (const node of candidates) {
@@ -140,12 +130,10 @@ function selectBestCoverage(
     }
   }
 
-  // Re-sort selected by msg_start for chronological output
-  selected.sort((a, b) => a.msg_start - b.msg_start);
   return selected;
 }
 
-function formatRangeLabel(node: SummaryNode, maxTurn: number): string {
+function formatRangeLabel(node: SummaryRange, maxTurn: number): string {
   const startPct = Math.round((node.msg_start / Math.max(1, maxTurn)) * 100);
   const endPct = Math.round((node.msg_end / Math.max(1, maxTurn)) * 100);
 

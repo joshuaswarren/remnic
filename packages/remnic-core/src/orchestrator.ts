@@ -453,6 +453,7 @@ import {
   buildExtensionsBlockForConsolidation,
   materializeAfterSemanticConsolidation,
   type SemanticConsolidationLlmOperator,
+  type DreamTransition,
   type SemanticConsolidationResult,
 } from "./semantic-consolidation.js";
 import {
@@ -2229,6 +2230,8 @@ export class Orchestrator {
   }
 
   async runSemanticConsolidationNow(options?: {
+    /** Explicit REM proposals instead of automatic LLM clustering. */
+    transitions?: readonly DreamTransition[];
     dryRun?: boolean;
     thresholdOverride?: number;
     storage?: StorageManager;
@@ -2252,6 +2255,7 @@ export class Orchestrator {
   // call sites (runConsolidation, runSemanticConsolidationNow,
   // runSemanticConsolidationFanout) stable.
   private async runSemanticConsolidation(options?: {
+    transitions?: readonly DreamTransition[];
     dryRun?: boolean;
     thresholdOverride?: number;
     force?: boolean;
