@@ -211,12 +211,15 @@ function normalizeEnglishWord(word: string): string {
   // Only plain words: anything with a digit is an identifier, and short or
   // roman-numeral words ("www", "viii") must not lose letters.
   if (!/^\p{Script=Latin}+$/u.test(word)) return word;
-  const capped = word.length >= 4 && !ROMAN_NUMERAL.test(word) ? word.replace(/(\p{L})\1{2,}/gu, "$1$1") : word;
-  return BRITISH_TO_AMERICAN.get(capped) ?? capped;
+  // Avoid a global replacement per ordinary word when no letter repeats three times.
+  if (word.length >= 4 && /(\p{L})\1\1/u.test(word) && !ROMAN_NUMERAL.test(word)) {
+    word = word.replace(/(\p{L})\1{2,}/gu, "$1$1");
+  }
+  return BRITISH_TO_AMERICAN.get(word) ?? word;
 }
 
-/** N1 + N2 normalization of free prose. Apply to queries and documents alike. */
-export function normalizeRecallSurface(value: string): string {
+function normalizeTypography(value: string): string {
+  if (!/\P{ASCII}/u.test(value)) return value;
   return value
     .normalize("NFKC")
     .replace(/[\u2018\u2019\u201a\u201b\u2032]/g, "'")
@@ -225,8 +228,12 @@ export function normalizeRecallSurface(value: string): string {
     // Accents are stripped from Latin letters only; marks in other scripts carry meaning.
     .normalize("NFD")
     .replace(/(\p{Script=Latin})\p{M}+/gu, "$1")
-    .normalize("NFC")
-    .toLowerCase()
+    .normalize("NFC");
+}
+
+function expandContractions(value: string): string {
+  if (!value.includes("'")) return value;
+  return value
     .replace(/\bwon't\b/g, "will not")
     .replace(/\bcan't\b/g, "can not")
     .replace(/\bshan't\b/g, "shall not")
@@ -238,7 +245,12 @@ export function normalizeRecallSurface(value: string): string {
     .replace(/(?<=\p{L})'ll\b/gu, " will")
     .replace(/(?<=\p{L})'d\b/gu, " would")
     .replace(/\bi'm\b/g, "i am")
-    .replace(/(?<=\p{L})'s\b/gu, "")
+    .replace(/(?<=\p{L})'s\b/gu, "");
+}
+
+/** N1 + N2 normalization of free prose. Apply to queries and documents alike. */
+export function normalizeRecallSurface(value: string): string {
+  return expandContractions(normalizeTypography(value).toLowerCase())
     .replace(/(?<=\p{L})-(?=\p{L})/gu, " ")
     .replace(/[\p{L}\p{N}\p{M}]+/gu, normalizeEnglishWord);
 }
