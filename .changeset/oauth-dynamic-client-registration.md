@@ -3,6 +3,6 @@
 "@remnic/server": minor
 ---
 
-RFC 7591 dynamic client registration (`POST /register`) for app connectors: public `authorization_code` clients with PKCE and no client secret, plus confidential registrations accepted verbatim; persisted atomically to `~/.remnic/oauth-clients.json` (mode 0600), 50-client cap, https-only redirect URIs.
+App connectors can register at `POST /register` (RFC 7591) without pasting credentials. Public and confidential clients use PKCE and operator approval, with optional refresh-token rotation. Configure each exact HTTPS callback in `server.oauth.redirectUris`. The server stores up to 50 registrations beside the token store in `oauth-clients.json` (mode 0600).
 
 Stability: beta
