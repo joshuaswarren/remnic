@@ -9,6 +9,7 @@ import {
   RemnicRequestAbortedError,
   chunkObservePayload,
   isTransientNetworkError,
+  type ObserveCheckpoint,
   type ObserveMessage,
 } from "./client.js";
 import type { RemnicPiConfig } from "./config.js";
@@ -766,6 +767,31 @@ test("chunked observe assigns distinct keys per chunk, stable under the same rep
   for (const chunk of chunks) {
     const bytes = Buffer.byteLength(JSON.stringify(chunk), "utf8");
     assert.ok(bytes <= 2048, `chunk with key stays within the byte budget (${bytes})`);
+  }
+});
+
+test("changed or corrupt observe checkpoints cannot skip unacknowledged messages", async (t) => {
+  const client = new RemnicClient(baseConfig());
+  const messages: ObserveMessage[] = Array.from({ length: 3 }, () => ({ role: "user", content: "x".repeat(600) }));
+  const options = { replayNonce: "stable", maxBytes: 1024 };
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    requests += 1;
+    return new Response("{}", { status: 202 });
+  });
+  const checkpoints: ObserveCheckpoint[] = [];
+  await client.observe("s", "/tmp", messages, { ...options, onCheckpoint: (value) => checkpoints.push(value) });
+  assert.equal(checkpoints.length, 2);
+  const checkpoint = checkpoints[0];
+  for (const override of [
+    { checkpoint: { ...checkpoint, completed: 2 } },
+    { checkpoint: { ...checkpoint, completed: 3 } },
+    { checkpoint, principal: "different" },
+    { checkpoint, replayNonce: "changed" },
+  ]) {
+    requests = 0;
+    await client.observe("s", "/tmp", messages, { ...options, ...override });
+    assert.equal(requests, 3);
   }
 });
 
