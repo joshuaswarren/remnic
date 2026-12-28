@@ -353,8 +353,8 @@ test("embedded service drains short sessions at the cap and only its owner stops
         memoryDir, bufferMaxSessions: 3, triggerMode: "every_n", bufferMaxTurns: 10,
         extractionMinChars: 0, extractionMinUserTurns: 1,
       });
-      // The registry fixture implements just the SDK surface used by register().
-      const host = api as unknown as Parameters<typeof plugin.register>[0];
+      // SAFETY: buildApi supplies the registration callbacks exercised by this SDK version.
+      const host = api as Parameters<typeof plugin.register>[0];
       plugin.register(host);
     }
     await owner._registeredStart?.();
@@ -366,7 +366,8 @@ test("embedded service drains short sessions at the cap and only its owner stops
     await secondary._registeredStop?.();
     assert.equal(stops.mock.callCount(), 0);
 
-    const orch: unknown = Reflect.get(globalThis, ORCH_KEY);
+    const registry: typeof globalThis & { [ORCH_KEY]?: unknown } = globalThis;
+    const orch = registry[ORCH_KEY];
     assert.ok(orch instanceof Orchestrator);
     const calls = stubExtraction(orch, () => singleFactResult("The test project uses blue widgets."));
     // The default sentinel occupies one slot. Neither short exchange triggers extraction.
