@@ -300,6 +300,19 @@ test("normalizeTokens lowercases and strips punctuation", () => {
   assert.deepEqual([...normalizeTokens("   ")], []);
 });
 
+test("normalizeTokens preserves ordered Unicode runs and symbol-only fallback", () => {
+  assert.deepEqual(
+    [...normalizeTokens("Café—CAFÉ, Ελληνικά / ٣٤_ß\u0301word!")],
+    ["café", "ελληνικά", "٣٤", "ß", "word"],
+  );
+  // Only the mixed run is expanded; nearby words stay whole.
+  assert.deepEqual(
+    [...normalizeTokens("Hello ab東京12 HELLO 𠀀𠀀 world")],
+    ["hello", "a", "b", "東", "京", "1", "2", "𠀀", "world"],
+  );
+  assert.deepEqual([...normalizeTokens(" \t★…★\n𝄞 ")], ["★", "…", "𝄞"]);
+});
+
 test("applyMmrToCandidates end-to-end: duplicate sentences reduced vs disabled", () => {
   // Small seeded fixture: 4 near-duplicate "fact" sentences + 3 diverse.
   const fixture: MmrCandidate[] = [
