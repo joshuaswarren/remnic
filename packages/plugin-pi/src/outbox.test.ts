@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -557,6 +558,35 @@ test("replaying an entry older than the server idempotency window warns that a d
     notify: (message) => quiet.push(message),
   });
   assert.deepEqual(quiet, [], "no warning inside the window");
+});
+
+test("stale notice lock contention stays quiet but lock I/O errors warn without blocking delivery", async (t) => {
+  const file = tmpOutboxPath("notice-lock");
+  const lock = `${file}.stale-notice.lock`;
+  const warnings: string[] = [];
+  const replay = async () => {
+    fs.writeFileSync(file, entryLine("old"));
+    const result = await new ObserveOutbox(file).drain(async () => {}, {
+      now: () => Date.parse("2026-01-01T03:00:00Z"), notify: (message) => warnings.push(message),
+    });
+    assert.equal(result.delivered, 1);
+  };
+  await withHeldFileLock(lock, { staleMs: 60_000 }, async (acquired) => {
+    assert.ok(acquired);
+    await replay();
+  });
+  assert.deepEqual(warnings, []);
+
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, "open", async (...args: Parameters<typeof open>) => {
+    if (args[0] === lock) throw Object.assign(new Error("I/O error"), { code: "EIO" });
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  await replay();
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /1 stale capture .*duplicate/);
 });
 
 test("stale warnings summarize only attempted captures across spill and hot, even on failure", async () => {

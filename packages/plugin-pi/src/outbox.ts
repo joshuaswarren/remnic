@@ -141,8 +141,8 @@ const STALE_NOTICE_INTERVAL_MS = 30 * 60_000;
 // The empty marker's mtime is wall time, independent of the replay clock.
 async function claimStaleNotice(filePath: string): Promise<boolean> {
   const marker = `${filePath}.stale-notice`;
-  return withHeldFileLock(`${marker}.lock`, { staleMs: LOCK_STALE_MS, maxWaitMs: 1 }, async (acquired) => {
-    if (!acquired) return false;
+  return withHeldFileLock(`${marker}.lock`, { staleMs: LOCK_STALE_MS, maxWaitMs: 1 }, async (acquired, { failure }) => {
+    if (!acquired) return failure === "error";
     const existing = await lstat(marker).catch((err: NodeJS.ErrnoException) => {
       if (err.code === "ENOENT") return undefined;
       throw err;
