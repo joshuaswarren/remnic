@@ -187,6 +187,27 @@ function referenceDedup<T extends ClaimDedupCandidate>(
   return { results, collapsedCount, groupSizes };
 }
 
+test("posting order cannot change the first match or carry overlap into the next claim", () => {
+  const candidates = [
+    { id: "first", snippet: "alpha bravo charlie delta", score: 2 },
+    { id: "second", snippet: "echo foxtrot golf hotel", score: 2 },
+    { id: "both", snippet: "echo foxtrot golf alpha bravo charlie", score: 1 },
+    { id: "again", snippet: "alpha bravo charlie echo foxtrot golf", score: 1 },
+    { id: "neither", snippet: "echo alpha india juliet", score: 1 },
+    { id: "second-copy", snippet: "echo foxtrot golf hotel", score: 3 },
+  ];
+  const result = deduplicateRecallCandidatesByClaim(candidates, { similarityThreshold: 0.69 });
+  assert.deepEqual([...result.groupSizes], [["first", 3], ["second-copy", 2], ["neither", 1]]);
+  assert.equal(result.collapsedCount, 3);
+});
+
+test("an exact key can match even when all its words are stop words", () => {
+  const snippet = "the and for with from";
+  const candidates = [{ id: "a", snippet, score: 1 }, { id: "b", snippet, score: 2 }];
+  const result = deduplicateRecallCandidatesByClaim(candidates);
+  assert.deepEqual([...result.groupSizes], [["b", 2]]);
+});
+
 test("the indexed pass returns the same groups the full pair scan returned", () => {
   for (let seed = 1; seed <= 200; seed += 1) {
     const candidates = pool(seed, 90);
