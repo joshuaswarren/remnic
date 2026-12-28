@@ -545,7 +545,7 @@ test("replaying an entry older than the server idempotency window warns that a d
     notify: (message, level) => notifications.push({ message, level }),
   });
   assert.equal(notifications.length, 1, "one warning for the one stale replay");
-  assert.match(notifications[0].message, /bounded window of recent observe idempotency keys/);
+  assert.match(notifications[0].message, /1 stale capture .*oldest 121 min/);
   assert.match(notifications[0].message, /duplicate/);
   assert.equal(notifications[0].level, "warning");
 
@@ -557,6 +557,59 @@ test("replaying an entry older than the server idempotency window warns that a d
     notify: (message) => quiet.push(message),
   });
   assert.deepEqual(quiet, [], "no warning inside the window");
+});
+
+test("stale warnings summarize only attempted captures across spill and hot, even on failure", async () => {
+  const file = tmpOutboxPath("stale-summary");
+  const outbox = new ObserveOutbox(file, { maxEntries: 1 });
+  const now = Date.now() + 1320 * 60_000;
+  await outbox.enqueue({ ...entryInput("foreign"), destination: "elsewhere" });
+  await outbox.enqueue(entryInput("first"));
+  await outbox.enqueue(entryInput("second"));
+  await outbox.enqueue(entryInput("failed"));
+  const warnings: string[] = [];
+  const result = await outbox.drain(async (entry) => {
+    if (entry.messages[0].content === "failed") throw new Error("timeout");
+  }, { destination: "here", now: () => now, notify: (message) => warnings.push(message) });
+  assert.deepEqual(result, { delivered: 2, dropped: 0, pending: 2, foreign: 1 });
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /3 stale captures .*oldest 1320 min.*duplicate/);
+
+  const otherPane = new ObserveOutbox(file);
+  const retried = await otherPane.drain(async () => {}, {
+    destination: "here", now: () => now + 60_000, notify: (message) => warnings.push(message),
+  });
+  assert.equal(retried.delivered, 1, "notification pacing must not delay replay");
+  assert.equal(warnings.length, 1, "another pane does not immediately repeat the stale warning");
+
+  const expired = new Date(Date.now() - 31 * 60_000);
+  fs.utimesSync(`${file}.stale-notice`, expired, expired);
+  await otherPane.enqueue(entryInput("later"));
+  await otherPane.drain(async () => {}, {
+    destination: "here", now: () => now + 62 * 60_000, notify: (message) => warnings.push(message),
+  });
+  assert.equal(warnings.length, 2, "a later backlog can warn again");
+});
+
+test("due retries cannot monopolize a bounded drain across restarts or bypass their own session head", async () => {
+  const file = tmpOutboxPath("fair-retry");
+  const outbox = new ObserveOutbox(file, { maxEntries: 1 });
+  await outbox.enqueue(entryInput("refused"));
+  await outbox.enqueue(entryInput("same session"));
+  await outbox.enqueue({ ...entryInput("healthy"), sessionKey: "other" });
+  const now = Date.now();
+  const sends: string[] = [];
+  const send = async (entry: ObserveOutboxEntry) => {
+    sends.push(entry.messages[0].content);
+    if (entry.messages[0].content === "refused") throw new RemnicHttpError(503, "busy");
+  };
+  await outbox.drain(send, { now: () => now, maxAttempts: 1 });
+  const restarted = new ObserveOutbox(file, { maxEntries: 1 });
+  await restarted.drain(send, { now: () => now + 60_000, maxAttempts: 1, maxSends: 1 });
+  assert.deepEqual(sends, ["refused", "healthy"]);
+  assert.equal(await restarted.size(), 2);
+  await restarted.drain(async (entry) => { sends.push(entry.messages[0].content); }, { now: () => now + 61_000 });
+  assert.deepEqual(sends.slice(2), ["refused", "same session"]);
 });
 
 function threeEntries(outbox: ObserveOutbox) {

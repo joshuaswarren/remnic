@@ -207,10 +207,12 @@ export async function drainObserveOutbox(
   // Why the drain stopped, from the last send. Auth and permanent failures
   // already tell the user why the queue is waiting.
   let stopReason: ObserveFailureClass | undefined;
-  const result = await outbox.drain(async (entry) => {
+  const result = await outbox.drain(async (entry, onCheckpoint) => {
     const observeOptions: ObserveOptions = {
       timeoutMs: config.turnRequestTimeoutMs,
       replayNonce: entry.replayNonce ?? entry.id,
+      checkpoint: entry.checkpoint,
+      onCheckpoint,
     };
     // The entry keeps its original writer's principal; this drainer's own
     // config.principal is only the fallback for pre-field entries.

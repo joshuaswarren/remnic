@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 
-import { isDaemonUnreachableError, type RemnicClient, type ObserveMessage, type ObserveOptions } from "./client.js";
+import { isDaemonUnreachableError, type RemnicClient, type ObserveCheckpoint, type ObserveMessage, type ObserveOptions } from "./client.js";
 import type { RemnicPiConfig } from "./config.js";
 import { boundedReplayMessagesYielding, observedMessageDedupeKey, toObserveMessage } from "./messages.js";
-import { classifyObserveFailure, type ObserveOutbox } from "./outbox.js";
+import type { ObserveOutbox } from "./outbox.js";
 import type { RawObservation } from "./observe-flow.js";
 import type { RecallTimeoutBreaker } from "./recall-timeout-breaker.js";
 import type { PiSessionState } from "./session-state.js";
@@ -68,13 +68,6 @@ export async function observeMessagesForSession(
   // live body, the persisted outbox entry and its later replay must stay
   // identical or a lost-response replay ingests twice.
   const sendMessages = await boundedReplayMessagesYielding(messages, (message, level) => session.notify(message, level));
-  // Circuit breaker: when config is wired (the live Pi handlers always pass
-  // it), skip observe fast while the daemon is known-down so a dead host
-  // doesn't burn the full per-turn budget on every turn (#1626). Shutdown is
-  // the exception — it is the last chance to observe the branch before the
-  // session tears down, so force the attempt even mid-cooldown; a failure
-  // still trips the breaker normally (codex review).
-  if (config && !forceAttempt && !client.isReachable()) return;
   // Live turn hooks are bounded by the per-turn budget to protect the host's
   // ~30s handler window (#1626). Shutdown is teardown with no such constraint,
   // so the forced replay uses the general request budget — otherwise a large
@@ -83,7 +76,33 @@ export async function observeMessagesForSession(
   // One replay identity per logical observe: the live attempt, any retry of it and a
   // later outbox replay all send the same key, so the daemon can dedupe a lost response.
   const replayNonce = randomUUID();
-  const observeOptions: ObserveOptions = { replayNonce };
+  let checkpoint: ObserveCheckpoint | undefined;
+  const queue = async (reason: string): Promise<boolean> => {
+    if (!outbox || !config) return false;
+    try {
+      await outbox.enqueue(
+        {
+          sessionKey: session.sessionKey, cwd: session.cwd, messages: sendMessages, messageHashes,
+          replayNonce, checkpoint, principal: config.principal, destination: config.remnicDaemonUrl,
+        },
+        (message, level) => session.notify(message, level),
+      );
+      return true;
+    } catch (enqueueErr) {
+      session.notify(
+        `Remnic observe failed and could not be queued: ${enqueueErr instanceof Error ? enqueueErr.message : String(enqueueErr)} (original error: ${reason})`,
+        "error",
+      );
+      return false;
+    }
+  };
+  // Cooldown suppresses network attempts, not capture. Don't depend on a
+  // potentially enormous shutdown replay (or even an orderly shutdown).
+  if (config && !forceAttempt && !client.isReachable()) {
+    await queue("daemon cooldown");
+    return;
+  }
+  const observeOptions: ObserveOptions = { replayNonce, onCheckpoint: (accepted) => { checkpoint = accepted; } };
   if (config) observeOptions.timeoutMs = forceAttempt ? config.requestTimeoutMs : config.turnRequestTimeoutMs;
   try {
     await client.observe(session.sessionKey, session.cwd, sendMessages, observeOptions);
@@ -108,28 +127,14 @@ export async function observeMessagesForSession(
     }
   } catch (err) {
     if (config && err instanceof Error && isDaemonUnreachableError(err)) client.markUnreachable(config.daemonCooldownMs);
-    const failureClass = outbox && config && err instanceof Error ? classifyObserveFailure(err) : "permanent";
-    if (failureClass === "permanent" && (!outbox || !config)) {
+    if (!outbox || !config) {
       session.notify(`Remnic observe failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
       return;
     }
-    // Rejected captures and ambiguous failures stay durable until the cause is
-    // fixed or the daemon accepts the replay.
-    try {
-      await outbox?.enqueue(
-        { sessionKey: session.sessionKey, cwd: session.cwd, messages: sendMessages, messageHashes, replayNonce, principal: config?.principal, destination: config?.remnicDaemonUrl },
-        (message, level) => session.notify(message, level),
-      );
-    } catch (enqueueErr) {
-      // A lock timeout or write failure must not lose the turn silently.
-      session.notify(
-        `Remnic observe failed and could not be queued: ${enqueueErr instanceof Error ? enqueueErr.message : String(enqueueErr)} (original error: ${err instanceof Error ? err.message : String(err)})`,
-        "error",
-      );
-      return;
-    }
+    const reason = err instanceof Error ? err.message : String(err);
+    if (!await queue(reason)) return;
     session.notify(
-      `Remnic observe deferred: ${messages.length} message(s) queued durably for retry — ${err instanceof Error ? err.message : String(err)}`,
+      `Remnic observe deferred: ${messages.length} message(s) queued durably for retry — ${reason}`,
       "warning",
     );
   }
