@@ -4,8 +4,8 @@ import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { log } from "./logger.js";
 import { writeJsonFileAtomic } from "./json-store.js";
 import { mapInBatches } from "./map-in-batches.js";
-import { isRecord } from "./store-contract.js";
-import { compileGlobs, isSubtreeExcludePattern, listMarkdownFiles, matchesCompiledGlobs, readWorkspaceFileRevision, resolveFileCandidates } from "./native-knowledge-file-walk.js";
+import { isRecord, optionalString } from "./store-contract.js";
+import { compileGlobs, listMarkdownFiles, matchesCompiledGlobs, readWorkspaceFileRevision, resolveFileCandidates } from "./native-knowledge-file-walk.js";
 import type {
   NativeKnowledgeConfig,
   NativeKnowledgeObsidianVaultConfig,
@@ -152,10 +152,6 @@ const PERSISTED_NATIVE_KNOWLEDGE_STATE_FILES = new Set([
 
 function normalizeText(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-}
-
-function tokenize(value: string): string[] {
-  return normalizeText(value).split(/\s+/).filter((token) => token.length >= 2);
 }
 
 function uniqueSorted(values: string[]): string[] {
@@ -1289,11 +1285,8 @@ async function refreshOpenClawWorkspaceArtifacts(
   configKey: string,
   previousState: OpenClawWorkspaceSyncState | null,
 ): Promise<OpenClawWorkspaceSyncResult> {
-  // Only subtree patterns may prune during the walk. File-scoped patterns
-  // still filter candidates below without hiding their descendants.
   const allExcludes = compileGlobs(adapter.excludeGlobs);
-  const walkPrunes = adapter.excludeGlobs.filter(isSubtreeExcludePattern);
-  const listedFiles = await listMarkdownFiles(options.workspaceDir, compileGlobs(walkPrunes));
+  const listedFiles = await listMarkdownFiles(options.workspaceDir, adapter);
   if (listedFiles === null) return workspaceSnapshotResult(statePath);
 
   const previousFiles = previousState?.files ?? {};
@@ -1689,35 +1682,53 @@ export function searchNativeKnowledge(options: {
   maxResults: number;
 }): NativeKnowledgeSearchResult[] {
   const normalizedQuery = normalizeText(options.query);
-  const queryTokens = new Set(tokenize(options.query));
+  // `normalizeText` output is space-separated with no whitespace runs, so
+  // splitting on " " yields the same tokens as the previous `split(/\s+/)`.
+  const queryTokens = new Set(normalizedQuery.split(" ").filter((token) => token.length >= 2));
   if (!normalizedQuery || queryTokens.size === 0 || options.maxResults <= 0) return [];
+  // Space-delimited needles: a query token is present in a chunk when the
+  // padded chunk text contains " <token> ", which is the same test the
+  // previous per-chunk token set answered — without splitting and hashing
+  // every token of every chunk.
+  const queryNeedles = Array.from(queryTokens, (token) => ` ${token} `);
   const temporalQuery = /\b(today|yesterday|recent|latest|current|next|handoff|summary)\b/i.test(options.query);
   const now = Date.now();
 
   return options.chunks
     .map((chunk) => {
-      const metadataText = [
-        chunk.title,
-        chunk.content,
-        chunk.sourcePath,
-        chunk.notePath,
-        chunk.derivedDate,
-        chunk.sessionKey,
-        chunk.workflowKey,
-        chunk.author,
-        chunk.agent,
-        ...(chunk.tags ?? []),
-        ...(chunk.aliases ?? []),
-        ...(chunk.wikilinks ?? []),
-        ...(chunk.backlinks ?? []),
-      ]
-        .filter((value): value is string => typeof value === "string" && value.length > 0)
-        .join("\n");
-      const normalizedContent = normalizeText(metadataText);
-      const contentTokens = new Set(tokenize(normalizedContent));
+      // One normalization pass per field. The previous code joined the raw
+      // fields, normalized the joined text, normalized it a second time inside
+      // `tokenize`, then normalized seven metadata fields a third time for the
+      // boost. `normalizeText` is idempotent and its output is space-separated
+      // with no whitespace runs, so the joined normalized fields reproduce the
+      // previous normalized text exactly.
+      const normalizedFields: string[] = [];
+      const normalizeField = (value: string | undefined): string => {
+        const decoded = optionalString(value);
+        if (decoded === undefined) return "";
+        const normalized = normalizeText(decoded);
+        if (normalized.length > 0) normalizedFields.push(normalized);
+        return normalized;
+      };
+      normalizeField(chunk.title);
+      normalizeField(chunk.content);
+      normalizeField(chunk.sourcePath);
+      normalizeField(chunk.notePath);
+      const normalizedDerivedDate = normalizeField(chunk.derivedDate);
+      const normalizedSessionKey = normalizeField(chunk.sessionKey);
+      const normalizedWorkflowKey = normalizeField(chunk.workflowKey);
+      const normalizedAuthor = normalizeField(chunk.author);
+      const normalizedAgent = normalizeField(chunk.agent);
+      const normalizedTags = (chunk.tags ?? []).map(normalizeField);
+      const normalizedAliases = (chunk.aliases ?? []).map(normalizeField);
+      for (const wikilink of chunk.wikilinks ?? []) normalizeField(wikilink);
+      for (const backlink of chunk.backlinks ?? []) normalizeField(backlink);
+
+      const normalizedContent = normalizedFields.join(" ");
+      const paddedContent = ` ${normalizedContent} `;
       let overlap = 0;
-      for (const token of queryTokens) {
-        if (contentTokens.has(token)) overlap += 1;
+      for (const needle of queryNeedles) {
+        if (paddedContent.includes(needle)) overlap += 1;
       }
       if (overlap === 0 && !normalizedContent.includes(normalizedQuery)) return null;
       const kindBoost =
@@ -1736,13 +1747,13 @@ export function searchNativeKnowledge(options: {
                     : 0.05;
       const phraseBoost = normalizedContent.includes(normalizedQuery) ? 0.35 : 0;
       const metadataBoost =
-        (chunk.aliases?.some((alias) => normalizeText(alias).includes(normalizedQuery)) ? 0.12 : 0) +
-        (chunk.tags?.some((tag) => normalizeText(tag).includes(normalizedQuery)) ? 0.08 : 0) +
-        (chunk.derivedDate && normalizeText(chunk.derivedDate).includes(normalizedQuery) ? 0.08 : 0) +
-        (chunk.sessionKey && normalizeText(chunk.sessionKey).includes(normalizedQuery) ? 0.1 : 0) +
-        (chunk.workflowKey && normalizeText(chunk.workflowKey).includes(normalizedQuery) ? 0.08 : 0) +
-        (chunk.agent && normalizeText(chunk.agent).includes(normalizedQuery) ? 0.06 : 0) +
-        (chunk.author && normalizeText(chunk.author).includes(normalizedQuery) ? 0.05 : 0);
+        (normalizedAliases.some((alias) => alias.includes(normalizedQuery)) ? 0.12 : 0) +
+        (normalizedTags.some((tag) => tag.includes(normalizedQuery)) ? 0.08 : 0) +
+        (normalizedDerivedDate && normalizedDerivedDate.includes(normalizedQuery) ? 0.08 : 0) +
+        (normalizedSessionKey && normalizedSessionKey.includes(normalizedQuery) ? 0.1 : 0) +
+        (normalizedWorkflowKey && normalizedWorkflowKey.includes(normalizedQuery) ? 0.08 : 0) +
+        (normalizedAgent && normalizedAgent.includes(normalizedQuery) ? 0.06 : 0) +
+        (normalizedAuthor && normalizedAuthor.includes(normalizedQuery) ? 0.05 : 0);
       let temporalBoost = 0;
       if (chunk.derivedDate) {
         const parsed = Date.parse(`${chunk.derivedDate}T00:00:00Z`);

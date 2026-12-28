@@ -1,4 +1,4 @@
-import type { Dir, Dirent, Stats } from "node:fs";
+import type { Dirent, Stats } from "node:fs";
 import type { MemoryFile } from "../types.js";
 import type { StorageManager } from "../index.js";
 import { lstat, opendir, realpath } from "node:fs/promises";
@@ -15,6 +15,7 @@ interface ArchivePathIndexUnavailable {
   unavailable: "oversized";
 }
 type ArchivePathIndexResult = ArchivePathIndex | ArchivePathIndexUnavailable;
+type ArchiveDirectory = AsyncIterable<Pick<Dirent, "name" | "isSymbolicLink" | "isDirectory" | "isFile">>;
 
 function isArchivePathIndexUnavailable(index: ArchivePathIndexResult): index is ArchivePathIndexUnavailable {
   return "unavailable" in index;
@@ -24,6 +25,7 @@ const MAX_ARCHIVE_PATH_INDEXES = 32;
 const MAX_ARCHIVE_PATH_INDEX_BUILDS = 32;
 const MAX_ARCHIVE_PATH_INDEX_GENERATION_RETRIES = 1;
 const MAX_ARCHIVE_INDEX_ENTRIES = 100_000;
+const ARCHIVE_REALPATH_BATCH_SIZE = 32;
 
 function isArchiveScanAbsenceError(error: unknown): boolean {
   return isErrnoCode(error, "ENOENT") || isErrnoCode(error, "ENOTDIR");
@@ -34,7 +36,7 @@ export class GraphPathStateLoader {
   private archivePathIndexBuilds = new Map<string, Promise<ArchivePathIndexResult | null>>();
   private archiveLstat: (filePath: string) => Promise<Stats> = lstat;
   private archiveRealpath: (filePath: string) => Promise<string> = realpath;
-  private openArchiveDirectory: (directoryPath: string) => Promise<Dir> = opendir;
+  private openArchiveDirectory: (directoryPath: string) => Promise<ArchiveDirectory> = opendir;
   async readNode(
     storage: StorageManager,
     nodeId: string,
@@ -223,7 +225,30 @@ export class GraphPathStateLoader {
       return { version, pathsByBasename };
     }
     const pending = [canonicalArchiveRoot];
-    let indexedPathCount = 0;
+    const batch: string[] = [];
+    const indexBatch = async (): Promise<void> => {
+      const canonicalPaths = await Promise.all(batch.map(async (entryPath) => {
+        try {
+          return await this.archiveRealpath(entryPath);
+        } catch (error) {
+          if (isArchiveScanAbsenceError(error)) return null;
+          throw error;
+        }
+      }));
+      for (const [index, entryPath] of batch.entries()) {
+        const canonical = canonicalPaths[index];
+        if (!canonical) continue;
+        const relative = path.relative(storageRoot, canonical);
+        if (relative.length > 0 && (relative.startsWith("..") || path.isAbsolute(relative))) {
+          continue;
+        }
+        const basename = path.basename(entryPath);
+        const paths = pathsByBasename.get(basename);
+        if (paths) paths.push(canonical);
+        else pathsByBasename.set(basename, [canonical]);
+      }
+      batch.length = 0;
+    };
     let visitedEntryCount = 1;
     while (pending.length > 0) {
       const current = pending.pop();
@@ -256,7 +281,7 @@ export class GraphPathStateLoader {
       ) {
         continue;
       }
-      let directory: Dir;
+      let directory: ArchiveDirectory;
       try {
         directory = await this.openArchiveDirectory(canonicalCurrent);
       } catch (error) {
@@ -276,28 +301,12 @@ export class GraphPathStateLoader {
             continue;
           }
           if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
-          if (indexedPathCount >= MAX_ARCHIVE_INDEX_ENTRIES) {
-            return { version, unavailable: "oversized" };
+          batch.push(entryPath);
+          if (batch.length === ARCHIVE_REALPATH_BATCH_SIZE) {
+            await indexBatch();
           }
-          let canonical: string;
-          try {
-            canonical = await this.archiveRealpath(entryPath);
-          } catch (error) {
-            if (isArchiveScanAbsenceError(error)) continue;
-            return null;
-          }
-          const relative = path.relative(storageRoot, canonical);
-          if (
-            relative.length > 0 &&
-            (relative.startsWith("..") || path.isAbsolute(relative))
-          ) {
-            continue;
-          }
-          const paths = pathsByBasename.get(entry.name);
-          if (paths) paths.push(canonical);
-          else pathsByBasename.set(entry.name, [canonical]);
-          indexedPathCount += 1;
         }
+        if (batch.length > 0) await indexBatch();
       } catch {
         return null;
       }

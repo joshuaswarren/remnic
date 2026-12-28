@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
 
 import { ExtractionQueueCoordinator } from "./extraction-queue-coordinator.js";
 
@@ -38,6 +39,86 @@ test("enqueue refuses non-front tasks past maxQueueDepth; front always admits", 
   releaseFirst();
   assert.equal(await queue.waitForIdle(), true);
   assert.equal(refusedRan, false);
+});
+
+test("a full foreground queue leaves one bounded admission for claim-backed recovery", async () => {
+  const queue = new ExtractionQueueCoordinator(2, 2);
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  const secondStarted = Promise.withResolvers<void>();
+  const started: string[] = [];
+  const track = (name: string) => async () => {
+    started.push(name);
+  };
+
+  assert.equal(queue.enqueue(() => first.promise), true);
+  assert.equal(queue.enqueue(() => {
+    secondStarted.resolve();
+    return second.promise;
+  }), true);
+  await secondStarted.promise;
+  assert.equal(queue.enqueue(track("foreground-1")), true);
+  assert.equal(queue.enqueue(track("foreground-2")), true);
+  assert.equal(queue.enqueue(track("refused-foreground")), false);
+
+  assert.equal(queue.enqueue(track("claim"), { backlog: true }), true);
+  assert.equal(queue.length, 3);
+  assert.equal(queue.enqueue(track("refused-claim"), { backlog: true }), false);
+  assert.equal(queue.enqueue(track("also-refused")), false);
+
+  first.resolve();
+  try {
+    // With the second foreground worker still busy, a released slot goes to
+    // the admitted claim before the two live entries already waiting.
+    await tick();
+    assert.equal(started[0], "claim");
+  } finally {
+    second.resolve();
+  }
+  assert.equal(await queue.waitForIdle(), true);
+  assert.deepEqual(started, ["claim", "foreground-1", "foreground-2"]);
+});
+
+test("front overflow does not consume the claim slot or lose front precedence", async () => {
+  const queue = new ExtractionQueueCoordinator(1, 1);
+  const running = Promise.withResolvers<void>();
+  const started: string[] = [];
+  const track = (name: string) => async () => {
+    started.push(name);
+  };
+
+  assert.equal(queue.enqueue(() => running.promise), true);
+  assert.equal(queue.enqueue(track("foreground")), true);
+  assert.equal(queue.enqueue(track("front"), { front: true }), true);
+  assert.equal(queue.enqueue(track("claim"), { backlog: true }), true);
+  assert.equal(queue.enqueue(track("refused-claim"), { backlog: true }), false);
+  assert.equal(queue.length, 3);
+
+  running.resolve();
+  assert.equal(await queue.waitForIdle(), true);
+  assert.deepEqual(started, ["front", "claim", "foreground"]);
+});
+
+test("a single worker alternates live extraction and queued claims without dropping accepted work", async () => {
+  const queue = new ExtractionQueueCoordinator(1, 1);
+  const live = Promise.withResolvers<void>();
+  const started: string[] = [];
+
+  assert.equal(queue.enqueue(() => live.promise), true);
+  assert.equal(queue.enqueue(async () => {
+    started.push("foreground");
+  }), true);
+  assert.equal(queue.enqueue(async () => {
+    started.push("claim-1");
+    // Model the scheduler refilling the claim admission while live work waits.
+    assert.equal(queue.enqueue(async () => {
+      started.push("claim-2");
+    }, { backlog: true }), true);
+  }, { backlog: true }), true);
+
+  live.resolve();
+  assert.equal(await queue.waitForIdle(), true);
+  assert.deepEqual(started, ["claim-1", "foreground", "claim-2"]);
 });
 
 test("depth refusal drains: enqueues succeed again once the queue shrinks", async () => {

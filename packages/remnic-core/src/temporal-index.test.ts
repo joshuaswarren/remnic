@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -522,6 +522,31 @@ test("temporal timeline uses stable observation/path ordering for event-time tie
   assert.deepEqual(second, first);
 });
 
+test("timeline reads isolate returned rows and refresh after an atomic file replacement", async (t) => {
+  const memoryDir = await mkdtemp(join(tmpdir(), "remnic-temporal-timeline-replaced-"));
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  const oldPath = "/tmp/original-event.md";
+  const eventAt = "2026-03-04T00:00:00.000Z";
+  await indexMemory(memoryDir, oldPath, eventAt, [], { searchText: "trip Rome" });
+
+  const first = await queryTemporalTimelineAsync(memoryDir);
+  assert.ok(first?.[0]?.searchTokenHashes?.length);
+  const expected = structuredClone(first);
+  first[0].searchTokenHashes.length = 0;
+  first[0].path = "/tmp/caller-edited.md";
+  assert.deepEqual(await queryTemporalTimelineAsync(memoryDir), expected);
+
+  const nextPath = "/tmp/replacement-event.md";
+  const file = join(memoryDir, "state", "index_time.json");
+  await writeFile(`${file}.next`, JSON.stringify({
+    version: 2,
+    dates: {},
+    events: { [nextPath]: { path: nextPath, eventAt } },
+  }));
+  await rename(`${file}.next`, file);
+  assert.deepEqual(await queryTemporalTimelineAsync(memoryDir), [{ path: nextPath, eventAt }]);
+});
+
 test("old or malformed temporal index shape is unavailable and requests rebuild", async () => {
   const memoryDir = await mkdtemp(join(tmpdir(), "remnic-temporal-timeline-malformed-"));
   await mkdir(join(memoryDir, "state"), { recursive: true });
@@ -561,6 +586,7 @@ test("deindex removes timeline rows so stale events cannot be recalled", async (
   const memoryPath = "/tmp/deleted.md";
   const createdAt = "2026-03-04T00:00:00.000Z";
   await indexMemory(memoryDir, memoryPath, createdAt, ["trip"], { sessionKey: "session-a" });
+  assert.deepEqual((await queryTemporalTimelineAsync(memoryDir))?.map(({ path }) => path), [memoryPath]);
   await deindexMemory(memoryDir, memoryPath, createdAt, ["trip"]);
   assert.deepEqual(await queryTemporalTimelineAsync(memoryDir), []);
 });

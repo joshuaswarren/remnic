@@ -201,7 +201,17 @@ Off unless the recall sends `watercooler: true`. With it, the response also has 
 
 The other projects are read with the caller's own `memory_search` at `scope: "all"`, so it returns only what the caller could already search, and a token that may not call `memory_search` gets none. The patterns are computed for each request under that request's own token: they are not part of the recall that concurrent identical callers share, not stored for idempotent replay, and not served from the HTTP recall response cache. If the search cannot run or takes longer than 3 seconds, `watercooler.unavailable` says why and the recall is returned as usual.
 
-`npm run verify:watercooler-staging` checks the path end to end: it boots an ephemeral staging instance, seeds a home repo and three adjacent repos, and fails unless a fuzzy watercooler recall reports only discoveries that are really stored in the adjacent repos, with a warm recall under a second.
+`npm run verify:watercooler-staging` creates three local Git repos with distinct origins.
+The harness writes memories over HTTP using each repo's `cwd`, then restarts the staging server to warm Orama.
+It verifies adjacent-project discoveries against the staged files, namespace browse, and stored text.
+Each measured recall round trip must take less than 1,000 ms by default.
+
+Use `--repos 4` to test four repos.
+For deployed staging, pass `--url`, `--token`, and `--home-namespace` with an already seeded corpus.
+Use HTTPS for remote targets. Plain HTTP is allowed on loopback only.
+The token needs the `recall`, `memory_search`, `memory_list`, and `memory_get` operations.
+The corpus must answer `--query`. Pass `--query` when its memories do not match the default, `failing webhook deliveries under load`.
+Deployed mode skips the local file check.
 
 Recall response fields:
 

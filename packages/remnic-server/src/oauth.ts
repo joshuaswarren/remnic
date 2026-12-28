@@ -27,7 +27,7 @@
  *    ChatGPT callback once the operator approves,
  *  - operator-only pending/approve/deny endpoints (gated by the core
  *    bearer authorization passed in from the access server), and
- *  - access-token minting into the Remnic token store.
+ *  - access/refresh-token minting and rotation in the durable Remnic token store.
  *
  * Security model (do not weaken):
  *  - The approval page NEVER asks for credentials. Approval happens
@@ -38,6 +38,8 @@
  *    anything by itself.
  *  - Authorization codes are 128-bit, single-use, TTL-capped at 120 s,
  *    and bound to client_id + redirect_uri + PKCE challenge + resource.
+ *  - Refresh tokens are 256-bit, rotated on every use, persisted only in
+ *    the operator-owned token store, and never accepted as MCP bearer tokens.
  *  - Redirect URIs are validated by the SDK against the exact
  *    pre-registered allowlist (`server.oauth.redirectUris`); an empty
  *    allowlist refuses every authorization (setup mode: discovery works,
@@ -57,16 +59,17 @@ import { createOAuthMetadata, mcpAuthMetadataRouter } from "@modelcontextprotoco
 import {
   InvalidGrantError,
   InvalidTokenError,
-  ServerError,
-  UnsupportedGrantTypeError,
+  TemporarilyUnavailableError,
 } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthServerProvider, AuthorizationParams } from "@modelcontextprotocol/sdk/server/auth/provider.js";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
-import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { OAuthErrorResponseSchema, type OAuthClientInformationFull, type OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import {
   buildTokenEntry,
   commitTokenEntry,
+  rotateRefreshToken,
+  type TokenEntry,
   getAllValidTokensCached,
   log,
   OAUTH_APP_CONNECTOR_PREFIX,
@@ -372,6 +375,10 @@ function timingSafeStringEqual(a: string, b: string): boolean {
 
 function randomHex(bytes: number): string {
   return randomBytes(bytes).toString("hex");
+}
+
+function newOAuthRefreshToken(): string {
+  return `remnic_rt_${randomBytes(32).toString("base64url")}`;
 }
 
 /**
@@ -754,7 +761,7 @@ class RemnicOAuthProvider implements OAuthServerProvider {
       ...(config.tokenEndpointAuthMethod === "none" ? {} : { client_secret: config.clientSecret }),
       redirect_uris: config.redirectUris,
       token_endpoint_auth_method: config.tokenEndpointAuthMethod,
-      grant_types: ["authorization_code"],
+      grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
     };
   }
@@ -830,7 +837,11 @@ class RemnicOAuthProvider implements OAuthServerProvider {
     // through a fresh authorize+approve (AGENTS.md #14 — don't burn old
     // state before the replacement is confirmed).
     const connectorId = oauthConnectorIdForRedirect(entry.redirectUri);
-    const tokenEntry = buildTokenEntry(connectorId);
+    const tokenEntry = {
+      ...buildTokenEntry(connectorId),
+      refreshToken: newOAuthRefreshToken(),
+      refreshClientId: client.client_id,
+    };
     try {
       commitTokenEntry(tokenEntry, this.tokensPath);
     } catch (err) {
@@ -840,19 +851,39 @@ class RemnicOAuthProvider implements OAuthServerProvider {
           err instanceof Error ? err.message : String(err)
         }`,
       );
-      throw new ServerError("failed to persist the issued token; retry the exchange");
+      throw new TemporarilyUnavailableError("failed to persist the issued token; retry the exchange");
     }
     log.info(`OAuth token issued for connector "${connectorId}" (client=${client.client_id})`);
     return {
       access_token: tokenEntry.token,
       token_type: "Bearer",
+      refresh_token: tokenEntry.refreshToken,
     };
   }
 
-  async exchangeRefreshToken(): Promise<OAuthTokens> {
-    throw new UnsupportedGrantTypeError(
-      "refresh_token grant is not supported; re-link the app to rotate the token",
-    );
+  async exchangeRefreshToken(
+    client: OAuthClientInformationFull,
+    refreshToken: string,
+  ): Promise<OAuthTokens> {
+    let replacement: TokenEntry | undefined;
+    try {
+      replacement = rotateRefreshToken(
+        (credential, clientId) => clientId === client.client_id && timingSafeStringEqual(credential, refreshToken),
+        newOAuthRefreshToken(),
+        this.tokensPath,
+      );
+    } catch (err) {
+      log.warn(
+        `OAuth refresh token rotation persist failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      throw new TemporarilyUnavailableError("failed to persist the rotated token; retry the refresh exchange");
+    }
+    if (!replacement) throw new InvalidGrantError("refresh token is invalid or expired");
+    return {
+      access_token: replacement.token,
+      token_type: "Bearer",
+      refresh_token: replacement.refreshToken,
+    };
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
@@ -917,14 +948,24 @@ export function buildOAuthApp(
   app.disable("x-powered-by");
 
   // SDK metadata, truthfully narrowed to what this server actually
-  // accepts: a single client-auth method and the authorization_code grant.
+  // accepts: a single client-auth method and the two grants implemented above.
   const oauthMetadata = createOAuthMetadata({ provider, issuerUrl: issuer });
   oauthMetadata.token_endpoint_auth_methods_supported = [config.tokenEndpointAuthMethod];
-  oauthMetadata.grant_types_supported = ["authorization_code"];
+  oauthMetadata.grant_types_supported = ["authorization_code", "refresh_token"];
 
   // SDK handlers own the protocol-critical endpoints.
   app.use("/authorize", authorizationHandler({ provider }));
-  app.use("/token", tokenHandler({ provider }));
+  app.use("/token", (_req, res, next) => {
+    // The SDK maps all non-ServerError OAuth errors to 400, including transient store failures.
+    const json = res.json.bind(res);
+    res.json = (body) => {
+      if (res.statusCode === 400 && OAuthErrorResponseSchema.safeParse(body).data?.error === "temporarily_unavailable") {
+        res.status(503).set("Retry-After", "5");
+      }
+      return json(body);
+    };
+    next();
+  }, tokenHandler({ provider }));
   app.use(mcpAuthMetadataRouter({ oauthMetadata, resourceServerUrl, resourceName: "Remnic" }));
 
   // Alias: serve the protected-resource document at the bare well-known
@@ -1067,7 +1108,10 @@ export function buildOAuthApp(
  */
 export function buildOAuthRequestHandler(
   config: ParsedOAuthConfig,
-  deps?: { tokensPath?: string },
+  deps?: {
+    tokensPath?: string;
+    readiness?: () => { ready: boolean };
+  },
 ): (req: IncomingMessage, res: ServerResponse, ctx: { authorized: boolean }) => Promise<boolean> {
   if (!config.enabled) {
     return async () => false;
@@ -1088,6 +1132,29 @@ export function buildOAuthRequestHandler(
     }
     const owned = exactPaths.has(pathname) || bundle.ownedPathPrefixes.some((prefix) => pathname.startsWith(prefix));
     if (!owned) return Promise.resolve(false);
+    if (pathname === "/token") {
+      const starting = deps?.readiness?.().ready === false;
+      let tokenStoreAvailable = true;
+      try {
+        // The SDK has not applied endpoint limits yet. Rotation revalidates under the lock.
+        if (!starting) getAllValidTokensCached(deps?.tokensPath);
+      } catch {
+        tokenStoreAvailable = false;
+      }
+      if (starting || !tokenStoreAvailable) {
+        res.writeHead(503, {
+          "content-type": "application/json; charset=utf-8",
+          "retry-after": "5",
+        });
+        res.end(JSON.stringify({
+          error: "temporarily_unavailable",
+          error_description: starting
+            ? "Remnic is still starting; retry the token request"
+            : "Remnic token store is temporarily unavailable; retry the token request",
+        }));
+        return Promise.resolve(true);
+      }
+    }
 
     ctxByRequest.set(req, ctx);
     const { promise, resolve } = Promise.withResolvers<boolean>();

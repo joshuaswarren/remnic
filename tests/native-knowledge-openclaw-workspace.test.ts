@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { on } from "node:events";
 import { watch } from "node:fs";
-import { mkdtemp, mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import fsPromises, { mkdtemp, mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { parseConfig } from "@remnic/core/config";
 import {
   collectNativeKnowledgeChunks,
@@ -326,6 +327,47 @@ test("collectNativeKnowledgeChunks keeps bootstrap files in includeFiles when th
   assert.equal(chunks.some((chunk) => chunk.sourceKind === "bootstrap_doc"), false);
 });
 
+test("scoped workspace scans skip unrelated trees and warm hits read no directories", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "engram-openclaw-scoped-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspaceDir = path.join(root, "workspace");
+  const config = baseConfig();
+  config.includeFiles = []; // Isolate the workspace adapter from curated IDENTITY variant discovery.
+  const adapter = config.openclawWorkspace!;
+  adapter.bootstrapFiles = ["setup\\USER.md"];
+  adapter.workspaceDocGlobs = ["teams/release-?/notes/*.md", "docs/index.md"];
+  const options = { workspaceDir, memoryDir: path.join(root, "memory"), config, defaultNamespace: "default" };
+  const included = ["setup/USER.md", "teams/release-a/notes/task.md", "docs/index.md", "handoffs/new/item.md"];
+  for (const file of [...included, "repos/big/unrelated.md", "teams/other/readme.md", "docs/archive/old.md"]) {
+    await mkdir(path.dirname(path.join(workspaceDir, file)), { recursive: true });
+    await writeFile(path.join(workspaceDir, file), `Contents of ${file}`);
+  }
+
+  const reads = t.mock.method(fsPromises, "readdir");
+  syncBuiltinESMExports();
+  t.after(() => {
+    reads.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const directories = () => reads.mock.calls.map(({ arguments: [dir] }) =>
+    path.relative(workspaceDir, String(dir)).split(path.sep).join("/")).sort();
+  const cold = await collectNativeKnowledgeChunks(options);
+  assert.deepEqual(cold.map((chunk) => chunk.sourcePath).sort(), included.sort());
+  assert.deepEqual(directories(), [
+    "", "docs", "handoffs", "handoffs/new", "setup", "teams", "teams/release-a", "teams/release-a/notes",
+  ]);
+
+  reads.mock.resetCalls();
+  const warm = await collectNativeKnowledgeChunks(options);
+  assert.deepEqual(warm.map((chunk) => chunk.sourcePath).sort(), included);
+  assert.deepEqual(directories(), []);
+
+  // A leading globstar can match anywhere, even in a tree previously skipped.
+  adapter.workspaceDocGlobs.push("**/unrelated.md");
+  const expanded = await collectNativeKnowledgeChunks(options);
+  assert.ok(expanded.some((chunk) => chunk.sourcePath === "repos/big/unrelated.md"));
+});
+
 test("recall mode serves persisted state without walking a large workspace (issue #4193)", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "engram-openclaw-recall-"));
   const workspaceDir = path.join(root, "workspace");
@@ -390,9 +432,11 @@ test("recall mode serves persisted state without walking a large workspace (issu
 test("stale recalls refresh independent workspace state files concurrently (issue #4193)", { timeout: 5_000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "engram-openclaw-stale-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const config = baseConfig();
-  config.openclawWorkspace!.refreshAfterMs = 0;
   const workspaces = await Promise.all(["left", "right"].map(async (id) => {
+    // Exercise TTL expiry and a revision change inside a fresh TTL independently.
+    const edited = id === "right";
+    const config = baseConfig();
+    config.openclawWorkspace!.refreshAfterMs = edited ? 60_000 : 0;
     const workspaceDir = path.join(root, id, "workspace");
     const memoryDir = path.join(root, id, "memory");
     const options = { workspaceDir, memoryDir, config, defaultNamespace: "default" };
@@ -403,7 +447,8 @@ test("stale recalls refresh independent workspace state files concurrently (issu
     const first = await collectNativeKnowledgeChunks(options);
     assert.ok(first.some((chunk) => chunk.sourcePath === firstPath), "cold recall must await the initial sync");
     await writeFile(path.join(workspaceDir, nextPath), "Second handoff.", "utf-8");
-    return { options, firstPath, nextPath, statePath: resolveOpenClawWorkspaceStatePath(memoryDir, config) };
+    if (edited) await writeFile(path.join(workspaceDir, firstPath), "Revised handoff text.");
+    return { options, firstPath, nextPath, edited, statePath: resolveOpenClawWorkspaceStatePath(memoryDir, config) };
   }));
 
   // Listen before recall so the test works even if persistence beats the recall response.
@@ -424,12 +469,19 @@ test("stale recalls refresh independent workspace state files concurrently (issu
     assert.fail(`background refresh did not persist ${nextPath}`);
   });
 
-  const recalled = workspaces.map(async ({ options, firstPath, nextPath }) => {
+  const recalled = workspaces.map(async ({ options, firstPath, nextPath, edited }) => {
     const chunks = await collectNativeKnowledgeChunks(options);
-    assert.ok(chunks.some((chunk) => chunk.sourcePath === firstPath));
+    assert.equal(chunks.some((chunk) => chunk.sourcePath === firstPath), !edited);
     assert.equal(chunks.some((chunk) => chunk.sourcePath === nextPath), false);
   });
   await Promise.all([...recalled, ...persisted]);
+  for (const { options, firstPath, nextPath, edited } of workspaces) {
+    options.config.openclawWorkspace!.refreshAfterMs = 60_000;
+    const refreshed = await collectNativeKnowledgeChunks(options);
+    assert.ok(refreshed.some((chunk) => chunk.sourcePath === nextPath));
+    const first = refreshed.find((chunk) => chunk.sourcePath === firstPath);
+    assert.equal(first?.content, edited ? "Revised handoff text." : "First handoff.");
+  }
 });
 
 test("default excludes match nested dependency trees at any depth (issue #4193)", async (t) => {

@@ -11,7 +11,7 @@ import os from "node:os";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
-import { generateToken, revokeToken, buildTokenEntry, commitTokenEntry, loadTokenStore, saveTokenStore } from "../tokens.js";
+import { revokeToken, buildTokenEntry, commitTokenEntry, loadTokenStore, type TokenEntry } from "../tokens.js";
 import { checkDaemonHealth } from "../runtime/daemon-health.js";
 import { readEnvVar, resolveHomeDir } from "../runtime/env.js";
 import { expandTildePath } from "../utils/path.js";
@@ -1117,61 +1117,18 @@ export function installConnector(options: InstallOptions): InstallResult {
   // a failed or skipped config.yaml write never leaves the daemon with a
   // revoked token and no valid replacement written.
   //
-  // For other connectors that requiresToken: generateToken() is idempotent —
-  // it filters the old entry and writes a fresh one atomically, so force-reinstall
-  // produces a new token automatically.
-  //
-  // Token write errors (e.g. read-only HOME with writable XDG_CONFIG_HOME)
-  // are non-fatal: we degrade gracefully and proceed with the connector
-  // config write rather than aborting the whole install.
-  //
-  // For non-Hermes connectors that requiresToken: snapshot the FULL token store
-  // BEFORE generateToken() so that if the connector JSON write later fails, we
-  // can restore the store to its pre-install state (UXJG fix — non-Hermes atomic
-  // rollback). Using a full-store snapshot (not a single-entry snapshot) ensures
-  // that a partial write of tokens.json during generateToken can be unwound
-  // atomically, covering both fresh-install and force-reinstall cases uniformly.
-  const nonHermesPriorTokenStore = (options.connectorId !== "hermes" && manifest.requiresToken)
-    ? loadTokenStore()
-    : null;
-
-  let tokenEntry: ReturnType<typeof generateToken> | null = null;
-  if (options.connectorId === "hermes") {
-    // Build a candidate token; do NOT save yet (Issue B).
+  // Keep the rollback for this install only. Atomic replacement leaves the old file intact on failure.
+  let tokenEntry: TokenEntry | null = null;
+  let rollbackToken: (() => void) | undefined;
+  if (manifest.requiresToken || options.connectorId === "hermes") {
     try {
-      tokenEntry = buildTokenEntry(options.connectorId);
+      const candidate = buildTokenEntry(options.connectorId);
+      if (options.connectorId !== "hermes") rollbackToken = commitTokenEntry(candidate);
+      tokenEntry = candidate;
     } catch {
-      // Non-fatal: fall through with tokenEntry === null.
-    }
-  } else if (manifest.requiresToken) {
-    // Only generate and persist a token entry for connectors that need token auth.
-    try {
-      tokenEntry = generateToken(options.connectorId);
-    } catch {
-      // Non-fatal: token store unavailable. Connector config will still be
-      // written; user can run `remnic token generate <id>` to create the token.
-      //
-      // Roll back the snapshot so that a partial write of tokens.json during
-      // generateToken (e.g. ENOSPC/EIO mid-write) does not leave other
-      // connectors' auth state corrupted. Best-effort: if the restore itself
-      // fails there is nothing more we can do here, but the error is swallowed
-      // so install continues in the same degraded (tokenEntry === null) path
-      // as before (PRRT_kwDORJXyws56UleN fix).
-      if (nonHermesPriorTokenStore !== null) {
-        try {
-          saveTokenStore(nonHermesPriorTokenStore);
-        } catch {
-          // Best-effort: snapshot restore failed; caller sees degraded install.
-        }
-      }
+      // The connector-specific abort paths below handle an unavailable token store.
     }
   }
-  // else: connector does not require token auth — tokenEntry stays null and
-  // tokens.json is never touched for this connector.
-
-  // Thread 2 (PRRT_kwDORJXyws56VYwM): if the connector requires token auth but
-  // generateToken threw (tokenEntry is still null), abort now instead of
-  // continuing with a broken install that returns "success" without a valid token.
   if (options.connectorId !== "hermes" && manifest.requiresToken && tokenEntry === null) {
     return {
       connectorId: options.connectorId,
@@ -1317,31 +1274,12 @@ export function installConnector(options: InstallOptions): InstallResult {
     // and abort — the old token must remain valid and connector.json must stay
     // unchanged so the daemon keeps working.
     //
-    // IMPORTANT (UXJI/UXJT): Snapshot the FULL token store BEFORE calling
-    // commitTokenEntry(). A single-entry approach (capturing the return value
-    // of commitTokenEntry) is insufficient: if commitTokenEntry throws mid-write
-    // (e.g. ENOSPC truncating tokens.json), the assignment never completes and
-    // the rollback becomes a no-op, leaving tokens.json potentially corrupt.
-    // The full-store snapshot, captured before the write attempt, is guaranteed
-    // clean and can be written back atomically by saveTokenStore.
-    const priorTokenStore = loadTokenStore();
     let committed = false;
     try {
-      commitTokenEntry(tokenEntry);
+      rollbackToken = commitTokenEntry(tokenEntry);
       committed = true;
     } catch (commitErr) {
-      // Roll back the token store: restore the full snapshot so a partial write
-      // (e.g. ENOSPC truncating tokens.json mid-write) cannot leave the store
-      // corrupt or missing the prior hermes entry.
-      let tokensRolledBack = true;
-      let tokensRollbackErrMsg = "";
-      try {
-        saveTokenStore(priorTokenStore);
-      } catch (tokenRestoreErr) {
-        tokensRolledBack = false;
-        tokensRollbackErrMsg = tokenRestoreErr instanceof Error ? tokenRestoreErr.message : String(tokenRestoreErr);
-      }
-      // Roll back the YAML write: restore prior content (or delete newly-created file).
+      // The token file was never replaced. Undo only the YAML write.
       let yamlRolledBack = true;
       let yamlRollbackErrMsg = "";
       try {
@@ -1359,37 +1297,20 @@ export function installConnector(options: InstallOptions): InstallResult {
       // Build an error message that accurately reflects which rollbacks succeeded.
       const commitErrMsg = commitErr instanceof Error ? commitErr.message : String(commitErr);
       let message: string;
-      if (tokensRolledBack && yamlRolledBack) {
+      if (yamlRolledBack) {
         message =
           `Hermes install failed during token commit — ` +
           `${commitErrMsg}. ` +
-          `config.yaml and tokens.json restored to prior state. ` +
+          `config.yaml restored; tokens.json unchanged. ` +
           `Resolve the tokens.json access issue, then reinstall.`;
-      } else if (!yamlRolledBack && tokensRolledBack) {
-        message =
-          `Hermes install failed during token commit — ` +
-          `${commitErrMsg}. ` +
-          `tokens.json restored but config.yaml rollback ALSO failed ` +
-          `(${yamlRollbackErrMsg}). ` +
-          `Hermes daemon may be in an inconsistent state: config references a stale token. ` +
-          `Manually inspect ${yamlResult.configPath} and reinstall.`;
-      } else if (yamlRolledBack && !tokensRolledBack) {
-        message =
-          `Hermes install failed during token commit — ` +
-          `${commitErrMsg}. ` +
-          `config.yaml restored but tokens.json rollback ALSO failed ` +
-          `(${tokensRollbackErrMsg}). ` +
-          `Hermes daemon may be in an inconsistent state: tokens.json is corrupt or incomplete. ` +
-          `Manually inspect ~/.remnic/tokens.json and reinstall.`;
       } else {
         message =
           `Hermes install failed during token commit — ` +
           `${commitErrMsg}. ` +
-          `BOTH rollbacks failed: config.yaml rollback failed (${yamlRollbackErrMsg}); ` +
-          `tokens.json rollback failed (${tokensRollbackErrMsg}). ` +
-          `Hermes daemon is likely in an inconsistent state. ` +
-          `Manually inspect ${yamlResult.configPath} ` +
-          `and ~/.remnic/tokens.json, then reinstall.`;
+          `tokens.json unchanged but config.yaml rollback ALSO failed ` +
+          `(${yamlRollbackErrMsg}). ` +
+          `Hermes daemon may be in an inconsistent state: config references a stale token. ` +
+          `Manually inspect ${yamlResult.configPath} and reinstall.`;
       }
       return {
         connectorId: options.connectorId,
@@ -1586,17 +1507,13 @@ export function installConnector(options: InstallOptions): InstallResult {
     // (e) Both YAML write and token commit succeeded — now attempt to write connector.json.
     // If this write fails (e.g. connectors dir is not writable), roll back Phase D (token
     // commit) and Phase C (YAML upsert) so no partial-install state is left behind.
-    // We restore the full token store snapshot captured before Phase D so that
-    // tokens.json is guaranteed consistent with the rolled-back config.yaml.
     try {
       writeSecretFileSync(configPath, JSON.stringify(resolvedConfig, null, 2));
     } catch (writeErr) {
-      // Roll back Phase D: restore the full token store snapshot so tokens.json
-      // is consistent with the rolled-back config.yaml.
       let tokenRollbackFailed = false;
-      let tokenRollbackMsg = "token store restored to pre-install snapshot";
+      let tokenRollbackMsg = "Hermes token rolled back";
       try {
-        saveTokenStore(priorTokenStore);
+        rollbackToken();
       } catch (tokenRestoreErr) {
         tokenRollbackFailed = true;
         tokenRollbackMsg = `token rollback failed: ${tokenRestoreErr instanceof Error ? tokenRestoreErr.message : String(tokenRestoreErr)}`;
@@ -1869,21 +1786,12 @@ export function installConnector(options: InstallOptions): InstallResult {
         extensionHandle = extResult;
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : "unknown error";
-        // Codex P2 (PRRT_kwDORJXyws56Ur_G): generateToken already rotated
-        // tokens.json before reaching this point. The extension threw, so no
-        // connector.json was written — roll back the token store to the
-        // pre-install snapshot so tokens.json and the absent connector.json
-        // stay consistent (no orphaned/active token without a matching config).
-        //
-        // Initialize to false: only set true once saveTokenStore() succeeds.
-        // For connectors without requiresToken the rollback block is skipped
-        // entirely, so the suffix must remain absent — not "Token has been
-        // rolled back." (which would be factually incorrect).
+        // Only claim rollback for a token this installation actually committed.
         let extensionErrTokenRolledBack = false;
         let extensionErrTokenRollbackMsg = "";
-        if (tokenEntry !== null && nonHermesPriorTokenStore !== null) {
+        if (rollbackToken) {
           try {
-            saveTokenStore(nonHermesPriorTokenStore);
+            rollbackToken();
             extensionErrTokenRolledBack = true;
           } catch (tokenRestoreErr) {
             extensionErrTokenRolledBack = false;
@@ -2013,9 +1921,9 @@ export function installConnector(options: InstallOptions): InstallResult {
       // registry-config-write failure handler below.
       let tokenRolledBack = false;
       let tokenRollbackMsg = "";
-      if (tokenEntry !== null && nonHermesPriorTokenStore !== null) {
+      if (rollbackToken) {
         try {
-          saveTokenStore(nonHermesPriorTokenStore);
+          rollbackToken();
           tokenRolledBack = true;
         } catch (tokenRestoreErr) {
           tokenRolledBack = false;
@@ -2046,10 +1954,7 @@ export function installConnector(options: InstallOptions): InstallResult {
     const stepResult = droidInstallStep(
       tokenEntry?.token,
       resolvedConfig,
-      manifest.requiresToken ?? false,
-      tokenEntry,
-      nonHermesPriorTokenStore,
-      saveTokenStore,
+      rollbackToken,
     );
     if (!stepResult.ok) {
       return { connectorId: options.connectorId, status: "error", message: stepResult.errorMessage };
@@ -2069,15 +1974,7 @@ export function installConnector(options: InstallOptions): InstallResult {
     delete resolvedConfig[key];
   }
 
-  // Atomic rollback (UXJG / Codex P1): if the JSON write fails (e.g., permission
-  // denied on XDG_CONFIG_HOME), generateToken() above already rotated the token in
-  // tokens.json. Roll back via the full-store snapshot captured before generateToken
-  // so tokens.json and the absent connector.json stay consistent — no stale token
-  // lingers without a matching config file. Full-store restore (vs. single-entry
-  // restore/revoke) handles partial writes atomically for both fresh-install and
-  // force-reinstall paths uniformly.
-  //
-  // Also roll back any codex-cli memory extension if the config write fails so
+  // Roll back the token and any codex-cli memory extension if the config write fails so
   // that no dangling memories_extensions/remnic directory is left with no config
   // provenance for removeConnector to find and clean up later.
   try {
@@ -2087,14 +1984,14 @@ export function installConnector(options: InstallOptions): InstallResult {
     // report accurately — unconditionally claiming rollback succeeded when it
     // silently failed would leave operators unable to diagnose inconsistent state.
     //
-    // Initialize to false: only set true once saveTokenStore() succeeds.
+    // Initialize to false: only set true once rollback succeeds.
     // Non-token connectors skip this block entirely, so we must not emit a
     // "Token has been rolled back." suffix for them.
     let configWriteTokenRolledBack = false;
     let configWriteTokenRollbackMsg = "";
-    if (tokenEntry !== null && nonHermesPriorTokenStore !== null) {
+    if (rollbackToken) {
       try {
-        saveTokenStore(nonHermesPriorTokenStore);
+        rollbackToken();
         configWriteTokenRolledBack = true;
       } catch (tokenRestoreErr) {
         configWriteTokenRolledBack = false;
@@ -2135,10 +2032,7 @@ export function installConnector(options: InstallOptions): InstallResult {
     }
     // Only include a token-rollback suffix for connectors that actually had a
     // token to roll back. Non-token connectors (requiresToken !== true) never
-    // generated a token entry. For requiresToken connectors where generateToken
-    // threw (tokenEntry === null), no token was written to tokens.json so no
-    // rollback occurred — avoid a misleading "Token rollback FAILED" message
-    // (Thread 1, PRRT_kwDORJXyws56VVnB).
+    // generated a token entry.
     const configWriteTokenSuffix = manifest.requiresToken && tokenEntry !== null
       ? configWriteTokenRolledBack
         ? " Token has been rolled back."
