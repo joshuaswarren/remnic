@@ -1,6 +1,6 @@
 {
   "name": "@remnic/server",
-  "version": "10.0.291",
+  "version": "10.0.292",
   "description": "Standalone Remnic memory server — HTTP + MCP without OpenClaw",
   "type": "module",
   "main": "dist/index.js",
