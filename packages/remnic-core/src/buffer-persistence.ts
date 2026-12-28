@@ -1,6 +1,7 @@
 import type { DrainedTurnSets } from "./buffer-turn-helpers.js";
+import type { SpillReceipt } from "./storage/observe-overflow.js";
 import type { BufferEntryState, BufferState, BufferSurpriseEvent } from "./types.js";
-import type { BufferSessionSaveOutcome } from "./storage/buffer-drain-claims.js";
+import type { BufferDrainClaims, BufferSessionSaveOutcome } from "./storage/buffer-drain-claims.js";
 
 /**
  * The buffer persistence surface SmartBuffer depends on.
@@ -19,6 +20,8 @@ export interface BufferStorage {
   deleteBufferSession?(key: string): Promise<void>;
   /** Sync claim check for the extraction gate; omitted when the backend has no drain-claim store. */
   isBufferSessionClaimed?(key: string): boolean;
+  /** File and WAL stores share the same claim store for handover and overflow. */
+  bufferDrainClaims?(): Pick<BufferDrainClaims, "coversLiveEntry" | "spillObserve" | "spillReceipt">;
   /** Optional surprise-telemetry sink; older storage and test doubles omit it. */
   appendBufferSurpriseEvents?(events: BufferSurpriseEvent[]): Promise<number>;
   /** Persist observe-buffer idempotency metadata (#3368 production path). */
@@ -131,6 +134,28 @@ export class BufferSessionPersistence {
     this.admissionPersistIntervalMs = options.admissionPersistIntervalMs ?? ADMISSION_IDEMPOTENCY_PERSIST_INTERVAL_MS;
   }
 
+  private claimProbe = 0;
+
+  /** Called under SmartBuffer's mutation lock, only when admission would
+   * otherwise refuse. Check at most one body and rotate past misses. This
+   * forgets a proven mirror, NOT a durable eviction: no delete or new save. */
+  async reclaimClaimedEntry(storage: BufferStorage, state: BufferState, exclude: ReadonlySet<string>): Promise<boolean> {
+    const entries = state.entries;
+    if (!entries || !storage.isBufferSessionClaimed || !storage.bufferDrainClaims) return false;
+    const keys = Object.keys(entries);
+    for (let i = 0; i < Math.min(keys.length, 64); i++) {
+      const key = keys[this.claimProbe++ % keys.length]!;
+      if (key === "default" || exclude.has(key) || this.dirty.has(key) || this.deleted.has(key)) continue;
+      const entry = entries[key]!;
+      if (!(entry.turns.length || entry.retainedTurns?.length) || !storage.isBufferSessionClaimed(key)) continue;
+      if (!(await storage.bufferDrainClaims().coversLiveEntry(key, entry))) return false;
+      delete entries[key];
+      this.lastPersistedAt.delete(key);
+      return true;
+    }
+    return false;
+  }
+
   markDirty(key: string): void {
     this.dirty.add(key);
     this.deleted.delete(key);
@@ -147,8 +172,17 @@ export class BufferSessionPersistence {
     for (const key of keys) this.markDeleted(key);
   }
 
-  markAdmissionIdempotencyDirty(): void {
+  private readonly spillReceipts = new Set<SpillReceipt>();
+
+  markAdmissionIdempotencyDirty(receipt?: SpillReceipt): void {
+    if (receipt) this.spillReceipts.add(receipt);
     this.admissionIdempotencyDirty = true;
+  }
+
+  private async admissionSaved(): Promise<void> {
+    for (const receipt of this.spillReceipts) await receipt.forget();
+    this.spillReceipts.clear();
+    this.admissionIdempotencyDirty = false;
   }
 
   hasPending(): boolean {
@@ -187,7 +221,7 @@ export class BufferSessionPersistence {
           admissionDeferredMs = this.admissionPersistIntervalMs - since;
         } else {
           await storage.saveBufferAdmissionIdempotency(state);
-          this.admissionIdempotencyDirty = false;
+          await this.admissionSaved();
           this.lastAdmissionPersistAt = nowMs;
         }
       }
@@ -260,7 +294,7 @@ export class BufferSessionPersistence {
         admissionDeferredMs = this.admissionPersistIntervalMs - since;
       } else {
         await storage.saveBufferAdmissionIdempotency(state);
-        this.admissionIdempotencyDirty = false;
+        await this.admissionSaved();
         this.lastAdmissionPersistAt = now();
       }
     }

@@ -4,10 +4,12 @@ import { test } from "node:test";
 import type { DeepRecallEntry } from "./deep-recall.js";
 import {
   applyTtcScoring,
+  fisherLdaScores,
   ndcgAtK,
   rdrGlobalReadout,
   recallAtK,
   reciprocalRankFusion,
+  rocchioPrfScores,
   sparseSoftmaxWeights,
   termFreq,
 } from "./deep-recall-ttc-scoring.js";
@@ -184,5 +186,30 @@ test("empty or uniform lexical signals do not override readout ranking by memory
   assert.deepEqual(
     partialZeroRanked.map((entry) => entry.memoryId),
     ["z", "b", "a"],
+  );
+});
+
+test("shared docTermFreqs produce identical Rocchio and LDA scores", () => {
+  const contents = new Map([
+    ["a", "quantum battery recall scoring quantum quantum"],
+    ["b", "battery safety validation notes"],
+    ["c", "unrelated lunch menu planning"],
+    ["d", "recall scoring workbook deep recall"],
+  ]);
+  const seed = new Map([
+    ["a", 0.9],
+    ["b", 0.7],
+    ["c", 0.5],
+    ["d", 0.3],
+  ]);
+  const shared = new Map<string, ReadonlyMap<string, number>>();
+  for (const [id, content] of contents) shared.set(id, termFreq(content));
+  assert.deepEqual(
+    rocchioPrfScores("quantum recall", contents, seed, shared),
+    rocchioPrfScores("quantum recall", contents, seed),
+  );
+  assert.deepEqual(
+    fisherLdaScores(contents, seed, shared),
+    fisherLdaScores(contents, seed),
   );
 });

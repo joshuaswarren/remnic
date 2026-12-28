@@ -6,38 +6,17 @@
  * run out of process without a live buffer owner resurrecting or losing the
  * turns. Files under `<stateDir>/buffer/drain/`:
  *
- *   s-<sha256(key)>.json        claim content: { key, entry, claimedAt }
- *                               — the turns NOT yet extracted. Renamed into
- *                               place from the session file (atomic on one
- *                               filesystem), rewritten atomically as chunks
- *                               drain.
- *   s-<sha256(key)>.lease.json  { ownerId, pid, acquiredAt, heartbeatAt,
- *                               leaseMs } — created with exclusive-create so
- *                               exactly one drainer holds a key.
- *   s-<sha256(key)>.json.inbox.jsonl
- *                               append-only hand-ins from a live buffer owner,
- *                               one `\n`-prefixed JSON record per line:
- *                               { id, key, ...entry }. mergeIntoClaim only
- *                               appends here (O(incoming)); the claim a reader
- *                               sees is the body with every record folded in
- *                               by the identity-aware merge. The drainer's
- *                               progress write (and ack) folds the inbox into
- *                               the body, lists the folded ids in the body's
- *                               `foldedRecords`, and only then deletes the
- *                               inbox, so a kill between the two replays
- *                               nothing. A torn last line is skipped: its
- *                               owner never saw the append succeed. A hand-in
- *                               whose inbox grew past `INBOX_COMPACTION_BYTES`
- *                               folds it first (same fold, under the lock the
- *                               hand-in already holds), so the inbox stays
- *                               bounded and reads stay streamed line by line
- *                               — never one string (a 749 MB inbox is past
- *                               V8's string limit and unreadable whole).
- *   s-<sha256(key)>.json.count  cached { pending, drained, oldestTurnAt? }
- *                               turn counts of the body (oldestTurnAt added by
- *                               #3442; absent in older sidecars), valid while
- *                               the body's size and mtime match, so listings
- *                               and the hand-over gate never parse a body.
+ * Each `s-<sha256(key)>.json` stores the unextracted entry. A session
+ * rename or an observe spill creates the body. A `.lease.json` sidecar
+ * identifies the worker. The `.count` cache is valid only while body size
+ * and mtime match. An overflow extension uses `.extend` until publication.
+ * A `.staging` batch needs its final body to recover. `.aborted` never publishes.
+ *
+ * A hand-in appends a newline-prefixed `{ id, key, ...entry }` record to
+ * `.inbox.jsonl`. Readers fold those records over the body. Compaction,
+ * drain progress and ack persist the folded IDs before removing the inbox,
+ * so a crash cannot replay them. An incomplete last line is unacknowledged.
+ * Stream the inbox one line at a time: it can exceed V8's string limit.
  *
  * Rolling back to a build that predates the inbox: run `foldAllInboxes()` (CLI:
  * `remnic buffer drain --fold-inboxes`) first; that build never reads an inbox.
@@ -69,10 +48,14 @@ import path from "node:path";
 
 import { bufferSessionFileName, type BufferFileIo } from "./buffer-session-files.js";
 import { HandInMemo } from "./buffer-drain-handin-memo.js";
+import {
+  cancelObserveExtension, isOwnerAlive, ObserveOverflow, observeBatchPending,
+  replaceObserveTail, resumeObserveRollbacks, SpillReceipt,
+} from "./observe-overflow.js";
 import { INBOX_LISTING_PARSE_LIMIT, INBOX_SUFFIX, INBOX_UNREADABLE_BYTES, readInboxRecords, type InboxRecord } from "./buffer-drain-inbox.js";
 import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, foldRecords, remainderOutsideInbox, serializeClaimBody, sweepDrainedRecords } from "./buffer-drain-body.js";
 import { readDrainClaimTotals, type DrainClaimTotals } from "./drain-claim-totals.js";
-import { bufferTurnDigest, subtractBufferTurns, type DrainedTurnSets, type DrainTombstone } from "../buffer-turn-helpers.js";
+import { bufferTurnDigest, subtractBufferTurns, subtractBufferTurnsByMarkers, type DrainedTurnSets, type DrainTombstone } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
 import { isErrnoCode } from "../utils/errno.js";
 import { withHeldFileLock } from "../utils/serialize-mutations.js";
@@ -99,6 +82,8 @@ export interface DrainLease {
 
 export interface DrainClaimFile {
   key: string;
+  /** Only for disk-only observe segments: logical session, distinct from the claim's lease key. */
+  overflowSessionKey?: string;
   entry: BufferEntryState;
   claimedAt: string;
   /**
@@ -163,30 +148,18 @@ function emptyEntry(): BufferEntryState {
   return { turns: [], lastExtractionAt: null, extractionCount: 0 };
 }
 
-/**
- * Is the lease owner still running? Only decidable on the owner's host; a
- * lease from another host counts as alive (its expiry decides).
- */
-function isOwnerAlive(lease: DrainLease): boolean {
-  if (lease.host !== hostname()) return true;
-  if (!Number.isInteger(lease.pid) || lease.pid <= 0) return true;
-  try {
-    process.kill(lease.pid, 0);
-    return true;
-  } catch (err) {
-    // EPERM: the process exists but belongs to another user.
-    // SAFETY: the value comes from this module's own write path; the shape is checked above.
-    return (err as NodeJS.ErrnoException)?.code === "EPERM";
-  }
-}
-
 function isLeaseExpired(lease: DrainLease, now = Date.now()): boolean {
   const heartbeat = Date.parse(lease.heartbeatAt);
   return !Number.isFinite(heartbeat) || now - heartbeat > lease.leaseMs;
 }
 
+// Legacy claims parse their turn arrays as unknown. Never count a malformed
+// element as evidence that a live copy can be forgotten.
+const coverageTurnSchema = z.object({ role: z.string(), content: z.string(), timestamp: z.string() });
+
 const claimBodySchema = z.object({
   key: z.string().min(1),
+  overflowSessionKey: z.string().min(1).optional(),
   entry: z.object({
     turns: z.array(z.unknown()),
     retainedTurns: z.array(z.unknown()).optional(),
@@ -235,6 +208,7 @@ function parseBody(raw: string): DrainClaimFile | null {
     entry,
     claimedAt: body.claimedAt ?? new Date().toISOString(),
   };
+  if (body.overflowSessionKey !== undefined) claim.overflowSessionKey = body.overflowSessionKey;
   if (Array.isArray(body.drained)) {
     // SAFETY: same boundary as the turns above (this module writes the file);
     // builds before tombstone markers stored full turns here.
@@ -354,6 +328,39 @@ export class BufferDrainClaims {
   }
 
   private readonly handIns = new HandInMemo();
+  private readonly overflow = new ObserveOverflow();
+
+  spillReceipt(key: string): SpillReceipt {
+    return new SpillReceipt(this.dir, key);
+  }
+  async spillObserve(
+    additions: readonly { bufferKey: string; turn: BufferTurn }[],
+    maxTurns: number,
+    receipt?: SpillReceipt,
+  ): Promise<void> {
+    await this.overflow.spill(
+      additions, maxTurns,
+      (claim) => this.writeClaimBody(claim.key, claim),
+      (tail, session, turns) => withHeldFileLock(
+        this.lockFileFor(tail.key), { staleMs: CLAIM_LOCK_STALE_MS, maxWaitMs: 50 },
+        async (acquired, lock) => {
+          if (!acquired) return false;
+          if (existsSync(this.leaseFileFor(tail.key)) || existsSync(this.inboxFor(tail.key))) return false;
+          const claim = await this.readClaimBody(tail.key);
+          if (!claim || claim.overflowSessionKey !== session || claim.entry.turns.length !== tail.count ||
+              claim.drained?.length || claim.drainedRetained?.length || claim.entry.retainedTurns?.length) return false;
+          claim.entry.turns.push(...turns);
+          const body = this.fileFor(tail.key);
+          const chunks = boundedClaimBody(serializeClaimBody(claim), this.bodyBoundBytes, tail.key);
+          const identity = await replaceObserveTail(this.io, lock, body, chunks);
+          if (!identity) return false;
+          await this.writeSummary(body, claim, identity);
+          return true;
+        },
+      ),
+      this.dir, receipt,
+    );
+  }
 
   /** Inbox size that triggers a hand-in compaction (see `INBOX_COMPACTION_BYTES`). */
   private readonly compactionBytes: number;
@@ -429,6 +436,32 @@ export class BufferDrainClaims {
     return existsSync(this.fileFor(key));
   }
 
+  /** A separate worker can take ownership without this process ever saving
+   * the key again. Prove coverage from one durable body, never a count or
+   * mere file existence. Ignore inbox-only matches and skip large bodies on
+   * the admission path: false negatives just leave backpressure in place. */
+  async coversLiveEntry(key: string, entry: BufferEntryState): Promise<boolean> {
+    const claim = await withHeldFileLock(
+      this.lockFileFor(key),
+      { staleMs: CLAIM_LOCK_STALE_MS, maxWaitMs: 50 },
+      async (acquired) => {
+        if (!acquired) return null;
+        const size = await this.bytesOf(this.fileFor(key));
+        return size > 0 && size <= 1024 * 1024 ? this.readClaimBody(key) : null;
+      },
+    );
+    if (claim?.key !== key) return false;
+    const covered = (live: BufferTurn[], pending: BufferTurn[], drained: DrainTombstone[]) => {
+      if (live.length === 0) return true;
+      if (pending.some((turn) => !coverageTurnSchema.safeParse(turn).success)) return false;
+      if (drained.some((marker) => !Number.isSafeInteger(marker?.n) || marker.n < 1)) return false;
+      const markers = pending.map((turn) => ({ g: bufferTurnDigest(turn), n: 1 }));
+      return subtractBufferTurnsByMarkers(live, [...drained, ...markers]).length === 0;
+    };
+    return covered(entry.turns, claim.entry.turns, claim.drained ?? []) &&
+      covered(entry.retainedTurns ?? [], claim.entry.retainedTurns ?? [], claim.drainedRetained ?? []);
+  }
+
   /** Test + CLI seam: the lease file path for direct inspection. */
   leasePathForTest(key: string): string {
     return this.leaseFileFor(key);
@@ -473,6 +506,7 @@ export class BufferDrainClaims {
 
   /** The claim content for `key` (body plus inbox), or null when it is not claimed. */
   async load(key: string): Promise<DrainClaimFile | null> {
+    if (await observeBatchPending(this.dir, key)) return null;
     return (await this.readFolded(key))?.claim ?? null;
   }
 
@@ -705,6 +739,8 @@ export class BufferDrainClaims {
       { staleMs: CLAIM_LOCK_STALE_MS, maxWaitMs: CLAIM_LOCK_MAX_WAIT_MS },
       async (acquired) => {
         if (!acquired) return "busy";
+        if (!this.isClaimed(key) || await observeBatchPending(this.dir, key)) return "busy";
+        if (key.startsWith("observe-overflow:")) await cancelObserveExtension(this.fileFor(key));
         const existing = await this.readLease(key);
         if (existing?.ownerId === lease.ownerId && existing.pid === lease.pid && existing.host === lease.host) {
           // Reuse the token only from the same process identity.
@@ -937,6 +973,12 @@ export class BufferDrainClaims {
         const oversized = await this.oversizedClaim(key, this.drainBoundBytes);
         if (folded.consumed.length > 0 && !oversized) await this.writeClaimBody(key, folded.claim, folded.consumed, { boundBytes: this.drainBoundBytes });
         if (pendingTurns(folded.claim.entry) > 0) return "not_empty";
+        // A disk-only segment has no stale live owner to reconcile. Retire it
+        // under the same lock as extension, only after the durable final clear.
+        if (folded.claim.overflowSessionKey !== undefined) {
+          await this.release(key);
+          return "acked";
+        }
         // Keep the empty claim as a tombstone until its live owner consumes it.
         await unlink(this.leaseFileFor(key)).catch(() => {});
         return "acked";
@@ -1000,7 +1042,9 @@ export class BufferDrainClaims {
   /** Claim body file names in the drain directory (no leases, inboxes, summaries or locks). */
   private async claimNames(): Promise<string[] | null> {
     try {
-      return (await readdir(this.dir)).filter((name) => name.endsWith(".json") && !name.endsWith(".lease.json")).sort();
+      const names = await readdir(this.dir);
+      await resumeObserveRollbacks(this.dir, names);
+      return names.filter((name) => name.endsWith(".json") && !name.endsWith(".lease.json")).sort();
     } catch (err) {
       // SAFETY: readdir rejects with NodeJS system errors; only the ENOENT
       // (no claims directory yet) case maps to an empty listing.
@@ -1018,7 +1062,7 @@ export class BufferDrainClaims {
    */
   private async describeClaim(name: string): Promise<DrainClaimListing | null> {
     const summary = await this.readSummary(path.join(this.dir, name));
-    if (!summary) return null;
+    if (!summary || await observeBatchPending(this.dir, summary.key)) return null;
     let inboxTurns = 0;
     try {
       const inboxBytes = (await stat(this.inboxFor(summary.key)).catch(() => null))?.size ?? 0;

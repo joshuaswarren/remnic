@@ -233,24 +233,11 @@ function parseMemorySort(raw: string | null): "updated_desc" | "updated_asc" | "
   throw new HttpError(400, "sort must be one of updated_desc|updated_asc|created_desc|created_asc", "invalid_sort");
 }
 
-/**
- * Decode a `:peerId` URL path segment, converting malformed percent-encoded
- * input (e.g., `%E0%A4%A`) into a 400 client error rather than letting
- * `URIError` bubble up as a 500 `internal_error`.
- */
-function decodePeerIdSegment(raw: string): string {
+function decodeIdSegment(raw: string, field: "peerId" | "missionId"): string {
   try {
     return decodeURIComponent(raw);
   } catch {
-    throw new EngramAccessInputError("peerId path segment is not valid percent-encoded input");
-  }
-}
-
-function decodeRelayMissionIdSegment(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    throw new EngramAccessInputError("missionId path segment is not valid percent-encoded input");
+    throw new EngramAccessInputError(`${field} path segment is not valid percent-encoded input`);
   }
 }
 
@@ -391,6 +378,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       sessionDeltaVisible: this.service.sessionDeltaSurfaceVisible,
       chatVisible: this.service.configRef?.chat?.enabled === true,
       correctionVisible: this.service.correctionSurfaceVisible,
+      sessionStorePath: options.mcpSessionStorePath,
     });
   }
 
@@ -424,6 +412,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           }
           log.debug(`engram access HTTP request failed [${correlationId}]: ${err}`);
           if (err instanceof HttpError) {
+            if (err.status === 503) res.setHeader("retry-after", "5");
             const payload: Record<string, unknown> = { error: err.message, code: err.code };
             if (err.details) payload.details = err.details;
             this.respondJson(res, err.status, payload);
@@ -784,6 +773,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     if (req.method === "GET" && (pathname === "/engram/v1/live" || pathname === "/engram/v1/health")) {
       const { ready, warmupAttempts, lastError } = this.readiness();
       if (!ready) {
+        res.setHeader("retry-after", "5");
         this.respondJson(res, 503, {
           ok: false, ready: false, warmupAttempts, lastError: lastError ?? null, code: "not_ready",
         });
@@ -811,6 +801,16 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       })) return;
     }
 
+    // OAuth clients may discard credentials on 401; signal transient startup before the bearer gate.
+    const { ready, warmupAttempts, lastError } = this.readiness();
+    if (!ready) {
+      res.setHeader("retry-after", "5");
+      this.respondJson(res, 503, {
+        error: "temporarily_unavailable", code: "not_ready", ready, warmupAttempts, lastError: lastError ?? null,
+      });
+      return;
+    }
+
     if (!this.isAuthorized(req, pathname)) {
       const body = JSON.stringify({ error: "unauthorized", code: "unauthorized" });
       res.writeHead(401, {
@@ -833,6 +833,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     // stays bound across every await (issue #1850 round 7).
     const caps = this.resolveTokenCapabilities(req, pathname);
     await tokenCapabilityStore.run(caps, async () => {
+      if (req.headers["mcp-session-id"]) await this.mcpServer.ensureSessionStoreLoaded();
       await this.dispatchAuthorizedRequest(req, res, parsed, pathname, correlationId, abortSignal);
     });
   }
@@ -1720,7 +1721,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     // memories, recall logs, or production state.
     const relayEventMatch = /^\/engram\/v1\/relay\/missions\/([^/]+)\/events$/.exec(pathname);
     if (req.method === "POST" && relayEventMatch) {
-      const missionId = decodeRelayMissionIdSegment(relayEventMatch[1] ?? "");
+      const missionId = decodeIdSegment(relayEventMatch[1] ?? "", "missionId");
       const body = await this.readJsonBody(req);
       const unexpectedFields = Object.keys(body).filter(
         (key) => key !== "namespace" && key !== "event",
@@ -1779,7 +1780,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
 
     const relayMissionMatch = /^\/engram\/v1\/relay\/missions\/([^/]+)$/.exec(pathname);
     if (req.method === "GET" && relayMissionMatch) {
-      const missionId = decodeRelayMissionIdSegment(relayMissionMatch[1] ?? "");
+      const missionId = decodeIdSegment(relayMissionMatch[1] ?? "", "missionId");
       rejectBlankRelayNamespace(parsed.searchParams.get("namespace"));
       const namespace = this.resolveNamespace(
         req,
@@ -2702,7 +2703,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       }
       const op = getOperation("peer_profile_get"); // boundary dispatch (issue #1525)
       if (!op) throw new EngramAccessInputError("access-boundary: operation not registered: peer_profile_get");
-      const peerId = decodePeerIdSegment(peerProfileMatch[1] ?? "");
+      const peerId = decodeIdSegment(peerProfileMatch[1] ?? "", "peerId");
       // SAFETY: the registered peer_profile_get handler returns { result } from the service.
       const output = (await op.run({ id: peerId }, {
         service: this.service,
@@ -2719,7 +2720,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
 
     const peerIdMatch = /^\/engram\/v1\/peers\/([^/]+)$/.exec(pathname);
     if (peerIdMatch) {
-      const peerId = decodePeerIdSegment(peerIdMatch[1] ?? "");
+      const peerId = decodeIdSegment(peerIdMatch[1] ?? "", "peerId");
 
       if (req.method === "GET") {
         const op = getOperation("peer_get"); // boundary dispatch (issue #1525)
@@ -3734,8 +3735,8 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
    * Static operator tokens (`authToken`/`authTokens`) and the string-token
    * getter carry no capabilities ⇒ unrestricted. Dynamic entry-based tokens
    * capture connector identity and capabilities. A corrupt or unreadable
-   * token store returns null rather than propagating an error — provenance
-   * must never block an already-authenticated request.
+   * token store is surfaced as retryable unavailability rather than
+   * mistaken for an invalid bearer credential.
    */
   private computeMatchedEntry(
     req: IncomingMessage,
@@ -3803,8 +3804,10 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           if (!this.timingSafeStringEqual(token, entry.token)) continue;
           return { token: entry.token, connector: entry.connector, capabilities: entry.capabilities };
         }
-      } catch {
-        // Corrupt or unreadable tokens.json — no match.
+      } catch (err) {
+        const unavailable = new HttpError(503, "temporarily_unavailable", "token_store_unavailable");
+        unavailable.cause = err;
+        throw unavailable;
       }
       return null;
     }

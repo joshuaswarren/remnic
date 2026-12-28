@@ -376,7 +376,9 @@ export class OrchestratorInitCoordinator {
         // from the live catalog until an operator runs `rebuild --apply`. This
         // call is cheap, idempotent, and best-effort: a catalog failure must
         // never break initialization (rule #13, #40).
+        if (exitIfStale()) return;
         await this.deps.namespaceCatalog.registerConfiguredNamespaces().catch(() => undefined);
+        if (exitIfStale()) return;
       }
       // #1713 Item 2: recover stale `applying` correction plans left behind
       // by a process that died mid-apply. The raw catalog flight is per-startup
@@ -450,13 +452,18 @@ export class OrchestratorInitCoordinator {
           );
         }
       }
+      if (exitIfStale()) return;
       await this.deps.transcript.initialize();
+      if (exitIfStale()) return;
       await this.deps.summarizer.initialize();
+      if (exitIfStale()) return;
       if (this.deps.sharedContext) {
         await this.deps.sharedContext.ensureStructure();
+        if (exitIfStale()) return;
       }
       if (this.deps.compounding) {
         await this.deps.compounding.ensureDirs();
+        if (exitIfStale()) return;
       }
 
       // Buffer and compaction cleanup are fast and needed for basic operation —
@@ -469,6 +476,7 @@ export class OrchestratorInitCoordinator {
         );
         this.deps.buffer.resetToEmpty();
       }
+      if (exitIfStale()) return;
       if (resolveRecallAuxiliaryCapabilities(this.deps.config).compactionReset) {
         try {
           const wsDir = this.deps.config.workspaceDir || defaultWorkspaceDir();

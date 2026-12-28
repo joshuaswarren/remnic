@@ -78,10 +78,11 @@ To bind to all interfaces (e.g., for LAN access from other machines), use `--hos
 
 ### Startup readiness and degraded mode
 
-While startup search warm-up is still running, `/engram/v1/health` answers
-`503` with `code: "not_ready"` and a rising `warmupAttempts` counter. Recall
-and every other route serve normally during this window — the gate only
-affects the health signal.
+The listener binds before initialization finishes. Until the gate opens,
+health, liveness, recall and MCP requests return `503` with `code: "not_ready"`
+and `Retry-After: 5`. OAuth token requests return `503` with
+`temporarily_unavailable`. Retry without discarding credentials. Disabling
+search skips warm-up, not initialization.
 
 If warm-up cannot complete (for example the `qmd` binary is missing from a
 long-lived service's `PATH`), the server does not stay `not_ready` forever:
@@ -95,6 +96,13 @@ supported) to keep the strict gate, e.g. when an orchestrator must hold
 traffic until the search index is warm.
 `server.readinessOverride` (`REMNIC_READY_OVERRIDE`) still forces the gate
 open immediately.
+
+Upgrade all CLI and daemon writers together before issuing OAuth refresh
+grants. Older writers can drop refresh credentials on their next token-store
+write, requiring affected apps to link again. Token changes (including
+revocation) require the SQLite driver and write access to the lock beside
+`tokens.json`. If a change fails, restore write access and retry it; a
+successful health check does not confirm revocation.
 
 ## Connecting agent harnesses
 

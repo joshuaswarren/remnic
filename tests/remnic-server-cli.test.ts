@@ -365,6 +365,7 @@ test("admin config PATCH writes config atomically with owner-only permissions", 
 
   const result = await startServer({ configPath, port });
   try {
+    assert.equal(await result.startupReadiness, "search-disabled");
     const response = await fetch(`http://127.0.0.1:${port}/engram/v1/admin/config`, {
       method: "PATCH",
       headers: {
@@ -425,6 +426,7 @@ test("admin config PATCH preserves flat remnic config files that also have serve
 
   const result = await startServer({ configPath, port });
   try {
+    assert.equal(await result.startupReadiness, "search-disabled");
     const response = await fetch(`http://127.0.0.1:${port}/engram/v1/admin/config`, {
       method: "PATCH",
       headers: {
@@ -494,6 +496,7 @@ test("admin config PATCH is unavailable unless admin console is enabled", async 
 
   const result = await startServer({ configPath, port });
   try {
+    assert.equal(await result.startupReadiness, "search-disabled");
     const response = await fetch(`http://127.0.0.1:${port}/engram/v1/admin/config`, {
       method: "PATCH",
       headers: {
@@ -569,6 +572,7 @@ test("admin dashboard discovers Ollama models from OLLAMA_HOST when localLlmUrl 
 
   const result = await startServer({ configPath, port });
   try {
+    assert.equal(await result.startupReadiness, "search-disabled");
     const response = await fetch(`http://127.0.0.1:${port}/engram/v1/admin/dashboard`, {
       headers: { authorization: "Bearer test-token" },
     });

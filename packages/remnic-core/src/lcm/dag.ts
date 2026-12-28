@@ -15,6 +15,9 @@ export interface SummaryNode {
   created_at: string;
 }
 
+export type SummaryRange = Pick<SummaryNode, "id" | "depth" | "msg_start" | "msg_end">;
+type HistorySummary = SummaryRange & Pick<SummaryNode, "summary_text">;
+
 /**
  * Parentless nodes at one depth. `idx_lcm_summary_session` is (session_id, depth) and cannot see `parent_id`,
  * so the old plan read the full row (summary text included) of EVERY node at that depth to find the few
@@ -42,6 +45,8 @@ export class LcmDag {
   private stmtInsertNode?: Database.Statement<unknown[]>;
   private stmtInsertNodeFts?: Database.Statement<unknown[]>;
   private stmtSetParent?: Database.Statement<unknown[]>;
+  private stmtHistoryRanges?: Database.Statement<[string], SummaryRange>;
+  private stmtHistoryText?: Database.Statement<[string, string], HistorySummary>;
 
   constructor(private readonly db: Database.Database) {}
 
@@ -167,6 +172,29 @@ export class LcmDag {
         "SELECT * FROM lcm_summary_nodes WHERE session_id = ? ORDER BY depth, msg_start",
       )
       .all(sessionId) as SummaryNode[];
+  }
+
+  /** Select coverage on narrow rows, then fetch text only for the chosen ranges in the same snapshot. */
+  getSelectedHistoryNodes(
+    sessionId: string,
+    select: (ranges: SummaryRange[]) => SummaryRange[],
+  ): HistorySummary[] {
+    return this.db.transaction(() => {
+      const ranges = (this.stmtHistoryRanges ??= this.db.prepare<[string], SummaryRange>(`
+        SELECT id, depth, msg_start, msg_end FROM lcm_summary_nodes
+        WHERE session_id = ? ORDER BY depth, msg_start
+      `)).all(sessionId);
+      const ids = select(ranges).map(({ id }) => id);
+      if (ids.length === 0) return [];
+
+      return (this.stmtHistoryText ??= this.db.prepare<[string, string], HistorySummary>(`
+        SELECT node.id, node.depth, node.msg_start, node.msg_end, node.summary_text
+        FROM json_each(?) AS selected
+        CROSS JOIN lcm_summary_nodes AS node ON node.id = selected.value
+        WHERE node.session_id = ?
+        ORDER BY selected.key
+      `)).all(JSON.stringify(ids), sessionId);
+    })();
   }
 
   /** Get total node count for a session. */

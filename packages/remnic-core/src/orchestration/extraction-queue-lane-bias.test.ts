@@ -31,6 +31,28 @@ function harness(concurrency: number) {
   return { queue, started, enqueue, release, releaseAll };
 }
 
+test("a dedicated drain worker uses both slots but never overlaps a key", async () => {
+  const queue = new ExtractionQueueCoordinator(2);
+  queue.useDedicatedDrainWorkerSlots();
+  const gate = Promise.withResolvers<void>();
+  const started: string[] = [];
+  for (const key of ["a", "a", "b", "c"]) {
+    queue.enqueue(async () => {
+      started.push(key);
+      await gate.promise;
+    }, { key, backlog: true });
+  }
+  try {
+    await tick();
+    assert.deepEqual(started, ["a", "b"]);
+    assert.equal(queue.length, 2);
+  } finally {
+    gate.resolve();
+    await queue.waitForIdle();
+  }
+  assert.deepEqual(started, ["a", "b", "a", "c"]);
+});
+
 test("backlog fills every slot past the one-slot foreground floor", async () => {
   const h = harness(4);
   // Interleave lanes on enqueue: selection order, not arrival order, decides.

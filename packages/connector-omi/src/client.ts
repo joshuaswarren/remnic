@@ -8,6 +8,11 @@
  *  - `GET /v1/dev/user/conversations` with `limit`/`offset`
  *    pagination, `start_date`/`end_date` (ISO 8601), and
  *    `include_transcript=true`
+ *  - a conversations page can be shorter than `limit`, or empty, while
+ *    more rows exist (the API stops a page at its read budget). The
+ *    `X-Omi-Has-More`, `X-Omi-Next-Offset`, and `X-Omi-List-Truncated`
+ *    response headers say whether to continue and from where; the row
+ *    count alone does not (re-verified against docs.omi.me in 2026-12)
  *  - `GET /v1/dev/user/memories` with `limit`/`offset`
  *  - responses are arrays; every optional field may be absent
  *  - errors are FastAPI-shaped `{"detail": "..."}`
@@ -29,8 +34,11 @@ import {
 export const OMI_DEFAULT_BASE_URL = "https://api.omi.me";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
-/** Page size for both conversations and memories (API max is 1000). */
+/** Page size for both conversations and memories (the API clamps `limit` to 1–200). */
 const PAGE_SIZE = 100;
+const HAS_MORE_HEADER = "x-omi-has-more";
+const NEXT_OFFSET_HEADER = "x-omi-next-offset";
+const LIST_TRUNCATED_HEADER = "x-omi-list-truncated";
 
 export interface OmiTranscriptSegment {
   text?: string;
@@ -160,10 +168,10 @@ export class OmiClient {
       start_date: params.startIso,
       end_date: params.endIso,
     });
-    let payload: unknown;
+    let response: OmiJsonResponse;
     if (this.mode === "developer") {
       search.set("include_transcript", "true");
-      payload = await this.requestJson(
+      response = await this.requestJson(
         `/v1/dev/user/conversations?${search.toString()}`,
         params.signal,
       );
@@ -175,11 +183,12 @@ export class OmiClient {
       search.set("max_transcript_segments", "-1");
       // Repeated param (FastAPI List[str]) — comma-joining does NOT work.
       search.append("statuses", "completed");
-      payload = await this.requestJson(
+      response = await this.requestJson(
         `/v2/integrations/${encodeURIComponent(this.appId ?? "")}/conversations?${search.toString()}`,
         params.signal,
       );
     }
+    const payload = response.payload;
     const conversations =
       this.mode === "developer"
         ? payload
@@ -203,7 +212,7 @@ export class OmiClient {
       );
     return {
       conversations: valid,
-      nextOffset: conversations.length === PAGE_SIZE ? offset + PAGE_SIZE : null,
+      nextOffset: nextConversationsOffset(response.headers, offset, conversations.length),
     };
   }
 
@@ -219,16 +228,16 @@ export class OmiClient {
     });
     let payload: unknown;
     if (this.mode === "developer") {
-      payload = await this.requestJson(
+      ({ payload } = await this.requestJson(
         `/v1/dev/user/memories?${search.toString()}`,
         params.signal,
-      );
+      ));
     } else {
       search.set("uid", this.userId ?? "");
-      payload = await this.requestJson(
+      ({ payload } = await this.requestJson(
         `/v2/integrations/${encodeURIComponent(this.appId ?? "")}/memories?${search.toString()}`,
         params.signal,
-      );
+      ));
     }
     const memories =
       this.mode === "developer" ? payload : (payload as { memories?: unknown }).memories;
@@ -306,7 +315,10 @@ export class OmiClient {
     }
   }
 
-  private async requestJson(pathAndQuery: string, signal?: AbortSignal): Promise<unknown> {
+  private async requestJson(
+    pathAndQuery: string,
+    signal?: AbortSignal,
+  ): Promise<OmiJsonResponse> {
     const response = await retryingFetch(`${this.baseUrl}${pathAndQuery}`, {
       init: {
         method: "GET",
@@ -338,11 +350,67 @@ export class OmiClient {
       );
     }
     try {
-      return await response.json();
+      return { payload: await response.json(), headers: response.headers };
     } catch {
       throw new OmiApiError("Omi API returned a non-JSON body");
     }
   }
+}
+
+interface OmiJsonResponse {
+  payload: unknown;
+  headers: Headers;
+}
+
+/**
+ * Where the next conversations page starts, or null when the list is
+ * complete.
+ *
+ * The API ends a page at its read budget, so a page shorter than
+ * `limit` (or an empty one) is not the end of the list. Its pagination
+ * headers are the authority; `X-Omi-Next-Offset` counts stored rows,
+ * including rows the list skipped, so it can exceed `offset + limit`.
+ * Responses without the headers (legacy integration endpoints, older
+ * deployments) keep the full-page heuristic.
+ */
+function nextConversationsOffset(
+  headers: Headers,
+  offset: number,
+  rowCount: number,
+): number | null {
+  const hasMore = readBooleanHeader(headers, HAS_MORE_HEADER);
+  const truncated = readBooleanHeader(headers, LIST_TRUNCATED_HEADER) === true;
+  const advertised = readOffsetHeader(headers, NEXT_OFFSET_HEADER);
+
+  if (hasMore === false && !truncated) return null;
+  if (advertised !== null && advertised > offset) return advertised;
+  if (hasMore === true || truncated) {
+    // More rows exist but the response named no forward offset. Rows
+    // already returned are a safe lower bound to resume from (the
+    // pipeline de-duplicates by conversation id).
+    if (rowCount > 0) return offset + rowCount;
+    // Nothing to resume from: ending here would store a day that is
+    // known to be incomplete as if it were whole.
+    throw new OmiApiError(
+      `Omi API reported more conversations after offset ${offset} but returned ` +
+        "no rows and no next offset to continue from",
+    );
+  }
+  return rowCount === PAGE_SIZE ? offset + PAGE_SIZE : null;
+}
+
+function readBooleanHeader(headers: Headers, name: string): boolean | null {
+  const value = headers.get(name)?.trim().toLowerCase();
+  if (value === "true") return true;
+  if (value === "false") return false;
+  return null;
+}
+
+function readOffsetHeader(headers: Headers, name: string): number | null {
+  const value = headers.get(name)?.trim();
+  if (value === undefined || !/^[0-9]+$/.test(value)) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 function startsInsideHalfOpenWindow(

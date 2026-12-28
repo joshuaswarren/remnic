@@ -8,7 +8,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
+import { z } from "zod";
+import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
 import { resolveHomeDir } from "./runtime/env.js";
+import { isNotFoundError } from "./utils/errno.js";
 import {
   TOKEN_CAPABILITIES_VERSION,
   normalizeCapabilities,
@@ -30,6 +33,9 @@ export interface TokenEntry {
    * unrestricted mint), so a new token can never silently gain full access.
    */
   capabilities?: TokenCapabilities;
+  /** OAuth refresh token bound to this connector entry; never accepted as a bearer access token. */
+  refreshToken?: string;
+  refreshClientId?: string;
 }
 
 export interface TokenStore {
@@ -83,7 +89,7 @@ function oauthTokenPrefix(connector: string): string | undefined {
   return undefined;
 }
 
-function defaultTokensPath(): string {
+export function defaultTokensPath(): string {
   return path.join(resolveHomeDir(), ".remnic", "tokens.json");
 }
 
@@ -104,33 +110,26 @@ function ensureDir(filePath: string): void {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-function isEnoent(error: unknown): boolean {
-  return error instanceof Error && "code" in error && (error as NodeJS.ErrnoException).code === "ENOENT";
-}
+const nonEmptyString = z.string().min(1);
+const tokenEntrySchema = z.object({
+  token: nonEmptyString,
+  connector: nonEmptyString,
+  createdAt: nonEmptyString.catch(new Date(0).toISOString()),
+  capabilities: z.unknown().optional(),
+  refreshToken: nonEmptyString.optional(),
+  refreshClientId: nonEmptyString.optional(),
+});
 
 function validateTokenEntry(raw: unknown, index: number): TokenEntry {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    throw new Error(`invalid token entry at index ${index}: expected object`);
+  const parsed = tokenEntrySchema.safeParse(raw);
+  if (!parsed.success) {
+    const field = parsed.error.issues[0]?.path[0];
+    const reason = field ? `${String(field)} must be a non-empty string` : "expected object";
+    throw new Error(`invalid token entry at index ${index}: ${reason}`);
   }
-  const entry = raw as Record<string, unknown>;
-  if (typeof entry.token !== "string" || entry.token.length === 0) {
-    throw new Error(`invalid token entry at index ${index}: token must be a non-empty string`);
-  }
-  if (typeof entry.connector !== "string" || entry.connector.length === 0) {
-    throw new Error(`invalid token entry at index ${index}: connector must be a non-empty string`);
-  }
-  const capabilities = entry.capabilities !== undefined
-    ? normalizeCapabilities(entry.capabilities)
-    : undefined;
-  return {
-    token: entry.token,
-    connector: entry.connector,
-    createdAt:
-      typeof entry.createdAt === "string" && entry.createdAt.length > 0
-        ? entry.createdAt
-        : new Date(0).toISOString(),
-    ...(capabilities ? { capabilities } : {}),
-  };
+  const { capabilities, ...entry } = parsed.data;
+  if (capabilities === undefined) return entry;
+  return { ...entry, capabilities: normalizeCapabilities(capabilities) };
 }
 
 function parseTokenStore(rawText: string, filePath: string): { store: TokenStore; migratedLegacy: boolean } {
@@ -177,26 +176,42 @@ function parseTokenStore(rawText: string, filePath: string): { store: TokenStore
   throw new Error(`invalid token store at ${filePath}: expected token array or legacy connector map`);
 }
 
-export function loadTokenStore(tokensPath?: string): TokenStore {
+// Lock a stable sidecar, not the replaced JSON inode. SQLite releases the lock even on process death.
+function withTokenStoreLock<T>(tokensPath: string | undefined, mutate: () => T): T {
+  const file = tokensPath ?? defaultTokensPath();
+  ensureDir(file);
+  const lock = openBetterSqlite3(`${file}-write-lock`, { timeout: 1000 });
+  try {
+    lock.exec("BEGIN IMMEDIATE");
+    return mutate();
+  } finally {
+    lock.close();
+  }
+}
+
+function readTokenStore(tokensPath?: string) {
   const p = resolveReadPath(tokensPath);
   try {
-    const rawText = fs.readFileSync(p, "utf8");
-    const { store, migratedLegacy } = parseTokenStore(rawText, p);
-    if (migratedLegacy) {
-      // Auto-migrate legacy flat-map stores in new format. This is best-effort:
-      // a migration write failure must not hide the successfully parsed tokens.
-      try {
-        saveTokenStore(store, tokensPath);
-      } catch {
-        // Migration write failed (e.g., read-only fs) — still return parsed tokens.
-      }
-    }
-    return store;
+    return parseTokenStore(fs.readFileSync(p, "utf8"), p);
   } catch (error) {
-    if (isEnoent(error)) {
-      return { tokens: [] };
-    }
+    if (isNotFoundError(error)) return { store: { tokens: [] }, migratedLegacy: false };
     throw error;
+  }
+}
+
+export function loadTokenStore(tokensPath?: string): TokenStore {
+  const { store, migratedLegacy } = readTokenStore(tokensPath);
+  if (!migratedLegacy) return store;
+  try {
+    return withTokenStoreLock(tokensPath, () => {
+      // Another writer may have migrated or revoked an entry since the first read.
+      const current = readTokenStore(tokensPath);
+      if (current.migratedLegacy) writeTokenStore(current.store, tokensPath);
+      return current.store;
+    });
+  } catch {
+    // Migration is best effort, including on read-only filesystems.
+    return store;
   }
 }
 
@@ -215,8 +230,11 @@ function fsyncDirectoryBestEffort(dirPath: string): void {
 }
 
 export function saveTokenStore(store: TokenStore, tokensPath?: string): void {
+  withTokenStoreLock(tokensPath, () => writeTokenStore(store, tokensPath));
+}
+
+function writeTokenStore(store: TokenStore, tokensPath?: string): void {
   const p = tokensPath ?? defaultTokensPath();
-  ensureDir(p);
   const validated: TokenStore = {
     tokens: store.tokens.map((entry, index) => validateTokenEntry(entry, index)),
   };
@@ -264,23 +282,58 @@ export function buildTokenEntry(connector: string, capabilities?: TokenCapabilit
   };
 }
 
-/**
- * Persist a pre-built TokenEntry into the store, replacing any existing
- * entry for the same connector. Used together with buildTokenEntry() when
- * the caller wants to defer the save until after a dependent write succeeds.
- *
- * For transactional rollback, callers should snapshot the full store via
- * loadTokenStore() BEFORE calling commitTokenEntry() and restore it with
- * saveTokenStore() on failure. A full-store snapshot handles partial writes
- * of tokens.json atomically — single-entry restore via the return value is
- * insufficient because if this function throws during saveTokenStore, the
- * return statement never executes (UXJI/UXJT fix).
- */
-export function commitTokenEntry(entry: TokenEntry, tokensPath?: string): void {
-  const store = loadTokenStore(tokensPath);
+function replaceConnectorToken(store: TokenStore, entry: TokenEntry, tokensPath?: string): void {
   store.tokens = store.tokens.filter((t) => t.connector !== entry.connector);
   store.tokens.push(entry);
-  saveTokenStore(store, tokensPath);
+  writeTokenStore(store, tokensPath);
+}
+
+/** Rollback owns only the token installed here, never later changes to this or other grants. */
+export function commitTokenEntry(entry: TokenEntry, tokensPath?: string): () => void {
+  const { connector, token } = entry;
+  const prior = withTokenStoreLock(tokensPath, () => {
+    const { store } = readTokenStore(tokensPath);
+    const previous = store.tokens.find((candidate) => candidate.connector === connector);
+    replaceConnectorToken(store, entry, tokensPath);
+    return previous;
+  });
+  return () => rollbackTokenEntry(connector, token, prior, tokensPath);
+}
+
+export function rollbackTokenEntry(
+  connector: string,
+  token: string,
+  prior: TokenEntry | undefined,
+  tokensPath?: string,
+): void {
+  if (prior && prior.connector !== connector) throw new Error("Token rollback connector mismatch");
+  withTokenStoreLock(tokensPath, () => {
+    const { store } = readTokenStore(tokensPath);
+    const index = store.tokens.findIndex((item) => item.connector === connector && item.token === token);
+    if (index < 0) return;
+    if (prior) store.tokens[index] = prior;
+    else store.tokens.splice(index, 1);
+    writeTokenStore(store, tokensPath);
+  });
+}
+
+export function rotateRefreshToken(
+  matches: (credential: string, clientId?: string) => boolean,
+  nextRefreshToken: string,
+  tokensPath?: string,
+): TokenEntry | undefined {
+  return withTokenStoreLock(tokensPath, () => {
+    const { store } = readTokenStore(tokensPath);
+    const existing = store.tokens.find((entry) =>
+      entry.refreshToken !== undefined && matches(entry.refreshToken, entry.refreshClientId),
+    );
+    if (!existing) return undefined;
+    const replacement = buildTokenEntry(existing.connector, existing.capabilities);
+    replacement.refreshToken = nextRefreshToken;
+    if (existing.refreshClientId) replacement.refreshClientId = existing.refreshClientId;
+    replaceConnectorToken(store, replacement, tokensPath);
+    return replacement;
+  });
 }
 
 export function generateToken(
@@ -288,30 +341,23 @@ export function generateToken(
   tokensPath?: string,
   capabilities?: TokenCapabilities,
 ): TokenEntry {
-  const store = loadTokenStore(tokensPath);
-
-  // Remove existing token for this connector
-  store.tokens = store.tokens.filter((t) => t.connector !== connector);
-
   const entry = buildTokenEntry(connector, capabilities);
-  store.tokens.push(entry);
-  saveTokenStore(store, tokensPath);
+  commitTokenEntry(entry, tokensPath);
   return entry;
 }
 
 export function listTokens(tokensPath?: string): TokenEntry[] {
-  return loadTokenStore(tokensPath).tokens;
+  return loadTokenStore(tokensPath).tokens.map(({ refreshToken, refreshClientId, ...listed }) => listed);
 }
 
 export function revokeToken(connector: string, tokensPath?: string): boolean {
-  const store = loadTokenStore(tokensPath);
-  const before = store.tokens.length;
-  store.tokens = store.tokens.filter((t) => t.connector !== connector);
-  if (store.tokens.length < before) {
-    saveTokenStore(store, tokensPath);
+  return withTokenStoreLock(tokensPath, () => {
+    const { store } = readTokenStore(tokensPath);
+    const tokens = store.tokens.filter((t) => t.connector !== connector);
+    if (tokens.length === store.tokens.length) return false;
+    writeTokenStore({ tokens }, tokensPath);
     return true;
-  }
-  return false;
+  });
 }
 
 export function getAllValidTokens(tokensPath?: string): string[] {

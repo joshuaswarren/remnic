@@ -17,7 +17,6 @@ import os from "node:os";
 
 import { readEnvVar } from "../runtime/env.js";
 import type { ConnectorManifest } from "./index.js";
-import type { TokenStore } from "../tokens.js";
 
 // ── Manifest ────────────────────────────────────────────────────────────────
 
@@ -76,17 +75,11 @@ export type DroidInstallStepResult =
 
 /**
  * Write the remnic MCP entry to ~/.factory/mcp.json, with token rollback on failure.
- *
- * `saveTokenStoreFn` is the token-store saver (`saveTokenStore` in
- * production), injected so a test can observe or fail the rollback.
  */
 export function droidInstallStep(
   authToken: string | undefined,
   resolvedConfig: Record<string, unknown>,
-  requiresToken: boolean,
-  tokenEntry: { token: string } | null,
-  priorTokenStore: TokenStore | null,
-  saveTokenStoreFn: (store: TokenStore) => void,
+  rollbackToken?: () => void,
 ): DroidInstallStepResult {
   try {
     const result = writeDroidMcpEntry(authToken, resolvedConfig);
@@ -94,9 +87,9 @@ export function droidInstallStep(
   } catch (droidErr) {
     const errMsg = droidErr instanceof Error ? droidErr.message : String(droidErr);
     let tokenSuffix = "";
-    if (requiresToken && tokenEntry !== null && priorTokenStore !== null) {
+    if (rollbackToken) {
       try {
-        saveTokenStoreFn(priorTokenStore);
+        rollbackToken();
         tokenSuffix = " Token has been rolled back.";
       } catch (e) {
         tokenSuffix = ` Token rollback FAILED (${e instanceof Error ? e.message : String(e)}) — manually inspect ~/.remnic/tokens.json and reinstall.`;

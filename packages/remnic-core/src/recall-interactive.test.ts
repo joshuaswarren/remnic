@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { request, type IncomingMessage } from "node:http";
 import { json } from "node:stream/consumers";
 import { tmpdir } from "node:os";
@@ -9,9 +9,11 @@ import { EngramAccessHttpServer } from "./access-http.js";
 import { EngramAccessService, type EngramAccessRecallResponse } from "./access-service.js";
 import { parseConfig } from "./config.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
-import { getMemoryProjectionPath } from "./memory-projection-store.js";
-import { closeRecallFtsPlans } from "./orchestration/recall-fts-plan.js";
+import { getMemoryProjectionPath, initializeMemoryProjectionDb } from "./memory-projection-store.js";
+import { closeRecallFtsPlans, searchRecallFtsPaths } from "./orchestration/recall-fts-plan.js";
 import { Orchestrator } from "./orchestrator.js";
+import { ensureRecallFtsProjection } from "./recall-fts-projection.js";
+import { parseRecallSearchQuery } from "./recall-tokenization.js";
 import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
 
 async function fixture(t: test.TestContext) {
@@ -213,6 +215,72 @@ test("a 120 ms QMD hybrid search succeeds under the live QMD budget", async (t) 
   assert.deepEqual(result.memoryIds, [id]);
   assert.ok(result.sourcesUsed.includes("hot_qmd"));
   assert.ok(!result.fallbackUsed, "a 120 ms QMD search must not degrade to fallback");
+});
+
+test("FTS recall keeps phrase priority and validates each candidate under a symlinked memory root", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "remnic-interactive-paths-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = path.join(dir, "memories");
+  const memoryDir = path.join(dir, "memory-link");
+  const outside = path.join(dir, "outside");
+  const dbPath = getMemoryProjectionPath(root);
+  await mkdir(path.dirname(dbPath), { recursive: true });
+  await mkdir(path.join(root, "facts"));
+  await mkdir(outside);
+  await symlink(root, memoryDir);
+  for (const file of ["phrase.md", "prose.md", "private.md", "invalid.md"]) {
+    await writeFile(path.join(root, "facts", file), file);
+  }
+  const secret = path.join(outside, "secret.md");
+  await writeFile(secret, "outside");
+  await symlink(secret, path.join(root, "facts", "escape.md"));
+  await symlink(outside, path.join(root, "escape"));
+  const linkedFolder = path.join(root, "linked");
+  await symlink(path.join(root, "facts"), linkedFolder);
+
+  const db = openBetterSqlite3(dbPath);
+  try {
+    initializeMemoryProjectionDb(db);
+    ensureRecallFtsProjection(db);
+    const insert = db.prepare(`
+      INSERT INTO memory_current (
+        memory_id, category, status, path_rel, path_valid, created_at, updated_at, source,
+        confidence, confidence_tier, private_record, preview_text
+      ) VALUES (?, 'fact', 'active', ?, ?, '2026-01-01', '2026-01-01', 'conversation', 1, 'high', ?, ?)
+    `);
+    const index = db.prepare("INSERT INTO recall_fts(rowid, preview_text, tags_json) VALUES (?, ?, '[]')");
+    const rows = [
+      ["facts/prose.md", "ballast", 1, 0],
+      ["facts/phrase.md", "launch checklist", 1, 0],
+      ["linked/prose.md", "ballast", 1, 0],
+      ["facts/missing.md", "ballast", 1, 0],
+      ["facts/phrase.md", "launch checklist", 1, 0],
+      ["facts/escape.md", "launch checklist", 1, 0],
+      ["escape/secret.md", "launch checklist", 1, 0],
+      ["../outside/secret.md", "launch checklist", 1, 0],
+      [secret, "launch checklist", 1, 0],
+      ["facts/private.md", "launch checklist", 1, 1],
+      ["facts/invalid.md", "launch checklist", 0, 0],
+    ] as const;
+    db.transaction(() => {
+      for (const [row, [relative, text, valid, privateRecord]] of rows.entries()) {
+        const { lastInsertRowid } = insert.run(String(row), relative, valid, privateRecord, text);
+        index.run(lastInsertRowid, text);
+      }
+    })();
+  } finally {
+    db.close();
+  }
+
+  const query = parseRecallSearchQuery('"launch checklist" ballast');
+  const [phrase, prose, alias, missing] = ["facts/phrase.md", "facts/prose.md", "linked/prose.md", "facts/missing.md"]
+    .map(relative => path.join(memoryDir, relative));
+  assert.deepEqual(searchRecallFtsPaths(memoryDir, query, 48), [phrase, prose, alias, missing]);
+
+  await writeFile(path.join(outside, "prose.md"), "outside");
+  await unlink(linkedFolder);
+  await symlink(outside, linkedFolder);
+  assert.deepEqual(searchRecallFtsPaths(memoryDir, query, 48), [phrase, prose, missing]);
 });
 
 test("a legacy projection without recall_fts still returns real memories", async (t) => {
