@@ -52,6 +52,15 @@ const RECALL_FTS_PLAN_LIMIT = 8;
 let planLimit = RECALL_FTS_PLAN_LIMIT;
 const plans = new Map<string, RecallFtsPlan>();
 
+/**
+ * Projection paths whose rebuild is running in the forked runner. While a
+ * rebuild is in flight the daemon must not keep an idle reader: publishing a
+ * page-size change needs every other connection closed to leave WAL mode,
+ * and closing the plan inside the fork would only clear the fork's copy.
+ * Recalls during the window use transient connections closed on release.
+ */
+const rebuildsInFlight = new Set<string>();
+
 function closeConnection(db: BetterSqlite3Database): void {
   try {
     db.close();
@@ -107,7 +116,8 @@ function takePlan(dir: string): RecallFtsPlan | null {
     throw error;
   }
   const next: RecallFtsPlan = {
-    dbPath, ino: stat.ino, db, search: undefined, buildId: undefined, transient: planLimit === 0,
+    dbPath, ino: stat.ino, db, search: undefined, buildId: undefined,
+    transient: planLimit === 0 || rebuildsInFlight.has(dbPath),
   };
   recallFtsPlanStats.opens += 1;
   if (next.transient) return next;
@@ -205,6 +215,21 @@ export function __setRecallFtsPlanLimitForTest(limit: number | null): void {
  */
 export function closeRecallFtsPlanForPath(dbPath: string): void {
   dropPlan(dbPath);
+}
+
+/**
+ * Marks a projection rebuild as running for `dir`: the cached reader closes
+ * now and new checkouts stay transient until `noteProjectionRebuildEnded`.
+ * Called by the scheduler when it forks the rebuild runner.
+ */
+export function noteProjectionRebuildStarted(dir: string): void {
+  const dbPath = getMemoryProjectionPath(dir);
+  rebuildsInFlight.add(dbPath);
+  dropPlan(dbPath);
+}
+
+export function noteProjectionRebuildEnded(dir: string): void {
+  rebuildsInFlight.delete(getMemoryProjectionPath(dir));
 }
 
 /** Releases the cached connections at teardown, or before replacing one projection. */

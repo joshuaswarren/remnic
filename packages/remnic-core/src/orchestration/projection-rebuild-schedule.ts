@@ -46,6 +46,7 @@ import {
   type RebuildMemoryProjectionOptions,
 } from "../maintenance/rebuild-memory-projection.js";
 import { PROJECTION_REBUILD_RUNNER_FLAG } from "../maintenance/rebuild-memory-projection-runner.js";
+import { noteProjectionRebuildEnded, noteProjectionRebuildStarted } from "./recall-fts-plan.js";
 import { readProjectionRebuiltAt } from "../maintenance/projection-support.js";
 import { DEFAULT_PROJECTION_REBUILD_HEAP_USAGE_LIMIT } from "../projection-rebuild-config.js";
 import { fullCorpusHeapPressure, type HeapLimitStatistics } from "./full-corpus-heap-guard.js";
@@ -239,12 +240,17 @@ export async function forkProjectionRebuild(
     ? options.spawnChild()
     : spawnProjectionRebuildChild(request);
   rememberProjectionRebuildChild(child, options?.owner);
+  // The publish runs inside the fork: a cached FTS plan here would keep an
+  // idle reader open in the daemon, and journal_mode = DELETE needs every
+  // other connection closed. Recalls use transient connections until finish.
+  noteProjectionRebuildStarted(request.memoryDir);
   return await new Promise((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (err?: Error, result?: ProjectionRebuildForkResult) => {
       if (settled) return;
       settled = true;
+      noteProjectionRebuildEnded(request.memoryDir);
       if (timer) clearTimeout(timer);
       if (err) reject(err);
       else if (result) resolve(result);

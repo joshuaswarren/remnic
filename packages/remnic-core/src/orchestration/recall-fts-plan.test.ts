@@ -17,6 +17,8 @@ import { StorageManager } from "../storage.js";
 import {
   __setRecallFtsPlanLimitForTest,
   closeRecallFtsPlans,
+  noteProjectionRebuildEnded,
+  noteProjectionRebuildStarted,
   recallFtsPlanStats,
   searchRecallFtsPaths,
 } from "./recall-fts-plan.js";
@@ -147,4 +149,26 @@ test("a directory without a projection answers empty, not locked", async (t) => 
   const dir = await mkdtemp(path.join(tmpdir(), "remnic-recall-fts-plan-empty-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   assert.deepEqual(searchRecallFtsPaths(dir, parseRecallSearchQuery("anything"), 48), []);
+});
+
+test("during a rebuild window no reader is cached, and caching resumes after", async (t) => {
+  const { dir } = await fixture(t);
+  const query = parseRecallSearchQuery("launch port");
+  assert.equal(searchRecallFtsPaths(dir, query, 48)?.length, 1);
+  const before = { ...recallFtsPlanStats };
+
+  noteProjectionRebuildStarted(dir);
+  try {
+    assert.equal(searchRecallFtsPaths(dir, query, 48)?.length, 1);
+    assert.equal(searchRecallFtsPaths(dir, query, 48)?.length, 1);
+    assert.equal(recallFtsPlanStats.opens, before.opens + 2,
+      "every recall inside the window opened a transient connection");
+    assert.equal(recallFtsPlanStats.reuses, before.reuses, "no plan was reused or kept");
+  } finally {
+    noteProjectionRebuildEnded(dir);
+  }
+  assert.equal(searchRecallFtsPaths(dir, query, 48)?.length, 1);
+  assert.equal(recallFtsPlanStats.reuses, before.reuses, "first recall after the window reopens");
+  assert.equal(searchRecallFtsPaths(dir, query, 48)?.length, 1);
+  assert.equal(recallFtsPlanStats.reuses, before.reuses + 1, "the plan caches again after the window");
 });
