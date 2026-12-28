@@ -38,7 +38,7 @@ export interface AddTurnsBoundedHost {
   reclaimClaimedEntry(exclude: ReadonlySet<string>): Promise<boolean>;
   readonly pendingBudget: PendingCharBudget;
   peekEntry(bufferKey: string): BufferEntryState | null;
-  recordTurnUnlocked(bufferKey: string, turn: BufferTurn): Promise<AddTurnMutationResult>;
+  recordTurnUnlocked(bufferKey: string, turn: BufferTurn, capacityChecked: boolean): Promise<AddTurnMutationResult>;
   completeAddTurnOutcome(
     bufferKey: string,
     turn: BufferTurn,
@@ -124,9 +124,12 @@ export async function addTurnsBoundedWithAdmissionKey(
       host.persistence.markEvicted(evicted);
     }
 
+    // Still under the mutation lock: if even the full batch fits, no prefix
+    // can need pruning. Keep per-turn pruning for over-cap/reclamation cases.
+    const capacityChecked = count + newKeys.length <= host.maxSessionEntries;
     const recorded: Array<{ bufferKey: string; turn: BufferTurn; mutation: AddTurnMutationResult }> = [];
     for (const { bufferKey, turn } of additions) {
-      recorded.push({ bufferKey, turn, mutation: await host.recordTurnUnlocked(bufferKey, turn) });
+      recorded.push({ bufferKey, turn, mutation: await host.recordTurnUnlocked(bufferKey, turn, capacityChecked) });
     }
     if (admissionKey) {
       recordBufferedAdmissionIdempotencyKey(host.state, admissionKey, recorded.length);

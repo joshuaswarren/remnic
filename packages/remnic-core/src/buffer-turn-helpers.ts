@@ -135,6 +135,9 @@ const rawPayloadSchema = z.object({ provider: sourceLabel, model: sourceLabel, t
 
 /** Client-reported, so it describes a memory's source and never grants trust. */
 function readCapturedFrom(raw: BufferTurn["rawContent"]): BufferTurn["capturedFrom"] {
+  // Most turns (including restored, stripped turns) have no payload. Avoid
+  // constructing a validation error for each one on admission and reload.
+  if (raw == null) return undefined;
   const parsed = rawPayloadSchema.safeParse(raw);
   if (!parsed.success) return undefined;
   const { provider, model, toolName } = parsed.data;
